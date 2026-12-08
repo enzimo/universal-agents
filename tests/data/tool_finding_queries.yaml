@@ -198,6 +198,11 @@ tools:
       - remind me every monday at nine
       - create a recurring scheduled task
       - pause a scheduled job for two hours
+  fn:schedule_kind_defaults:
+    queries:
+      - set the default agent type for a schedule kind
+      - list saved schedule kind defaults for the team
+      - remove a schedule kind default worker assignment
   fn:skills:
     queries:
       - load the instructions of a skill

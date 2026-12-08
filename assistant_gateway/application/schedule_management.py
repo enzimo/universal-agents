@@ -11,6 +11,7 @@ up first, so it acts on the schedule as named, as before.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
@@ -161,6 +162,8 @@ class GatewayScheduleListing:
 
 # The contract's page size for schedule lists; longer lists are read page by page.
 SCHEDULE_PAGE_SIZE = 50
+# Dedicated change kind in ``ua_definitions/access/tools/functions.yaml`` under ``fn:schedule_kind_defaults``.
+SCHEDULE_KIND_DEFAULT_CHANGE_KIND = "schedule_kind_default"
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -197,6 +200,7 @@ class GatewayScheduleApplication:
         person_changes: GatewayPersonChangeCheck | None = None,
         delivery_refs: GatewayDeliveryRefs | None = None,
         kind_defaults_store: GatewayScheduleKindDefaultsStore | None = None,
+        available_agent_types: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self._settings = settings
         self._sessions = sessions
@@ -211,6 +215,7 @@ class GatewayScheduleApplication:
         # the gateway offers no system-schedule controls. The team services decide every change.
         self._person_changes = person_changes
         self._kind_defaults_store = kind_defaults_store
+        self._available_agent_types = available_agent_types
 
     def may_change_system_schedules(self, route: GatewayRequestRoute = GatewayRequestRoute()) -> bool:
         """Whether the signed-in person may change schedules the runtime manages."""
@@ -243,14 +248,41 @@ class GatewayScheduleApplication:
             return False
         return bool(self._person_changes.may_change(person_id, SYSTEM_SCHEDULE_CHANGE_KIND))
 
+    def may_change_schedule_kind_defaults(
+        self, route: GatewayRequestRoute = GatewayRequestRoute()
+    ) -> bool:
+        """Whether the signed-in person may change team-wide schedule kind defaults."""
+
+        person_id = self._request_context.canonical_user_id(route)
+        if self._person_changes is None or not person_id:
+            return False
+        return bool(
+            self._person_changes.may_change(person_id, SCHEDULE_KIND_DEFAULT_CHANGE_KIND)
+        )
+
+    def available_kind_default_agent_types(self) -> tuple[str, ...]:
+        """Configured agent types available as schedule kind default targets."""
+
+        if self._available_agent_types is None:
+            return ()
+        return tuple(
+            sorted(
+                {
+                    str(item).strip()
+                    for item in self._available_agent_types()
+                    if str(item).strip()
+                }
+            )
+        )
+
     def list_kind_defaults(
         self, route: GatewayRequestRoute = GatewayRequestRoute()
     ) -> tuple[bool, tuple[GatewayScheduleKindDefaultView, ...]]:
-        """List Phase S schedule kind defaults when the signed-in person is an administrator."""
+        """List Phase S schedule kind defaults when the signed-in person may manage them."""
 
         if self._kind_defaults_store is None or not self._settings.team_id:
             return False, ()
-        if not self.may_change_system_schedules(route):
+        if not self.may_change_schedule_kind_defaults(route):
             return False, ()
         rows = self._kind_defaults_store.list_schedule_kind_defaults(self._settings.team_id)
         return True, tuple(
@@ -272,15 +304,21 @@ class GatewayScheduleApplication:
     ) -> tuple[GatewayScheduleKindDefaultView, ...]:
         """Set or update a schedule kind default (administrators only; grants no access)."""
 
-        if not self.may_change_system_schedules(route):
+        if not self.may_change_schedule_kind_defaults(route):
             raise PermissionError("Only team administrators can change schedule kind defaults.")
         if self._kind_defaults_store is None or not self._settings.team_id:
             raise RuntimeError("Schedule kind defaults are unavailable on this gateway.")
+        cleaned_target = str(target_agent_type or "").strip()
+        allowed_types = self.available_kind_default_agent_types()
+        if allowed_types and cleaned_target not in allowed_types:
+            raise ValueError(
+                f"Unknown agent type '{cleaned_target}'. Available agent types: {', '.join(allowed_types)}."
+            )
         actor = self._request_context.canonical_user_id(route) or "administrator"
         self._kind_defaults_store.set_schedule_kind_default(
             team_id=self._settings.team_id,
             schedule_kind=schedule_kind,
-            target_agent_type=target_agent_type,
+            target_agent_type=cleaned_target,
             set_by=actor,
         )
         _, updated = self.list_kind_defaults(route)
@@ -294,7 +332,7 @@ class GatewayScheduleApplication:
     ) -> tuple[bool, tuple[GatewayScheduleKindDefaultView, ...]]:
         """Remove a schedule kind default (administrators only; existing schedules stay put)."""
 
-        if not self.may_change_system_schedules(route):
+        if not self.may_change_schedule_kind_defaults(route):
             raise PermissionError("Only team administrators can remove schedule kind defaults.")
         if self._kind_defaults_store is None or not self._settings.team_id:
             raise RuntimeError("Schedule kind defaults are unavailable on this gateway.")

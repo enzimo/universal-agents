@@ -643,6 +643,7 @@ class WebScheduleListV1(WebsiteContractV1):
     schedules: tuple[WebScheduleV1, ...]
     kind_defaults: tuple[WebScheduleKindDefaultV1, ...] = ()
     can_manage_kind_defaults: bool = False
+    available_agent_types: tuple[str, ...] = ()
 
 
 class WebScheduleKindDefaultControlRequestV1(WebsiteContractV1):

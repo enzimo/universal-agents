@@ -467,7 +467,23 @@ tools:
       disable_scheduled_job: {level: write, record_kind: schedule}
       resume_scheduled_job: {level: write, record_kind: schedule}
       pause_scheduled_job: {level: write, record_kind: schedule}
-      manage_schedule_kind_defaults: {level: write, record_kind: none}
+
+  - tool_id: fn:schedule_kind_defaults
+    provider: schedule_kind_defaults
+    display_name: Schedule kind defaults
+    description: View, set, or remove team-wide default agent types for schedule kinds.
+    owner_scope: platform
+    tool_sets: [team_lead_runtime]
+    functions:
+      manage_schedule_kind_defaults:
+        argument: action
+        key_inputs: [schedule_kind, target_agent_type]
+        values:
+          list: read
+          set: write
+          remove: write
+    changes:
+      schedule_kind_default: full
 
   # Changes to schedules the runtime manages (memory review, heartbeat,
   # Objective work sessions), staged by the schedule tools and applied with
@@ -962,6 +978,7 @@ on_request:
   fn:access_workflows: {}
   fn:access_proposals: {}
   fn:worker_pools: {}
+  fn:schedule_kind_defaults: {}
 
 # Tools whose full definitions every agent keeps when agent.tool_presentation
 # shows the rest through a one-line index (index, index_and_scripts;

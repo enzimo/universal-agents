@@ -3511,9 +3511,26 @@ class AgentProtocol1WorkBridge:
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
         form_handler = self._on_credential_form_result
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: form_handler(decoded, delivery.admission)
         )
+        work_ledger = self._work_ledger()
+        if work_ledger is not None:
+            try:
+                await asyncio.to_thread(
+                    work_ledger.close_credential_form_wait,
+                    form_id=decoded.result.credential_request_id,
+                    status=decoded.result.status,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Could not close lead credential form wait in WorkLedger. "
+                    "event=agent_credential_form_wait_close_failed agent_id=%s form_id=%s error=%s",
+                    self.agent_id,
+                    decoded.result.credential_request_id,
+                    exc,
+                )
+        return status
 
     async def _handle_tool_setup_result(
         self,
@@ -4054,7 +4071,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._enqueue_and_publish_checked(
+        publish_result = await self._enqueue_and_publish_checked(
             kind="credential.form.request",
             team=self.team_id,
             body=body,
@@ -4069,6 +4086,35 @@ class AgentProtocol1WorkBridge:
                 "reply_edge": reply_edge.strip(),
             },
         )
+        work_ledger = self._work_ledger()
+        if work_ledger is not None and publish_result.accepted:
+            person_ref = str(
+                authority.get("person_ref")
+                or authority.get("sub")
+                or authority.get("person_id")
+                or ""
+            ).strip()
+            try:
+                await asyncio.to_thread(
+                    work_ledger.record_credential_form_wait,
+                    task_id=resolved_root,
+                    form_id=str(body["form_id"]),
+                    credential_key=collection.credential_key,
+                    service_name=collection.service_name,
+                    person_id=person_ref,
+                    store_target=collection.store_target,
+                    source=collection.source,
+                    flow=collection.flow,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Could not record lead credential form wait in WorkLedger after publish. "
+                    "event=agent_credential_form_wait_record_failed agent_id=%s form_id=%s error=%s",
+                    self.agent_id,
+                    body["form_id"],
+                    exc,
+                )
+        return publish_result
 
     async def send_tool_setup_request(
         self,

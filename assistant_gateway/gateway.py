@@ -1483,6 +1483,16 @@ class UserGateway:
                 person_changes := PersonChangeCheck(config, MembershipRoles(self.identity_repository))
             ),
             kind_defaults_store=create_schedule_repository(config.manager_storage_settings),
+            available_agent_types=lambda: sorted(
+                {
+                    *(
+                        str(item.get("named_agent_type") or "").strip()
+                        for item in configured_agent_classes(config)
+                    ),
+                    str(config.manager.named_agent_type or "").strip(),
+                }
+                - {""}
+            ),
         )
         self._person_changes = person_changes
         self._deferred_delivery_application = GatewayDeferredDeliveryApplication(

@@ -165,11 +165,6 @@ def _make_schedule_agent(
         team_id="team_phase_s",
         is_team_lead=is_team_lead,
         named_agent_type=named_agent_type,
-        agent_definitions={
-            "TeamLead": {},
-            "ResearchWorker": {},
-            "AnalystWorker": {},
-        },
         task_manager=_FakeTM(),
         schedule_store=sched_store,
         _schedule_store=sched_store,
@@ -206,6 +201,14 @@ def test_phase_s_lead_schedule_creation_and_manage_kind_defaults(
         store.add(schedule)
         return {"outcome": "ok", "next_fire_at": "2026-12-08T09:00:00+00:00"}
 
+    monkeypatch.setattr(
+        "custom_tools.agent_team_port.current_agent_type_map",
+        lambda: {
+            "TeamLead": SimpleNamespace(named_agent_type="TeamLead"),
+            "ResearchWorker": SimpleNamespace(named_agent_type="ResearchWorker"),
+            "AnalystWorker": SimpleNamespace(named_agent_type="AnalystWorker"),
+        },
+    )
     monkeypatch.setattr(
         "custom_agents.schedule_install_client.install_schedule_via_team_services_sync",
         _fake_install,
@@ -329,13 +332,76 @@ def test_phase_s_lead_schedule_creation_and_manage_kind_defaults(
             assert persisted_first is not None
             assert persisted_first.claim_named_agent_type == "ResearchWorker"
 
+            # Unknown target_agent_type is rejected before saving (C66).
+            bad_type = manage_schedule_kind_defaults(
+                action="set",
+                schedule_kind="news brief",
+                target_agent_type="GhostWorker",
+            )
+            assert isinstance(bad_type, dict) and bad_type["status"] == "error"
+            assert "Unknown agent type" in bad_type["content"][0]["text"]
+
             removed = json.loads(
                 str(manage_schedule_kind_defaults(action="remove", schedule_kind="news brief"))
             )
             assert removed["status"] == "removed"
             assert store.get_kind_default("team_phase_s", "news brief") is None
 
-        # 7. Worker-created schedule keeps worker's type and refuses remember=True!
+            # C65: if saving the kind default fails AFTER schedules.install succeeds,
+            # return the created schedule_id with follow_up_warning instead of raising.
+            def _boom(**_kwargs: Any) -> Any:
+                raise RuntimeError("database is locked")
+
+            monkeypatch.setattr(store, "set_kind_default", _boom)
+            warn_raw = create_scheduled_job(
+                instruction="Weekly summary",
+                schedule_name="Weekly Summary",
+                interval_seconds=3600,
+                schedule_kind="weekly summary",
+                target_agent_type="ResearchWorker",
+                remember=True,
+            )
+            warn_payload = json.loads(str(warn_raw))
+            assert "schedule_id" in warn_payload
+            assert "saved_kind_default" not in warn_payload
+            assert warn_payload.get("warnings")
+            assert "Do not repeat the change" in warn_payload["warnings"][0]
+            monkeypatch.undo()
+            # Re-bind helpers after undo for worker sub-check.
+            monkeypatch.setattr(
+                "custom_tools.agent_team_port.current_agent_type_map",
+                lambda: {
+                    "TeamLead": SimpleNamespace(named_agent_type="TeamLead"),
+                    "ResearchWorker": SimpleNamespace(named_agent_type="ResearchWorker"),
+                    "AnalystWorker": SimpleNamespace(named_agent_type="AnalystWorker"),
+                },
+            )
+            monkeypatch.setattr(
+                "custom_agents.schedule_install_client.install_schedule_via_team_services_sync",
+                _fake_install,
+            )
+            monkeypatch.setattr(
+                "custom_agents.schedule_install_client.extract_task_authority_token",
+                lambda _meta: "tok_phase_s",
+            )
+            monkeypatch.setattr("custom_tools.providers.schedules.wake_scheduler", lambda _a: None)
+            monkeypatch.setattr(
+                "custom_tools.providers.schedules._private_user_scope",
+                lambda _a, **_k: ("usr_alice", None),
+            )
+            monkeypatch.setattr(
+                "custom_tools.providers.schedules.ensure_dedicated_schedule_conversation",
+                lambda _a, sched, **_k: (sched, None),
+            )
+            monkeypatch.setattr(
+                "custom_tools.providers.schedules._build_schedule_payload_meta",
+                lambda agent, _sid, **_k: (
+                    agent.task_manager.get_task_info("task_phase_s").header,
+                    agent.task_manager.get_task_info("task_phase_s").meta.model_copy(deep=True),
+                ),
+            )
+
+        # 7. Worker-created schedule keeps worker's type (not team default)!
         worker, _, _ = _make_schedule_agent(
             tmp_path,
             is_team_lead=False,
@@ -351,14 +417,6 @@ def test_phase_s_lead_schedule_creation_and_manage_kind_defaults(
         )
         set_agent_ref(worker)
         with task_work("task_phase_s"):
-            refused_rem = create_scheduled_job(
-                instruction="Worker trying remember",
-                interval_seconds=3600,
-                schedule_kind="news brief",
-                remember=True,
-            )
-            assert isinstance(refused_rem, dict) and refused_rem["status"] == "error"
-
             worker_sched = json.loads(
                 str(
                     create_scheduled_job(
@@ -372,11 +430,175 @@ def test_phase_s_lead_schedule_creation_and_manage_kind_defaults(
             assert "schedule_id" in worker_sched
             # Worker keeps its own type (ResearchWorker), NOT the team default (AnalystWorker)!
             assert installed[-1].claim_named_agent_type == "ResearchWorker"
-
-            refused_manage = manage_schedule_kind_defaults(action="list")
-            assert isinstance(refused_manage, dict) and refused_manage["status"] == "error"
     finally:
         set_agent_ref(None)
+
+
+def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
+    tmp_path: Path,
+) -> None:
+    """C63: Real Cedar + access catalog enforce fn:schedule_kind_defaults (no ad hoc role checks)."""
+
+    cedar_bin = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    if not cedar_bin.is_file():
+        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import PersonPrincipal
+    from access_control.inbox import StoredAccessInbox
+    from access_control.requests import AccessRequests
+    from access_control.starter_profiles import apply_starter_profile
+    from custom_agents.access_runtime import decide_call
+    from custom_messages.contracts.access_v2 import AccessLevel
+    from storage.access_repository import AccessRepository
+    from storage.config import resolve_storage_settings
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import bind_task
+
+    catalog = load_catalog(None)
+    assert "fn:schedule_kind_defaults" in catalog.tools
+    assert catalog.changes["schedule_kind_default"] == (
+        "fn:schedule_kind_defaults",
+        AccessLevel.FULL,
+    )
+    kind_defaults_tool = catalog.tools["fn:schedule_kind_defaults"]
+    assert "team_lead_runtime" in kind_defaults_tool.tool_sets
+    assert "standard" not in kind_defaults_tool.tool_sets
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    storage = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "cedar_phase_s.db")}}
+    )
+    team = "team_phase_s_cedar"
+
+    def _make_cedar_agent(*, agent_type: str, lead: bool, role: str, person_roles: tuple[str, ...]) -> Any:
+        signed = signed_task_token("user_member", team_id=team, roles=person_roles, root_task_id="task_cedar_s")
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="c1")
+        tm = SimpleNamespace(
+            storage_settings=storage,
+            current_task_id="task_cedar_s",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            terminal_callbacks=[],
+            release_callbacks=[],
+        )
+        tm.add_task_terminal_callback = tm.terminal_callbacks.append
+        tm.add_task_release_callback = tm.release_callbacks.append
+        bind_task("task_cedar_s")
+        return SimpleNamespace(
+            id=f"agent_{agent_type}",
+            named_agent_type=agent_type,
+            team_id=team,
+            is_team_lead=lead,
+            access_role=role,
+            authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
+            task_manager=tm,
+            instance_root=None,
+        )
+
+    service = AccessService(
+        store=AccessRepository(storage),
+        catalog=catalog,
+        cedar=CedarAccessClient(binary=str(cedar_bin)),
+        team_id=team,
+    )
+    try:
+        # Give TeamArchitect (the team lead) standard delegable access (including fn:schedules) for user_member.
+        apply_starter_profile(
+            service,
+            PersonPrincipal("user_member", team, ("member",)),
+            "trusted",
+            lead_agent_type="TeamArchitect",
+        )
+
+        def _allowed(agent_obj: Any, fn_name: str, fn_args: dict[str, Any]) -> bool:
+            decision = decide_call(agent_obj, fn_name, fn_args)
+            assert decision is not None
+            return bool(decision.allowed)
+
+        # Team lead (even working for a regular member) is allowed to list/set defaults and remember=True.
+        lead_agent = _make_cedar_agent(
+            agent_type="TeamArchitect", lead=True, role="team_lead", person_roles=("member",)
+        )
+        assert _allowed(lead_agent, "manage_schedule_kind_defaults", {"action": "list"}) is True
+        assert (
+            _allowed(
+                lead_agent,
+                "manage_schedule_kind_defaults",
+                {"action": "set", "schedule_kind": "news brief", "target_agent_type": "ResearchWorker"},
+            )
+            is True
+        )
+        assert (
+            _allowed(
+                lead_agent,
+                "create_scheduled_job",
+                {
+                    "instruction": "News",
+                    "interval_seconds": 3600,
+                    "schedule_kind": "news brief",
+                    "target_agent_type": "ResearchWorker",
+                    "remember": True,
+                },
+            )
+            is True
+        )
+
+        # Worker is refused manage_schedule_kind_defaults and create_scheduled_job(remember=True)
+        # by the real Cedar access hook (with no hand-down from TeamLead).
+        worker_agent = _make_cedar_agent(
+            agent_type="ResearchWorker", lead=False, role="worker", person_roles=("member",)
+        )
+        assert _allowed(worker_agent, "manage_schedule_kind_defaults", {"action": "list"}) is False
+        assert (
+            _allowed(
+                worker_agent,
+                "manage_schedule_kind_defaults",
+                {"action": "set", "schedule_kind": "news brief", "target_agent_type": "ResearchWorker"},
+            )
+            is False
+        )
+        assert (
+            _allowed(
+                worker_agent,
+                "create_scheduled_job",
+                {
+                    "instruction": "News",
+                    "interval_seconds": 3600,
+                    "schedule_kind": "news brief",
+                    "remember": True,
+                },
+            )
+            is False
+        )
+        # Worker calling create_scheduled_job WITHOUT remember=True is still allowed via fn:schedules.
+        assert (
+            _allowed(
+                worker_agent,
+                "create_scheduled_job",
+                {"instruction": "News", "interval_seconds": 3600, "schedule_kind": "news brief"},
+            )
+            is True
+        )
+
+        # Gateway PersonChangeCheck / AccessRequests.may_change_directly for "schedule_kind_default":
+        # admin is allowed; regular member is refused.
+        requests = AccessRequests(
+            service=service,
+            inbox=StoredAccessInbox(service.store),
+            lead_agent_type="TeamArchitect",
+        )
+        assert requests.may_change_directly(PersonPrincipal("usr_admin", team, ("admin",)), "schedule_kind_default") is True
+        assert requests.may_change_directly(PersonPrincipal("usr_member", team, ("member",)), "schedule_kind_default") is False
+    finally:
+        service.cedar.close()
+        forget_task_context_keys()
 
 
 @pytest.mark.asyncio
@@ -410,10 +632,11 @@ async def test_admin_settings_schedules_kind_defaults_api_and_authorization(
         )
     )
     admin_ids = {"user_admin"}
+    seen_change_kinds: list[str] = []
 
     class _FakePersonChanges:
         def may_change(self, person_id: str | None, kind: str) -> bool:
-            del kind
+            seen_change_kinds.append(kind)
             return bool(person_id and person_id in admin_ids)
 
     class _FakeReqCtx:
@@ -439,6 +662,7 @@ async def test_admin_settings_schedules_kind_defaults_api_and_authorization(
         id_generator=SimpleNamespace(),
         person_changes=_FakePersonChanges(),
         kind_defaults_store=repo,
+        available_agent_types=lambda: ["TeamLead", "ResearchWorker", "AnalystWorker"],
     )
     sched_app.list_with_worker_assignments = AsyncMock(  # type: ignore[method-assign]
         return_value=GatewayScheduleListing(success=True, schedules=())
@@ -479,6 +703,19 @@ async def test_admin_settings_schedules_kind_defaults_api_and_authorization(
     admin_list = await ops.list_web_chat_schedules(admin_ctx)
     assert admin_list.can_manage_kind_defaults is True
     assert len(admin_list.kind_defaults) == 1
+    assert admin_list.available_agent_types == ("AnalystWorker", "ResearchWorker", "TeamLead")
+    assert "schedule_kind_default" in seen_change_kinds
+
+    # Unknown agent type is rejected by gateway set_kind_default (C66).
+    with pytest.raises(ValueError, match="Unknown agent type 'GhostWorker'"):
+        await ops.control_web_chat_schedule_kind_default(
+            WebScheduleKindDefaultControlRequestV1(
+                context=admin_ctx,
+                action="set",
+                schedule_kind="news brief",
+                target_agent_type="GhostWorker",
+            )
+        )
 
     # Non-admin sees can_manage_kind_defaults=False and empty kind_defaults, and is refused mutations.
     member_list = await ops.list_web_chat_schedules(member_ctx)

@@ -165,6 +165,7 @@ test("Settings -> Schedules renders Schedule kind defaults card for admins and h
       },
     ],
     can_manage_kind_defaults: true,
+    available_agent_types: ["AnalystWorker", "ResearchWorker", "TeamLead"],
   };
   const origDoc = globalThis.document;
   const origWin = globalThis.window;
@@ -222,6 +223,13 @@ test("Settings -> Schedules renders Schedule kind defaults card for admins and h
     const rows = byClass(objectivesContent, "schedule-kind-default-label");
     assert.equal(rows.length, 1);
     assert.match(rows[0].textContent, /news brief → ResearchWorker · set by usr_admin/);
+    const selectInputs = byClass(objectivesContent, "schedule-kind-agent-type-input");
+    assert.equal(selectInputs.length, 1);
+    assert.equal(selectInputs[0].tagName, "SELECT");
+    assert.deepEqual(
+      selectInputs[0].children.map(option => option.value),
+      ["", "AnalystWorker", "ResearchWorker", "TeamLead"]
+    );
 
     // Non-admin payload hides the Schedule kind defaults card.
     responsePayload = { schedules: [], kind_defaults: [], can_manage_kind_defaults: false };

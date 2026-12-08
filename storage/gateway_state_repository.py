@@ -40,6 +40,7 @@ from assistant_gateway.domain.request_state import (
     RUN_STATE_RUNNING,
     TOOL_SETUP_STATUS_WAITING,
     CredentialCollectionRecord,
+    CredentialCollectionWaiterRecord,
     HeldGuidanceRecord,
     PendingQueryAdded,
     PendingQueryRecord,
@@ -1337,8 +1338,53 @@ class _RelationalGatewayStateRepository:
                 conversation_id TEXT, parent_task_id TEXT, service_name TEXT NOT NULL,
                 credential_key TEXT NOT NULL, display_name TEXT, flow TEXT NOT NULL,
                 source TEXT, source_item_id TEXT, source_item_name TEXT,
-                continue_task INTEGER NOT NULL, expires_at_utc TEXT NOT NULL
+                continue_task INTEGER NOT NULL, expires_at_utc TEXT NOT NULL,
+                dedupe_key TEXT
             )""")
+            ensure_column(
+                conn,
+                "gateway_credential_collections",
+                "dedupe_key",
+                "TEXT",
+                logger=self._logger,
+            )
+            # Waiting requests attached to an already-open credential form (11A.12, B11).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_credential_waiters (
+                    waiter_credential_request_id TEXT PRIMARY KEY,
+                    primary_credential_request_id TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    conversation_id TEXT,
+                    parent_task_id TEXT,
+                    service_name TEXT NOT NULL,
+                    credential_key TEXT NOT NULL,
+                    display_name TEXT,
+                    flow TEXT NOT NULL,
+                    source TEXT,
+                    source_item_id TEXT,
+                    source_item_name TEXT,
+                    continue_task INTEGER NOT NULL,
+                    deadline_at_utc TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_credential_waiters_primary
+                ON gateway_credential_waiters(primary_credential_request_id, created_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_credential_waiters_dedupe
+                ON gateway_credential_waiters(dedupe_key, deadline_at_utc)
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gateway_tool_setups (
@@ -3347,6 +3393,63 @@ class _RelationalGatewayStateRepository:
             conn.execute(
                 f"DELETE FROM gateway_credential_collections WHERE credential_request_id={self._dialect.bind}",
                 (credential_request_id,),
+            )
+            conn.commit()
+
+    def record_credential_waiter(self, record: CredentialCollectionWaiterRecord) -> None:
+        values = asdict(record)
+        values["continue_task"] = int(record.continue_task)
+        cols = ",".join(values)
+        binds = ",".join([self._dialect.bind] * len(values))
+        with self._connect() as conn:
+            conn.execute(
+                f"INSERT INTO gateway_credential_waiters ({cols}) VALUES ({binds}) "
+                "ON CONFLICT (waiter_credential_request_id) DO UPDATE SET "
+                f"primary_credential_request_id = EXCLUDED.primary_credential_request_id, "
+                f"dedupe_key = EXCLUDED.dedupe_key, "
+                f"deadline_at_utc = EXCLUDED.deadline_at_utc",
+                tuple(values.values()),
+            )
+            conn.commit()
+
+    def list_credential_waiters(
+        self, primary_credential_request_id: str | None = None
+    ) -> list[CredentialCollectionWaiterRecord]:
+        with self._connect() as conn:
+            if primary_credential_request_id is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM gateway_credential_waiters "
+                    f"WHERE primary_credential_request_id = {self._dialect.bind} "
+                    "ORDER BY created_at_utc, waiter_credential_request_id",
+                    (primary_credential_request_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gateway_credential_waiters "
+                    "ORDER BY created_at_utc, waiter_credential_request_id"
+                ).fetchall()
+        return [
+            CredentialCollectionWaiterRecord(
+                **{**dict(row), "continue_task": bool(row["continue_task"])}
+            )
+            for row in rows
+        ]
+
+    def remove_credential_waiter(self, waiter_credential_request_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM gateway_credential_waiters "
+                f"WHERE waiter_credential_request_id = {self._dialect.bind}",
+                (waiter_credential_request_id,),
+            )
+            conn.commit()
+
+    def remove_credential_waiters_for_primary(self, primary_credential_request_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM gateway_credential_waiters "
+                f"WHERE primary_credential_request_id = {self._dialect.bind}",
+                (primary_credential_request_id,),
             )
             conn.commit()
 
@@ -5481,6 +5584,7 @@ class _RelationalGatewayStateRepository:
         "gateway_requests",
         "gateway_held_guidance",
         "gateway_credential_collections",
+        "gateway_credential_waiters",
         # Their setup pages: a kept result could never be sent without the chat.
         "gateway_tool_setups",
         "gateway_deliveries",

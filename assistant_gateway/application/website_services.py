@@ -1672,6 +1672,12 @@ class WebsiteOperationsApplication:
             )
         else:
             can_manage_defaults, raw_defaults = False, ()
+        available_types_fn = getattr(self._schedules, "available_kind_default_agent_types", None)
+        available_agent_types: tuple[str, ...] = (
+            tuple(await asyncio.to_thread(available_types_fn))
+            if can_manage_defaults and callable(available_types_fn)
+            else ()
+        )
         kind_defaults = tuple(
             WebScheduleKindDefaultV1(
                 schedule_kind=item.schedule_kind,
@@ -1685,6 +1691,7 @@ class WebsiteOperationsApplication:
             schedules=tuple(projected),
             kind_defaults=kind_defaults,
             can_manage_kind_defaults=can_manage_defaults,
+            available_agent_types=available_agent_types,
         )
 
     async def control_web_chat_schedule(

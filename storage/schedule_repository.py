@@ -955,21 +955,15 @@ class _RelationalScheduleRepository:
             return []
         bind = self._dialect.bind
         with self._connect() as conn:
-            try:
-                rows = conn.execute(
-                    f"""
-                    SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
-                      FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
-                     WHERE team_id = {bind}
-                     ORDER BY schedule_kind ASC
-                    """,
-                    (tid,),
-                ).fetchall()
-            except Exception as exc:  # noqa: BLE001
-                lowered = str(exc).lower()
-                if "no such table" in lowered or "does not exist" in lowered:
-                    return []
-                raise
+            rows = conn.execute(
+                f"""
+                SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
+                  FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind}
+                 ORDER BY schedule_kind ASC
+                """,
+                (tid,),
+            ).fetchall()
         return [
             ScheduleKindDefaultRecord(
                 team_id=str(row[0]),
@@ -990,20 +984,14 @@ class _RelationalScheduleRepository:
             return None
         bind = self._dialect.bind
         with self._connect() as conn:
-            try:
-                row = conn.execute(
-                    f"""
-                    SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
-                      FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
-                     WHERE team_id = {bind} AND schedule_kind = {bind}
-                    """,
-                    (tid, kind),
-                ).fetchone()
-            except Exception as exc:  # noqa: BLE001
-                lowered = str(exc).lower()
-                if "no such table" in lowered or "does not exist" in lowered:
-                    return None
-                raise
+            row = conn.execute(
+                f"""
+                SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
+                  FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind} AND schedule_kind = {bind}
+                """,
+                (tid, kind),
+            ).fetchone()
         if row is None:
             return None
         return ScheduleKindDefaultRecord(
@@ -1042,7 +1030,6 @@ class _RelationalScheduleRepository:
         )
         bind = self._dialect.bind
         with self._connect() as conn:
-            ensure_kind_defaults_schema(conn)
             conn.execute(
                 f"""
                 INSERT INTO {SCHEDULE_KIND_DEFAULTS_TABLE} (
@@ -1071,19 +1058,13 @@ class _RelationalScheduleRepository:
             return False
         bind = self._dialect.bind
         with self._connect() as conn:
-            try:
-                cursor = conn.execute(
-                    f"""
-                    DELETE FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
-                     WHERE team_id = {bind} AND schedule_kind = {bind}
-                    """,
-                    (tid, kind),
-                )
-            except Exception as exc:  # noqa: BLE001
-                lowered = str(exc).lower()
-                if "no such table" in lowered or "does not exist" in lowered:
-                    return False
-                raise
+            cursor = conn.execute(
+                f"""
+                DELETE FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind} AND schedule_kind = {bind}
+                """,
+                (tid, kind),
+            )
             conn.commit()
             return bool(cursor.rowcount > 0)
 
