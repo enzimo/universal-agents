@@ -814,36 +814,85 @@ async def _start_heartbeat_run(
             named_agent_type=agent.named_agent_type, execution_digest=execution_digest(scheduled_message),
             agent_id=agent.id, claim_token=claim_token,
         )
-    await agent.task_manager.operations_runtime.run(
-        store.mark_item_run_started, item.heartbeat_item_id
-    )
-    worker_dispatched = await _dispatch_heartbeat_item_to_worker(
-        agent,
-        store=store,
-        item=item,
-        task=task,
-        internal_header=internal_header,
-        internal_meta=internal_meta,
-    )
-    if worker_dispatched is not None:
-        return worker_dispatched
-    if await _coalesce_scheduled_fire_if_active(
-        agent,
-        item.heartbeat_item_id,
-        schedule_id=scheduled_message.schedule_id,
-    ):
-        await agent.task_manager.operations_runtime.run(
-            store.mark_item_run_finished, item.heartbeat_item_id, success=False
+    if not item.target_agent_type:
+        # A crash-retry pass of the same launcher tick derives the exact same
+        # deterministic task_id. Return early before mutating item run state so an
+        # in-flight or already-archived first run is never marked failed or restarted.
+        existing_task = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
         )
-        return False
+        archived_task = (
+            None
+            if existing_task is not None
+            else await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_from_db, task.task_id
+            )
+        )
+        if existing_task is not None or archived_task is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s is already admitted or archived; skipping duplicate dispatch. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
+        if await _coalesce_scheduled_fire_if_active(
+            agent,
+            item.heartbeat_item_id,
+            schedule_id=scheduled_message.schedule_id,
+        ):
+            return False
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+    else:
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+        worker_dispatched = await _dispatch_heartbeat_item_to_worker(
+            agent,
+            store=store,
+            item=item,
+            task=task,
+            internal_header=internal_header,
+            internal_meta=internal_meta,
+        )
+        if worker_dispatched is not None:
+            return worker_dispatched
     # The item's run is signed before it starts (_signed_heartbeat_runs), so
     # its meta proves whom the task works for.
+    from storage.task_custody_repository import TaskCustodyFinished
+
     owner_person_id = await asyncio.to_thread(verified_meta_person_id, agent, internal_meta)
-    if not await agent.task_manager.operations_runtime.run(
-        agent.task_manager.add_task, task, internal_header, internal_meta,
-        owner_person_id=owner_person_id,
-        **({"schedule_admission": admission} if admission is not None else {}),
-    ):
+    try:
+        admitted = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.add_task, task, internal_header, internal_meta,
+            owner_person_id=owner_person_id,
+            **({"schedule_admission": admission} if admission is not None else {}),
+        )
+    except TaskCustodyFinished:
+        agent._logger.info(
+            "[%s] Heartbeat item %s occurrence %s was already archived concurrently; skipping duplicate dispatch. "
+            "event=heartbeat_occurrence_already_archived",
+            agent.id,
+            item.heartbeat_item_id,
+            task.task_id,
+        )
+        return True
+    if not admitted:
+        existing_after = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
+        )
+        if existing_after is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s was already admitted concurrently; keeping active run. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
         agent._logger.warning(
             "[%s] Could not admit heartbeat item %s as task %s; leaving it "
             "for retry on next tick.",

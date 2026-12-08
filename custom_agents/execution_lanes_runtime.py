@@ -40,7 +40,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.execution_lanes import MAX_PARALLEL_LANES, is_parallel_lane, lane_for_task, lanes_for_messages
+from custom_agents.execution_lanes import (
+    MAX_PARALLEL_LANES,
+    is_parallel_lane,
+    lane_for_task,
+    lanes_for_messages,
+    root_of_lane,
+)
 from custom_agents.pending_work_runtime import (
     retry_lane_after_failure,
     schedule_parallel_lanes,
@@ -215,6 +221,20 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         add(await lane_of(agent, root_task_id))
     for lane in await run(partial(queued_parallel_lanes, agent.task_manager)):
         add(lane)
+    # Within the fixed MAX_PARALLEL_LANES cap, give priority-steered parallel
+    # lanes first claim on any freed slot ahead of ordinary parallel lanes (C01).
+    steering_coord = getattr(agent, "_lead_steering_coordinator", None)
+    is_priority = getattr(steering_coord, "is_priority_requested", None)
+    if callable(is_priority) and len(lanes) > 1:
+        priority_lanes: list[str] = []
+        other_lanes: list[str] = []
+        for lane in lanes:
+            root_id = root_of_lane(lane)
+            if root_id and is_priority(root_id):
+                priority_lanes.append(lane)
+            else:
+                other_lanes.append(lane)
+        lanes = priority_lanes + other_lanes
     return lanes
 
 

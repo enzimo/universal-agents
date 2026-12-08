@@ -1802,6 +1802,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _active_task_works={},
         _running_turns={},
         _logger=logging.getLogger("test.c33"),
@@ -2067,6 +2068,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _running_turns={},
         _logger=logging.getLogger("test.c38"),
     )

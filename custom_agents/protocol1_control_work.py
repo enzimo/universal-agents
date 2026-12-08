@@ -2067,17 +2067,42 @@ class Protocol1ControlCoordinator:
                         decoded.task_id,
                     )
                     if archived is None or _archived_is_cancelled(archived):
-                        sent = await send_compensating_cancelled_result(
-                            agent,
-                            row=row,
-                            task_id=decoded.task_id,
-                            reason=reason,
-                            agent_id=self._agent_id,
-                            logger=self._logger,
+                        from custom_agents.task_terminalization_runtime import (
+                            _in_flight_failure_replies,
+                            failure_reply_in_flight,
+                            mark_requester_notified_best_effort,
                         )
-                        if sent:
-                            self.record_task_stopped(decoded.task_id, response_sent=True)
+
+                        if decoded.task_id in _in_flight_failure_replies(agent):
                             return "already_stopped"
+                        with failure_reply_in_flight(agent, decoded.task_id):
+                            sent = await send_compensating_cancelled_result(
+                                agent,
+                                row=row,
+                                task_id=decoded.task_id,
+                                reason=reason,
+                                agent_id=self._agent_id,
+                                logger=self._logger,
+                            )
+                            if sent:
+                                coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                if coordinator is not None:
+                                    coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
+                                current_info = await _run_tm_op(
+                                    agent.task_manager,
+                                    agent.task_manager.get_task_info,
+                                    decoded.task_id,
+                                )
+                                if current_info is not None:
+                                    await mark_requester_notified_best_effort(
+                                        agent,
+                                        agent.task_manager,
+                                        decoded.task_id,
+                                        finish_archive=True,
+                                        clear_awaiting_custody=True,
+                                    )
+                                self.record_task_stopped(decoded.task_id, response_sent=True)
+                                return "already_stopped"
                 self._logger.info(
                     "Ignored duplicate task.stop for task already stopped locally. "
                     "event=protocol1_task_stop_duplicate_task agent_id=%s task_id=%s stop_id=%s",
@@ -2096,14 +2121,33 @@ class Protocol1ControlCoordinator:
                 if is_terminal:
                     sent = False
                     if _task_obj_is_cancelled(task_info):
-                        sent = await send_compensating_cancelled_result(
-                            agent,
-                            row=row,
-                            task_id=decoded.task_id,
-                            reason=reason,
-                            agent_id=self._agent_id,
-                            logger=self._logger,
+                        from custom_agents.task_terminalization_runtime import (
+                            _in_flight_failure_replies,
+                            failure_reply_in_flight,
+                            mark_requester_notified_best_effort,
                         )
+
+                        if decoded.task_id not in _in_flight_failure_replies(agent):
+                            with failure_reply_in_flight(agent, decoded.task_id):
+                                sent = await send_compensating_cancelled_result(
+                                    agent,
+                                    row=row,
+                                    task_id=decoded.task_id,
+                                    reason=reason,
+                                    agent_id=self._agent_id,
+                                    logger=self._logger,
+                                )
+                                if sent:
+                                    coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                    if coordinator is not None:
+                                        coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
+                                    await mark_requester_notified_best_effort(
+                                        agent,
+                                        agent.task_manager,
+                                        decoded.task_id,
+                                        finish_archive=True,
+                                        clear_awaiting_custody=True,
+                                    )
                     self.record_task_stopped(decoded.task_id, response_sent=sent)
                     return "already_terminal"
 

@@ -31,18 +31,18 @@ runs, other chat apps — shares the main lane, one turn at a time, as before.
   number is fixed (owner, 2026-10-27): more turns at once reach model
   provider rate limits sooner.
 
-Overlapping changes are checked only where the stores check them:
+Overlapping changes are checked by the stores and change ledger:
 
-- The change ledger (``storage.change_ledger``) refuses the later of two of
-  a person's requests' changes to the same personal knowledge page, its only
-  user today. ``agent.request_conflict_checks: false`` turns this off.
-- Memory facts, schedules, heartbeat items and Objectives (their definition
-  and success criteria) refuse only a change made from an out-of-date read
-  (``changed_since_read``); a request that read the newest version can still
-  change what another request changed.
-- Shell, Python and file-tool writes (``file_write`` overwrites) and
-  everything else are not checked; the person who launched the parallel
-  thread accepted that.
+- The change ledger (``storage.change_ledger``) checks concurrent writes across
+  personal knowledge pages, memory facts, schedules, Objectives, heartbeat
+  items, and covered file-tool writes (``agent.request_conflict_checks: false``
+  turns rule (b) conflict checks off while keeping version checks on), and
+  change reviews route overlapping conflicts to the person's Inbox.
+- Shared-work claims and waits (``storage.coordination_repository``) protect
+  in-progress files, folders, and covered records with ``record_busy``.
+- Shell and Python writes are not checked by the change ledger. They only see
+  a claims pre-check that ``claims_seen=true`` skips, and the person who turns
+  on Run concurrently accepts that.
 
 The functions here read task state, so they run on the task manager's
 operations lane (``TaskManager.operations_runtime``).

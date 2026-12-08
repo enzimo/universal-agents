@@ -89,7 +89,10 @@ works on these at the same time as its other work, up to four at once; a
 further one shows as queued until one of them finishes. Other work, such as
 ordinary chats, New Chat, schedules set up anywhere else and other chat apps,
 still runs one model turn at a time, and the agent can work on another task
-while a task waits for a worker, your answer, or an access decision.
+while a task waits for a worker, your answer, or an access decision. When a
+concurrent request holds a live coordination claim on a shared record or folder,
+its row displays the active claim, and any other request waiting behind it shows
+**Waiting for another request** until the claim is released or expires.
 
 TeamArchitect appears first. Long descriptions, waiting reasons, and activity
 notes have compact previews; expand them to read the full available text.
@@ -190,7 +193,8 @@ If a memory changes while one of your requests is working (from another of
 your chats, a scheduled job, you in Settings or, for team memory, a team
 member), that request is first shown what changed. It may then still change
 the parts the other change left alone, such as the tags; a change to the same
-part, or deleting the memory, it leaves to you and says so in its reply
+part, or deleting the memory, pauses for your decision on a **Change Review**
+card in **Settings → Inbox**
 ([Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
 
 ### Knowledge base
@@ -369,19 +373,23 @@ another concurrent request wait, and a run can happen while you send a new
 request in the same thread. Runs of one schedule still never overlap: a run
 that comes due while the previous one is still working is skipped.
 Each thread keeps its own conversation history and summaries. Saved team facts
-and your preferences remain available across your threads. Use it only for work
-that does not change the same things as your other running requests:
-the agent does not coordinate them. If something changes a page of your
-personal knowledge or a memory fact while a request is working on it, that request is shown what
-changed before it saves, and leaves the choice to you when both changed the same
-part, unless an operator turned these checks off with `agent.request_conflict_checks`
-([Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
-Schedules, heartbeat items and Objectives refuse a change only
-when it was decided from an older version of the record, so one request can
-still change what another just changed. File tool writes replace the whole
-file at once, so the later of two writes wins whole, never mixed with the
-other. Commands the agent runs in its shell or
-Python, and files it writes with its file tools, are not checked. The switch
+and your preferences remain available across your threads. Use it only for work that does not intentionally edit the same records as your
+other running requests. When two concurrent requests change the same personal
+knowledge page, memory fact, schedule, Objective, heartbeat item, or workspace
+file (via file tools), the second request is shown what changed before saving,
+and overlapping edits to the same fields pause for your decision in
+**Settings → Inbox** (a **Change Review** card where you can choose **Keep
+current**, **Use this change**, or **Stop request**, unless an operator turned
+these checks off with `agent.request_conflict_checks`;
+[Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
+If the record changes again while the review is open, **Use this change** is
+refused safely; unanswered reviews expire after 2 days and are withdrawn
+automatically if you send a new message in the thread or stop the request.
+Structured stores (personal and team knowledge pages, memory facts, schedules,
+Objectives, and heartbeat items) also reject changes decided from an older
+version of the record and respect live claims.
+Commands the agent runs in its shell or Python are not checked by the change
+ledger and see only a live-claims check. The switch
 never moves when you send, and slash commands keep their usual behavior.
 If the new chat cannot be created, or its Run concurrently setting cannot be
 saved, your text and files stay in the composer.

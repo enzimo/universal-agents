@@ -409,6 +409,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             named_agent_type_queue_map={},
             _agent_id_by_name={},
             _stop_reasons_by_task_id={},
+            _stop_reply_owner_counts={},
             _pending_proactive_task_steering={},
             _conversation_store=None,
             _conversation_compactor=None,

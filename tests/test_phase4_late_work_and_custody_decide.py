@@ -1451,6 +1451,7 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
             _logger=logging.getLogger("test.lead_1"),
             _running_turns={},
             _stop_reasons_by_task_id={},
+            _stop_reply_owner_counts={},
             _processed_task_steering_ids=set(),
             _pending_proactive_task_steering={},
             _consumed_task_steering_ids={},

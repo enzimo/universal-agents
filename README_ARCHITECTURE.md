@@ -599,13 +599,26 @@ schedules created elsewhere, heartbeat runs, other chat apps, and every
 worker) shares the main lane, one turn at a time, as before.
 Why: by turning Run concurrently on the person says the thread's requests do
 not overlap their other work (owner, 2026-10-27). Overlapping changes are checked
-only where stores check them: the change ledger shows a request another
-writer's change to a personal knowledge page or a memory fact before letting
-it save, and refuses a change to the same fields
-(`agent.request_conflict_checks` turns this off); schedules, heartbeat items
-and Objectives refuse only a change decided from an older version
-(`changed_since_read`); shell,
-Python and file-tool writes are not checked. Each turn is self-contained: its
+across all six change-ledger record kinds: personal knowledge pages, pinned
+memory facts, schedules, Objectives, heartbeat items, and workspace files
+(`file_write` / `file_move`). Team knowledge pages stay outside the change
+ledger (governed by contribution review) while still enforcing optimistic
+version checks (`changed_since_read`) and live coordination claims (`record_busy`).
+Before letting a second request overwrite another
+writer's change, the change ledger shows what changed (`change_conflict`),
+escalates overlapping edits on the same fields to an Inbox change review card
+(`needs_person_decision` via `ask_about_change`, unless an operator turned these
+checks off with `agent.request_conflict_checks`), and checks live coordination
+claims (`shared_work` -> `record_busy`). All five structured stores also enforce
+optimistic version checks (`changed_since_read`, while files have no version
+check). Shell and Python commands are not checked by the change ledger and see
+only a coordination-claims pre-check (skipped when `claims_seen=true`). Steering
+turns for a `Run concurrently` thread run on that thread's own parallel lane
+(ordered first when one of the four `MAX_PARALLEL_LANES = 4` slots frees up),
+while steering for an ordinary thread stays serialized at the front of
+`MAIN_LANE`. Confirmed `task.stop` marks `requester_notified` only after its
+cancelled reply is sent (or immediately for internal no-reply stops), keeping
+unnotified cancellations eligible for startup/sweep recovery. Each turn is self-contained: its
 task, person's model, stop handle and Strands agent live in the task's work record
 (`custom_tools.runtime_context.TaskWork`), bound by the runner around the
 task's handling, and every tool, hook and post-turn step reads them from

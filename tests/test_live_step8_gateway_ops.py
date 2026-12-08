@@ -594,6 +594,7 @@ def _make_worker_stub(
         named_agent_type_queue_map={},
         _agent_id_by_name={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _pending_proactive_task_steering={},
         _pending_interrupt_responses={},
         _interrupted_turn_sessions={},
