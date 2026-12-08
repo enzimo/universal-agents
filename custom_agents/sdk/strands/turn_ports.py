@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Protocol
+from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
 from strands.agent.agent_result import AgentResult
 
@@ -385,6 +385,10 @@ async def _noop_wait_for_steering_hold(
     return "clear"
 
 
+async def _noop_refresh_shared_work_count(_meta: Any, _task_id: Optional[str] = None) -> Any:
+    return None
+
+
 class WaitForSteeringHoldBeforeCommitOperation(Protocol):
     async def __call__(
         self,
@@ -445,6 +449,9 @@ class TurnRuntimeEffects:
     )
     build_worker_intent_context: BuildTurnContextOperation = (
         _noop_async_optional_context
+    )
+    refresh_shared_work_count: Callable[[Any, Optional[str]], Awaitable[Any]] = (
+        _noop_refresh_shared_work_count
     )
 
 

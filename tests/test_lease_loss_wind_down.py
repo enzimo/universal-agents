@@ -116,6 +116,7 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
         deferred_inbox=inbox,
         _logger=logging.getLogger("test.wind_down"),
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _lease_loss_wind_down=None,
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),

@@ -431,7 +431,114 @@ function scheduleCard(schedule) {
 
 var scheduleActionTypeFilter = "all";
 
-function renderSchedules(schedules) {
+function controlScheduleKindDefault(action, scheduleKind, targetAgentType) {
+    setObjectivesStatus("Updating schedule kind default...", false);
+    return runtimeControlFetch(
+      "/api/web-chat/schedules/kind-defaults",
+      {
+        session_key: sharedState.runtimeControlsSessionKey,
+        action: action,
+        schedule_kind: scheduleKind,
+        target_agent_type: targetAgentType || null,
+      },
+      "The schedule kind default could not be updated. Refresh and try again."
+    ).then(function (result) {
+      setObjectivesStatus(result.message || "Schedule kind default updated.", !result.success);
+      sharedState.objectivesSnapshotSignature = "";
+      return loadObjectives();
+    }).catch(function (error) {
+      setObjectivesStatus(error.message || "The schedule kind default update failed.", true);
+    });
+  }
+
+function scheduleKindDefaultsCard(kindDefaults, availableAgentTypes) {
+    availableAgentTypes = Array.isArray(availableAgentTypes) ? availableAgentTypes : [];
+    var card = operations.uiElement("article", "objective-card schedule-kind-defaults-card");
+    var header = operations.uiElement("div", "objective-card-header");
+    header.appendChild(operations.uiElement("h2", "objective-card-title", "Schedule kind defaults"));
+    card.appendChild(header);
+    card.appendChild(operations.uiElement(
+      "p",
+      "objective-card-summary",
+      "Default worker or lead agent type chosen automatically when creating a new schedule of each kind. Changing a default grants no access and does not move existing schedules."
+    ));
+    if (!kindDefaults.length) {
+      card.appendChild(operations.uiElement(
+        "p",
+        "permission-empty-state",
+        "No schedule kind defaults are saved yet."
+      ));
+    } else {
+      var list = operations.uiElement("div", "schedule-kind-defaults-list");
+      kindDefaults.forEach(function (entry) {
+        var row = operations.uiElement("div", "schedule-kind-default-row");
+        var meta = entry.schedule_kind + " → " + entry.target_agent_type;
+        if (entry.set_by) meta += " · set by " + entry.set_by;
+        if (entry.set_at_utc) meta += " · " + operations.formatShortLocalTimestamp(entry.set_at_utc);
+        row.appendChild(operations.uiElement("span", "schedule-kind-default-label", meta));
+        var removeBtn = runtimeActionButton(
+          "Remove",
+          "remove_kind_default",
+          function () { return controlScheduleKindDefault("remove", entry.schedule_kind, null); },
+          true
+        );
+        row.appendChild(removeBtn);
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+    }
+    var form = document.createElement("form");
+    form.className = "schedule-kind-default-form";
+    var kindInput = document.createElement("input");
+    kindInput.type = "text";
+    kindInput.className = "schedule-kind-input";
+    kindInput.placeholder = "Schedule kind (e.g. news brief)";
+    kindInput.setAttribute("aria-label", "Schedule kind");
+    var typeInput;
+    if (availableAgentTypes.length) {
+      typeInput = document.createElement("select");
+      typeInput.className = "schedule-kind-agent-type-input";
+      typeInput.setAttribute("aria-label", "Default agent type");
+      var placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select agent type";
+      typeInput.appendChild(placeholder);
+      availableAgentTypes.forEach(function (agentType) {
+        var opt = document.createElement("option");
+        opt.value = String(agentType);
+        opt.textContent = String(agentType);
+        typeInput.appendChild(opt);
+      });
+    } else {
+      typeInput = document.createElement("input");
+      typeInput.type = "text";
+      typeInput.className = "schedule-kind-agent-type-input";
+      typeInput.placeholder = "Default agent type";
+      typeInput.setAttribute("aria-label", "Default agent type");
+    }
+    var saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "button primary";
+    saveBtn.textContent = "Save default";
+    form.append(kindInput, typeInput, saveBtn);
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var kindVal = String(kindInput.value || "").trim();
+      var typeVal = String(typeInput.value || "").trim();
+      if (!kindVal || !typeVal) {
+        setObjectivesStatus("Enter both a schedule kind and a default agent type.", true);
+        return;
+      }
+      controlScheduleKindDefault("set", kindVal, typeVal);
+    });
+    card.appendChild(form);
+    return card;
+  }
+
+function renderSchedules(schedules, kindDefaults, canManageKindDefaults, availableAgentTypes) {
+    kindDefaults = Array.isArray(kindDefaults) ? kindDefaults : [];
+    canManageKindDefaults = Boolean(canManageKindDefaults);
+    availableAgentTypes = Array.isArray(availableAgentTypes) ? availableAgentTypes : [];
     schedules = schedules.slice().sort(function (left, right) {
       var leftTime = Date.parse(left.next_fire_at);
       var rightTime = Date.parse(right.next_fire_at);
@@ -439,7 +546,7 @@ function renderSchedules(schedules) {
       rightTime = Number.isFinite(rightTime) ? rightTime : Infinity;
       return leftTime - rightTime || String(left.schedule_id || "").localeCompare(String(right.schedule_id || ""));
     });
-    var signature = scheduleActionTypeFilter + ":" + JSON.stringify(schedules);
+    var signature = scheduleActionTypeFilter + ":" + JSON.stringify([schedules, kindDefaults, canManageKindDefaults, availableAgentTypes]);
     if (signature === sharedState.objectivesSnapshotSignature && sharedState.objectivesContent.childNodes.length) {
       return;
     }
@@ -461,7 +568,7 @@ function renderSchedules(schedules) {
         btn.addEventListener("click", function () {
           scheduleActionTypeFilter = pair[0];
           sharedState.objectivesSnapshotSignature = "";
-          renderSchedules(schedules);
+          renderSchedules(schedules, kindDefaults, canManageKindDefaults, availableAgentTypes);
         });
         filterBar.appendChild(btn);
       });
@@ -484,6 +591,9 @@ function renderSchedules(schedules) {
       visible.forEach(function (schedule) {
         fragment.appendChild(scheduleCard(schedule));
       });
+    }
+    if (canManageKindDefaults) {
+      fragment.appendChild(scheduleKindDefaultsCard(kindDefaults, availableAgentTypes));
     }
     sharedState.objectivesContent.replaceChildren(fragment);
   }
@@ -662,7 +772,12 @@ function loadObjectives() {
         return;
       }
       if (requestedView === "schedules") {
-        renderSchedules(Array.isArray(payload.schedules) ? payload.schedules : []);
+        renderSchedules(
+          Array.isArray(payload.schedules) ? payload.schedules : [],
+          Array.isArray(payload.kind_defaults) ? payload.kind_defaults : [],
+          Boolean(payload.can_manage_kind_defaults),
+          Array.isArray(payload.available_agent_types) ? payload.available_agent_types : []
+        );
       } else if (requestedView === "mcp") {
         renderMcp(payload);
       } else {

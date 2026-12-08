@@ -22,6 +22,7 @@ from custom_agents.task_human_interaction_blockers import (
     blocker_change_review_request_id,
     blocker_request_ids,
     clear_human_interaction_blocker,
+    is_shared_work_wait_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
     should_clear_answered_blocker,
@@ -545,35 +546,74 @@ def clear_answered_blocker_with_resume_note(
     ):
         return False, None
     assert blocker is not None
-    if not is_timed_wait_blocker(blocker):
+    is_shared_work = is_shared_work_wait_blocker(blocker)
+    if not is_timed_wait_blocker(blocker) and not is_shared_work:
         return clear_human_interaction_blocker(manager, task_id), None
 
     task_info = manager.get_task_info(task_id)
     moment = (now or timed_waits_rules.utc_now()).astimezone(timezone.utc)
     now_iso = moment.isoformat()
-    note = timed_waits_rules.resume_note(blocker, now=moment)
-    raw_minutes = blocker.get("minutes")
-    fallback_minutes = raw_minutes if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) else 0
-    elapsed = timed_waits_rules.waited_minutes(blocker.get("requested_at"), moment, fallback_minutes)
+    if is_shared_work:
+        from custom_agents.shared_work_runtime import (
+            SHARED_WORK_WAIT_ENDED_EVENT,
+            format_wait_ended_resume_note,
+            is_claim_already_expired,
+        )
+
+        answer_map: Mapping[str, Any] = {}
+        for _iid, resp in answers:
+            if isinstance(resp, Mapping) and resp.get("wait_id") == blocker.get("wait_id"):
+                answer_map = resp
+                break
+        ended_raw = answer_map.get("ended")
+        ended: Mapping[str, Any] = ended_raw if isinstance(ended_raw, Mapping) else {"why": "ended_early"}
+        why = str(ended.get("why") or "ended_early")
+        claim_obj = ended.get("claim") if isinstance(ended.get("claim"), Mapping) else None
+        claim_id = str(claim_obj.get("claim_id") or "") if claim_obj is not None else ""
+        fallback = bool(answer_map.get("fallback"))
+        expired = bool(answer_map.get("claim_already_expired")) or is_claim_already_expired(ended, now=moment)
+        note = format_wait_ended_resume_note(blocker, ended, now=moment, fallback=fallback)
+        history_text = f"Shared-work wait {blocker.get('wait_id')} ended ({why}); resuming paused turn."
+        history_details: Dict[str, Any] = {
+            "event": SHARED_WORK_WAIT_ENDED_EVENT,
+            "wait_id": blocker.get("wait_id"),
+            "interrupt_id": blocker.get("interrupt_id"),
+            "call_id": blocker.get("call_id"),
+            "on": dict(blocker["on"]) if isinstance(blocker.get("on"), Mapping) else None,
+            "why": why,
+            "claim_id": claim_id or None,
+            "claim_ends_at": str(claim_obj.get("ends_at") or "") or None if claim_obj is not None else None,
+            "claim_already_expired": expired,
+            "fallback": fallback,
+            "resumed_at": now_iso,
+            "how": "live_turn",
+        }
+    else:
+        note = timed_waits_rules.resume_note(blocker, now=moment)
+        raw_minutes = blocker.get("minutes")
+        fallback_minutes = raw_minutes if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool) else 0
+        elapsed = timed_waits_rules.waited_minutes(blocker.get("requested_at"), moment, fallback_minutes)
+        history_text = f"Timed wait ended after {elapsed} minutes; resuming paused turn."
+        history_details = {
+            "event": timed_waits_rules.TIMED_WAIT_ENDED_EVENT,
+            "interrupt_id": blocker.get("interrupt_id"),
+            "call_id": blocker.get("call_id"),
+            "tool": blocker.get("tool"),
+            "tool_use_id": blocker.get("tool_use_id"),
+            "minutes": blocker.get("minutes"),
+            "waited_minutes": elapsed,
+            "resumed_at": now_iso,
+            "how": "live_turn",
+        }
     ended_entry = (
         build_task_history_entry(
             manager,
             task_id,
-            f"Timed wait ended after {elapsed} minutes; resuming paused turn.",
+            history_text,
             entry_type=TaskHistoryType.QUERY_EVENT,
             importance=TaskHistoryImportance.HIGH,
             timestamp=now_iso,
-            details={
-                "event": timed_waits_rules.TIMED_WAIT_ENDED_EVENT,
-                "interrupt_id": blocker.get("interrupt_id"),
-                "call_id": blocker.get("call_id"),
-                "tool": blocker.get("tool"),
-                "tool_use_id": blocker.get("tool_use_id"),
-                "minutes": blocker.get("minutes"),
-                "waited_minutes": elapsed,
-                "resumed_at": now_iso,
-                "how": "live_turn",
-            },
+            details=history_details,
         )
         if task_info is not None
         else None

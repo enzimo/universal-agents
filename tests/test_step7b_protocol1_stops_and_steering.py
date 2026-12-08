@@ -309,6 +309,7 @@ def _make_agent(
         _protocol1_work_bridge=bridge,
         _running_turns={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _processed_task_steering_ids=set(),
         _pending_proactive_task_steering={},
         _consumed_task_steering_ids={},

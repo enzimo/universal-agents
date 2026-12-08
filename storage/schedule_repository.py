@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator, List, Literal, Mapping, NamedTuple, 
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .change_ledger import ChangeRefused, check_change, ensure_ledger_tables, record_change, save_review
+from .coordination_repository import on_record_removed
 from .schedule_changes import ScheduleWriter, planned_schedule_write
 
 from .config import StorageSettings
@@ -131,6 +132,47 @@ RowDecision = Callable[[Optional[dict[str, Any]]], RowWrite]
 UNFINISHED_RUNS = "has_unfinished_runs"
 
 
+SCHEDULE_KIND_DEFAULTS_TABLE = "schedule_kind_defaults"
+SCHEDULE_KIND_MAX_CHARS = 120
+
+
+def normalize_schedule_kind(value: str) -> str:
+    """Canonical key for a schedule kind (collapsed whitespace, lowercase, max 120 chars)."""
+
+    cleaned = " ".join(str(value or "").split()).strip().lower()
+    if len(cleaned) > SCHEDULE_KIND_MAX_CHARS:
+        raise ValueError(f"schedule_kind must be at most {SCHEDULE_KIND_MAX_CHARS} characters.")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ScheduleKindDefaultRecord:
+    """Team-wide default worker/agent type for one free-text schedule kind (Phase S, §10)."""
+
+    team_id: str
+    schedule_kind: str
+    target_agent_type: str
+    set_by: str
+    set_at_utc: str
+
+
+def ensure_kind_defaults_schema(conn: Any) -> None:
+    """Create the ``schedule_kind_defaults`` table in place on SQLite and PostgreSQL."""
+
+    conn.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {SCHEDULE_KIND_DEFAULTS_TABLE} (
+            team_id TEXT NOT NULL,
+            schedule_kind TEXT NOT NULL,
+            target_agent_type TEXT NOT NULL,
+            set_by TEXT NOT NULL,
+            set_at_utc TEXT NOT NULL,
+            PRIMARY KEY (team_id, schedule_kind)
+        )
+        """
+    )
+
+
 class RemovedSchedule(NamedTuple):
     """A schedule ``prune_expired`` removed, and why (its owner's log line differs)."""
 
@@ -226,6 +268,24 @@ class ScheduleRepository(Protocol):
     def prune_expired(self, *, now: datetime) -> list[RemovedSchedule]: ...
 
     def get_next_wake_time(self, *, parallel_thread: Optional[bool] = None) -> Optional[str]: ...
+
+    def list_schedule_kind_defaults(self, team_id: str) -> List[ScheduleKindDefaultRecord]: ...
+
+    def get_schedule_kind_default(
+        self, team_id: str, schedule_kind: str
+    ) -> Optional[ScheduleKindDefaultRecord]: ...
+
+    def set_schedule_kind_default(
+        self,
+        *,
+        team_id: str,
+        schedule_kind: str,
+        target_agent_type: str,
+        set_by: str,
+        set_at_utc: Optional[str] = None,
+    ) -> ScheduleKindDefaultRecord: ...
+
+    def remove_schedule_kind_default(self, team_id: str, schedule_kind: str) -> bool: ...
 
     def count_enabled(self) -> int: ...
 
@@ -372,6 +432,7 @@ class _RelationalScheduleRepository:
                 # People's schedule commands from the team services store their outcomes with the change.
                 ensure_outcome_table(conn)
                 ensure_ledger_tables(conn, self._dialect)
+                ensure_kind_defaults_schema(conn)
                 conn.commit()
             self._logger.info(f"{backend_name} schedule repository initialized at {storage_target}")
         except Exception as exc:
@@ -466,6 +527,19 @@ class _RelationalScheduleRepository:
                         skip_conflict=skip_conflict,
                     )
                 self._apply_write(conn, schedule_id, write, existed=row is not None)
+                if write.delete and row is not None:
+                    del_team = (
+                        (change_writer.team_id if change_writer is not None and change_writer.team_id else "")
+                        or str(row.get("claim_team_id") or "")
+                    )
+                    on_record_removed(
+                        conn,
+                        self._dialect,
+                        team_id=del_team,
+                        resource_key=f"record:schedule:{schedule_id}",
+                        person_scope="",
+                        now=ledger_now or datetime.now(timezone.utc),
+                    )
                 if (
                     change_writer is not None
                     and change_writer.team_id
@@ -871,6 +945,125 @@ class _RelationalScheduleRepository:
                    {vouched_clause}
                 """,
                 tuple(params),
+            )
+            conn.commit()
+            return bool(cursor.rowcount > 0)
+
+    def list_schedule_kind_defaults(self, team_id: str) -> List[ScheduleKindDefaultRecord]:
+        tid = str(team_id or "").strip()
+        if not tid:
+            return []
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
+                  FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind}
+                 ORDER BY schedule_kind ASC
+                """,
+                (tid,),
+            ).fetchall()
+        return [
+            ScheduleKindDefaultRecord(
+                team_id=str(row[0]),
+                schedule_kind=str(row[1]),
+                target_agent_type=str(row[2]),
+                set_by=str(row[3]),
+                set_at_utc=str(row[4]),
+            )
+            for row in rows
+        ]
+
+    def get_schedule_kind_default(
+        self, team_id: str, schedule_kind: str
+    ) -> Optional[ScheduleKindDefaultRecord]:
+        tid = str(team_id or "").strip()
+        kind = normalize_schedule_kind(schedule_kind)
+        if not tid or not kind:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT team_id, schedule_kind, target_agent_type, set_by, set_at_utc
+                  FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind} AND schedule_kind = {bind}
+                """,
+                (tid, kind),
+            ).fetchone()
+        if row is None:
+            return None
+        return ScheduleKindDefaultRecord(
+            team_id=str(row[0]),
+            schedule_kind=str(row[1]),
+            target_agent_type=str(row[2]),
+            set_by=str(row[3]),
+            set_at_utc=str(row[4]),
+        )
+
+    def set_schedule_kind_default(
+        self,
+        *,
+        team_id: str,
+        schedule_kind: str,
+        target_agent_type: str,
+        set_by: str,
+        set_at_utc: Optional[str] = None,
+    ) -> ScheduleKindDefaultRecord:
+        tid = str(team_id or "").strip()
+        kind = normalize_schedule_kind(schedule_kind)
+        agent_type = str(target_agent_type or "").strip()
+        actor = str(set_by or "").strip()
+        if not tid:
+            raise ValueError("team_id is required.")
+        if not kind:
+            raise ValueError("schedule_kind is required.")
+        if not agent_type:
+            raise ValueError("target_agent_type is required.")
+        if not actor:
+            raise ValueError("set_by is required.")
+        timestamp = (
+            str(set_at_utc).strip()
+            if set_at_utc and str(set_at_utc).strip()
+            else datetime.now(timezone.utc).isoformat()
+        )
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO {SCHEDULE_KIND_DEFAULTS_TABLE} (
+                    team_id, schedule_kind, target_agent_type, set_by, set_at_utc
+                ) VALUES ({bind}, {bind}, {bind}, {bind}, {bind})
+                ON CONFLICT (team_id, schedule_kind) DO UPDATE SET
+                    target_agent_type = excluded.target_agent_type,
+                    set_by = excluded.set_by,
+                    set_at_utc = excluded.set_at_utc
+                """,
+                (tid, kind, agent_type, actor, timestamp),
+            )
+            conn.commit()
+        return ScheduleKindDefaultRecord(
+            team_id=tid,
+            schedule_kind=kind,
+            target_agent_type=agent_type,
+            set_by=actor,
+            set_at_utc=timestamp,
+        )
+
+    def remove_schedule_kind_default(self, team_id: str, schedule_kind: str) -> bool:
+        tid = str(team_id or "").strip()
+        kind = normalize_schedule_kind(schedule_kind)
+        if not tid or not kind:
+            return False
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                DELETE FROM {SCHEDULE_KIND_DEFAULTS_TABLE}
+                 WHERE team_id = {bind} AND schedule_kind = {bind}
+                """,
+                (tid, kind),
             )
             conn.commit()
             return bool(cursor.rowcount > 0)

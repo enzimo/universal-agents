@@ -111,6 +111,10 @@ from custom_tools.tool_stop import ToolStop
 from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from custom_agents.shared_work_text import (
+    SHARED_WORK_WAIT_KIND,
+    SHARED_WORK_WAIT_RESPONSE_KIND,
+)
 from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_agents.task_human_interaction_blockers import (
@@ -749,6 +753,14 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
             steering.steering_id,
             pending.steering_id,
         )
+    elif any(resp.get("kind") == SHARED_WORK_WAIT_RESPONSE_KIND for resp in responses):
+        agent._logger.warning(
+            "An answer replaced a held shared-work wait answer before the paused turn took it. "
+            "event=shared_work_wait_answer_replaced task_id=%s steering_id=%s replaced_steering_id=%s",
+            task_id,
+            steering.steering_id,
+            pending.steering_id,
+        )
 
 
 def _format_interrupt_responses(steering: TaskSteering) -> str:
@@ -777,6 +789,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
 def _build_interrupt_response_blocks(
     session: StrandsInterruptedTurnSession,
     steering: TaskSteering,
+    *,
+    shared_work_note: str = "",
 ) -> List[Dict[str, Any]]:
     response_records = list(steering.interrupt_responses or [])
     if not response_records and steering.guidance_text:
@@ -798,6 +812,10 @@ def _build_interrupt_response_blocks(
         response = record.get("response", steering.guidance_text or "")
         if isinstance(response, str):
             response = _interrupt_reply_text(response, steering)
+            if shared_work_note and index == 0:
+                response = f"{response}\n\n{shared_work_note}" if response else shared_work_note
+        elif isinstance(response, dict) and shared_work_note and index == 0:
+            response = {**response, "shared_work_context": shared_work_note}
         payload: Dict[str, Any] = {"response": response}
         if interrupt_id:
             payload["interruptId"] = interrupt_id
@@ -832,12 +850,17 @@ async def _answer_not_taken(agent: Any, task_id: str, steering: TaskSteering, *,
     their handling here.
     """
 
+    from custom_agents.shared_work_runtime import (
+        resume_without_paused_turn as resume_shared_work_wait_without_paused_turn,
+    )
     from custom_agents.timed_wait_runtime import resume_without_paused_turn as resume_timed_wait_without_paused_turn
     from custom_agents.tool_setup_run_runtime import resume_without_paused_turn
 
     if await resume_without_paused_turn(agent, task_id, steering, why=why):
         return
-    await resume_timed_wait_without_paused_turn(agent, task_id, steering, why=why)
+    if await resume_timed_wait_without_paused_turn(agent, task_id, steering, why=why):
+        return
+    await resume_shared_work_wait_without_paused_turn(agent, task_id, steering, why=why)
 
 
 async def resume_interrupted_task_turn(agent: Any, task_id: str) -> Optional[Any]:
@@ -870,7 +893,14 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         )
         return None
 
-    response_blocks = _build_interrupt_response_blocks(session, steering)
+    from custom_agents.shared_work_context import build_shared_work_context_for_agent_async
+
+    sw_ctx = await build_shared_work_context_for_agent_async(agent, session.msg_meta, task_id=task_id)
+    response_blocks = _build_interrupt_response_blocks(
+        session,
+        steering,
+        shared_work_note=sw_ctx.text,
+    )
     if not response_blocks:
         session.resuming = False
         await agent.task_manager.operations_runtime.run(
@@ -929,6 +959,8 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
                 ProgressState.IN_PROGRESS,
                 datetime.now(timezone.utc).isoformat(),
             )
+            if sw_ctx.commit is not None:
+                sw_ctx.commit()
             return await _run_resumed_turn(agent, session, steering, task_info, response_blocks, tool_stop)
         except Exception as exc:
             # The task holds the execution slot (IN_PROGRESS above). Unhandled, it
@@ -1133,6 +1165,7 @@ _LOCAL_WAIT_KINDS = frozenset(
         CHANGE_REVIEW_INTERRUPT_KIND,
         TOOL_SETUP_RUN_KIND,
         TIMED_WAIT_KIND,
+        SHARED_WORK_WAIT_KIND,
     }
 )
 
@@ -1166,6 +1199,10 @@ def _is_setup_run(record: TaskSteeringInterruptRecord) -> bool:
 
 def _is_timed_wait(record: TaskSteeringInterruptRecord) -> bool:
     return isinstance(record.reason, dict) and record.reason.get("kind") == TIMED_WAIT_KIND
+
+
+def _is_shared_work_wait(record: TaskSteeringInterruptRecord) -> bool:
+    return isinstance(record.reason, dict) and record.reason.get("kind") == SHARED_WORK_WAIT_KIND
 
 
 async def send_interrupt_request_for_result(
@@ -1216,6 +1253,7 @@ async def send_interrupt_request_for_result(
     change_review_interrupts = [record for record in interrupt_records if _is_change_review(record)]
     setup_runs = [record for record in interrupt_records if _is_setup_run(record)]
     timed_waits = [record for record in interrupt_records if _is_timed_wait(record)]
+    shared_work_waits = [record for record in interrupt_records if _is_shared_work_wait(record)]
     upstream_interrupts = [record for record in interrupt_records if not _is_local_wait(record)]
     if upstream_interrupts:
         strands.replace_before_next_turn = True
@@ -1327,6 +1365,21 @@ async def send_interrupt_request_for_result(
                     deferred_by=deferred_by,
                 )
             )
+    staged_shared_work_wait_ids: list[str] = []
+    if shared_work_waits:
+        from custom_agents.shared_work_runtime import stage_shared_work_wait
+
+        for sw_wait in shared_work_waits:
+            assert isinstance(sw_wait.reason, dict)
+            staged_shared_work_wait_ids.append(
+                await stage_shared_work_wait(
+                    agent,
+                    task_id=task.task_id,
+                    interrupt_id=sw_wait.interrupt_id,
+                    reason=sw_wait.reason,
+                    msg_meta=msg_meta,
+                )
+            )
     # Already set when the call paused (strands_parts.mark_paused), and kept by
     # a resumed turn's parts since their first pause; the session holds them now.
     strands.replace_before_next_turn = True
@@ -1379,6 +1432,11 @@ async def send_interrupt_request_for_result(
 
         for decision in timed_wait_decisions:
             await finish_timed_wait(agent, decision)
+    if staged_shared_work_wait_ids:
+        from custom_agents.shared_work_runtime import finish_shared_work_wait
+
+        for sw_wait_id in staged_shared_work_wait_ids:
+            await finish_shared_work_wait(agent, sw_wait_id, task_id=task.task_id)
     return steering
 
 

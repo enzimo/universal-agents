@@ -48,7 +48,11 @@ from custom_tools.providers.runtime_control import PROVIDER as RUNTIME_CONTROL_P
 from custom_tools.providers.runtime_settings import PROVIDER as RUNTIME_SETTINGS_PROVIDER
 from custom_tools.providers.runtime_settings import MODEL_LOOKUP_PROVIDER, RUNTIME_STATUS_PROVIDER
 from custom_tools.providers.schedules import PROVIDER as SCHEDULES_PROVIDER
-from custom_tools.providers.schedules import SCHEDULE_RUNS_PROVIDER
+from custom_tools.providers.schedules import (
+    SCHEDULE_KIND_DEFAULTS_PROVIDER,
+    SCHEDULE_RUNS_PROVIDER,
+)
+from custom_tools.providers.shared_work import PROVIDER as SHARED_WORK_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
 from custom_tools.providers.steering import PROVIDER as STEERING_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
@@ -130,7 +134,9 @@ TOOL_PROVIDERS = (
     RUNTIME_STATUS_PROVIDER,
     MODEL_LOOKUP_PROVIDER,
     SCHEDULES_PROVIDER,
+    SCHEDULE_KIND_DEFAULTS_PROVIDER,
     SCHEDULE_RUNS_PROVIDER,
+    SHARED_WORK_PROVIDER,
     SOLUTION_VARIATIONS_PROVIDER,
     STEERING_PROVIDER,
     CUSTODY_PROVIDER,

@@ -72,7 +72,13 @@ from storage.change_ledger import ChangeRefused
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored
 from storage.schedule_changes import ScheduleWriter
-from storage.schedule_repository import UNFINISHED_RUNS, RowWrite, create_schedule_repository
+from storage.schedule_repository import (
+    UNFINISHED_RUNS,
+    RowWrite,
+    ScheduleKindDefaultRecord,
+    create_schedule_repository,
+    normalize_schedule_kind,
+)
 
 if TYPE_CHECKING:
     from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
@@ -2402,3 +2408,33 @@ class ScheduleStore:
             refusal_reason=refusal_reason if permit is None else None,
             require_owner_vouched=require_owner_vouched,
         )
+
+    # -- Phase S: schedule kind defaults (§10) -------------------------------------------
+
+    def list_kind_defaults(self, team_id: str) -> List[ScheduleKindDefaultRecord]:
+        return self._repository.list_schedule_kind_defaults(team_id)
+
+    def get_kind_default(
+        self, team_id: str, schedule_kind: str
+    ) -> Optional[ScheduleKindDefaultRecord]:
+        return self._repository.get_schedule_kind_default(team_id, schedule_kind)
+
+    def set_kind_default(
+        self,
+        *,
+        team_id: str,
+        schedule_kind: str,
+        target_agent_type: str,
+        set_by: str,
+        set_at_utc: Optional[str] = None,
+    ) -> ScheduleKindDefaultRecord:
+        return self._repository.set_schedule_kind_default(
+            team_id=team_id,
+            schedule_kind=normalize_schedule_kind(schedule_kind),
+            target_agent_type=target_agent_type,
+            set_by=set_by,
+            set_at_utc=set_at_utc,
+        )
+
+    def remove_kind_default(self, team_id: str, schedule_kind: str) -> bool:
+        return self._repository.remove_schedule_kind_default(team_id, schedule_kind)

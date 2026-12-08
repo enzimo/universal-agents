@@ -39,8 +39,10 @@ import {
   THREAD_PLACEMENT_ACTION,
   createSectionCollapse,
   defaultThread,
+  formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
+  formatWaitingForAnotherRequest,
   groupThreadSections,
   messageSnippet,
   plainSnippet,
@@ -943,6 +945,9 @@ function threadFromSeed(seed) {
       // turn until the server's trail changes (plan review C10).
       trail: seed.trail || null,
       working: [],
+      waitingFor: seed.waitingFor || seed.waiting_for || null,
+      claims: Array.isArray(seed.claims) ? seed.claims : [],
+      claimsTotal: Number(seed.claimsTotal || seed.claims_total || 0),
       trailAtSend: null,
       // A clear_woke for its Woke mark was sent and the list has not caught up.
       restoreRequested: false,
@@ -1048,6 +1053,28 @@ function workingKey(working) {
     }));
   }
 
+function coordinationKey(waitingFor, claims, claimsTotal) {
+    return JSON.stringify([waitingFor || null, Array.isArray(claims) ? claims : [], Number(claimsTotal || 0)]);
+  }
+
+function renderActiveThreadCoordinationStatus() {
+    var banner = document.getElementById("thread-coordination-status");
+    if (!banner) return;
+    var thread = activeThread();
+    if (!thread) {
+      banner.textContent = "";
+      banner.hidden = true;
+      return;
+    }
+    var parts = [];
+    var waiting = formatWaitingForAnotherRequest(thread.waitingFor);
+    if (waiting) parts.push(waiting.text);
+    var claims = formatLiveClaims(thread.claims, thread.claimsTotal);
+    if (claims) parts.push(claims.description);
+    banner.textContent = parts.join(" · ");
+    banner.hidden = !parts.length;
+  }
+
 // Live thread-list state rides on every event page because renames, archives,
 // threads started elsewhere and running tasks write no transcript row.
 function applyThreadStates(payload) {
@@ -1059,6 +1086,9 @@ function applyThreadStates(payload) {
     var workingSessions = new Map((Array.isArray(payload.working) ? payload.working : []).map(function (item) {
       return [item.session_key, Array.isArray(item.agents) ? item.agents : []];
     }));
+    var coordinationSessions = new Map((Array.isArray(payload.coordination) ? payload.coordination : []).map(function (item) {
+      return [item.session_key, item];
+    }));
     var busyChanged = false;
     var openChanged = false;
     sharedState.threads.forEach(function (thread) {
@@ -1066,6 +1096,16 @@ function applyThreadStates(payload) {
       var working = workingSessions.get(thread.sessionKey) || [];
       if (workingKey(thread.working) !== workingKey(working)) {
         thread.working = working;
+        busyChanged = true;
+      }
+      var coord = coordinationSessions.get(thread.sessionKey) || null;
+      var nextWaitingFor = coord ? (coord.waiting_for || null) : null;
+      var nextClaims = coord && Array.isArray(coord.claims) ? coord.claims : [];
+      var nextClaimsTotal = coord ? Number(coord.claims_total || nextClaims.length || 0) : 0;
+      if (coordinationKey(thread.waitingFor, thread.claims, thread.claimsTotal) !== coordinationKey(nextWaitingFor, nextClaims, nextClaimsTotal)) {
+        thread.waitingFor = nextWaitingFor;
+        thread.claims = nextClaims;
+        thread.claimsTotal = nextClaimsTotal;
         busyChanged = true;
       }
       var isBusy = busySessions.has(thread.sessionKey);
@@ -1079,7 +1119,10 @@ function applyThreadStates(payload) {
         openChanged = true;
       }
     });
-    if (busyChanged || openChanged) renderParallelSwitch();
+    if (busyChanged || openChanged) {
+      renderParallelSwitch();
+      renderActiveThreadCoordinationStatus();
+    }
     // Redrawing the list replaces an open rename field; wait until it closes.
     // The revision stays stale, so the next page still reloads the list.
     if (sharedState.editingThreadId) {
@@ -1875,6 +1918,7 @@ function renderThreads() {
     }
     // The preview stays beside the same thread's row, or closes when it is gone.
     shellState.threadPreview.refresh();
+    renderActiveThreadCoordinationStatus();
     if (unreadStateChanged) {
       saveThreads();
     }
@@ -1937,8 +1981,11 @@ function threadRow(thread) {
     // now (lead ruling on review C22), else its latest message.
     var trail = threadTrailView(thread);
     var detail = threadDetail(thread, sharedState.assistantName);
-    if ((!detail || detail.kind !== "waiting") && trail.workingNames.length) {
-      detail = { kind: "working", text: workingLine(trail), description: workingLabel(trail) };
+    if ((!detail || (detail.kind !== "waiting" && detail.kind !== "waiting_request")) && trail.workingNames.length) {
+      var claimsSummary = formatLiveClaims(thread.claims, thread.claimsTotal);
+      var workText = workingLine(trail) + (claimsSummary ? " · " + claimsSummary.text : "");
+      var workDesc = workingLabel(trail) + (claimsSummary ? " · " + claimsSummary.description : "");
+      detail = { kind: "working", text: workText, description: workDesc };
     }
     if (detail || trail.triangles.length) {
       var detailLine = uiElement("span", "thread-line thread-detail" + (detail ? " is-" + detail.kind : ""));
@@ -2280,6 +2327,9 @@ function applyServerThreadRow(thread, session) {
     thread.snoozedUntil = String(session.snoozed_until || "");
     thread.trail = session.trail || null;
     thread.working = Array.isArray(session.working) ? session.working : [];
+    thread.waitingFor = session.waiting_for || null;
+    thread.claims = Array.isArray(session.claims) ? session.claims : [];
+    thread.claimsTotal = Number(session.claims_total || thread.claims.length || 0);
     if (thread.listState !== LIST_STATE.WOKE) {
       thread.restoreRequested = false;
     }

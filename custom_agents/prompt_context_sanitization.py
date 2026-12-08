@@ -211,6 +211,16 @@ def render_incoming_message_summary(
             lines.append(f"- Error count: {len(content.errors)}")
         if content.execution_history:
             lines.append(f"- Execution history entries: {len(content.execution_history)}")
+        from custom_agents.shared_work_context import (
+            extract_coordination_events_from_task,
+            render_coordination_events_line,
+        )
+
+        coordination_events = extract_coordination_events_from_task(content)
+        if coordination_events:
+            coord_line = render_coordination_events_line(coordination_events)
+            if coord_line:
+                lines.append(f"- Coordination: {sanitize_single_line_metadata(coord_line, max_chars=400)}")
         attachments = list(getattr(content, "attachments", None) or [])
         if attachments:
             lines.append(f"- Attachments: {len(attachments)}")

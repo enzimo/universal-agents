@@ -185,6 +185,44 @@
       "type": "object"
     },
     "JsonValue": {},
+    "ScheduleKindDefaultV1": {
+      "additionalProperties": false,
+      "description": "A team's default worker/agent type for one free-text schedule kind (Phase S).",
+      "properties": {
+        "schedule_kind": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Schedule Kind",
+          "type": "string"
+        },
+        "set_at_utc": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Set At Utc",
+          "type": "string"
+        },
+        "set_by": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Set By",
+          "type": "string"
+        },
+        "target_agent_type": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Target Agent Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schedule_kind",
+        "target_agent_type",
+        "set_by",
+        "set_at_utc"
+      ],
+      "title": "ScheduleKindDefaultV1",
+      "type": "object"
+    },
     "ScheduleRecordKind": {
       "enum": [
         "session",
@@ -194,6 +232,7 @@
         "heartbeat_item",
         "worker_binding",
         "pool_limit",
+        "kind_default",
         "execution_job",
         "managed_service"
       ],
@@ -424,6 +463,17 @@
     },
     "kind": {
       "$ref": "#/$defs/ScheduleRecordKind"
+    },
+    "kind_default": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScheduleKindDefaultV1"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "record_id": {
       "maxLength": 500,

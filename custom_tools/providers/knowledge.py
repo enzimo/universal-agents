@@ -95,7 +95,7 @@ def knowledge_actor(agent: Any) -> KnowledgeActor:
         display_name=str(getattr(agent, "name", "") or ""),
         work_person_id=work.person_id,
         task_id=str(task_id or ""),
-        work_id=work.work_id,
+        work_id=work.coordination_id,
         request_id=work.request_id,
         is_scheduled=work.is_scheduled,
         conflict_checks=work.conflict_checks,
@@ -111,7 +111,9 @@ def _run(action: Any) -> str | dict[str, Any]:
     try:
         return json.dumps(action(knowledge_service(agent), knowledge_actor(agent)), default=str)
     except KnowledgeError as error:
-        return failed(error.payload())
+        from custom_agents.record_busy_enrichment import refusal_details
+
+        return failed(refusal_details(agent, error.code, error.payload()))
 
 
 def _by(kind: str, agent_type: str) -> str:

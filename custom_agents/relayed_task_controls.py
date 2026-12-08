@@ -24,7 +24,7 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from custom_agents.runtime_task_controls import TaskControlCommand
+from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, INLINE_TEXT_TYPE, REPLY_BODY_MAX_BYTES, encoded_size
@@ -190,7 +190,18 @@ async def _removal(agent: Any, verified: VerifiedFrame, action: str) -> dict[str
     if person is None:
         return _message("not_allowed", reason)
     body = verified.raw["body"]
-    response = await _task_control(agent, action, body, person)
+    try:
+        response = await _task_control(agent, action, body, person)
+    except TaskRemovalNotAllowed as exc:
+        _LOGGER.warning(
+            "Refused unauthorized relayed task removal. event=relayed_task_removal_not_allowed "
+            "agent=%s action=%s person=%s reason=%s",
+            getattr(agent, "id", None),
+            action,
+            person.canonical_user_id,
+            exc.reason or "denied",
+        )
+        return _message("not_allowed", "Task removal requires its owner's authorization.")
     if response.inventory_digest != body["seen_queue_digest"] and not response.cancellation_receipts:
         return {"outcome": "queue_changed", "current_digest": str(response.inventory_digest),
                 "message": _message("queue_changed", response.message or "")["message"]}

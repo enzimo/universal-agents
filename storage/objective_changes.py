@@ -112,6 +112,7 @@ def planned_objective_creation(objective: "ObjectiveRecord") -> PlannedChange:
         label=objective_label(objective),
         fields=frozenset({ALL_FIELDS}),
         planned=objective_values(objective),
+        coordination_key=(f"record:objective:{objective.objective_id}", ""),
     )
 
 
@@ -132,6 +133,7 @@ def planned_objective_update(
         current=now_values,
         planned={name: next_values[name] for name in sorted(changed)},
         current_version=current_version,
+        coordination_key=(f"record:objective:{before.objective_id}", ""),
     )
 
 

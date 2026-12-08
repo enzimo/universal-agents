@@ -12,7 +12,11 @@ from typing import Any, Mapping, Optional
 
 from custom_agents.agent_requests import ask_team
 from custom_agents.label_intent import LABEL_KIND_TASK, resolve_target_reference
-from custom_tools.runtime_context import active_task_context, bound_task_id
+from custom_agents.task_authority import (
+    active_bound_root_task_id as _active_bound_root_task_id,
+    resolve_active_root_task_authority,
+)
+from custom_tools.runtime_context import bound_task_id
 from id_generation import new_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,29 +29,6 @@ ACCESS_WITHDRAW_KIND = "access.withdraw"
 def _require_lead_agent(agent: Any, kind: str) -> None:
     if not bool(getattr(agent, "is_team_lead", False)):
         raise PermissionError(f"{kind} may only be sent by the team lead.")
-
-
-def _active_bound_root_task_id(agent: Any) -> Optional[str]:
-    """Return the root task ID for the active bound turn, if any (F2)."""
-
-    current = bound_task_id()
-    if not current:
-        return None
-    tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if callable(resolve_root):
-        try:
-            candidate = resolve_root(current)
-            if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip()
-        except Exception as exc:
-            _LOGGER.warning(
-                "Failed to resolve root_task_id for active bound turn; using bound_task_id. "
-                "event=lead_request_control_root_resolve_failed task_id=%s error=%s",
-                current,
-                exc,
-            )
-    return str(current).strip() or None
 
 
 def _require_matches_active_turn_root(agent: Any, *, resolved_root: str, kind: str) -> None:
@@ -66,39 +47,12 @@ def _resolve_root_task_authority(
     root_task_id: str,
     explicit_authority: Optional[Mapping[str, Any]] = None,
 ) -> Mapping[str, Any]:
-    """Locate the signed ``root_task`` authority token bound to ``root_task_id`` (F2).
+    """Locate the signed ``root_task`` authority token bound to ``root_task_id`` (F2, C35)."""
 
-    Accepts ONLY ``explicit_authority`` or the active bound turn's own authority token
-    matching ``root_task_id``. Never harvests stored tokens for arbitrary other tasks from
-    ``task_manager.get_task_info(root_task_id)``.
-    """
-
-    def _matches(candidate: Any) -> Optional[Mapping[str, Any]]:
-        if not isinstance(candidate, Mapping):
-            return None
-        bound_to = candidate.get("bound_to")
-        if (
-            isinstance(bound_to, Mapping)
-            and bound_to.get("type") == "root_task"
-            and str(bound_to.get("id") or "").strip() == root_task_id
-        ):
-            return candidate
-        return None
-
-    matched = _matches(explicit_authority)
-    if matched is not None:
-        return matched
-
-    _active_tid, active_meta = active_task_context(agent)
-    signed = getattr(getattr(active_meta, "gateway_context", None), "task_context", None)
-    if isinstance(signed, Mapping):
-        matched = _matches(signed)
-    elif signed is not None and hasattr(signed, "model_dump"):
-        matched = _matches(signed.model_dump(mode="json", exclude_none=True))
-    if matched is not None:
-        return matched
-    raise PermissionError(
-        f"No signed root_task authority token bound to {root_task_id!r} is available for this active turn."
+    return resolve_active_root_task_authority(
+        agent,
+        root_task_id=root_task_id,
+        explicit_authority=explicit_authority,
     )
 
 

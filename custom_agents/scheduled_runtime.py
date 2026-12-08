@@ -58,6 +58,10 @@ from custom_agents.task_terminalization_runtime import (
     finish_unarchived_terminal_tasks,
     seconds_until_next_terminalization_retry,
 )
+from custom_agents.shared_work_runtime import (
+    resume_due_shared_work_waits,
+    seconds_until_next_shared_work_fallback,
+)
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
 from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
 from custom_agents.orphaned_work_takeover import take_over_orphaned_work
@@ -810,36 +814,85 @@ async def _start_heartbeat_run(
             named_agent_type=agent.named_agent_type, execution_digest=execution_digest(scheduled_message),
             agent_id=agent.id, claim_token=claim_token,
         )
-    await agent.task_manager.operations_runtime.run(
-        store.mark_item_run_started, item.heartbeat_item_id
-    )
-    worker_dispatched = await _dispatch_heartbeat_item_to_worker(
-        agent,
-        store=store,
-        item=item,
-        task=task,
-        internal_header=internal_header,
-        internal_meta=internal_meta,
-    )
-    if worker_dispatched is not None:
-        return worker_dispatched
-    if await _coalesce_scheduled_fire_if_active(
-        agent,
-        item.heartbeat_item_id,
-        schedule_id=scheduled_message.schedule_id,
-    ):
-        await agent.task_manager.operations_runtime.run(
-            store.mark_item_run_finished, item.heartbeat_item_id, success=False
+    if not item.target_agent_type:
+        # A crash-retry pass of the same launcher tick derives the exact same
+        # deterministic task_id. Return early before mutating item run state so an
+        # in-flight or already-archived first run is never marked failed or restarted.
+        existing_task = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
         )
-        return False
+        archived_task = (
+            None
+            if existing_task is not None
+            else await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_from_db, task.task_id
+            )
+        )
+        if existing_task is not None or archived_task is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s is already admitted or archived; skipping duplicate dispatch. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
+        if await _coalesce_scheduled_fire_if_active(
+            agent,
+            item.heartbeat_item_id,
+            schedule_id=scheduled_message.schedule_id,
+        ):
+            return False
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+    else:
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+        worker_dispatched = await _dispatch_heartbeat_item_to_worker(
+            agent,
+            store=store,
+            item=item,
+            task=task,
+            internal_header=internal_header,
+            internal_meta=internal_meta,
+        )
+        if worker_dispatched is not None:
+            return worker_dispatched
     # The item's run is signed before it starts (_signed_heartbeat_runs), so
     # its meta proves whom the task works for.
+    from storage.task_custody_repository import TaskCustodyFinished
+
     owner_person_id = await asyncio.to_thread(verified_meta_person_id, agent, internal_meta)
-    if not await agent.task_manager.operations_runtime.run(
-        agent.task_manager.add_task, task, internal_header, internal_meta,
-        owner_person_id=owner_person_id,
-        **({"schedule_admission": admission} if admission is not None else {}),
-    ):
+    try:
+        admitted = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.add_task, task, internal_header, internal_meta,
+            owner_person_id=owner_person_id,
+            **({"schedule_admission": admission} if admission is not None else {}),
+        )
+    except TaskCustodyFinished:
+        agent._logger.info(
+            "[%s] Heartbeat item %s occurrence %s was already archived concurrently; skipping duplicate dispatch. "
+            "event=heartbeat_occurrence_already_archived",
+            agent.id,
+            item.heartbeat_item_id,
+            task.task_id,
+        )
+        return True
+    if not admitted:
+        existing_after = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
+        )
+        if existing_after is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s was already admitted concurrently; keeping active run. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
         agent._logger.warning(
             "[%s] Could not admit heartbeat item %s as task %s; leaving it "
             "for retry on next tick.",
@@ -1955,6 +2008,13 @@ async def _resume_due_timed_waits_step(agent: Any) -> None:
             "Could not check for due timed waits. event=timed_wait_check_failed agent_id=%s",
             agent.id,
         )
+    try:
+        await resume_due_shared_work_waits(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for due shared-work wait fallbacks. event=shared_work_wait_check_failed agent_id=%s",
+            agent.id,
+        )
 
 
 async def _scheduler_pass(
@@ -2326,6 +2386,9 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     next_timed_wait = await seconds_until_next_resume(agent)
     if next_timed_wait is not None:
         sleep_seconds = min(sleep_seconds, next_timed_wait)
+    next_shared_work_wait = await seconds_until_next_shared_work_fallback(agent)
+    if next_shared_work_wait is not None:
+        sleep_seconds = min(sleep_seconds, next_shared_work_wait)
     next_terminalization = await seconds_until_next_terminalization_retry(agent)
     if next_terminalization is not None:
         sleep_seconds = min(sleep_seconds, next_terminalization)

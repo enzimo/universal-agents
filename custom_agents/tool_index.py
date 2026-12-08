@@ -101,7 +101,14 @@ def script_inputs(catalog: Any, name: str) -> ScriptInputs | None:
         return ScriptInputs() if binding.level is AccessLevel.READ else None
     if not binding.argument:
         return None
-    values = tuple(sorted(value for value, level in binding.values.items() if level is AccessLevel.READ))
+    pauses_vals: frozenset[str] = getattr(binding, "pauses_task_values", frozenset()) or frozenset()
+    values = tuple(
+        sorted(
+            value
+            for value, level in binding.values.items()
+            if level is AccessLevel.READ and str(value).lower() not in pauses_vals
+        )
+    )
     return ScriptInputs(binding.argument, values) if values else None
 
 

@@ -427,6 +427,11 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ),
                     (
                         "POST",
+                        "/api/web-chat/schedules/kind-defaults",
+                        self.controls._handle_web_chat_schedule_kind_default,
+                    ),
+                    (
+                        "POST",
                         "/api/web-chat/schedules/{schedule_id}/control",
                         self.controls._handle_web_chat_schedule_control,
                     ),

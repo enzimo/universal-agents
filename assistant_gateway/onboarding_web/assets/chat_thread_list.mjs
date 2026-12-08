@@ -202,10 +202,76 @@ export function messageSnippet(message) {
   return { role: String(message.role), text: String(first.filename || "").trim() || ATTACHMENT_SNIPPET };
 }
 
-// The row's second line: what the thread waits on, else its latest message.
-export function threadDetail(thread, assistantName) {
+// Format an ISO timestamp for display; falls back to the raw string when unparseable.
+function defaultFormatTimestamp(iso) {
+  const raw = String(iso || "").trim();
+  if (!raw) return "";
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return raw;
+  return parsed.toLocaleString();
+}
+
+// Format a request's waiting_for state (§7.8): "Waiting for another request",
+// with the other request's title (same person) or resource and when the wait ends.
+export function formatWaitingForAnotherRequest(waitingFor, formatTime = defaultFormatTimestamp) {
+  if (!waitingFor || typeof waitingFor !== "object") return null;
+  const title = String(waitingFor.title || "").trim();
+  const resource = String(waitingFor.resource || "").trim();
+  const endsBy = String(waitingFor.ends_by || waitingFor.endsBy || "").trim();
+  const target = title ? ": " + title : resource ? " (" + resource + ")" : "";
+  const endsText = endsBy ? " · ends " + formatTime(endsBy) : "";
+  const text = "Waiting for another request" + target + endsText;
+  return {
+    text,
+    description: text,
+  };
+}
+
+// Format a request's live coordination claims (§7.8) for the thread status line or summary.
+export function formatLiveClaims(claims, claimsTotal = 0, formatTime = defaultFormatTimestamp) {
+  const list = Array.isArray(claims) ? claims.filter(Boolean) : [];
+  if (!list.length) return null;
+  const total = Math.max(list.length, Number(claimsTotal || 0));
+  const firstResources = [];
+  const details = [];
+  list.forEach(claim => {
+    const resList = Array.isArray(claim.resources) ? claim.resources.filter(Boolean) : [];
+    resList.forEach(r => {
+      if (firstResources.length < 2 && !firstResources.includes(r)) firstResources.push(r);
+    });
+    const label = resList.join(", ") || String(claim.claim_id || "claim");
+    const reason = String(claim.reason || "").trim();
+    const endsAt = String(claim.ends_at || claim.endsAt || "").trim();
+    let entry = label;
+    if (reason) entry += " — " + reason;
+    if (endsAt) entry += " (until " + formatTime(endsAt) + ")";
+    details.push(entry);
+  });
+  const noun = total === 1 ? "claim" : "claims";
+  const moreCount = Math.max(0, total - firstResources.length);
+  const resourceSummary = firstResources.join(", ") + (moreCount > 0 ? " (+" + moreCount + " more)" : "");
+  const text = total + " live " + noun + (resourceSummary ? ": " + resourceSummary : "");
+  const extraClaims = total > list.length ? " (+" + (total - list.length) + " more)" : "";
+  const description = "Live claims (" + total + "): " + details.join("; ") + extraClaims;
+  return { text, description };
+}
+
+// The row's second line: what the thread waits on from the person, else whether
+// it is waiting for another request (§7.8), else live claims, else its latest message.
+export function threadDetail(thread, assistantName, { formatTime = defaultFormatTimestamp } = {}) {
   const waiting = thread.needsYou ? NEEDS_YOU_LABELS[thread.needsYou] : "";
   if (waiting) return { kind: "waiting", text: waiting, description: NEEDS_YOU_DESCRIPTIONS[thread.needsYou] };
+  const waitingFor = formatWaitingForAnotherRequest(thread.waitingFor, formatTime);
+  const claimsSummary = formatLiveClaims(thread.claims, thread.claimsTotal, formatTime);
+  if (waitingFor) {
+    const description = claimsSummary
+      ? waitingFor.description + " · " + claimsSummary.description
+      : waitingFor.description;
+    return { kind: "waiting_request", text: waitingFor.text, description };
+  }
+  if (claimsSummary) {
+    return { kind: "claims", text: claimsSummary.text, description: claimsSummary.description };
+  }
   const message = thread.lastMessage;
   if (!message || !message.text) return null;
   const who = message.role === "user" ? "You" : String(assistantName || "Assistant");

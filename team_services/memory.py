@@ -90,6 +90,7 @@ from storage.pinned_memory_repository import (
 )
 from team_services.people import CommandPerson, command_person
 from team_services.service import OperationFamily
+from team_services.wire_helpers import record_busy_reply
 
 # The reply model of memory.show, which checks one carried fact.
 _FACT_REPLY = body_model("memory.show.reply")[0]
@@ -213,6 +214,11 @@ class MemoryOperations:
             return _message_reply("request_closed", str(error))
         if isinstance(error, ChangeRefused) and error.reason is ChangeRefusal.NEEDS_PERSON_DECISION:
             return _message_reply("needs_person_decision", str(error))
+        if isinstance(error, ChangeRefused) and error.reason is ChangeRefusal.RECORD_BUSY:
+            busy = record_busy_reply(error.details, str(error))
+            if busy is not None:
+                return busy
+            return _message_reply("runtime_error", str(error))
         if isinstance(error, FactNotCarried):
             if action in _CHANGES:
                 return _message_reply("invalid_request", f"{error} Nothing was changed.")

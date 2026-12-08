@@ -848,6 +848,7 @@ def shell(
     timeout: int | None = None,
     work_dir: str | None = None,
     unconfined: bool = False,
+    claims_seen: bool = False,
 ) -> dict[str, Any]:
     """
     Execute shell commands in a fail-fast non-interactive mode without a PTY.
@@ -876,7 +877,9 @@ def shell(
     If a task needs more, ask with request_access and say exactly why:
     folder='<folder>' for a folder, or tool_id='code:unconfined' with
     level='full' to run outside the sandbox. With that approved, pass unconfined=true for the commands that
-    need it; every such command is logged.
+    need it; every such command is logged. If another request holds a live claim
+    inside a writable folder, the call returns those claims once before running;
+    pass claims_seen=true to proceed after reviewing them.
     """
     if command is None:
         return {
@@ -899,7 +902,22 @@ def shell(
     with tracked_tool_call(tool_context, "shell") as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():
             return {"status": "error", "content": [{"text": _TASK_STOPPED_ERROR}]}
-        home = ensure_scope_home(current_workspace_scope())
+        scope = current_workspace_scope()
+        home = ensure_scope_home(scope)
+        is_unconfined = parse_bool_arg(unconfined, default=False)
+        if not parse_bool_arg(claims_seen, default=False):
+            from custom_agents.record_busy_enrichment import check_writable_folder_claims
+
+            agent = get_agent_ref()
+            claim_hold = check_writable_folder_claims(
+                agent,
+                scope,
+                tool_id=CODE_SHELL_TOOL_ID,
+                unconfined=is_unconfined,
+                data_folders=configured_data_folders(agent) if agent is not None else (),
+            )
+            if claim_hold is not None:
+                return claim_hold
         resolved_work_dir = _resolve_work_dir(work_dir or str(home), None)
         try:
             results = _execute_commands(
@@ -908,7 +926,7 @@ def shell(
                 ignore_errors=ignore_errors,
                 work_dir=resolved_work_dir,
                 timeout=timeout_seconds,
-                unconfined=parse_bool_arg(unconfined, default=False),
+                unconfined=is_unconfined,
                 tool_stop=tool_stop,
             )
         except Exception as exc:

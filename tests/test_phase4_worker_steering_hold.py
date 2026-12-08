@@ -413,6 +413,7 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         ),
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
+        refresh_shared_work_count=AsyncMock(return_value=None),
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1537,6 +1538,7 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
             ),
             build_lead_steering_context=AsyncMock(return_value=None),
             build_worker_intent_context=AsyncMock(return_value=None),
+            refresh_shared_work_count=AsyncMock(return_value=None),
         )
         tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
         tasks_ops.update(
@@ -1800,6 +1802,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _active_task_works={},
         _running_turns={},
         _logger=logging.getLogger("test.c33"),
@@ -1891,6 +1894,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         wait_for_steering_hold_before_commit=_wait_hook,
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
+        refresh_shared_work_count=AsyncMock(return_value=None),
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -2064,6 +2068,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _stop_reasons_by_task_id={},
+        _stop_reply_owner_counts={},
         _running_turns={},
         _logger=logging.getLogger("test.c38"),
     )

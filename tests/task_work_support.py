@@ -280,6 +280,7 @@ class TurnHost(SimpleNamespace):
 
     def __init__(self, **attributes: Any) -> None:
         attributes.setdefault("_running_turns", {})
+        attributes.setdefault("_stop_reply_owner_counts", {})
         super().__init__(**attributes)
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
