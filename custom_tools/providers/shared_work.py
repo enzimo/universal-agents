@@ -29,8 +29,10 @@ from custom_agents.agent_requests import ask_team
 from custom_agents.shared_work_keys import resolve_resource_key
 from custom_agents.shared_work_runtime import (
     SHARED_WORK_WAIT_KIND,
+    clear_wait_pausing,
     find_started_shared_work_wait,
     format_wait_ended_tool_result,
+    mark_wait_pausing,
     wait_ended_already_recorded,
     wait_target_summary,
 )
@@ -339,16 +341,24 @@ async def shared_work(
             if tool_context is not None and callable(getattr(tool_context, "interrupt", None)):
                 tool_use_id, call_id = _extract_tool_use_and_call_id(agent, tool_context)
                 wait_id = str(reply.get("wait_id") or "")
-                response = tool_context.interrupt(
-                    SHARED_WORK_WAIT_KIND,
-                    reason=_wait_interrupt_reason(
-                        wait_id=wait_id,
-                        ends_by=str(reply.get("ends_by") or ""),
-                        target=body["on"],
-                        call_id=call_id,
-                        tool_use_id=tool_use_id,
-                    ),
-                )
+                mark_wait_pausing(agent, task_id, wait_id)
+                try:
+                    response = tool_context.interrupt(
+                        SHARED_WORK_WAIT_KIND,
+                        reason=_wait_interrupt_reason(
+                            wait_id=wait_id,
+                            ends_by=str(reply.get("ends_by") or ""),
+                            target=body["on"],
+                            call_id=call_id,
+                            tool_use_id=tool_use_id,
+                        ),
+                    )
+                except InterruptException:
+                    raise
+                except Exception:
+                    clear_wait_pausing(agent, task_id, wait_id)
+                    raise
+                clear_wait_pausing(agent, task_id, wait_id)
                 return json.dumps(format_wait_ended_tool_result(response, wait_id=wait_id), default=str)
         return json.dumps(sanitize_shared_work_reply(reply), default=str)
     except InterruptException:

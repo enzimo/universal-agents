@@ -1421,7 +1421,7 @@ async def send_interrupt_request_for_result(
         from custom_agents.shared_work_runtime import finish_shared_work_wait
 
         for sw_wait_id in staged_shared_work_wait_ids:
-            await finish_shared_work_wait(agent, sw_wait_id)
+            await finish_shared_work_wait(agent, sw_wait_id, task_id=task.task_id)
     return steering
 
 

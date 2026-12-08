@@ -290,6 +290,7 @@ class RootTaskCaller:
     person_ref: Optional[str]
     schedule_id: Optional[str]
     unvouched: bool = False
+    terminal_last_holder: bool = False
 
 
 @dataclass(frozen=True)
@@ -309,6 +310,7 @@ def resolve_root_task_caller(
     custody: TeamCustodyRepository,
     logger: logging.Logger,
     allow_inactive_person: bool = False,
+    allow_terminal_last_holder: bool = False,
 ) -> RootTaskCallerCheck:
     """Resolve and verify an agent caller holding ``task_id`` under a ``root_task`` authority token (C25).
 
@@ -387,6 +389,7 @@ def resolve_root_task_caller(
     # - Untracked task is accepted only when token_root_id == task_id (legacy root wrapper).
     # - Tracked task must be STATE_CLAIMED by raw_agent with matching root_task_id and person_ref.
     custody_row = custody.get(people.team_id, clean_task_id)
+    terminal_last_holder = False
     if custody_row is None:
         if token_root_id != clean_task_id:
             raise FrameRefused(
@@ -395,12 +398,21 @@ def resolve_root_task_caller(
                 at=AUTHORITY_AT,
             )
     else:
-        if custody_row.state != STATE_CLAIMED or custody_row.holder_agent_id != raw_agent:
+        if custody_row.holder_agent_id != raw_agent:
             raise FrameRefused(
                 "bad_authority",
                 "The sending agent does not currently hold this task.",
                 at=AUTHORITY_AT,
             )
+        if custody_row.state != STATE_CLAIMED:
+            if allow_terminal_last_holder and custody_row.is_terminal:
+                terminal_last_holder = True
+            else:
+                raise FrameRefused(
+                    "bad_authority",
+                    "The sending agent does not currently hold this task.",
+                    at=AUTHORITY_AT,
+                )
         if custody_row.root_task_id != token_root_id:
             raise FrameRefused(
                 "bad_authority",
@@ -461,6 +473,7 @@ def resolve_root_task_caller(
             person_ref=token_person_ref,
             schedule_id=schedule_id,
             unvouched=unvouched,
+            terminal_last_holder=terminal_last_holder,
         ),
         person_id=person_id or None,
     )

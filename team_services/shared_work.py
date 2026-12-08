@@ -485,6 +485,7 @@ class SharedWorkOperations:
                 custody=self._custody,
                 logger=self._logger,
                 allow_inactive_person=(kind == "shared_work.release"),
+                allow_terminal_last_holder=(kind == "shared_work.release"),
             )
             if check.caller is None:
                 refusal = self._validated_error_reply(kind, _message_reply("not_allowed", check.reason))
@@ -1573,6 +1574,10 @@ class SharedWorkOperations:
                 claim = self._load_claim_for_update(conn, dialect, claim_id)
                 if claim is None or claim.request_id != caller.request_id:
                     raise _CommandRefusal(_message_reply("not_found", "No claim with that id belongs to this request."))
+                if caller.terminal_last_holder and claim.task_id != caller.task_id:
+                    raise _CommandRefusal(
+                        _message_reply("not_found", "An ended task may only release its own unwanted claim.")
+                    )
 
                 # Contract README: "Giving a claim up is never refused: a claim of this request
                 # that has already ended answers ok with the time it ended, and only a claim id
@@ -2154,8 +2159,8 @@ class SharedWorkOperations:
             self._signal_wake()
         return stats
 
-    def on_task_wait_ended(self, *, task_id: str, task_ended: bool = False) -> dict[str, int]:
-        """Cancel waits (and grants when task ended or unpublished) on custody transition (C02, C39)."""
+    def on_task_wait_ended(self, *, task_id: str) -> dict[str, int]:
+        """Cancel waits (and any un-delivered grants) when a task stops, ends, moves, or is handed back (C02)."""
 
         now = _utc(self._clock())
         with self._repository.connect() as conn:
@@ -2166,7 +2171,6 @@ class SharedWorkOperations:
                 team_id=self._team_id,
                 task_id=task_id,
                 now=now,
-                release_published_grants=task_ended,
             )
             conn.commit()
         if stats.get("grants_made"):

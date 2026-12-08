@@ -2378,14 +2378,13 @@ def cancel_task_waits_tx(
     team_id: str,
     task_id: str,
     now: datetime,
-    release_published_grants: bool = False,
 ) -> dict[str, int]:
-    """Cancel pending waits for a task that stopped, ended, moved, or was handed back (C02, C39).
+    """Cancel pending waits for a task that stopped, ended, moved, or was handed back (C02, README 3175).
 
-    Always releases any un-delivered ``claim_granted`` wait whose ``wait.ended`` has not been
-    published yet. When ``release_published_grants=True`` (task ended terminally in custody),
-    also releases any still-active claims that were granted to waits of this ended task
-    (published or not) in the same transaction, then re-runs the FIFO granter.
+    Also releases any un-delivered ``claim_granted`` wait whose ``wait.ended`` has not been
+    published yet, re-running the FIFO granter in the same transaction so no orphaned claim lingers.
+    Published claims remain owned by the request (§7.4); an agent whose task ended before using a
+    late grant releases it via ``shared_work.release`` (C43).
     """
 
     if not team_id or not task_id or not coordination_tables_present(conn, dialect):
@@ -2474,50 +2473,6 @@ def cancel_task_waits_tx(
             f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
             (team_id, wid),
         )
-
-    # C39(b): when a task ends terminally, also release active claims granted to its waits
-    # (published or not) because an ended task's custody row is terminal and can no longer call release.
-    if release_published_grants:
-        granted_rows = conn.execute(
-            f"""
-            SELECT wait_id, granted_claim_id FROM {WORK_WAITS_TABLE}
-            WHERE team_id = {p} AND task_id = {p} AND state = {p} AND granted_claim_id <> ''
-            """,
-            (team_id, task_id, WaitState.GRANTED.value),
-        ).fetchall()
-        for grow in granted_rows:
-            g_wid, g_cid = str(grow[0]), str(grow[1])
-            crow = conn.execute(
-                f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND claim_id = {p}",
-                (team_id, g_cid),
-            ).fetchone()
-            if crow is not None and str(crow[0]) == ClaimState.ACTIVE.value:
-                rrows = conn.execute(
-                    f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (team_id, g_cid),
-                ).fetchall()
-                for rr in rrows:
-                    freed_resources.append((str(rr[0]), str(rr[1])))
-                conn.execute(
-                    f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (ClaimState.ENDED.value, now_iso, team_id, g_cid),
-                )
-                conn.execute(
-                    f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (ClaimState.ENDED.value, team_id, g_cid),
-                )
-                unheld_grants_released += 1
-                logger.info(
-                    "Released wait-granted shared-work claim because waiting task ended. "
-                    "event=shared_work_grant_released_task_ended team=%s wait_id=%s task_id=%s claim_id=%s",
-                    team_id,
-                    g_wid,
-                    task_id,
-                    g_cid,
-                )
 
     grants = grant_eligible_waits_tx(
         conn,

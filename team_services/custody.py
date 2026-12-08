@@ -725,11 +725,7 @@ class TeamCustodyService:
                     root_task_id=record.root_task_id,
                 )
             else:
-                await asyncio.to_thread(
-                    sw.on_task_wait_ended,
-                    task_id=record.task_id,
-                    task_ended=is_terminal,
-                )
+                await asyncio.to_thread(sw.on_task_wait_ended, task_id=record.task_id)
             await sw.flush_pending_wait_ends()
         except Exception:
             self._logger.warning(

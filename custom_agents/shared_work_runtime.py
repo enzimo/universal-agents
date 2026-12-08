@@ -79,10 +79,13 @@ logger = logging.getLogger(__name__)
 FALLBACK_GRACE_SECONDS = 5.0
 # Stuck-task grace window beyond ends_by before task_waiting_on_nothing flags an unresumed wait.
 OVERDUE_GRACE_SECONDS = 60.0
-# C39(a): Narrow defer budget well below agent_control max_deliveries=20 so unmatched grants are
-# released cleanly instead of dead-lettering as delivery_limit.
+# C39(a) / C42: Narrow defer budget for unmatched waits and other-blocker waits (well below
+# agent_control max_deliveries=20), plus a generous pausing budget when the running step has
+# registered this exact (task_id, wait_id) and is about to pause on it (~6 min with 30s cap).
 MAX_WAIT_ENDED_DEFERS = 6
 MAX_WAIT_ENDED_DEFER_SECONDS = 60.0
+MAX_PAUSING_WAIT_ENDED_DEFERS = 18
+_MAX_RELEASED_BEFORE_PAUSE_MARKERS = 512
 
 _SHARED_WORK_WAIT_LOG = WaitLogSpec(
     label="shared-work-wait",
@@ -106,6 +109,64 @@ def _wake_scheduler(agent: Any) -> None:
     wake = getattr(agent, "_scheduler_wake", None)
     if wake is not None:
         wake.set()
+
+
+def _pausing_waits_set(agent: Any) -> set[tuple[str, str]]:
+    s: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_pausing", None)
+    if s is None:
+        s = set()
+        agent._shared_work_waits_pausing = s
+    return s
+
+
+def mark_wait_pausing(agent: Any, task_id: str, wait_id: str) -> None:
+    """Mark ``(task_id, wait_id)`` as registered at svc.team and about to pause this step (C42)."""
+
+    if task_id and wait_id:
+        _pausing_waits_set(agent).add((str(task_id), str(wait_id)))
+
+
+def clear_wait_pausing(agent: Any, task_id: str, wait_id: str) -> None:
+    """Clear the pausing marker once the wait is staged or aborted without pausing (C42)."""
+
+    s: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_pausing", None)
+    if s is not None:
+        s.discard((str(task_id), str(wait_id)))
+
+
+def is_wait_pausing(agent: Any, task_id: str, wait_id: str) -> bool:
+    """True while the active step is still unwinding toward pausing on ``wait_id`` (C42)."""
+
+    s: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_pausing", None)
+    return bool(s and (str(task_id), str(wait_id)) in s)
+
+
+def _released_before_pause_set(agent: Any) -> set[tuple[str, str]]:
+    s: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_released_before_pause", None)
+    if s is None:
+        s = set()
+        agent._shared_work_waits_released_before_pause = s
+    return s
+
+
+def _mark_wait_released_before_pause(agent: Any, task_id: str, wait_id: str) -> None:
+    """Record a local backstop marker when a wait's grant had to be released before staging (C42)."""
+
+    if not task_id or not wait_id:
+        return
+    s = _released_before_pause_set(agent)
+    if len(s) >= _MAX_RELEASED_BEFORE_PAUSE_MARKERS:
+        s.clear()
+    s.add((str(task_id), str(wait_id)))
+
+
+def _pop_wait_released_before_pause(agent: Any, task_id: str, wait_id: str) -> bool:
+    s: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_released_before_pause", None)
+    key = (str(task_id), str(wait_id))
+    if s is not None and key in s:
+        s.discard(key)
+        return True
+    return False
 
 
 def ends_by_of(blocker: Mapping[str, Any]) -> Optional[datetime]:
@@ -245,7 +306,13 @@ def format_wait_ended_tool_result(
             payload["other_root_task_id"] = other_root
         payload["message"] = "The other request you waited on has ended."
     elif why == "timed_out":
-        payload["message"] = "The wait reached its end time without becoming free."
+        if response.get("handed_on"):
+            payload["message"] = (
+                "The grant arrived while this step was still finishing and was handed on before the wait paused. "
+                "Re-check or claim the resource before making changes."
+            )
+        else:
+            payload["message"] = "The wait reached its end time without becoming free."
     elif why == "record_removed":
         payload["message"] = "The record you were waiting on was removed."
     elif why == "access_lost":
@@ -363,6 +430,13 @@ async def stage_shared_work_wait(
     }
 
     async with _lock(agent, task_id):
+        clear_wait_pausing(agent, task_id, wait_id)
+        if _pop_wait_released_before_pause(agent, task_id, wait_id):
+            immediate: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_resume_immediately", None)
+            if immediate is None:
+                immediate = set()
+                agent._shared_work_waits_resume_immediately = immediate
+            immediate.add((str(task_id), str(wait_id)))
         task_info = await run_ops(manager.get_task_info, task_id)
         already_started = find_started_shared_work_wait(task_info, call_id) if call_id else None
         now_iso = utc_now().isoformat()
@@ -388,11 +462,41 @@ async def stage_shared_work_wait(
     return wait_id
 
 
-async def finish_shared_work_wait(agent: Any, wait_id: str) -> None:
-    """Wake the scheduler loop once ``ProgressState.WAITING`` and the blocker are flushed."""
+async def finish_shared_work_wait(agent: Any, wait_id: str, *, task_id: str = "") -> None:
+    """Wake the scheduler once ``WAITING`` is flushed; resume immediately if a grant was handed on early (C42)."""
 
-    if wait_id:
-        _wake_scheduler(agent)
+    if not wait_id:
+        return
+    immediate: set[tuple[str, str]] | None = getattr(agent, "_shared_work_waits_resume_immediately", None)
+    key = (str(task_id), str(wait_id))
+    if task_id and immediate is not None and key in immediate:
+        immediate.discard(key)
+        manager = getattr(agent, "task_manager", None)
+        if manager is not None and hasattr(manager, "operations_runtime"):
+            run_ops = manager.operations_runtime.run
+            async with _lock(agent, task_id):
+                task_info = await run_ops(manager.get_task_info, task_id)
+                blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+                if (
+                    task_info is not None
+                    and not await run_ops(manager.is_terminal_state, task_info.state)
+                    and is_shared_work_wait_blocker(blocker, wait_id)
+                ):
+                    assert blocker is not None
+                    await _resume_matched_wait(
+                        agent,
+                        task_id=task_id,
+                        task_info=task_info,
+                        blocker=blocker,
+                        wait_id=wait_id,
+                        ended={"why": "timed_out"},
+                        now=utc_now(),
+                        fallback=True,
+                        handed_on=True,
+                        wake=True,
+                    )
+                    return
+    _wake_scheduler(agent)
 
 
 # -- unwanted late-grant release -------------------------------------------------------------
@@ -498,6 +602,31 @@ def _pending_is_fallback_timeout_for_wait(agent: Any, task_id: str, wait_id: str
     return False
 
 
+def _pending_matches_claim_grant(agent: Any, task_id: str, wait_id: str, claim_id: str) -> bool:
+    """True if the held pending answer already carries a ``claim_granted`` for this exact ``wait_id`` & ``claim_id`` (C44)."""
+
+    if not claim_id:
+        return False
+    pending = getattr(agent, "_pending_interrupt_responses", {}).get(task_id)
+    if pending is None:
+        return False
+    for item in getattr(pending, "interrupt_responses", None) or ():
+        resp = item.get("response") if isinstance(item, Mapping) else None
+        if not isinstance(resp, Mapping):
+            continue
+        if (
+            resp.get("kind") == SHARED_WORK_WAIT_RESPONSE_KIND
+            and str(resp.get("wait_id") or "") == wait_id
+            and not bool(resp.get("fallback"))
+        ):
+            ended = resp.get("ended")
+            if isinstance(ended, Mapping) and str(ended.get("why") or "") == "claim_granted":
+                held_claim = ended.get("claim")
+                if isinstance(held_claim, Mapping) and str(held_claim.get("claim_id") or "") == claim_id:
+                    return True
+    return False
+
+
 # -- resuming live paused turns or from durable note -----------------------------------------
 
 
@@ -510,9 +639,20 @@ def _build_wait_ended_steering(
     ended: Mapping[str, Any],
     now: datetime,
     fallback: bool = False,
+    handed_on: bool = False,
 ) -> TaskSteering:
     now_iso = now.isoformat()
     expired = is_claim_already_expired(ended, now=now)
+    response_body: dict[str, Any] = {
+        "kind": SHARED_WORK_WAIT_RESPONSE_KIND,
+        "wait_id": wait_id,
+        "ended": dict(ended),
+        "claim_already_expired": expired,
+        "fallback": fallback,
+        "resumed_at": now_iso,
+    }
+    if handed_on:
+        response_body["handed_on"] = True
     return TaskSteering(
         steering_id=f"shared_work_wait_resume_{wait_id}",
         steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
@@ -521,14 +661,7 @@ def _build_wait_ended_steering(
         interrupt_responses=[
             {
                 "interrupt_id": interrupt_id,
-                "response": {
-                    "kind": SHARED_WORK_WAIT_RESPONSE_KIND,
-                    "wait_id": wait_id,
-                    "ended": dict(ended),
-                    "claim_already_expired": expired,
-                    "fallback": fallback,
-                    "resumed_at": now_iso,
-                },
+                "response": response_body,
             }
         ],
         status=TaskSteeringStatus.PENDING,
@@ -546,6 +679,7 @@ async def _resume_matched_wait(
     ended: Mapping[str, Any],
     now: datetime,
     fallback: bool = False,
+    handed_on: bool = False,
     wake: bool = True,
 ) -> bool:
     """Resume a task whose active blocker matches ``wait_id`` via live turn or durable note."""
@@ -559,6 +693,22 @@ async def _resume_matched_wait(
 
     if interrupt_id and paused_turn_waits(agent, task_id, interrupt_id):
         if answer_held(blocker, str(agent.id)):
+            # C44: Duplicate delivery of the exact same claim_granted while its real answer is
+            # already held must NOT release the claim the task is about to use!
+            if (
+                not fallback
+                and why == "claim_granted"
+                and claim_id
+                and _pending_matches_claim_grant(agent, task_id, wait_id, claim_id)
+            ):
+                logger.info(
+                    "Ignored duplicate wait.ended for already-held claim_granted. "
+                    "event=shared_work_wait_duplicate_grant_held task_id=%s wait_id=%s claim_id=%s",
+                    task_id,
+                    wait_id,
+                    claim_id,
+                )
+                return True
             # C39(c): If a real claim_granted arrives while a local fallback timed_out answer is
             # still waiting on a busy lane, replace the held pending answer in place (keeping the
             # existing answer_held mark intact, zero unmark window); otherwise release any unwanted
@@ -607,6 +757,7 @@ async def _resume_matched_wait(
             ended=ended,
             now=now,
             fallback=fallback,
+            handed_on=handed_on,
         )
         held = await hand_answer_to_paused_turn(
             agent,
@@ -760,24 +911,36 @@ async def handle_wait_ended(
                 wake=True,
             )
 
-        # C03 / C39(a) early arrival: defer within a narrow delivery/age budget, then release unwanted grants.
-        budget_exhausted = _defer_budget_exhausted(
-            delivery_attempt=delivery_attempt,
-            stored_at=stored_at,
-            now=moment,
-        )
+        # C03 / C39(a) / C42 early arrival:
+        # - If this exact (task_id, wait_id) is actively pausing in the current step, keep deferring
+        #   up to MAX_PAUSING_WAIT_ENDED_DEFERS (~6 min, just below max_deliveries=20) so a slow
+        #   sibling tool in the same step never causes a premature release & 35-min hang!
+        # - Otherwise (unmatched/abandoned wait, or other-blocker wait), use the narrow 6-delivery /
+        #   60-second budget so unmatched grants are released cleanly without dead-lettering.
+        is_executing = await run_ops(manager.is_executing_state, task_info.state)
+        actively_pausing = (
+            is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL)
+        ) and is_wait_pausing(agent, task_id, wait_id)
+        if actively_pausing:
+            budget_exhausted = delivery_attempt >= MAX_PAUSING_WAIT_ENDED_DEFERS
+        else:
+            budget_exhausted = _defer_budget_exhausted(
+                delivery_attempt=delivery_attempt,
+                stored_at=stored_at,
+                now=moment,
+            )
         if not budget_exhausted and (
             frame_expires_at is None or moment < frame_expires_at.astimezone(timezone.utc)
         ):
-            is_executing = await run_ops(manager.is_executing_state, task_info.state)
             if is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL):
                 logger.info(
                     "Deferring early wait.ended until task finishes pausing into WAITING. "
-                    "event=shared_work_wait_ended_deferred task_id=%s wait_id=%s state=%s attempt=%s",
+                    "event=shared_work_wait_ended_deferred task_id=%s wait_id=%s state=%s attempt=%s pausing=%s",
                     task_id,
                     wait_id,
                     task_info.state.value,
                     delivery_attempt,
+                    actively_pausing,
                 )
                 raise DeferDelivery(0.25, reason=f"shared_work_wait_not_paused_yet:{wait_id}")
             raise DeferDelivery(0.5, reason=f"shared_work_wait_other_blocker:{wait_id}")
@@ -791,6 +954,7 @@ async def handle_wait_ended(
                 wait_id=wait_id,
                 why_unwanted="defer_budget_exhausted" if budget_exhausted else "blocker_mismatch_expired",
             )
+            _mark_wait_released_before_pause(agent, task_id, wait_id)
         return False
 
 
@@ -947,6 +1111,7 @@ async def resume_without_paused_turn(
 
 __all__ = [
     "FALLBACK_GRACE_SECONDS",
+    "MAX_PAUSING_WAIT_ENDED_DEFERS",
     "MAX_WAIT_ENDED_DEFERS",
     "MAX_WAIT_ENDED_DEFER_SECONDS",
     "OVERDUE_GRACE_SECONDS",
@@ -954,6 +1119,7 @@ __all__ = [
     "SHARED_WORK_WAIT_KIND",
     "SHARED_WORK_WAIT_RESPONSE_KIND",
     "SHARED_WORK_WAIT_STARTED_EVENT",
+    "clear_wait_pausing",
     "ends_by_of",
     "find_started_shared_work_wait",
     "finish_shared_work_wait",
@@ -962,6 +1128,8 @@ __all__ = [
     "handle_wait_ended",
     "is_claim_already_expired",
     "is_shared_work_wait_fallback_due",
+    "is_wait_pausing",
+    "mark_wait_pausing",
     "resume_due_shared_work_waits",
     "resume_without_paused_turn",
     "seconds_until_next_shared_work_fallback",

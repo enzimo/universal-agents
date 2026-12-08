@@ -3528,18 +3528,19 @@ def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None
 
 
 @pytest.mark.asyncio
-async def test_c39b_ended_subtask_releases_published_wait_grant_under_real_custody(
+async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_can_release_own_grant(
     tmp_path: Path,
 ) -> None:
-    """C39(b): When a subtask holding a PUBLISHED wait-granted claim ends in TeamCustodyService,
-    svc.team releases that claim in the same transaction and grants the next FIFO waiter."""
+    """C43: (a) A subtask that used its wait-granted claim and completed normally keeps the claim
+    owned by the request (§7.4, matching direct claims); (b) an ended task's last holder may call
+    shared_work.release to release its own unwanted grant (freeing it for the next FIFO waiter),
+    but may NOT release another task's claim."""
 
     from custom_messages.wire.frame import ReplayKey, VerifiedFrame
     from custom_transport.protocol1.durable_receiver import DurableDelivery
     from storage.coordination_repository import (
         WORK_CLAIMS_TABLE,
         WORK_WAITS_TABLE,
-        list_pending_wait_ends,
     )
     from storage.protocol1_durable_repository import (
         NewDurableOutboxEntry,
@@ -3576,7 +3577,7 @@ async def test_c39b_ended_subtask_releases_published_wait_grant_under_real_custo
         async def publish_entry(self, _entry: Any) -> None:
             return None
 
-    settings = _settings(tmp_path, "cp10_c39b.db")
+    settings = _settings(tmp_path, "cp11_c43.db")
     coord = create_coordination_repository(settings)
     custody_repo = TeamCustodyRepository(settings)
     Protocol1DurableOutboxRepository(settings)
@@ -3592,6 +3593,14 @@ async def test_c39b_ended_subtask_releases_published_wait_grant_under_real_custo
         root_task_id="root_b",
         parent_task_id="root_b",
         holder_agent_id="agent_b_w1",
+        person_ref=BOB_REF,
+    )
+    _claim_custody_task(
+        custody_repo,
+        task_id="sub_b2",
+        root_task_id="root_b",
+        parent_task_id="root_b",
+        holder_agent_id="agent_b_w2",
         person_ref=BOB_REF,
     )
     _claim_custody_task(custody_repo, task_id="root_c", root_task_id="root_c", holder_agent_id="agent_c1", person_ref=ALICE_REF)
@@ -3620,119 +3629,170 @@ async def test_c39b_ended_subtask_releases_published_wait_grant_under_real_custo
     )
     custody_svc.set_shared_work(ops)
 
-    # 1. root_a claims file:team/c39b.md; sub_b1 waits first, root_c waits second.
-    clm_a = ops.answer(
+    def _result_delivery(task_id: str, agent_id: str, state: str, msg_id: str) -> DurableDelivery:
+        row = custody_repo.get(TEAM, task_id)
+        assert row is not None
+        body = {"task_id": task_id, "outcome": {"state": state, "custody_token": row.custody_token}, "summary": state}
+        vf = _make_verified(
+            kind="task.result", body=body, agent_id=agent_id, root_task_id="root_b", request_id="req_b", person_ref=BOB_REF
+        )
+        setattr(vf.frame, "message_id", msg_id)
+        setattr(vf.frame, "idempotency_key", f"task.result:{msg_id}")
+        vf_real = VerifiedFrame(
+            frame=vf.frame,
+            body=vf.body,
+            raw=vf.raw,
+            replay_key=ReplayKey(installation="inst_1", runtime="rt_1", membership_epoch=1, message_id=msg_id),
+            frame_digest=vf.frame_digest,
+            certificate=vf.certificate,
+            authority=vf.authority,
+            session=vf.session,
+        )
+        return DurableDelivery(
+            verified=vf_real,
+            admission=ReplayAdmission.from_verified(f"work.team:{TEAM}", vf_real, now=NOW),
+            message=SimpleNamespace(metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1), num_delivered=1)),
+            stored_at=NOW,
+            arrived_on=f"ua.v1.{TEAM}.sender.work.team",
+        )
+
+    # 1. root_a claims file:team/c43_1.md and file:team/c43_2.md.
+    clm_a1 = ops.answer(
         _make_verified(
             kind="shared_work.claim",
-            body={"request_id": "c39b_clm_a", "task_id": "root_a", "resources": ["file:team/c39b.md"], "reason": "A"},
+            body={"request_id": "c43_clm_a1", "task_id": "root_a", "resources": ["file:team/c43_1.md"], "reason": "A1"},
             agent_id="agent_a1",
             root_task_id="root_a",
             request_id="req_a",
             person_ref=ALICE_REF,
         )
     )
-    assert clm_a["outcome"] == "ok"
-    w_b = ops.answer(
+    clm_a2 = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c43_clm_a2", "task_id": "root_a", "resources": ["file:team/c43_2.md"], "reason": "A2"},
+            agent_id="agent_a1",
+            root_task_id="root_a",
+            request_id="req_a",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert clm_a1["outcome"] == "ok" and clm_a2["outcome"] == "ok"
+
+    # sub_b1 waits on c43_1.md; sub_b2 waits on c43_2.md; root_c waits behind sub_b2 on c43_2.md.
+    w_b1 = ops.answer(
         _make_verified(
             kind="shared_work.wait",
-            body={
-                "request_id": "c39b_w_b",
-                "task_id": "sub_b1",
-                "on": {"type": "resource", "resource": "file:team/c39b.md", "reason": "Subtask B"},
-            },
+            body={"request_id": "c43_wb1", "task_id": "sub_b1", "on": {"type": "resource", "resource": "file:team/c43_1.md", "reason": "B1"}},
             agent_id="agent_b_w1",
             root_task_id="root_b",
             request_id="req_b",
             person_ref=BOB_REF,
         )
     )
-    assert w_b["outcome"] == "ok"
+    w_b2 = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "c43_wb2", "task_id": "sub_b2", "on": {"type": "resource", "resource": "file:team/c43_2.md", "reason": "B2"}},
+            agent_id="agent_b_w2",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
     w_c = ops.answer(
         _make_verified(
             kind="shared_work.wait",
-            body={
-                "request_id": "c39b_w_c",
-                "task_id": "root_c",
-                "on": {"type": "resource", "resource": "file:team/c39b.md", "reason": "Request C"},
-            },
+            body={"request_id": "c43_wc", "task_id": "root_c", "on": {"type": "resource", "resource": "file:team/c43_2.md", "reason": "C"}},
             agent_id="agent_c1",
             root_task_id="root_c",
             request_id="req_c",
             person_ref=ALICE_REF,
         )
     )
-    assert w_c["outcome"] == "ok"
+    assert w_b1["outcome"] == "ok" and w_b2["outcome"] == "ok" and w_c["outcome"] == "ok"
 
-    # 2. root_a releases -> sub_b1 gets granted AND wait.ended is PUBLISHED!
-    rel_a = ops.answer(
+    # root_a releases both -> sub_b1 and sub_b2 both receive published wait-granted claims!
+    ops.answer(
         _make_verified(
             kind="shared_work.release",
-            body={"request_id": "c39b_rel_a", "task_id": "root_a", "claim_id": clm_a["claim"]["claim_id"]},
+            body={"request_id": "c43_rel_a1", "task_id": "root_a", "claim_id": clm_a1["claim"]["claim_id"]},
             agent_id="agent_a1",
             root_task_id="root_a",
             request_id="req_a",
             person_ref=ALICE_REF,
         )
     )
-    assert rel_a["outcome"] == "ok"
+    ops.answer(
+        _make_verified(
+            kind="shared_work.release",
+            body={"request_id": "c43_rel_a2", "task_id": "root_a", "claim_id": clm_a2["claim"]["claim_id"]},
+            agent_id="agent_a1",
+            root_task_id="root_a",
+            request_id="req_a",
+            person_ref=ALICE_REF,
+        )
+    )
     await ops.flush_pending_wait_ends()
-    b_published = [p for p in outbox.published if p.get("kind") == "wait.ended" and p["body"]["wait_id"] == w_b["wait_id"]]
-    assert len(b_published) == 1
-    granted_b_claim_id = b_published[0]["body"]["ended"]["claim"]["claim_id"]
+    by_wait = {p["body"]["wait_id"]: p["body"]["ended"]["claim"]["claim_id"] for p in outbox.published if p.get("kind") == "wait.ended"}
+    clm_b1_id = by_wait[w_b1["wait_id"]]
+    clm_b2_id = by_wait[w_b2["wait_id"]]
 
-    # 3. sub_b1 ends terminally via real TeamCustodyService.handle_task_result_copy (while root_b stays open!).
-    sub_row = custody_repo.get(TEAM, "sub_b1")
-    assert sub_row is not None
-    result_body = {
-        "task_id": "sub_b1",
-        "outcome": {"state": "cancelled", "custody_token": sub_row.custody_token},
-        "summary": "Subtask cancelled before consuming published wait grant",
-    }
-    vf = _make_verified(
-        kind="task.result",
-        body=result_body,
-        agent_id="agent_b_w1",
-        root_task_id="root_b",
-        request_id="req_b",
-        person_ref=BOB_REF,
+    # 2. C43(a): sub_b1 completes normally -> claim STAYS ACTIVE for req_b (§7.4, consistent with direct claims)!
+    await custody_svc.handle_task_result_copy(
+        _result_delivery("sub_b1", "agent_b_w1", "completed", "019a0000-0000-7000-8000-00000000c431")
     )
-    msg_id = "019a0000-0000-7000-8000-00000000c39b"
-    setattr(vf.frame, "message_id", msg_id)
-    setattr(vf.frame, "idempotency_key", f"task.result:{msg_id}")
-    vf_real = VerifiedFrame(
-        frame=vf.frame,
-        body=vf.body,
-        raw=vf.raw,
-        replay_key=ReplayKey(installation="inst_1", runtime="rt_1", membership_epoch=1, message_id=msg_id),
-        frame_digest=vf.frame_digest,
-        certificate=vf.certificate,
-        authority=vf.authority,
-        session=vf.session,
-    )
-    delivery = DurableDelivery(
-        verified=vf_real,
-        admission=ReplayAdmission.from_verified(f"work.team:{TEAM}", vf_real, now=NOW),
-        message=SimpleNamespace(metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1), num_delivered=1)),
-        stored_at=NOW,
-        arrived_on=f"ua.v1.{TEAM}.sender.work.team",
-    )
-    await custody_svc.handle_task_result_copy(delivery)
-
-    # 4. sub_b1's published wait-granted claim MUST now be ended, and root_c MUST be granted immediately!
     with coord.connect() as conn:
-        b_clm_state = conn.execute(
+        b1_state = conn.execute(
             f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?",
-            (TEAM, granted_b_claim_id),
+            (TEAM, clm_b1_id),
         ).fetchone()
-        c_wait_state = conn.execute(
+    assert b1_state is not None and str(b1_state[0]) == "active"
+
+    # 3. C43(b): sub_b2 is cancelled in custody; then sub_b2's agent releases its own unwanted late grant!
+    await custody_svc.handle_task_result_copy(
+        _result_delivery("sub_b2", "agent_b_w2", "cancelled", "019a0000-0000-7000-8000-00000000c432")
+    )
+    # Terminal sub_b2 CANNOT release sub_b1's claim (different task_id) -> not_found, clm_b1 stays active!
+    cross_rel = ops.answer(
+        _make_verified(
+            kind="shared_work.release",
+            body={"request_id": "c43_cross_rel", "task_id": "sub_b2", "claim_id": clm_b1_id},
+            agent_id="agent_b_w2",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert cross_rel["outcome"] == "not_found"
+
+    # Terminal sub_b2 CAN release its OWN unwanted grant clm_b2 -> ok, ends clm_b2, grants root_c!
+    own_rel = ops.answer(
+        _make_verified(
+            kind="shared_work.release",
+            body={"request_id": "c43_own_rel", "task_id": "sub_b2", "claim_id": clm_b2_id},
+            agent_id="agent_b_w2",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert own_rel["outcome"] == "ok"
+
+    with coord.connect() as conn:
+        b1_after = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?", (TEAM, clm_b1_id)
+        ).fetchone()
+        b2_after = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?", (TEAM, clm_b2_id)
+        ).fetchone()
+        c_wait = conn.execute(
             f"SELECT state, ended_why, granted_claim_id FROM {WORK_WAITS_TABLE} WHERE team_id = ? AND wait_id = ?",
             (TEAM, w_c["wait_id"]),
         ).fetchone()
-        pending_c = [r for r in list_pending_wait_ends(conn, SQLITE, team_id=TEAM) if r.wait_id == w_c["wait_id"]]
-    assert b_clm_state is not None and str(b_clm_state[0]) == "ended"
-    assert c_wait_state is not None and str(c_wait_state[0]) == "granted" and str(c_wait_state[1]) == "claim_granted"
-    assert str(c_wait_state[2]) != ""
-    c_published = [p for p in outbox.published if p.get("kind") == "wait.ended" and p["body"]["wait_id"] == w_c["wait_id"]]
-    assert len(c_published) == 1 or len(pending_c) == 1
+    assert b1_after is not None and str(b1_after[0]) == "active"
+    assert b2_after is not None and str(b2_after[0]) == "released"
+    assert c_wait is not None and str(c_wait[0]) == "granted" and str(c_wait[1]) == "claim_granted"
+    assert str(c_wait[2]) != ""
 
 

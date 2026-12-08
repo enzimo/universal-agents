@@ -50,13 +50,16 @@ from custom_agents.shared_work_keys import (
 )
 from custom_agents.shared_work_runtime import (
     FALLBACK_GRACE_SECONDS,
+    MAX_PAUSING_WAIT_ENDED_DEFERS,
     MAX_WAIT_ENDED_DEFER_SECONDS,
     MAX_WAIT_ENDED_DEFERS,
     OVERDUE_GRACE_SECONDS,
     SHARED_WORK_WAIT_RESPONSE_KIND,
+    finish_shared_work_wait,
     format_wait_ended_resume_note,
     format_wait_ended_tool_result,
     handle_wait_ended,
+    mark_wait_pausing,
     resume_due_shared_work_waits,
     seconds_until_next_shared_work_fallback,
     stage_shared_work_wait,
@@ -1163,6 +1166,129 @@ def test_c39a_defer_budget_releases_unwanted_grant_before_delivery_limit(
         assert len(releases) == 2
         assert releases[1][1]["claim_id"] == "clm_unmatched_2"
 
+        # C42: When the running step IS actively pausing on this exact (task_id, wait_id),
+        # deliveries 1..6 (even >60s old!) keep deferring with ZERO releases, then delivery 7
+        # resumes once staged!
+        tm.update_main_task_state("task_defer", ProgressState.IN_PROGRESS, NOW.isoformat())
+        mark_wait_pausing(agent, "task_defer", "wait_pausing_c42")
+        pausing_grant = {
+            "why": "claim_granted",
+            "claim": {
+                "claim_id": "clm_c42_keep",
+                "resources": ["file:team/q4.md"],
+                "ends_at": (NOW + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                "extensions_left": 2,
+                "reason": "Slow sibling tool in step",
+            },
+        }
+        releases_before = len(releases)
+        for attempt in range(1, 7):
+            with pytest.raises(DeferDelivery):
+                await handle_wait_ended(
+                    agent,
+                    wait_id="wait_pausing_c42",
+                    task_id="task_defer",
+                    ended=pausing_grant,
+                    frame_expires_at=NOW + timedelta(days=7),
+                    delivery_attempt=attempt,
+                    stored_at=NOW,
+                    now=NOW + timedelta(seconds=90),
+                )
+        assert len(releases) == releases_before
+
+        # Step finishes -> stage_shared_work_wait clears pausing marker & saves blocker -> delivery 7 resumes!
+        info = tm.get_task_info("task_defer")
+        assert info is not None
+        await stage_shared_work_wait(
+            agent,
+            task_id="task_defer",
+            interrupt_id="int_c42",
+            reason={
+                "wait_id": "wait_pausing_c42",
+                "ends_by": (NOW + timedelta(minutes=35)).isoformat().replace("+00:00", "Z"),
+                "on": {"type": "resource", "resource": "file:team/q4.md", "reason": "Slow sibling"},
+                "call_id": "call_c42",
+                "tool_use_id": "tu_c42",
+            },
+            msg_meta=info.meta,
+        )
+        tm.update_main_task_state("task_defer", ProgressState.WAITING, NOW.isoformat())
+        agent._interrupted_turn_sessions["task_defer"] = SimpleNamespace(
+            interrupts=[SimpleNamespace(interrupt_id="int_c42")],
+            strands=SimpleNamespace(replace_before_next_turn=False),
+        )
+        resumed_c42 = await handle_wait_ended(
+            agent,
+            wait_id="wait_pausing_c42",
+            task_id="task_defer",
+            ended=pausing_grant,
+            frame_expires_at=NOW + timedelta(days=7),
+            delivery_attempt=7,
+            stored_at=NOW,
+            now=NOW + timedelta(seconds=95),
+        )
+        assert resumed_c42 is True
+        assert len(releases) == releases_before
+        assert (
+            agent._pending_interrupt_responses["task_defer"].interrupt_responses[0]["response"]["ended"]["claim"][
+                "claim_id"
+            ]
+            == "clm_c42_keep"
+        )
+
+        # C42 backstop: if a pausing wait exceeds MAX_PAUSING_WAIT_ENDED_DEFERS, grant is released
+        # AND staging + finish_shared_work_wait resumes immediately with handed_on=True (no 35m hang)!
+        _add_real_task(tm, task_id="task_backstop", root_task_id="task_backstop")
+        bs_info = tm.get_task_info("task_backstop")
+        assert bs_info is not None
+        tm.update_main_task_state("task_backstop", ProgressState.IN_PROGRESS, NOW.isoformat())
+        mark_wait_pausing(agent, "task_backstop", "wait_bs")
+        res_bs = await handle_wait_ended(
+            agent,
+            wait_id="wait_bs",
+            task_id="task_backstop",
+            ended={
+                "why": "claim_granted",
+                "claim": {
+                    "claim_id": "clm_bs",
+                    "resources": ["file:team/q4.md"],
+                    "ends_at": (NOW + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                    "extensions_left": 2,
+                    "reason": "Backstop",
+                },
+            },
+            frame_expires_at=NOW + timedelta(days=7),
+            delivery_attempt=MAX_PAUSING_WAIT_ENDED_DEFERS,
+            stored_at=NOW,
+            now=NOW + timedelta(minutes=6),
+        )
+        assert res_bs is False
+        assert releases[-1][1]["claim_id"] == "clm_bs"
+        await stage_shared_work_wait(
+            agent,
+            task_id="task_backstop",
+            interrupt_id="int_bs",
+            reason={
+                "wait_id": "wait_bs",
+                "ends_by": (NOW + timedelta(minutes=35)).isoformat().replace("+00:00", "Z"),
+                "on": {"type": "resource", "resource": "file:team/q4.md", "reason": "Backstop"},
+                "call_id": "call_bs",
+                "tool_use_id": "tu_bs",
+            },
+            msg_meta=bs_info.meta,
+        )
+        tm.update_main_task_state("task_backstop", ProgressState.WAITING, NOW.isoformat())
+        agent._interrupted_turn_sessions["task_backstop"] = SimpleNamespace(
+            interrupts=[SimpleNamespace(interrupt_id="int_bs")],
+            strands=SimpleNamespace(replace_before_next_turn=False),
+        )
+        await finish_shared_work_wait(agent, "wait_bs", task_id="task_backstop")
+        bs_resp = agent._pending_interrupt_responses["task_backstop"].interrupt_responses[0]["response"]
+        assert bs_resp["ended"]["why"] == "timed_out"
+        assert bs_resp["handed_on"] is True
+        bs_tool_reply = format_wait_ended_tool_result(bs_resp, now=NOW)
+        assert "handed on" in bs_tool_reply["message"].lower()
+
     asyncio.run(_run())
 
 
@@ -1247,7 +1373,28 @@ def test_c39c_claim_granted_replaces_held_fallback_timeout_or_releases_and_c40_a
         assert new_held.interrupt_responses[0]["response"]["fallback"] is False
         assert new_held.interrupt_responses[0]["response"]["ended"]["claim"]["claim_id"] == "clm_real_saved"
 
-        # Another claim_granted arriving while a non-fallback grant is already held -> RELEASES unwanted grant!
+        # C44: Duplicate delivery of the EXACT SAME claim_granted while its real answer is held
+        # MUST NOT release the claim the task is about to use!
+        same_dup = await handle_wait_ended(
+            agent,
+            wait_id="wait_fb_live",
+            task_id="task_fb_live",
+            ended={
+                "why": "claim_granted",
+                "claim": {
+                    "claim_id": "clm_real_saved",
+                    "resources": ["file:team/q4.md"],
+                    "ends_at": (due + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                    "extensions_left": 2,
+                    "reason": "Edit",
+                },
+            },
+            now=due + timedelta(seconds=1.5),
+        )
+        assert same_dup is True
+        assert not releases
+
+        # A DIFFERENT claim_granted arriving while a non-fallback grant is already held -> RELEASES unwanted grant!
         dup = await handle_wait_ended(
             agent,
             wait_id="wait_fb_live",
