@@ -467,6 +467,7 @@ tools:
       disable_scheduled_job: {level: write, record_kind: schedule}
       resume_scheduled_job: {level: write, record_kind: schedule}
       pause_scheduled_job: {level: write, record_kind: schedule}
+      manage_schedule_kind_defaults: {level: write, record_kind: none}
 
   # Changes to schedules the runtime manages (memory review, heartbeat,
   # Objective work sessions), staged by the schedule tools and applied with

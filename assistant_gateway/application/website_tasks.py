@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 import logging
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.application.web_chat_threads import (
@@ -135,7 +135,9 @@ def parse_root_coordination(root: Mapping[str, Any]) -> ThreadCoordination | Non
     )
 
 
-def _to_web_claims(coordination: ThreadCoordination | None) -> tuple[WebTaskClaimV1, ...]:
+def web_task_claims(coordination: ThreadCoordination | None) -> tuple[WebTaskClaimV1, ...]:
+    """Convert ``ThreadCoordination`` claims to ``WebTaskClaimV1`` models (C62)."""
+
     if coordination is None:
         return ()
     return tuple(
@@ -150,27 +152,26 @@ def _to_web_claims(coordination: ThreadCoordination | None) -> tuple[WebTaskClai
     )
 
 
-def _to_web_waiting_for(coordination: ThreadCoordination | None) -> WebTaskWaitingForV1 | None:
+def web_task_waiting_for(coordination: ThreadCoordination | None) -> WebTaskWaitingForV1 | None:
+    """Convert ``ThreadCoordination.waiting_for`` to a ``WebTaskWaitingForV1`` model (C62)."""
+
     if coordination is None or coordination.waiting_for is None:
         return None
     wf = coordination.waiting_for
+    target_type: Literal["request", "resource"]
     if wf.type == "request":
-        return WebTaskWaitingForV1(
-            type="request",
-            ends_by=wf.ends_by,
-            title=wf.title,
-            root_task_id=wf.root_task_id,
-            resource=wf.resource,
-        )
-    if wf.type == "resource":
-        return WebTaskWaitingForV1(
-            type="resource",
-            ends_by=wf.ends_by,
-            title=wf.title,
-            root_task_id=wf.root_task_id,
-            resource=wf.resource,
-        )
-    return None
+        target_type = "request"
+    elif wf.type == "resource":
+        target_type = "resource"
+    else:
+        return None
+    return WebTaskWaitingForV1(
+        type=target_type,
+        ends_by=wf.ends_by,
+        title=wf.title,
+        root_task_id=wf.root_task_id,
+        resource=wf.resource,
+    )
 
 
 async def fetch_inventory_coordination(
@@ -251,12 +252,18 @@ class ThreadCoordinationCache:
             str,
             tuple[float, dict[str, ThreadCoordination], dict[str, ThreadCoordination]],
         ] = OrderedDict()
+        # Cooldown timestamp after a failed/timed-out refresh so failing team services never stall
+        # or hammer every subsequent 2-second poll (C60).
+        self._last_failed_at: OrderedDict[str, float] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[None]] = {}
         self._failure_logged_at: dict[str, float] = {}
 
     def is_stale(self, person_id: str) -> bool:
         now = self._clock()
         with self._lock:
+            failed_at = self._last_failed_at.get(person_id)
+            if failed_at is not None and (now - failed_at) < self._ttl_seconds:
+                return False
             entry = self._entries.get(person_id)
             if entry is None:
                 return True
@@ -290,17 +297,25 @@ class ThreadCoordinationCache:
                 matched[thread.session_key] = coord
         return matched
 
-    async def refresh_if_stale(self, person_id: str, *, has_active: bool) -> None:
-        """Refresh ``person_id``'s coordination snapshot over ``tasks.inventory`` when stale and active."""
+    def schedule_refresh_if_stale(self, person_id: str, *, has_active: bool) -> asyncio.Task[None] | None:
+        """Start a deduplicated background refresh when stale and active without blocking the caller (C60)."""
 
         if not person_id or not has_active:
-            return
+            return None
         if not self.is_stale(person_id):
-            return
+            return None
         task = self._inflight.get(person_id)
         if task is None or task.done():
             task = asyncio.create_task(self._refresh(person_id))
             self._inflight[person_id] = task
+        return task
+
+    async def refresh_if_stale(self, person_id: str, *, has_active: bool) -> None:
+        """Await one deduplicated refresh when stale and active (bounded by cooldown on failure, C60)."""
+
+        task = self.schedule_refresh_if_stale(person_id, has_active=has_active)
+        if task is None:
+            return
         try:
             await asyncio.shield(task)
         except Exception:
@@ -314,11 +329,18 @@ class ThreadCoordinationCache:
             )
             now = self._clock()
             with self._lock:
+                self._last_failed_at.pop(person_id, None)
                 self._entries[person_id] = (now, by_root, by_conv)
                 self._entries.move_to_end(person_id)
                 while len(self._entries) > COORDINATION_CACHE_MAX_PEOPLE:
                     self._entries.popitem(last=False)
         except Exception:
+            now = self._clock()
+            with self._lock:
+                self._last_failed_at[person_id] = now
+                self._last_failed_at.move_to_end(person_id)
+                while len(self._last_failed_at) > COORDINATION_CACHE_MAX_PEOPLE:
+                    self._last_failed_at.popitem(last=False)
             self._log_failure(person_id)
         finally:
             current = self._inflight.get(person_id)
@@ -364,8 +386,11 @@ async def list_tasks(team: GatewayTeamCommandService, request: WebTaskListReques
     task_ids = {str(row["task_id"]) for row in reply["tasks"] if row.get("task_id")}
     if task_ids:
         try:
-            coordination_by_root, _ = await fetch_inventory_coordination(
-                team, person_id=person, target_root_ids=task_ids
+            coordination_by_root, _ = await asyncio.wait_for(
+                fetch_inventory_coordination(
+                    team, person_id=person, target_root_ids=task_ids
+                ),
+                timeout=COORDINATION_REFRESH_TIMEOUT_SECONDS,
             )
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning(
@@ -388,13 +413,13 @@ async def list_tasks(team: GatewayTeamCommandService, request: WebTaskListReques
                 latest_activity_at=row.get("last_updated_at"),
                 latest_activity=row.get("latest_activity"),
                 blocker=(row.get("blocker") or {}).get("text"),
-                claims=_to_web_claims(coordination_by_root.get(row["task_id"])),
+                claims=web_task_claims(coordination_by_root.get(row["task_id"])),
                 claims_total=(
                     coordination_by_root[row["task_id"]].claims_total
                     if row["task_id"] in coordination_by_root
                     else 0
                 ),
-                waiting_for=_to_web_waiting_for(coordination_by_root.get(row["task_id"])),
+                waiting_for=web_task_waiting_for(coordination_by_root.get(row["task_id"])),
             )
             for row in reply["tasks"]
         ),

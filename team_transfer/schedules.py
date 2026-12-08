@@ -87,6 +87,7 @@ from team_transfer.schedule_records import (
     HeartbeatItemV1,
     HeartbeatSourceV1,
     ScheduledTargetV1,
+    ScheduleKindDefaultV1,
     ScheduleRecordKind,
     ScheduleTransferRecordV2,
     SessionRouteV1,
@@ -469,6 +470,28 @@ class _Export:
                 )
                 self.records.append(_record(kind, record_id, execution=listed))
 
+    def kind_defaults(self) -> None:
+        from custom_agents.schedule_store import ScheduleStore
+
+        store = ScheduleStore(
+            storage_settings=self.source.config.manager_storage_settings,
+            default_cron_timezone=self.source.config.user.timezone,
+        )
+        for entry in store.list_kind_defaults(self.source.team_id):
+            record = ScheduleKindDefaultV1(
+                schedule_kind=entry.schedule_kind,
+                target_agent_type=entry.target_agent_type,
+                set_by=entry.set_by,
+                set_at_utc=entry.set_at_utc,
+            )
+            self.records.append(
+                _record(
+                    ScheduleRecordKind.KIND_DEFAULT,
+                    entry.schedule_kind,
+                    kind_default=record,
+                )
+            )
+
     def _uses_session(self, session_key: Optional[str]) -> None:
         if session_key:
             self.session_keys.add(session_key)
@@ -801,6 +824,15 @@ def _plan_pool_limit(record: ScheduleTransferRecordV2, known: _Known) -> _Outcom
     return _IMPORT
 
 
+def _plan_kind_default(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
+    entry: ScheduleKindDefaultV1 = record.payload
+    if entry.target_agent_type not in known.agent_types:
+        return _refused(
+            f"the agent type {entry.target_agent_type} does not exist in the new instance"
+        )
+    return _IMPORT
+
+
 def _plan_execution(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
     return _refused(_NOT_CARRIED_YET)
 
@@ -815,6 +847,7 @@ _PLANNERS: dict[
     ScheduleRecordKind.HEARTBEAT_ITEM: _plan_heartbeat_item,
     ScheduleRecordKind.WORKER_BINDING: _plan_binding,
     ScheduleRecordKind.POOL_LIMIT: _plan_pool_limit,
+    ScheduleRecordKind.KIND_DEFAULT: _plan_kind_default,
     ScheduleRecordKind.EXECUTION_JOB: _plan_execution,
     ScheduleRecordKind.MANAGED_SERVICE: _plan_execution,
 }
@@ -908,7 +941,9 @@ class SchedulesSection:
     # 10: MessageMeta adds optional pass-by-reference root_request metadata and lead
     #     decisions_ahead; ScheduledMessage adds action_type ('task' | 'fixed_message'),
     #     fixed_message_text, fixed_message_attachments, and fixed_message_edge_id.
-    schema_version: ClassVar[int] = 10
+    # 11: Phase S adds optional schedule kind defaults (ScheduleRecordKind.KIND_DEFAULT,
+    #     ScheduleKindDefaultV1) carrying team-wide schedule_kind -> target_agent_type defaults.
+    schema_version: ClassVar[int] = 11
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -919,6 +954,7 @@ class SchedulesSection:
         exported.sessions()
         exported.heartbeat()
         exported.workers()
+        exported.kind_defaults()
         exported.execution()
         return SectionExport(records=exported.records)
 
@@ -1083,8 +1119,9 @@ def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
 # and V8 removed chat fields (session_key, channel_name, user_id, chat_id, thread_id) from
 # GatewayContext, V9 added optional ManagerEscalationContext protocol 1 task.question reply
 # metadata, and V10 added optional MessageMeta root_request/decisions_ahead fields plus
-# ScheduledMessage fixed_message fields (action_type defaults to 'task' when omitted).
-for _previous_schedules_version in (3, 4, 5, 6, 7, 8, 9):
+# ScheduledMessage fixed_message fields (action_type defaults to 'task' when omitted),
+# and V11 added optional ScheduleRecordKind.KIND_DEFAULT records for Phase S schedule kind defaults.
+for _previous_schedules_version in (3, 4, 5, 6, 7, 8, 9, 10):
     SECTION_UPGRADES[
         (SchedulesSection.name, _previous_schedules_version, SchedulesSection.schema_version)
     ] = _upgrade_schedules_to_v8

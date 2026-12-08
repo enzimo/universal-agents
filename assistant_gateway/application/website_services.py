@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 from collections.abc import Callable, Sequence
@@ -93,6 +94,9 @@ from assistant_gateway.application.website_application import (
     WebObjectiveV1,
     WebScheduleControlRequestV1,
     WebScheduleControlResultV1,
+    WebScheduleKindDefaultControlRequestV1,
+    WebScheduleKindDefaultControlResultV1,
+    WebScheduleKindDefaultV1,
     WebScheduleListV1,
     WebScheduleV1,
     WebScheduleWorkerAssignmentV1,
@@ -137,10 +141,10 @@ from assistant_gateway.application.website_application import (
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.application.website_tasks import (
     ThreadCoordinationCache,
-    _to_web_claims,
-    _to_web_waiting_for,
     control_tasks,
     list_tasks,
+    web_task_claims,
+    web_task_waiting_for,
 )
 from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dark_keys
 
@@ -501,34 +505,17 @@ class WebsiteSessionApplication:
             )
         return shown
 
-    def apply_cached_coordination(
-        self,
-        owner_canonical_user_id: str,
-        threads: list[WebChatThread],
-    ) -> list[WebChatThread]:
-        """Overlay the latest in-memory coordination snapshot onto already-listed threads (0 DB reads)."""
-
-        if self._thread_coordination is None or not threads:
-            return threads
-        coord_by_session = self._thread_coordination.lookup(owner_canonical_user_id, threads)
-        if not coord_by_session:
-            return threads
-        return [
-            replace(thread, coordination=coord_by_session.get(thread.session_key, thread.coordination))
-            for thread in threads
-        ]
-
-    async def refresh_thread_coordination(
+    def schedule_thread_coordination_refresh(
         self,
         *,
         owner_canonical_user_id: str,
         has_active: bool,
     ) -> None:
-        """Refresh the person's cached ``tasks.inventory`` coordination state when stale and active (§7.8)."""
+        """Kick off a non-blocking background coordination refresh when stale and active (C60)."""
 
         if self._thread_coordination is None or not has_active:
             return
-        await self._thread_coordination.refresh_if_stale(
+        self._thread_coordination.schedule_refresh_if_stale(
             owner_canonical_user_id,
             has_active=has_active,
         )
@@ -565,19 +552,19 @@ class WebsiteSessionApplication:
         owner_canonical_user_id: str,
         threads: list[WebChatThread],
     ) -> WebChatThreadStatesV1:
-        """Build ``WebChatThreadStatesV1`` from already-listed threads using in-memory state only."""
+        """Build ``WebChatThreadStatesV1`` from already-listed threads using in-memory state only (C61)."""
 
-        enriched = self.apply_cached_coordination(owner_canonical_user_id, threads)
+        del owner_canonical_user_id
         awaiting = self._awaiting_reply_session_keys()
         return WebChatThreadStatesV1(
-            threads_revision=web_chat_threads_revision(enriched),
+            threads_revision=web_chat_threads_revision(threads),
             busy_session_keys=tuple(
                 thread.session_key
-                for thread in enriched
+                for thread in threads
                 if thread.session_key in awaiting
             ),
             open_request_session_keys=tuple(
-                thread.session_key for thread in enriched if thread.has_open_request
+                thread.session_key for thread in threads if thread.has_open_request
             ),
             working=tuple(
                 WebChatThreadWorkingV1(
@@ -587,17 +574,17 @@ class WebsiteSessionApplication:
                         for agent in thread.working
                     ),
                 )
-                for thread in enriched
+                for thread in threads
                 if thread.working
             ),
             coordination=tuple(
                 WebChatThreadCoordinationV1(
                     session_key=thread.session_key,
-                    waiting_for=_to_web_waiting_for(thread.coordination),
-                    claims=_to_web_claims(thread.coordination),
+                    waiting_for=web_task_waiting_for(thread.coordination),
+                    claims=web_task_claims(thread.coordination),
                     claims_total=thread.coordination.claims_total,
                 )
-                for thread in enriched
+                for thread in threads
                 if thread.coordination is not None
                 and (thread.coordination.waiting_for is not None or thread.coordination.claims)
             ),
@@ -1678,7 +1665,27 @@ class WebsiteOperationsApplication:
                     available_actions=actions,
                 )
             )
-        return WebScheduleListV1(schedules=tuple(projected))
+        list_defaults_fn = getattr(self._schedules, "list_kind_defaults", None)
+        if callable(list_defaults_fn):
+            can_manage_defaults, raw_defaults = await asyncio.to_thread(
+                list_defaults_fn, self._route(context)
+            )
+        else:
+            can_manage_defaults, raw_defaults = False, ()
+        kind_defaults = tuple(
+            WebScheduleKindDefaultV1(
+                schedule_kind=item.schedule_kind,
+                target_agent_type=item.target_agent_type,
+                set_by=item.set_by,
+                set_at_utc=item.set_at_utc,
+            )
+            for item in raw_defaults
+        )
+        return WebScheduleListV1(
+            schedules=tuple(projected),
+            kind_defaults=kind_defaults,
+            can_manage_kind_defaults=can_manage_defaults,
+        )
 
     async def control_web_chat_schedule(
         self,
@@ -1701,6 +1708,60 @@ class WebsiteOperationsApplication:
             schedule_id=request.schedule_id,
             action=request.action,
             success=bool(success),
+        )
+
+    async def control_web_chat_schedule_kind_default(
+        self,
+        request: WebScheduleKindDefaultControlRequestV1,
+    ) -> WebScheduleKindDefaultControlResultV1:
+        route = self._route(request.context)
+        if request.action == "set":
+            if not request.target_agent_type or not request.target_agent_type.strip():
+                raise ValueError("target_agent_type is required to set a schedule kind default.")
+            updated = await asyncio.to_thread(
+                self._schedules.set_kind_default,
+                schedule_kind=request.schedule_kind,
+                target_agent_type=request.target_agent_type.strip(),
+                route=route,
+            )
+            return WebScheduleKindDefaultControlResultV1(
+                action="set",
+                schedule_kind=request.schedule_kind.strip().lower(),
+                success=True,
+                message="Schedule kind default saved. Existing schedules were not moved.",
+                kind_defaults=tuple(
+                    WebScheduleKindDefaultV1(
+                        schedule_kind=item.schedule_kind,
+                        target_agent_type=item.target_agent_type,
+                        set_by=item.set_by,
+                        set_at_utc=item.set_at_utc,
+                    )
+                    for item in updated
+                ),
+            )
+        removed, updated = await asyncio.to_thread(
+            self._schedules.remove_kind_default,
+            schedule_kind=request.schedule_kind,
+            route=route,
+        )
+        return WebScheduleKindDefaultControlResultV1(
+            action="remove",
+            schedule_kind=request.schedule_kind.strip().lower(),
+            success=bool(removed),
+            message=(
+                "Schedule kind default removed. Existing schedules were not moved."
+                if removed
+                else "That schedule kind default was already removed."
+            ),
+            kind_defaults=tuple(
+                WebScheduleKindDefaultV1(
+                    schedule_kind=item.schedule_kind,
+                    target_agent_type=item.target_agent_type,
+                    set_by=item.set_by,
+                    set_at_utc=item.set_at_utc,
+                )
+                for item in updated
+            ),
         )
 
     async def emit_delivery_event(self, event: GatewayDeliveryEvent) -> bool:

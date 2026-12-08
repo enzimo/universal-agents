@@ -1457,6 +1457,8 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             logger=logger,
         )
+        from storage.schedule_repository import create_schedule_repository
+
         self._schedule_application = GatewayScheduleApplication(
             settings=GatewayScheduleSettings(
                 instance_name=config.instance_name,
@@ -1466,6 +1468,7 @@ class UserGateway:
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
                 manager_unavailable_text=transition_settings.unavailable_notice(),
+                team_id=config.manager.team_id,
             ),
             sessions=self._session_service,
             request_context=self._request_context_service,
@@ -1479,6 +1482,7 @@ class UserGateway:
             person_changes=(
                 person_changes := PersonChangeCheck(config, MembershipRoles(self.identity_repository))
             ),
+            kind_defaults_store=create_schedule_repository(config.manager_storage_settings),
         )
         self._person_changes = person_changes
         self._deferred_delivery_application = GatewayDeferredDeliveryApplication(

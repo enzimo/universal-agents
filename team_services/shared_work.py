@@ -127,6 +127,7 @@ from team_services.wire_helpers import (
     coordination_seen_note_wire as _seen_note_wire,
     coordination_wait_target_wire as _wait_target_wire,
     message_reply as _message_reply,
+    request_titles_tx as _request_titles_tx,
     short_text,
     utc as _utc,
 )
@@ -799,17 +800,7 @@ class SharedWorkOperations:
         dialect: SqlDialect,
         request_ids: Sequence[str],
     ) -> dict[str, str]:
-        unique_ids = sorted({str(r) for r in request_ids if r})
-        if not unique_ids:
-            return {}
-        p = dialect.bind
-        placeholders = ", ".join(p for _ in unique_ids)
-        rows = conn.execute(
-            f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
-            f"WHERE team_id = {p} AND request_id IN ({placeholders})",
-            (self._team_id, *unique_ids),
-        ).fetchall()
-        return {str(r[0]): _clean_title(r[1]) for r in rows}
+        return _request_titles_tx(conn, dialect, team_id=self._team_id, request_ids=request_ids)
 
     def _derive_request_state(
         self,

@@ -19,6 +19,7 @@ from team_transfer.schedule_records import (
     HeartbeatItemV1,
     HeartbeatSourceV1,
     ScheduledTargetV1,
+    ScheduleKindDefaultV1,
     ScheduleRecordKind,
     ScheduleTransferRecordV2,
     SessionRouteV1,
@@ -84,6 +85,7 @@ class ScheduleWriter:
             ScheduleRecordKind.HEARTBEAT_ITEM: self._heartbeat_item,
             ScheduleRecordKind.WORKER_BINDING: self._binding,
             ScheduleRecordKind.POOL_LIMIT: self._pool_limit,
+            ScheduleRecordKind.KIND_DEFAULT: self._kind_default,
         }
         writer = writers.get(record.kind)
         if writer is None:
@@ -252,6 +254,15 @@ class ScheduleWriter:
             until_utc=until_utc,
             set_by=change.set_by if change is not None else _TRANSFER_ACTOR,
             reason=f"Carried by the team transfer. {change.reason if change is not None else ''}".strip(),
+        )
+
+    def _kind_default(self, entry: ScheduleKindDefaultV1) -> None:
+        self.store.set_kind_default(
+            team_id=self.team_id,
+            schedule_kind=entry.schedule_kind,
+            target_agent_type=entry.target_agent_type,
+            set_by=entry.set_by,
+            set_at_utc=entry.set_at_utc,
         )
 
 

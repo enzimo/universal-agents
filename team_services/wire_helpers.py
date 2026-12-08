@@ -220,6 +220,34 @@ def coordination_seen_note_wire(
     return {"whose": "another_member"}
 
 
+def request_titles_tx(
+    conn: Any,
+    dialect: Any,
+    *,
+    team_id: str,
+    request_ids: Sequence[str],
+) -> dict[str, str]:
+    """Load bounded display titles for ``request_ids`` from ``change_requests`` (C62)."""
+
+    from storage.change_ledger import CHANGE_REQUESTS_TABLE
+    from storage.coordination_repository import CHANGE_REQUESTS_TITLE_COLUMN
+
+    unique_ids = sorted({str(r) for r in request_ids if r})
+    if not unique_ids:
+        return {}
+    p = dialect.bind
+    placeholders = ", ".join(p for _ in unique_ids)
+    rows = conn.execute(
+        f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
+        f"WHERE team_id = {p} AND request_id IN ({placeholders})",
+        (team_id, *unique_ids),
+    ).fetchall()
+    return {
+        str(row[0]): short_text(row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE)
+        for row in rows
+    }
+
+
 def collect_check_resources_tx(
     conn: Any,
     dialect: Any,
@@ -242,9 +270,7 @@ def collect_check_resources_tx(
     (``can_wait=False``).
     """
 
-    from storage.change_ledger import CHANGE_REQUESTS_TABLE
     from storage.coordination_repository import (
-        CHANGE_REQUESTS_TITLE_COLUMN,
         MAX_LIST_ITEMS,
         find_overlapping_claims,
         find_overlapping_waits,
@@ -293,20 +319,12 @@ def collect_check_resources_tx(
                 same_person_req_ids.add(note.request_id)
         raw_results.append((key, overlaps, notes, notes_total, waits))
 
-    titles: dict[str, str] = {}
-    if same_person_req_ids:
-        unique_ids = sorted(same_person_req_ids)
-        p = dialect.bind
-        placeholders = ", ".join(p for _ in unique_ids)
-        rows = conn.execute(
-            f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
-            f"WHERE team_id = {p} AND request_id IN ({placeholders})",
-            (team_id, *unique_ids),
-        ).fetchall()
-        for row in rows:
-            titles[str(row[0])] = short_text(
-                row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE
-            )
+    titles = request_titles_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        request_ids=sorted(same_person_req_ids),
+    )
 
     entries: list[dict[str, Any]] = []
     for key, overlaps, notes, notes_total, waits in raw_results:
@@ -355,6 +373,7 @@ __all__ = [
     "coordination_wait_target_wire",
     "message_reply",
     "record_busy_reply",
+    "request_titles_tx",
     "short_text",
     "utc",
     "valid_agent_id",

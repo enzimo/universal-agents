@@ -140,3 +140,96 @@ test("Settings -> Tasks renders waiting for another request (title + end time) a
   assert.equal(moreNodes[0].textContent, "+1 more claim(s)");
   controls.clear();
 });
+
+test("Settings -> Schedules renders Schedule kind defaults card for admins and hides it for non-admins (Phase S)", async () => {
+  const { createRuntimeViews } = await import("../assistant_gateway/onboarding_web/assets/chat_runtime_views.mjs");
+  const document = fakeDocument();
+  document.createDocumentFragment = () => {
+    const frag = document.createElement("div");
+    frag.isFragment = true;
+    return frag;
+  };
+  const objectivesContent = document.createElement("div");
+  const objectivesStatus = document.createElement("p");
+  const objectivesUpdatedAt = document.createElement("span");
+  const objectivesRefresh = document.createElement("button");
+  const posted = [];
+  let responsePayload = {
+    schedules: [],
+    kind_defaults: [
+      {
+        schedule_kind: "news brief",
+        target_agent_type: "ResearchWorker",
+        set_by: "usr_admin",
+        set_at_utc: "2026-12-07T19:00:00+00:00",
+      },
+    ],
+    can_manage_kind_defaults: true,
+  };
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  globalThis.document = document;
+  globalThis.window = {
+    UAActionFeedback: { beginRefresh: () => () => {} },
+    confirm: () => true,
+  };
+  try {
+    const sharedState = {
+      authSessionActive: true,
+      runtimeControlsView: "schedules",
+      runtimeControlsSessionKey: "website:web-chat:s1",
+      runtimeControlsRequest: null,
+      objectivesRequestInFlight: false,
+      objectivesSnapshotSignature: "",
+      runtimeControlSnapshots: new Map(),
+      objectivesContent,
+      objectivesUpdatedAt,
+      permissionCsrfToken: "csrf_1",
+    };
+    const views = createRuntimeViews({
+      sharedState,
+      runtime_viewsState: { objectivesStatus, objectivesRefresh },
+      lifecycle: { listen: (target, event, handler) => target.addEventListener(event, handler) },
+      requestClient: {
+        fetch: async (url, init) => {
+          if (init && init.method === "POST") {
+            posted.push({ url, body: JSON.parse(init.body) });
+            return {
+              ok: true,
+              text: async () => JSON.stringify({ success: true, message: "Saved", kind_defaults: [] }),
+            };
+          }
+          return { ok: true, text: async () => JSON.stringify(responsePayload) };
+        },
+      },
+      operations: {
+        uiElement: (tag, className, text) => {
+          const el = document.createElement(tag);
+          el.className = className || "";
+          if (text !== undefined) el.textContent = text;
+          return el;
+        },
+        parseApiResponse: async response => JSON.parse(await response.text()),
+        formatShortLocalTimestamp: iso => String(iso),
+        ensureRuntimeControlsSession: async () => {},
+        timestampElement: () => null,
+      },
+    });
+
+    await views.loadObjectives();
+    const cards = byClass(objectivesContent, "schedule-kind-defaults-card");
+    assert.equal(cards.length, 1);
+    const rows = byClass(objectivesContent, "schedule-kind-default-label");
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].textContent, /news brief → ResearchWorker · set by usr_admin/);
+
+    // Non-admin payload hides the Schedule kind defaults card.
+    responsePayload = { schedules: [], kind_defaults: [], can_manage_kind_defaults: false };
+    sharedState.objectivesSnapshotSignature = "";
+    await views.loadObjectives();
+    assert.equal(byClass(objectivesContent, "schedule-kind-defaults-card").length, 0);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});

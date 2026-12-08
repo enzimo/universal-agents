@@ -89,6 +89,7 @@ from custom_messages.enums import (
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_agents.pending_work_runtime import wake_scheduler
+from custom_tools.call_arg_rules import parse_bool_arg
 from custom_tools.providers._runtime import (
     _get_current_task_info,
     _link_to_objective,
@@ -520,6 +521,8 @@ def create_scheduled_job(
     requirements_json: str = "",
     action_type: str = "",
     fixed_message_text: str = "",
+    remember: bool = False,
+    override_reason: str = "",
 ) -> str | dict[str, Any]:
     """
     Create a new manager-owned ScheduledMessage tied to the current requester/session context.
@@ -537,6 +540,10 @@ def create_scheduled_job(
     For recurring jobs, provide compact schedule memory when useful. `notify` must be
     "on_change", "always", or "never"; flexible task-specific policy belongs under
     schedule_memory_json.policy.custom and compact task state under schedule_memory_json.state.domain.
+    When the team lead creates a task schedule with `schedule_kind`, a known kind auto-fills
+    `target_agent_type` (pass `override_reason` to pick another type for this schedule), while a
+    new kind asks you to pick a worker type or yourself; pass `remember=true` to save that choice
+    as the kind's default (grants no access and does not move existing schedules).
     """
     agent = get_agent_ref()
     if agent is None:
@@ -613,6 +620,58 @@ def create_scheduled_job(
                 {"error": "Current task is not linked to the active canonical user."}
             )
         is_recurring_job = interval_seconds > 0 or bool(cron_expression.strip())
+        remember_default = parse_bool_arg(remember, default=False)
+        resolved_target_agent_type = target_agent_type.strip()
+        is_lead = bool(getattr(agent, "is_team_lead", False))
+        normalized_kind = ""
+        kind_override_note: dict[str, str] | None = None
+        should_save_kind_default = False
+        if remember_default and not is_lead:
+            return failed({"error": "Only the team lead can save schedule kind defaults."})
+        if normalized_action_type == "task" and schedule_kind.strip():
+            from storage.schedule_repository import normalize_schedule_kind
+
+            normalized_kind = normalize_schedule_kind(schedule_kind)
+            if is_lead and normalized_kind:
+                team_id = str(getattr(agent, "team_id", "") or "").strip()
+                existing_default = (
+                    _schedule_store(agent).get_kind_default(team_id, normalized_kind)
+                    if team_id
+                    else None
+                )
+                if existing_default is not None:
+                    if not resolved_target_agent_type:
+                        resolved_target_agent_type = existing_default.target_agent_type
+                    elif resolved_target_agent_type != existing_default.target_agent_type:
+                        kind_override_note = {
+                            "default_agent_type": existing_default.target_agent_type,
+                            "chosen_agent_type": resolved_target_agent_type,
+                            "reason": (
+                                override_reason.strip()
+                                or "Lead selected an alternate agent type for this schedule."
+                            ),
+                        }
+                        if remember_default:
+                            should_save_kind_default = True
+                else:
+                    if not resolved_target_agent_type:
+                        return json.dumps(
+                            {
+                                "status": "choose_target_agent_type",
+                                "schedule_kind": normalized_kind,
+                                "lead_agent_type": str(getattr(agent, "named_agent_type", "") or ""),
+                                "available_agent_types": _available_agent_types_for_kind_default(agent),
+                                "message": (
+                                    f"No default agent type is set for schedule kind '{normalized_kind}'. "
+                                    "Choose a worker type from available_agent_types, or choose your own lead "
+                                    "type when runs need the lead (talking with the person, coordinating workers, "
+                                    "or Objective work sessions), and call create_scheduled_job again with "
+                                    "target_agent_type. Pass remember=true to save that choice as this kind's default."
+                                ),
+                            }
+                        )
+                    if remember_default:
+                        should_save_kind_default = True
         schedule_memory = (
             coerce_schedule_memory(
                 schedule_memory_json=schedule_memory_json,
@@ -624,6 +683,8 @@ def create_scheduled_job(
             if is_recurring_job or schedule_memory_json.strip() or schedule_kind.strip()
             else None
         )
+        if schedule_memory is not None and kind_override_note is not None:
+            schedule_memory.policy.custom["kind_default_override"] = kind_override_note
         scheduled_message = ScheduledMessage(
             schedule_id=schedule_id,
             schedule_name=schedule_name.strip() or None,
@@ -668,13 +729,33 @@ def create_scheduled_job(
             agent,
             _schedule_store(agent),
             scheduled_message,
-            target_agent_type=target_agent_type,
+            target_agent_type=resolved_target_agent_type,
             worker_policy_json=worker_policy_json,
             requirements_json=requirements_json,
             source_meta=task_info.meta,
         )
+        saved_kind_default: dict[str, str] | None = None
+        if should_save_kind_default and normalized_kind and resolved_target_agent_type:
+            team_id = str(getattr(agent, "team_id", "") or "").strip()
+            if team_id:
+                rec = _schedule_store(agent).set_kind_default(
+                    team_id=team_id,
+                    schedule_kind=normalized_kind,
+                    target_agent_type=resolved_target_agent_type,
+                    set_by=str(getattr(agent, "id", "") or getattr(agent, "named_agent_type", "") or "team_lead"),
+                )
+                saved_kind_default = {
+                    "schedule_kind": rec.schedule_kind,
+                    "target_agent_type": rec.target_agent_type,
+                    "set_by": rec.set_by,
+                    "set_at_utc": rec.set_at_utc,
+                }
         owner_vouched = _schedule_store(agent).is_owner_vouched(schedule_id)
         if worker_result and worker_result.get("status") in {"draft", "saved"}:
+            if saved_kind_default is not None:
+                worker_result["saved_kind_default"] = saved_kind_default
+            if resolved_target_agent_type:
+                worker_result.setdefault("target_agent_type", resolved_target_agent_type)
             if not owner_vouched:
                 worker_result["owner_vouched"] = False
                 worker_result["notice"] = (
@@ -696,6 +777,7 @@ def create_scheduled_job(
         payload = {
             "schedule_id": scheduled_message.schedule_id,
             "schedule_name": scheduled_message.schedule_name,
+            "target_agent_type": resolved_target_agent_type or None,
             "worker": worker_result,
             "objective_id": scheduled_message.objective_id,
             "next_fire_at": scheduled_message.next_fire_at,
@@ -710,6 +792,8 @@ def create_scheduled_job(
             if scheduled_message.payload_meta
             else None,
         }
+        if saved_kind_default is not None:
+            payload["saved_kind_default"] = saved_kind_default
         if not owner_vouched:
             payload["owner_vouched"] = False
             payload["notice"] = (
@@ -1254,6 +1338,108 @@ def pause_scheduled_job(
         return failed({"error": str(exc)})
 
 
+def _available_agent_types_for_kind_default(agent: Any) -> list[str]:
+    """List agent types the lead may pick for a new schedule kind (Phase S, §10)."""
+
+    found: set[str] = set()
+    lead_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    if lead_type:
+        found.add(lead_type)
+    definitions = getattr(agent, "agent_definitions", None)
+    if isinstance(definitions, dict):
+        for key in definitions:
+            name = str(key or "").strip()
+            if name:
+                found.add(name)
+    registry = getattr(agent, "agent_type_registry", None)
+    if registry is not None:
+        list_types = getattr(registry, "list_agent_types", None)
+        if callable(list_types):
+            try:
+                for item in list_types() or ():
+                    name = str(getattr(item, "named_agent_type", item) or "").strip()
+                    if name:
+                        found.add(name)
+            except Exception:
+                pass
+    return sorted(found)
+
+
+@tool
+def manage_schedule_kind_defaults(
+    action: str,
+    schedule_kind: str = "",
+    target_agent_type: str = "",
+) -> str | dict[str, Any]:
+    """List, set, or remove team-wide default agent types for schedule kinds (team lead only).
+
+    Actions: `list`, `set` (requires `schedule_kind` and `target_agent_type`), or
+    `remove` (requires `schedule_kind`). Defaults grant no access and do not move
+    existing schedules; use `configure_scheduled_worker` to move an existing schedule.
+    """
+    agent = get_agent_ref()
+    if agent is None:
+        return failed({"error": "Agent reference not set"})
+    if not getattr(agent, "is_team_lead", False):
+        return failed({"error": "Only the team lead can manage schedule kind defaults."})
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return failed({"error": "Team id is not set on this agent."})
+    normalized_action = str(action or "").strip().lower()
+    store = _schedule_store(agent)
+    try:
+        if normalized_action == "list":
+            rows = store.list_kind_defaults(team_id)
+            return json.dumps(
+                {
+                    "status": "ok",
+                    "kind_defaults": [
+                        {
+                            "schedule_kind": row.schedule_kind,
+                            "target_agent_type": row.target_agent_type,
+                            "set_by": row.set_by,
+                            "set_at_utc": row.set_at_utc,
+                        }
+                        for row in rows
+                    ],
+                }
+            )
+        if normalized_action == "set":
+            if not schedule_kind.strip() or not target_agent_type.strip():
+                return failed({"error": "set requires both schedule_kind and target_agent_type."})
+            rec = store.set_kind_default(
+                team_id=team_id,
+                schedule_kind=schedule_kind,
+                target_agent_type=target_agent_type,
+                set_by=str(getattr(agent, "id", "") or getattr(agent, "named_agent_type", "") or "team_lead"),
+            )
+            return json.dumps(
+                {
+                    "status": "saved",
+                    "schedule_kind": rec.schedule_kind,
+                    "target_agent_type": rec.target_agent_type,
+                    "set_by": rec.set_by,
+                    "set_at_utc": rec.set_at_utc,
+                    "note": "Default saved for future schedules of this kind. Existing schedules were not moved and no access was granted.",
+                }
+            )
+        if normalized_action == "remove":
+            if not schedule_kind.strip():
+                return failed({"error": "remove requires schedule_kind."})
+            removed = store.remove_kind_default(team_id, schedule_kind)
+            return json.dumps(
+                {
+                    "status": "removed" if removed else "not_found",
+                    "schedule_kind": schedule_kind.strip().lower(),
+                    "removed": removed,
+                    "note": "Existing schedules were not moved.",
+                }
+            )
+        return failed({"error": "action must be 'list', 'set', or 'remove'."})
+    except Exception as exc:
+        return failed({"error": str(exc)})
+
+
 # Seeing the person's schedules and recording one's own scheduled run is every
 # agent's own work (catalog fn:schedule_runs, agent_runtime); changing
 # schedules needs a grant (fn:schedules), and changing a schedule the runtime
@@ -1279,5 +1465,6 @@ PROVIDER = ToolProvider(
         disable_scheduled_job,
         resume_scheduled_job,
         pause_scheduled_job,
+        manage_schedule_kind_defaults,
     ),
 )

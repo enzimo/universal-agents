@@ -381,3 +381,88 @@ async def test_list_tasks_and_thread_coordination_cache_project_inventory_waitin
     rendered = _render_inventory_text(valid_inventory["roots"], [])
     assert "Waiting for another request (Q4 Board Deck) until 2026-12-07T19:45:00.000Z" in rendered
     assert "Live claims: file:team/q4.md (until 2026-12-07T19:30:00.000Z) (+2 more)" in rendered
+
+
+@pytest.mark.asyncio
+async def test_c60_hanging_inventory_backs_off_nonblocking_and_list_tasks_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C60: Failed/timed-out coordination refreshes enter cooldown so subsequent reads return at once
+    without re-querying, schedule_refresh_if_stale does not block callers, and list_tasks bounds
+    inventory enrichment so a hanging team service never stalls Settings -> Tasks."""
+
+    import asyncio
+    import time
+    from assistant_gateway.application import website_tasks
+    from assistant_gateway.application.website_tasks import ThreadCoordinationCache
+
+    calls = 0
+
+    class _HangingInventoryTeam:
+        async def request(self, kind: str, body: dict, *, person_id: str) -> dict:
+            nonlocal calls
+            if kind == "tasks.list":
+                return {
+                    "outcome": "ok",
+                    "tasks": [
+                        {
+                            "task_id": "root_1",
+                            "state": "in_progress",
+                            "problem_statement": "Work",
+                            "is_current": True,
+                        }
+                    ],
+                    "total": 1,
+                    "queued_count": 0,
+                    "current_count": 1,
+                    "queue_digest": "a" * 64,
+                }
+            calls += 1
+            await asyncio.sleep(30.0)
+            return {"outcome": "ok", "roots": [], "schedules": [], "total": 0}
+
+    hanging = _HangingInventoryTeam()
+    now_box = [100.0]
+    cache = ThreadCoordinationCache(
+        hanging,  # type: ignore[arg-type]
+        ttl_seconds=4.0,
+        timeout_seconds=0.2,
+        clock=lambda: now_box[0],
+    )
+
+    # 1. schedule_refresh_if_stale starts background task and returns immediately (non-blocking).
+    t0 = time.monotonic()
+    bg = cache.schedule_refresh_if_stale("owner", has_active=True)
+    assert (time.monotonic() - t0) < 0.05
+    assert bg is not None
+    await bg  # times out in 0.2s and records failure cooldown
+    assert calls == 1
+    assert cache.is_stale("owner") is False
+
+    # 2. Second call within cooldown returns immediately and sends NO second request!
+    t1 = time.monotonic()
+    await cache.refresh_if_stale("owner", has_active=True)
+    assert (time.monotonic() - t1) < 0.05
+    assert calls == 1
+
+    # 3. After cooldown passes, is_stale becomes True again.
+    now_box[0] = 105.0
+    assert cache.is_stale("owner") is True
+
+    # 4. list_tasks returns tasks.list rows within the bounded timeout even when tasks.inventory hangs!
+    monkeypatch.setattr(website_tasks, "COORDINATION_REFRESH_TIMEOUT_SECONDS", 0.2)
+    context = GatewayRouteContextV1(
+        session_key="session",
+        canonical_user_id="owner",
+        channel_name="website",
+        user_id="user",
+        chat_id="web-chat",
+    )
+    t2 = time.monotonic()
+    listed = await list_tasks(hanging, WebTaskListRequestV1(context=context, agent_id="lead"))  # type: ignore[arg-type]
+    elapsed = time.monotonic() - t2
+    assert elapsed < 1.0
+    assert len(listed.tasks) == 1
+    assert listed.tasks[0].root_task_id == "root_1"
+    assert listed.tasks[0].waiting_for is None
+    assert listed.tasks[0].claims == ()

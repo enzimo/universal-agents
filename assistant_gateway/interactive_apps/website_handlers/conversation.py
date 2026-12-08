@@ -108,12 +108,9 @@ class WebsiteConversationHandlers:
             self._read_web_chat_sessions_sync, request
         )
         has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
-        refresh = getattr(self.application.sessions, "refresh_thread_coordination", None)
-        if has_active and callable(refresh):
-            await refresh(owner_canonical_user_id=owner, has_active=True)
-            apply_coord = getattr(self.application.sessions, "apply_cached_coordination", None)
-            if callable(apply_coord):
-                listed = apply_coord(owner, listed)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
         sessions = [thread_list_payload(thread) for thread in listed]
         return web.json_response(
             {
@@ -229,9 +226,9 @@ class WebsiteConversationHandlers:
             return sync_result
         owner, web_session, page, actions, listed = sync_result
         has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
-        refresh = getattr(self.application.sessions, "refresh_thread_coordination", None)
-        if has_active and callable(refresh):
-            await refresh(owner_canonical_user_id=owner, has_active=True)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
         build_states = getattr(self.application.sessions, "build_thread_states", None)
         if callable(build_states):
             thread_states = build_states(owner_canonical_user_id=owner, threads=listed)

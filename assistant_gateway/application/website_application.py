@@ -630,8 +630,34 @@ class WebScheduleV1(WebsiteContractV1):
     ] = ()
 
 
+class WebScheduleKindDefaultV1(WebsiteContractV1):
+    """One team-wide default agent type for a free-text schedule kind (Phase S)."""
+
+    schedule_kind: str = Field(min_length=1, max_length=120)
+    target_agent_type: str = Field(min_length=1, max_length=200)
+    set_by: str = Field(min_length=1, max_length=240)
+    set_at_utc: str = Field(min_length=1, max_length=80)
+
+
 class WebScheduleListV1(WebsiteContractV1):
     schedules: tuple[WebScheduleV1, ...]
+    kind_defaults: tuple[WebScheduleKindDefaultV1, ...] = ()
+    can_manage_kind_defaults: bool = False
+
+
+class WebScheduleKindDefaultControlRequestV1(WebsiteContractV1):
+    context: GatewayRouteContextV1
+    action: Literal["set", "remove"]
+    schedule_kind: str = Field(min_length=1, max_length=120)
+    target_agent_type: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class WebScheduleKindDefaultControlResultV1(WebsiteContractV1):
+    action: Literal["set", "remove"]
+    schedule_kind: str
+    success: bool
+    message: str
+    kind_defaults: tuple[WebScheduleKindDefaultV1, ...] = ()
 
 
 class WebScheduleControlRequestV1(WebsiteContractV1):
@@ -1294,6 +1320,12 @@ class WebOperationsApplication(Protocol):
         request: WebScheduleControlRequestV1,
     ) -> WebScheduleControlResultV1:
         """Apply one exact schedule lifecycle action."""
+
+    async def control_web_chat_schedule_kind_default(
+        self,
+        request: WebScheduleKindDefaultControlRequestV1,
+    ) -> WebScheduleKindDefaultControlResultV1:
+        """Set or remove one team-wide schedule kind default (administrators only)."""
 
     async def emit_delivery_event(self, event: GatewayDeliveryEvent) -> bool:
         """Emit a normalized delivery event through the configured output port."""
