@@ -28,13 +28,28 @@ def quote_external_text(value: Any) -> str:
     return f'"{escaped}"' if escaped else '""'
 
 
-def _sanitize_note(note: Mapping[str, Any], *, from_other_request: bool) -> tuple[dict[str, Any], bool]:
+def sanitize_seen_note(note: Mapping[str, Any], *, from_other_request: bool = False) -> tuple[dict[str, Any], bool]:
+    """Quote model-written fields on a ``coordination_seen_note`` from another request (C37, C57).
+
+    ``another_member`` notes stay minimal (``{"whose": "another_member"}``) per §7.7.
+    ``same_person`` notes quote both ``title`` and ``text``; ``team_maintenance`` notes quote ``text``
+    (and ``title`` if present).
+    """
+
+    whose = note.get("whose")
+    if whose == "another_member":
+        return {"whose": "another_member"}, False
     out = dict(note)
-    whose = out.get("whose")
-    if (from_other_request or whose in _EXTERNAL_WHOSE) and "text" in out:
-        out["text"] = quote_external_text(out["text"])
-        return out, True
-    return out, False
+    changed = False
+    is_external = from_other_request or whose in _EXTERNAL_WHOSE
+    if is_external:
+        if "title" in out and out["title"] is not None:
+            out["title"] = quote_external_text(out["title"])
+            changed = True
+        if "text" in out and out["text"] is not None:
+            out["text"] = quote_external_text(out["text"])
+            changed = True
+    return out, changed
 
 
 def _sanitize_holder(holder: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -48,7 +63,9 @@ def _sanitize_holder(holder: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     return out, changed
 
 
-def _sanitize_claim(claim: Mapping[str, Any], *, from_other_request: bool) -> tuple[dict[str, Any], bool]:
+def sanitize_seen_claim(claim: Mapping[str, Any], *, from_other_request: bool = False) -> tuple[dict[str, Any], bool]:
+    """Quote model-written fields on a ``coordination_seen_claim`` from another request (C37, C57)."""
+
     out = dict(claim)
     changed = False
     holder = out.get("holder")
@@ -59,25 +76,6 @@ def _sanitize_claim(claim: Mapping[str, Any], *, from_other_request: bool) -> tu
     if from_other_request and "reason" in out and out["reason"] is not None:
         out["reason"] = quote_external_text(out["reason"])
         changed = True
-    return out, changed
-
-
-def sanitize_record_busy_claim(claim: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Quote model-written fields on a ``record_busy`` or enriched claim block from another request."""
-
-    out = dict(claim)
-    changed = False
-    whose = out.get("whose")
-    if whose in _EXTERNAL_WHOSE:
-        for field in ("title", "reason", "last_activity"):
-            if field in out and out[field] is not None:
-                out[field] = quote_external_text(out[field])
-                changed = True
-    holder = out.get("holder")
-    if isinstance(holder, Mapping):
-        sanitized_holder, holder_changed = _sanitize_holder(holder)
-        out["holder"] = sanitized_holder
-        changed = changed or holder_changed
     return out, changed
 
 
@@ -98,7 +96,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 new_claims = []
                 for c in item["claims"]:
                     if isinstance(c, Mapping):
-                        sc, ch = _sanitize_claim(c, from_other_request=False)
+                        sc, ch = sanitize_seen_claim(c, from_other_request=False)
                         any_external = any_external or ch
                         new_claims.append(sc)
                     else:
@@ -108,7 +106,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 new_notes = []
                 for n in item["notes"]:
                     if isinstance(n, Mapping):
-                        sn, ch = _sanitize_note(n, from_other_request=False)
+                        sn, ch = sanitize_seen_note(n, from_other_request=False)
                         any_external = any_external or ch
                         new_notes.append(sn)
                     else:
@@ -124,7 +122,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 g_notes = []
                 for n in group["notes"]:
                     if isinstance(n, Mapping):
-                        sn, ch = _sanitize_note(n, from_other_request=False)
+                        sn, ch = sanitize_seen_note(n, from_other_request=False)
                         any_external = any_external or ch
                         g_notes.append(sn)
                     else:
@@ -141,7 +139,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 c_claims = []
                 for c in conf["claims"]:
                     if isinstance(c, Mapping):
-                        sc, ch = _sanitize_claim(c, from_other_request=False)
+                        sc, ch = sanitize_seen_claim(c, from_other_request=False)
                         any_external = any_external or ch
                         c_claims.append(sc)
                     else:
@@ -166,7 +164,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 r_claims = []
                 for c in item["claims"]:
                     if isinstance(c, Mapping):
-                        sc, ch = _sanitize_claim(c, from_other_request=True)
+                        sc, ch = sanitize_seen_claim(c, from_other_request=True)
                         any_external = any_external or ch
                         r_claims.append(sc)
                     else:
@@ -176,7 +174,7 @@ def sanitize_shared_work_reply(reply: Mapping[str, Any]) -> dict[str, Any]:
                 r_notes = []
                 for n in item["notes"]:
                     if isinstance(n, Mapping):
-                        sn, ch = _sanitize_note(n, from_other_request=True)
+                        sn, ch = sanitize_seen_note(n, from_other_request=True)
                         any_external = any_external or ch
                         r_notes.append(sn)
                     else:
@@ -197,6 +195,7 @@ __all__ = [
     "SHARED_WORK_WAIT_RESPONSE_KIND",
     "SHARED_WORK_WAIT_STARTED_EVENT",
     "quote_external_text",
-    "sanitize_record_busy_claim",
+    "sanitize_seen_claim",
+    "sanitize_seen_note",
     "sanitize_shared_work_reply",
 ]

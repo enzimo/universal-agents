@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+import inspect
 import json
 import logging
 
@@ -14,14 +15,28 @@ HEARTBEAT_SECONDS = 2
 WRITE_TIMEOUT_SECONDS = 10
 
 
+async def _invoke_reader(
+    read_events: Callable[[str | None], web.Response | Awaitable[web.Response]],
+    cursor: str | None,
+) -> web.Response:
+    if inspect.iscoroutinefunction(read_events):
+        awaited: web.Response = await read_events(cursor)
+        return awaited
+    result = await asyncio.to_thread(read_events, cursor)
+    if inspect.isawaitable(result):
+        resolved: web.Response = await result
+        return resolved
+    return result
+
+
 async def stream_events(
-    request: web.Request, read_events: Callable[[str | None], web.Response]
+    request: web.Request,
+    read_events: Callable[[str | None], web.Response | Awaitable[web.Response]],
 ) -> web.StreamResponse:
     cursor = str(request.query.get("after") or "").strip() or None
     # Reject unauthenticated requests before sending streaming headers. Each
-    # read runs in a worker thread: it reads the database several times, every
-    # HEARTBEAT_SECONDS for every open tab (website_handlers.off_loop).
-    page = await asyncio.to_thread(read_events, cursor)
+    # read runs its database work in a worker thread (website_handlers.off_loop).
+    page = await _invoke_reader(read_events, cursor)
     response = web.StreamResponse(
         headers={
             "Content-Type": "text/event-stream",
@@ -44,7 +59,7 @@ async def stream_events(
             await asyncio.sleep(0 if payload.get("has_more") else HEARTBEAT_SECONDS)
             try:
                 # Recheck the cookie, user, and current ownership on every read.
-                page = await asyncio.to_thread(read_events, cursor)
+                page = await _invoke_reader(read_events, cursor)
             except (web.HTTPUnauthorized, web.HTTPForbidden):
                 await asyncio.wait_for(
                     response.write(b"event: unauthorized\ndata: {}\n\n"),

@@ -520,6 +520,26 @@ class WebRuntimeWorkCancellationReceiptV1(WebsiteContractV1):
     message: str = ""
 
 
+class WebTaskClaimV1(WebsiteContractV1):
+    """One live coordination claim held by an active request (§7.8)."""
+
+    claim_id: str
+    resources: tuple[str, ...] = ()
+    ends_at: str
+    extensions_left: int = 0
+    reason: str = ""
+
+
+class WebTaskWaitingForV1(WebsiteContractV1):
+    """What an active request is waiting for and when the wait ends (§7.8)."""
+
+    type: Literal["request", "resource"]
+    ends_by: str
+    title: str | None = None
+    root_task_id: str | None = None
+    resource: str | None = None
+
+
 class WebTaskV1(WebsiteContractV1):
     root_task_id: str
     state: str
@@ -533,6 +553,9 @@ class WebTaskV1(WebsiteContractV1):
     owner_agent_id: str | None = None
     owner_agent_name: str | None = None
     answer: str | None = None
+    claims: tuple[WebTaskClaimV1, ...] = ()
+    claims_total: int = 0
+    waiting_for: WebTaskWaitingForV1 | None = None
 
 
 class WebTaskListRequestV1(WebsiteContractV1):
@@ -689,6 +712,15 @@ class WebChatThreadWorkingV1(WebsiteContractV1):
     agents: tuple[WebChatWorkingAgentV1, ...] = Field(min_length=1, max_length=64)
 
 
+class WebChatThreadCoordinationV1(WebsiteContractV1):
+    """Live coordination status (waiting for another request, live claims) for one listed thread (§7.8)."""
+
+    session_key: str = Field(min_length=1, max_length=240)
+    waiting_for: WebTaskWaitingForV1 | None = None
+    claims: tuple[WebTaskClaimV1, ...] = ()
+    claims_total: int = 0
+
+
 class WebChatThreadStatesV1(WebsiteContractV1):
     """Live thread-list state each open page compares on every event read.
 
@@ -714,6 +746,8 @@ class WebChatThreadStatesV1(WebsiteContractV1):
     # Listed threads whose running request agents work on now, from the agents' signed records matched to the
     # thread's own running request (request_agents_service.working). The page pulses their trail triangles.
     working: tuple[WebChatThreadWorkingV1, ...] = ()
+    # Listed threads waiting for another request or holding live coordination claims (from tasks.inventory, §7.8).
+    coordination: tuple[WebChatThreadCoordinationV1, ...] = ()
 
 
 # How many threads the sidebar lists. The sessions route and every live read

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.values import parse_timestamp
@@ -219,6 +220,126 @@ def coordination_seen_note_wire(
     return {"whose": "another_member"}
 
 
+def collect_check_resources_tx(
+    conn: Any,
+    dialect: Any,
+    *,
+    team_id: str,
+    resource_keys: Sequence[str],
+    viewer_request_id: str,
+    viewer_person_id: str,
+    now: datetime,
+    include_waits: bool = False,
+    can_wait_fn: Optional[Callable[[str, list[Any], list[Any]], bool]] = None,
+) -> list[dict[str, Any]]:
+    """Shared per-resource ``shared_work.check`` query and entry builder (C59).
+
+    Reads overlapping claims and active notes per key (and overlapping waits when
+    ``include_waits=True``), resolves titles strictly for ``same_person`` requests,
+    and formats claims/notes through ``coordination_seen_claim_wire`` and
+    ``coordination_seen_note_wire``. Callers supply ``can_wait_fn`` when policy
+    and wait-loop checks apply (``svc.team``); local host checks pass ``None``
+    (``can_wait=False``).
+    """
+
+    from storage.change_ledger import CHANGE_REQUESTS_TABLE
+    from storage.coordination_repository import (
+        CHANGE_REQUESTS_TITLE_COLUMN,
+        MAX_LIST_ITEMS,
+        find_overlapping_claims,
+        find_overlapping_waits,
+        list_resource_notes,
+        person_scope_for_key,
+    )
+
+    raw_results: list[tuple[str, list[Any], list[Any], int, list[Any]]] = []
+    same_person_req_ids: set[str] = set()
+    for key in resource_keys:
+        scope = person_scope_for_key(key, viewer_person_id)
+        overlaps = find_overlapping_claims(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=key,
+            person_scope=scope,
+            now=now,
+        )
+        notes, notes_total = list_resource_notes(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=key,
+            person_scope=scope,
+            now=now,
+            limit=MAX_LIST_ITEMS,
+        )
+        waits: list[Any] = (
+            find_overlapping_waits(
+                conn,
+                dialect,
+                team_id=team_id,
+                resource_key=key,
+                person_scope=scope,
+                now=now,
+            )
+            if include_waits
+            else []
+        )
+        for oc in overlaps[:MAX_LIST_ITEMS]:
+            if viewer_person_id and oc.claim.person_id == viewer_person_id and oc.claim.request_id != viewer_request_id:
+                same_person_req_ids.add(oc.claim.request_id)
+        for note in notes:
+            if viewer_person_id and note.person_id == viewer_person_id and note.request_id != viewer_request_id:
+                same_person_req_ids.add(note.request_id)
+        raw_results.append((key, overlaps, notes, notes_total, waits))
+
+    titles: dict[str, str] = {}
+    if same_person_req_ids:
+        unique_ids = sorted(same_person_req_ids)
+        p = dialect.bind
+        placeholders = ", ".join(p for _ in unique_ids)
+        rows = conn.execute(
+            f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
+            f"WHERE team_id = {p} AND request_id IN ({placeholders})",
+            (team_id, *unique_ids),
+        ).fetchall()
+        for row in rows:
+            titles[str(row[0])] = short_text(
+                row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE
+            )
+
+    entries: list[dict[str, Any]] = []
+    for key, overlaps, notes, notes_total, waits in raw_results:
+        can_wait = bool(can_wait_fn(key, overlaps, waits)) if can_wait_fn is not None else False
+        entries.append(
+            {
+                "resource": key,
+                "claims": [
+                    coordination_seen_claim_wire(
+                        oc,
+                        viewer_request_id=viewer_request_id,
+                        viewer_person_id=viewer_person_id,
+                        titles=titles,
+                    )
+                    for oc in overlaps[:MAX_LIST_ITEMS]
+                ],
+                "claims_total": len(overlaps),
+                "notes": [
+                    coordination_seen_note_wire(
+                        note,
+                        viewer_request_id=viewer_request_id,
+                        viewer_person_id=viewer_person_id,
+                        titles=titles,
+                    )
+                    for note in notes[:MAX_LIST_ITEMS]
+                ],
+                "notes_total": notes_total,
+                "can_wait": can_wait,
+            }
+        )
+    return entries
+
+
 __all__ = [
     "AGENT_ID_RE",
     "AGENT_TYPE_RE",
@@ -227,6 +348,7 @@ __all__ = [
     "DEFAULT_EMPTY_MESSAGE_FALLBACK",
     "DEFAULT_MESSAGE_MAX_CHARS",
     "RECORD_ID_RE",
+    "collect_check_resources_tx",
     "coordination_claim_wire",
     "coordination_seen_claim_wire",
     "coordination_seen_note_wire",

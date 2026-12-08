@@ -60,6 +60,7 @@ from assistant_gateway.application.website_application import (
     WebChatThreadPlacementResult,
     ActivatedWebEnrollmentTokenV1,
     WEB_CHAT_CHAT_ID,
+    WebChatThreadCoordinationV1,
     WebChatThreadStatesV1,
     WebChatThreadWorkingV1,
     WebChatWorkingAgentV1,
@@ -134,7 +135,13 @@ from assistant_gateway.application.website_application import (
     WebTaskListRequestV1, WebTaskListV1, WebTaskControlRequestV1, WebTaskControlResultV1,
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
-from assistant_gateway.application.website_tasks import list_tasks, control_tasks
+from assistant_gateway.application.website_tasks import (
+    ThreadCoordinationCache,
+    _to_web_claims,
+    _to_web_waiting_for,
+    control_tasks,
+    list_tasks,
+)
 from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dark_keys
 
 LOGGER = logging.getLogger(__name__)
@@ -383,6 +390,7 @@ class WebsiteSessionApplication:
         proactive_session_key: str,
         clock: GatewayClock,
         request_agents: GatewayRequestAgents | None = None,
+        thread_coordination: ThreadCoordinationCache | None = None,
     ) -> None:
         self._sessions = sessions
         self._session_repository = session_repository
@@ -403,6 +411,8 @@ class WebsiteSessionApplication:
         # Web Chat's agent trail: who works on each listed thread now, and the names the page shows
         # (request_agents_service). None where the gateway has no team view: rows then show their stored trail.
         self._request_agents = request_agents
+        # Live coordination (waiting_for & live claims from tasks.inventory) per person (§7.8).
+        self._thread_coordination = thread_coordination
         # When a failure to read who works was last logged, per person (``_with_agents``).
         self._agents_failure_logged: dict[str, float] = {}
 
@@ -471,13 +481,57 @@ class WebsiteSessionApplication:
         except Exception:
             self._log_agents_failure(owner_canonical_user_id)
             working, catalog_names = {}, None
+        coord_by_session = (
+            self._thread_coordination.lookup(owner_canonical_user_id, threads)
+            if self._thread_coordination is not None
+            else {}
+        )
         shown = []
         for thread in threads:
             named = {(agent.agent_type, agent.lead) for agent in thread.trail.agents}
             named |= {(entry.agent.agent_type, entry.agent.lead) for entry in thread.trail.entries if entry.agent}
             names = self._trail_names(sorted(named), catalog_names, owner_canonical_user_id)
-            shown.append(replace(thread, working=working.get(thread.session_key, ()), agent_names=names))
+            shown.append(
+                replace(
+                    thread,
+                    working=working.get(thread.session_key, ()),
+                    agent_names=names,
+                    coordination=coord_by_session.get(thread.session_key),
+                )
+            )
         return shown
+
+    def apply_cached_coordination(
+        self,
+        owner_canonical_user_id: str,
+        threads: list[WebChatThread],
+    ) -> list[WebChatThread]:
+        """Overlay the latest in-memory coordination snapshot onto already-listed threads (0 DB reads)."""
+
+        if self._thread_coordination is None or not threads:
+            return threads
+        coord_by_session = self._thread_coordination.lookup(owner_canonical_user_id, threads)
+        if not coord_by_session:
+            return threads
+        return [
+            replace(thread, coordination=coord_by_session.get(thread.session_key, thread.coordination))
+            for thread in threads
+        ]
+
+    async def refresh_thread_coordination(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        has_active: bool,
+    ) -> None:
+        """Refresh the person's cached ``tasks.inventory`` coordination state when stale and active (§7.8)."""
+
+        if self._thread_coordination is None or not has_active:
+            return
+        await self._thread_coordination.refresh_if_stale(
+            owner_canonical_user_id,
+            has_active=has_active,
+        )
 
     def _trail_names(
         self,
@@ -505,24 +559,25 @@ class WebsiteSessionApplication:
             exc_info=True,
         )
 
-    def web_chat_thread_states(
+    def build_thread_states(
         self,
         *,
         owner_canonical_user_id: str,
+        threads: list[WebChatThread],
     ) -> WebChatThreadStatesV1:
-        threads = self.list_web_chat_threads(
-            owner_canonical_user_id=owner_canonical_user_id,
-        )
+        """Build ``WebChatThreadStatesV1`` from already-listed threads using in-memory state only."""
+
+        enriched = self.apply_cached_coordination(owner_canonical_user_id, threads)
         awaiting = self._awaiting_reply_session_keys()
         return WebChatThreadStatesV1(
-            threads_revision=web_chat_threads_revision(threads),
+            threads_revision=web_chat_threads_revision(enriched),
             busy_session_keys=tuple(
                 thread.session_key
-                for thread in threads
+                for thread in enriched
                 if thread.session_key in awaiting
             ),
             open_request_session_keys=tuple(
-                thread.session_key for thread in threads if thread.has_open_request
+                thread.session_key for thread in enriched if thread.has_open_request
             ),
             working=tuple(
                 WebChatThreadWorkingV1(
@@ -532,9 +587,33 @@ class WebsiteSessionApplication:
                         for agent in thread.working
                     ),
                 )
-                for thread in threads
+                for thread in enriched
                 if thread.working
             ),
+            coordination=tuple(
+                WebChatThreadCoordinationV1(
+                    session_key=thread.session_key,
+                    waiting_for=_to_web_waiting_for(thread.coordination),
+                    claims=_to_web_claims(thread.coordination),
+                    claims_total=thread.coordination.claims_total,
+                )
+                for thread in enriched
+                if thread.coordination is not None
+                and (thread.coordination.waiting_for is not None or thread.coordination.claims)
+            ),
+        )
+
+    def web_chat_thread_states(
+        self,
+        *,
+        owner_canonical_user_id: str,
+    ) -> WebChatThreadStatesV1:
+        threads = self.list_web_chat_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+        )
+        return self.build_thread_states(
+            owner_canonical_user_id=owner_canonical_user_id,
+            threads=threads,
         )
 
     def can_access_web_chat_session(

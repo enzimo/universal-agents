@@ -21,30 +21,24 @@ from custom_agents.agent_requests import ask_team
 from custom_agents.change_writers import resolve_coordination_root_task_id, verified_work
 from custom_agents.shared_work_context import record_coordination_write_refused
 from custom_agents.shared_work_keys import file_path_to_resource_key
-from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE, quote_external_text
+from custom_agents.shared_work_text import (
+    EXTERNAL_TEXT_NOTICE,
+    sanitize_seen_claim,
+    sanitize_seen_note,
+)
 from custom_agents.task_authority import resolve_active_root_task_authority
 from custom_messages.enums import ChangeRefusal
 from custom_tools.runtime_context import active_tool_call, bound_task_id
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from storage.change_ledger import CHANGE_REQUESTS_TABLE
 from storage.config import StorageSettings
 from storage.coordination_repository import (
-    CHANGE_REQUESTS_TITLE_COLUMN,
     MAX_LIST_ITEMS,
     coordination_tables_present,
-    find_overlapping_claims,
-    list_resource_notes,
-    person_scope_for_key,
 )
 from storage.postgres_connection import connect_postgres
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
-from team_services.wire_helpers import (
-    DEFAULT_COORDINATION_TITLE,
-    coordination_seen_claim_wire,
-    coordination_seen_note_wire,
-    short_text,
-)
+from team_services.wire_helpers import collect_check_resources_tx
 
 logger = logging.getLogger(__name__)
 
@@ -118,62 +112,40 @@ def _format_holder_description(claim: Mapping[str, Any]) -> str:
 
 
 def _sanitize_seen_note(raw_note: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Quote model-written fields on a wire ``coordination_seen_note`` in place; keep ``another_member`` minimal."""
+    """Quote model-written fields via the single shared quoter (C57); add plain notice for ``another_member``."""
 
-    whose = str(raw_note.get("whose") or "another_member")
-    if whose == "another_member":
-        # §7.7 / frozen schema: another_member notes carry ONLY whose (+ plain notice, never written_at or text).
+    sanitized, any_quoted = sanitize_seen_note(raw_note, from_other_request=False)
+    if sanitized.get("whose") == "another_member":
         return {"whose": "another_member", "message": _OTHER_MEMBER_NOTE_TEXT}, False
-
-    out: dict[str, Any] = {"whose": whose}
-    any_quoted = False
-    for keep in ("note_id", "root_task_id", "written_at"):
-        if raw_note.get(keep):
-            out[keep] = raw_note[keep]
-    if raw_note.get("title") is not None:
-        if whose == "same_person":
-            out["title"] = quote_external_text(raw_note["title"])
-            any_quoted = True
-        else:
-            out["title"] = str(raw_note["title"])
-    if raw_note.get("text") is not None:
-        if whose in {"same_person", "team_maintenance"}:
-            out["text"] = quote_external_text(raw_note["text"])
-            any_quoted = True
-        else:
-            out["text"] = str(raw_note["text"])
-    return out, any_quoted
+    return sanitized, any_quoted
 
 
 def _sanitize_seen_claim_for_model(seen_claim: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Flatten & quote a wire ``coordination_seen_claim`` (nested ``holder``) for model presentation."""
+    """Quote via the single shared quoter (C57) and flatten nested ``holder`` for model presentation."""
 
-    raw_holder = seen_claim.get("holder")
+    quoted_claim, any_quoted = sanitize_seen_claim(seen_claim, from_other_request=False)
+    raw_holder = quoted_claim.get("holder")
     holder: Mapping[str, Any] = raw_holder if isinstance(raw_holder, Mapping) else {}
     whose = str(holder.get("whose") or "another_member")
     out: dict[str, Any] = {
-        "claim_id": str(seen_claim.get("claim_id") or ""),
-        "resource": str(seen_claim.get("resource") or ""),
-        "ends_at": str(seen_claim.get("ends_at") or ""),
+        "claim_id": str(quoted_claim.get("claim_id") or ""),
+        "resource": str(quoted_claim.get("resource") or ""),
+        "ends_at": str(quoted_claim.get("ends_at") or ""),
         "whose": whose,
     }
-    if seen_claim.get("relation"):
-        out["relation"] = str(seen_claim["relation"])
-    any_quoted = False
+    if quoted_claim.get("relation"):
+        out["relation"] = str(quoted_claim["relation"])
     if whose == "same_person":
         if holder.get("root_task_id"):
             out["root_task_id"] = str(holder["root_task_id"])
         if holder.get("title") is not None:
-            out["title"] = quote_external_text(holder["title"])
-            any_quoted = True
+            out["title"] = str(holder["title"])
         if holder.get("reason") is not None:
-            out["reason"] = quote_external_text(holder["reason"])
-            any_quoted = True
+            out["reason"] = str(holder["reason"])
     elif whose == "team_maintenance":
         out["title"] = "team maintenance"
         if holder.get("reason") is not None:
-            out["reason"] = quote_external_text(holder["reason"])
-            any_quoted = True
+            out["reason"] = str(holder["reason"])
     elif whose == "this_request":
         if holder.get("agent"):
             out["agent"] = str(holder["agent"])
@@ -245,8 +217,13 @@ def _local_check_reply(
     *,
     now: datetime,
 ) -> Optional[dict[str, Any]]:
-    """Build a wire-identical ``shared_work.check.reply`` from local coordination storage using the single
-    shared privacy formatters in ``team_services.wire_helpers`` (C53)."""
+    """Read overlapping claims and active notes from local coordination storage (C53, C59).
+
+    Delegates per-key querying, same-person title resolution, and §7.7 privacy formatting to
+    ``team_services.wire_helpers.collect_check_resources_tx``. Only claims and notes are
+    populated here; access checks are already enforced by the calling tool and ``can_wait``
+    is left ``False`` (callers do not consume ``can_wait`` from this local lookup).
+    """
 
     tm = getattr(agent, "task_manager", None)
     settings = getattr(tm, "storage_settings", None)
@@ -256,90 +233,23 @@ def _local_check_reply(
         return None
     assert isinstance(settings, StorageSettings)
     work = verified_work(agent)
-    viewer_request_id = work.coordination_id
-    viewer_person_id = work.person_id
     dialect = _dialect_for(settings)
-    p = dialect.bind
 
     try:
         with _connect(settings) as conn:
             if not coordination_tables_present(conn, dialect):
                 return None
-            overlaps_by_res: dict[str, list[Any]] = {}
-            notes_by_res: dict[str, tuple[list[Any], int]] = {}
-            title_req_ids: set[str] = set()
-            for res_key in cleaned_resources:
-                scope = person_scope_for_key(res_key, viewer_person_id)
-                overlaps = find_overlapping_claims(
-                    conn,
-                    dialect,
-                    team_id=team_id,
-                    resource_key=res_key,
-                    person_scope=scope,
-                    now=now,
-                )
-                overlaps_by_res[res_key] = overlaps
-                for ov in overlaps[:MAX_LIST_ITEMS]:
-                    if ov.claim.request_id:
-                        title_req_ids.add(ov.claim.request_id)
-                notes, notes_total = list_resource_notes(
-                    conn,
-                    dialect,
-                    team_id=team_id,
-                    resource_key=res_key,
-                    person_scope=scope,
-                    now=now,
-                    limit=MAX_LIST_ITEMS,
-                )
-                notes_by_res[res_key] = (notes, notes_total)
-                for n in notes:
-                    if n.request_id:
-                        title_req_ids.add(n.request_id)
-
-            titles: dict[str, str] = {}
-            if title_req_ids:
-                unique_ids = sorted(title_req_ids)
-                placeholders = ", ".join(p for _ in unique_ids)
-                rows = conn.execute(
-                    f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
-                    f"WHERE team_id = {p} AND request_id IN ({placeholders})",
-                    (team_id, *unique_ids),
-                ).fetchall()
-                for row in rows:
-                    titles[str(row[0])] = short_text(
-                        row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE
-                    )
-
-            resource_entries: list[dict[str, Any]] = []
-            for res_key in cleaned_resources:
-                overlaps = overlaps_by_res[res_key]
-                notes, notes_total = notes_by_res[res_key]
-                resource_entries.append(
-                    {
-                        "resource": res_key,
-                        "claims": [
-                            coordination_seen_claim_wire(
-                                ov,
-                                viewer_request_id=viewer_request_id,
-                                viewer_person_id=viewer_person_id,
-                                titles=titles,
-                            )
-                            for ov in overlaps[:MAX_LIST_ITEMS]
-                        ],
-                        "claims_total": len(overlaps),
-                        "notes": [
-                            coordination_seen_note_wire(
-                                n,
-                                viewer_request_id=viewer_request_id,
-                                viewer_person_id=viewer_person_id,
-                                titles=titles,
-                            )
-                            for n in notes[:MAX_LIST_ITEMS]
-                        ],
-                        "notes_total": notes_total,
-                        "can_wait": True,
-                    }
-                )
+            resource_entries = collect_check_resources_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                resource_keys=cleaned_resources,
+                viewer_request_id=work.coordination_id,
+                viewer_person_id=work.person_id,
+                now=now,
+                include_waits=False,
+                can_wait_fn=None,
+            )
             return {"outcome": "ok", "resources": resource_entries}
     except Exception as exc:  # noqa: BLE001
         if "no such table" not in str(exc).lower() and "does not exist" not in str(exc).lower():
@@ -360,12 +270,12 @@ def _sync_check_reply(
     now: datetime,
     task_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """Read ``shared_work.check`` via local storage, or via ``svc.team`` on remote workers."""
+    """Read ``shared_work.check`` via local storage, or chunked via ``svc.team`` on remote workers (C58)."""
 
     local = _local_check_reply(agent, resources, now=now)
     if local is not None:
         return local
-    cleaned = [str(r).strip() for r in resources if str(r or "").strip()][:MAX_LIST_ITEMS]
+    cleaned = [str(r).strip() for r in resources if str(r or "").strip()]
     if not cleaned or agent is None:
         return None
     has_team_transport = (
@@ -386,31 +296,41 @@ def _sync_check_reply(
         return None
     from custom_tools.providers._runtime import _run_agent_coroutine
 
-    try:
-        reply = _run_agent_coroutine(
-            agent,
-            ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": cleaned}, authority=token),
-            timeout=5.0,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "Remote shared_work.check lookup failed during sync tool check. "
-            "event=record_busy_sync_check_failed task_id=%s resources=%s error=%s",
-            active_tid,
-            ",".join(cleaned[:4]),
-            exc,
-        )
+    merged_resources: list[dict[str, Any]] = []
+    any_ok = False
+    for start in range(0, len(cleaned), MAX_LIST_ITEMS):
+        chunk = cleaned[start : start + MAX_LIST_ITEMS]
+        try:
+            reply = _run_agent_coroutine(
+                agent,
+                ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": chunk}, authority=token),
+                timeout=5.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Remote shared_work.check lookup failed during sync tool check. "
+                "event=record_busy_sync_check_failed task_id=%s resources=%s error=%s",
+                active_tid,
+                ",".join(chunk[:4]),
+                exc,
+            )
+            continue
+        if isinstance(reply, Mapping) and reply.get("outcome") == "ok":
+            any_ok = True
+            entries = reply.get("resources")
+            if isinstance(entries, list):
+                merged_resources.extend(dict(e) for e in entries if isinstance(e, Mapping))
+        else:
+            logger.warning(
+                "Remote shared_work.check returned non-ok outcome during sync tool check. "
+                "event=record_busy_check_enrichment_non_ok task_id=%s resource=%s outcome=%s",
+                active_tid,
+                chunk[0],
+                reply.get("outcome") if isinstance(reply, Mapping) else type(reply).__name__,
+            )
+    if not any_ok:
         return None
-    if isinstance(reply, Mapping) and reply.get("outcome") == "ok":
-        return dict(reply)
-    logger.warning(
-        "Remote shared_work.check returned non-ok outcome during sync tool check. "
-        "event=record_busy_check_enrichment_non_ok task_id=%s resource=%s outcome=%s",
-        active_tid,
-        cleaned[0],
-        reply.get("outcome") if isinstance(reply, Mapping) else type(reply).__name__,
-    )
-    return None
+    return {"outcome": "ok", "resources": merged_resources}
 
 
 async def enrich_record_busy_via_check(
@@ -682,7 +602,7 @@ def check_writable_folder_claims(
 
     # Also fetch notes attached directly to claimed files/subfolders under the writable folders (§9 Phase D).
     if claimed_child_resources:
-        child_check = _sync_check_reply(agent, claimed_child_resources[:MAX_LIST_ITEMS], now=moment)
+        child_check = _sync_check_reply(agent, claimed_child_resources, now=moment)
         if isinstance(child_check, Mapping):
             for child_entry in child_check.get("resources") or ():
                 if isinstance(child_entry, Mapping):

@@ -121,6 +121,7 @@ from team_services.task_activity import RootTree, TaskActivityReader, custody_pr
 from team_services.wire_helpers import (
     DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
     DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
+    collect_check_resources_tx as _collect_check_resources_tx,
     coordination_claim_wire as _claim_wire,
     coordination_seen_claim_wire as _seen_claim_wire,
     coordination_seen_note_wire as _seen_note_wire,
@@ -1106,75 +1107,37 @@ class SharedWorkOperations:
 
             request_closed = self._caller_request_closed(conn, dialect, caller)
 
-            raw_results: list[tuple[str, str, list[OverlappingClaim], list[ResourceNoteRecord], int, list[WorkWaitRecord]]] = []
-            same_person_req_ids: set[str] = set()
-            for key in validated_keys:
-                scope = person_scope_for_key(key, caller.person_id)
-                overlaps = find_overlapping_claims(
-                    conn,
-                    dialect,
-                    team_id=self._team_id,
-                    resource_key=key,
-                    person_scope=scope,
-                    now=now,
-                )
-                notes, notes_total = list_resource_notes(
-                    conn,
-                    dialect,
-                    team_id=self._team_id,
-                    resource_key=key,
-                    person_scope=scope,
-                    now=now,
-                    limit=MAX_LIST_ITEMS,
-                )
-                waits = find_overlapping_waits(
-                    conn,
-                    dialect,
-                    team_id=self._team_id,
-                    resource_key=key,
-                    person_scope=scope,
-                    now=now,
-                )
-                for oc in overlaps[:MAX_LIST_ITEMS]:
-                    if caller.person_id and oc.claim.person_id == caller.person_id and oc.claim.request_id != caller.request_id:
-                        same_person_req_ids.add(oc.claim.request_id)
-                for n in notes:
-                    if caller.person_id and n.person_id == caller.person_id and n.request_id != caller.request_id:
-                        same_person_req_ids.add(n.request_id)
-                raw_results.append((key, scope, overlaps, notes, notes_total, waits))
-
-            titles = self._request_titles(conn, dialect, sorted(same_person_req_ids))
-
-            resources_wire: list[dict[str, Any]] = []
-            for key, _scope, overlaps, notes, notes_total, waits in raw_results:
+            def _can_wait_for_key(key: str, overlaps: list[Any], waits: list[Any]) -> bool:
                 holds_own_claim = any(oc.claim.request_id == caller.request_id for oc in overlaps)
                 blockers = {oc.claim.request_id for oc in overlaps if oc.claim.request_id != caller.request_id} | {
                     w.request_id for w in waits if w.request_id != caller.request_id
                 }
-                can_wait = False
-                if not request_closed and not holds_own_claim and blockers:
-                    write_refusal = self._check_resource_access(conn, dialect, caller, key, level=AccessLevel.WRITE)
-                    if write_refusal is None:
-                        would_loop, _ = detect_wait_loop(
-                            conn,
-                            dialect,
-                            team_id=self._team_id,
-                            waiting_request_id=caller.request_id,
-                            blockers=blockers,
-                            now=now,
-                        )
-                        can_wait = not would_loop
-
-                resources_wire.append(
-                    {
-                        "resource": key,
-                        "claims": [self._format_seen_claim(caller, oc, titles) for oc in overlaps[:MAX_LIST_ITEMS]],
-                        "claims_total": len(overlaps),
-                        "notes": [self._format_seen_note(caller, n, titles) for n in notes],
-                        "notes_total": notes_total,
-                        "can_wait": can_wait,
-                    }
+                if request_closed or holds_own_claim or not blockers:
+                    return False
+                write_refusal = self._check_resource_access(conn, dialect, caller, key, level=AccessLevel.WRITE)
+                if write_refusal is not None:
+                    return False
+                would_loop, _ = detect_wait_loop(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    waiting_request_id=caller.request_id,
+                    blockers=blockers,
+                    now=now,
                 )
+                return not would_loop
+
+            resources_wire = _collect_check_resources_tx(
+                conn,
+                dialect,
+                team_id=self._team_id,
+                resource_keys=validated_keys,
+                viewer_request_id=caller.request_id,
+                viewer_person_id=caller.person_id,
+                now=now,
+                include_waits=True,
+                can_wait_fn=_can_wait_for_key,
+            )
 
         return _validate_reply(
             _CHECK_REPLY,

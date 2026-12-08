@@ -1869,6 +1869,11 @@ class UserGateway:
                 ),
             ),
         )
+        website_team_commands = _team_commands(
+            resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
+        )
+        from assistant_gateway.application.website_tasks import ThreadCoordinationCache
+
         website_sessions = WebsiteSessionApplication(
             sessions=self._session_service,
             session_repository=self.session_repository,
@@ -1884,15 +1889,14 @@ class UserGateway:
             proactive_session_key=config.heartbeat.session_key,
             clock=self._clock,
             request_agents=self.request_agents,
+            thread_coordination=ThreadCoordinationCache(website_team_commands, logger=logger),
         )
         website_operations = WebsiteOperationsApplication(
             team=self.team_presence,
             mcp=self.mcp_controls,
             event_output=self._event_output,
             operational_controls=self._operational_controls,
-            team_commands=_team_commands(
-                resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
-            ),
+            team_commands=website_team_commands,
             schedules=self._schedule_application,
             memory_operations=self._command_operations,
             workspace_browser=WebsiteWorkspaceBrowser(
