@@ -1163,6 +1163,7 @@ class UniversalAgent(BaseModel):
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
     _status_clock_ahead: set[str] = PrivateAttr(default_factory=set)
     _stop_reasons_by_task_id: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _stop_reply_owner_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     # Set once this worker loses its launch lease; see lease_loss_wind_down.
     _lease_loss_wind_down: Any = PrivateAttr(default=None)
     # Set by the worker pool controller when the pool is above its limit: the

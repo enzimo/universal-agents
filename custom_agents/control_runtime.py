@@ -547,8 +547,7 @@ async def handle_interrupted_turn(
     # including when this handler resumes after its grace period.
     stop_reason = agent._consume_stop_reason(task_id)
     cancel_reason = stop_reason or "Task cancelled by stop command."
-    stop_reply_owners = getattr(agent, "_stop_reply_owner_task_ids", None)
-    explicit_stop_owns_reply = isinstance(stop_reply_owners, set) and task_id in stop_reply_owners
+    explicit_stop_owns_reply = agent._stop_reply_owner_counts.get(task_id, 0) > 0
     if (
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
@@ -689,15 +688,11 @@ async def stop_task_execution(
     )
     for graph_task_id in graph_task_ids:
         agent._stop_reasons_by_task_id[graph_task_id] = reason
-    reply_owners = getattr(agent, "_stop_reply_owner_task_ids", None)
-    if not isinstance(reply_owners, set):
-        reply_owners = set()
-        try:
-            setattr(agent, "_stop_reply_owner_task_ids", reply_owners)
-        except Exception:  # noqa: BLE001 - minimal test doubles without mutable attributes
-            reply_owners = None
-    if send_response and reply_owners is not None:
-        reply_owners.update(graph_task_ids)
+    if send_response:
+        for graph_task_id in graph_task_ids:
+            agent._stop_reply_owner_counts[graph_task_id] = (
+                agent._stop_reply_owner_counts.get(graph_task_id, 0) + 1
+            )
     # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
     # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
     in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
@@ -767,8 +762,13 @@ async def stop_task_execution(
             result["active_execution_cancelled"] = False
             return result
     finally:
-        if send_response and reply_owners is not None:
-            reply_owners.difference_update(graph_task_ids)
+        if send_response:
+            for graph_task_id in graph_task_ids:
+                remaining = agent._stop_reply_owner_counts.get(graph_task_id, 0) - 1
+                if remaining > 0:
+                    agent._stop_reply_owner_counts[graph_task_id] = remaining
+                else:
+                    agent._stop_reply_owner_counts.pop(graph_task_id, None)
 
 
 def register_protocol1_stop_executor_hook() -> None:

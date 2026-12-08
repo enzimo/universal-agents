@@ -1,16 +1,19 @@
-"""Deterministic tests for the Phase 4 coordination & multi-lead-turn telemetry benchmark (A1, C01, C05).
+"""Deterministic tests for the Phase 4 coordination & multi-lead-turn telemetry benchmark (A1, C01, C05, C10, C11).
 
 Verifies:
 - Required --output CLI argument (no hardcoded host path in tracked code).
-- Exact deterministic conflict, stale-version (changed_since_read), needs_person_decision,
-  and record_busy counts across all 6 covered record kinds and 2 people on SQLite and real
-  PostgreSQL 19 (via LIVE_TEST_POSTGRES_DSN using an isolated disposable schema).
-- Zero deadlocks, zero lock timeouts, and zero unexpected errors under concurrent
-  multi-connection ledger and coordination lock contention.
-- Steering-turn queuing isolation on Run concurrently lanes, main-lane serialization with
-  priority-front ordering, and priority ordering within the fixed MAX_PARALLEL_LANES=4 cap.
-- Plain-language Markdown report structure with explicit synthetic-workload labeling.
-- No flaky wall-clock latency or speedup threshold assertions.
+- Real store stale-version refusal checks (KnowledgeRepository, PinnedMemoryRepository,
+  ScheduleStore, ObjectiveRepository, HeartbeatStore; n/a for file) and real store
+  coordination-key builders on SQLite and real PostgreSQL 19 (LIVE_TEST_POSTGRES_DSN).
+- Seeded random concurrent workload totals add up cleanly, stale-version counts are
+  measured from real stores (n/a for file), and different seeds produce different
+  per-kind distributions.
+- Real TaskManager + start_parallel_lanes execution-lane modes (serialized_main_lane
+  and concurrent_parallel_4 only; no synthetic 2-lane mode) and steering-queue behavior.
+- Row-contending change_ledger and coordination_repository lock probes produce zero
+  deadlocks, zero lock timeouts, and zero unexpected errors.
+- Data-driven Markdown report flags lock-wait p99 tails > 250 ms and reflects actual
+  boolean outcomes without flaky wall-clock latency assertions.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import sys
 
 import pytest
 
+from custom_messages.enums import ChangeRecordKind
 from scripts.benchmark_phase4_coordination import (
     COVERED_RECORD_KINDS,
     PEOPLE,
@@ -50,12 +54,12 @@ def test_benchmark_cli_requires_output_argument() -> None:
         pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]),
     ],
 )
-def test_benchmark_deterministic_counts_locks_steering_and_report(
+def test_benchmark_real_store_checks_random_workload_locks_and_report(
     tmp_path: Path,
     backend: str,
 ) -> None:
-    """A1: benchmark produces exact deterministic conflict/stale/busy counts, zero lock errors,
-    correct steering-queue isolation, and a complete plain-language Markdown report."""
+    """A1/C10/C11: benchmark exercises real store stale-version checks, seeded random conflict
+    rates, real lane admission, row-contending lock probes, and data-driven report rendering."""
     postgres_dsn: str | None = None
     if backend == "postgres":
         postgres_dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
@@ -68,14 +72,15 @@ def test_benchmark_deterministic_counts_locks_steering_and_report(
         seed=20261208,
         lane_requests=6,
         turn_ms=4.0,
+        ops_per_person=30,
         lock_workers=4,
         lock_ops_per_worker=6,
         ua_skills_audit_notes=["Read-only audit verified no tracked changes to ../ua-skills."],
     )
 
-    # 1. Execution lane modes present and structurally complete (no wall-clock latency assertions).
+    # 1. Real product execution lane modes only (serialized_main_lane and concurrent_parallel_4).
     modes = {m.mode: m for m in data.lane_modes}
-    assert set(modes) == {"serialized_main_lane", "concurrent_parallel_2", "concurrent_parallel_4"}
+    assert set(modes) == {"serialized_main_lane", "concurrent_parallel_4"}
     for mode in modes.values():
         assert mode.requests == 6
         assert mode.wait_latency.samples == 6
@@ -89,47 +94,95 @@ def test_benchmark_deterministic_counts_locks_steering_and_report(
     assert sq.at_cap_respected_limit_4 is True
     assert sq.at_cap_steering_ordered_first is True
 
-    # 3. Storage backend deterministic counts and lock safety.
+    # 3. Refusal-path verification matrix (real store stale checks; file -> n/a).
     backend_map = {b.backend: b for b in data.backends}
     assert backend in backend_map
     res = backend_map[backend]
 
+    assert len(res.refusal_matrix) == len(COVERED_RECORD_KINDS)
+    for m in res.refusal_matrix:
+        assert m.change_conflict is True
+        assert m.needs_person_decision is True
+        assert m.record_busy is True
+        if m.record_kind == ChangeRecordKind.FILE.value:
+            assert m.changed_since_read is None
+        else:
+            assert m.changed_since_read is True
+
+    # 4. Seeded random workload totals add up cleanly across kinds and people.
     assert len(res.by_kind) == len(COVERED_RECORD_KINDS)
+    total_kind_attempts = 0
     for row in res.by_kind:
-        # 2 people * 6 deterministic attempts per kind = 12 attempts:
-        # 2 creates + 2 updates (4 succeeded), 2 stale, 2 change_conflict, 2 needs_person_decision, 2 record_busy.
-        assert row.attempts == 12
-        assert row.succeeded == 4
-        assert row.changed_since_read == 2
-        assert row.change_conflict == 2
-        assert row.needs_person_decision == 2
-        assert row.record_busy == 2
+        total_kind_attempts += row.attempts
+        stale_val = 0 if row.changed_since_read is None else row.changed_since_read
+        if row.record_kind == ChangeRecordKind.FILE.value:
+            assert row.changed_since_read is None
+        assert (
+            row.succeeded
+            + row.change_conflict
+            + row.needs_person_decision
+            + stale_val
+            + row.record_busy
+            == row.attempts
+        )
+    assert total_kind_attempts == 60  # 2 people * 30 ops_per_person
 
     assert len(res.by_person) == len(PEOPLE)
     for prow in res.by_person:
-        # 6 kinds * 6 attempts per kind = 36 attempts per person.
-        assert prow.attempts == 36
-        assert prow.succeeded == 12
-        assert prow.changed_since_read == 6
-        assert prow.change_conflict == 6
-        assert prow.needs_person_decision == 6
-        assert prow.record_busy == 6
+        assert prow.attempts == 30
+        assert (
+            prow.succeeded
+            + prow.change_conflict
+            + prow.needs_person_decision
+            + prow.changed_since_read
+            + prow.record_busy
+            == prow.attempts
+        )
 
+    # 5. Row-contending lock probes complete with zero deadlocks, lock timeouts, or errors.
     for lock_res in (res.ledger_lock_contention, res.coordination_lock_contention):
         assert lock_res.total_ops == 24
+        assert lock_res.succeeded + lock_res.refused_conflict == 24
         assert lock_res.deadlocks == 0
         assert lock_res.lock_timeouts == 0
         assert lock_res.other_errors == 0
         assert lock_res.latency.samples == 24
+    # Shared-record change_ledger contention exercises real conflicts under concurrent writers.
+    assert res.ledger_lock_contention.refused_conflict > 0
 
-    # 4. Markdown report renders cleanly with explicit synthetic-workload disclosure and all sections.
+    # 6. Markdown report renders cleanly with real-store matrix, n/a for file, and data-driven summary.
     report_md = render_markdown_report(data)
     assert "Phase 4 Step 9: Multi-Lead-Turn & Coordination Telemetry Report" in report_md
-    assert "Synthetic workload note" in report_md
+    assert "Synthetic workload disclosure" in report_md
+    assert "Refusal-Path Verification Matrix" in report_md
+    assert "| `file` | yes | yes | n/a | yes |" in report_md
     assert "`1.0-pre`" in report_md
-    for kind in COVERED_RECORD_KINDS:
-        assert f"`{kind.value}`" in report_md
-    assert f"Concurrent Lock-Wait Latencies ({backend})" in report_md
+    assert f"Concurrent Row-Contending Lock-Wait Latencies ({backend})" in report_md
+
+
+def test_benchmark_seed_drives_distinct_per_kind_distributions(tmp_path: Path) -> None:
+    """C10: changing the seed genuinely changes the random per-kind workload distribution."""
+    run_a = run_benchmark(
+        sqlite_path=tmp_path / "seed_a.db",
+        seed=101,
+        lane_requests=4,
+        turn_ms=3.0,
+        ops_per_person=24,
+        lock_workers=2,
+        lock_ops_per_worker=4,
+    )
+    run_b = run_benchmark(
+        sqlite_path=tmp_path / "seed_b.db",
+        seed=202,
+        lane_requests=4,
+        turn_ms=3.0,
+        ops_per_person=24,
+        lock_workers=2,
+        lock_ops_per_worker=4,
+    )
+    attempts_a = tuple(r.attempts for r in run_a.backends[0].by_kind)
+    attempts_b = tuple(r.attempts for r in run_b.backends[0].by_kind)
+    assert attempts_a != attempts_b
 
 
 def test_benchmark_cli_writes_markdown_and_json_to_tmp_path(tmp_path: Path) -> None:
@@ -148,6 +201,8 @@ def test_benchmark_cli_writes_markdown_and_json_to_tmp_path(tmp_path: Path) -> N
             "4",
             "--turn-ms",
             "3.0",
+            "--ops-per-person",
+            "18",
             "--lock-workers",
             "2",
             "--lock-ops",
@@ -156,4 +211,4 @@ def test_benchmark_cli_writes_markdown_and_json_to_tmp_path(tmp_path: Path) -> N
     )
     assert exit_code == 0
     assert md_out.exists() and "Execution Lane Wait Times" in md_out.read_text(encoding="utf-8")
-    assert json_out.exists() and '"change_ledger"' in json_out.read_text(encoding="utf-8")
+    assert json_out.exists() and '"refusal_matrix"' in json_out.read_text(encoding="utf-8")

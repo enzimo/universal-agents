@@ -190,7 +190,17 @@ async def _removal(agent: Any, verified: VerifiedFrame, action: str) -> dict[str
     if person is None:
         return _message("not_allowed", reason)
     body = verified.raw["body"]
-    response = await _task_control(agent, action, body, person)
+    try:
+        response = await _task_control(agent, action, body, person)
+    except PermissionError as exc:
+        _LOGGER.warning(
+            "Refused unauthorized relayed task removal. event=relayed_task_removal_not_allowed "
+            "agent=%s action=%s person=%s",
+            getattr(agent, "id", None),
+            action,
+            person.canonical_user_id,
+        )
+        return _message("not_allowed", str(exc) or "Task removal requires its owner's authorization.")
     if response.inventory_digest != body["seen_queue_digest"] and not response.cancellation_receipts:
         return {"outcome": "queue_changed", "current_digest": str(response.inventory_digest),
                 "message": _message("queue_changed", response.message or "")["message"]}
