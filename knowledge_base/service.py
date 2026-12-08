@@ -654,9 +654,13 @@ class KnowledgeService:
         (``PUBLISHED_AFTER_REVIEW``), never the proposal's own change summary
         or the reviewer's description of it (live privacy tests 2026-10-10:
         reviewers' summaries said which kinds of private detail they removed).
-        A proposed new page is published under the reviewer's ``page`` name,
-        or else under a name made from its reviewed title, never under the
-        proposed name unless the reviewer repeats it.
+        A proposed new page is published under the reviewer's ``page`` name.
+        Without one, the person whose proposal it is publishes it under the
+        proposed name, which the Knowledge page shows beside every proposal,
+        so links between pages an agent proposed together keep working (owner's
+        decision 2026-12-08). The curator, which may rewrite a title to remove
+        private details, publishes under a name made from its reviewed title
+        unless it repeats the proposed name.
 
         An omitted note publishes the proposed text; an explicitly empty note
         is refused. An archive changes only status and keeps the current page's
@@ -682,9 +686,7 @@ class KnowledgeService:
         if page and contribution.kind is not ContributionKind.CREATE:
             raise KnowledgeError(CODE_INVALID, "Only a proposed new page can be published under another name.")
         if contribution.kind is ContributionKind.CREATE:
-            # A title is always a name, even when it contains a slash. Only an
-            # explicit page argument can name a space.
-            raw_reference = _team_reference(page) if page else f"{KnowledgeSpace.TEAM.value}/{chosen.title}"
+            raw_reference = _new_page_reference(actor, page, key, chosen.title)
         metadata = (raw_reference, *(str(tag) for tag in chosen.tags or ()))
         self._require_not_blocked(actor, metadata, page_id=contribution.page_id)
         if contribution.kind is ContributionKind.CREATE:
@@ -1219,6 +1221,21 @@ def _page_texts(key: PageKey, draft: PageDraft) -> tuple[str, ...]:
     """
 
     return (key.slug, draft.title, draft.summary, draft.body, *draft.tags)
+
+
+def _new_page_reference(actor: KnowledgeActor, page: str, proposed: PageKey, title: str) -> str:
+    """Where a proposed new page is published (``publish_contribution`` docstring).
+
+    The reviewer's explicit ``page``; else the proposed name when the person
+    decides; else the reviewed title. A title is always a name, even when it
+    contains a slash: only an explicit page argument can name a space.
+    """
+
+    if page:
+        return _team_reference(page)
+    if actor.is_person:
+        return proposed.reference()
+    return f"{KnowledgeSpace.TEAM.value}/{title}"
 
 
 def _team_reference(name: str) -> str:

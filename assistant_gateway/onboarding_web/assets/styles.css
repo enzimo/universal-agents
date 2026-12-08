@@ -9660,6 +9660,61 @@ body.is-theme-customizing {
   overflow-wrap: anywhere;
 }
 
+/* My proposals: a checkbox left of each row's button and the Inbox Notices
+   toolbar layout above the rows (ui/DESIGN.md, Knowledge Page). */
+.knowledge-list-item.has-select {
+  display: flex;
+  align-items: flex-start;
+}
+
+.knowledge-list-item.has-select > .knowledge-list-button.button {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.knowledge-select {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--ocean);
+  cursor: pointer;
+}
+
+.knowledge-list-item.has-select > .knowledge-select {
+  margin: 12px 0 0 12px;
+}
+
+.knowledge-bulk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.knowledge-bulk-toolbar > [hidden] {
+  display: none;
+}
+
+.knowledge-select-page {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-basis: 100%;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.knowledge-bulk-progress {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.knowledge-bulk-failures {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+
 .knowledge-list-detail {
   color: var(--muted);
   font-size: 0.76rem;

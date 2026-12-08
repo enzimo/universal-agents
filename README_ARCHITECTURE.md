@@ -1604,9 +1604,12 @@ knowledge base), plus task history:
   details or text from the person's own memories are flagged for review
   (`knowledge_base/sensitive_content.py`). The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
-  and decision reasons, so metadata cannot bypass these rules. Published pages
-  use the reviewed title to form a name unless the reviewer names a page
-  explicitly; a slash in a title is ordinary text. The store enforces per-agent write
+  and decision reasons, so metadata cannot bypass these rules. A new page the
+  person publishes keeps its proposed name, which the Knowledge page shows beside
+  every proposal, so links between pages an agent proposed together keep working;
+  the curator's publications use the reviewed title to form a name unless it names
+  a page explicitly (a private proposed name once reached the team that way). A
+  slash in a title is ordinary text. The store enforces per-agent write
   limits inside its write transaction (`agent.knowledge.limits`), so no agent
   dominates the knowledge base or rewrites a page in a loop. Direct and proposed
   archives share one hourly budget, and revision fingerprints include the page

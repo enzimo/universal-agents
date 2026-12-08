@@ -298,7 +298,15 @@ on (`agent.knowledge.enabled`).
   cog shows how many wait for you.
   Each shows what would change, line by line, and the agent's reason.
   **Publish** publishes it as proposed, **Edit, then publish** lets you change
-  it first, and **Withdraw** drops it. Publishing an archive proposal archives
+  it first, and **Withdraw** drops it. A new page keeps the name the agent
+  proposed (shown as `team/<name>`), so links between the pages it proposed keep
+  working; if that name was taken meanwhile, choose another under **Page name**
+  in **Edit, then publish**. To decide several at once, tick their boxes (or
+  **Select all on this page**) and select **Publish selected** or **Withdraw
+  selected**; **Publish all** publishes every waiting proposal. Each asks you to
+  confirm and says how many have flagged details. Afterwards you see how many
+  were published and why any still wait, for example because the page changed
+  after it was proposed. Publishing an archive proposal archives
   the current page without changing its text, summary or tags. It has no edit
   option. Only you (or the knowledge curator
   working for you) can publish your proposals; a proposal with private details
