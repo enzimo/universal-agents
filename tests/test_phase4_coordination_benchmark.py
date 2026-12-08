@@ -78,12 +78,16 @@ def test_benchmark_real_store_checks_random_workload_locks_and_report(
         ua_skills_audit_notes=["Read-only audit verified no tracked changes to ../ua-skills."],
     )
 
-    # 1. Real product execution lane modes only (serialized_main_lane and concurrent_parallel_4).
+    # 1. Real product execution lane modes only (serialized_main_lane and concurrent_parallel_4),
+    # with common post-enqueue scheduling start and separate per-request bookkeeping metrics (C13).
     modes = {m.mode: m for m in data.lane_modes}
     assert set(modes) == {"serialized_main_lane", "concurrent_parallel_4"}
     for mode in modes.values():
         assert mode.requests == 6
+        assert mode.turn_ms == 4.0
         assert mode.wait_latency.samples == 6
+        assert mode.add_task_avg_ms > 0.0
+        assert mode.per_request_bookkeeping_ms > 0.0
 
     # 2. Per-request steering queue behavior (C01-aligned).
     sq = data.steering_queue
@@ -126,6 +130,10 @@ def test_benchmark_real_store_checks_random_workload_locks_and_report(
             == row.attempts
         )
     assert total_kind_attempts == 60  # 2 people * 30 ops_per_person
+    # C14: Real concurrent store updates across separate connections produce genuinely observed
+    # stale-version refusals (zero coin-flip injection).
+    total_stale = sum(r.changed_since_read for r in res.by_kind if r.changed_since_read is not None)
+    assert total_stale > 0
 
     assert len(res.by_person) == len(PEOPLE)
     for prow in res.by_person:
@@ -157,6 +165,8 @@ def test_benchmark_real_store_checks_random_workload_locks_and_report(
     assert "Refusal-Path Verification Matrix" in report_md
     assert "| `file` | yes | yes | n/a | yes |" in report_md
     assert "`1.0-pre`" in report_md
+    assert "Per-request `TaskManager` bookkeeping cost" in report_md
+    assert "6 concurrent request threads" in report_md
     assert f"Concurrent Row-Contending Lock-Wait Latencies ({backend})" in report_md
 
 

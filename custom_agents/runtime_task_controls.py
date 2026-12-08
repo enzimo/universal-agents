@@ -137,6 +137,14 @@ def _queue_snapshot(manager: Any, roots: list[Any]) -> list[dict[str, Any]]:
     )
 
 
+class TaskRemovalNotAllowed(PermissionError):
+    """Raised when ``_authorize_removal`` refuses task removal for ownership/permission reasons."""
+
+    def __init__(self, message: str = "Task removal requires its owner's authorization.", *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def _authorize_removal(root: Any, command: TaskControlCommand, *, person: "CommandPerson") -> None:
     decision = private_access(
         person_id=person.canonical_user_id,
@@ -148,7 +156,10 @@ def _authorize_removal(root: Any, command: TaskControlCommand, *, person: "Comma
         roles=person.roles,
     )
     if not decision.allowed:
-        raise PermissionError("Task removal requires its owner's authorization.")
+        raise TaskRemovalNotAllowed(
+            "Task removal requires its owner's authorization.",
+            reason=str(getattr(decision, "reason", "") or ""),
+        )
 
 
 def _reserve_queued_cancellation(
@@ -257,10 +268,14 @@ async def apply_task_control(
         response.success = False
         response.message = "This task is no longer available. Refresh the task list."
         return
-    for root in selected:
+    to_cancel = selected[:TASK_PURGE_MAX]
+    # Authorize every selected root before cancelling any so a mid-purge refusal
+    # cannot discard cancellation receipts already applied to earlier roots (C16).
+    for root in to_cancel:
+        _authorize_removal(root, command, person=person)
+    for root in to_cancel:
         if len(response.cancellation_receipts) >= TASK_PURGE_MAX:
             break
-        _authorize_removal(root, command, person=person)
         if (
             command.action == "purge_tasks"
             and not await agent.task_manager.operations_runtime.run(

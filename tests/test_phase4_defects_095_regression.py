@@ -159,9 +159,17 @@ async def test_b1_relayed_tasks_remove_and_purge_return_not_allowed_on_unauthori
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B1: When _authorize_removal denies removal/purge, relayed_task_controls must
-    return an immediate schema-valid ``not_allowed`` reply instead of letting
-    ``PermissionError`` escape (which caused 5x redeliveries and gateway timeouts).
+    """B1 + C16:
+    1. Realistic path (no monkeypatch): another person sending ``tasks.remove`` naming
+       the owner's task_id gets ``not_found`` and leaves the owner's task intact.
+    2. Authorization refusal path: when ``_authorize_removal`` raises
+       ``TaskRemovalNotAllowed``, ``relayed_task_controls`` returns a fixed safe
+       ``not_allowed`` reply (idempotently persisted) instead of leaking exceptions or
+       causing redeliveries.
+    3. Mid-purge atomicity (C16): ``apply_task_control`` authorizes every selected root
+       before cancelling any, so a refusal on root 2 cancels zero roots.
+    4. Non-auth ``PermissionError`` (e.g. filesystem ``OSError``) is NOT swallowed as
+       ``not_allowed`` and never leaks host paths to the requester.
     """
 
     import custom_agents.manager_control_runtime as manager_control_runtime
@@ -190,18 +198,31 @@ async def test_b1_relayed_tasks_remove_and_purge_return_not_allowed_on_unauthori
     )
 
     manager = TaskManager(storage_settings=access.settings)
-    task = Task(
+    owner_task = Task(
         task_id="task_owned_by_owner",
         task_type=MessageMetaType.REQUEST,
         problem_statement="Private owner task",
     )
-    meta = MessageMeta(
-        conversation_id="conv_owner",
-        gateway_context=GatewayContext(canonical_user_id="owner"),
+    other_task = Task(
+        task_id="task_owned_by_other",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Other person's queued task",
     )
-    manager.add_task(task, header=MessageHeader(), meta=meta, owner_person_id="owner")
-    owner_root = manager.get_task_info(task.task_id)
-    assert owner_root is not None
+    manager.add_task(
+        owner_task,
+        header=MessageHeader(),
+        meta=MessageMeta(conversation_id="conv_owner", gateway_context=GatewayContext(canonical_user_id="owner")),
+        owner_person_id="owner",
+    )
+    manager.add_task(
+        other_task,
+        header=MessageHeader(),
+        meta=MessageMeta(conversation_id="conv_other", gateway_context=GatewayContext(canonical_user_id="other")),
+        owner_person_id="other",
+    )
+    owner_root = manager.get_task_info(owner_task.task_id)
+    other_root = manager.get_task_info(other_task.task_id)
+    assert owner_root is not None and other_root is not None
 
     agent = SimpleNamespace(
         id="lead_b1",
@@ -210,13 +231,50 @@ async def test_b1_relayed_tasks_remove_and_purge_return_not_allowed_on_unauthori
         task_manager=manager,
     )
 
-    # Simulate the candidate inventory exposing a root whose recorded owner is "owner"
-    # while "other" submits tasks.remove / tasks.purge so runtime_task_controls._authorize_removal
-    # raises PermissionError deterministically.
-    async def _list_all_roots(_agent: Any, _canonical_user_id: str) -> list[Any]:
-        return [owner_root]
+    # 1. Realistic un-monkeypatched path: "other" lists their own queue and tries to remove "owner"'s task_id.
+    real_list_frame = relayed_frame(
+        TEAM_ID,
+        "tasks.list",
+        {"agent": agent.id, "offset": 0, "limit": 20},
+        person_ref=OTHER_REF,
+        request_id="b1-real-list",
+    )
+    real_listed = checked_reply("tasks.list", await RELAYED_HANDLERS["tasks.list"](agent, real_list_frame))
+    assert real_listed["outcome"] == "ok"
+    assert [row["task_id"] for row in real_listed["tasks"]] == [other_task.task_id]
 
-    monkeypatch.setattr(manager_control_runtime, "_runtime_work_roots", _list_all_roots)
+    real_remove_frame = relayed_frame(
+        TEAM_ID,
+        "tasks.remove",
+        {
+            "agent": agent.id,
+            "task_id": owner_task.task_id,
+            "seen_queue_digest": real_listed["queue_digest"],
+            "reason": "cross-owner remove attempt",
+        },
+        person_ref=OTHER_REF,
+        request_id="b1-real-remove",
+    )
+    real_remove_reply = checked_reply("tasks.remove", await RELAYED_HANDLERS["tasks.remove"](agent, real_remove_frame))
+    assert real_remove_reply["outcome"] == "not_found"
+    assert manager.get_task_info(owner_task.task_id) is not None
+    assert not manager.is_terminal_state(manager.get_task_info(owner_task.task_id).state)  # type: ignore[union-attr]
+
+    # 2 & 3. Expose both roots (other's first, owner's second) in candidate inventory so
+    # runtime_task_controls._authorize_removal raises TaskRemovalNotAllowed, proving:
+    # - remove returns fixed safe not_allowed + idempotent replay
+    # - purge authorizes ALL roots before cancelling ANY (so other_task is NOT cancelled either!)
+    cancelled_roots: list[str] = []
+
+    async def _list_mixed_roots(_agent: Any, _canonical_user_id: str) -> list[Any]:
+        return [other_root, owner_root]
+
+    async def _record_cancel(_agent: Any, *, roots: list[Any], command: Any, person: Any) -> list[Any]:
+        cancelled_roots.extend(r.task.task_id for r in roots)
+        return []
+
+    monkeypatch.setattr(manager_control_runtime, "_runtime_work_roots", _list_mixed_roots)
+    monkeypatch.setattr(manager_control_runtime, "_cancel_runtime_work_roots", _record_cancel)
 
     list_frame = relayed_frame(
         TEAM_ID,
@@ -229,48 +287,70 @@ async def test_b1_relayed_tasks_remove_and_purge_return_not_allowed_on_unauthori
     assert listed["outcome"] == "ok"
     digest = listed["queue_digest"]
 
-    remove_body = {
-        "agent": agent.id,
-        "task_id": task.task_id,
-        "seen_queue_digest": digest,
-        "reason": "unauthorized remove",
-    }
     remove_frame = relayed_frame(
         TEAM_ID,
         "tasks.remove",
-        remove_body,
+        {
+            "agent": agent.id,
+            "task_id": owner_task.task_id,
+            "seen_queue_digest": digest,
+            "reason": "unauthorized remove",
+        },
         person_ref=OTHER_REF,
         request_id="b1-remove",
     )
     remove_reply = checked_reply("tasks.remove", await RELAYED_HANDLERS["tasks.remove"](agent, remove_frame))
-    assert remove_reply["outcome"] == "not_allowed"
-    assert "authorization" in remove_reply["message"].lower()
+    assert remove_reply == {
+        "outcome": "not_allowed",
+        "message": "Task removal requires its owner's authorization.",
+    }
 
-    # Replaying the exact same command returns the persisted idempotent not_allowed reply
-    # (no half-admitted receipt / runtime_error, zero redelivery storm).
+    # Replaying the exact same command returns the persisted idempotent not_allowed reply.
     remove_replay = checked_reply("tasks.remove", await RELAYED_HANDLERS["tasks.remove"](agent, remove_frame))
     assert remove_replay == remove_reply
 
-    purge_body = {
-        "agent": agent.id,
-        "seen_queue_digest": digest,
-        "reason": "unauthorized purge",
-    }
     purge_frame = relayed_frame(
         TEAM_ID,
         "tasks.purge",
-        purge_body,
+        {
+            "agent": agent.id,
+            "seen_queue_digest": digest,
+            "reason": "unauthorized purge",
+        },
         person_ref=OTHER_REF,
         request_id="b1-purge",
     )
     purge_reply = checked_reply("tasks.purge", await RELAYED_HANDLERS["tasks.purge"](agent, purge_frame))
-    assert purge_reply["outcome"] == "not_allowed"
-    assert "authorization" in purge_reply["message"].lower()
+    assert purge_reply == {
+        "outcome": "not_allowed",
+        "message": "Task removal requires its owner's authorization.",
+    }
+    # C16: Pre-authorizing all roots before cancelling any ensures root 1 (other_task)
+    # was NOT cancelled when root 2 (owner_task) failed authorization.
+    assert cancelled_roots == []
+    assert not manager.is_terminal_state(manager.get_task_info(owner_task.task_id).state)  # type: ignore[union-attr]
+    assert not manager.is_terminal_state(manager.get_task_info(other_task.task_id).state)  # type: ignore[union-attr]
 
-    # The owner's task remains untouched and non-terminal.
-    still_there = manager.get_task_info(task.task_id)
-    assert still_there is not None
-    assert not manager.is_terminal_state(still_there.state)
+    # 4. A filesystem PermissionError (OSError subclass, NOT TaskRemovalNotAllowed)
+    # must propagate instead of being converted to a leaked not_allowed message.
+    async def _fs_permission_error(_agent: Any, *, roots: list[Any], command: Any, person: Any) -> list[Any]:
+        raise PermissionError(13, "Permission denied", "/secret/host/path")
+
+    monkeypatch.setattr(manager_control_runtime, "_cancel_runtime_work_roots", _fs_permission_error)
+    own_remove_frame = relayed_frame(
+        TEAM_ID,
+        "tasks.remove",
+        {
+            "agent": agent.id,
+            "task_id": other_task.task_id,
+            "seen_queue_digest": digest,
+            "reason": "own remove hitting fs error",
+        },
+        person_ref=OTHER_REF,
+        request_id="b1-fs-err",
+    )
+    with pytest.raises(PermissionError, match="Permission denied"):
+        await RELAYED_HANDLERS["tasks.remove"](agent, own_remove_frame)
 
 
 # ---------------------------------------------------------------------------
@@ -428,16 +508,35 @@ async def test_b3_reclaim_after_handback_within_window_emits_distinct_claim_id_a
 # ---------------------------------------------------------------------------
 
 
-def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_prevents_duplicate_dispatch_on_crash(
+@pytest.mark.asyncio
+async def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_prevents_duplicate_dispatch_on_crash(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """B8: A crash between dispatching a heartbeat item and advancing the launcher's
-    ``next_fire_at`` must derive the exact same deterministic ``task_id`` on the retry
-    pass so ``TaskManager`` refuses duplicate dispatch.
+    """B8 + C15: Calling the real ``enqueue_heartbeat_items`` twice with the same
+    launcher and ``next_fire_at`` (simulating a crash between dispatch and advancing
+    the launcher schedule) admits exactly one task with the deterministic
+    ``expected_scheduled_run_task_id`` and preserves the active item's run state
+    without marking it failed.
     """
+
+    import custom_agents.scheduled_runtime as scheduled_runtime
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from custom_agents.scheduled_runtime import enqueue_heartbeat_items
 
     due_first = "2026-12-08T06:00:00+00:00"
     due_second = "2026-12-08T06:05:00+00:00"
+    source_id = "src_b8_default"
+
+    settings = _sqlite_settings(tmp_path, "b8_heartbeat.db")
+    hb_store = HeartbeatStore(storage_settings=settings)
+    hb_store.ensure_source(source_id=source_id, title="Team Heartbeat")
+    item = hb_store.add_item(
+        source_id=source_id,
+        title="Check inbox",
+        instruction="Inspect pending alerts",
+        conversation_id="conv_hb_item_1",
+    )
 
     launcher = ScheduledMessage(
         schedule_id="sched_hb_launcher",
@@ -448,31 +547,63 @@ def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_prevents_dup
         next_fire_at=due_first,
         payload=Task(task_id="placeholder", task_type=MessageMetaType.REQUEST, problem_statement="tick"),
         payload_meta=MessageMeta(
-            gateway_context=GatewayContext(canonical_user_id="owner", heartbeat_source_id="src_default")
+            gateway_context=GatewayContext(canonical_user_id="owner", heartbeat_source_id=source_id)
         ),
     )
 
-    first_pass_id = expected_scheduled_run_task_id(launcher, heartbeat_item_id="hb_item_1")
-    crash_retry_id = expected_scheduled_run_task_id(launcher, heartbeat_item_id="hb_item_1")
-    other_item_id = expected_scheduled_run_task_id(launcher, heartbeat_item_id="hb_item_2")
-
-    assert first_pass_id is not None and first_pass_id.startswith("task_")
-    assert crash_retry_id == first_pass_id
-    assert other_item_id != first_pass_id
-
-    # Advancing next_fire_at produces a new occurrence task_id for the next cycle.
-    advanced = launcher.model_copy(update={"next_fire_at": due_second})
-    next_cycle_id = expected_scheduled_run_task_id(advanced, heartbeat_item_id="hb_item_1")
-    assert next_cycle_id is not None and next_cycle_id != first_pass_id
-
-    # TaskManager deduplicates the crashed retry pass by deterministic task_id.
-    settings = _sqlite_settings(tmp_path, "b8_tasks.db")
     manager = TaskManager(storage_settings=settings)
-    task_pass_1 = Task(task_id=first_pass_id, task_type=MessageMetaType.REQUEST, problem_statement="check inbox")
-    task_pass_2 = Task(task_id=crash_retry_id, task_type=MessageMetaType.REQUEST, problem_statement="check inbox")
-    assert manager.add_task(task_pass_1, header=MessageHeader(), meta=MessageMeta(), owner_person_id="owner") is True
-    assert manager.add_task(task_pass_2, header=MessageHeader(), meta=MessageMeta(), owner_person_id="owner") is False
-    assert len(manager.list_task_infos()) == 1
+    scheduled_pending_calls: list[str] = []
+    agent = SimpleNamespace(
+        id="lead_b8",
+        name="TeamLead",
+        team_id=TEAM_ID,
+        named_agent_type="TeamArchitect",
+        task_manager=manager,
+        _logger=logging.getLogger("test_b8"),
+        _schedule_store=None,
+        _conversation_store=None,
+    )
+
+    async def _sign_ok(_agent: Any, _meta: Any, _signing: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(scheduled_runtime, "run_owner", lambda _agent, _meta: SimpleNamespace(person_id="owner"))
+    monkeypatch.setattr(scheduled_runtime, "inactive_owner", lambda _owner, **_kw: False)
+    monkeypatch.setattr(scheduled_runtime, "sign_scheduled_run", _sign_ok)
+    monkeypatch.setattr(scheduled_runtime, "verified_meta_person_id", lambda _agent, _meta: "owner")
+    monkeypatch.setattr(scheduled_runtime, "schedule_pending_work", lambda a: scheduled_pending_calls.append(a.id))
+
+    expected_tid = expected_scheduled_run_task_id(launcher, heartbeat_item_id=item.heartbeat_item_id)
+    assert expected_tid is not None and expected_tid.startswith("task_")
+
+    # Pass 1: launcher fires and dispatches the item into TaskManager.
+    assert await enqueue_heartbeat_items(agent, launcher) is True
+    tasks_after_first = manager.list_task_infos()
+    assert len(tasks_after_first) == 1
+    assert tasks_after_first[0].task.task_id == expected_tid
+    after_first = hb_store.get_item(item.heartbeat_item_id)
+    assert after_first is not None
+    assert after_first.last_run_at is not None
+    assert after_first.last_failure_at is None
+    first_run_at = after_first.last_run_at
+
+    # Pass 2: crash-before-advance retry with the exact same launcher and next_fire_at.
+    assert await enqueue_heartbeat_items(agent, launcher) is True
+    tasks_after_retry = manager.list_task_infos()
+    assert len(tasks_after_retry) == 1
+    assert tasks_after_retry[0].task.task_id == expected_tid
+    after_retry = hb_store.get_item(item.heartbeat_item_id)
+    assert after_retry is not None
+    # C15: The retry pass must NOT overwrite last_run_at or mark the active run failed.
+    assert after_retry.last_run_at == first_run_at
+    assert after_retry.last_failure_at is None
+
+    # Helper invariant: advancing next_fire_at (or a distinct item) yields a distinct task_id.
+    other_item_id = expected_scheduled_run_task_id(launcher, heartbeat_item_id="hb_item_other")
+    advanced = launcher.model_copy(update={"next_fire_at": due_second})
+    next_cycle_id = expected_scheduled_run_task_id(advanced, heartbeat_item_id=item.heartbeat_item_id)
+    assert other_item_id != expected_tid
+    assert next_cycle_id is not None and next_cycle_id != expected_tid
 
 
 # ---------------------------------------------------------------------------

@@ -41,6 +41,7 @@ import random
 import statistics
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
@@ -178,8 +179,13 @@ class LaneModeResult:
     mode: str
     concurrency: int
     requests: int
+    turn_ms: float
     total_elapsed_ms: float
     wait_latency: LatencySummary
+    add_task_avg_ms: float
+    next_ready_task_avg_ms: float
+    state_update_avg_ms: float
+    per_request_bookkeeping_ms: float
 
 
 @dataclass(frozen=True)
@@ -285,13 +291,19 @@ async def benchmark_execution_lanes(
     tmp_dir: Path,
     *,
     request_count: int = 8,
-    turn_ms: float = 12.0,
+    turn_ms: float = 500.0,
 ) -> list[LaneModeResult]:
     """Measure admission wait times through real TaskManager + AgentExecutionLanes + start_parallel_lanes.
 
+    C13: All requests are queued first (measuring ``add_task`` separately), then one common
+    scheduling start timestamp is taken before any lane begins executing so each request's wait
+    reflects real lane scheduling rather than setup time for subsequent ``add_task`` calls.
+    Per-request bookkeeping (``add_task``, ``next_ready_task``, state transitions) is reported
+    alongside the scheduling waits.
+
     Compares the two real product modes only:
     - ``serialized_main_lane``: ordinary threads on MAIN_LANE (1 turn at a time)
-    - ``concurrent_parallel_4``: Run concurrently threads scheduled by ``start_parallel_lanes``
+    - ``concurrent_parallel_4``: Run concurrently threads scheduled by ``parallel_lanes_with_work``
       within the fixed ``MAX_PARALLEL_LANES = 4`` cap.
     """
     turn_seconds = max(0.002, turn_ms / 1000.0)
@@ -302,11 +314,14 @@ async def benchmark_execution_lanes(
     tm_main.set_owner_identity("lead_main", "TeamLead", TEAM_ID, "TeamArchitect")
     tm_main.parallel_lanes_enabled = True
     main_lanes = AgentExecutionLanes()
-    submitted_main: dict[str, float] = {}
+    add_ms_main: list[float] = []
+    next_ms_main: list[float] = []
+    state_ms_main: list[float] = []
     waits_main: list[float] = []
-    t_batch_main = time.perf_counter()
+
     for i in range(request_count):
         tid = f"main_req_{i}"
+        t0 = time.perf_counter()
         assert tm_main.add_task(
             Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"work {tid}"),
             MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
@@ -319,32 +334,52 @@ async def benchmark_execution_lanes(
             ),
             owner_person_id="alice",
         )
-        submitted_main[tid] = time.perf_counter()
+        add_ms_main.append((time.perf_counter() - t0) * 1000.0)
+
+    # Common scheduling start timestamp after all requests are queued (C13).
+    t_sched_main = time.perf_counter()
     while True:
+        t_next = time.perf_counter()
         next_tid = next_ready_task(tm_main, MAIN_LANE)
         if next_tid is None:
             break
+        next_ms_main.append((time.perf_counter() - t_next) * 1000.0)
         async with main_lanes.hold(MAIN_LANE):
-            waits_main.append((time.perf_counter() - submitted_main[next_tid]) * 1000.0)
+            t_s1 = time.perf_counter()
             assert tm_main.update_main_task_state(next_tid, ProgressState.IN_PROGRESS, BASE_NOW.isoformat())
+            s1_ms = (time.perf_counter() - t_s1) * 1000.0
+            waits_main.append((time.perf_counter() - t_sched_main) * 1000.0)
             await asyncio.sleep(turn_seconds)
+            t_s2 = time.perf_counter()
             assert tm_main.update_main_task_state(next_tid, ProgressState.WAITING, BASE_NOW.isoformat())
+            state_ms_main.append(s1_ms + (time.perf_counter() - t_s2) * 1000.0)
+    total_main_ms = round((time.perf_counter() - t_sched_main) * 1000.0, 3)
+    add_avg_main = round(statistics.fmean(add_ms_main), 3) if add_ms_main else 0.0
+    next_avg_main = round(statistics.fmean(next_ms_main), 3) if next_ms_main else 0.0
+    state_avg_main = round(statistics.fmean(state_ms_main), 3) if state_ms_main else 0.0
     results.append(
         LaneModeResult(
             mode="serialized_main_lane",
             concurrency=1,
             requests=request_count,
-            total_elapsed_ms=round((time.perf_counter() - t_batch_main) * 1000.0, 3),
+            turn_ms=round(turn_ms, 3),
+            total_elapsed_ms=total_main_ms,
             wait_latency=summarize_latencies(waits_main),
+            add_task_avg_ms=add_avg_main,
+            next_ready_task_avg_ms=next_avg_main,
+            state_update_avg_ms=state_avg_main,
+            per_request_bookkeeping_ms=round(add_avg_main + next_avg_main + state_avg_main, 3),
         )
     )
 
-    # 2. Concurrent Run concurrently mode via real start_parallel_lanes + ParallelLanes (cap=4).
+    # 2. Concurrent Run concurrently mode via real parallel_lanes_with_work + ParallelLanes (cap=4).
     tm_par = TaskManager(db_path=str(tmp_dir / "lanes_parallel.db"))
     tm_par.set_owner_identity("lead_par", "TeamLead", TEAM_ID, "TeamArchitect")
     tm_par.parallel_lanes_enabled = True
     par_lanes = AgentExecutionLanes()
-    submitted_par: dict[str, float] = {}
+    add_ms_par: list[float] = []
+    next_ms_par: list[float] = []
+    state_ms_par: list[float] = []
     waits_par: list[float] = []
     done_event = asyncio.Event()
     completed = {"count": 0}
@@ -364,29 +399,9 @@ async def benchmark_execution_lanes(
     )
     lead._runtime_coordinator = lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False)
 
-    async def _run_real_parallel_lane(lane: str) -> None:
-        tid = root_of_lane(lane)
-        assert tid is not None
-        async with par_lanes.hold(lane):
-            popped = await tm_par.operations_runtime.run(partial(next_ready_task, tm_par), lane)
-            if popped is None:
-                return
-            waits_par.append((time.perf_counter() - submitted_par[popped]) * 1000.0)
-            await tm_par.operations_runtime.run(
-                tm_par.update_main_task_state, popped, ProgressState.IN_PROGRESS, BASE_NOW.isoformat()
-            )
-            await asyncio.sleep(turn_seconds)
-            await tm_par.operations_runtime.run(
-                tm_par.update_main_task_state, popped, ProgressState.WAITING, BASE_NOW.isoformat()
-            )
-            completed["count"] += 1
-            if completed["count"] >= request_count:
-                done_event.set()
-
-    # Drive real parallel_lanes_with_work + MAX_PARALLEL_LANES=4 admission loop.
-    t_batch_par = time.perf_counter()
     for i in range(request_count):
         tid = f"par_req_{i}"
+        t0 = time.perf_counter()
         assert tm_par.add_task(
             Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"work {tid}"),
             MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
@@ -399,7 +414,35 @@ async def benchmark_execution_lanes(
             ),
             owner_person_id="alice",
         )
-        submitted_par[tid] = time.perf_counter()
+        add_ms_par.append((time.perf_counter() - t0) * 1000.0)
+
+    # Common scheduling start timestamp after all requests are queued (C13).
+    t_sched_par = time.perf_counter()
+
+    async def _run_real_parallel_lane(lane: str) -> None:
+        tid = root_of_lane(lane)
+        assert tid is not None
+        async with par_lanes.hold(lane):
+            t_next = time.perf_counter()
+            popped = await tm_par.operations_runtime.run(partial(next_ready_task, tm_par), lane)
+            if popped is None:
+                return
+            next_ms_par.append((time.perf_counter() - t_next) * 1000.0)
+            t_s1 = time.perf_counter()
+            await tm_par.operations_runtime.run(
+                tm_par.update_main_task_state, popped, ProgressState.IN_PROGRESS, BASE_NOW.isoformat()
+            )
+            s1_ms = (time.perf_counter() - t_s1) * 1000.0
+            waits_par.append((time.perf_counter() - t_sched_par) * 1000.0)
+            await asyncio.sleep(turn_seconds)
+            t_s2 = time.perf_counter()
+            await tm_par.operations_runtime.run(
+                tm_par.update_main_task_state, popped, ProgressState.WAITING, BASE_NOW.isoformat()
+            )
+            state_ms_par.append(s1_ms + (time.perf_counter() - t_s2) * 1000.0)
+            completed["count"] += 1
+            if completed["count"] >= request_count:
+                done_event.set()
 
     active_workers: dict[str, asyncio.Task[None]] = {}
     while completed["count"] < request_count:
@@ -421,13 +464,22 @@ async def benchmark_execution_lanes(
     if active_workers:
         await asyncio.gather(*active_workers.values())
 
+    total_par_ms = round((time.perf_counter() - t_sched_par) * 1000.0, 3)
+    add_avg_par = round(statistics.fmean(add_ms_par), 3) if add_ms_par else 0.0
+    next_avg_par = round(statistics.fmean(next_ms_par), 3) if next_ms_par else 0.0
+    state_avg_par = round(statistics.fmean(state_ms_par), 3) if state_ms_par else 0.0
     results.append(
         LaneModeResult(
             mode="concurrent_parallel_4",
             concurrency=MAX_PARALLEL_LANES,
             requests=request_count,
-            total_elapsed_ms=round((time.perf_counter() - t_batch_par) * 1000.0, 3),
+            turn_ms=round(turn_ms, 3),
+            total_elapsed_ms=total_par_ms,
             wait_latency=summarize_latencies(waits_par),
+            add_task_avg_ms=add_avg_par,
+            next_ready_task_avg_ms=next_avg_par,
+            state_update_avg_ms=state_avg_par,
+            per_request_bookkeeping_ms=round(add_avg_par + next_avg_par + state_avg_par, 3),
         )
     )
     return results
@@ -967,6 +1019,324 @@ def _verify_refusal_paths(
     return verifications
 
 
+@dataclass
+class _SeededPoolSlot:
+    kind: ChangeRecordKind
+    person_id: str
+    slot: int
+    rec_key: str
+    res_key: str
+    coord_key: tuple[str, str] | None
+    store_handle: Any
+    initial_version: Any
+
+
+@dataclass(frozen=True)
+class _RealStoreBundle:
+    krepo: Any
+    mrepo: Any
+    sstore: ScheduleStore
+    orepo: Any
+    hstore: HeartbeatStore
+
+
+def _open_real_store_bundle(settings: StorageSettings) -> _RealStoreBundle:
+    """Instantiate each real store once before concurrent workers run so schema setup runs once."""
+    return _RealStoreBundle(
+        krepo=create_knowledge_repository(settings),
+        mrepo=create_pinned_memory_repository(settings),
+        sstore=ScheduleStore(storage_settings=settings, default_cron_timezone="UTC"),
+        orepo=create_objective_repository(settings, logger=LOGGER),
+        hstore=HeartbeatStore(storage_settings=settings),
+    )
+
+
+def _seed_real_store_pool(
+    stores: _RealStoreBundle,
+    *,
+    person_id: str,
+    p_idx: int,
+    seed: int,
+) -> dict[ChangeRecordKind, list[_SeededPoolSlot]]:
+    """Pre-seed 2 real records per kind per person so concurrent requests hit real store versions (C14)."""
+    krepo, mrepo, sstore, orepo, hstore = stores.krepo, stores.mrepo, stores.sstore, stores.orepo, stores.hstore
+    hb_src_id = f"hb-src-{person_id}-{seed}"
+    hstore.ensure_source(source_id=hb_src_id)
+    mem_writer = MemoryWriter(team_id=TEAM_ID, writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=person_id))
+    actor = KnowledgeActor(team_id=TEAM_ID, kind=ActorKind.PERSON, actor_id=person_id, display_name=person_id.title())
+
+    pool: dict[ChangeRecordKind, list[_SeededPoolSlot]] = {}
+    for k_idx, kind in enumerate(COVERED_RECORD_KINDS):
+        slots: list[_SeededPoolSlot] = []
+        for slot in range(2):
+            idx = 500 + p_idx * 50 + k_idx * 4 + slot
+            tag = f"pool-{seed}-{person_id}-{k_idx}-{slot}"
+            handle: Any = None
+            init_ver: Any = None
+            coord_key: tuple[str, str] | None = None
+
+            if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
+                pkey = PageKey(
+                    team_id=TEAM_ID,
+                    space=KnowledgeSpace.PERSONAL,
+                    owner_person_id=person_id,
+                    slug=f"bench-page-{tag}",
+                )
+                page = krepo.apply_page_change(
+                    PageChange(
+                        key=pkey,
+                        base_revision=0,
+                        draft=PageDraft(title="Init", page_type=PageType.CONCEPT, summary="s", body="b0", tags=()),
+                        status=PageStatus.ACTIVE,
+                        change_kind=ChangeKind.CREATE,
+                        change_summary="seed",
+                        actor=actor,
+                        link_targets=(),
+                        fingerprint=f"fp-seed-{tag}",
+                    ),
+                    limits=None,
+                    now=BASE_NOW,
+                )
+                rec_key = f"personal:{person_id}:{pkey.slug}"
+                res_key = f"record:knowledge_page:{rec_key}"
+                coord_key = _page_coordination_key(pkey)
+                handle = pkey
+                init_ver = int(page.revision)
+
+            elif kind is ChangeRecordKind.MEMORY_FACT:
+                created = mrepo.create_usermem(
+                    canonical_user_id=person_id,
+                    fact_text=f"seed fact {tag}",
+                    capacity=50,
+                    writer=mem_writer,
+                )
+                assert created.fact is not None
+                mem_id = int(created.fact.memory_id)
+                rec_key = str(mem_id)
+                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
+                handle = mem_id
+                init_ver = pinned_memory_record_digest_values(asdict(created.fact))
+
+            elif kind is ChangeRecordKind.SCHEDULE:
+                sched_id = f"sched-{tag}"
+                sched = ScheduledMessage(
+                    schedule_id=sched_id,
+                    schedule_name=f"Pool {tag}",
+                    interval_ms=3_600_000,
+                    repeat_count=None,
+                    next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat(),
+                    enabled=True,
+                    management_class=ScheduleManagementClass.USER,
+                    payload=Task(task_id=f"t-{tag}", task_type=MessageMetaType.REQUEST, problem_statement="Run v0"),
+                    payload_header=MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+                    payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=person_id)),
+                    claim_team_id=TEAM_ID,
+                    claim_named_agent_type="TeamArchitect",
+                )
+                sstore.add(sched)
+                stored = sstore.get_scheduled_message(sched_id)
+                assert stored is not None
+                rec_key = sched_id
+                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
+                handle = sched_id
+                init_ver = schedule_record_digest(stored)
+
+            elif kind is ChangeRecordKind.OBJECTIVE:
+                obj_id = f"obj-{tag}"
+                orepo.insert_objective(
+                    ObjectiveRecord(
+                        objective_id=obj_id,
+                        title="Seed title",
+                        desired_outcome="Seed outcome",
+                        why="Concurrent benchmark pool.",
+                        horizon=ObjectiveHorizon.FINITE,
+                        owner_agent_id="lead_bench",
+                        owner_canonical_user_id=person_id,
+                        team_id=TEAM_ID,
+                        success_criteria=[ObjectiveSuccessCriterion(criterion_id="crit_1", description="Done.")],
+                    )
+                )
+                loaded = orepo.get_objective(obj_id, owner_agent_id="lead_bench")
+                assert loaded is not None
+                rec_key = obj_id
+                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
+                handle = obj_id
+                init_ver = objective_version(loaded)
+
+            elif kind is ChangeRecordKind.HEARTBEAT_ITEM:
+                item = hstore.add_item(
+                    source_id=hb_src_id,
+                    title=f"HB {tag}",
+                    instruction="Check v0",
+                    conversation_id=f"conv-{tag}",
+                )
+                rec_key = item.heartbeat_item_id
+                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
+                handle = item.heartbeat_item_id
+                init_ver = heartbeat_item_version(item)
+
+            else:
+                rec_key = _record_key_for_kind(kind, person_id, idx)
+                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
+
+            slots.append(
+                _SeededPoolSlot(
+                    kind=kind,
+                    person_id=person_id,
+                    slot=slot,
+                    rec_key=rec_key,
+                    res_key=res_key,
+                    coord_key=coord_key,
+                    store_handle=handle,
+                    initial_version=init_ver,
+                )
+            )
+        pool[kind] = slots
+    return pool
+
+
+def _read_real_store_version(stores: _RealStoreBundle, slot_info: _SeededPoolSlot) -> Any:
+    """Read the current optimistic-concurrency version of a seeded pool record from its real store."""
+    kind = slot_info.kind
+    if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
+        page = stores.krepo.get_page(slot_info.store_handle)
+        return int(page.revision) if page is not None else 0
+    if kind is ChangeRecordKind.MEMORY_FACT:
+        rows = stores.mrepo.list_usermem(canonical_user_id=slot_info.person_id)
+        for row in rows:
+            if int(row.memory_id) == int(slot_info.store_handle):
+                return pinned_memory_record_digest_values(asdict(row))
+        return ""
+    if kind is ChangeRecordKind.SCHEDULE:
+        sched = stores.sstore.get_scheduled_message(str(slot_info.store_handle))
+        return schedule_record_digest(sched) if sched is not None else ""
+    if kind is ChangeRecordKind.OBJECTIVE:
+        obj = stores.orepo.get_objective(str(slot_info.store_handle), owner_agent_id="lead_bench")
+        return objective_version(obj) if obj is not None else ""
+    if kind is ChangeRecordKind.HEARTBEAT_ITEM:
+        item = stores.hstore.get_item(str(slot_info.store_handle))
+        return heartbeat_item_version(item) if item is not None else ""
+    return None
+
+
+def _try_real_store_versioned_write(
+    stores: _RealStoreBundle,
+    slot_info: _SeededPoolSlot,
+    *,
+    expected_version: Any,
+    tag: str,
+    step: int,
+) -> tuple[bool, Any]:
+    """Attempt a real store write with ``expected_version``.
+
+    Returns ``(True, new_version)`` on success or ``(False, refreshed_version)`` when the real
+    store refuses the write because another concurrent request changed the record since read.
+    """
+    kind = slot_info.kind
+    if kind is ChangeRecordKind.FILE:
+        return True, None
+
+    if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
+        actor = KnowledgeActor(
+            team_id=TEAM_ID,
+            kind=ActorKind.PERSON,
+            actor_id=slot_info.person_id,
+            display_name=slot_info.person_id.title(),
+        )
+        try:
+            updated = stores.krepo.apply_page_change(
+                PageChange(
+                    key=slot_info.store_handle,
+                    base_revision=int(expected_version),
+                    draft=PageDraft(
+                        title=f"Title {tag}",
+                        page_type=PageType.CONCEPT,
+                        summary="s",
+                        body=f"body {tag}",
+                        tags=(),
+                    ),
+                    status=PageStatus.ACTIVE,
+                    change_kind=ChangeKind.EDIT,
+                    change_summary=f"edit {tag}",
+                    actor=actor,
+                    link_targets=(),
+                    fingerprint=f"fp-{tag}",
+                ),
+                limits=None,
+                now=BASE_NOW + timedelta(seconds=step + 1),
+            )
+            return True, int(updated.revision)
+        except KnowledgeError as exc:
+            if exc.code == CODE_CONFLICT:
+                return False, _read_real_store_version(stores, slot_info)
+            raise
+
+    if kind is ChangeRecordKind.MEMORY_FACT:
+        mem_writer = MemoryWriter(
+            team_id=TEAM_ID,
+            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=slot_info.person_id),
+        )
+        try:
+            res = stores.mrepo.replace_usermem(
+                canonical_user_id=slot_info.person_id,
+                memory_id=int(slot_info.store_handle),
+                fact_text=f"fact {tag}",
+                expected_record_digest=str(expected_version),
+                writer=mem_writer,
+            )
+            new_ver = pinned_memory_record_digest_values(asdict(res.fact)) if res and res.fact else expected_version
+            return True, new_ver
+        except PinnedMemoryConflictError:
+            return False, _read_real_store_version(stores, slot_info)
+
+    if kind is ChangeRecordKind.SCHEDULE:
+        try:
+            current_sched = stores.sstore.get_scheduled_message(str(slot_info.store_handle))
+            next_enabled = not bool(getattr(current_sched, "enabled", True))
+            stores.sstore.set_enabled(
+                str(slot_info.store_handle),
+                next_enabled,
+                expected_record_digest=str(expected_version),
+            )
+            return True, _read_real_store_version(stores, slot_info)
+        except ScheduleWriteConflict:
+            return False, _read_real_store_version(stores, slot_info)
+
+    if kind is ChangeRecordKind.OBJECTIVE:
+        def _mutate(rec: ObjectiveRecord) -> bool:
+            rec.title = f"Title {tag}"
+            return True
+
+        try:
+            updated_obj = stores.orepo.change_objective(
+                str(slot_info.store_handle),
+                owner_agent_id="lead_bench",
+                change=_mutate,
+                expected_version=str(expected_version),
+            )
+            return True, objective_version(updated_obj)
+        except ChangeRefused as exc:
+            if exc.reason is ChangeRefusal.CHANGED_SINCE_READ:
+                return False, _read_real_store_version(stores, slot_info)
+            raise
+
+    if kind is ChangeRecordKind.HEARTBEAT_ITEM:
+        try:
+            updated_item = stores.hstore.update_item(
+                str(slot_info.store_handle),
+                title=f"HB {tag}",
+                expected_version=str(expected_version),
+            )
+            assert updated_item is not None
+            return True, heartbeat_item_version(updated_item)
+        except ChangeRefused as exc:
+            if exc.reason is ChangeRefusal.CHANGED_SINCE_READ:
+                return False, _read_real_store_version(stores, slot_info)
+            raise
+
+    return True, expected_version
+
+
 def _run_seeded_random_conflict_workload(
     dialect: SqlDialect,
     settings: StorageSettings,
@@ -975,14 +1345,52 @@ def _run_seeded_random_conflict_workload(
     seed: int,
     ops_per_person: int = 36,
 ) -> tuple[list[KindConflictCounts], list[PersonConflictCounts]]:
-    """Run a seeded random workload across concurrent requests per person (C10).
+    """Run a truly concurrent seeded workload across separate threads & connections (C10, C14).
 
-    The RNG chooses record kind, record slot from a small shared pool (size 2 per kind),
-    field subset, whether to hold a temporary live claim, and (for versioned kinds)
-    whether a request writes from a stale read against the real store. Observed counts
-    and rates vary naturally by record kind and seed.
+    Three concurrent request workers per person (6 threads total, each opening its own DB
+    connection) contend on a shared 2-record pool per kind in the real stores. Each worker
+    tracks its own ``last_read_version`` per record and writes through the real store check
+    path, so ``changed_since_read`` counts ONLY real stale-version refusals caused by another
+    concurrent request updating the record in between (zero injected coin flips).
     """
-    rng = random.Random(seed)
+    requests_per_person = 3
+    ops_per_worker = max(4, ops_per_person // requests_per_person)
+    now = BASE_NOW
+    field_choices = (frozenset({"body"}), frozenset({"title"}), frozenset({"body", "title"}))
+
+    # Pre-seed real store records and ledger baseline for both people before spawning concurrent workers.
+    stores = _open_real_store_bundle(settings)
+    pools: dict[str, dict[ChangeRecordKind, list[_SeededPoolSlot]]] = {}
+    req_ids_by_person: dict[str, list[str]] = {}
+    with connect_fn() as conn:
+        for p_idx, person_id in enumerate(PEOPLE):
+            req_ids = [f"rnd_{person_id}_r{r}_{seed}" for r in range(requests_per_person)]
+            req_ids_by_person[person_id] = req_ids
+            pool = _seed_real_store_pool(stores, person_id=person_id, p_idx=p_idx, seed=seed)
+            pools[person_id] = pool
+            seed_writer = work_writer(request_id=req_ids[0], person_id=person_id, checked=True)
+            _begin_write(conn, dialect)
+            for rid in req_ids:
+                open_request(conn, dialect, team_id=TEAM_ID, request_id=rid, person_id=person_id, now=now)
+            for kind, slots in pool.items():
+                for slot_info in slots:
+                    ref = RecordRef(kind=kind, key=slot_info.rec_key)
+                    create = PlannedChange(
+                        record=ref,
+                        change_type=ChangeType.CREATE,
+                        label=f"rnd/{slot_info.rec_key}",
+                        fields=frozenset({"body", "title"}),
+                        planned={"body": "init", "title": "init"},
+                        current_version="",
+                        coordination_key=slot_info.coord_key,
+                    )
+                    check_change(conn, dialect, team_id=TEAM_ID, writer=seed_writer, change=create, now=now)
+                    record_change(
+                        conn, dialect, team_id=TEAM_ID, writer=seed_writer, change=create, version="v1", now=now
+                    )
+            conn.commit()
+
+    stats_lock = threading.Lock()
     kind_stats: dict[ChangeRecordKind, dict[str, int]] = {
         k: {
             "attempts": 0,
@@ -1005,146 +1413,149 @@ def _run_seeded_random_conflict_workload(
         }
         for p in PEOPLE
     }
+    created_claims_lock = threading.Lock()
+    created_claim_ids: list[str] = []
+    start_barrier = threading.Barrier(len(PEOPLE) * requests_per_person)
 
-    now = BASE_NOW
-    field_choices = (frozenset({"body"}), frozenset({"title"}), frozenset({"body", "title"}))
+    def _run_request_worker(person_id: str, req_idx: int, req_id: str, worker_seed: int) -> None:
+        rng = random.Random(worker_seed)
+        writer = work_writer(request_id=req_id, person_id=person_id, checked=True)
+        pool = pools[person_id]
+        # Each concurrent request begins with its own read snapshot of every pool record's version.
+        last_read_ver: dict[tuple[ChangeRecordKind, int], Any] = {
+            (kind, s.slot): s.initial_version
+            for kind, slots in pool.items()
+            for s in slots
+        }
+        held_claims: dict[str, str] = {}  # res_key -> claim_id owned by this worker
 
-    with connect_fn() as conn:
-        for p_idx, person_id in enumerate(PEOPLE):
-            req_ids = [f"rnd_{person_id}_r{r}_{seed}" for r in range(3)]
-            writers = [work_writer(request_id=rid, person_id=person_id, checked=True) for rid in req_ids]
-            _begin_write(conn, dialect)
-            for rid in req_ids:
-                open_request(conn, dialect, team_id=TEAM_ID, request_id=rid, person_id=person_id, now=now)
-            conn.commit()
-
-            # Pre-seed a pool of 2 records per kind for this person so random draws contend realistically.
-            pool_keys: dict[ChangeRecordKind, list[str]] = {}
-            for k_idx, kind in enumerate(COVERED_RECORD_KINDS):
-                keys: list[str] = []
-                for slot in range(2):
-                    rk = _record_key_for_kind(kind, person_id, 500 + p_idx * 50 + k_idx * 4 + slot)
-                    keys.append(rk)
-                    _res_k, ckey = _coordination_key_for(kind, rk, person_id)
-                    ref = RecordRef(kind=kind, key=rk)
-                    _begin_write(conn, dialect)
-                    create = PlannedChange(
-                        record=ref,
-                        change_type=ChangeType.CREATE,
-                        label=f"rnd/{rk}",
-                        fields=frozenset({"body", "title"}),
-                        planned={"body": "init", "title": "init"},
-                        current_version="",
-                        coordination_key=ckey,
-                    )
-                    check_change(conn, dialect, team_id=TEAM_ID, writer=writers[0], change=create, now=now)
-                    record_change(conn, dialect, team_id=TEAM_ID, writer=writers[0], change=create, version="v1", now=now)
-                    conn.commit()
-                pool_keys[kind] = keys
-
-            active_claim_by_res: dict[str, tuple[str, str]] = {}  # res_key -> (claim_id, owner_req_id)
-
-            for step in range(ops_per_person):
+        start_barrier.wait()
+        with connect_fn() as conn:
+            for step in range(ops_per_worker):
                 kind = rng.choice(COVERED_RECORD_KINDS)
-                rec_key = rng.choice(pool_keys[kind])
-                writer = rng.choice(writers)
+                slot_info = rng.choice(pool[kind])
                 fields = rng.choice(field_choices)
-                res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
-                ref = RecordRef(kind=kind, key=rec_key)
-                ks = kind_stats[kind]
-                ps = person_stats[person_id]
+                ref = RecordRef(kind=kind, key=slot_info.rec_key)
 
-                # Occasionally toggle a live claim on this resource.
+                # Occasionally toggle a live coordination claim owned by this request on its own connection.
                 if rng.random() < 0.18:
                     _begin_write(conn, dialect)
-                    lock_team_coordination(conn, dialect, TEAM_ID)
-                    if res_key in active_claim_by_res:
-                        old_cid, _owner = active_claim_by_res.pop(res_key)
-                        conn.execute(
-                            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {dialect.bind}, ended_at_utc = {dialect.bind} "
-                            f"WHERE team_id = {dialect.bind} AND claim_id = {dialect.bind}",
-                            ("released", now.isoformat(), TEAM_ID, old_cid),
-                        )
-                    else:
-                        new_cid = f"rnd_cl_{person_id}_{step}_{rng.randint(10, 99)}"
-                        insert_claim_tx(
+                    try:
+                        lock_team_coordination(conn, dialect, TEAM_ID)
+                        if slot_info.res_key in held_claims:
+                            old_cid = held_claims.pop(slot_info.res_key)
+                            conn.execute(
+                                f"UPDATE {WORK_CLAIMS_TABLE} SET state = {dialect.bind}, ended_at_utc = {dialect.bind} "
+                                f"WHERE team_id = {dialect.bind} AND claim_id = {dialect.bind}",
+                                ("released", now.isoformat(), TEAM_ID, old_cid),
+                            )
+                        else:
+                            new_cid = f"rnd_cl_{person_id}_r{req_idx}_{step}_{rng.randint(10, 99)}"
+                            insert_claim_tx(
+                                conn,
+                                dialect,
+                                team_id=TEAM_ID,
+                                claim_id=new_cid,
+                                request_id=req_id,
+                                root_task_id=req_id,
+                                person_id=person_id,
+                                agent_id="lead_bench",
+                                task_id=f"t_{req_id}",
+                                reason="concurrent workload claim",
+                                resources=(slot_info.res_key,),
+                                created_at=now,
+                                ends_at=now + timedelta(minutes=15),
+                            )
+                            held_claims[slot_info.res_key] = new_cid
+                            with created_claims_lock:
+                                created_claim_ids.append(new_cid)
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+
+                outcome = "succeeded"
+                # Layer 1: attempt real store write with this request's last_read_version.
+                # If another concurrent request wrote the record in between, the real store
+                # refuses it with changed_since_read and we refresh our local snapshot.
+                if kind is not ChangeRecordKind.FILE:
+                    ver_key = (kind, slot_info.slot)
+                    ok, updated_ver = _try_real_store_versioned_write(
+                        stores,
+                        slot_info,
+                        expected_version=last_read_ver[ver_key],
+                        tag=f"s{seed}-{person_id}-r{req_idx}-{step}",
+                        step=req_idx * ops_per_worker + step,
+                    )
+                    last_read_ver[ver_key] = updated_ver
+                    if not ok:
+                        outcome = "changed_since_read"
+
+                # Layers 2 & 3: real coordination claim check + change-ledger conflict check.
+                if outcome == "succeeded":
+                    planned = PlannedChange(
+                        record=ref,
+                        change_type=ChangeType.CHANGE,
+                        label=f"rnd/{slot_info.rec_key}",
+                        fields=fields,
+                        current={f: "prev" for f in fields},
+                        planned={f: f"r{req_idx}_val_{step}" for f in fields},
+                        current_version=f"v{step + 1}",
+                        coordination_key=slot_info.coord_key,
+                    )
+                    _begin_write(conn, dialect)
+                    try:
+                        check_change(conn, dialect, team_id=TEAM_ID, writer=writer, change=planned, now=now)
+                        record_change(
                             conn,
                             dialect,
                             team_id=TEAM_ID,
-                            claim_id=new_cid,
-                            request_id=writer.request_id,
-                            root_task_id=writer.request_id,
-                            person_id=person_id,
-                            agent_id="lead_bench",
-                            task_id=f"t_{writer.request_id}",
-                            reason="seeded workload claim",
-                            resources=(res_key,),
-                            created_at=now,
-                            ends_at=now + timedelta(minutes=15),
+                            writer=writer,
+                            change=planned,
+                            version=f"v{step + 2}",
+                            now=now,
                         )
-                        active_claim_by_res[res_key] = (new_cid, writer.request_id)
-                    conn.commit()
+                        conn.commit()
+                    except ChangeRefused as exc:
+                        if exc.review is not None:
+                            save_review(conn, dialect, exc.review)
+                        conn.commit()
+                        if exc.reason is ChangeRefusal.CHANGE_CONFLICT:
+                            outcome = "change_conflict"
+                        elif exc.reason is ChangeRefusal.NEEDS_PERSON_DECISION:
+                            outcome = "needs_person_decision"
+                        elif exc.reason is ChangeRefusal.RECORD_BUSY:
+                            outcome = "record_busy"
 
-                ks["attempts"] += 1
-                ps["attempts"] += 1
+                with stats_lock:
+                    kind_stats[kind]["attempts"] += 1
+                    kind_stats[kind][outcome] += 1
+                    person_stats[person_id]["attempts"] += 1
+                    person_stats[person_id][outcome] += 1
 
-                # With probability 0.15 on versioned kinds, exercise a real store stale-version refusal.
-                if kind is not ChangeRecordKind.FILE and rng.random() < 0.15:
-                    if _probe_real_store_stale_version(settings, kind, tag=f"rnd-{seed}-{person_id}-{step}"):
-                        ks["changed_since_read"] += 1
-                        ps["changed_since_read"] += 1
-                        continue
-
-                planned = PlannedChange(
-                    record=ref,
-                    change_type=ChangeType.CHANGE,
-                    label=f"rnd/{rec_key}",
-                    fields=fields,
-                    current={f: "prev" for f in fields},
-                    planned={f: f"val_{step}" for f in fields},
-                    current_version=f"v{step + 1}",
-                    coordination_key=coord_key,
+    with ThreadPoolExecutor(max_workers=len(PEOPLE) * requests_per_person) as pool_exec:
+        futures = []
+        w_idx = 0
+        for person_id in PEOPLE:
+            for req_idx, req_id in enumerate(req_ids_by_person[person_id]):
+                w_idx += 1
+                futures.append(
+                    pool_exec.submit(_run_request_worker, person_id, req_idx, req_id, seed * 97 + w_idx * 13)
                 )
-                _begin_write(conn, dialect)
-                try:
-                    check_change(conn, dialect, team_id=TEAM_ID, writer=writer, change=planned, now=now)
-                    record_change(
-                        conn,
-                        dialect,
-                        team_id=TEAM_ID,
-                        writer=writer,
-                        change=planned,
-                        version=f"v{step + 2}",
-                        now=now,
-                    )
-                    conn.commit()
-                    ks["succeeded"] += 1
-                    ps["succeeded"] += 1
-                except ChangeRefused as exc:
-                    if exc.review is not None:
-                        save_review(conn, dialect, exc.review)
-                    conn.commit()
-                    if exc.reason is ChangeRefusal.CHANGE_CONFLICT:
-                        ks["change_conflict"] += 1
-                        ps["change_conflict"] += 1
-                    elif exc.reason is ChangeRefusal.NEEDS_PERSON_DECISION:
-                        ks["needs_person_decision"] += 1
-                        ps["needs_person_decision"] += 1
-                    elif exc.reason is ChangeRefusal.RECORD_BUSY:
-                        ks["record_busy"] += 1
-                        ps["record_busy"] += 1
+        for fut in futures:
+            fut.result()
 
-            # Release remaining workload claims so subsequent lock probes start clean.
-            if active_claim_by_res:
-                _begin_write(conn, dialect)
-                lock_team_coordination(conn, dialect, TEAM_ID)
-                for old_cid, _owner in active_claim_by_res.values():
-                    conn.execute(
-                        f"UPDATE {WORK_CLAIMS_TABLE} SET state = {dialect.bind}, ended_at_utc = {dialect.bind} "
-                        f"WHERE team_id = {dialect.bind} AND claim_id = {dialect.bind}",
-                        ("released", now.isoformat(), TEAM_ID, old_cid),
-                    )
-                conn.commit()
+    # Release all workload claims so subsequent lock-contention probes start clean.
+    if created_claim_ids:
+        with connect_fn() as conn:
+            _begin_write(conn, dialect)
+            lock_team_coordination(conn, dialect, TEAM_ID)
+            for cid in created_claim_ids:
+                conn.execute(
+                    f"UPDATE {WORK_CLAIMS_TABLE} SET state = {dialect.bind}, ended_at_utc = {dialect.bind} "
+                    f"WHERE team_id = {dialect.bind} AND claim_id = {dialect.bind}",
+                    ("released", now.isoformat(), TEAM_ID, cid),
+                )
+            conn.commit()
 
     by_kind = [
         KindConflictCounts(
@@ -1337,7 +1748,7 @@ def run_benchmark(
     postgres_dsn: str | None = None,
     seed: int = 20261208,
     lane_requests: int = 8,
-    turn_ms: float = 12.0,
+    turn_ms: float = 500.0,
     ops_per_person: int = 36,
     lock_workers: int = 4,
     lock_ops_per_worker: int = 12,
@@ -1350,7 +1761,7 @@ def run_benchmark(
 
         async def _async_parts() -> tuple[list[LaneModeResult], SteeringQueueCheckResult]:
             lane_res = await benchmark_execution_lanes(tmp_dir, request_count=lane_requests, turn_ms=turn_ms)
-            steer_res = await benchmark_steering_queue_isolation(tmp_dir, turn_ms=turn_ms)
+            steer_res = await benchmark_steering_queue_isolation(tmp_dir, turn_ms=min(turn_ms, 20.0))
             return lane_res, steer_res
 
         lane_modes, steering_queue = asyncio.run(_async_parts())
@@ -1416,16 +1827,25 @@ def _yn(val: bool | None) -> str:
 
 
 def render_markdown_report(data: BenchmarkReportData) -> str:
-    """Render data-driven, plain-language benchmark report for owner decision (C10, C11)."""
+    """Render data-driven, plain-language benchmark report for owner decision (C10, C11, C13, C14)."""
     tail_warnings: list[str] = []
+    total_deadlocks = 0
+    total_lock_timeouts = 0
+    total_other_errors = 0
     for backend in data.backends:
         for lock_res in (backend.ledger_lock_contention, backend.coordination_lock_contention):
+            total_deadlocks += lock_res.deadlocks
+            total_lock_timeouts += lock_res.lock_timeouts
+            total_other_errors += lock_res.other_errors
             if lock_res.latency.p99_ms > LOCK_TAIL_WARN_MS:
                 tail_warnings.append(
                     f"`{backend.backend}` / `{lock_res.subsystem}` p99 lock wait was "
                     f"{lock_res.latency.p99_ms:.1f} ms (max {lock_res.latency.max_ms:.1f} ms), "
                     f"above the {LOCK_TAIL_WARN_MS:.0f} ms tail threshold with {lock_res.workers} concurrent writers."
                 )
+
+    lane_turn_ms = data.lane_modes[0].turn_ms if data.lane_modes else 0.0
+    lane_reqs = data.lane_modes[0].requests if data.lane_modes else 0
 
     lines: list[str] = [
         "# Phase 4 Step 9: Multi-Lead-Turn & Coordination Telemetry Report",
@@ -1438,31 +1858,48 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         "## Executive Summary & Owner Decision Input",
         "",
         "- **Run concurrently stays opt-in (`MAX_PARALLEL_LANES = 4`):** This run does not widen concurrent lead turns to ordinary threads or raise the fixed four-lane limit.",
-        "- **Synthetic workload disclosure:** Conflict, stale-version (`changed_since_read`), `needs_person_decision`, and `record_busy` rates in Section 3B come from a seeded random synthetic workload over small shared record pools (2 records per kind per person), exercising real store version checks and real ledger/coordination locks. They characterize contention behavior under load rather than live user traffic.",
+        "- **Synthetic workload disclosure:** Conflict, stale-version (`changed_since_read`), `needs_person_decision`, and `record_busy` rates in Section 3B come from 6 concurrent request threads (3 per person on separate DB connections) contending over small shared pools (2 real records per kind per person). Every `changed_since_read` refusal is genuinely observed when another concurrent request modifies a shared record between read and write (zero injected coin flips). They characterize contention under synthetic load rather than live user traffic.",
     ]
     if tail_warnings:
         for warn in tail_warnings:
             lines.append(f"- **Lock-wait tail flag:** {warn}")
     else:
         lines.append(
-            f"- **Lock-wait tail check:** All measured backends stayed at or below {LOCK_TAIL_WARN_MS:.0f} ms p99 lock wait with zero deadlocks and zero lock timeouts."
+            f"- **Lock-wait tail check:** All measured backends stayed at or below {LOCK_TAIL_WARN_MS:.0f} ms p99 lock wait "
+            f"(observed {total_deadlocks} deadlocks, {total_lock_timeouts} lock timeouts, {total_other_errors} other errors)."
         )
 
     lines.extend(
         [
             "- **Open owner decisions:** (1) Whether to keep `Run concurrently` opt-in or widen concurrent lead turns after deciding how to contain shell and Python writes (taking into account the lock-wait tails above on SQLite vs PostgreSQL 19); (2) whether to keep main-lane steering serialized and capped at 4 parallel lanes; (3) explicit sign-off to flip `protocol` from `1.0-pre` to `1.0`.",
             "",
-            "## 1. Execution Lane Wait Times (Real TaskManager & Parallel Lane Admission)",
+            f"## 1. Execution Lane Wait Times ({lane_reqs} requests, {lane_turn_ms:.0f} ms simulated turn)",
             "",
-            "| Mode | Concurrency | Requests | Total Elapsed (ms) | Wait p50 (ms) | Wait p95 (ms) | Wait max (ms) |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "All requests are queued first and measured from one common scheduling start time (`turn_start - sched_start`), separating queue-admission scheduling wait from `add_task` setup time.",
+            "",
+            "| Mode | Concurrency | Requests | Turn (ms) | Total Elapsed (ms) | Wait p50 (ms) | Wait p95 (ms) | Wait max (ms) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for mode in data.lane_modes:
         lines.append(
-            f"| `{mode.mode}` | {mode.concurrency} | {mode.requests} | "
+            f"| `{mode.mode}` | {mode.concurrency} | {mode.requests} | {mode.turn_ms:.1f} | "
             f"{mode.total_elapsed_ms:.3f} | {mode.wait_latency.p50_ms:.3f} | "
             f"{mode.wait_latency.p95_ms:.3f} | {mode.wait_latency.max_ms:.3f} |"
+        )
+    lines.extend(
+        [
+            "",
+            "Per-request `TaskManager` bookkeeping cost (measured separately from scheduling wait):",
+            "",
+            "| Mode | `add_task` avg (ms) | `next_ready_task` avg (ms) | State updates avg (ms) | Total Bookkeeping / Req (ms) |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for mode in data.lane_modes:
+        lines.append(
+            f"| `{mode.mode}` | {mode.add_task_avg_ms:.3f} | {mode.next_ready_task_avg_ms:.3f} | "
+            f"{mode.state_update_avg_ms:.3f} | {mode.per_request_bookkeeping_ms:.3f} |"
         )
 
     sq = data.steering_queue
@@ -1585,7 +2022,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=20261208, help="Deterministic RNG seed.")
     parser.add_argument("--lane-requests", type=int, default=8, help="Requests per execution-lane mode.")
-    parser.add_argument("--turn-ms", type=float, default=12.0, help="Simulated turn duration in milliseconds.")
+    parser.add_argument("--turn-ms", type=float, default=500.0, help="Simulated turn duration in milliseconds.")
     parser.add_argument("--ops-per-person", type=int, default=36, help="Random workload operations per person.")
     parser.add_argument("--lock-workers", type=int, default=4, help="Concurrent worker threads for lock probes.")
     parser.add_argument("--lock-ops", type=int, default=12, help="Operations per lock-probe worker thread.")
