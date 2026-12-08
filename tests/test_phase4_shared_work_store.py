@@ -2027,7 +2027,9 @@ def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
     deleted = objs.change_objective("obj_f2_f3", change=_delete_obj, owner_agent_id="lead_1", writer=person_writer)
     assert deleted is not None and deleted.status is ObjectiveStatus.DELETED
 
-    # F3: record_exists_readonly returns False for status='deleted' Objectives, and waits end record_removed!
+    # F3 + F8 (C75): record_exists_readonly returns False for status='deleted' Objectives,
+    # AND grant_eligible_waits_tx ends BOTH a shadowing unexpired live claim AND pending waits
+    # with record_removed (never granting a claim on a removed record).
     with coord.connect() as conn:
         assert (
             record_exists_readonly(
@@ -2037,6 +2039,13 @@ def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
         )
         conn.begin_write()
         lock_team_coordination(conn, SQLITE, TEAM)
+        # Re-seed a shadowing unexpired live claim + wait on the already-deleted Objective (F8 scenario)!
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_shadow_del_obj", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="stale unexpired shadow claim",
+            resources=["record:objective:obj_f2_f3"],
+            created_at=live_now, ends_at=live_now + timedelta(minutes=15),
+        )
         insert_wait_tx(
             conn, SQLITE, team_id=TEAM, wait_id="wait_del_obj", request_id="req_b", root_task_id="root_b",
             task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
@@ -2048,6 +2057,10 @@ def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
         )
         conn.commit()
         assert grants == []
+        shadow_state = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?", (TEAM, "clm_shadow_del_obj")
+        ).fetchone()
+        assert shadow_state is not None and str(shadow_state[0]) == "ended"
         pending = list_pending_wait_ends(conn, SQLITE, team_id=TEAM)
         assert any(p.wait_id == "wait_del_obj" and p.ended == {"why": "record_removed"} for p in pending)
 

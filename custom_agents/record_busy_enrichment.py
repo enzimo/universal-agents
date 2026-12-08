@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import json
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -296,12 +297,23 @@ def _sync_check_reply(
         return None
     from custom_tools.providers._runtime import _run_agent_coroutine
 
+    overall_deadline = time.monotonic() + 8.0
+
     def _query_chunk(keys_to_check: list[str]) -> Optional[Mapping[str, Any]]:
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 0.0:
+            logger.warning(
+                "Remote shared_work.check overall deadline exceeded; skipping remaining keys. "
+                "event=record_busy_sync_check_failed task_id=%s resources=%s error=overall_deadline_exceeded",
+                active_tid,
+                ",".join(keys_to_check[:4]),
+            )
+            return None
         try:
             res = _run_agent_coroutine(
                 agent,
                 ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": keys_to_check}, authority=token),
-                timeout=5.0,
+                timeout=min(5.0, remaining),
             )
             return res if isinstance(res, Mapping) else None
         except Exception as exc:  # noqa: BLE001
@@ -318,6 +330,14 @@ def _sync_check_reply(
     any_ok = False
     for start in range(0, len(cleaned), MAX_LIST_ITEMS):
         chunk = cleaned[start : start + MAX_LIST_ITEMS]
+        if time.monotonic() >= overall_deadline:
+            logger.warning(
+                "Remote shared_work.check overall deadline exceeded; skipping remaining chunk. "
+                "event=record_busy_sync_check_failed task_id=%s resources=%s error=overall_deadline_exceeded",
+                active_tid,
+                ",".join(chunk[:4]),
+            )
+            break
         reply = _query_chunk(chunk)
         if reply is None:
             continue
@@ -327,8 +347,17 @@ def _sync_check_reply(
             if isinstance(entries, list):
                 merged_resources.extend(dict(e) for e in entries if isinstance(e, Mapping))
         elif reply.get("outcome") == "not_allowed" and len(chunk) > 1:
-            # F13: One denied resource must not blind Phase D for the rest of the chunk.
-            for single_key in chunk:
+            # F13/C76: One denied resource must not blind Phase D for the rest of the chunk,
+            # while remaining strictly bounded by the single overall deadline.
+            for idx, single_key in enumerate(chunk):
+                if time.monotonic() >= overall_deadline:
+                    logger.warning(
+                        "Remote shared_work.check overall deadline exceeded during per-key fallback. "
+                        "event=record_busy_sync_check_failed task_id=%s resources=%s error=overall_deadline_exceeded",
+                        active_tid,
+                        ",".join(chunk[idx : idx + 4]),
+                    )
+                    break
                 single_reply = _query_chunk([single_key])
                 if single_reply is not None and single_reply.get("outcome") == "ok":
                     any_ok = True

@@ -1358,6 +1358,27 @@ async def test_f16_recover_collections_settles_waiter_when_primary_session_missi
         assert decoded.credential_request_id == "waiter_f16"
         assert decoded.status == "credential_unavailable"
         assert store.credential_collection_repository.list_credential_waiters() == []
+        # C74: Unrecoverable primary was removed from the store so a new request for Alice on
+        # openai_api_key opens a fresh broker form instead of attaching to an unwatched stale row!
+        assert store.credential_collection_repository.list_credential_collections() == []
+        fresh_req = SecureCredentialCollectionRequest(
+            credential_request_id="fresh_after_c74",
+            parent_task_id="task_fresh_c74",
+            service_name="OpenAI",
+            credential_key="openai_api_key",
+            purpose="Open fresh form after restart",
+            continue_task=True,
+        )
+        fresh_resp = await gateway._credential_workflow.start_collection(
+            request_content=fresh_req,
+            request_envelope=MessageEnvelope(msg_content=fresh_req),
+            correlation_id="corr_fresh_c74",
+            conversation_id="conv_w_f16",
+            session_key="sess_waiter_f16",
+        )
+        assert fresh_resp.transient_action is not None
+        assert len(broker.created_sessions) == 1
+        assert store.credential_collection_repository.list_credential_waiters() == []
     finally:
         await gateway.close()
 

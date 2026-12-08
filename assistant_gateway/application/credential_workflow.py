@@ -402,6 +402,8 @@ class GatewayCredentialWorkflow:
                 continue
             if existing.credential_request_id in self._closing_primaries:
                 continue
+            if existing.credential_request_id not in self._collection_watches:
+                continue
             if str(existing.flow or "").strip().lower() in CREDENTIAL_DELETION_FLOWS:
                 continue
             expires = _parse_utc_opt(existing.expires_at_utc)
@@ -983,10 +985,11 @@ class GatewayCredentialWorkflow:
             session = self._session_repository.get_session(record.session_key)
             if session is None or session.owner_canonical_user_id != record.person_id:
                 self._logger.warning(
-                    "Cannot recover a credential form whose chat owner no longer matches. "
+                    "Removing unrecoverable credential form whose chat owner no longer matches. "
                     "event=gateway_credential_collection_recovery_refused credential_request_id=%s session_key=%s",
                     record.credential_request_id, record.session_key,
                 )
+                self._collections.remove_credential_collection(record.credential_request_id)
                 continue
             request = SecureCredentialCollectionRequest(
                 purpose="Resume the credential form's result watch.",

@@ -4048,4 +4048,290 @@ def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
     assert (TargetKind.TOOL, "http:gmail", AccessLevel.WRITE) in hand_on_calls
 
 
+@pytest.mark.asyncio
+async def test_c75_f8_startup_custody_sweeps_and_real_cedar_f12_hand_on(tmp_path: Path) -> None:
+    """C75: Full coverage for F8 startup paths (3a terminal custody with open change_request,
+    3b task_lost_holder vs same-holder preserved, 3c missing/deleted schedule with active claim+wait),
+    both custody sweeps (sweep_dead_holder_stop_requested + close_finished_legacy_migrated_rows),
+    and real-Cedar F12 may_hand_on_for_task (worker allowed without writing grants; job-run worker refused)."""
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        DelegationMode,
+        GrantKind,
+        GrantLifetime,
+        GrantV1,
+        PersonStanding,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+        TeamPersonV1,
+    )
+    from storage.access_repository import AccessRepository
+    from storage.change_ledger import open_request
+    from storage.coordination_repository import (
+        WORK_CLAIMS_TABLE,
+        WORK_WAITS_TABLE,
+        insert_claim_tx,
+        insert_wait_tx,
+        list_pending_wait_ends,
+        lock_team_coordination,
+    )
+    from storage.schedule_repository import create_schedule_repository
+    from storage.team_custody_repository import LEGACY_MIGRATION_REQUESTER, TEAM_CUSTODY_TABLE
+    from team_services.custody import TeamCustodyService
+    from team_services.people import RootTaskCaller
+
+    st = _settings(tmp_path, "c75_f8_f12.db")
+    coord = create_coordination_repository(st)
+    custody = TeamCustodyRepository(st)
+    create_schedule_repository(st)  # Ensure scheduled_messages table exists for 3c!
+    people = _people()
+
+    def clock() -> datetime:
+        return NOW
+
+    class _NoopTeamView:
+        async def sync_record(self, *_a: Any, **_k: Any) -> None:
+            return None
+
+    ops = SharedWorkOperations(coord, people, custody, clock=clock)
+    custody_svc = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody,
+        team_view=_NoopTeamView(),  # type: ignore[arg-type]
+        outbox_fn=lambda: None,
+        installation_fn=lambda: "inst_1",
+        clock=clock,
+    )
+    custody_svc.set_shared_work(ops)
+
+    # 1. Startup 3a: open change_request whose root custody is terminal -> active claim ended!
+    _claim_custody_task(custody, task_id="root_term_3a", root_task_id="root_term_3a", holder_agent_id="ag_3a", person_ref=ALICE_REF)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="root_term_3a", person_id=ALICE, now=NOW)
+        conn.execute(
+            f"UPDATE {TEAM_CUSTODY_TABLE} SET state = 'completed' WHERE team_id = ? AND task_id = ?",
+            (TEAM, "root_term_3a"),
+        )
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_term_3a", request_id="root_term_3a",
+            root_task_id="root_term_3a", person_id=ALICE, agent_id="ag_3a", task_id="root_term_3a",
+            reason="terminal root custody", resources=["file:team/term3a/"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        conn.commit()
+
+    # 2. Startup 3b: task_lost_holder (different holder + queued) cancelled, while same-holder stays WAITING!
+    _claim_custody_task(custody, task_id="task_same_3b", root_task_id="root_3b", holder_agent_id="ag_same", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_moved_3b", root_task_id="root_3b", holder_agent_id="ag_new_holder", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_queued_3b", root_task_id="root_3b", holder_agent_id="ag_q", person_ref=ALICE_REF, queued_only=True)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="root_3b", person_id=ALICE, now=NOW)
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_blocker_3b", request_id="root_other_3b",
+            root_task_id="root_other_3b", person_id=ALICE, agent_id="ag_blk", task_id="root_other_3b",
+            reason="holds folder", resources=["file:team/busy3b/"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_same_3b", request_id="root_3b", root_task_id="root_3b",
+            task_id="task_same_3b", person_id=ALICE, agent_id="ag_same", target_type="resource",
+            resource_key="file:team/busy3b/", reason="same holder",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_moved_3b", request_id="root_3b", root_task_id="root_3b",
+            task_id="task_moved_3b", person_id=ALICE, agent_id="ag_old_holder", target_type="resource",
+            resource_key="file:team/busy3b/", reason="different holder",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_queued_3b", request_id="root_3b", root_task_id="root_3b",
+            task_id="task_queued_3b", person_id=ALICE, agent_id="ag_q", target_type="resource",
+            resource_key="file:team/busy3b/", reason="queued not claimed",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        # 3. Startup 3c: missing/deleted schedule record holding BOTH an active claim AND a wait at startup!
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_sched_3c", request_id="root_3b", root_task_id="root_3b",
+            person_id=ALICE, agent_id="ag_same", task_id="task_same_3b", reason="deleted sched",
+            resources=["record:schedule:sched_gone_3c"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_sched_3c", request_id="root_other_3b", root_task_id="root_other_3b",
+            task_id="root_other_3b", person_id=ALICE, agent_id="ag_blk", target_type="resource",
+            resource_key="record:schedule:sched_gone_3c", reason="waiting deleted sched",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.commit()
+
+    ops._sweep_due_sync(reconcile_on_startup=True)
+    with coord.connect() as conn:
+        assert conn.execute(f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE claim_id = 'clm_term_3a'").fetchone()[0] == "ended"
+        assert conn.execute(f"SELECT state FROM {WORK_WAITS_TABLE} WHERE wait_id = 'wait_same_3b'").fetchone()[0] == "waiting"
+        assert tuple(conn.execute(f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE wait_id = 'wait_moved_3b'").fetchone()) == ("ended", "cancelled")
+        assert tuple(conn.execute(f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE wait_id = 'wait_queued_3b'").fetchone()) == ("ended", "cancelled")
+        assert conn.execute(f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE claim_id = 'clm_sched_3c'").fetchone()[0] == "ended"
+        pending_3c = list_pending_wait_ends(conn, SQLITE, team_id=TEAM)
+        assert any(p.wait_id == "wait_sched_3c" and p.ended == {"why": "record_removed"} for p in pending_3c)
+
+    # 4. Custody sweeps: sweep_dead_holder_stop_requested AND close_finished_legacy_migrated_rows run shared-work cleanup!
+    _claim_custody_task(custody, task_id="root_dead_sw", root_task_id="root_dead_sw", holder_agent_id="ag_dead_sw", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="root_leg_sw", root_task_id="root_leg_sw", holder_agent_id="ag_leg_sw", person_ref=ALICE_REF)
+    with coord.connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            f"UPDATE {TEAM_CUSTODY_TABLE} SET stop_requested_at = ? WHERE team_id = ? AND task_id = ?",
+            ((NOW - timedelta(minutes=5)).isoformat(), TEAM, "root_dead_sw"),
+        )
+        conn.execute(
+            f"""
+            UPDATE {TEAM_CUSTODY_TABLE}
+            SET requester_id = ?, custody_token = 1, holder_runtime_id = NULL, holder_session_id = NULL
+            WHERE team_id = ? AND task_id = ?
+            """,
+            (LEGACY_MIGRATION_REQUESTER, TEAM, "root_leg_sw"),
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS completed_tasks (team_id TEXT, task_id TEXT PRIMARY KEY, status TEXT)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO completed_tasks (team_id, task_id, status) VALUES (?, ?, ?)",
+            (TEAM, "root_leg_sw", "completed"),
+        )
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_dead_sw", request_id="req_root_dead_sw",
+            root_task_id="root_dead_sw", person_id=ALICE, agent_id="ag_dead_sw", task_id="root_dead_sw",
+            reason="dead stop", resources=["file:team/deadsw/"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_leg_sw", request_id="req_root_leg_sw",
+            root_task_id="root_leg_sw", person_id=ALICE, agent_id="ag_leg_sw", task_id="root_leg_sw",
+            reason="legacy done", resources=["file:team/legsw/"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        conn.commit()
+
+    async def _window_closed(*_a: Any, **_k: Any) -> None:
+        return None
+
+    custody_svc._holder_custody_window_open_until = _window_closed  # type: ignore[method-assign]
+    closed_dead = await custody_svc.sweep_dead_holder_stop_requested(now=NOW)
+    assert any(r.task_id == "root_dead_sw" for r in closed_dead)
+    closed_legacy = await custody_svc.close_finished_legacy_migrated_rows(now=NOW)
+    assert any(r.task_id == "root_leg_sw" for r in closed_legacy)
+    with coord.connect() as conn:
+        assert conn.execute(f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE claim_id = 'clm_dead_sw'").fetchone()[0] == "ended"
+        assert conn.execute(f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE claim_id = 'clm_leg_sw'").fetchone()[0] == "ended"
+
+    # 5. Real-Cedar F12 test: TeamLead holds an automatic delegable data/finance grant for Alice;
+    #    delegated worker's shared_work.check passes without persisting grants, while job-run worker is refused!
+    cedar_bin = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    if not cedar_bin.is_file():
+        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    access_repo = AccessRepository(st)
+    access_repo.record_person(
+        TeamPersonV1(
+            team_id=TEAM,
+            person_id=ALICE,
+            person_ref=ALICE_REF,
+            display_name="Alice",
+            roles=("member",),
+            standing=PersonStanding.ACTIVE,
+            changed_at_utc=NOW,
+        )
+    )
+    catalog = load_catalog()
+    cedar = CedarAccessClient(binary=str(cedar_bin))
+    try:
+        service = AccessService(
+            store=access_repo,
+            catalog=catalog,
+            cedar=cedar,
+            team_id=TEAM,
+            clock=clock,
+        )
+        # Give Alice and TeamLead (delegation_depth=1, AUTOMATIC) WRITE access on data/finance.
+        access_repo.create(
+            GrantV1(
+                grant_id="gr_f12_person",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.USER, id=ALICE),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/finance"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id="admin_1"),
+                created_at_utc=NOW,
+            )
+        )
+        access_repo.create(
+            GrantV1(
+                grant_id="gr_f12_lead",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/finance"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                delegation_depth=1,
+                delegation_mode=DelegationMode.AUTOMATIC,
+                for_person_id=ALICE,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE),
+                created_at_utc=NOW,
+            )
+        )
+
+        task_grants_before = len(access_repo.task_grants(TEAM))
+        ops_cedar = SharedWorkOperations(coord, people, custody, access_service_fn=lambda: service, clock=clock)
+        _claim_custody_task(custody, task_id="task_w_f12", root_task_id="root_w_f12", holder_agent_id="worker_f12", person_ref=ALICE_REF)
+        _claim_custody_task(custody, task_id="task_job_f12", root_task_id="root_job_f12", holder_agent_id="worker_job_f12", person_ref=ALICE_REF)
+
+        delegated_ok = ops_cedar.answer(
+            _make_verified(
+                kind="shared_work.check",
+                body={"task_id": "task_w_f12", "resources": ["file:data/finance/"]},
+                agent_id="worker_f12",
+                agent_type="ResearchWorker",
+                root_task_id="root_w_f12",
+                request_id="root_w_f12",
+                person_ref=ALICE_REF,
+            )
+        )
+        assert delegated_ok["outcome"] == "ok"
+        # Read-only may_hand_on_for_task MUST NOT persist any task grant!
+        assert len(access_repo.task_grants(TEAM)) == task_grants_before
+
+        # Job-run worker (schedule_id set) does NOT inherit TeamLead hand-on -> refused not_allowed!
+        job_caller = RootTaskCaller(
+            agent_id="worker_job_f12",
+            agent_type="ResearchWorker",
+            task_id="task_job_f12",
+            root_task_id="root_job_f12",
+            request_id="root_job_f12",
+            person_id=ALICE,
+            person_ref=ALICE_REF,
+            schedule_id="sched_job_1",
+            person=None,
+            decision_roles=("member",),
+        )
+        job_refusal = ops_cedar._check_folder_key_access(job_caller, "file:data/finance/", level=AccessLevel.READ)
+        assert job_refusal is not None and job_refusal["outcome"] == "not_allowed"
+    finally:
+        cedar.close()
+
+
+
 
