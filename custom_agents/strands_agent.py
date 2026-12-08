@@ -2485,15 +2485,18 @@ class UniversalAgent(BaseModel):
         reason: str,
         signal_pending_subtasks: bool,
         send_response: bool = True,
+        defer_requester_notification: Optional[bool] = None,
     ) -> Dict[str, Any]:
         # send_response=False when an explicit stop already owns the final
-        # reply (control_runtime.handle_interrupted_turn).
+        # reply (control_runtime.handle_interrupted_turn); defer_requester_notification
+        # keeps a confirmed Protocol 1 root unarchived until that reply succeeds (C31).
         return await cancel_task_tree_locally(
             self,
             task_info=task_info,
             reason=reason,
             signal_pending_subtasks=signal_pending_subtasks,
             send_response=send_response,
+            defer_requester_notification=defer_requester_notification,
         )
 
     async def _stop_task_execution(
