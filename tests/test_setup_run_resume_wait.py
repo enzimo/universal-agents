@@ -2131,3 +2131,108 @@ async def test_c26_unreadable_wait_withdrawal_uses_task_scoped_query_logs_skippe
     row = real_store.get_request(req_id)
     assert row is not None and row.status == AccessRequestStatus.WITHDRAWN
     assert ended == [["ctx-req-c26"]]
+
+
+@pytest.mark.asyncio
+async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_failed_and_failed_blocker_clear(
+    lead: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F2: RuntimeCustodyLost while clearing an unreadable wait blocker on terminal non-FAILED or FAILED
+    cleanup logs event=unreadable_wait_custody_moved and aborts withdrawal, finalization, and error reply."""
+
+    from custom_agents import paused_wait_resume
+    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    # Case 1: terminal non-FAILED (COMPLETED) task where clear_human_interaction_blocker loses custody.
+    task_done = "task-f2-completed"
+    assert lead.task_manager.add_task(
+        Task(task_id=task_done, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    lead.task_manager.update_main_task_state(task_done, ProgressState.COMPLETED, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(
+        lead.task_manager, task_done, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-f2-done"}
+    )
+
+    def _raise_custody_lost(_manager: object, _task_id: str) -> None:
+        raise RuntimeCustodyLost(AGENT_ID, CustodyStore.TASK_RUNTIME, lost_task_ids=(_task_id,))
+
+    monkeypatch.setattr(paused_wait_resume, "clear_human_interaction_blocker", _raise_custody_lost)
+    monkeypatch.setattr(paused_wait_resume, "custody_moved", lambda _agent, _tid, _exc: True)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        result_done = await paused_wait_resume.fail_unreadable_wait_task(
+            lead,
+            task_id=task_done,
+            message="unreadable wait",
+            log_event="tool_setup_run_unreadable_failed",
+        )
+    assert result_done is False
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+
+    # Case 2: already-FAILED task where clear_human_interaction_blocker loses custody inside _cleanup_failed_unreadable_wait.
+    task_failed = "task-f2-failed"
+    assert lead.task_manager.add_task(
+        Task(task_id=task_failed, task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    lead.task_manager.update_main_task_state(task_failed, ProgressState.FAILED, datetime.now(timezone.utc).isoformat())
+    record_human_interaction_blocker(
+        lead.task_manager, task_failed, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-f2-failed"}
+    )
+    lead.named_agent_type = "TeamArchitect"
+    lead._finalize_conversation_turn = AsyncMock()
+    lead._send_task_error_response = AsyncMock()
+
+    store = AccessRepository(lead.task_manager.storage_settings)
+    req_id = "req-f2-must-stay-waiting"
+    store.create_request(
+        AccessRequestV1(
+            request_id=req_id,
+            team_id="team",
+            kind=AccessRequestKind.ACCESS,
+            requester_agent_id=AGENT_ID,
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            level=AccessLevel.WRITE,
+            reason="Need GitHub",
+            task_id=task_failed,
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=datetime.now(timezone.utc),
+        )
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        result_failed = await paused_wait_resume.fail_unreadable_wait_task(
+            lead,
+            task_id=task_failed,
+            message="unreadable wait",
+            log_event="tool_setup_run_unreadable_failed",
+        )
+    assert result_failed is False
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+    assert lead._finalize_conversation_turn.await_count == 0
+    assert lead._send_task_error_response.await_count == 0
+    kept = store.get_request(req_id)
+    assert kept is not None and kept.status is AccessRequestStatus.WAITING

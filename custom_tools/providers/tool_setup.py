@@ -514,9 +514,19 @@ class _Start:
         return active_run
 
     def _withdraw_superseded_requests(self, orphan: Any, *, keep_request_ids: set[str]) -> None:
-        """Withdraw WAITING access requests belonging only to a superseded run."""
+        """Withdraw WAITING access requests belonging only to a superseded run.
+
+        On Protocol 1 custody-tracked tasks, requests owned by another ``agent_id``
+        (for example before the previous holder processes ``custody.moved``) are
+        left untouched via ``expected_requester_agent_id=str(self.agent.id)`` so
+        custody release or verified predecessor cleanup handles them with
+        ``task_moved``. On non-custody local restarts where ``agent.id`` changed
+        within the same ``named_agent_type``, withdraws the matching agent type's
+        orphaned waiting requests using their stored ``requester_agent_id``.
+        """
 
         from access_control.decisions import HandDownRefused
+        from access_control.requests import SETUP_SUPERSEDED_WITHDRAWAL_REASON
         from custom_agents.access_runtime import AuthorizationOff, runtime_requests
 
         unreferenced = [
@@ -528,12 +538,30 @@ class _Start:
             requests = runtime_requests(self.agent)
         except AuthorizationOff:
             return
+        agent_id = str(self.agent.id)
+        agent_type = str(getattr(self.agent, "named_agent_type", "") or "").strip()
+        task_manager = getattr(self.agent, "task_manager", None)
+        task_info = task_manager.get_task_info(orphan.task_id) if task_manager is not None else None
+        protocol1_custody = bool(getattr(task_info, "protocol1_custody", False))
         for request_id in dict.fromkeys(unreferenced):
             stored = requests.service.store.get_request(request_id)
             if stored is None or stored.status is not AccessRequestStatus.WAITING:
                 continue
+            expected_owner: str | None
+            if protocol1_custody:
+                expected_owner = agent_id
+            elif stored.requester_agent_id == agent_id or (
+                agent_type and stored.requester_agent_type == agent_type
+            ):
+                expected_owner = stored.requester_agent_id
+            else:
+                continue
             try:
-                requests.withdraw(request_id, why="Superseded by a newer tool setup run.")
+                requests.withdraw(
+                    request_id,
+                    why=SETUP_SUPERSEDED_WITHDRAWAL_REASON,
+                    expected_requester_agent_id=expected_owner,
+                )
             except HandDownRefused:
                 continue
 
@@ -621,7 +649,7 @@ class _Start:
     def _next_open_attempt(self, run: Any) -> int:
         """Advance past any earlier attempt whose workflow was cancelled or whose requests were rolled back."""
 
-        from access_control.requests import is_setup_aborted_withdrawal
+        from access_control.requests import is_setup_aborted_withdrawal, is_setup_superseded_withdrawal
         from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
         from custom_agents.access_workflows import workflow_service_for
         from custom_agents.tool_setup_runs import PIECE_ACCESS
@@ -657,7 +685,7 @@ class _Start:
                     task_id=run.task_id,
                     tool_use_id=f"{self.tool_use_id}:access:{piece.tool_id}{suffix}",
                 )) is not None
-                and is_setup_aborted_withdrawal(existing)
+                and (is_setup_aborted_withdrawal(existing) or is_setup_superseded_withdrawal(existing))
                 for piece in access_pieces
             ):
                 attempt += 1
@@ -672,7 +700,7 @@ class _Start:
     ) -> list[tuple[Any, Any, dict[str, Any]]]:
         """Build shared check/submit arguments for each unsubmitted access piece of ``run``."""
 
-        from access_control.requests import is_setup_aborted_withdrawal
+        from access_control.requests import is_setup_aborted_withdrawal, is_setup_superseded_withdrawal
         from custom_agents.tool_setup_runs import PIECE_ACCESS
 
         entries: list[tuple[Any, Any, dict[str, Any]]] = []
@@ -688,7 +716,9 @@ class _Start:
                     task_id=run.task_id,
                     tool_use_id=call_id,
                 )
-                if existing is not None and is_setup_aborted_withdrawal(existing):
+                if existing is not None and (
+                    is_setup_aborted_withdrawal(existing) or is_setup_superseded_withdrawal(existing)
+                ):
                     piece_attempt += 1
                     continue
                 break

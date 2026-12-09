@@ -81,9 +81,11 @@ from access_control.requests import (
     CUSTODY_MOVE_WITHDRAWAL_CODE,
     LEVEL_WORDS,
     SETUP_ABORTED_WITHDRAWAL_CODE,
+    SETUP_SUPERSEDED_WITHDRAWAL_CODE,
     SupersededAccessKey,
     is_custody_move_withdrawal,
     is_setup_aborted_withdrawal,
+    is_setup_superseded_withdrawal,
     is_superseded_withdrawal,
 )
 from custom_agents.access_workflow_diagnostics import EVENT_EXPLANATIONS, archived_task_evidence
@@ -149,8 +151,11 @@ OUTCOME_DENIED = "denied"
 OUTCOME_WITHDRAWN = "withdrawn"
 OUTCOME_TASK_MOVED = CUSTODY_MOVE_WITHDRAWAL_CODE
 OUTCOME_SETUP_ABORTED = SETUP_ABORTED_WITHDRAWAL_CODE
+OUTCOME_SETUP_SUPERSEDED = SETUP_SUPERSEDED_WITHDRAWAL_CODE
 OUTCOME_UNAVAILABLE = "unavailable"
-REPLACEABLE_WITHDRAWN_OUTCOMES = frozenset({OUTCOME_TASK_MOVED, OUTCOME_SETUP_ABORTED})
+REPLACEABLE_WITHDRAWN_OUTCOMES = frozenset(
+    {OUTCOME_TASK_MOVED, OUTCOME_SETUP_ABORTED, OUTCOME_SETUP_SUPERSEDED}
+)
 SUCCESSFUL_OUTCOMES = frozenset({OUTCOME_APPROVED, OUTCOME_APPLIED})
 LIVE_OR_SUCCESSFUL_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING}
 NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING} | REPLACEABLE_WITHDRAWN_OUTCOMES
@@ -342,12 +347,13 @@ def _outcome(request: AccessRequestV1) -> str:
     """Map an access request to its workflow outcome.
 
     A withdrawal caused by a task custody move (``is_custody_move_withdrawal``)
-    reads as ``OUTCOME_TASK_MOVED`` and one caused by an aborted ``set_up_tools``
-    rollback (``is_setup_aborted_withdrawal``) reads as ``OUTCOME_SETUP_ABORTED``
-    so neither permanently blocks the step (both still need a later 1-for-1
-    replacement before completion). Unrelated withdrawals (task ended,
-    stopped/cancelled, or person-withdrawn) stay ``OUTCOME_WITHDRAWN`` and
-    continue to block.
+    reads as ``OUTCOME_TASK_MOVED``, one caused by an aborted ``set_up_tools``
+    rollback (``is_setup_aborted_withdrawal``) reads as ``OUTCOME_SETUP_ABORTED``,
+    and one caused by a newer ``set_up_tools`` run superseding an orphaned run
+    (``is_setup_superseded_withdrawal``) reads as ``OUTCOME_SETUP_SUPERSEDED`` so
+    none permanently blocks the step (all still need a later covering replacement
+    before completion). Unrelated withdrawals (task ended, stopped/cancelled, or
+    person-withdrawn) stay ``OUTCOME_WITHDRAWN`` and continue to block.
     """
 
     if request.status is AccessRequestStatus.WAITING:
@@ -359,6 +365,8 @@ def _outcome(request: AccessRequestV1) -> str:
             return OUTCOME_TASK_MOVED
         if is_setup_aborted_withdrawal(request):
             return OUTCOME_SETUP_ABORTED
+        if is_setup_superseded_withdrawal(request):
+            return OUTCOME_SETUP_SUPERSEDED
         return OUTCOME_WITHDRAWN
     if request.status is AccessRequestStatus.REFUSED:
         # Approved, then refused when applied: nothing was granted, and the
@@ -461,20 +469,21 @@ def _unreplaced_task_moved_ids(
     return frozenset(unreplaced)
 
 
-def _unreplaced_setup_aborted_ids(
-    requests: Sequence[Mapping[str, Any]], *, for_completion: bool = False
+def _unreplaced_setup_withdrawn_ids(
+    requests: Sequence[Mapping[str, Any]], *, outcome: str, for_completion: bool = False
 ) -> frozenset[str]:
-    """Ids of ``OUTCOME_SETUP_ABORTED`` access requests with no later covering replacement.
+    """Ids of setup-withdrawn (``OUTCOME_SETUP_ABORTED`` or ``OUTCOME_SETUP_SUPERSEDED``)
+    access requests with no later covering replacement.
 
-    Multiple aborted setup attempts for the same tool/level (or an aborted setup
-    attempt after a task move) are all satisfied once a later request covering
-    that tool and level is live (for display) or approved (for completion).
+    Multiple aborted or superseded setup attempts for the same tool/level are
+    satisfied once a later request covering that tool and level is live (for
+    display) or approved (for completion).
     """
 
     required = SUCCESSFUL_OUTCOMES if for_completion else LIVE_OR_SUCCESSFUL_OUTCOMES
     unreplaced: set[str] = set()
     for index, item in enumerate(requests):
-        if item.get("outcome") != OUTCOME_SETUP_ABORTED:
+        if item.get("outcome") != outcome:
             continue
         if not any(
             later.get("outcome") in required and _covers_moved_request(later, item)
@@ -482,6 +491,18 @@ def _unreplaced_setup_aborted_ids(
         ):
             unreplaced.add(str(item["request_id"]))
     return frozenset(unreplaced)
+
+
+def _unreplaced_setup_aborted_ids(
+    requests: Sequence[Mapping[str, Any]], *, for_completion: bool = False
+) -> frozenset[str]:
+    return _unreplaced_setup_withdrawn_ids(requests, outcome=OUTCOME_SETUP_ABORTED, for_completion=for_completion)
+
+
+def _unreplaced_setup_superseded_ids(
+    requests: Sequence[Mapping[str, Any]], *, for_completion: bool = False
+) -> frozenset[str]:
+    return _unreplaced_setup_withdrawn_ids(requests, outcome=OUTCOME_SETUP_SUPERSEDED, for_completion=for_completion)
 
 
 def _step_explanation(
@@ -492,6 +513,7 @@ def _step_explanation(
     *,
     has_unreplaced_moved: bool = False,
     has_unreplaced_setup_aborted: bool = False,
+    has_unreplaced_setup_superseded: bool = False,
 ) -> tuple[str, str]:
     """A trusted code and plain explanation for one step (shown on the page and to the agent)."""
 
@@ -528,6 +550,12 @@ def _step_explanation(
             "An earlier tool setup call could not start, so its request was withdrawn. "
             "If the agent still needs access, it will ask again.",
         )
+    if has_unreplaced_setup_superseded:
+        return (
+            "setup_run_superseded",
+            "An earlier tool setup run was superseded, so its request was withdrawn. "
+            "If the agent still needs access, it will ask again.",
+        )
     return (
         "agent_work_remaining",
         "The agent still has to do or check this step and report the result. An approval alone does not finish it.",
@@ -535,7 +563,7 @@ def _step_explanation(
 
 
 def review_label(step: dict[str, Any]) -> str | None:
-    """A short status for a step's requests, accounting for unreplaced task-move or aborted-setup withdrawals."""
+    """A short status for a step's requests, accounting for unreplaced replaceable withdrawals."""
 
     requests = step["requests"]
     if not requests:
@@ -547,11 +575,14 @@ def review_label(step: dict[str, Any]) -> str | None:
     live = [item for item in requests if item["outcome"] not in REPLACEABLE_WITHDRAWN_OUTCOMES]
     unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
     unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(requests, for_completion=False)
+    unreplaced_setup_superseded = _unreplaced_setup_superseded_ids(requests, for_completion=False)
     if not live:
         if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
             return None
         if unreplaced_moved:
             return "The task moved to another agent; waiting to see if the new agent asks again"
+        if unreplaced_setup_superseded:
+            return "An earlier tool setup run was superseded; waiting to see if the agent asks again"
         return "An earlier tool setup call could not start; waiting to see if the agent asks again"
     pending = len(step["pending_request_ids"])
     approved = sum(item["outcome"] in SUCCESSFUL_OUTCOMES for item in live)
@@ -570,6 +601,13 @@ def review_label(step: dict[str, Any]) -> str | None:
         return (
             f"{approved} of {len(live)} approved; "
             "waiting to see if the agent asks again after an earlier setup call could not start"
+        )
+    if unreplaced_setup_superseded:
+        if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
+            return None
+        return (
+            f"{approved} of {len(live)} approved; "
+            "waiting to see if the agent asks again after an earlier setup run was superseded"
         )
     return "All requests approved; the agent still has to finish and check the work"
 
@@ -987,6 +1025,7 @@ class AccessWorkflowService:
         replaced = _replaced_refusals(outcomes)
         unreplaced_moved = _unreplaced_task_moved_ids(items, for_completion=True)
         unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(items, for_completion=True)
+        unreplaced_setup_superseded = _unreplaced_setup_superseded_ids(items, for_completion=True)
         for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True):
             if request_id in replaced:
                 continue
@@ -995,6 +1034,13 @@ class AccessWorkflowService:
                     continue
                 raise WorkflowConflict(
                     f"Request {request_id} was withdrawn when an earlier tool setup call could not start and "
+                    "has no approved replacement yet. Ask again and get approval before the step is complete."
+                )
+            if outcome == OUTCOME_SETUP_SUPERSEDED:
+                if request_id not in unreplaced_setup_superseded:
+                    continue
+                raise WorkflowConflict(
+                    f"Request {request_id} was withdrawn when a newer tool setup run superseded it and "
                     "has no approved replacement yet. Ask again and get approval before the step is complete."
                 )
             if outcome == OUTCOME_TASK_MOVED:
@@ -1438,6 +1484,7 @@ class AccessWorkflowService:
         outcomes = [item["outcome"] for item in requests if item["request_id"] not in replaced]
         unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
         unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(requests, for_completion=False)
+        unreplaced_setup_superseded = _unreplaced_setup_superseded_ids(requests, for_completion=False)
         dependencies = record.incomplete_dependencies(step)
         blocked = step.blocked_by_person or OUTCOME_DENIED in outcomes
         code, explanation = setup_explanation(step) or _step_explanation(
@@ -1447,6 +1494,7 @@ class AccessWorkflowService:
             dependencies,
             has_unreplaced_moved=bool(unreplaced_moved),
             has_unreplaced_setup_aborted=bool(unreplaced_setup_aborted),
+            has_unreplaced_setup_superseded=bool(unreplaced_setup_superseded),
         )
         return {
             "step_id": step.step_id,
@@ -1608,6 +1656,7 @@ __all__ = [
     "AccessWorkflowService",
     "MCP_INSTALL_CHANGE_KINDS",
     "OUTCOME_SETUP_ABORTED",
+    "OUTCOME_SETUP_SUPERSEDED",
     "OUTCOME_TASK_MOVED",
     "WorkflowRequestWatcher",
     "WORKFLOW_BATCH_TOOL_NAME",

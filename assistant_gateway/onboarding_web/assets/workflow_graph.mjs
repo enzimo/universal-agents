@@ -31,6 +31,7 @@ const REQUEST_OUTCOME_LABELS = Object.freeze({
   withdrawn: "Withdrawn: the task ended first",
   task_moved: "Withdrawn: the task moved to another agent",
   setup_aborted: "Withdrawn: the setup call could not start",
+  setup_superseded: "Withdrawn: superseded by a newer tool setup run",
   unavailable: "No longer available",
 });
 

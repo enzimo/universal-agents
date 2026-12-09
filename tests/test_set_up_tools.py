@@ -1306,3 +1306,98 @@ def test_c25_interrupt_setup_run_id_uses_real_strands_tool_context(caplog) -> No
     with caplog.at_level(logging.WARNING):
         assert interrupt_setup_run_id(_BrokenContext()) is None
     assert "event=tool_setup_interrupt_id_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_f1_same_agent_superseding_r2_not_equal_r1_on_shared_access_step_completes_workflow(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F1: same-agent crash-retry superseding where R2 != R1 on a shared access_* step
+    withdraws R1 with SETUP_SUPERSEDED_WITHDRAWAL_REASON (OUTCOME_SETUP_SUPERSEDED),
+    blocks step completion until R2 is approved, and completes the step once R2 is approved."""
+
+    from access_control.requests import SETUP_SUPERSEDED_WITHDRAWAL_REASON, is_setup_superseded_withdrawal
+    from custom_agents.access_workflows import OUTCOME_SETUP_SUPERSEDED, workflow_service_for
+    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, STOP_REASON_SUPERSEDED
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+    from storage.access_workflow_repository import WorkflowConflict
+    from tests.tool_setup_run_support import OWNER
+
+    signed_in = {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}
+    lead = lead_agent(tmp_path)
+    lead.task_manager.get_next_task_to_process()
+    lead.task_manager.update_main_task_state("task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat())
+
+    # First call: creates run1 with R1 (hand_on=False) on workflow step access_github + sign_in_github.
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    _tc1, _exc1 = _start_call(lead, [GITHUB], "tu-f1-same-1", level="write", purpose="list repos")
+    run1 = the_run(lead)
+    wf_id = run1.workflow_id
+    assert wf_id is not None
+    r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
+    assert r1_id is not None
+
+    # Crash before blocker saved; same agent retries with worker="WebResearchAgent" (hand_on=True -> R2 != R1)
+    # on the same shared access_github step while GitHub is now signed in.
+    broker_states(monkeypatch, {GITHUB: signed_in})
+    _tc2, exc2 = _start_call(
+        lead,
+        [GITHUB],
+        "tu-f1-same-2",
+        level="write",
+        agent_type="WebResearchAgent",
+        purpose="list repos",
+    )
+    await pause_turn(lead, exc2.interrupt)
+
+    repo = tool_setup_run_runtime.run_repository(lead)
+    run1_after = repo.get(run1.run_id)
+    assert run1_after is not None
+    assert run1_after.status == RUN_STOPPED and run1_after.stop_reason == STOP_REASON_SUPERSEDED
+
+    run2 = next(r for r in repo.for_task(team_id=TEAM, task_id="task-lead") if r.run_id != run1.run_id)
+    r2_id = next(p.request_id for p in run2.pieces if p.kind == PIECE_ACCESS)
+    assert r2_id is not None and r2_id != r1_id
+
+    # R1 was withdrawn by the same agent with the typed setup_superseded reason.
+    store = access_runtime.runtime_access(lead).service.store
+    r1_stored = store.get_request(r1_id)
+    assert r1_stored is not None
+    assert r1_stored.decision_note == SETUP_SUPERSEDED_WITHDRAWAL_REASON
+    assert is_setup_superseded_withdrawal(r1_stored) is True
+
+    # Step evidence classifies R1 as non-blocking setup_superseded and R2 as pending.
+    wf_svc = workflow_service_for(lead)
+    wf_mid = wf_svc.repository.get(wf_id)
+    assert wf_mid is not None
+    step_ev = next(item for item in wf_svc.evidence(wf_mid) if item["step_id"] == "access_github")
+    by_id = {item["request_id"]: item for item in step_ev["requests"]}
+    assert by_id[r1_id]["outcome"] == OUTCOME_SETUP_SUPERSEDED
+    assert by_id[r2_id]["outcome"] == "pending"
+    assert step_ev["unsuccessful_request_ids"] == []
+
+    # Before R2 is approved, completing access_github is still refused.
+    with pytest.raises(WorkflowConflict):
+        wf_svc.progress(
+            wf_mid,
+            WorkflowProgressV2(step_id="access_github", state=WorkflowStepState.COMPLETE, summary="done"),
+        )
+
+    # An unreplaced setup_superseded request alone (no R2) reports setup_run_superseded and blocks completion.
+    unreplaced_step = wf_mid.step("access_github").model_copy(update={"request_ids": (r1_id,)})
+    wf_only_r1 = wf_mid.model_copy(
+        update={"steps": tuple(unreplaced_step if s.step_id == "access_github" else s for s in wf_mid.steps)}
+    )
+    only_r1_ev = next(item for item in wf_svc.evidence(wf_only_r1) if item["step_id"] == "access_github")
+    assert only_r1_ev["reason_code"] == "setup_run_superseded"
+    with pytest.raises(WorkflowConflict, match="superseded"):
+        wf_svc.progress(
+            wf_only_r1,
+            WorkflowProgressV2(step_id="access_github", state=WorkflowStepState.COMPLETE, summary="done"),
+        )
+
+    # Approving R2 satisfies the shared access_github step and completes it cleanly.
+    await decide(lead, r2_id, AccessReviewChoice.APPROVE, person=OWNER)
+    wf_done = wf_svc.repository.get(wf_id)
+    assert wf_done is not None
+    assert wf_done.step("access_github").state is WorkflowStepState.COMPLETE

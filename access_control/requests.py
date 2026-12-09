@@ -115,6 +115,15 @@ SETUP_ABORTED_WITHDRAWAL_REASON = (
     "Withdrawn because the tool setup call could not start; the agent asks again if it still needs this access."
 )
 SETUP_ABORTED_WITHDRAWAL_CODE = "setup_aborted"
+# Stored as decision_note when a newer set_up_tools run supersedes an orphaned
+# WAITING run of the same task and withdraws its unreferenced WAITING request.
+# Distinct from task-ended withdrawals so a superseded setup run never permanently
+# blocks a shared workflow access step once a replacement request is approved.
+SETUP_SUPERSEDED_WITHDRAWAL_REASON = (
+    "Withdrawn because a newer tool setup run superseded this request; "
+    "the newer setup run asks again if it still needs this access."
+)
+SETUP_SUPERSEDED_WITHDRAWAL_CODE = "setup_superseded"
 
 
 def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
@@ -134,6 +143,16 @@ def is_setup_aborted_withdrawal(request: AccessRequestV1) -> bool:
         request.status is AccessRequestStatus.WITHDRAWN
         and request.kind is AccessRequestKind.ACCESS
         and request.decision_note == SETUP_ABORTED_WITHDRAWAL_REASON
+    )
+
+
+def is_setup_superseded_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because a newer ``set_up_tools`` run superseded it."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note == SETUP_SUPERSEDED_WITHDRAWAL_REASON
     )
 # What people may block: an agent type, one agent, a person, a role or the
 # whole team, from a tool set, a tool, one of its operations, a folder or a
@@ -2825,6 +2844,8 @@ __all__ = [
     "RequestWatcher",
     "SETUP_ABORTED_WITHDRAWAL_CODE",
     "SETUP_ABORTED_WITHDRAWAL_REASON",
+    "SETUP_SUPERSEDED_WITHDRAWAL_CODE",
+    "SETUP_SUPERSEDED_WITHDRAWAL_REASON",
     "SUPERSEDED_ACCESS_REQUEST_REASONS",
     "SUPERSEDED_ALREADY_HELD_REASON",
     "SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON",
@@ -2832,6 +2853,7 @@ __all__ = [
     "SupersededAccessKey",
     "is_custody_move_withdrawal",
     "is_setup_aborted_withdrawal",
+    "is_setup_superseded_withdrawal",
     "is_superseded_withdrawal",
     "refused_when_applied_text",
 ]
