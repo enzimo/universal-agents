@@ -28,7 +28,7 @@ from nats.js.errors import APIError
 
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
-from custom_messages.wire.kinds import INSTALLATION_SCOPE, MAX_FRAME_BYTES
+from custom_messages.wire.kinds import INSTALLATION_SCOPE, MAX_FRAME_BYTES, PROTOCOL
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.dead_letters import (
     DLQ_REASONS,
@@ -373,7 +373,7 @@ def test_dlq_reasons_match_contract_schema_and_reject_temporary() -> None:
 def test_build_dlq_notice_body_identifiers_pointer_oversized_and_upgrade_old_format() -> None:
     sample_frame = json.dumps(
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "task.request",
             "message_id": "01928f3a-7b2c-7bbb-8000-00000000bbbb",
             "issuer": {"team": TEAM, "runtime": "lead-host-1"},
@@ -399,7 +399,7 @@ def test_build_dlq_notice_body_identifiers_pointer_oversized_and_upgrade_old_for
         "message_id": "01928f3a-7b2c-7bbb-8000-00000000bbbb",
         "issuer_team": TEAM,
         "issuer_runtime": "lead-host-1",
-        "protocol": "1.0-pre",
+        "protocol": PROTOCOL,
     }
     assert body["raw"] == {
         "stored": True,
@@ -464,7 +464,7 @@ def test_classify_durable_refusal_routes_own_peer_and_permanent() -> None:
 async def test_setter_writes_verified_dlq_notice_and_handles_oversized_and_install_scope() -> None:
     live_host, conn = make_host()
     setter = DeadLetterSetter(live_host, release="0.10.0")
-    raw_bytes = b'{"protocol":"1.0-pre","kind":"task.request","issuer":{"team":"team_example","runtime":"lead-host-1"}}'
+    raw_bytes = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "issuer": {"team": "team_example", "runtime": "lead-host-1"}}).encode()
     ts_ns = 1_792_643_400_000_000_000
 
     result = await setter.set_aside(
@@ -775,9 +775,9 @@ def test_raw_copy_names_person_matches_every_closed_c13_old_envelope_field(paylo
 
 
 def test_raw_copy_names_person_protocol1_and_negative_cases() -> None:
-    p1_authority = json.dumps({"protocol": "1.0-pre", "authority": {"person": "pref_alice"}, "body": {}}).encode()
-    p1_body_ref = json.dumps({"protocol": "1.0-pre", "body": {"nested": [{"owner": "pref_alice"}]}}).encode()
-    p1_other = json.dumps({"protocol": "1.0-pre", "authority": {"person": "pref_bob"}, "body": {}}).encode()
+    p1_authority = json.dumps({"protocol": PROTOCOL, "authority": {"person": "pref_alice"}, "body": {}}).encode()
+    p1_body_ref = json.dumps({"protocol": PROTOCOL, "body": {"nested": [{"owner": "pref_alice"}]}}).encode()
+    p1_other = json.dumps({"protocol": PROTOCOL, "authority": {"person": "pref_bob"}, "body": {}}).encode()
 
     assert raw_copy_names_person(p1_authority, person_ref="pref_alice") is True
     assert raw_copy_names_person(p1_body_ref, person_ref="pref_alice") is True
@@ -1005,7 +1005,7 @@ def test_c17_departure_matching_walks_past_4096_json_nodes_and_deep_nesting() ->
     # > 4,096 list items before the departing person's person_ref.
     wide_items: list[Any] = [0] * 5000
     wide_items.append({"person": "pref_alice"})
-    wide_frame = json.dumps({"protocol": "1.0-pre", "body": {"items": wide_items}}).encode("utf-8")
+    wide_frame = json.dumps({"protocol": PROTOCOL, "body": {"items": wide_items}}).encode("utf-8")
     assert raw_copy_names_person(wide_frame, person_ref="pref_alice") is True
     assert raw_copy_names_person(wide_frame, person_ref="pref_bob") is False
 
@@ -1013,7 +1013,7 @@ def test_c17_departure_matching_walks_past_4096_json_nodes_and_deep_nesting() ->
     nested: Any = "pref_alice"
     for _ in range(45):
         nested = {"inner": nested}
-    deep_frame = json.dumps({"protocol": "1.0-pre", "body": nested}).encode("utf-8")
+    deep_frame = json.dumps({"protocol": PROTOCOL, "body": nested}).encode("utf-8")
     assert raw_copy_names_person(deep_frame, person_ref="pref_alice") is True
 
 
@@ -1452,7 +1452,7 @@ def test_f4_ea3_unparsable_raw_copies_match_person_refs_and_field_anchored_ids_o
     bob_ref = "p-fedcba9876543210fedcba9876543210"
 
     # 1. Truncated protocol 1 JSON containing person_ref matches.
-    truncated_p1 = f'{{"protocol":"1.0-pre","authority":{{"person":"{alice_ref}"}},"body":{{"prompt":"cut off'.encode()
+    truncated_p1 = f'{{"protocol":"{PROTOCOL}","authority":{{"person":"{alice_ref}"}},"body":{{"prompt":"cut off'.encode()
     assert raw_copy_names_person(truncated_p1, person_ref=alice_ref, person_id="alice") is True
     assert raw_copy_names_person(truncated_p1, person_ref=bob_ref, person_id="bob") is False
 
@@ -1556,10 +1556,10 @@ def test_f9_raw_copy_names_person_matches_delivery_ref_and_probe_p1() -> None:
     # task.request (body.work.delivery_ref), access.review (body.state.decider.delivery_ref),
     # and legacy gateway_context.delivery_ref.
     cases = [
-        {"protocol": "1.0-pre", "kind": "task.question", "body": {"delivery_ref": alice_dr, "text": "Which account?"}},
-        {"protocol": "1.0-pre", "kind": "person.notify", "body": {"recipient": {"type": "person", "delivery_ref": alice_dr}, "text": "Done"}},
-        {"protocol": "1.0-pre", "kind": "task.request", "body": {"work": {"delivery_ref": alice_dr}}},
-        {"protocol": "1.0-pre", "kind": "access.review", "body": {"state": {"decider": {"delivery_ref": alice_dr}}}},
+        {"protocol": PROTOCOL, "kind": "task.question", "body": {"delivery_ref": alice_dr, "text": "Which account?"}},
+        {"protocol": PROTOCOL, "kind": "person.notify", "body": {"recipient": {"type": "person", "delivery_ref": alice_dr}, "text": "Done"}},
+        {"protocol": PROTOCOL, "kind": "task.request", "body": {"work": {"delivery_ref": alice_dr}}},
+        {"protocol": PROTOCOL, "kind": "access.review", "body": {"state": {"decider": {"delivery_ref": alice_dr}}}},
         {"msg_meta": {"gateway_context": {"delivery_ref": alice_dr}}, "msg_content": {"message_class": "Task"}},
     ]
     for payload in cases:
@@ -1584,7 +1584,7 @@ def test_f9_raw_copy_names_person_matches_credential_form_and_tool_setup_deliver
     # carrying body.delivery_ref (even when matched by delivery_ref alone without person_ref).
     p1_frames = [
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "credential.form.request",
             "message_id": "m_form_collect",
             "body": {
@@ -1596,7 +1596,7 @@ def test_f9_raw_copy_names_person_matches_credential_form_and_tool_setup_deliver
             },
         },
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "credential.form.request",
             "message_id": "m_form_signup",
             "body": {
@@ -1608,7 +1608,7 @@ def test_f9_raw_copy_names_person_matches_credential_form_and_tool_setup_deliver
             },
         },
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "tool.setup.request",
             "message_id": "m_setup_1",
             "body": {

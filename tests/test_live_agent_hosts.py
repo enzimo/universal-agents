@@ -367,7 +367,7 @@ class _QueueWorker:
 
 @pytest.mark.asyncio
 async def test_a_host_on_another_contract_drains_hands_back_its_task_and_gives_up_its_agent(
-    broker: str, tmp_path: Path, caplog,  # noqa: F811 - the shared live NATS fixture
+    broker: str, tmp_path: Path, caplog, prerelease_protocol,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
     """Contract README "Versions" and plan 13B.12: a host on another contract digest takes no new work and gets
     no new placement, still answers a person's command about the task it holds, drains (its record says

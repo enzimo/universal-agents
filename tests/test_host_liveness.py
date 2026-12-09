@@ -17,6 +17,7 @@ import pytest
 from custom_transport.protocol1 import host_runtime
 from custom_transport.protocol1.host_runtime import LIVENESS_INTERVAL, LIVENESS_LIFETIME, MessageHost
 from custom_transport.protocol1.joining import HostProfile
+from custom_messages.wire.kinds import PROTOCOL
 
 START = datetime(2026, 11, 5, 9, 0, tzinfo=timezone.utc)
 
@@ -213,7 +214,7 @@ class _MismatchLive:
     async def request(self, kind, body, audience, *, team):
         self.bodies.append(body)
         if len(self.bodies) == 1:
-            return SimpleNamespace(raw={"body": {"outcome": "protocol_mismatch", "accepted": "1.0-pre",
+            return SimpleNamespace(raw={"body": {"outcome": "protocol_mismatch", "accepted": PROTOCOL,
                                                  "accepted_contract_sha256": OTHER_CONTRACT}})
         return SimpleNamespace(raw={"body": {"outcome": "ok", "certificate": {"body": {"membership_epoch": 4}}}})
 

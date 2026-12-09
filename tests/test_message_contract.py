@@ -237,22 +237,47 @@ def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
 
 
 def test_released_digest_ledger_guards_released_labels(tmp_path: Path) -> None:
-    """C02: released labels lock their digest in data/schemas/message-contract/released.json."""
+    """C02/C11: released labels lock only wire-defining files in data/schemas/message-contract/released.json."""
 
     record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
-    EXPORT.check_released_digest(record["protocol"], record["contract_sha256"])
+    EXPORT.check_released_digest(record["protocol"], EXPORT.wire_shape_sha256())
 
+    # Build a minimal contract tree under tmp_path to verify README/example edits pass while schema edits fail.
+    copy_root = tmp_path / "contract"
+    (copy_root / "schemas").mkdir(parents=True)
+    (copy_root / "examples").mkdir(parents=True)
+    (copy_root / "registry.yaml").write_text('protocol: "1.0"\n', encoding="utf-8")
+    (copy_root / "transport.yaml").write_text("limits: {}\n", encoding="utf-8")
+    (copy_root / "team-topologies.yaml").write_text("topologies: {}\n", encoding="utf-8")
+    (copy_root / "schemas" / "frame.schema.json").write_text('{"type": "object"}\n', encoding="utf-8")
+    (copy_root / "README.md").write_text("# Contract\n", encoding="utf-8")
+    (copy_root / "examples" / "sample.json").write_text("{}\n", encoding="utf-8")
+
+    initial_wire = EXPORT.wire_shape_sha256(root=copy_root)
     ledger = tmp_path / "released.json"
-    ledger.write_text(json.dumps({"1.0": "a" * 64}) + "\n", encoding="utf-8")
-    EXPORT.check_released_digest("1.0", "a" * 64, path=ledger)
-    EXPORT.check_released_digest("1.0-pre", "b" * 64, path=ledger)
+    ledger.write_text(json.dumps({"1.0": {"wire_sha256": initial_wire}}) + "\n", encoding="utf-8")
+    EXPORT.check_released_digest("1.0", initial_wire, path=ledger)
+
+    # Docs and example edits leave the locked wire digest unchanged and pass.
+    (copy_root / "README.md").write_text("# Contract (clarified)\n", encoding="utf-8")
+    (copy_root / "examples" / "sample.json").write_text('{"note": 1}\n', encoding="utf-8")
+    assert EXPORT.wire_shape_sha256(root=copy_root) == initial_wire
+    EXPORT.check_released_digest("1.0", EXPORT.wire_shape_sha256(root=copy_root), path=ledger)
+
+    # Wire schema edits change wire_shape_sha256 and fail under the same released label.
+    (copy_root / "schemas" / "frame.schema.json").write_text('{"type": "object", "title": "v2"}\n', encoding="utf-8")
+    mutated_wire = EXPORT.wire_shape_sha256(root=copy_root)
+    assert mutated_wire != initial_wire
     with pytest.raises(EXPORT.ContractError, match="Bump protocol"):
-        EXPORT.check_released_digest("1.0", "b" * 64, path=ledger)
+        EXPORT.check_released_digest("1.0", mutated_wire, path=ledger)
     with pytest.raises(EXPORT.ContractError, match="Bump protocol"):
-        EXPORT.check_released_digest("1.0", "b" * 64, path=ledger, allow_unrecorded=True)
+        EXPORT.check_released_digest("1.0", mutated_wire, path=ledger, allow_unrecorded=True)
+
+    # Pre-release labels are exempt; unrecorded released labels fail --check until recorded.
+    EXPORT.check_released_digest("1.0-pre", mutated_wire, path=ledger)
     with pytest.raises(EXPORT.ContractError, match="not recorded"):
-        EXPORT.check_released_digest("1.1", "c" * 64, path=ledger)
-    EXPORT.check_released_digest("1.1", "c" * 64, path=ledger, allow_unrecorded=True)
+        EXPORT.check_released_digest("1.1", mutated_wire, path=ledger)
+    EXPORT.check_released_digest("1.1", mutated_wire, path=ledger, allow_unrecorded=True)
 
 
 def test_export_refuses_a_retry_key_based_on_an_optional_field() -> None:

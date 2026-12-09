@@ -2275,9 +2275,12 @@ connect. A released label (no `-pre`) compares only the label and its minor ("Ve
 above), so the digest is then informational. A change of label (such as `1.0-pre` to `1.0`)
 means every host of an installation upgrades together; frames and records under the old label
 are refused as `malformed` at `/protocol` and set aside as dead letters. Once a label has no
-`-pre`, its digest is recorded in `data/schemas/message-contract/released.json` and
-`scripts/export_message_contract.py --check` fails if the contract sources change without
-bumping the label (to the next minor for additive optional fields, or to a new major). `--check`
+`-pre`, the digest of its wire-defining files (`registry.yaml`, `transport.yaml`,
+`team-topologies.yaml`, and `schemas/**`) is recorded in
+`data/schemas/message-contract/released.json`, and `scripts/export_message_contract.py --check`
+fails if those files change without bumping the label (to the next minor for additive optional
+fields, or to a new major); edits to this README, examples, or signing vectors only update the
+informational full `contract_sha256`. `--check`
 also regenerates the compatibility record, so a changed source with a stale digest fails it.
 
 ## Operation inputs and outcomes

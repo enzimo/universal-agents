@@ -75,6 +75,7 @@ from storage.protocol1_durable_repository import (
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from tests import message_contract_support as fixtures
 from tests.test_protocol1_trust_kernel import example_identity
+from custom_messages.wire.kinds import PROTOCOL
 
 INSTALLATION = "install_example"
 TEAM = "team_example"
@@ -509,7 +510,7 @@ def test_c02_fault_injected_retry_past_duplicate_window_and_cert_renewal_is_reco
     signed_renewed = sign_state(
         {
             "record": "certificate",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"host.{INSTALLATION}.gateway-1.2",
             "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
             "sequence": 2,
@@ -1356,7 +1357,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     signed_renewed_cert = sign_state(
         {
             "record": "certificate",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"host.{INSTALLATION}.lead-host-1.4",
             "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
             "sequence": 4,
@@ -1384,7 +1385,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     signed_ts_cert = sign_state(
         {
             "record": "certificate",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"host.{INSTALLATION}.team-services-1.3",
             "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
             "sequence": 3,
@@ -1408,7 +1409,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     signed_renewed_sess = sign_state(
         {
             "record": base_sess_doc["record"],
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": base_sess_doc["key"].replace("s-lead-1", "s-lead-2"),
             "writer": {
                 "type": "host",
@@ -1432,7 +1433,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     signed_revocations = sign_state(
         {
             "record": "revocations",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"revocations.{INSTALLATION}",
             "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
             "sequence": 2,
@@ -1568,7 +1569,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
             sign_state(
                 {
                     "record": "certificate",
-                    "protocol": "1.0-pre",
+                    "protocol": PROTOCOL,
                     "key": f"host.{INSTALLATION}.lead-host-1.4",
                     "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
                     "sequence": 4,
@@ -1593,7 +1594,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
             sign_state(
                 {
                     "record": "revocations",
-                    "protocol": "1.0-pre",
+                    "protocol": PROTOCOL,
                     "key": f"revocations.{INSTALLATION}",
                     "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
                     "sequence": 2,
@@ -1721,7 +1722,7 @@ def test_c19_in_place_session_renewal_signs_immediately_and_unblocks_pending_sig
                 sign_state(
                     {
                         "record": base_sess_doc["record"],
-                        "protocol": "1.0-pre",
+                        "protocol": PROTOCOL,
                         "key": base_sess_doc["key"],  # exact same session id 's-lead-1'
                         "writer": {
                             "type": "host",
@@ -1749,7 +1750,7 @@ def test_c19_in_place_session_renewal_signs_immediately_and_unblocks_pending_sig
                 sign_state(
                     {
                         "record": "revocations",
-                        "protocol": "1.0-pre",
+                        "protocol": PROTOCOL,
                         "key": f"revocations.{INSTALLATION}",
                         "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
                         "sequence": seq + 10,

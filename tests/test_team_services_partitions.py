@@ -893,7 +893,9 @@ async def test_credential_too_large_refusal_recovery_reassigns_or_leaves_unowned
 
 
 @pytest.mark.asyncio
-async def test_draining_and_other_contract_host_releases_partitions_and_maintain_resigns_records(tmp_path: Path) -> None:
+async def test_draining_and_other_contract_host_releases_partitions_and_maintain_resigns_records(
+    tmp_path: Path, prerelease_protocol,
+) -> None:
     """A4 / README: draining or other-contract host gives up partitions; maintain re-signs under renewed team_services cert."""
 
     cluster = _ClusterFixture(tmp_path)
@@ -1520,7 +1522,7 @@ async def test_revoked_host_is_not_retained_in_liveness_cache_on_refused_record(
 
 @pytest.mark.asyncio
 async def test_other_contract_host_releases_empty_partitions_but_keeps_occupied_until_agents_close(
-    tmp_path: Path,
+    tmp_path: Path, prerelease_protocol,
 ) -> None:
     """A host running another contract drains its own agents and keeps them reachable on
     ctl.agent.<agent> while held work finishes; PartitionService releases its empty partitions
@@ -1705,7 +1707,7 @@ async def test_f6_cr4_enforced_routes_through_handover_stops_ping_pong_and_keeps
 
 @pytest.mark.asyncio
 async def test_f11_other_contract_draining_host_not_escalated_while_draining_occupied_partitions(
-    tmp_path: Path,
+    tmp_path: Path, prerelease_protocol,
 ) -> None:
     """F11/FA-5/CR-4: Under credentials_enforced=True, an other_contract host draining occupied partitions
     does not have empty partitions released early (which would fail step 3 with protocol_mismatch -> host_lost)."""

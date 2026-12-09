@@ -2694,6 +2694,41 @@ def contract_sources(root: Path = CONTRACT) -> list[Path]:
                   and not any(part.startswith(".") for part in path.relative_to(root).parts))
 
 
+WIRE_SHAPE_FILES = frozenset({"registry.yaml", "transport.yaml", "team-topologies.yaml"})
+
+
+def wire_shape_sources(root: Path = CONTRACT) -> list[Path]:
+    """The wire-defining contract sources under ``root``: registry, transport, topologies, and schemas/.
+
+    Docs (README.md), examples/, and signing-vectors/ are excluded so documentation or test-vector
+    improvements under a released label only update the informational full ``contract_sha256``
+    without forcing a protocol minor bump.
+    """
+
+    schemas_dir = root / "schemas"
+    found: list[Path] = []
+    for name in sorted(WIRE_SHAPE_FILES):
+        candidate = root / name
+        if candidate.is_file():
+            found.append(candidate)
+    if schemas_dir.is_dir():
+        found.extend(
+            path for path in schemas_dir.rglob("*")
+            if path.is_file() and path.suffix in SOURCE_SUFFIXES
+            and not any(part.startswith(".") for part in path.relative_to(root).parts)
+        )
+    return sorted(found)
+
+
+def _hash_sources(paths: set[Path], files: dict[Path, str], root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix().encode("utf-8")):
+        data = files[path].encode("utf-8") if path in files else path.read_bytes()
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode("ascii")
+                      + b"\0" + data)
+    return digest.hexdigest()
+
+
 def contract_sha256(files: dict[Path, str], root: Path = CONTRACT) -> str:
     """The digest of the contract's sources (README, "Versions"): its source files, see ``contract_sources``.
 
@@ -2706,12 +2741,21 @@ def contract_sha256(files: dict[Path, str], root: Path = CONTRACT) -> str:
     generated = root / GENERATED.relative_to(CONTRACT)
     paths = set(contract_sources(root))
     paths |= {path for path in files if root in path.parents and generated not in path.parents}
-    digest = hashlib.sha256()
-    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix().encode("utf-8")):
-        data = files[path].encode("utf-8") if path in files else path.read_bytes()
-        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode("ascii")
-                      + b"\0" + data)
-    return digest.hexdigest()
+    return _hash_sources(paths, files, root)
+
+
+def wire_shape_sha256(files: dict[Path, str] | None = None, root: Path = CONTRACT) -> str:
+    """SHA-256 over the wire-defining contract subset (``wire_shape_sources``), locked per released label."""
+
+    overrides = files or {}
+    schemas_dir = root / "schemas"
+    paths = set(wire_shape_sources(root))
+    for path in overrides:
+        if path.parent == root and path.name in WIRE_SHAPE_FILES:
+            paths.add(path)
+        elif schemas_dir in path.parents and path.suffix in SOURCE_SUFFIXES:
+            paths.add(path)
+    return _hash_sources(paths, overrides, root)
 
 
 def compatibility(registry: dict[str, Any], digest: str) -> dict[str, Any]:
@@ -2738,16 +2782,17 @@ def compatibility(registry: dict[str, Any], digest: str) -> dict[str, Any]:
 
 def check_released_digest(
     label: str,
-    digest: str,
+    wire_digest: str,
     path: Path = RELEASED_DIGESTS,
     *,
     allow_unrecorded: bool = False,
 ) -> None:
-    """Enforce that released protocol labels (no ``-pre``) never drift silently under the same label.
+    """Enforce that released protocol labels (no ``-pre``) never change wire shape under the same label.
 
     Once a protocol label is released, peers no longer reject on ``contract_sha256`` mismatch
-    (README, "Versions"), so any further edit under the same label would cause silent same-minor
-    incompatibility. Recorded released digests live outside ``contracts/messages/v1/`` so
+    (README, "Versions"), so any wire-shape edit (``registry.yaml``, ``transport.yaml``,
+    ``team-topologies.yaml``, or ``schemas/**``) under the same label would cause silent same-minor
+    incompatibility. Recorded released wire digests live outside ``contracts/messages/v1/`` so
     updating the ledger does not change the contract digest itself.
     """
 
@@ -2758,29 +2803,36 @@ def check_released_digest(
         if allow_unrecorded:
             return
         raise ContractError(
-            f"Released protocol label {label!r} requires {shown} recording its digest ({digest})."
+            f"Released protocol label {label!r} requires {shown} recording its wire_sha256 ({wire_digest})."
         )
     try:
         recorded = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
         raise ContractError(f"{shown}: invalid JSON: {error}") from error
     if not isinstance(recorded, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in recorded.items()
+        isinstance(k, str)
+        and isinstance(v, dict)
+        and isinstance(v.get("wire_sha256"), str)
+        for k, v in recorded.items()
     ):
-        raise ContractError(f"{shown}: must be a JSON object mapping protocol labels to hex SHA-256 digests.")
+        raise ContractError(
+            f"{shown}: must be a JSON object mapping protocol labels to {{\"wire_sha256\": \"<hex>\"}}."
+        )
     if label in recorded:
-        if recorded[label] != digest:
+        recorded_digest = recorded[label]["wire_sha256"]
+        if recorded_digest != wire_digest:
             raise ContractError(
-                f"Contract sources changed under released protocol label {label!r} "
-                f"(recorded {recorded[label]}, computed {digest}). Bump protocol in "
+                f"Wire contract sources (registry.yaml, transport.yaml, team-topologies.yaml, or schemas/) "
+                f"changed under released protocol label {label!r} "
+                f"(recorded {recorded_digest}, computed {wire_digest}). Bump protocol in "
                 "contracts/messages/v1/registry.yaml (next minor for additive optional fields, "
-                f"or a new major) and record the new label's digest in {shown}."
+                f"or a new major) and record the new label's wire_sha256 in {shown}."
             )
         return
     if not allow_unrecorded:
         raise ContractError(
             f"Released protocol label {label!r} is not recorded in {shown}; "
-            f"record its digest ({digest}) when cutting a released label."
+            f"record its wire_sha256 ({wire_digest}) when cutting a released label."
         )
 
 
@@ -3135,7 +3187,7 @@ def main() -> int:
     try:
         check_released_digest(
             compat["protocol"],
-            compat["contract_sha256"],
+            wire_shape_sha256(files),
             allow_unrecorded=not args.check,
         )
     except ContractError as error:

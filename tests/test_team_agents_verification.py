@@ -337,7 +337,7 @@ async def test_a_copied_host_record_cannot_announce_a_different_installation_con
 
 
 @pytest.mark.parametrize("expires", [None, "2026-10-22T04:31:00.000Z"])
-def test_a_host_on_another_contract_still_has_to_expire_within_thirty_seconds(expires):
+def test_a_host_on_another_contract_still_has_to_expire_within_thirty_seconds(expires, prerelease_protocol):
     from custom_messages.wire.refusals import FrameRefused
 
     document = _example("host/lead-host.json")
@@ -351,7 +351,7 @@ def test_a_host_on_another_contract_still_has_to_expire_within_thirty_seconds(ex
     assert refused.value.at == "/expires_at"
 
 
-def test_a_host_on_another_contract_cannot_sign_another_hosts_identity():
+def test_a_host_on_another_contract_cannot_sign_another_hosts_identity(prerelease_protocol):
     from custom_messages.wire.refusals import FrameRefused
 
     document = _example("host/lead-host.json")

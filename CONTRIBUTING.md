@@ -254,10 +254,12 @@ job sets `LIVE_TEST_NATS_SERVER`, so a missing server fails there instead of
 skipping. Regenerate the contract sources with
 `python scripts/export_message_contract.py`, which also signs the examples, trust
 records and vectors, then run its `--check` mode. Once a protocol label is
-released (no `-pre`), its digest is locked in
-`data/schemas/message-contract/released.json`, so further contract edits must
+released (no `-pre`), the digest of its wire-defining files (`registry.yaml`,
+`transport.yaml`, `team-topologies.yaml`, and `schemas/**`) is locked in
+`data/schemas/message-contract/released.json`, so further wire changes must
 bump the label (next minor for additive optional fields, or a new major) and
-record the new label's digest there. See
+record the new label's `wire_sha256` there (README, example, and signing-vector
+edits only refresh the informational full `contract_sha256`). See
 `contracts/messages/v1/README.md` for the language-neutral validation and
 signing rules.
 

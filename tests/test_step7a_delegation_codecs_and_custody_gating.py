@@ -88,6 +88,7 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     example_identity,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 NOW = FIXTURE_NOW
 
@@ -119,7 +120,7 @@ def test_protocol1_delegation_codecs_roundtrip_under_real_verify_frame(tmp_path:
     worker_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-1",
             "writer": {
                 "type": "host",
@@ -901,7 +902,7 @@ def test_c22_decode_delegated_task_result_all_outcomes_and_errors_propagation(tm
     worker_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-c22",
             "writer": {
                 "type": "host",
@@ -1080,7 +1081,7 @@ def test_f16_task_failure_v1_round_trips_through_protocol1_task_result(tmp_path:
     worker_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-1",
             "writer": {
                 "type": "host",

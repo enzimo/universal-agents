@@ -221,7 +221,7 @@ async def test_the_status_page_shows_an_agent_without_a_session_until_its_sessio
 
 @pytest.mark.asyncio
 async def test_a_lead_whose_host_runs_another_contract_is_unavailable_and_shown_on_the_status_page(
-    broker: str, tmp_path: Path,  # noqa: F811 - the shared live NATS fixture
+    broker: str, tmp_path: Path, prerelease_protocol,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
     """Contract README "Versions": a chat is new work for the team lead, so a lead whose host runs another contract
     is unavailable to the gateway; it stays on the Team page, not accepting work, and the Status page names its

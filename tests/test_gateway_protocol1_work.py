@@ -234,7 +234,7 @@ def _sign_task_result(
 
 
 def test_task_request_protocol1_carries_parallel_thread_authority_and_no_chat_fields(tmp_path: Path) -> None:
-    """task.request validates under contract 1.0-pre, carries parallel_thread and root-task authority,
+    """task.request validates under contract 1.0, carries parallel_thread and root-task authority,
     publishes copy-before-primary, and contains zero chat fields on the wire."""
 
     clock = _FakeClock()

@@ -44,6 +44,7 @@ from tests.broker_access_support import (
     broker_gateway_identity,
     broker_people_store,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -254,7 +255,7 @@ def test_agent_identity(
                 )
                 extra[services_key] = services
         session_doc = {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "record": "agent_session",
             "key": f"session.{base.installation}.{team_id}.{session_id}",
             "sequence": 1,
