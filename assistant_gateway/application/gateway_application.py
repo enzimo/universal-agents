@@ -40,7 +40,7 @@ class GatewaySession:
     latest_request_text: str | None = None
     updated_at: str | None = None
     # The thread's Run concurrently setting (SessionRecord.parallel_thread).
-    parallel_thread: bool = False
+    parallel_thread: bool = True
 
 
 @dataclass(frozen=True)
@@ -211,7 +211,7 @@ class GatewayApplication(Protocol):
         thread_id: str | None = None,
         canonical_user_id: str | None = None,
     ) -> GatewaySession:
-        """Create and activate a fresh gateway session, with Run concurrently off."""
+        """Create and activate a fresh gateway session, with Run concurrently on."""
 
     async def reply_to_pending_query(
         self,

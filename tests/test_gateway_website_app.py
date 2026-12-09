@@ -178,7 +178,7 @@ class _FakeGateway:
         return SimpleNamespace(
             session_key=f"{channel_name}:{chat_id}:{user_id}:new",
             conversation_id="conv_new",
-            parallel_thread=False,
+            parallel_thread=True,
         )
 
     async def waiting_question_id_for_session(self, session_key: str):

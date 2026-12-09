@@ -353,7 +353,8 @@ def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Back
     _person(repository)
     _two_sessions_of_one_chat(repository)
 
-    # An import or a late reply writes the older session with its full chat route.
+    # Explicitly turn OLDER off; an import or late reply updating it without switching chat preserves False (C04/C05).
+    repository.set_session_parallel(OLDER, conversation_id=f"conv_{OLDER}", parallel_thread=False)
     repository.upsert_session_without_switching_chat(
         session_key=OLDER, session_alias="garden", conversation_id=None, last_task_id="task_late",
         manager_agent_id="mgr_new", status="active", owner_canonical_user_id=PERSON, **TELEGRAM,
@@ -363,15 +364,18 @@ def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Back
         "garden", "task_late", "mgr_new", "42",
     )
     assert older.conversation_id == f"conv_{OLDER}", "an unset field keeps its saved value"
+    assert older.parallel_thread is False, "existing False setting survives upsert_session_without_switching_chat"
     assert repository.get_session_by_conversation_id(f"conv_{OLDER}").last_task_id == "task_late"
     assert _current(repository) == NEWER
 
-    # A session the store has not seen yet, on a chat with no current session.
+    # A session the store has not seen yet, on a chat with no current session (team transfer import, C04).
     repository.upsert_session_without_switching_chat(
         session_key="session_imported", conversation_id=None, last_task_id=None, manager_agent_id=None,
         owner_canonical_user_id=PERSON, channel_name="telegram", user_id="tg-42", chat_id="other",
     )
-    assert repository.get_session("session_imported").status == "active"
+    imported = repository.get_session("session_imported")
+    assert imported.status == "active"
+    assert imported.parallel_thread is True, "imported new sessions take the concurrent default"
     assert repository.get_active_session_for_channel(channel_name="telegram", user_id="tg-42", chat_id="other") is None
 
     # The person's own chat traffic still moves the chat, as before.

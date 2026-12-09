@@ -181,6 +181,13 @@ test("each thread shows its saved Run concurrently setting and is locked while a
   assert.equal(thread("beta").parallelThread, true);
 });
 
+test("fresh Web Chat defaults Run concurrently to on in HTML and chat.js", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../assistant_gateway/onboarding_web/assets/chat.html"), "utf8");
+  assert.match(html, /id="separate-request-toggle"[^>]*\bchecked\b/);
+  assert.match(source, /shellState\.newThreadParallel\s*=\s*true;/);
+  assert.doesNotMatch(source, /shellState\.newThreadParallel\s*=\s*false;/);
+});
+
 test("a rename on another device reloads the thread list once", async () => {
   const { sandbox, server, calls, thread, page, settle } = harness();
   await sandbox.fetchSessions();

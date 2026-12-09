@@ -143,8 +143,8 @@ class WebsiteConversationHandlers:
     ) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        # A new thread starts with Run concurrently off; the person turns it
-        # on with the switch (``_set_web_chat_session_parallel``).
+        # A new thread starts with Run concurrently on; the person can turn it
+        # off with the switch (``_set_web_chat_session_parallel``).
         session = self.application.start_new_session(
             channel_name=self.channel_name,
             user_id=owner,

@@ -338,8 +338,8 @@ shellState.separateRequest = document.getElementById("separate-request-toggle");
 shellState.separateRequestMessage = document.getElementById("separate-request-message");
 
 // The switch's position while no chat exists yet; the first message's new
-// chat takes it once created (chat_submission.mjs). A chat keeps its own.
-shellState.newThreadParallel = false;
+// chat takes it once created (chat_submission.mjs). New chats default to on.
+shellState.newThreadParallel = true;
 
 sharedState.attachmentInput = document.getElementById("message-attachment-input");
 
@@ -729,7 +729,7 @@ function clearThreadOptimisticDeliveries(thread) {
 
 function clearOptimisticDeliveries() {
     if (shellState.chatSubmission) shellState.chatSubmission.reset();
-    shellState.newThreadParallel = false;
+    shellState.newThreadParallel = true;
     renderParallelSwitch();
     sharedState.threads.forEach(clearThreadOptimisticDeliveries);
     shellState.deliveryTracker.clear();
@@ -3738,7 +3738,7 @@ shellState.chatSubmission = createChatSubmission({
     thread: activeThread(),
   }),
   createThread: createServerThread,
-  setParallel: (thread, value) => saveParallelSetting(thread, value).then(() => { shellState.newThreadParallel = false; }),
+  setParallel: (thread, value) => saveParallelSetting(thread, value).then(() => { shellState.newThreadParallel = true; }),
   takeDraft: () => {
     sharedState.messageInput.value = "";
     return detachPendingAttachmentsForSend();
@@ -3754,9 +3754,11 @@ shellState.chatSubmission = createChatSubmission({
     // Re-enabling the form must not unlock a switch that is locked.
     renderParallelSwitch();
   },
-  failed: (error, retry) => {
-    appendSystemError(activeThread(), shellState.SYSTEM_ERROR_SOURCE.CREATE_THREAD,
-      error.message || "Unable to create a chat thread.", retry);
+  failed: (error, retry, stage) => {
+    var message = stage === "setParallel"
+      ? "Run concurrently was not changed. " + ((error && error.message) || "Try again.")
+      : ((error && error.message) || "Unable to create a chat thread.");
+    appendSystemError(activeThread(), shellState.SYSTEM_ERROR_SOURCE.CREATE_THREAD, message, retry);
     renderMessages();
   },
 });
@@ -3775,6 +3777,9 @@ lifecycle.listen(shellState.separateRequest, "change", function () {
       shellState.newThreadParallel = value;
       renderParallelSwitch();
       return;
+    }
+    if (shellState.chatSubmission) {
+      shellState.chatSubmission.clearPendingParallel(thread);
     }
     // The error is shown by the switch (renderParallelSwitch).
     saveParallelSetting(thread, value).catch(function () {});
