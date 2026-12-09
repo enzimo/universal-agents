@@ -41,7 +41,7 @@ from custom_messages.enums import (
     ProgressState,
     ScheduleManagementClass,
 )
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import CEDAR_BINARY, needs_cedar, use_signed_contexts
 
 
@@ -50,7 +50,7 @@ def owner_context(person_id: str = "owner", team_id: str = "team") -> GatewayCon
 
     return GatewayContext(
         canonical_user_id=person_id,
-        task_context=context_signer().issue(team_id=team_id, person_id=person_id, person_roles=("owner",)),
+        task_context=signed_task_token(person_id, team_id=team_id, roles=("owner",)),
     )
 
 

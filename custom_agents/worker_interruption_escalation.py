@@ -2,7 +2,10 @@
 
 Each lost launch lease interrupts the run on that worker and the lead sends the
 work out again (worker_handback_runtime). If the same work is interrupted
-``max_consecutive_interruptions`` times in a row, retrying is not helping:
+``max_consecutive_interruptions`` times in a row, retrying is not helping. Only
+lost leases count: a worker whose process runs another message contract hands
+its work back without any fault (``custom_agents.contract_drain``), so its
+handbacks are left out of the streak.
 
 - ordinary work is counted per task id; the task is cancelled with the usual
   reply to its requester (a subtask the lead delegated itself fails instead, so
@@ -26,30 +29,20 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
-from access_control.identity import ISSUER_GATEWAY, ISSUER_SCHEDULER, IdentityRejected
-from access_control.ownership import (
-    OwnershipDecision,
-    request_context_id,
-    scheduler_request_access,
-    task_request_access,
-)
-from custom_agents.access_runtime import meta_has_signed_identity, resolve_meta_identity_strict
-from custom_agents.control_runtime import send_task_cancel_response
-from custom_agents.task_context_runtime import (
-    lookup_team_lead_parent_context,
-    matches_worker_scheduled_parent,
-    parent_context_matches,
-)
-from custom_messages.contracts.access_v2 import TaskContextV1
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
     MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.contracts.worker_handback_v1 import WorkerTaskHandbackV1
+from custom_messages.contracts.worker_handback_v1 import (
+    WIND_DOWN_LEASE_LOST,
+    WorkerHandbackRecord,
+)
 from custom_messages.enums import MessageMetaType, RequesterType
 from storage.worker_handback_repository import WorkerHandbackRepository
 
@@ -65,7 +58,7 @@ class InterruptionStreak:
     scope_id: str
     count: int
     limit: int
-    handbacks: tuple[WorkerTaskHandbackV1, ...]
+    handbacks: tuple[WorkerHandbackRecord, ...]
     occurrence: Any = None
 
     @property
@@ -76,7 +69,7 @@ class InterruptionStreak:
 def interruption_streak(
     agent: Any,
     repository: WorkerHandbackRepository,
-    handback: WorkerTaskHandbackV1,
+    handback: WorkerHandbackRecord,
     limit: int,
 ) -> InterruptionStreak:
     """Count the unbroken streak this interrupted handback belongs to."""
@@ -85,7 +78,7 @@ def interruption_streak(
     records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
     occurrence = records.for_task(task_id, agent.team_id) if records is not None else None
     if records is None or occurrence is None:
-        handbacks = repository.interrupted_for_tasks(agent.team_id, frozenset({task_id}))
+        handbacks = _lost_leases(repository.interrupted_for_tasks(agent.team_id, frozenset({task_id})))
         return InterruptionStreak("task", task_id, len(handbacks), limit, handbacks)
     runs = records.occurrences_for_schedule(occurrence.schedule_id, agent.team_id)
     # Any run that finished (even with an error) ends the streak; superseded or
@@ -99,40 +92,50 @@ def interruption_streak(
     streak_task_ids = frozenset(
         run.task_id for run in runs if reset_at is None or _due(run.due_at) > reset_at
     )
-    handbacks = repository.interrupted_for_tasks(agent.team_id, streak_task_ids)
+    handbacks = _lost_leases(repository.interrupted_for_tasks(agent.team_id, streak_task_ids))
     return InterruptionStreak(
         "schedule", occurrence.schedule_id, len(handbacks), limit, handbacks, occurrence
     )
 
 
-def _review_task_id(handback: WorkerTaskHandbackV1, streak: InterruptionStreak) -> str:
+def _lost_leases(handbacks: tuple[WorkerHandbackRecord, ...]) -> tuple[WorkerHandbackRecord, ...]:
+    """The interruptions that count (module docstring): those of workers that lost their launch lease."""
+
+    return tuple(item for item in handbacks if item.evidence.cause == WIND_DOWN_LEASE_LOST)
+
+
+def _review_task_id(handback: WorkerHandbackRecord, streak: InterruptionStreak) -> str:
     return INTERRUPTION_REVIEW_TASK_PREFIX + hashlib.sha256(
         f"{streak.scope}\x1f{streak.scope_id}\x1f{handback.handback_id}".encode("utf-8")
     ).hexdigest()[:32]
 
 
 async def escalate_interruptions(
-    agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
-) -> None:
+    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
+) -> str:
     """Stop retrying the interrupted work and give the TeamLead an investigation."""
 
+    # Verify the handed-back task's signed context BEFORE cancelling or superseding
+    # anything so a transient revocations_not_current DeferDelivery leaves the task
+    # uncancelled and the handback in RECEIVED for the next sweep (C18).
     review_id = _review_task_id(handback, streak)
-    # Verify the handed-back task's signed context BEFORE cancelling or
-    # superseding the task so live task_manager parent state is still present
-    # for parented fire-and-forget tasks (e.g. memory reviews). Regardless of
-    # whether the review is allowed, always supersede/cancel the work so it
-    # never stays stuck with an open receipt or an unanswered requester.
-    allowed, verified_parent_context = await _verify_handed_back_parent_context(
+    review_allowed, verified_identity = await _verify_handed_back_parent_context(
         agent,
         handback.handed_back,
         review_id=review_id,
         streak=streak,
     )
-    reason = (
-        f"The work was interrupted {streak.count} times in a row because the worker "
-        "running it lost its launch lease. The runtime stopped retrying it"
-        + (" and asked the TeamLead to investigate." if allowed else ".")
-    )
+    if review_allowed:
+        reason = (
+            f"The work was interrupted {streak.count} times in a row because the worker "
+            "running it lost its launch lease. The runtime stopped retrying it and asked "
+            "the TeamLead to investigate."
+        )
+    else:
+        reason = (
+            f"The work was interrupted {streak.count} times in a row because the worker "
+            "running it lost its launch lease. The runtime stopped retrying it."
+        )
     if streak.scope == "schedule":
         records = agent._schedule_store.worker_records
         await agent.task_manager.operations_runtime.run(
@@ -141,21 +144,21 @@ async def escalate_interruptions(
         )
     else:
         await _cancel_task(agent, handback, reason)
-    opened = (
+    review_opened = (
         await _open_investigation(
             agent,
             handback,
             streak,
-            verified_check=(allowed, verified_parent_context),
+            preverified=(review_allowed, verified_identity),
         )
-        if allowed
+        if review_allowed
         else False
     )
-    if opened:
+    if review_opened:
         agent._logger.error(
             "Work interrupted too many times in a row; stopped retrying and opened a "
             "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
-            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s review_opened=True",
+            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
             agent.id,
             streak.scope,
             streak.scope_id,
@@ -166,9 +169,9 @@ async def escalate_interruptions(
     else:
         agent._logger.error(
             "Work interrupted too many times in a row; stopped retrying without opening a "
-            "TeamLead investigation because the handed-back task context did not verify. "
-            "event=worker_interruption_escalated agent_id=%s scope=%s scope_id=%s "
-            "interruptions=%s limit=%s task_id=%s review_opened=False",
+            "TeamLead investigation because the handed-back task context was rejected. "
+            "event=worker_interruption_escalated_without_review agent_id=%s "
+            "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
             agent.id,
             streak.scope,
             streak.scope_id,
@@ -176,9 +179,10 @@ async def escalate_interruptions(
             streak.limit,
             handback.handed_back.task_id,
         )
+    return reason
 
 
-async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) -> None:
+async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) -> None:
     handed_back = handback.handed_back
     task_id = handed_back.task_id
     manager = agent.task_manager
@@ -205,52 +209,142 @@ async def _cancel_task(agent: Any, handback: WorkerTaskHandbackV1, reason: str) 
         reason=reason,
         cancelled_at=now,
     )
-    if handed_back.task.parent_task_id is None or getattr(
-        handed_back.meta, "is_response_requested", False
+    # Custody closure on team_services is performed once by worker_handback_runtime._settle
+    # via _close_handback_custody (which sends the single authoritative task.stop, C59).
+    await notify_requester_of_escalation(agent, handback, reason)
+
+
+def _lookup_escalation_custody_row(agent: Any, task_id: str) -> Any:
+    """Read the team custody row using the agent's cached repository (runs off the event loop, C61)."""
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    custody_repo = get_team_custody_repository(agent)
+    if custody_repo is None:
+        return None
+    return custody_repo.get(str(getattr(agent, "team_id", "")), task_id)
+
+
+async def _resolve_escalation_notify_target(
+    agent: Any, handback: WorkerHandbackRecord
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve the gateway/edge notification route and delivery_ref from custody or task metadata (C59/C61).
+
+    Never addresses a ``UserNotification`` (``person.notify``) to an agent id.
+    """
+
+    from custom_agents.protocol1_work import (
+        _configured_gateway_response_route,
+        _is_gateway_outbound_route,
+    )
+
+    handed_back = handback.handed_back
+    gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    delivery_ref: Optional[str] = getattr(gateway_context, "delivery_ref", None)
+    has_person = bool(getattr(gateway_context, "canonical_user_id", None))
+
+    row: Any = None
+    try:
+        row = await asyncio.to_thread(
+            _lookup_escalation_custody_row, agent, handed_back.task_id
+        )
+    except Exception:  # noqa: BLE001 - fall back to header/gateway metadata when store unavailable
+        row = None
+
+    if row is not None:
+        if row.delivery_ref and not delivery_ref:
+            delivery_ref = str(row.delivery_ref)
+        if row.person_ref:
+            has_person = True
+        if row.requester_target == "edge" and row.requester_id:
+            return f"edge:{row.requester_id}", delivery_ref
+        if not has_person:
+            return None, delivery_ref
+
+    header_route = str(getattr(handed_back.header, "response_routing_key", "") or "").strip()
+    if header_route and (
+        header_route == "gateway" or _is_gateway_outbound_route(agent, header_route)
     ):
-        await send_task_cancel_response(
-            agent, handed_back.task, handed_back.header, handed_back.meta, reason
+        return header_route, delivery_ref
+
+    if has_person:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        default_edge = str(getattr(bridge, "default_reply_edge", "") or "").strip()
+        if default_edge:
+            return f"edge:{default_edge}", delivery_ref
+        configured = _configured_gateway_response_route(agent)
+        if configured:
+            return configured, delivery_ref
+    return None, delivery_ref
+
+
+async def notify_requester_of_escalation(
+    agent: Any, handback: WorkerHandbackRecord, reason: str
+) -> None:
+    """Tell the person why the handed-back task was stopped without sending a non-holder task.result."""
+
+    handed_back = handback.handed_back
+    routing_key, resolved_delivery_ref = await _resolve_escalation_notify_target(agent, handback)
+    if not routing_key:
+        agent._logger.info(
+            "Skipped escalation UserNotification because task has no person/edge route. "
+            "event=worker_interruption_escalation_notify_skipped agent_id=%s task_id=%s handback_id=%s",
+            getattr(agent, "id", ""),
+            handed_back.task_id,
+            handback.handback_id,
         )
+        return
+    gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    if gateway_context is not None:
+        ctx_updates: dict[str, Any] = {
+            "scheduled_job_id": None,
+            "schedule_owner_agent_id": None,
+            "heartbeat_source_id": None,
+            "task_context": None,
+            "schedule_run": None,
+            "delivery_mode": "autonomous",
+        }
+        if resolved_delivery_ref and not getattr(gateway_context, "delivery_ref", None):
+            ctx_updates["delivery_ref"] = resolved_delivery_ref
+        gateway_context = gateway_context.model_copy(update=ctx_updates)
+    correlation_id = f"interruption_escalation:{handback.handback_id}"
+    envelope = MessageEnvelope(
+        msg_content=UserNotification(
+            text=reason,
+            urgency="normal",
+            reason="worker_interruption_escalated",
+            source_task_id=handed_back.task_id,
+            source_agent_id=str(getattr(agent, "id", "")),
+            source_agent_name=getattr(agent, "name", None),
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=getattr(agent, "name", None),
+            msg_correlation_id=correlation_id,
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+            conversation_id=getattr(handed_back.meta, "conversation_id", None),
+            gateway_context=gateway_context,
+        ),
+        msg_header=MessageHeader(
+            from_agent_id=str(getattr(agent, "id", "")),
+            to_routing_path=str(routing_key),
+            response_routing_key=str(getattr(agent, "id", "")),
+            idempotency_key=correlation_id,
+        ),
+    )
+    from custom_agents.protocol1_work import send_agent_outbound
 
-
-async def _handed_back_subtask_candidates(agent: Any, handed_back: Any) -> list[str]:
-    """Ordered, deduplicated lead task ids that may hold the admitted context of a delegated subtask."""
-
-    candidates: list[str] = []
-
-    def _add(value: str | None) -> None:
-        if value and value not in candidates:
-            candidates.append(value)
-
-    task_id = getattr(handed_back.task, "task_id", None)
-    parent_task_id = getattr(handed_back.task, "parent_task_id", None)
-    _add(task_id)
-    resolve_root = getattr(getattr(agent, "task_manager", None), "resolve_root_task_id", None)
-    if resolve_root is not None and task_id:
-        root_for_subtask = await agent.task_manager.operations_runtime.run(resolve_root, task_id)
-        _add(root_for_subtask)
-    _add(parent_task_id)
-    if resolve_root is not None and parent_task_id:
-        root_for_parent = await agent.task_manager.operations_runtime.run(
-            resolve_root, parent_task_id
+    try:
+        await send_agent_outbound(agent, message=envelope, routing_key=str(routing_key))
+    except Exception:
+        agent._logger.warning(
+            "Could not send interruption-escalation notice to requester; custody was still closed. "
+            "event=worker_interruption_escalation_notify_failed agent_id=%s task_id=%s handback_id=%s",
+            getattr(agent, "id", ""),
+            handed_back.task_id,
+            handback.handback_id,
+            exc_info=True,
         )
-        _add(root_for_parent)
-    return candidates
-
-
-async def _lookup_handed_back_subtask_record(
-    agent: Any, handed_back: Any
-) -> tuple[bool, TaskContextV1 | None]:
-    """Read the lead's stored admitted context for a delegated subtask or its root task."""
-
-    any_found = False
-    for candidate_id in await _handed_back_subtask_candidates(agent, handed_back):
-        found, stored_ctx = await lookup_team_lead_parent_context(agent, candidate_id)
-        if found:
-            any_found = True
-            if stored_ctx is not None:
-                return True, stored_ctx
-    return any_found, None
 
 
 async def _verify_handed_back_parent_context(
@@ -259,111 +353,136 @@ async def _verify_handed_back_parent_context(
     *,
     review_id: str,
     streak: InterruptionStreak,
-) -> tuple[bool, TaskContextV1 | None]:
-    """Strictly verify a handed-back worker task's context before opening a review.
+) -> tuple[bool, Any]:
+    """Strictly verify a handed-back worker task's signed identity before opening a review.
 
-    Top-level handed-back tasks are verified against that task's own binding
-    (``task_request_access`` / ``scheduler_request_access``). Parented tasks
-    that reach handback streaks (such as fire-and-forget memory reviews) carry
-    their source request's context unchanged, so after strict verification they
-    are matched against the lead's own record of that task or its parent/root
-    task (in the task manager, conversation store, or worker schedule records).
-
-    Returns ``(True, verified_context)`` when the review may proceed (with
-    ``verified_context=None`` only for unsigned tasks carrying neither
-    ``task_context`` nor ``schedule_run``), or ``(False, None)`` when a carried
-    signed context or permit fails verification or binding (logged; never
-    downgraded to ownerless work and never sends a message to any person).
+    Top-level handed-back tasks are checked against their own binding
+    (``task_request_access`` for gateway tokens, ``scheduler_request_access`` for
+    scheduler tokens/permits). Invalid, expired, or mismatched tokens are refused
+    and logged; they are never downgraded to ownerless work or re-signed for another
+    person. Transient ``revocations_not_current`` errors defer for retry.
     """
 
-    if not meta_has_signed_identity(handed_back.meta):
+    from access_control.authority_verifier import (
+        IdentityRejected,
+        REFUSAL_REVOCATIONS_NOT_CURRENT,
+    )
+    from access_control.ownership import (
+        GATEWAY_ISSUER_ROLE,
+        OwnershipDecision,
+        SCHEDULER_ISSUER_ROLE,
+        scheduler_request_access,
+        task_request_access,
+    )
+    from custom_agents.access_runtime import resolve_meta_identity_strict_async
+
+    gw = getattr(handed_back.meta, "gateway_context", None)
+    has_signed_identity = bool(
+        gw is not None
+        and (
+            getattr(gw, "task_context", None) is not None
+            or getattr(gw, "schedule_run", None) is not None
+        )
+    )
+    if not has_signed_identity:
         return True, None
+    stored_at = getattr(handed_back.header, "stored_at", None)
     try:
-        resolved = await asyncio.to_thread(resolve_meta_identity_strict, agent, handed_back.meta)
-    except (IdentityRejected, ValueError) as exc:
+        identity = await resolve_meta_identity_strict_async(
+            agent,
+            handed_back.meta,
+            valid_at=stored_at,
+            reached_at=stored_at,
+        )
+    except IdentityRejected as exc:
+        if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
+            from custom_transport.protocol1.durable_receiver import (
+                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                DeferDelivery,
+            )
+
+            raise DeferDelivery(
+                delay_seconds=DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                reason=exc.code,
+                progressive=True,
+                max_delay_seconds=30.0,
+            ) from exc
         agent._logger.warning(
             "Did not open a worker interruption review because the handed-back task's signed context "
             "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
-            "source_task_id=%s scope=%s scope_id=%s reason=context_verification_failed error=%s",
+            "source_task_id=%s scope=%s scope_id=%s reason=%s",
             agent.id,
             review_id,
             handed_back.task_id,
             streak.scope,
             streak.scope_id,
-            exc,
+            exc.code or str(exc),
         )
         return False, None
-    if resolved is None:
-        return True, None
-    context = resolved.context
-    if handed_back.task.parent_task_id is not None:
-        found, stored_ctx = await _lookup_handed_back_subtask_record(agent, handed_back)
-        if stored_ctx is not None and parent_context_matches(context, stored_ctx):
-            return True, context
-        if context.issuer == ISSUER_SCHEDULER:
-            matched_scheduled = False
-            for candidate_id in await _handed_back_subtask_candidates(agent, handed_back):
-                if candidate_id == handed_back.task.task_id:
-                    continue
-                if await matches_worker_scheduled_parent(
-                    agent, candidate_id, context, from_permit=resolved.from_permit
-                ):
-                    matched_scheduled = True
-                    break
-            if matched_scheduled:
-                return True, context
-        decision = OwnershipDecision(
-            False, "parent_context_mismatch" if found else "unknown_parent_task"
-        )
-    else:
-        conversation_id = getattr(handed_back.meta, "conversation_id", None)
-        if context.issuer == ISSUER_GATEWAY:
-            decision = task_request_access(
-                sender=context,
-                task_id=handed_back.task.task_id,
-                conversation_id=conversation_id,
-                message_context_id=request_context_id(handed_back.task),
-            )
-        elif context.issuer == ISSUER_SCHEDULER:
-            decision = scheduler_request_access(
-                sender=context,
-                task_id=handed_back.task.task_id,
-                conversation_id=conversation_id,
-                from_permit=resolved.from_permit,
-            )
-        else:
-            decision = OwnershipDecision(False, "unknown_issuer")
-    if not decision.allowed:
+    except (ValueError, RuntimeError) as exc:
         agent._logger.warning(
             "Did not open a worker interruption review because the handed-back task's signed context "
-            "does not match that task. event=interruption_review_context_rejected agent_id=%s "
-            "review_task_id=%s source_task_id=%s scope=%s scope_id=%s reason=%s issuer=%s",
+            "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
+            "source_task_id=%s scope=%s scope_id=%s reason=%s",
             agent.id,
             review_id,
             handed_back.task_id,
             streak.scope,
             streak.scope_id,
-            decision.reason,
-            context.issuer,
+            str(exc) or "invalid_context",
         )
         return False, None
-    return True, context
+    if identity is None:
+        return True, None
+    if handed_back.task.parent_task_id is None:
+        conversation_id = getattr(handed_back.meta, "conversation_id", None)
+        from_permit = bool(getattr(gw, "schedule_run", None) is not None)
+        if identity.issuer == GATEWAY_ISSUER_ROLE:
+            decision = task_request_access(
+                sender=identity,
+                task=handed_back.task,
+                conversation_id=conversation_id,
+            )
+        elif identity.issuer == SCHEDULER_ISSUER_ROLE:
+            decision = scheduler_request_access(
+                sender=identity,
+                task_id=handed_back.task.task_id,
+                conversation_id=conversation_id,
+                from_permit=from_permit,
+            )
+        else:
+            decision = OwnershipDecision(False, "unsupported_context_issuer")
+        if not decision.allowed:
+            agent._logger.warning(
+                "Did not open a worker interruption review because the handed-back task's signed context "
+                "does not match that task. event=interruption_review_context_rejected agent_id=%s "
+                "review_task_id=%s source_task_id=%s scope=%s scope_id=%s reason=%s issuer=%s",
+                agent.id,
+                review_id,
+                handed_back.task_id,
+                streak.scope,
+                streak.scope_id,
+                decision.reason,
+                identity.issuer,
+            )
+            return False, None
+    return True, identity
 
 
 async def _open_investigation(
     agent: Any,
-    handback: WorkerTaskHandbackV1,
+    handback: WorkerHandbackRecord,
     streak: InterruptionStreak,
     *,
-    verified_check: tuple[bool, TaskContextV1 | None] | None = None,
+    preverified: Optional[tuple[bool, Any]] = None,
 ) -> bool:
     handed_back = handback.handed_back
     evidence = _evidence(agent, handback, streak)
     review_id = _review_task_id(handback, streak)
-    if verified_check is not None:
-        allowed, verified_parent_context = verified_check
+    if preverified is not None:
+        allowed, verified_identity = preverified
     else:
-        allowed, verified_parent_context = await _verify_handed_back_parent_context(
+        allowed, verified_identity = await _verify_handed_back_parent_context(
             agent,
             handed_back,
             review_id=review_id,
@@ -371,6 +490,9 @@ async def _open_investigation(
         )
     if not allowed:
         return False
+    # Open the review as a child task of the handed-back task so a person's verified
+    # token stays bound to that person and notifies them directly rather than switching
+    # to the maintenance schedule's administrator.
     task = Task(
         task_id=review_id,
         parent_task_id=handed_back.task_id,
@@ -378,6 +500,34 @@ async def _open_investigation(
         problem_statement=_instructions(streak) + "\n\n" + json.dumps(evidence, indent=2, default=str),
     )
     gateway_context = getattr(handed_back.meta, "gateway_context", None)
+    keep_person_identity = bool(
+        verified_identity is not None and verified_identity.person_id is not None
+    )
+    review_gateway_context = None
+    if gateway_context is not None:
+        existing_schedule_run = getattr(gateway_context, "schedule_run", None)
+        if keep_person_identity:
+            cleaned_schedule_run = (
+                existing_schedule_run.model_copy(update={"conversation_id": None})
+                if existing_schedule_run is not None
+                else None
+            )
+            review_gateway_context = gateway_context.model_copy(
+                update={
+                    "scheduled_job_id": None,
+                    "schedule_run": cleaned_schedule_run,
+                },
+                deep=True,
+            )
+        else:
+            review_gateway_context = gateway_context.model_copy(
+                update={
+                    "scheduled_job_id": None,
+                    "task_context": None,
+                    "schedule_run": None,
+                },
+                deep=True,
+            )
     meta = MessageMeta(
         from_agent_name=getattr(agent, "name", None),
         requester_type=RequesterType.AGENT_REQUESTER,
@@ -385,11 +535,7 @@ async def _open_investigation(
         # Same owner and channel for notify_user, but not the user's conversation
         # (the evidence is internal) and not the schedule's job id (the review
         # must not look like a run of that schedule to the overlap guard).
-        gateway_context=(
-            gateway_context.model_copy(update={"scheduled_job_id": None}, deep=True)
-            if gateway_context
-            else None
-        ),
+        gateway_context=review_gateway_context,
         manager_escalation=ManagerEscalationContext(
             escalation_type="manager_review",
             source_task_id=handed_back.task_id,
@@ -401,18 +547,27 @@ async def _open_investigation(
             ),
         ),
     )
+    if not keep_person_identity:
+        # Ownerless/system work has no person to notify; attach the maintenance
+        # schedule's administrator owner permit when one is configured.
+        from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
+        from custom_agents.task_context_runtime import sign_for_maintenance_owner
+
+        meta = sign_for_maintenance_owner(
+            agent,
+            meta,
+            task_id=review_id,
+            maintenance_schedule_id=internal_improvement_schedule_id(str(agent.team_id)),
+        )
     header = MessageHeader(
-        from_agent_id=agent.id, to_routing_path=agent.id, agent_signature=""
+        from_agent_id=agent.id,
+        to_routing_path=agent.id,
+        agent_signature="",
+        stored_at=getattr(handed_back.header, "stored_at", None),
     )
     # Admitted directly: a lead-authored message on its own route would be
-    # dropped as a self-message by the NATS intake. Pass the verified parent
-    # context in-process so a NATS-delivered copy cannot claim this path.
-    await agent._handle_task_request(
-        task_request=task,
-        msg_header=header,
-        msg_meta=meta,
-        verified_parent_context=verified_parent_context,
-    )
+    # dropped as a self-message by the NATS intake.
+    await agent._handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
     return True
 
 
@@ -440,7 +595,7 @@ def _instructions(streak: InterruptionStreak) -> str:
 
 
 def _evidence(
-    agent: Any, handback: WorkerTaskHandbackV1, streak: InterruptionStreak
+    agent: Any, handback: WorkerHandbackRecord, streak: InterruptionStreak
 ) -> dict[str, Any]:
     occurrence = streak.occurrence
     return {
@@ -462,7 +617,7 @@ def _evidence(
     }
 
 
-def _interruption_entry(item: WorkerTaskHandbackV1) -> dict[str, Any]:
+def _interruption_entry(item: WorkerHandbackRecord) -> dict[str, Any]:
     evidence = item.evidence
     return {
         "task_id": item.handed_back.task_id,

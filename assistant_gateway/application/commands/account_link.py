@@ -247,6 +247,7 @@ class AccountLinkCommandHandler:
                 url=form.form_url,
                 expires_at_utc=form.expires_at_utc,
                 receipt=f"Team gate link form opened for {tool_id}.",
+                broker_page=True,
             )
         return GatewayTransientAction(
             kind=ACCOUNT_LINK_COMMAND_ACTION_KIND,
@@ -262,6 +263,7 @@ class AccountLinkCommandHandler:
                 f"Account link form opened for {tool_id} "
                 f"({account_link_owner_label(owner)})."
             ),
+            broker_page=True,
         )
 
 

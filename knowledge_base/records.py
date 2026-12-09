@@ -40,6 +40,7 @@ class KnowledgeActor:
     task_id: str = ""
     work_id: str = ""
     request_id: str = ""
+    is_scheduled: bool = False
     # The operator's switch (agent.request_conflict_checks): False records the
     # write without checking it against the person's other requests.
     conflict_checks: bool = True
@@ -204,6 +205,38 @@ class ActivityReport:
 
 
 @dataclass(frozen=True)
+class HighRevisionPage:
+    """One knowledge page at or above ``LOWEST_REVISION_MILESTONE`` revisions.
+
+    ``slug`` and ``title`` are stored for team pages; callers reporting to
+    administrators or on the Status page must never expose them when
+    ``space is KnowledgeSpace.PERSONAL``.
+    """
+
+    page_id: str
+    team_id: str
+    space: KnowledgeSpace
+    slug: str
+    title: str
+    revision: int
+    status: PageStatus
+
+
+@dataclass(frozen=True)
+class KnowledgeBaseStats:
+    """Aggregate knowledge base size across all pages (active and archived) and revisions."""
+
+    page_count: int
+    text_bytes: int
+    high_revision_pages: tuple[HighRevisionPage, ...] = ()
+    high_revision_count: int | None = None
+
+    @property
+    def total_high_revision_pages(self) -> int:
+        return len(self.high_revision_pages) if self.high_revision_count is None else self.high_revision_count
+
+
+@dataclass(frozen=True)
 class PageProblems:
     """Deterministic checks of the team space (llm-wiki style lint)."""
 
@@ -211,6 +244,20 @@ class PageProblems:
     stale_pages: list[tuple[str, str]]  # (page, last updated)
     pages_with_open_notes: list[tuple[str, int]]
     duplicate_pages: list[tuple[str, str]]  # (canonical page, exact duplicate)
+    high_revision_pages: list[tuple[str, int]] = field(default_factory=list)  # (page, revision count)
+
+
+@dataclass(frozen=True)
+class ConfirmedChange:
+    """What a person's write or note stored, with the review kinds the person confirmed.
+
+    The knowledge service hands this to a command's stored receipt
+    (``storage.operation_outcomes.CommandOutcome.reply_for``) inside the change's
+    transaction, so a reply built from the receipt later names the same kinds.
+    """
+
+    result: Any  # the KnowledgePage or KnowledgeNote the store returned
+    review_kinds: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -280,12 +327,17 @@ class KnowledgeError(Exception):
 
     ``code`` is stable for callers; ``message`` says what did not happen and
     what to do instead; ``details`` carries ids and numbers, never content
-    that a rule refused.
+    that a rule refused. A change another writer made while the request ran
+    adds the change ledger's brief: values the person may read, with anything
+    that looks like a credential hidden. ``ledger_review`` is what that
+    request was shown (``storage.change_ledger.PendingReview``); the store
+    saves it after the refused transaction rolls back.
     """
 
     code: str
     message: str
     details: dict[str, Any] = field(default_factory=dict)
+    ledger_review: Any = field(default=None, repr=False)
 
     def __str__(self) -> str:
         return self.message

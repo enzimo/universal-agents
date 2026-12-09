@@ -31,7 +31,7 @@ from assistant_gateway.interactive_apps.website_support import (
     ONBOARDING_ASSET_ROOT,
     _CONFIG_EDITOR_ASSETS,
     WEB_CHAT_MODULE_ASSETS,
-    _WEB_CHAT_CSP,
+    web_chat_csp,
     _WEB_CHAT_ROUTE,
     _render_operator_ui_shell,
     resolve_internal_website_published_sites,
@@ -58,6 +58,7 @@ from assistant_gateway.interactive_apps.website_handlers.diagnostics import (
 )
 from assistant_gateway.interactive_apps.website_handlers.status import WebsiteStatusHandlers
 from assistant_gateway.interactive_apps.website_handlers.accounts import WebsiteAccountsHandlers
+from assistant_gateway.interactive_apps.website_handlers.execution_ssh import WebsiteExecutionSSHHandlers
 from assistant_gateway.interactive_apps.website_handlers.file_retention import WebsiteFileRetentionHandlers
 from assistant_gateway.interactive_apps.website_handlers.knowledge import WebsiteKnowledgeHandlers
 from assistant_gateway.interactive_apps.website_handlers.procedures import (
@@ -89,6 +90,8 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 "Internal Website requires the explicit gateway-owned website host environment."
             )
         self.environment = environment
+        # The chat frames the broker's pages, so its policy names the broker's origin.
+        self._web_chat_csp = web_chat_csp(environment.broker_public_base_url)
         self.runtime = runtime
         self.application = application
         self.bridge = bridge or ChannelBridge(application)
@@ -161,6 +164,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
         self.status = WebsiteStatusHandlers(application=application, operations=signed_in)
         self.accounts = WebsiteAccountsHandlers(application=application, operations=signed_in)
         self.file_retention = WebsiteFileRetentionHandlers(application=application, operations=signed_in)
+        self.execution_ssh = WebsiteExecutionSSHHandlers(application=application, operations=signed_in)
         self.knowledge = WebsiteKnowledgeHandlers(
             application=application,
             operations=operations.WebsiteKnowledgeHandlersOperations(
@@ -423,6 +427,11 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ),
                     (
                         "POST",
+                        "/api/web-chat/schedules/kind-defaults",
+                        self.controls._handle_web_chat_schedule_kind_default,
+                    ),
+                    (
+                        "POST",
                         "/api/web-chat/schedules/{schedule_id}/control",
                         self.controls._handle_web_chat_schedule_control,
                     ),
@@ -563,6 +572,9 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         self.knowledge.change_page,
                     ),
                     ("GET", "/api/web-chat/knowledge/counts", self.knowledge.counts),
+                    # The advance-approval switch is an access change (website_handlers.access_map).
+                    ("GET", "/api/web-chat/knowledge/advance-approval", self.access_map.knowledge_advance_approval),
+                    ("POST", "/api/web-chat/knowledge/advance-approval", self.access_map.set_knowledge_advance_approval),
                     ("GET", "/api/web-chat/knowledge/contributions", self.knowledge.list_contributions),
                     (
                         "GET",
@@ -580,6 +592,18 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     # Settings > Team > File Retention (website_handlers.file_retention).
                     ("GET", "/api/web-chat/file-retention", self.file_retention.view),
                     ("PUT", "/api/web-chat/file-retention", self.file_retention.save),
+                    # Settings > Tasks > Brokered SSH (website_handlers.execution_ssh).
+                    ("GET", "/api/web-chat/execution-ssh", self.execution_ssh.view),
+                    (
+                        "POST",
+                        "/api/web-chat/execution-ssh/targets/{target_id}/revoke",
+                        self.execution_ssh.revoke_target,
+                    ),
+                    (
+                        "POST",
+                        "/api/web-chat/execution-ssh/sessions/{session_id}/revoke",
+                        self.execution_ssh.revoke_session,
+                    ),
                     ("GET", "/api/web-chat/access-map", self.access_map.view),
                     (
                         "GET",
@@ -604,6 +628,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         self.access_map.remove_data_folder,
                     ),
                     ("POST", "/api/web-chat/access-map/starter-profile", self.access_map.set_starter_profile),
+                    ("POST", "/api/web-chat/access-map/history-cleanup", self.access_map.set_history_cleanup),
                     ("GET", "/api/web-chat/files/people", self.access_map.team_people),
                     ("POST", "/api/web-chat/files/share", self.access_map.share),
                     ("POST", "/api/web-chat/files/send", self.access_map.send),
@@ -757,7 +782,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
             content_type="text/html",
             headers={
                 "Cache-Control": "no-store",
-                "Content-Security-Policy": _WEB_CHAT_CSP,
+                "Content-Security-Policy": self._web_chat_csp,
                 "Referrer-Policy": "no-referrer",
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",

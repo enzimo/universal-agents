@@ -132,23 +132,56 @@ The system uses two different YAML configuration tracks plus env files.
 ## Separate requests changing the same record
 
 A person can have several requests running at once, for example in separate
-Web Chat threads. When two of them change the same record (today, one of the
-person's own knowledge pages), the later change is refused instead of being
-saved over the earlier one, and the agent tells the person, who can repeat it in
-a new message. A request that was stopped or has finished changes nothing,
-including a helper agent still working on it. Changes made from a page that is
-out of date ("changed since you read it") are always refused. Memory facts,
-schedules, heartbeat items and Objectives have only that "changed since you
-read it" check. Files the agent writes with its file tools, and its shell or
-Python commands, are not checked. A file tool write replaces the whole file at
-once, so another request never reads a half-written file and two writes never
-mix, but the later write still replaces the earlier one.
+Web Chat threads. When something else changes a record while a request is
+working on it — one of the person's own knowledge pages, a memory fact, a
+schedule, an Objective, a heartbeat item, or a workspace file changed through
+the file tools — the request's own change is not saved over it straight away.
+This applies to changes made by another request, a scheduled job (such as the
+person's memory reviews), or the person in the app; for team memory, also
+another team member's. Instead, the agent is shown what changed: who changed
+which parts, and when, next to what it planned. It then decides:
+
+- If its change touches only parts the other change left alone, it saves
+  again and the change goes through.
+- If both changes set the same part, or it wants to archive the page, delete
+  the record, or overwrite a file another request changed, it does not choose
+  for you. It leaves the record as it is and opens a **Change Review** card in
+  **Settings → Inbox** (announced once in the chat thread) where you can choose
+  **Keep current**, **Use this change**, or **Stop request**.
+
+If the record changes again while the review is open, **Use this change** is
+refused safely so you do not overwrite a newer edit. Unanswered reviews expire
+after 2 days and are withdrawn automatically if you send a new message in that
+thread or stop the request.
+
+A memory fact's parts are its text, tags, details (metadata), start time and
+expiry, so an agent may still add a tag to a fact whose text another request
+just changed. Creating a new page, fact, schedule, Objective, heartbeat item,
+or file is never held up this way.
+
+If the record changes again before the agent saves, it is shown that change
+too. After three such conflicts on one record within an hour, agents pause and
+ask for your decision on that record for the rest of the hour. A request that
+was stopped or has finished changes nothing, including a helper agent still
+working on it. The memory review that runs right after a conversation turn is
+not part of that request: it runs as one of your scheduled memory reviews.
+
+Changes made to structured records (knowledge pages, including team pages,
+memory facts, schedules, Objectives, and heartbeat items) from a copy that is
+out of date ("changed since you read it") are always refused, and live
+coordination claims stop another request from editing a record while a claim
+is active. Team knowledge pages are governed by contribution review rather than
+the change ledger, while still enforcing out-of-date version checks and live
+claims. A file tool write replaces the whole file atomically and participates
+in the change ledger and live-claims checks, though files do not carry a
+separate version check. Commands the agent runs in its shell or Python are not
+checked by the change ledger and see only a live-claims check before running.
 
 `agent.request_conflict_checks` (default `true`) turns the checks between
 requests on or off. With `false`, the later change is saved over the earlier
-one, as before this check existed, and the Status page shows a note while it is
-off. Agents cannot change this setting. Turning it on again counts only
-changes made from then on.
+one without the agent being shown what changed or opening a Change Review card,
+and the Status page shows a note while it is off. Agents cannot change this
+setting. Turning it on again counts only changes made from then on.
 
 ## File Roles
 
@@ -177,6 +210,79 @@ Correct misspelled or removed names before restarting. For example, the old
 must name `memory`. These lists cannot select individual actions; use
 [access blocks](permissions.md) for operation-specific restrictions. MCP server
 tools are not filtered by these lists and their names are refused.
+
+When `agent.tool_presentation` is `index` or `index_and_scripts`, `call_tool`
+and `describe_tools` are kept automatically alongside any non-empty
+`agent.tool_allowlist` so allowed indexed tools remain callable. An empty
+allowlist (`[]`) still allows no tools, and `agent.tool_blocklist` still
+applies.
+
+## How agents' tools are shown
+
+`agent.tool_presentation` decides how the model sees an agent's tools:
+
+- `index_and_scripts` (default): only a small core keeps full tool definitions
+  (messages to the person, files, finding and calling tools, asking for access,
+  the plan, the task queue, and a few frequently needed catalog functions marked
+  `always_shown` in `ua_definitions/access/tools/functions.yaml`, such as
+  `memory`, `get_known_agents`, and `get_available_agent_types`). Every other
+  tool the agent holds is listed in one line in its instructions with its
+  required inputs, key optional inputs marked in the catalog (`key_inputs`), and
+  a count of its remaining optional inputs (`describe_tools` returns the full
+  schema). The agent calls any indexed function in one step through
+  `call_tool(name, inputs)` or directly by name without loading its group first
+  and without counting against `max_tools_per_request`. Agents may also run a
+  short Python script (`run_tool_script`) that chains read-only tool lookups in
+  one step; the script runs in the code sandbox with no files, TCP closed by
+  Landlock, and all socket creation (`socket`, `socketpair`, `io_uring_setup`,
+  covering both UDP and TCP even through `ctypes`, and the same calls made
+  through 32-bit or x32 system call forms) blocked by a Linux seccomp-bpf
+  filter. If the sandbox is off or a host cannot apply Landlock
+  network control (ABI 4+) and the seccomp socket filter, tool scripts are
+  treated as off automatically with one logged warning and agents use the tool
+  index directly. Tools already in the agent's tool list and MCP server tools
+  are still called directly; MCP server tools load on their own before the
+  agent's next model call once it has access, and `use_tools` loads a group's
+  full definitions when the agent wants them.
+- `index`: the same core and one-line tool index as `index_and_scripts`, without
+  `run_tool_script`.
+- `full_definitions`: every tool the agent holds is sent with its full
+  definition, except the catalog's `on_request` groups, which wait for
+  `use_tools` or a skill activation (`call_tool`, `describe_tools`, and
+  `run_tool_script` are withheld).
+
+Measured first-request system prompt size per role
+(`scripts/measure_tool_context.py`, `o200k_base` tokens, including each role's
+bundled skills menu): the **base prompt** is before appending the tool index or
+loadable-tools list, and **as-sent (`index_and_scripts`)** includes the one-line
+tool index appended to the system prompt:
+
+| Role | Representative agent | Base system prompt (vs pre-adoption `release/0.10`) | As-sent system prompt in `index_and_scripts` (vs pre-adoption `release/0.10`) |
+| --- | --- | ---: | ---: |
+| `worker` | `WebResearchAgent` | 4,761 tokens / 22,605 chars (749 skills menu; -47.5% tokens) | 5,735 tokens (4,761 base + 974 index; -36.7% vs 9,060) |
+| `team_lead` | `TeamArchitect` | 9,586 tokens / 46,057 chars (1,213 skills menu; -50.5% tokens) | 12,752 tokens (9,586 base + 3,166 index; -36.1% vs 19,948) |
+| `system` | `InternalImprovementAgent` | 6,092 tokens / 29,292 chars (749 skills menu; -41.4% tokens) | 7,416 tokens (6,092 base + 1,324 index; -28.6% vs 10,391) |
+
+Measured first-request tool definitions, as-sent system prompt, and combined
+first-request total per role (`scripts/measure_tool_context.py`, `o200k_base`
+tokens):
+
+| Role | `full_definitions` | `index` | `index_and_scripts` (default) |
+| --- | ---: | ---: | ---: |
+| `worker` | 11,960 tool tokens (47 shown; 4,761 as-sent prompt; 16,721 total) | 3,734 tool + 868 index tokens (20 shown, 29 indexed; 5,629 as-sent prompt; 9,363 total) | 3,986 tool + 974 index tokens (21 shown, 29 indexed; 5,735 as-sent prompt; 9,721 total) |
+| `team_lead` | 18,936 tool + 585 loadable tokens (77 shown; 10,171 as-sent prompt; 29,107 total) | 5,467 tool + 2,934 index tokens (26 shown, 98 indexed; 12,520 as-sent prompt; 17,987 total) | 5,719 tool + 3,166 index tokens (27 shown, 98 indexed; 12,752 as-sent prompt; 18,471 total) |
+| `system` | 15,430 tool tokens (57 shown; 6,092 as-sent prompt; 21,522 total) | 4,652 tool + 1,189 index tokens (21 shown, 38 indexed; 7,281 as-sent prompt; 11,933 total) | 4,904 tool + 1,324 index tokens (22 shown, 38 indexed; 7,416 as-sent prompt; 12,320 total) |
+
+Skills that name the tool groups they use (`ua-tools`, see [Skills](skills.md))
+work in every setting. With `full_definitions`, activating such a skill loads
+its groups for the task, within the model's tool cap. With `index` and
+`index_and_scripts` the groups are not loaded, because the index already lists
+their functions; the skill result tells the agent to call them through
+`call_tool`.
+
+Access does not change with this setting: every tool call is still checked,
+including calls made through `call_tool`, direct calls to indexed functions, and
+calls made inside `run_tool_script`.
 
 ## Instance Folders
 
@@ -241,6 +347,15 @@ pages agents publish for a person are written into `sites/` of that folder
 ([Generated Sites](generated-sites.md)). Old files in every `scratch/` folder
 are deleted automatically ([Scratch retention](#scratch-retention)), and so
 are old saved tool outputs ([Saved tool output retention](#saved-tool-output-retention)).
+The gateway also sweeps crashed temporary copies in `state/attachment_copies/`
+older than 1 day at startup and every six hours, and manager maintenance
+automatically removes old `state/diagnostics/context_dumps/` (14 days by
+default, even when context dumping is turned off), expired never-applied
+`runtime/skill-installation/` staging artifacts (7 days), and finished
+`runtime/team-import/review/` folders (30 days after the import receipt).
+Hosted MCP server logs under `runtime/mcp-hosting/state/logs/` rotate at 10 MiB
+(keeping 3 backups), and optional `state/diagnostics/context_lifecycle.jsonl`
+logs rotate at 50 MiB (keeping 3 backups).
 
 ### Scratch retention
 
@@ -351,20 +466,149 @@ Retention**; the next cleanup uses it, without a restart. Everyone signed in
 sees the current numbers there. Once an upload is deleted, opening it from an
 older chat message says the attachment was not found.
 
-Until then, the assistant can use a file sent earlier in the same chat, for
-example "the photo I sent yesterday", without it being sent again; files sent
-with an answer to the assistant's question count too. It cannot reach files
-from another chat or another person, nor files sent before the team's update
-that started keeping each message's files; send those again. The same holds
-for files sent with a request that was still waiting to start when the team
-was updated: the request runs, but without its files. To avoid this, update
-when no requests are waiting; otherwise ask people to send those files again.
-Whenever files sent with a request could not be accepted, the assistant is
-told how many, and asks for them again if the request needs them.
+While an upload is kept, agents can open it again later in the same
+conversation: you can say "use the photo I sent earlier", and the team lead
+can pass the file to a specialist. This covers files sent with a request,
+with a follow-up message while the request runs, and with an answer to an
+agent's question. Files sent with a follow-up message or an answer are kept
+only when your chat account is linked to you as a member of the team. Until it
+is linked, the team does not accept your messages, and an answer it does
+accept arrives without its files. If your team runs without gateway users
+(`gateway.users.enabled: false`), files sent with a follow-up message or an
+answer in a chat app are not kept and earlier files are not offered; Web Chat
+keeps them. After the retention period the agent says the file is no longer
+stored, and you send it again. Agents cannot reach files from another chat or another person, nor
+files sent before the team's update that started keeping each message's
+files; send those again. The same holds for files sent with a request that
+was still waiting to start when the team was updated: the request runs, but
+without its files. To avoid this, update when no requests are waiting;
+otherwise ask people to send those files again. Whenever files sent with a
+request could not be accepted, the assistant is told how many, and asks for
+them again if the request needs them.
 
 A person's folder is named after their user id: generated ids such as
 `usr_3f9a1b2c4d5e` are used as they are, and other ids become a readable name
 plus a short hash.
+
+### Schedule run receipt retention
+
+When a scheduled worker admits a run, the manager saves a receipt in the
+`schedule_occurrences` table so the same run time is never admitted twice and
+inspection can report the latest run. The scheduled-worker controller prunes
+finished receipts (for both live and deleted schedules) and ended worker launch
+records once per hour, deleting records older than
+`agent.schedule_workers.retention_days` days in small batches (14 days by
+default, range 0 to 3650; 0 keeps receipts forever):
+
+```yaml
+agent:
+  schedule_workers:
+    retention_days: 14   # 0 keeps schedule receipts forever
+```
+
+Pruning always keeps:
+
+- unfinished receipts for active runs (any unfinished receipt older than 7 days
+  — past a run's signed identity lifetime — is first closed as `expired` so
+  stuck records do not accumulate forever),
+- the receipt matching a live schedule's current `next_fire_at` (so replay
+  protection still holds even if a schedule was paused for more than 14 days),
+- each live schedule's newest finished receipt (used for inspection and
+  interruption-streak reset).
+
+### Database record retention and SQLite compaction
+
+To prevent databases and execution artifact folders from growing without bound
+on long-running instances, Universal Agents prunes expired operational and audit
+records in small, time-budgeted batches across the manager, gateway, activity
+collector, and remote adapter client ledger. Administrators can view and change
+the five configurable retention groups in **Settings → Team → File Retention**
+or in `instance_config.yaml` (`0` keeps a group's records forever). The four
+`retention.*` groups take effect after the next restart and use the 3-day
+count-only dry run; `agent.schedule_workers.retention_days` (schedule receipts)
+is read live at the next hourly check without a restart and does not use the
+3-day dry-run grace window:
+
+```yaml
+retention:
+  quiet_scheduled_runs_days: 14   # Silent scheduled runs that notified nobody (0 keeps forever)
+  audit_history_days: 90          # Access refusals, decided requests, AAR reviews, identity events
+  activity_events_days: 45        # Curated activity collector dashboard events
+  execution_records_days: 60      # Terminal execution run attempts + unreferenced execution artifacts
+```
+
+#### 3-day dry run on first activation
+
+When database record retention first becomes active on an installation (or when
+a group is turned back on after being set to `0`), it runs in count-only dry-run
+mode for **3 days**. Nothing is deleted during those 3 days. Administrators
+receive one silent Inbox notice (never a chat message) listing the counted rows
+and the date when pruning will begin, and the **Status** page shows a note with
+the latest counts until real pruning starts. If any monitored process (manager,
+gateway, or enabled activity collector) goes more than 2 days without a
+successful retention pass, the **Status** page displays a warning.
+
+#### What is pruned and what is always kept
+
+- **Always kept:** Human chat transcripts (`gateway_transcript_messages`),
+  human conversations and completed human tasks, scheduled runs that notified
+  someone or are still pending/running, unread Inbox notices, all lasting access
+  grants, active unexpired web tokens, and all knowledge pages and revision
+  history (`knowledge_pages` and `knowledge_revisions`). Because every
+  knowledge page revision is kept forever, administrators receive one silent
+  Inbox notice when any page reaches 20, 50, or 100 revisions (personal pages
+  are identified only by their opaque page ID, never by title or slug), and
+  pages with 20 or more revisions appear on the **Status** page and in the
+  Knowledge Curator's report.
+- **Quiet scheduled runs (14 days):** Finished scheduled runs whose delivery was
+  suppressed or not applicable (did not notify anyone), together with their
+  paired archive/tag/delta/snapshot rows and emptied timer-only threads.
+- **Audit and access history (90 days):** Allowed access decisions are logged to
+  structured logs (`event=access_decision`) rather than stored in the database.
+  When `audit_history_days > 0`, all historical `ALLOWED` rows in
+  `access_events` are pruned once the 3-day grace window ends, while access
+  refusals, grant events, decided access requests and plans, reviewed
+  after-action reports, and gateway identity events prune after 90 days.
+- **Activity events (45 days):** Activity collector events store one canonical
+  column + `details_json` representation (no duplicate JSON blob) and prune
+  every 6 hours after 45 days.
+- **Execution records and artifacts (60 days):** Terminal, unleased execution
+  run attempts prune after 60 days. Unreferenced files under
+  `state/execution_artifacts/` older than 24 hours are swept only after
+  verifying every remaining execution table (failing closed with zero deletions
+  if any table is unreadable).
+- **Internal bookkeeping:** Fixed-window operational tables prune automatically
+  (closed delegated tasks after 7 days, finished handbacks and cancellation
+  markers after 30 days, ended task-bound grants after 90 days, read-by-all
+  notices and finished access workflows/tool setup runs after 180 days,
+  knowledge edit logs after 90 days, decided knowledge contributions and
+  resolved notes after 180 days, completed memory review jobs after 90 days,
+  excess legacy context epochs beyond the newest 20, gateway delivered/closed
+  bookkeeping after 30–90 days, and completed acknowledged adapter client ledger
+  entries after 7 days). Because decided knowledge contributions older than 180
+  days are pruned, later team-transfer exports only carry recent and pending
+  contributions while continuing to export all published knowledge pages and
+  their full revision history.
+
+#### SQLite incremental auto-vacuum and manual compaction
+
+Newly created SQLite databases enable `auto_vacuum=INCREMENTAL` automatically.
+For existing databases upgraded from older releases (`auto_vacuum=NONE`), the
+headless launcher checks free disk space at startup before worker processes
+open the database: when free disk space is at least `2 × (db + wal) + 50 MiB`,
+it runs a one-time `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;` migration and
+truncates the WAL. If disk headroom is too tight, startup logs a warning and
+continues normally without failing. After retention passes delete rows, SQLite
+reclaims up to 500 freelist pages incrementally (`PRAGMA incremental_vacuum`).
+
+If startup skipped migration due to tight disk space, the **Status** page flags
+any `auto_vacuum=NONE` SQLite database over 10 MB whose free pages exceed 30%
+(with one silent Inbox notice to administrators). You can reclaim space
+manually while the instance is stopped:
+
+```bash
+python assistant_cli.py storage compact --config <path/to/instance_config.yaml>
+```
 
 ### Storage notices
 
@@ -380,10 +624,20 @@ and chat uploads still kept.
 ```yaml
 gateway:
   storage_warnings:
-    person_step_gb: 5   # 0 turns these notices off
+    person_step_gb: 5   # 0 turns personal storage notices off
+    team_step_gb: 5     # 0 turns team-owned storage notices off
 ```
 
-Administrators can also change the step, and the levels below, in
+Team-owned data — team knowledge pages and all their revisions, the team memory
+graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
+(measured without following symbolic links) — is also measured once a day.
+Each time the team total passes another multiple of `team_step_gb` (5 GB by
+default, 0 off), administrators receive one silent Inbox notice with the
+category breakdown, and the **Status** page shows the latest breakdown as a
+note (and warns if measurement falls behind). Lowering team storage below an
+announced step resets the watermark so growing past it again announces anew.
+
+Administrators can also change both steps, and the levels below, in
 **Settings → Team → File Retention**; the next check uses them, without a
 restart.
 
@@ -422,11 +676,79 @@ If a disk cannot be measured, Status reports that its free space is unknown
 and asks administrators to check the folder's availability and permissions.
 Other disks and the message server still show their results.
 
+Status also watches four long-term growth and bloat thresholds, sending one
+silent administrator Inbox notice when each threshold is entered (never
+repeating across restarts or rechecks while the condition holds, and never
+sending chat messages):
+
+- **Large databases (10 GB and doublings):** when any SQLite database (file
+  plus `-wal`) or PostgreSQL database reaches 10 GB, 20 GB, 40 GB, 80 GB, and
+  so on, Status lists the 10 largest tables by bytes in **Technical Details**.
+- **Large knowledge base:** when the knowledge base reaches 10,000 pages or
+  1 GB of page and revision text (alongside a Status note listing pages with
+  20 or more revisions).
+- **Large transfer archives (`exports/` and `import/`):** when finished export
+  and import folders combined reach 5 GB. Universal Agents never auto-deletes
+  archive files in `exports/` or `import/`; the notice reminds administrators to
+  delete finished backups they no longer need.
+- **Uncompacted SQLite free pages:** when a SQLite database is still in
+  `auto_vacuum=NONE`, exceeds 10 MB, and has more than 30% unused free pages,
+  Status shows `assistant_cli.py storage compact` instructions.
+
 The bundled NATS server sets no limit for stored messages, so the page notes
 how much they take instead of a percentage; they are on the instance's disk.
 When a server does set a limit for the account, the percentage counts the
-bytes stored, not the space its streams reserve, so leave room for those
-reservations (64 MB for set-aside messages).
+bytes stored, not the space its streams set aside. Every stream sets its
+whole limit aside when it is created: each team's message streams about
+2.1 GiB at the default `transport.queues.max_bytes` (including 128 MiB for
+`UA1_DLQ_<team>` via `transport.queues.max_bytes.dead_letter`), the installation's
+temporary blob store (`OBJ_UA1_BLOBS`) 512 MiB by default
+(`transport.queues.max_bytes.blobs`, with blobs kept for
+`agent.blob_retention_days`, 7 days by default, or deleted immediately when
+their last owner departs). Leave room for those.
+
+The bundled NATS server takes as its room, each time the whole instance
+starts, three quarters of the free space on the disk that holds its store plus
+three quarters of what its stored messages take. It refuses every new or
+changed stream while its streams set aside that much or more, and every new
+message once its stored messages take more than that room. Until then the
+streams it has keep taking messages, but adding a team and a start after a
+change to the message stream settings fail. So Status also warns, with one
+Inbox notice, when three quarters of that disk's free space and the stored
+messages together is no more than what the streams set aside: the server would
+refuse new streams after its next start. The warning names one amount to free
+from other files on that disk. Removing messages does not help, because the
+server counts its stored messages back into its room. It also says what each
+team's streams set aside and which setting changes it
+(`transport.queues.max_bytes`). It ends once the free space and the stored
+messages come to 3% of the disk's size more than the server needs, so it does
+not come and go as other files on the disk grow and shrink. If the server
+already runs with too little room, Status also shows a problem, with its own
+title once the server refuses new messages too. Freeing space does not end
+that one: the server takes its room only when the whole instance (the
+container, or `ua start`) starts, and a team-wide restart keeps it running
+with the room it has. While the server refuses new messages, it takes them
+again as soon as its streams store less than its room, for example once agents
+take queued work. Any stream created without a size limit can store more than
+all the bounded streams set aside. A start then takes new messages only if the
+disk's free space is more than a third of what they store, which the warning's
+amount to free may not reach, so both findings say that too.
+An external NATS server gets neither finding, because its storage is not on a
+disk the gateway can measure; give its account a limit, and Status shows the
+percentage.
+
+Each of the team's message streams also has a limit of its own. When one
+holds `transport.queues.warn_at_percent` of its limit (80 by default), Status
+shows a problem naming the team, what the stream holds and the setting to
+raise, and administrators get one Inbox notice. For a team's dead-letter
+stream (`UA1_DLQ_<team>`, sized by `transport.queues.max_bytes.dead_letter`),
+the warning explains that set-asides are refused while it is full and
+receivers hold refused messages until room returns. The warning ends once the
+stream falls 3 percentage points below that level.
+
+Administrators get a Status notice only when a check finds a problem the
+previous check did not. A problem that goes away, or stays while another one
+goes away, sends nothing.
 
 ### Upgrading from the single workspace folder
 
@@ -445,6 +767,38 @@ startup refuses to run while old-layout files remain and prints the exact
 `workspaces/team/`, because nothing records which person each file belongs to;
 people can move private items into their own folders afterwards. Stop the
 instance, run the printed commands, and start again.
+
+### Upgrading from 0.9: the presence and concurrency settings
+
+The upgrade to instance configuration version 13 (`config.yaml` version 11)
+removes `transport.presence_max_age_seconds`. It set how long the presence
+stream kept agents' status messages; nothing uses that stream any more,
+because agents now announce themselves through the team's signed agent records. The
+upgrade to instance configuration version 14 (`config.yaml` version 12) then
+removes `agent.max_concurrent_top_level_tasks`, which files first written by
+0.9.4 or earlier still hold; later 0.9 releases ignored it, because worker
+pools decide how many tasks run at once. The upgrade to instance configuration
+version 16 (`config.yaml` version 14) removes the obsolete `ua_attachments`
+object-store settings (`nats_object_bucket`, `nats_object_ttl_seconds`,
+`nats_object_max_bytes`, and `remote_copy_enabled`); attachments and long request or answer text now
+travel through the bounded `UA1_BLOBS` store sized by
+`transport.queues.max_bytes.blobs` and kept for `agent.blob_retention_days`
+after a request ends (or deleted immediately when the person departs). A 0.9
+file goes through these upgrades in one run. The
+container and the desktop app upgrade `instance_config.yaml` at their first
+start and keep the old file as `instance_config.yaml.bak.v12`. Services you
+start yourself (`assistant_cli.py run-gateway` and the other `run-*`
+commands) ask to upgrade the file when run in a terminal; without one they
+stop and name `assistant_cli.py migrate-config --config <instance_config.yaml>`,
+which upgrades it and keeps the same backup. Neither checks that the team id,
+the agent types and the agent ids fit 0.10's message addresses, so when you
+come from 0.9, start the instance with the launcher first
+([Upgrading](upgrading.md)). A
+`config.yaml` you run with `strands_main.py --config` is upgraded when you
+confirm the prompt, or, without a terminal, when you run
+`strands_main.py --config <config.yaml> --migrate-config --yes`. A file of
+the current version that still names either setting is refused with a message
+that names it; remove the line.
 
 ## Data Folders
 
@@ -511,7 +865,13 @@ with these exceptions:
   Crawl4AI connection requires explicit configuration and review.
 
 Memory hydration supports `coremem`, `usermem`, and `domain_topic_recall`, in that
-default order. Configuration now rejects unsupported plugin ids in either
+default order. `coremem` and `usermem` hydrate one compact line per fact (number,
+text or `[summary]`, and human-readable date) without tags, metadata, or raw UTC
+timestamps; agents read full text, tags, and metadata on demand with
+`read_memory_facts`. Background summarization for long facts is controlled by
+`agent.memory.review.fact_summary_min_chars` (default `400`, minimum `50`) and
+`agent.memory.review.fact_summary_max_chars` (default `240`, minimum `20`,
+maximum `4000`, must be less than `fact_summary_min_chars`). Configuration now rejects unsupported plugin ids in either
 `agent.memory.plugins.order` or the plugin settings, even when an entry or the
 plugin manager is disabled. Remove `user_profile_summary`, `team_profile_summary`,
 `long_term_profile_full`, and `memory_graph_retrieval` from existing configurations.
@@ -538,6 +898,11 @@ It owns durable non-secret settings such as:
   [Saved tool output retention](#saved-tool-output-retention)).
 - How long chat uploads are kept (`attachments.retention_days` of the internal
   website; see [Upload retention](#upload-retention)).
+- Database record retention periods (`retention.quiet_scheduled_runs_days`,
+  `retention.audit_history_days`, `retention.activity_events_days`,
+  `retention.execution_records_days`, and
+  `agent.schedule_workers.retention_days`; see
+  [Database record retention and SQLite compaction](#database-record-retention-and-sqlite-compaction)).
 - LLM and embedding defaults.
 - Activity collector bind/base URL settings.
 - Voice settings.
@@ -633,17 +998,13 @@ ACTIVITY_COLLECTOR_ADMIN_TOKEN=
 `SECURE_TOOL_BROKER_TOKEN` is the secure tool broker's secret. The supervisor
 gives the broker that value and every other process its own token made from
 it, so the broker knows which process is calling; the broker never accepts the
-plain value. A gateway or agent started by hand makes its own token at start. The internal credentials step also writes the
-task-context signing keys (`ACCESS_GATEWAY_SIGNING_KEY`,
-`ACCESS_SCHEDULER_SIGNING_KEY`, `ACCESS_CONTEXT_VERIFY_KEYS`), which sign the
-record of whom each task works for; the manager runtime also uses
-`ACCESS_SCHEDULER_SIGNING_KEY` under its own domain to sign the team lead's
-guidance status replies, which the gateway verifies with
-`ACCESS_CONTEXT_VERIFY_KEYS`. Do not edit them. The signing keys can also
-come from Docker secrets (`ACCESS_GATEWAY_SIGNING_KEY_FILE`,
-`ACCESS_SCHEDULER_SIGNING_KEY_FILE`); the supervisor derives the verification
-keys from them. See
-[Tool access and account links](permissions.md#tool-access-and-account-links).
+plain value. A gateway or agent started by hand makes its own token at start.
+Who a task works for is proven by protocol 1 authority tokens signed with the
+gateway's and team services' host certificates (managed automatically by the
+installation authority), so no signing keys belong in `team.env` or Docker
+secrets. See
+[Tool access and account links](permissions.md#tool-access-and-account-links)
+and [Upgrading](upgrading.md) if you are upgrading from 0.9.
 
 Every secret can also come from a Docker secret file: set `<NAME>_FILE` to the
 mounted file instead of setting `<NAME>`. A secret file beats a `team.env`
@@ -705,15 +1066,16 @@ manager or gateway storage blocks.
 ## Moving memories to a new instance
 
 To move a whole team (settings, people, access, schedules, credentials and
-pinned memory) to a new version, use the team transfer instead:
-[Moving a team to a new version](team-transfer.md). The commands below move
+pinned memory) to a fresh instance, use the team transfer instead:
+[Moving a team to a fresh instance](team-transfer.md). Upgrading the instance
+you have needs neither ([Upgrading](upgrading.md)). The commands below move
 only pinned memories, and also read instances older than the team transfer.
 
 `assistant_cli.py memory export` and `memory import` copy pinned memories from
 an old instance to a new one: the team's memory (`coremem`, the facts every
-agent sees) and each person's memory (`usermem`). The learned memory graph is
-not included; the new instance builds its own. Both work on SQLite or
-PostgreSQL.
+agent sees) and each person's memory (`usermem`). The learned memory graph and
+derived summaries of long facts are not included; the new instance builds its
+own. Both work on SQLite or PostgreSQL.
 
 You run both commands with the new version. The export only reads the old
 instance, and the old instance may run an earlier version:
@@ -843,56 +1205,132 @@ The manager, gateway, and spawned agents communicate through NATS with
 JetStream-backed delivery where configured. Verify:
 
 - `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers.
-- `NATS_USER` and `NATS_PASSWORD`, or `NATS_CREDENTIALS_FILE`, match the server.
-- The managed local NATS server always requires a user and password. Values
-  you set in `NATS_USER`/`NATS_PASSWORD` (directly, in `team.env`, or through
-  `*_FILE` secrets) are used unchanged. When you
-  leave `NATS_USER` and `NATS_PASSWORD` unset, the first start generates them
-  and stores them in `<nats service root>/auth/credentials.json` (readable only
-  by the service owner; default `/data/services/nats/auth`). Later starts and
-  `scripts/reconcile_nats_consumers.py` reuse that file. The password reaches
-  `nats-server` through a private configuration file, not its command line.
-  Delete the file only while every runtime process is stopped.
-- The configured JetStream stream exists or the runtime is allowed to create
-  and reconcile it.
-- Bundle mode runs the bundled NATS service unless explicitly configured for
-  an external NATS deployment.
+- Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
+  `*_FILE` forms, and `transport.nats_user`/`transport.nats_password`) was
+  removed in 0.10. Startup refuses any instance that still sets those variables
+  or fields. Every process now authenticates in **NATS operator mode** with its
+  own short-lived, least-privilege NATS user JWT issued by the installation
+  authority.
+- The bundled local NATS server runs strictly in operator mode. On first start,
+  the launcher creates and stores the operator, account, account-signing, and
+  system-account NKeys under `trust/authority/` (mode `0600`, directory `0700`)
+  and writes the server's operator-mode configuration (`operator.jwt`,
+  `FULL` resolver with preloaded installation and system account JWTs) into
+  `<nats service root>/auth/` (mode `0600`). No secrets appear on the
+  `nats-server` command line, and no shared `credentials.json` is generated.
+  Later starts reuse those keys. Delete `trust/authority/` only while every
+  runtime process is stopped (doing so creates a new installation identity).
+- For an external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), configure the
+  server in operator mode and run
+  `python -m assistant_cli nats external-account-setup --config <path> --account-public-key <A...>`
+  to create or import the installation's account signing key under
+  `trust/authority/nats-account-signing.json` (mode `0600`, with no operator
+  key on the instance) and print the exact account settings and partition
+  mappings to install in your external operator. See
+  [Message host trust](docker.md#message-host-trust) in the Docker guide.
+- Bundle mode runs the bundled NATS service unless `TEAM_LOCAL_NATS_ENABLED=false`
+  is set in `team.env` or the container's environment, for an external NATS
+  deployment. With the bundled service on, it replaces `NATS_URL` and
+  `NATS_SERVERS` with its own address.
+- The NATS account applies the partition mappings, which put every agent's
+  inbox, control queue and live control address in one of its team's
+  partitions. The bundled server's installation account JWT carries them at
+  every start, at the instance's partition count (`transport.queues.partitions`,
+  96 unless chosen otherwise). An external server's operator adds them inside
+  the installation's account JWT (printed by
+  `assistant_cli nats external-account-setup`); the installation authority's
+  refusal also prints the three lines at the instance's count. Before it
+  serves, the installation authority checks each line at the instance's count
+  on the server its connection is on, and otherwise stops the start
+  (`event=installation_authority_start_refused`) naming the lines that are
+  missing or wrong.
+- `transport.nats.credential_lifetime_seconds` sets how long each issued user
+  JWT lasts (default `900` seconds, or 15 minutes; valid range `60` to `86400`
+  seconds), including bootstrap join credentials. Hosts renew and rotate their
+  JWT in place before expiry. On the bundled server, the installation authority
+  revokes a retiring or departing host's NATS key immediately via
+  operator-signed account claims (`$SYS.REQ.CLAIMS.UPDATE`) and notifies
+  `team_services` through the signed `trust/nats-revocations.json` signal; on
+  an external server without an operator key, partition handovers wait out this
+  lifetime plus the clock tolerance before another host takes the partition.
+  This setting belongs to the installation and is not carried by team transfer.
 
-Process-scoped consumers use this crash-cleanup delay:
+When NATS goes away while the team runs, every process keeps trying to
+reconnect, two seconds apart, for as long as the outage lasts, and picks up
+its work again when NATS returns. Nothing needs restarting. While a process is
+reconnecting it counts as not connected. A chat message or command sent then
+waits up to 10 seconds for the connection; if NATS is still away, it is not
+kept for later, and the person is told it was not sent and to send it again in
+a moment. Only a message sent at the very moment the connection drops can
+still be held and delivered when NATS returns. A process that starts while
+NATS is unreachable waits about two minutes for it and then stops with an
+error.
 
-```yaml
-transport:
-  process_consumer_inactive_threshold_seconds: 300
-```
+If a process's NATS connection closes for good, for example because the server
+refuses its login twice in a row, the process logs why
+(`event=nats_closed_unexpected`, then `event=agent_nats_close`,
+`gateway_nats_close`, `installation_authority_nats_close` or
+`team_services_nats_close`), stops and exits with code 1 so its supervisor
+restarts it (in the Docker bundle, the container stops and its restart policy
+starts it again). If its cleanup hangs, it is stopped after 45 seconds. Check the
+NATS login settings above when this repeats.
 
-Agent mailboxes and control queues are deleted during clean shutdown and
-expire after this delay once nothing asks for messages: after a process
-crashes, and also while a live agent's mailbox waits for room in its deferred
-inbox. The agent then creates the mailbox again with its messages still in the
-stream; the log line `event=nats_pull_consumer_recreated expected=true` marks
-that case as expected. This includes every worker the
-runtime starts (pool, scheduled and manual starts). Explicit `agent.agent_id`
-mailboxes, team lead routes, named-worker queues, and gateway routes remain
-persistent. Releases before this fix kept started workers' consumers. The
-launcher's consumer check deletes those older than an hour before any agent
-starts, and the team lead deletes the rest when it starts, before any worker
-starts, and again hourly while some may still belong to a running worker.
-Both keep the consumers of configured agents and of any agent still asking for
-messages. The launcher deletes only while its run lock proves no earlier run
-is alive; otherwise it only reports (`event=nats_consumer_preflight_report_only`),
-and leftovers the team lead cannot judge as gone need the offline cleanup
-described in the Docker guide, run with the runtime stopped. The
-runtime requires NATS Server 2.10 or newer for the consumer ownership metadata;
-the bundled image includes a newer pinned release.
+Every durable consumer is an authority-owned pull consumer on the team's
+protocol 1 streams: an agent asks for its next message when it can act on it,
+and workers of one type share one pool queue and ask for a task only while they
+are free, so a busy worker never holds tasks another worker could run. When an
+instance upgrades from 0.9 or an earlier 0.10 build, `upgrade gateway-work`
+drains any remaining messages from the legacy `<prefix>_WORK` stream into
+`UA1_DLQ_<team>` and deletes both legacy `<prefix>_WORK` and
+`<prefix>_DEAD_LETTER` streams. The runtime requires NATS Server 2.15.1 or newer
+(see "Surviving a power loss"); the bundled image pins that release.
 
-Every durable consumer is a pull consumer: an agent asks for its next message
-when it can act on it. Workers of one type share one queue and ask for a task
-only while they are free, so a busy worker never holds tasks another worker
-could run. Upgrading from a release that used push consumers replaces them on
-the first start (each replacement is logged as `nats_consumer_replaced`);
-messages still in the stream are kept and delivered by the new consumers. The
-push consumers of workers those releases started are never created again;
-they are deleted with the other leftovers above.
+### Surviving a power loss
+
+Once the runtime has accepted a message or sent one, a power loss does not undo
+it:
+
+- The managed local NATS server writes every confirmed message to disk before
+  it confirms it (`jetstream { sync_interval: always }`). It also accepts the
+  longest credentials hosts will use: its `max_control_line` is 69,632 bytes
+  (the message contract's largest credential, 65,536 bytes, plus 4,096 bytes
+  for the rest of the connection line). Its private configuration file gets
+  both settings on every start.
+- An agent's own records (its tasks, conversations, status and storage use)
+  reach the disk before the agent sends any message or acknowledges one.
+  Every other database the runtime writes, the secure tool broker's credential
+  catalog included, is on the disk when each commit returns.
+
+This needs storage that really writes to the disk when asked: a local disk, or
+a network share that passes those requests on to its disk. A share that
+confirms them early makes the guarantee void. It applies to both the databases
+(`/data/dbs`) and the message server's store (`/data/services/nats`); see "Keep
+the databases on local disk" in the Docker guide. With
+`transport.storage: memory`, queued work is lost whenever the NATS server
+restarts, and the runtime logs a warning (`nats_streams_in_memory`).
+
+An external NATS server needs the same two settings and version 2.15.1 or
+later. The values come from `contracts/messages/v1/generated/transport.json`
+(`server`, and `limits.max_credential_bytes` plus 4,096 bytes). The runtime
+logs an error at start when the bundled server is older than 2.15.1.
+
+What it costs, measured on a local container disk where one flush takes about
+4 ms:
+
+- A short agent task takes about 10 ms longer (about 100 ms instead of
+  90 ms): its records are flushed a few times per task rather than at each of
+  its roughly 30 commits.
+- Each confirmed message, and each acknowledgement, on the managed NATS server
+  takes about 4 ms instead of 0.1 ms. With 16 senders at once, one stream
+  confirms about 200 messages per second.
+
+On slower storage these grow with the time one flush takes. A commit or flush
+that takes longer than a second is logged (`sqlite_commit_slow`,
+`sqlite_flush_slow`). If the disk refuses a flush, the agent stops sending and
+acknowledging messages and logs `sqlite_flush_failed_sending_stopped`: a retry
+could wrongly report success. Fix the disk and restart the runtime; agents then
+recover from what is on the disk, and NATS delivers again what they had not
+acknowledged.
 
 ## Worker pools
 
@@ -977,11 +1415,46 @@ on the controller so it refers to the same bytes as the profile's artifact PVC.
 Set `execution_control.kubernetes.network_policy_enforced: true` only after the
 namespace enforces the `universal-agents.io/network` labels.
 
-SSH is disabled by default. Each `execution_control.ssh.targets` item pins the
-host, port, username, host-key algorithm and fingerprint, the id of its key
-material (`credential_binding_id`), identity file, and known-hosts file. Keep key files outside `workspaces/`.
-An optional `remote_persistent_session_name` uses remote `tmux` for explicit
-reattachment after a local broker restart.
+Brokered SSH is disabled by default (`execution_control.ssh.enabled: false`)
+and also requires `execution_control.enabled: true`. Operators control where
+the broker may connect and what administrators may delegate:
+
+- **Network guardrails:** `execution_control.ssh.denied_cidrs` blocks loopback,
+  unspecified, link-local, cloud metadata (`169.254.0.0/16`, `fe80::/10`,
+  `fd00:ec2::254/128`), and their IPv4-mapped IPv6 forms by default (in
+  containers, add the host gateway IP here as well). Setting any entry in
+  `allowed_cidrs` or `allowed_domains` switches SSH to allowlist-only mode;
+  resolved addresses are checked before `ssh-keyscan` or `ssh` runs.
+- **Delegation and bootstrap limits:** `max_delegation_ttl_seconds` (default
+  `7200`) caps how long an administrator-approved session delegation can stay
+  active. `allow_password_bootstrap` (default `false`) gates one-time
+  administrator-approved password login (`enroll_execution_ssh_key`) used to
+  install a Sealbox SSH public key on a fresh host before permanently latching
+  off password bootstrap for that host. Administrators can also approve named
+  broker-owned secret recipes (such as `tailscale_up`) independently of
+  unrestricted broker `sudo` (`allow_broker_sudo`), so a recipe-only delegation
+  can run approved recipes while refusing free-form root commands. To prevent
+  remote-account shell or file writes from intercepting broker `sudo`
+  authentication, recipe-only delegations (`allow_broker_sudo: false`) cannot be
+  combined with `allow_commands`, `allow_typing`, or `allow_workspace_transfer`
+  on the same session; run key bootstrap and recipe-only setup before granting
+  shell or upload access on that remote account and rotate bootstrap passwords
+  afterward.
+- **Operator-pinned disk-key targets:** Each `execution_control.ssh.targets`
+  item pins the host, port, username, host-key algorithm and fingerprint, the
+  id of its key material (`credential_binding_id`), identity file, and
+  known-hosts file. Keep key files outside `workspaces/`. An optional
+  `remote_persistent_session_name` uses remote `tmux` for explicit reattachment
+  after a local broker restart.
+- **Administrator-enrolled Sealbox targets:** Administrators can also enroll
+  hosts dynamically through TeamLead's staged approval workflow using
+  Sealbox-backed `ssh_private_key` and `ssh_host_bootstrap` credentials. The
+  broker pins the host's Ed25519 fingerprint, keeps all keys and ephemeral
+  `ssh-agent` sockets inside the broker process, scrubs touched secrets from
+  all outputs and transcripts, and lets administrators review capabilities
+  (distinguishing unrestricted broker `sudo` from named secret recipes), revoke
+  hosts, or terminate live sessions immediately in **Settings → Tasks → Brokered
+  SSH**.
 
 Execution revisions accept non-secret environment entries only. Names beginning
 with `UA_` are reserved. A revision that names credentials
@@ -1271,13 +1744,27 @@ MCP registry or hosted settings; use an environment reference or an account
 link, described below.
 
 Static operator configuration may use environment references such as
-`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"`. The secret-free reference is
+`Authorization: "Bearer ${DOCS_SEARCH_TOKEN}"` in header values and in `stdio`
+`command`, `args`, `env`, and `cwd` fields. The secret-free reference is
 included in the installed definition digest, while its value is materialized
 only from the secure broker process environment immediately before the
 transport is constructed. Missing or empty references fail closed and identify
 the variable name without logging its value. A reference `${NAME}` can also
 be filled from a Docker secret file named by `NAME_FILE`; a missing or
 unreadable file fails closed the same way.
+
+`server_url` is always a strictly literal HTTP(S) or WS(S) URL: it never
+expands `$NAME` or `${NAME}` environment references and rejects any unencoded
+`$` (percent-encode a literal dollar sign in a path or query as `%24`).
+`server_url_env` is supported only in operator-owned static or profile MCP
+configurations (never in agent proposals), cannot reference any secret,
+withheld, broker-internal, or `*_FILE` variable (including every entry in
+`docker/secret_env_vars.yaml`), overrides `server_url` when set, and its
+resolved value is used literally without `$NAME` or `${NAME}` expansion before
+network policy validation. Pre-existing stored records with `$` in `server_url`
+or a disallowed `server_url_env` are refused at approval, team transfer import,
+and broker connect time, while remaining listable and removable by
+administrators.
 
 A connection can instead use a credential from the credential store. Declare
 where each credential field goes with `credential_injections`:
@@ -1321,7 +1808,14 @@ administrators get an Inbox notice naming the server, since when it has not
 answered, and the last error; there is one notice per server per day, however
 many agents gave up. Check that the server is running, then update or
 reinstall it in Settings; agents try again when it changes or when they
-restart. Agents see why a server's tools are missing (`load_status` in
+restart. A hosted MCP server set to run whose sidecar could not start, for
+example because another process holds its port, counts as a server that does
+not answer: agents keep trying it on this schedule, and the first try after
+the port is free starts the sidecar and loads its tools. Starting the server
+is not a change agents watch, so agents that already stopped trying load its
+tools only when they restart. Leave the server set to run meanwhile: the broker
+refuses an agent that tries while it is stopped, and that agent also waits for
+its restart. Agents see why a server's tools are missing (`load_status` in
 `find_tools` and `mcp_connections(action="list")`) and can tell you. An `active`
 inventory record describes installation, not a successful connection. An
 OpenShell credential lease does not authorize MCP access. Removing the account
@@ -1421,6 +1915,7 @@ security_layer:
     default_write_source: bitwarden
     openshell_binding_ttl_seconds: 900
     collection_session_ttl_seconds: 900
+    notify_on_agent_capture: true
 ```
 
 For broker-only credentials, prefer:
@@ -1465,8 +1960,11 @@ security_layer:
 ```
 
 Every `tool_setup_recheck_days` days (default 30) since a person last used or
-checked a tool, the broker re-checks it with the same read-only checks as
-TeamLead's setup check. For GitHub (`gh auth status`) and Google (a token check
+checked a tool, the broker's 6-hour maintenance janitor re-checks it with the
+same read-only checks as TeamLead's setup check. Setting
+`tool_setup_recheck_days: 0` turns off only this tool setup re-check; temporary
+credential deletion and per-tenant Sealbox cleanup continue on the 6-hour
+schedule. For GitHub (`gh auth status`) and Google (a token check
 with Google) this asks the service itself; for X it checks that the sign-in is
 stored (X checks it when an agent posts), and for other tools that an account
 is linked (the credential is checked when it is used). When a tool that
@@ -1486,6 +1984,19 @@ for newly collected workflow credentials. Passwords and tokens are submitted
 through broker forms and stay in the configured credential store. Which tool
 uses a credential, and where the broker puts its values, is an
 [account link](permissions.md#account-links), not part of the saved credential.
+When an agent captures a temporary credential from a task file with
+`credential.capture_file`, the person receives one Inbox notice naming the
+agent type, display name, and UTC deletion time (worded as replaced when
+updating an earlier agent capture) unless
+`security_layer.credential_catalog.notify_on_agent_capture` is set to `false`
+(default `true`; restart the broker after changing it). That switch only quiets
+routine captures: when the captured key is used by any of the person's active
+account links, changing what a linked tool signs in with is not routine, so the
+broker always sends an Inbox notice naming the credential, the linked tools now
+using the new value, the new expiry, and how to re-link with `/link <tool>`,
+even when `notify_on_agent_capture` is `false` (the owed notice is recorded
+atomically with the saved credential and retried by the maintenance janitor if
+immediate delivery fails, without sending duplicates).
 
 Agent web requests through the broker (`secure_requests` and
 `credential.api_request`) reach only hosts that a
@@ -1500,11 +2011,33 @@ other. A link without
 entries to the tool definition and link the account again.
 Credential onboarding templates help agents create the right broker form for a
 service. Built-in templates live in `ua_definitions/credential_templates/builtins.yaml`;
-approved agent-customized variants default to
-`<instance_root>/credential_template_overrides.yaml`; see
+operator-managed override variants default to
+`<instance_root>/credential_template_overrides.yaml` (agents cannot write or
+overwrite template overrides or shadow built-in template IDs); see
 `ua_definitions/credential_templates/credential_template_overrides.example.yaml` for a
-non-secret override example. Existing bootstrap env or Docker-secret
-credentials are registered by user-named env var, not copied into the catalog.
+non-secret override example.
+
+Workflow credentials in the catalog never read process environment variables,
+`team.env`, or Docker secrets. Agents can register a credential only against an
+existing password-manager item (`bitwarden`, `onepassword`, `keepass` or
+`vault`) that no other key uses, and cannot create or overwrite keys bound by an
+active account link or edit person-approved credentials. Over an existing
+unlinked agent-created key, an agent may change only non-secret details such as
+a username; it cannot point a secret at another item or add, remove or
+reclassify fields. To add, edit, or replace a person-approved or linked
+credential, use the broker's secure form or `/link`; deleting a credential
+through the deletion form automatically revokes any active account links using
+that key. The form saves the value in the instance's configured credential store
+(Sealbox unless `SECURE_TOOL_BROKER_DEFAULT_CREDENTIAL_WRITE_SOURCE` names
+another).
+
+Catalog entries saved by older versions with an `env` source no longer resolve
+(`credential_env_source_removed`). At startup and when a team transfer imports
+such an entry, the broker logs one warning per entry naming its owner, key, and
+each field's variable name, never a value. Re-enter each one through the
+broker's form or `/link`. An entry whose only sources are environment variables
+or Sealbox can also be removed through the broker's deletion form; one that also
+names an external password-manager item cannot, so re-entering it is the fix.
 
 To store reusable broker auth payloads in Vault or Bitwarden instead of
 long-lived broker files, configure:
@@ -1565,8 +2098,13 @@ sandboxed command can:
 - use any extra paths you list outside the instance root.
 
 Landlock can only add access, never take part of a folder away, so a folder
-with a blocked folder inside it is left out of the command entirely; the
-command result's sandbox note says so, and file tools still reach the rest.
+with a blocked folder or file inside it is left out of the command entirely;
+the command result's sandbox note says so, and file tools still reach the rest.
+Code mounts are folders only, and the sandbox never mounts a folder reached
+through a symbolic link or a folder the runtime itself cannot open: each mount
+is verified from its trusted root without following links during planning,
+checked again when building the policy, and walked component by component with
+`O_NOFOLLOW` by the Landlock launcher before starting the command.
 
 It cannot read `team.env`, the instance configuration, control files,
 credential files, databases, runtime records, other people's folders, or other
@@ -1575,7 +2113,8 @@ processes' memory and environment. The runtime sets `SKILLS_DIR` to
 Environment variables that name a path outside these areas (for example a
 `GIT_CONFIG_GLOBAL` in your home directory) are removed for the command.
 Commands may create links in the folders they can write (Python environments
-need them); file tools, attachments and the gateway never follow those links.
+need them); file tools, attachments, the gateway, and subsequent sandbox mounts
+never follow those links.
 
 **Network.** A command can open TCP connections and listen on a port when the
 agent and its person hold [internet access](permissions.md#internet-access),
@@ -1898,10 +2437,7 @@ least `1`, and `max_wait_minutes_with_approval` must be at least
 `max_wait_minutes_without_approval` and at most `1440`; invalid values refuse
 to load. Both settings are team-wide only (per-agent-type overrides in
 `agent_types` are refused) and operator-only (agents cannot stage changes to
-them). On `0.9.x`, these two limits are not carried by team transfer exports:
-the export warns and adds a note when either differs from its default, and the
-operator sets them again in the new instance's `instance_config.yaml` (see
-[Moving a team to a new version](team-transfer.md#what-moves)).
+them).
 
 Objective, Plan, and bounded-session ownership survives TeamArchitect process
 replacement. The durable owner is the same-team `TeamArchitect` role, represented

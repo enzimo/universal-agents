@@ -1,38 +1,28 @@
 """Communication support for the trusted Strands tool surface."""
 
-import json
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from strands import tool
 
-from assistant_gateway.attachments import validate_user_notification_attachments
+from assistant_gateway.attachments import (
+    extract_attachment_paths,
+    validate_user_notification_attachments,
+)
 from custom_tools.workspace_scope import current_workspace_scope
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_agents.instance_delivery_context import default_notification_gateway_context
 from custom_agents.memory_plugins.config import memory_notification_delivery_target
-from custom_agents.schedule_management import (
-    is_system_managed_schedule,
-)
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import (
-    GATEWAY_MANAGER_CONTROL_TYPES,
-    SCHEDULED_RUN_CONTEXT_TYPES,
-    CommsMessage,
-    MessageEnvelope,
-)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.schedule_v1 import (
-    ScheduledMessage,
-    ScheduleTaskMemory,
-)
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.contracts.schedule_v1 import ScheduleTaskMemory
+from custom_messages.enums import RequesterType, TaskHistoryImportance, TaskHistoryType
 from custom_tools import file_access
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
@@ -73,135 +63,13 @@ _MEMORY_NOTIFICATION_REASON_MARKERS = (
 logger = logging.getLogger(__name__)
 
 
-@tool
-async def send_message(message_json: str) -> str:
-    """
-    Send a structured message to another agent via the configured transport.
-
-    Use this tool for non-task messages to other agents. Delegate new tasks
-    through the delegate_task action so the runtime tracks their owner and result. The message
-    should be a valid JSON string representing a CommsMessage object with
-    msg_content, msg_meta, and optionally msg_header fields.
-
-    Args:
-        message_json: JSON string representing a CommsMessage object. Must include
-                     msg_content with the actual message payload, and msg_meta with
-                     routing information like to_agent_name or to_named_agent_type.
-
-    Returns:
-        Status message indicating success or failure of the send operation.
-
-    Example:
-        message = {
-            "msg_content": {"message_class": "TaskQuery", "query_type": "request", "parent_task_id": "task_id", "message": "Which account should I use?"},
-            "msg_meta": {"to_agent_name": "TeamLead"}
-        }
-        send_message(json.dumps(message))
-    """
-    agent = get_agent_ref()
-    if agent is None:
-        return "Error: Agent reference not set. Cannot send message."
-
-    try:
-        # Parse the JSON message
-        comms_obj = CommsMessage.model_validate_json(message_json)
-        if (
-            isinstance(comms_obj.msg_content, Task)
-            and comms_obj.msg_content.task_type == MessageMetaType.REQUEST
-        ):
-            logger.warning(
-                "Rejected an untracked task request. event=send_message_task_request_rejected agent_id=%s",
-                agent.id,
-            )
-            return "Error: Task requests must use delegate_task, not send_message."
-        if isinstance(comms_obj.msg_content, GATEWAY_MANAGER_CONTROL_TYPES):
-            logger.warning(
-                "Agent-authored gateway manager control message rejected. "
-                "event=reserved_gateway_manager_message_rejected agent_id=%s content_type=%s",
-                agent.id,
-                type(comms_obj.msg_content).__name__,
-            )
-            return (
-                "Error: Manager control messages are reserved for the authenticated "
-                "gateway and cannot be sent by an agent."
-            )
-        if isinstance(comms_obj.msg_content, SCHEDULED_RUN_CONTEXT_TYPES):
-            logger.warning(
-                "Agent-authored scheduled run context message rejected. "
-                "event=reserved_run_context_message_rejected agent_id=%s content_type=%s",
-                agent.id,
-                type(comms_obj.msg_content).__name__,
-            )
-            return (
-                "Error: Scheduled run context messages are reserved for the agent "
-                "runtimes and cannot be sent by an agent."
-            )
-        if isinstance(
-            comms_obj.msg_content, ScheduledMessage
-        ) and is_system_managed_schedule(comms_obj.msg_content):
-            logger.warning(
-                "Agent-authored system schedule message rejected. "
-                "event=reserved_system_schedule_message_rejected agent_id=%s schedule_id=%s",
-                agent.id,
-                comms_obj.msg_content.schedule_id,
-            )
-            return (
-                "Error: System-managed schedule messages are reserved for trusted "
-                "runtime producers and cannot be sent by an agent."
-            )
-
-        # Sender identity comes from this process, never from model-authored JSON.
-        if comms_obj.msg_meta is None:
-            comms_obj.msg_meta = MessageMeta()
-        if (
-            comms_obj.msg_meta.from_agent_name
-            and comms_obj.msg_meta.from_agent_name != agent.name
-        ):
-            logger.warning(
-                "Ignored a model-authored sender name. event=message_sender_name_overridden "
-                "supplied_sender=%s actual_sender=%s agent_id=%s",
-                comms_obj.msg_meta.from_agent_name,
-                agent.name,
-                agent.id,
-            )
-        comms_obj.msg_meta.from_agent_name = agent.name
-
-        # Construct header using agent's method
-        header = await agent._construct_header(comms_message=comms_obj)
-
-        # Create full envelope
-        envelope = MessageEnvelope(
-            msg_content=comms_obj.msg_content,
-            msg_meta=comms_obj.msg_meta,
-            msg_header=header,
-        )
-
-        await agent.team_comms.send_message(
-            message=envelope, routing_key=header.to_routing_path
-        )
-
-        return f"Message sent successfully to {header.to_routing_path}"
-
-    except json.JSONDecodeError as e:
-        return f"Error: Invalid JSON format - {e}"
-    except Exception as e:
-        return f"Error sending message: {e}"
-
-
 def _active_gateway_context_can_receive_notification(active_context: Any) -> bool:
     delivery_mode = (
         str(getattr(active_context, "delivery_mode", "") or "").strip().lower()
     )
     if delivery_mode != DELIVERY_MODE_INTERACTIVE:
         return False
-    channel_name = (
-        str(getattr(active_context, "channel_name", "") or "").strip().lower()
-    )
-    if not channel_name:
-        return False
-    if channel_name in {"cli", "local"}:
-        return True
-    return bool(str(getattr(active_context, "chat_id", "") or "").strip())
+    return bool(str(getattr(active_context, "delivery_ref", "") or "").strip())
 
 
 def _is_memory_notification(agent: Any, *, reason: str) -> bool:
@@ -240,12 +108,8 @@ def _current_thread_context(config: Any, active_context: Any) -> GatewayContext:
         raise ValueError("target='current_thread' requires an active task with gateway_context.")
     return GatewayContext(
         gateway_instance_name=getattr(active_context, "gateway_instance_name", None) or config.instance_name,
-        session_key=getattr(active_context, "session_key", None) or config.user.default_session_key,
-        channel_name=getattr(active_context, "channel_name", None),
-        user_id=getattr(active_context, "user_id", None),
+        delivery_ref=getattr(active_context, "delivery_ref", None),
         canonical_user_id=getattr(active_context, "canonical_user_id", None) or config.user.canonical_user_id,
-        chat_id=getattr(active_context, "chat_id", None),
-        thread_id=getattr(active_context, "thread_id", None),
         delivery_mode=DELIVERY_MODE_INTERACTIVE,
         scheduled_job_id=getattr(active_context, "scheduled_job_id", None),
         schedule_owner_agent_id=(
@@ -253,25 +117,37 @@ def _current_thread_context(config: Any, active_context: Any) -> GatewayContext:
         ),
         heartbeat_source_id=getattr(active_context, "heartbeat_source_id", None) or config.heartbeat.source_id,
         original_message_id=getattr(active_context, "original_message_id", None),
+        task_context=getattr(active_context, "task_context", None),
+        schedule_run=getattr(active_context, "schedule_run", None),
     )
 
 
 def _default_context(config: Any, active_context: Any, person_id: str | None) -> GatewayContext:
     """The default destination of the person the task works for.
 
-    The configured default target is the configured user's chat, so it serves
-    only their work and work for no person. For anyone else the notice goes
-    through their own task's route (its session, or its schedule's delivery
-    target, as for their memory reviews); with none, it is refused rather than
-    sent to someone else's chat.
+    The configured default target is the configured user's opaque default
+    ``delivery_ref`` (published by the launcher/gateway), so it serves only
+    their work and work for no person and never copies an active interactive
+    thread's ``delivery_ref``. For anyone else the notice goes through their
+    own task's route (its opaque ``delivery_ref`` or its schedule's delivery
+    target, as for their memory reviews); with none, it is refused rather
+    than sent to someone else's chat.
     """
 
-    if not person_id or person_id == config.user.canonical_user_id:
-        return default_notification_gateway_context(config)
     active_person = str(getattr(active_context, "canonical_user_id", "") or "") if active_context is not None else ""
-    routed = active_context is not None and active_person == person_id and (
-        getattr(active_context, "session_key", None) or getattr(active_context, "scheduled_job_id", None)
-    )
+    active_ref = str(getattr(active_context, "delivery_ref", "") or "").strip() if active_context is not None else ""
+    active_schedule = getattr(active_context, "scheduled_job_id", None) if active_context is not None else None
+    if not person_id or person_id == config.user.canonical_user_id:
+        base = default_notification_gateway_context(config)
+        if active_context is not None and (not active_person or active_person == config.user.canonical_user_id):
+            return base.model_copy(
+                update={
+                    "task_context": getattr(active_context, "task_context", None),
+                    "schedule_run": getattr(active_context, "schedule_run", None),
+                }
+            )
+        return base
+    routed = active_context is not None and active_person == person_id and bool(active_ref or active_schedule)
     if not routed:
         logger.warning(
             "A notice for a person other than the configured user has no route to them and was not sent. "
@@ -297,6 +173,38 @@ def _notify_user_gateway_context(
     if normalized_target not in {"default", "preferred", "preferred_profile"}:
         raise ValueError("target must be 'auto', 'default', or 'current_thread'.")
     return _default_context(config, active_context, person_id)
+
+
+def _precheck_attachment_access(agent: Any, raw_attachments: Any) -> List[str]:
+    """Run agent-side ``file_access`` decisions before gateway attachment validation.
+
+    Uses ``extract_attachment_paths`` (shared with ``custom_agents.call_access_checks``)
+    and ``coerce_attachment_items`` so the hook planner, this precheck, and
+    ``validate_user_notification_attachments`` parse inputs identically.
+    Refuses blocked or unauthorized paths before gateway-side spelling or file
+    checks can reveal on-disk names. Location errors outside the workspace fall
+    through to gateway validation so its outside-folder messages stay intact;
+    accepted attachments are still checked again by ``_attachment_access_errors``.
+    """
+
+    paths, coerce_error = extract_attachment_paths(raw_attachments)
+    if coerce_error:
+        return [coerce_error]
+    if not paths:
+        return []
+    checked = file_access.check_readable_paths(
+        [raw_path for _index, raw_path in paths], agent=agent, consume=False
+    )
+    return [
+        f"attachments[{paths[pos][0]}].path cannot be sent: {exc}"
+        for pos, exc in checked
+        if exc.reason_code
+        in {
+            file_access.ACCESS_DENIED,
+            file_access.PATH_SPELLING_MISMATCH,
+            file_access.PATH_SPELLING_UNVERIFIABLE,
+        }
+    ]
 
 
 def _attachment_access_errors(agent: Any, attachments: List[Any]) -> List[str]:
@@ -335,8 +243,7 @@ def notify_user(
 
     Use this when a task came from GitHub, a schedule, automation, or another
     non-chat source but you need to proactively tell the human something before
-    the final task response. Do not use low-level `send_message` for user
-    communication. Prefer `workspace_file_link(path)` (and share its returned
+    the final task response. Prefer `workspace_file_link(path)` (and share its returned
     authenticated download link in text) when the person asks for a link to a
     file in their workspace or when a file is large (audio, video, archives, or
     multi-megabyte documents) instead of sending the whole file as a chat
@@ -355,8 +262,16 @@ def notify_user(
             {"path": "screenshots/site.png",
              "filename": "site.png",
              "content_type": "image/png",
-             "caption": "Screenshot",
-             "kind": "image"}. Only path is required. Relative paths start in
+             "caption": "Screenshot"}. Only path is required. Attachment kind is
+             derived from the file's media type (only PNG, JPEG, GIF, and WebP
+             are kind "image"; non-XML audio/* and video/* are "audio"/"video";
+             other types including SVG and HEIC are "document"). In Web Chat
+             only PNG, JPEG, GIF, and WebP appear inline as images; save charts
+             and screenshots as PNG (or another of those formats), because SVG
+             and other image formats arrive as downloadable files. Leave kind out,
+             or set content_type when the filename suffix is unknown; a kind
+             that disagrees with the resolved content_type is rejected. Relative
+             paths start in
              this task's folder; files must be in the person's folder or the
              shared team/ and agents/ folders. The message stores file
              references, not binary bytes.
@@ -442,19 +357,14 @@ def notify_user(
         )
     except ValueError as exc:
         return {"status": "error", "error": str(exc)}
-    if (
-        gateway_context.channel_name not in {"cli", "local"}
-        and not gateway_context.chat_id
-    ):
+
+    attachment_errors = _precheck_attachment_access(agent, attachments)
+    if attachment_errors:
         return {
             "status": "error",
-            "error": (
-                "Preferred delivery target is missing chat_id. Set "
-                "delivery.default_target.chat_id in instance_config.yaml."
-            ),
-            "channel_name": gateway_context.channel_name,
+            "error": "One or more attachments are invalid.",
+            "attachment_errors": attachment_errors,
         }
-
     validated_attachments, attachment_errors = validate_user_notification_attachments(
         attachments,
         config=config,
@@ -510,10 +420,30 @@ def notify_user(
     )
 
     try:
+        from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+        from custom_agents.protocol1_work import send_agent_outbound
+
         _run_agent_coroutine(
             agent,
-            agent.team_comms.send_message(message=envelope, routing_key=routing_key),
+            send_agent_outbound(agent, message=envelope, routing_key=routing_key),
         )
+    except TopologyEdgeNotAllowedError as exc:
+        logger.warning(
+            "Refused notify_user in delegated work under %s topology (C05). "
+            "event=notify_user_topology_refused agent_id=%s task_id=%s edge=%s topology=%s",
+            exc.topology,
+            getattr(agent, "id", "-"),
+            source_task_id or "-",
+            exc.edge,
+            exc.topology,
+        )
+        return {
+            "status": "error",
+            "error": (
+                "You cannot contact the person directly in delegated work; "
+                "include this update in your task result or report it to your lead."
+            ),
+        }
     except Exception as exc:
         return {
             "status": "error",
@@ -543,7 +473,6 @@ def notify_user(
                     "event": "notify_user_sent",
                     "notification_id": envelope.msg_content.notification_id,
                     "correlation_id": correlation_id,
-                    "channel_name": gateway_context.channel_name,
                     "target": effective_target,
                     "requested_target": requested_target,
                     "notification_class": notification_class,
@@ -560,11 +489,10 @@ def notify_user(
             )
             logger.warning(
                 "Failed to record notify_user task-history breadcrumb: source_task_id=%s "
-                "notification_id=%s correlation_id=%s channel_name=%s.",
+                "notification_id=%s correlation_id=%s.",
                 source_task_id,
                 envelope.msg_content.notification_id,
                 correlation_id,
-                gateway_context.channel_name,
                 exc_info=True,
             )
 
@@ -579,7 +507,6 @@ def notify_user(
         "status": "success",
         "notification_id": envelope.msg_content.notification_id,
         "routing_key": routing_key,
-        "channel_name": gateway_context.channel_name,
         "requested_target": requested_target,
         "effective_target": effective_target,
         "notification_class": notification_class,
@@ -661,7 +588,6 @@ def _record_schedule_notification_if_active(
 PROVIDER = ToolProvider(
     name="communication",
     tools=(
-        send_message,
         notify_user,
     ),
 )

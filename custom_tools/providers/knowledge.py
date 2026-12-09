@@ -17,14 +17,17 @@ from typing import Any, Optional
 
 from strands import tool
 
-from access_control.identity import ISSUER_GATEWAY
+from custom_agents.change_writers import verified_work
+from custom_agents.knowledge_publish_access import may_publish
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.tool_results import failed
+from knowledge_base.milestones import NoticeSender
 from knowledge_base.records import CODE_DISABLED, KnowledgeActor, KnowledgeError, KnowledgePage, SearchHit
-from knowledge_base.service import DraftInput, KnowledgeService, PageView, WriteResult
+from knowledge_base.service import DraftInput, KnowledgeService, PageView, WriteResult, knowledge_service_for
 from knowledge_base.vocabulary import ActorKind
 from runtime_settings.knowledge import knowledge_settings
+from storage.access_repository import AccessRepository
 
 _PENDING_MESSAGE = (
     "Team pages change only after review, because this work is for one person: the knowledge curator "
@@ -41,12 +44,18 @@ def _error(code: str, message: str) -> str:
     return json.dumps(_error_payload(code, message))
 
 
+def _notice_sender(agent: Any) -> Optional[NoticeSender]:
+    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+    if storage is None:
+        return None
+    return lambda notice: AccessRepository(storage).create_notice_if_absent(notice)
+
+
 def knowledge_service(agent: Any) -> KnowledgeService:
     """The knowledge service for an agent's store and settings.
 
-    One builder for the agent tools, the curator's tools, after-action report
-    lessons and the manager's Knowledge page commands, so all of them apply
-    the same settings and the person's memories to the overlap check.
+    The agent tools, the curator's tools and after-action report lessons use it;
+    the team services build theirs with the same ``knowledge_service_for``.
     """
 
     settings = knowledge_settings(getattr(agent, "knowledge_config", None))
@@ -55,17 +64,14 @@ def knowledge_service(agent: Any) -> KnowledgeService:
         raise KnowledgeError(CODE_DISABLED, "The knowledge base is turned off (agent.knowledge.enabled).")
     if repository is None:
         raise KnowledgeError("knowledge_unavailable", "The knowledge base is not available to this agent.")
-    pinned = getattr(agent, "_pinned_memory_repository", None)
-
-    def personal_texts(person_id: str) -> list[str]:
-        if pinned is None:
-            return []
-        return [fact.fact_text for fact in pinned.list_usermem(canonical_user_id=person_id)]
-
-    return KnowledgeService(
+    return knowledge_service_for(
         repository,
         settings=settings,
-        personal_texts=personal_texts,
+        personal_memory=getattr(agent, "_pinned_memory_repository", None),
+        send_notice_once=_notice_sender(agent),
+        # Advance approval (fn:knowledge_publish) is decided per change, only
+        # when an agent working for a person changes a team page.
+        may_publish=may_publish(agent),
         logger=getattr(agent, "_logger", None),
     )
 
@@ -78,26 +84,21 @@ def knowledge_actor(agent: Any) -> KnowledgeActor:
     system work.
     """
 
-    from custom_agents.access_runtime import verified_task_context
-
     task_id, _meta = active_task_context(agent)
-    context = verified_task_context(agent)
-    person_id = str(getattr(context, "person_id", "") or "") if context is not None else ""
-    work_id = str(getattr(context, "context_id", "") or "") if context is not None else ""
-    # A person's request is a context the gateway signed for a person; the
-    # scheduler signs scheduled work (and escalations from system work).
-    is_request = context is not None and context.issuer == ISSUER_GATEWAY and bool(person_id)
+    # The same reading every covered store uses (custom_agents.change_writers).
+    work = verified_work(agent)
     return KnowledgeActor(
         kind=ActorKind.AGENT,
         actor_id=str(getattr(agent, "id", "") or ""),
         team_id=str(getattr(agent, "team_id", "") or ""),
         agent_type=str(getattr(agent, "named_agent_type", "") or ""),
         display_name=str(getattr(agent, "name", "") or ""),
-        work_person_id=person_id,
+        work_person_id=work.person_id,
         task_id=str(task_id or ""),
-        work_id=work_id,
-        request_id=work_id if is_request else "",
-        conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
+        work_id=work.coordination_id,
+        request_id=work.request_id,
+        is_scheduled=work.is_scheduled,
+        conflict_checks=work.conflict_checks,
     )
 
 
@@ -110,7 +111,9 @@ def _run(action: Any) -> str | dict[str, Any]:
     try:
         return json.dumps(action(knowledge_service(agent), knowledge_actor(agent)), default=str)
     except KnowledgeError as error:
-        return failed(error.payload())
+        from custom_agents.record_busy_enrichment import refusal_details
+
+        return failed(refusal_details(agent, error.code, error.payload()))
 
 
 def _by(kind: str, agent_type: str) -> str:
@@ -257,7 +260,10 @@ def knowledge_write(
     its revision as base_revision; send the whole new body. Empty title and body
     keep their current values; omit summary to keep it or send "" to clear it.
     If someone saved first, you get the newer revision
-    to merge. Prefer knowledge_add_note for a small observation.
+    to merge. If someone else changed your personal page while your request ran,
+    you first get a brief of what changed (change_conflict); then save only
+    fields that change left alone, and leave the ones it set to the person
+    (needs_person_decision). Prefer knowledge_add_note for a small observation.
 
     In work for a person, changes to team pages are proposed for review and
     published later. Never include passwords, keys, tokens or identity

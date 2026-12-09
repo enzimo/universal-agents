@@ -1,22 +1,20 @@
-"""Atomic single-use enforcement for one-time grants under durable waits (SQLite and PostgreSQL).
+"""A one-time grant serves the one tool call that used it, also when that call pauses and resumes.
 
-Under durable waits, no tool call is ever re-entered in-process by Strands:
-each call is decided once. One-time grants are consumed atomically via a single
-guarded ``UPDATE access_grants SET uses_remaining = uses_remaining - 1 WHERE
-status = 'active' AND uses_remaining > 0`` so concurrent callers, sibling calls,
-repeated tool-use ids, and post-restart calls can never share a single use.
-
-For ``apply_change`` (``fn:changes``), Call 1 may only submit an Inbox approval
-request and pause on a durable wait, while Call 2 applies the approved change on
-a fresh turn (potentially after a restart). ``AccessDecisionHook`` checks
-``fn:changes`` without consuming on entry so the one-time grant survives the
-approval wait and restarts, and ``apply_change`` atomically consumes the grant
-immediately before claiming the approval and calling ``adapter.apply``.
+A tool that waits for a person inside itself (``apply_change``,
+``set_up_tools``, the access workflow and proposal tools) pauses with a
+Strands interrupt, and Strands runs the call again from its start when it
+resumes, its before-call hooks included. The access hook
+(``custom_agents.access_runtime``) therefore decides the same call twice.
+These tests check that the resumed call keeps the use it took, and that no
+other call passes on that use: not a sibling call in the same model step, not
+a later call, and not the fresh call a task makes after a restart (a paused
+call lives only in its process, so a restart never resumes it).
 
 Real pieces: Cedar, the access store (SQLite; PostgreSQL with
-``LIVE_TEST_POSTGRES_DSN``), ``AccessService``, ``AccessRequests``,
-``AccessDecisionHook``, ``ChangesFirstToolExecutor``, ``DurableWaitStopHook``,
-and ``custom_tools.providers.changes.apply_change``. Only the model is scripted.
+``LIVE_TEST_POSTGRES_DSN``), the access service, the access hook, and Strands
+agents on the locked SDK version with the runtime's tool executor and
+Strands' own interrupt and resume. Only the model is scripted; no provider is
+called.
 """
 
 from __future__ import annotations
@@ -36,86 +34,83 @@ from strands.types.tools import ToolContext
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
-from access_control.changes import ChangeApproval, ChangeProposalV1
 from access_control.decisions import AccessService
-from access_control.entities import AgentPrincipal, PersonPrincipal
-from access_control.requests import AccessReviewChoice
-from custom_agents import access_runtime, change_approvals
+from access_control.entities import PersonPrincipal
+from tests.task_work_support import bind_task
+from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.default_tools import builtin_tool_catalog
-from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor, DurableWaitStopHook
+from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessRequestKind,
-    AccessRequestStatus,
-    AccessRequestV1,
-    GrantKind,
     GrantLifetime,
     GrantV1,
-    OperationResolutionV1,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
     TargetRefV1,
 )
-from custom_tools.providers import changes as changes_provider
-from custom_tools.providers.changes import apply_change as real_apply_change
-from custom_tools.runtime_context import (
-    TOOL_SETUP_RUN_KIND,
-    pending_durable_wait,
-    request_durable_wait,
-    set_agent_ref,
-    task_work,
-)
 from storage.access_repository import AccessRepository, AccessStoreConflict
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
+MEMBER = PersonPrincipal("user-2", TEAM, ("member",))
+RESTRICTED_PERSON = PersonPrincipal("user-3", TEAM, ())
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
 WORKER_TYPE = "WebResearchAgent"
 WORKER_ID = f"agent-{WORKER_TYPE}"
 TOOL_IDS = {
     "set_up_tools": "fn:tool_setup",
     "apply_change": "fn:changes",
-    "list_execution_profiles": "fn:execution_control",
+    "open_execution_ssh_session": "fn:execution_control",
 }
 
 pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
+# What each scripted tool did, in order: "<function>:<toolUseId>:<step>".
 RAN: list[str] = []
 
 
+def _wait_for_a_person(function: str, tool_context: ToolContext) -> str:
+    call = tool_context.tool_use["toolUseId"]
+    RAN.append(f"{function}:{call}:start")
+    answer = tool_context.interrupt(f"wait-{function}", reason={"why": "a person decides"})
+    RAN.append(f"{function}:{call}:{answer}")
+    return f"{function} finished"
+
+
+# Named like the catalog functions, so the access hook decides them as those
+# tools; each pauses inside itself the way the real ones wait for a person.
 @tool(context=True)
 def set_up_tools(tool_context: ToolContext) -> str:
-    """Scripted single-call pausing tool backed by fn:tool_setup."""
-    call = tool_context.tool_use["toolUseId"]
-    RAN.append(f"set_up_tools:{call}")
-    request_durable_wait(
-        kind=TOOL_SETUP_RUN_KIND,
-        wait_id=f"run-{call}",
-        reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": f"run-{call}"},
-        tool_name="set_up_tools",
-        tool_use_id=call,
-    )
-    return json.dumps({"status": "waiting", "run_id": f"run-{call}"})
+    """Wait until the tools a request needs are set up."""
+    return _wait_for_a_person("set_up_tools", tool_context)
 
 
 @tool(context=True)
-def list_execution_profiles(tool_context: ToolContext) -> str:
-    """Scripted non-pausing, non-mutating catalog tool backed by fn:execution_control."""
-    call = tool_context.tool_use["toolUseId"]
-    RAN.append(f"list_execution_profiles:{call}")
-    return json.dumps({"status": "ok", "call": call})
+def apply_change(tool_context: ToolContext) -> str:
+    """Apply a staged change once a person approves it."""
+    return _wait_for_a_person("apply_change", tool_context)
+
+
+@tool(context=True)
+def open_execution_ssh_session(tool_context: ToolContext) -> str:
+    """Open an SSH session (pauses inside itself for hook/resume testing)."""
+    return _wait_for_a_person("open_execution_ssh_session", tool_context)
 
 
 class ScriptedModel(Model):
-    """Asks for the given (tool_name, tool_use_id, input_dict) calls per model step, then answers."""
+    """Asks for the given calls, one list per model step; then answers in text."""
 
-    def __init__(self, steps: list[list[tuple[str, str, dict[str, Any]]]]) -> None:
+    def __init__(self, steps: list[list[tuple[str, str]]]) -> None:
         self.steps = steps
         self.step = 0
 
@@ -133,9 +128,9 @@ class ScriptedModel(Model):
         self.step += 1
         yield {"messageStart": {"role": "assistant"}}
         if self.step <= len(self.steps):
-            for function, call, payload in self.steps[self.step - 1]:
+            for function, call in self.steps[self.step - 1]:
                 yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": call, "name": function}}}}
-                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
                 yield {"contentBlockStop": {}}
             yield {"messageStop": {"stopReason": "tool_use"}}
             return
@@ -146,27 +141,26 @@ class ScriptedModel(Model):
 
 @pytest.fixture
 def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     yield resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
 
 
-def worker(storage: Any) -> SimpleNamespace:
-    """A worker running one task for OWNER, with the task's signed context."""
+def worker(storage: Any, *, person: PersonPrincipal = OWNER, task_id: str = "task-1") -> SimpleNamespace:
+    """A worker running one task for ``person``, with the task's signed context (as in production)."""
 
-    signed = context_signer().issue(team_id=TEAM, person_id=OWNER.person_id, person_roles=OWNER.roles)
+    signed = signed_task_token(person.person_id, team_id=TEAM, roles=person.roles, root_task_id=task_id)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-1")
     task_manager = SimpleNamespace(
         storage_settings=storage,
-        current_task_id="task-1",
-        get_task_info=lambda _task_id: SimpleNamespace(
-            task=SimpleNamespace(task_id="task-1"),
-            meta=meta,
-        ),
+        current_task_id=task_id,
+        get_task_info=lambda _task_id: SimpleNamespace(meta=meta),
         add_task_terminal_callback=lambda _callback: None,
         add_task_release_callback=lambda _callback: None,
     )
+    # The turn's calls work for this task; asyncio.run copies the binding (tests.task_work_support).
+    bind_task(task_id)
     return SimpleNamespace(
         id=WORKER_ID,
         named_agent_type=WORKER_TYPE,
@@ -176,35 +170,32 @@ def worker(storage: Any) -> SimpleNamespace:
         authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
         instance_root=None,
-        work_id=signed.context.context_id,
+        work_id=signed.bound_to.request_id,
     )
 
 
-def strands_agent(
-    ua_agent: SimpleNamespace,
-    steps: list[list[tuple[str, str, dict[str, Any]]]],
-    *,
-    tools: list[Any] | None = None,
-) -> Agent:
-    catalog = builtin_tool_catalog()
+def strands_agent(ua_agent: SimpleNamespace, steps: list[list[tuple[str, str]]]) -> Agent:
     return Agent(
         model=ScriptedModel(steps),
-        tools=tools if tools is not None else [set_up_tools, real_apply_change, list_execution_profiles],
+        tools=[set_up_tools, apply_change, open_execution_ssh_session],
         callback_handler=None,
-        hooks=[AccessDecisionHook(ua_agent), DurableWaitStopHook()],
-        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
+        hooks=[AccessDecisionHook(ua_agent)],
+        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
     )
 
 
-def give_one_use(
+def give_grant(
     storage: Any,
-    ua_agent: SimpleNamespace,
-    function: str,
     *,
-    tool_id: str | None = None,
+    subject: SubjectRefV1,
+    tool_id: str,
     level: AccessLevel = AccessLevel.WRITE,
+    lifetime: GrantLifetime = GrantLifetime.ONE_TIME,
+    task_id: str | None = None,
+    uses: int | None = 1,
+    for_person_id: str | None = None,
 ) -> GrantV1:
-    """The person gives the worker's task one use of the tool behind ``function`` (or ``tool_id``)."""
+    """Create a grant on ``tool_id`` as OWNER through AccessService."""
 
     service = AccessService(
         store=AccessRepository(storage), catalog=load_catalog(None), cedar=CedarAccessClient(binary=str(BINARY)), team_id=TEAM
@@ -215,19 +206,42 @@ def give_one_use(
             GrantV1(
                 grant_id="new",
                 team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id or TOOL_IDS[function]),
+                subject=subject,
+                target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
                 level=level,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=ua_agent.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
+                lifetime=lifetime,
+                task_id=task_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
+                for_person_id=for_person_id,
                 granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
                 created_at_utc=datetime.now(timezone.utc),
             ),
         )
     finally:
         service.cedar.close()
+
+
+def give_one_use_tool(
+    storage: Any, ua_agent: SimpleNamespace, tool_id: str, *, level: AccessLevel = AccessLevel.WRITE
+) -> GrantV1:
+    """The person gives the worker's task one use of ``tool_id``."""
+
+    return give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        level=level,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=OWNER.person_id,
+    )
+
+
+def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> GrantV1:
+    """The person gives the worker's task one use of the tool behind ``function``."""
+
+    return give_one_use_tool(storage, ua_agent, TOOL_IDS[function])
 
 
 def step_results(agent: Agent) -> list[dict[str, Mapping[str, Any]]]:
@@ -256,323 +270,218 @@ def refused(result: Mapping[str, Any]) -> bool:
         return False
 
 
-class _RecordingChangeAdapter:
-    """Minimal ChangeAdapter recording apply calls for C07 / A1 / A7 tests."""
-
-    def __init__(
-        self,
-        change_id: str,
-        *,
-        plan_digest: str = "sha256:plan-v1",
-        kind: str = "runtime_settings",
-    ) -> None:
-        self.change_id = change_id
-        self.plan_digest = plan_digest
-        self.kind = kind
-        self.applied: list[ChangeApproval] = []
-
-    def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
-        assert change_id == self.change_id
-        return ChangeProposalV1(
-            kind=self.kind,
-            change_id=self.change_id,
-            plan_digest=self.plan_digest,
-            title=f"Apply {self.kind}",
-            summary=f"Apply staged {self.kind} plan.",
-            effect=(f"Apply {self.kind}",),
-            agreement_required=True,
-        )
-
-    def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
-        assert change_id == self.change_id
-        self.applied.append(approval)
-        return {"status": "applied", "change_id": change_id}
+def resume(agent: Agent, paused: Any, answer: str = "approved") -> Any:
+    [interrupt] = paused.interrupts
+    return asyncio.run(agent.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": answer}}]))
 
 
-# -- single-use enforcement for single-call pausing tools ------------------------------------------
-
-
-def test_sibling_non_pausing_calls_in_same_step_cannot_share_one_time_grant(storage) -> None:
-    """Three sibling non-pausing calls in one step: exactly one succeeds, two are access-refused, one use taken."""
-
+@pytest.mark.parametrize(
+    ("function", "later_call"),
+    [
+        ("set_up_tools", "call-2"),
+        ("open_execution_ssh_session", "call-2"),
+        # Some model servers repeat their tool use ids in later steps.
+        ("set_up_tools", "call-1"),
+    ],
+)
+def test_a_paused_call_resumes_under_its_one_time_grant_and_a_later_call_is_refused(
+    storage, function: str, later_call: str
+) -> None:
     RAN.clear()
     ua_agent = worker(storage)
-    grant = give_one_use(storage, ua_agent, "list_execution_profiles")
-    agent = strands_agent(
-        ua_agent,
-        [
-            [
-                ("list_execution_profiles", "call-a", {}),
-                ("list_execution_profiles", "call-b", {}),
-                ("list_execution_profiles", "call-c", {}),
-            ]
-        ],
-    )
+    grant = give_one_use(storage, ua_agent, function)
+    agent = strands_agent(ua_agent, [[(function, "call-1")], [(function, later_call)]])
 
-    with task_work("task-1"):
-        asyncio.run(agent.invoke_async("List execution profiles three times in one step."))
+    paused = asyncio.run(agent.invoke_async("go"))
 
-    [first_step] = step_results(agent)
-    successes = [cid for cid, res in first_step.items() if res["status"] == "success"]
-    refusals = [cid for cid, res in first_step.items() if refused(res)]
-    assert len(successes) == 1, first_step
-    assert len(refusals) == 2, first_step
-    assert len(RAN) == 1 and RAN[0] == f"list_execution_profiles:{successes[0]}"
+    assert paused.stop_reason == "interrupt"
+    assert RAN == [f"{function}:call-1:start"]
     assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
+
+    resume(agent, paused)
+
+    # Strands runs the paused call again from its start, and it finishes under the use it took.
+    assert RAN == [f"{function}:call-1:start", f"{function}:call-1:start", f"{function}:call-1:approved"]
+    first_step, later_step = step_results(agent)
+    assert first_step["call-1"]["status"] == "success", first_step["call-1"]
+    # The model's next step calls the tool again: a different call, so the used grant does not cover it.
+    assert refused(later_step[later_call]), later_step[later_call]
     assert uses_taken(storage, grant) == 1
 
 
-def test_after_restart_fresh_turn_cannot_reuse_spent_one_time_grant(storage) -> None:
+def test_a_sibling_call_in_the_same_step_cannot_pass_on_the_use(storage) -> None:
     RAN.clear()
     ua_agent = worker(storage)
     grant = give_one_use(storage, ua_agent, "set_up_tools")
-    agent1 = strands_agent(ua_agent, [[("set_up_tools", "call-1", {})]])
-    with task_work("task-1"):
-        asyncio.run(agent1.invoke_async("go"))
-        assert pending_durable_wait() is not None
+    # set_up_tools changes no record, so Strands decides and runs both calls side by side.
+    agent = strands_agent(
+        ua_agent, [[("set_up_tools", "call-a"), ("set_up_tools", "call-b")], [("set_up_tools", "call-c")]]
+    )
 
-    # Simulate process restart: clear cached runtime access service and build a fresh Strands agent.
+    paused = asyncio.run(agent.invoke_async("go"))
+
+    assert paused.stop_reason == "interrupt"
+    [started] = [entry.split(":")[1] for entry in RAN]
+    sibling = ({"call-a", "call-b"} - {started}).pop()
+
+    resume(agent, paused)
+
+    assert RAN == [f"set_up_tools:{started}:start", f"set_up_tools:{started}:start", f"set_up_tools:{started}:approved"]
+    first_step, later_step = step_results(agent)
+    assert first_step[started]["status"] == "success", first_step[started]
+    assert refused(first_step[sibling]), first_step[sibling]
+    assert refused(later_step["call-c"]), later_step["call-c"]
+    assert uses_taken(storage, grant) == 1
+
+
+def test_after_a_restart_the_tasks_fresh_call_cannot_use_what_the_paused_call_took(storage) -> None:
+    """A paused call lives only in its process (no Strands session is stored), so a restart never resumes it.
+
+    The task then continues with a fresh model turn (``custom_agents.task_steering_runtime``), whose call
+    is another call, even when the model server repeats the tool use id.
+    """
+
+    RAN.clear()
+    ua_agent = worker(storage)
+    grant = give_one_use(storage, ua_agent, "set_up_tools")
+    paused = asyncio.run(strands_agent(ua_agent, [[("set_up_tools", "call-1")]]).invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+
+    # The process stops: its paused Strands agent and its access service are gone.
     access_runtime._runtime_access.cache_clear()
-    fresh = strands_agent(ua_agent, [[("set_up_tools", "call-1", {})]])
-    with task_work("task-1"):
-        asyncio.run(fresh.invoke_async("Continue the task."))
-        assert pending_durable_wait() is None
+    fresh = strands_agent(ua_agent, [[("set_up_tools", "call-1")]])
+    asyncio.run(fresh.invoke_async("Continue the task."))
 
     [[result]] = [list(step.values()) for step in step_results(fresh)]
     assert refused(result), result
-    assert RAN == ["set_up_tools:call-1"]
+    assert RAN == ["set_up_tools:call-1:start"]
     assert uses_taken(storage, grant) == 1
 
 
-# -- apply_change preserves one-time fn:changes grant across Inbox approval wait and restarts ------
-
-
-def test_apply_change_preserves_one_time_grant_across_approval_wait_and_restart_then_consumes_once(
-    storage, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("function", "person"),
+    [
+        pytest.param("open_execution_ssh_session", MEMBER, id="member-execution-control"),
+        pytest.param("set_up_tools", RESTRICTED_PERSON, id="tool-setup-person-one-time"),
+    ],
+)
+def test_person_one_time_grant_through_hook_spends_once_resumes_and_refuses_second(
+    storage, function: str, person: PersonPrincipal
 ) -> None:
-    ua_agent = worker(storage)
-    grant = give_one_use(storage, ua_agent, "apply_change")
-    adapter = _RecordingChangeAdapter("chg-once-1")
-    monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
+    """A1/A2: Through the real hook and executor, a person one-time grant is spent once, kept on resume, and refused next."""
 
-    # Turn 1: apply_change submits an Inbox request and pauses on a durable wait.
-    # The one-time fn:changes grant is checked without being consumed.
-    agent1 = strands_agent(
-        ua_agent,
-        [[("apply_change", "call-1", {"change_id": "chg-once-1", "reason": "Apply update"})]],
+    RAN.clear()
+    ua_agent = worker(storage, person=person)
+    tool_id = TOOL_IDS[function]
+    give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.TASK,
+        task_id=ua_agent.work_id,
+        uses=None,
+        for_person_id=person.person_id,
     )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent1.invoke_async("Apply chg-once-1."))
-            wait_req = pending_durable_wait()
-    finally:
-        set_agent_ref(None)
-
-    assert wait_req is not None and wait_req.kind == "access_request"
-    assert adapter.applied == []
-    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 1
-    assert uses_taken(storage, grant) == 0
-
-    # Owner approves in the Inbox, then the agent process restarts before Turn 2.
-    access_runtime.runtime_requests(ua_agent).decide(
-        wait_req.wait_id, OWNER, AccessReviewChoice.APPROVE, note="Looks good."
+    person_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=person.person_id),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
     )
-    access_runtime._runtime_access.cache_clear()
+    agent = strands_agent(ua_agent, [[(function, "call-1")], [(function, "call-2")]])
 
-    # Turn 2 (after restart): fresh Strands agent calls apply_change -> consumes the one-time grant
-    # atomically right before adapter.apply and succeeds once.
-    agent2 = strands_agent(
-        ua_agent,
-        [[("apply_change", "call-2", {"change_id": "chg-once-1", "reason": "Apply approved update"})]],
-    )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent2.invoke_async("Approval granted; apply chg-once-1."))
-            assert pending_durable_wait() is None
-    finally:
-        set_agent_ref(None)
+    paused = asyncio.run(agent.invoke_async("go"))
 
-    assert len(adapter.applied) == 1
-    assert adapter.applied[0].request_id == wait_req.wait_id
-    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
-    assert uses_taken(storage, grant) == 1
+    assert paused.stop_reason == "interrupt"
+    assert RAN == [f"{function}:call-1:start"]
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 0
 
-    # Turn 3: a subsequent apply_change call is refused because the one-time grant is spent.
-    agent3 = strands_agent(
-        ua_agent,
-        [[("apply_change", "call-3", {"change_id": "chg-once-1", "reason": "Try again"})]],
-    )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent3.invoke_async("Try applying again."))
-    finally:
-        set_agent_ref(None)
+    resume(agent, paused)
 
-    [[result3]] = [list(step.values()) for step in step_results(agent3)]
-    assert refused(result3), result3
-    assert len(adapter.applied) == 1
-    assert uses_taken(storage, grant) == 1
-
-
-def test_apply_change_immediate_held_access_consumes_one_time_grant_once(
-    storage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F13 / A1: real submit_change held_access consumes one-time fn:changes and target grant once together."""
-
-    ua_agent = worker(storage)
-    changes_grant = give_one_use(storage, ua_agent, "apply_change")
-    skill_grant = give_one_use(storage, ua_agent, "apply_change", tool_id="fn:team_skills", level=AccessLevel.FULL)
-    adapter = _RecordingChangeAdapter("chg-held-1", kind="team_skill_install")
-    monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
-
-    agent = strands_agent(
-        ua_agent,
-        [
-            [("apply_change", "call-1", {"change_id": "chg-held-1", "reason": "Immediate apply"})],
-            [("apply_change", "call-2", {"change_id": "chg-held-1", "reason": "Second apply"})],
-        ],
-    )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent.invoke_async("Apply chg-held-1 twice."))
-    finally:
-        set_agent_ref(None)
-
-    first_step, second_step = step_results(agent)
+    assert RAN == [f"{function}:call-1:start", f"{function}:call-1:start", f"{function}:call-1:approved"]
+    first_step, later_step = step_results(agent)
     assert first_step["call-1"]["status"] == "success", first_step["call-1"]
-    assert refused(second_step["call-2"]), second_step["call-2"]
-    assert len(adapter.applied) == 1
-    assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 0
-    assert AccessRepository(storage).get(skill_grant.grant_id).uses_remaining == 0
-    assert uses_taken(storage, changes_grant) == 1
-    assert uses_taken(storage, skill_grant) == 1
+    assert refused(later_step["call-2"]), later_step["call-2"]
+    assert uses_taken(storage, person_grant) == 1
 
 
-def _spend_operation_from_second_service(
-    storage: Any, ua_agent: SimpleNamespace, resolution: OperationResolutionV1
-) -> None:
-    """Spend one operation's one-time grant from a separate AccessService instance."""
+def test_person_one_time_grant_through_hook_refused_spends_nothing_and_lasting_dominates(storage) -> None:
+    """A1: Through the real hook and executor, refusal on either side spends nothing and a lasting person grant dominates."""
 
-    service = AccessService(
-        store=AccessRepository(storage),
-        catalog=load_catalog(None),
-        cedar=CedarAccessClient(binary=str(BINARY)),
-        team_id=TEAM,
+    RAN.clear()
+    ua_agent = worker(storage, person=MEMBER)
+    tool_id = TOOL_IDS["open_execution_ssh_session"]
+    worker_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}")
+    member_subject = SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id)
+
+    # 1. Agent lacks access, person holds one-time -> refused, person one-time stays unspent.
+    person_once = give_grant(
+        storage,
+        subject=member_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
     )
-    try:
-        decision = service.decide(
-            agent=access_runtime.agent_principal(ua_agent),
-            person=OWNER,
-            resolution=resolution,
-            task_id=ua_agent.work_id,
-            consume=True,
-            hand_on_for_task=True,
-        )
-        assert decision.allowed, decision
-    finally:
-        service.cedar.close()
+    agent_denied = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-agent-denied")]])
+    asyncio.run(agent_denied.invoke_async("go"))
+    assert refused(step_results(agent_denied)[0]["call-agent-denied"])
+    assert AccessRepository(storage).get(person_once.grant_id).uses_remaining == 1
+    assert uses_taken(storage, person_once) == 0
 
-
-def _spend_changes_grant_from_second_service(storage: Any, ua_agent: SimpleNamespace) -> None:
-    """Spend the worker's one-time fn:changes grant from a separate AccessService instance."""
-
-    _spend_operation_from_second_service(storage, ua_agent, load_catalog(None).resolve_function("apply_change", {}))
-
-
-def test_apply_change_held_access_refuses_without_inbox_fallback_when_target_is_blocked(
-    storage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F5: a block added on the change target between holds() and apply must refuse, never open an Inbox review."""
-
-    ua_agent = worker(storage)
-    changes_grant = give_one_use(storage, ua_agent, "apply_change")
-    give_one_use(storage, ua_agent, "apply_change", tool_id="fn:team_skills", level=AccessLevel.FULL)
-    adapter = _RecordingChangeAdapter("chg-held-block-1", kind="team_skill_install")
-    monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
-
-    real_consume = changes_provider._consume_held_change_access
-
-    def block_before_consume(agent: Any, proposal: ChangeProposalV1) -> Any:
-        svc = access_runtime.runtime_access(agent).service
-        assert svc is not None
-        svc.grant_by_person(
-            OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{ua_agent.named_agent_type}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
-                level=AccessLevel.FULL,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=svc.clock(),
-            ),
-        )
-        return real_consume(agent, proposal)
-
-    monkeypatch.setattr(changes_provider, "_consume_held_change_access", block_before_consume)
-
-    agent = strands_agent(
-        ua_agent,
-        [[("apply_change", "call-1", {"change_id": "chg-held-block-1", "reason": "Blocked apply"})]],
+    # 2. Person lacks access, agent holds one-time -> refused, agent one-time stays unspent.
+    AccessRepository(storage).revoke(
+        person_once.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
     )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent.invoke_async("Apply chg-held-block-1."))
-            wait_req = pending_durable_wait()
-    finally:
-        set_agent_ref(None)
-
-    [[result]] = [list(step.values()) for step in step_results(agent)]
-    assert result["status"] == "error", result
-    body = json.loads(result["content"][0]["text"])
-    assert body["status"] == "access_denied", body
-    assert wait_req is None
-    assert adapter.applied == []
-    assert AccessRepository(storage).get(changes_grant.grant_id).uses_remaining == 1
-
-
-def test_apply_approved_refuses_mismatched_plan_digest_without_consuming_grant(
-    storage, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Direct guard test: _apply_approved refuses a plan whose digest changed after approval without spending the grant."""
-
-    ua_agent = worker(storage)
-    grant = give_one_use(storage, ua_agent, "apply_change")
-    adapter = _RecordingChangeAdapter("chg-digest-1")
-    monkeypatch.setattr(change_approvals, "change_adapter", lambda cid: adapter)
-
-    agent1 = strands_agent(
-        ua_agent,
-        [[("apply_change", "call-1", {"change_id": "chg-digest-1", "reason": "Apply change"})]],
+    agent_once = give_grant(
+        storage,
+        subject=worker_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=MEMBER.person_id,
     )
-    set_agent_ref(ua_agent)
-    try:
-        with task_work("task-1"):
-            asyncio.run(agent1.invoke_async("Apply chg-digest-1."))
-            wait_req = pending_durable_wait()
-    finally:
-        set_agent_ref(None)
-    assert wait_req is not None
+    person_denied = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-person-denied")]])
+    asyncio.run(person_denied.invoke_async("go"))
+    assert refused(step_results(person_denied)[0]["call-person-denied"])
+    assert AccessRepository(storage).get(agent_once.grant_id).uses_remaining == 1
+    assert uses_taken(storage, agent_once) == 0
 
-    requests = access_runtime.runtime_requests(ua_agent)
-    approved = requests.decide(wait_req.wait_id, OWNER, AccessReviewChoice.APPROVE, note="Exact plan only.")
-    tampered = adapter.describe(ua_agent, "chg-digest-1").model_copy(
-        update={"plan_digest": "sha256:tampered"}
+    # 3. Lasting person-side (TEAM) grant dominates: person one-time grant stays unspent while call succeeds.
+    person_once_2 = give_grant(
+        storage,
+        subject=member_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
     )
-    outcome = changes_provider._apply_approved(ua_agent, adapter, requests, approved, tampered)
-    assert isinstance(outcome, dict)
-    assert outcome["status"] == "refused"
-    assert "changed after it was approved" in outcome["reason"]
-    assert outcome["note"] == "Exact plan only."
-    assert adapter.applied == []
-    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 1
-    assert uses_taken(storage, grant) == 0
+    give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.UNTIL_REVOKED,
+        uses=None,
+    )
+    give_grant(
+        storage,
+        subject=worker_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.TASK,
+        task_id=ua_agent.work_id,
+        uses=None,
+        for_person_id=MEMBER.person_id,
+    )
+    allowed_agent = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-lasting")]])
+    paused = asyncio.run(allowed_agent.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    resume(allowed_agent, paused)
+    assert step_results(allowed_agent)[0]["call-lasting"]["status"] == "success"
+    assert AccessRepository(storage).get(person_once_2.grant_id).uses_remaining == 1
+    assert uses_taken(storage, person_once_2) == 0
 
 
 # -- the store and the access service, on SQLite and PostgreSQL ------------------------------------
@@ -594,69 +503,484 @@ def store_settings(request: pytest.FixtureRequest, tmp_path: Path):
         yield settings
 
 
-def decide_once(service: AccessService, work_id: str, *, consume: bool = True):
+def decide_with(service: AccessService, operation_id: str | None, work_id: str):
+    from access_control.entities import AgentPrincipal
+
     return service.decide(
         agent=AgentPrincipal(WORKER_ID, WORKER_TYPE, "worker", TEAM, work_id=work_id),
         person=OWNER,
         resolution=service.catalog.resolve_function("apply_change", {}),
         task_id=work_id,
-        consume=consume,
+        operation_id=operation_id,
     )
 
 
-def _granted_change_request(request_id: str) -> AccessRequestV1:
-    return AccessRequestV1(
-        request_id=request_id,
-        team_id=TEAM,
-        kind=AccessRequestKind.CHANGE,
-        change=ChangeProposalV1(
-            change_id=f"chg_{request_id}",
-            kind="team_skill_install",
-            title="Install team skill",
-            summary="Install a skill",
-            plan_digest="sha256:plan",
-            effect=("Installs skill",),
-        ),
-        requester_agent_id=WORKER_ID,
-        requester_agent_type=WORKER_TYPE,
-        person_id=OWNER.person_id,
-        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:team_skills"),
-        level=AccessLevel.WRITE,
-        reason="Install skill",
-        status=AccessRequestStatus.GRANTED,
-        created_at_utc=NOW,
-    )
-
-
-def test_consume_all_rolls_back_when_any_grant_is_spent_revoked_or_missing(store_settings: Any) -> None:
+def test_a_use_belongs_to_the_call_that_took_it_also_after_the_store_is_opened_again(store_settings) -> None:
     ua_agent = worker(store_settings)
-    g_fresh = give_one_use(store_settings, ua_agent, "apply_change")
-    g_spent = give_one_use(store_settings, ua_agent, "set_up_tools")
-    g_revoked = give_one_use(store_settings, ua_agent, "list_execution_profiles")
+    grant = give_one_use(store_settings, ua_agent, "apply_change")
+    cedar = CedarAccessClient(binary=str(BINARY))
+    try:
+        service = AccessService(store=AccessRepository(store_settings), catalog=load_catalog(None), cedar=cedar, team_id=TEAM)
+
+        first = decide_with(service, "tool_call:one", ua_agent.work_id)
+        again = decide_with(service, "tool_call:one", ua_agent.work_id)
+
+        assert first.allowed and first.consumed_grant_ids == (grant.grant_id,)
+        assert again.allowed and again.consumed_grant_ids == (grant.grant_id,)
+        assert not decide_with(service, "tool_call:two", ua_agent.work_id).allowed
+        assert not decide_with(service, None, ua_agent.work_id).allowed
+        # The record is in the store, not in the process that took the use.
+        reopened = AccessService(store=AccessRepository(store_settings), catalog=load_catalog(None), cedar=cedar, team_id=TEAM)
+        assert decide_with(reopened, "tool_call:one", ua_agent.work_id).allowed
+        assert not decide_with(reopened, "tool_call:three", ua_agent.work_id).allowed
+        # Only one use was ever taken, and the log names the call that took it.
+        consumed = [e for e in reopened.store.events(TEAM, grant_id=grant.grant_id) if e.kind == "grant_consumed"]
+        assert [event.detail for event in consumed] == [{"operation_id": "tool_call:one"}]
+        assert reopened.store.get(grant.grant_id).uses_remaining == 0
+        # Revoking the grant while the call waits stops it when it resumes.
+        reopened.store.revoke(grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+        assert not decide_with(reopened, "tool_call:one", ua_agent.work_id).allowed
+    finally:
+        cedar.close()
+
+
+def test_consume_all_atomicity_held_uses_and_concurrent_race(store_settings) -> None:
+    """consume_all is all-or-nothing across grants, keeps held uses, and serializes concurrent races."""
+
+    import threading
+
+    ua_agent = worker(store_settings)
     repo = AccessRepository(store_settings)
 
-    repo.consume_all((g_spent.grant_id,), at=NOW)
-    repo.revoke(g_revoked.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+    # 1. Deterministic atomicity: second grant already spent -> first grant untouched, conflict names second.
+    g1 = give_one_use_tool(store_settings, ua_agent, "code:shell", level=AccessLevel.FULL)
+    g2 = give_one_use_tool(store_settings, ua_agent, "code:unconfined", level=AccessLevel.FULL)
+    assert repo.consume(g2.grant_id, at=NOW, operation_id="tool_call:other") is True
     version_before = repo.version(TEAM)
-
-    for bad_id in (g_spent.grant_id, g_revoked.grant_id, "missing_grant_id"):
-        with pytest.raises(AccessStoreConflict):
-            repo.consume_all((g_fresh.grant_id, bad_id), at=NOW)
-        stored_fresh = repo.get(g_fresh.grant_id)
-        assert stored_fresh is not None and stored_fresh.uses_remaining == 1
-        assert uses_taken(store_settings, g_fresh) == 0
-        assert repo.version(TEAM) == version_before
-
-    # Even inside an outer joined write that catches the conflict and commits,
-    # validation runs before any UPDATE so the first grant keeps its use.
-    with repo._connect() as conn:
-        conn.begin_write()
-        with repo._joining(conn):
-            with pytest.raises(AccessStoreConflict):
-                repo.consume_all((g_fresh.grant_id, g_spent.grant_id), at=NOW)
-        conn.commit()
-    stored_fresh = repo.get(g_fresh.grant_id)
-    assert stored_fresh is not None and stored_fresh.uses_remaining == 1
-    assert uses_taken(store_settings, g_fresh) == 0
+    with pytest.raises(AccessStoreConflict) as exc_info:
+        repo.consume_all((g1.grant_id, g2.grant_id), at=NOW, operation_id="tool_call:atomic")
+    assert exc_info.value.grant_id == g2.grant_id
+    assert repo.get(g1.grant_id).uses_remaining == 1
+    assert repo.held_grant_ids("tool_call:atomic") == frozenset()
     assert repo.version(TEAM) == version_before
+    assert uses_taken(store_settings, g1) == 0
+
+    # 2. Mixed held + unspent in one consume_all, then idempotent replay, then revoked held grant aborts batch.
+    g3 = give_one_use_tool(store_settings, ua_agent, "fn:knowledge", level=AccessLevel.WRITE)
+    assert repo.consume_all((g1.grant_id,), at=NOW, operation_id="tool_call:mix") == ((g1.grant_id,), ())
+    assert repo.consume_all((g1.grant_id, g3.grant_id), at=NOW, operation_id="tool_call:mix") == (
+        (g3.grant_id,),
+        (g1.grant_id,),
+    )
+    assert repo.consume_all((g1.grant_id, g3.grant_id), at=NOW, operation_id="tool_call:mix") == (
+        (),
+        (g1.grant_id, g3.grant_id),
+    )
+    assert repo.held_grant_ids("tool_call:mix") == frozenset({g1.grant_id, g3.grant_id})
+    assert uses_taken(store_settings, g1) == 1
+    assert uses_taken(store_settings, g3) == 1
+
+    g4 = give_one_use_tool(store_settings, ua_agent, "fn:files", level=AccessLevel.WRITE)
+    repo.revoke(g1.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+    with pytest.raises(AccessStoreConflict) as revoked_exc:
+        repo.consume_all((g1.grant_id, g4.grant_id), at=NOW, operation_id="tool_call:mix")
+    assert revoked_exc.value.grant_id == g1.grant_id
+    assert repo.get(g4.grant_id).uses_remaining == 1
+    assert uses_taken(store_settings, g4) == 0
+
+    # 3. Concurrent race: op_a wants (g_a, g_shared) while op_b wants (g_shared,).
+    g_a = give_one_use_tool(store_settings, ua_agent, "code:python", level=AccessLevel.FULL)
+    g_shared = give_one_use_tool(store_settings, ua_agent, "fn:schedules", level=AccessLevel.WRITE)
+    barrier = threading.Barrier(2)
+    outcomes: dict[str, Any] = {}
+
+    def run(name: str, ids: tuple[str, ...]) -> None:
+        writer = AccessRepository(store_settings)
+        barrier.wait(10)
+        try:
+            outcomes[name] = writer.consume_all(ids, at=NOW, operation_id=f"tool_call:{name}")
+        except AccessStoreConflict as exc:
+            outcomes[name] = exc
+
+    threads = [
+        threading.Thread(target=run, args=("a", (g_a.grant_id, g_shared.grant_id))),
+        threading.Thread(target=run, args=("b", (g_shared.grant_id,))),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    if isinstance(outcomes["b"], AccessStoreConflict):
+        # Thread A won both g_a and g_shared; Thread B lost on g_shared.
+        assert outcomes["a"] == ((g_a.grant_id, g_shared.grant_id), ())
+        assert outcomes["b"].grant_id == g_shared.grant_id
+        assert repo.get(g_a.grant_id).uses_remaining == 0
+        assert repo.get(g_shared.grant_id).uses_remaining == 0
+        assert repo.held_grant_ids("tool_call:a") == frozenset({g_a.grant_id, g_shared.grant_id})
+        assert repo.held_grant_ids("tool_call:b") == frozenset()
+    else:
+        # Thread B won g_shared; Thread A lost on g_shared and left g_a untouched.
+        assert outcomes["b"] == ((g_shared.grant_id,), ())
+        assert isinstance(outcomes["a"], AccessStoreConflict)
+        assert outcomes["a"].grant_id == g_shared.grant_id
+        assert repo.get(g_a.grant_id).uses_remaining == 1
+        assert repo.get(g_shared.grant_id).uses_remaining == 0
+        assert repo.held_grant_ids("tool_call:a") == frozenset()
+        assert repo.held_grant_ids("tool_call:b") == frozenset({g_shared.grant_id})
+
+
+def test_person_and_agent_one_time_grants_consume_atomically_across_stores(store_settings) -> None:
+    """A1/A2: Both SQLite and PostgreSQL atomically consume agent + person one-time grants and keep them on operation_id."""
+
+    from access_control.entities import AgentPrincipal
+
+    ua_agent = worker(store_settings, person=MEMBER)
+    tool_id = "fn:execution_control"
+    agent_grant = give_grant(
+        store_settings,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=MEMBER.person_id,
+    )
+    person_grant = give_grant(
+        store_settings,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+    cedar = CedarAccessClient(binary=str(BINARY))
+    try:
+        service = AccessService(
+            store=AccessRepository(store_settings), catalog=load_catalog(None), cedar=cedar, team_id=TEAM
+        )
+        principal = AgentPrincipal(WORKER_ID, WORKER_TYPE, "worker", TEAM, work_id=ua_agent.work_id)
+        resolution = service.catalog.resolve_function("open_execution_ssh_session", {})
+
+        first = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-1"
+        )
+        replay = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-1"
+        )
+        second = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-2"
+        )
+
+        assert first.allowed and set(first.consumed_grant_ids) == {agent_grant.grant_id, person_grant.grant_id}
+        assert replay.allowed and set(replay.consumed_grant_ids) == {agent_grant.grant_id, person_grant.grant_id}
+        assert not second.allowed and not second.consumed_grant_ids
+        assert uses_taken(store_settings, agent_grant) == 1
+        assert uses_taken(store_settings, person_grant) == 1
+        assert AccessRepository(store_settings).get(agent_grant.grant_id).uses_remaining == 0
+        assert AccessRepository(store_settings).get(person_grant.grant_id).uses_remaining == 0
+    finally:
+        cedar.close()
+
+
+def test_apply_change_defers_one_time_grant_across_wait_restart_and_stale_plan(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #257 / C08a: apply_change defers fn:changes consumption in the hook, survives Inbox wait/restart,
+    keeps fn:changes unspent on stale-plan mismatch (_consume_stale_approval), and spends atomically on apply."""
+
+    from access_control.changes import ChangeApproval
+    from custom_messages.contracts.access_v2 import (
+        AccessReviewChoice,
+        ChangeProposalV1,
+    )
+    from custom_tools.providers import changes as changes_provider
+    from custom_tools.runtime_context import set_agent_ref
+
+    ua_agent = worker(storage, person=RESTRICTED_PERSON)
+    agent_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id="fn:changes",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=RESTRICTED_PERSON.person_id,
+    )
+    person_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=RESTRICTED_PERSON.person_id),
+        tool_id="fn:changes",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+
+    # 1. Pre-tool hook checks apply_change with consume=False (DEFERRED_CONSUME_FUNCTIONS).
+    assert "apply_change" in access_runtime.DEFERRED_CONSUME_FUNCTIONS
+    RAN.clear()
+    hook_agent = strands_agent(ua_agent, [[("apply_change", "call-defer-1")]])
+    paused = asyncio.run(hook_agent.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+    # Even after a simulated restart clearing caches, both grants remain unspent.
+    access_runtime._runtime_access.cache_clear()
+    assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+    # 2. Wire a fake ChangeAdapter to test real changes._decide_and_apply.
+    applied_calls: list[tuple[str, ChangeApproval]] = []
+    plan_state = {"digest": "digest-v1"}
+
+    class _FakeAdapter:
+        def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
+            return ChangeProposalV1(
+                change_id=change_id,
+                kind="runtime_settings",
+                title="Update setting",
+                summary="Update setting from a to b.",
+                plan_digest=plan_state["digest"],
+                effect=("setting: a -> b",),
+                owner_person_id=RESTRICTED_PERSON.person_id,
+            )
+
+        def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
+            applied_calls.append((change_id, approval))
+            return {"ok": True, "change_id": change_id}
+
+    monkeypatch.setattr("custom_agents.change_approvals.change_adapter", lambda _cid: _FakeAdapter())
+
+    class _InterruptStop(BaseException):
+        def __init__(self, reason: dict[str, Any]) -> None:
+            self.reason = reason
+
+    class _FakeContext:
+        def __init__(self, tool_use_id: str, change_id: str, *, resume: bool = False) -> None:
+            self.tool_use = {"toolUseId": tool_use_id, "input": {"change_id": change_id, "reason": "go"}}
+            self._resume = resume
+
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> Any:
+            if self._resume:
+                return {"status": "granted"}
+            raise _InterruptStop(reason)
+
+    set_agent_ref(ua_agent)
+    try:
+        # 2a. Stale-plan mismatch after approval uses plain claim_change and leaves BOTH fn:changes grants unspent (C08a).
+        with pytest.raises(_InterruptStop) as exc_stale:
+            changes_provider._decide_and_apply("chg-stale", "go", _FakeContext("tu-stale", "chg-stale"), False)
+        stale_req_id = exc_stale.value.reason["access_request_id"]
+        access_runtime.runtime_requests(ua_agent).decide(stale_req_id, OWNER, AccessReviewChoice.APPROVE)
+        plan_state["digest"] = "digest-changed"
+        stale_res = changes_provider._decide_and_apply(
+            "chg-stale", "go", _FakeContext("tu-stale", "chg-stale", resume=True), False
+        )
+        assert isinstance(stale_res, dict) and stale_res["status"] == "refused"
+        assert AccessRepository(storage).get_request(stale_req_id).applied_at_utc is not None
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+        # 2b. Fresh Inbox approval + matching digest consumes BOTH one-time fn:changes grants and claims atomically.
+        plan_state["digest"] = "digest-v2"
+        with pytest.raises(_InterruptStop) as exc_ok:
+            changes_provider._decide_and_apply("chg-ok", "go", _FakeContext("tu-ok", "chg-ok"), False)
+        ok_req_id = exc_ok.value.reason["access_request_id"]
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+        access_runtime.runtime_requests(ua_agent).decide(ok_req_id, OWNER, AccessReviewChoice.APPROVE)
+
+        # Simulate restart before applying: fresh call after restart spends both grants and claims once.
+        access_runtime._runtime_access.cache_clear()
+        ok_res = changes_provider._decide_and_apply(
+            "chg-ok", "go", _FakeContext("tu-ok", "chg-ok", resume=True), False
+        )
+        assert isinstance(ok_res, changes_provider._Applied)
+        assert len(applied_calls) == 1 and applied_calls[0][0] == "chg-ok"
+        assert AccessRepository(storage).get_request(ok_req_id).applied_at_utc is not None
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 0
+    finally:
+        set_agent_ref(None)
+
+
+def test_apply_change_held_path_block_race_fallback_and_c02_action_digest(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C12: held-path immediate consume, mid-flight block refusal (no Inbox fallback), concurrent target
+    grant exhaustion falling back to Inbox, and C02 action_digest enforcement inside apply_change."""
+
+    from access_control.action_binding import compute_action_digest
+    from access_control.changes import ChangeApproval
+    from custom_messages.contracts.access_v2 import (
+        AccessReviewChoice,
+        ChangeProposalV1,
+    )
+    from custom_tools.providers import changes as changes_provider
+    from custom_tools.runtime_context import set_agent_ref
+
+    ua_agent = worker(storage, person=OWNER)
+    applied_calls: list[tuple[str, ChangeApproval]] = []
+
+    class _ModelChoiceAdapter:
+        def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
+            return ChangeProposalV1(
+                change_id=change_id,
+                kind="model_choice",
+                title="Switch model",
+                summary="Switch model to fast.",
+                plan_digest=f"digest-{change_id}",
+                effect=("model: old -> fast",),
+                owner_person_id=OWNER.person_id,
+            )
+
+        def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
+            applied_calls.append((change_id, approval))
+            return {"ok": True, "change_id": change_id}
+
+    monkeypatch.setattr("custom_agents.change_approvals.change_adapter", lambda _cid: _ModelChoiceAdapter())
+
+    class _InterruptStop(BaseException):
+        def __init__(self, reason: dict[str, Any]) -> None:
+            self.reason = reason
+
+    class _FakeContext:
+        def __init__(self, tool_use_id: str, change_id: str, *, resume: bool = False) -> None:
+            self.tool_use = {"toolUseId": tool_use_id, "input": {"change_id": change_id, "reason": "go"}}
+            self._resume = resume
+
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> Any:
+            if self._resume:
+                return {"status": "granted"}
+            raise _InterruptStop(reason)
+
+    set_agent_ref(ua_agent)
+    try:
+        # 1. Immediate held_access consumes BOTH one-time fn:changes and one-time fn:model_choice together once.
+        g_changes_1 = give_one_use_tool(storage, ua_agent, "fn:changes")
+        g_target_1 = give_one_use_tool(storage, ua_agent, "fn:model_choice")
+        res1 = changes_provider._decide_and_apply("chg-held-1", "go", _FakeContext("tu-h1", "chg-held-1"), False)
+        assert isinstance(res1, changes_provider._Applied)
+        assert res1.approval.mode.value == "held_access"
+        assert AccessRepository(storage).get(g_changes_1.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(g_target_1.grant_id).uses_remaining == 0
+
+        # 2. Target blocked between submit_change's holds() and decide_held_change: refuses with access_denied,
+        # opens NO Inbox request, and leaves fn:changes one-time grant unspent.
+        g_changes_2 = give_one_use_tool(storage, ua_agent, "fn:changes")
+        g_target_2 = give_one_use_tool(storage, ua_agent, "fn:model_choice")
+        orig_decide_held = access_runtime.decide_held_change
+
+        created_blocks: list[Any] = []
+
+        def _block_then_decide_held(agent: Any, **kwargs: Any) -> Any:
+            created_blocks.append(
+                access_runtime.runtime_requests(agent).block(
+                    OWNER,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:model_choice"),
+                    reason="Blocked mid-flight",
+                )
+            )
+            return orig_decide_held(agent, **kwargs)
+
+        monkeypatch.setattr(access_runtime, "decide_held_change", _block_then_decide_held)
+        before_reqs = len(AccessRepository(storage).list_requests(TEAM))
+        res_blocked = changes_provider._decide_and_apply("chg-blocked", "go", _FakeContext("tu-blk", "chg-blocked"), False)
+        monkeypatch.setattr(access_runtime, "decide_held_change", orig_decide_held)
+        assert isinstance(res_blocked, dict) and res_blocked["status"] == "access_denied"
+        assert len(AccessRepository(storage).list_requests(TEAM)) == before_reqs
+        assert AccessRepository(storage).get(g_changes_2.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(g_target_2.grant_id).uses_remaining == 1
+
+        # Remove the block so we can test the concurrent-exhaustion fallback next.
+        for blk in created_blocks:
+            AccessRepository(storage).revoke(blk.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+
+        # 3. Concurrent call spends the one-time target grant after submit_change said already_held ->
+        # falls back to submit_change and opens an Inbox request with no apply and fn:changes unspent.
+        def _spend_target_then_decide(agent: Any, **kwargs: Any) -> Any:
+            AccessRepository(storage).consume(g_target_2.grant_id, at=NOW)
+            return orig_decide_held(agent, **kwargs)
+
+        monkeypatch.setattr(access_runtime, "decide_held_change", _spend_target_then_decide)
+        with pytest.raises(_InterruptStop) as exc_fallback:
+            changes_provider._decide_and_apply("chg-race", "go", _FakeContext("tu-race", "chg-race"), False)
+        monkeypatch.setattr(access_runtime, "decide_held_change", orig_decide_held)
+        assert exc_fallback.value.reason["access_request_id"]
+        assert AccessRepository(storage).get(g_changes_2.grant_id).uses_remaining == 1
+        assert all(cid != "chg-race" for cid, _ in applied_calls)
+
+        # 4. C02 action_digest binding inside apply_change (decide_call_and_claim_change):
+        # approve chg-race, replace fn:changes with a digest-bound one-time grant, verify mismatch refuses
+        # without spending or claiming, and exact match consumes and claims atomically.
+        AccessRepository(storage).revoke(
+            g_changes_2.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+        )
+        race_req_id = exc_fallback.value.reason["access_request_id"]
+        access_runtime.runtime_requests(ua_agent).decide(race_req_id, OWNER, AccessReviewChoice.APPROVE)
+
+        catalog = access_runtime.runtime_access(ua_agent).catalog
+        apply_res = catalog.resolve_function("apply_change", {"change_id": "chg-race", "reason": "go"})
+        expected_digest = compute_action_digest(
+            tool_id=apply_res.tool_id,
+            operation=apply_res.operation,
+            level=apply_res.level.value,
+            arguments={"change_id": "chg-race", "reason": "go"},
+        )
+        wrong_digest = compute_action_digest(
+            tool_id=apply_res.tool_id,
+            operation=apply_res.operation,
+            level=apply_res.level.value,
+            arguments={"change_id": "chg-other", "reason": "go"},
+        )
+        g_wrong = AccessRepository(storage).create(
+            GrantV1(
+                grant_id="g_c02_wrong",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua_agent.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                action_digest=wrong_digest,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            )
+        )
+        denied_c02 = changes_provider._decide_and_apply(
+            "chg-race", "go", _FakeContext("tu-race", "chg-race", resume=True), False
+        )
+        assert isinstance(denied_c02, dict) and denied_c02["status"] == "access_denied"
+        assert AccessRepository(storage).get(g_wrong.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get_request(race_req_id).applied_at_utc is None
+
+        # Matching digest applies, consumes the matching grant, and claims the approval.
+        g_right = AccessRepository(storage).create(
+            GrantV1(
+                grant_id="g_c02_right",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua_agent.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                action_digest=expected_digest,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            )
+        )
+        ok_c02 = changes_provider._decide_and_apply(
+            "chg-race", "go", _FakeContext("tu-race", "chg-race", resume=True), False
+        )
+        assert isinstance(ok_c02, changes_provider._Applied)
+        assert AccessRepository(storage).get(g_right.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(g_wrong.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get_request(race_req_id).applied_at_utc is not None
+    finally:
+        set_agent_ref(None)

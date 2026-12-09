@@ -12,7 +12,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from assistant_gateway.config import GatewayInstanceConfig
 from config_loader import get_config, set_config
 from custom_agents.schedule_store import ScheduleStore
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
 from custom_messages.contracts.task_v1 import Task
@@ -21,9 +20,10 @@ from custom_tools.runtime_context import _agent_ctx, get_agent_ref
 from tests.task_work_support import set_agent_ref
 from custom_tools.providers.communication import notify_user
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.pending_work_support import call_tool_on_agent_loop
+from tests.protocol1_work_support import attach_agent_protocol1_work
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +40,12 @@ def _write_config(
     chat_id: str = "-100123",
     notification_routing_mode: str = "source_thread_or_default",
 ) -> Path:
+    from custom_transport.protocol1.delivery_refs import (
+        default_target_session_key,
+        ensure_delivery_ref_key,
+        write_owner_default_delivery_ref,
+    )
+
     instance_root = tmp_path / "instance"
     config = GatewayInstanceConfig.create(
         instance_name="test-instance",
@@ -54,7 +60,34 @@ def _write_config(
     config.user.canonical_user_id = "test_user"
     config.user.default_session_key = "preferred_session"
     config.manager.manager_agent_id = "manager_agent_1"
-    return config.save(instance_root / "instance_config.yaml")
+    saved = config.save(instance_root / "instance_config.yaml")
+    ensure_delivery_ref_key(config.layout)
+    write_owner_default_delivery_ref(
+        config.layout,
+        team_id=config.manager.team_id,
+        owner_canonical_user_id=config.user.canonical_user_id,
+        default_session_key=default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        ),
+    )
+    return saved
+
+
+def _expected_default_delivery_ref(config_path: Path) -> str:
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, default_target_session_key
+
+    config = GatewayInstanceConfig.load(config_path)
+    target_key = default_target_session_key(
+        proactive_base_session_key=config.heartbeat.session_key,
+        interactive_default_session_key=config.user.default_session_key,
+    )
+    return DeliveryRefs.load(config.layout, config.manager.team_id).ref(target_key)
+
+
+DR_SOURCE_SESSION = "dr_" + "S" * 43
+DR_WEB_BROWSER = "dr_" + "W" * 43
+DR_DISCORD_THREAD = "dr_" + "D" * 43
 
 
 def _fake_agent(
@@ -64,13 +97,14 @@ def _fake_agent(
     active_gateway_context: GatewayContext | None = None,
     named_agent_type: str = "TeamArchitect",
     memory_config: dict | None = None,
+    on_publish=None,
 ) -> SimpleNamespace:
     active_meta = MessageMeta(
         conversation_id="conversation_1",
         msg_correlation_id="source_corr_1",
         request_timezone="America/Chicago",
         gateway_context=active_gateway_context
-        or GatewayContext(session_key="source_session"),
+        or GatewayContext(delivery_ref=DR_SOURCE_SESSION),
     )
     task_manager = SimpleNamespace(
         operations_runtime=TaskOperationRuntime(),
@@ -82,10 +116,11 @@ def _fake_agent(
     )
     # The person a task works for comes only from its signed context, checked
     # with the task storage's access settings (authorization off here).
+    db_dir = config_path.parent if config_path.parent.exists() else Path("/tmp")
     task_manager.storage_settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": str(config_path.parent / "task_history.db")}}
+        {"backend": "sqlite", "sqlite": {"path": str(db_dir / "task_history.db")}}
     )
-    return SimpleNamespace(
+    agent = SimpleNamespace(
         id="agent_1",
         name=named_agent_type,
         named_agent_type=named_agent_type,
@@ -100,12 +135,18 @@ def _fake_agent(
         team_comms=team_comms or SimpleNamespace(send_message=AsyncMock()),
         test_task_id="task_1",  # notify_user runs in this task's turn
     )
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=db_dir, on_publish=on_publish)
+    return agent
 
 
 def _fake_agent_without_instance_config(
-    *, instance_root: Path | None = None, team_comms: SimpleNamespace | None = None
+    *,
+    tmp_path: Path | None = None,
+    instance_root: Path | None = None,
+    team_comms: SimpleNamespace | None = None,
 ) -> SimpleNamespace:
-    agent = _fake_agent(Path("/missing/instance_config.yaml"), team_comms=team_comms)
+    base_dir = instance_root or tmp_path or Path("/tmp")
+    agent = _fake_agent(base_dir / "missing_instance_config.yaml", team_comms=team_comms)
     agent.instance_config_path = None
     if instance_root is not None:
         agent.instance_root = str(instance_root)
@@ -153,9 +194,8 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "telegram"
-    assert "chat_id" not in result
-    assert "thread_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
     assert result["attachment_count"] == 1
     assert result["attachments"][0]["path"] == str(screenshot)
     assert result["task_history_recorded"] is True
@@ -163,24 +203,26 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
     assert result["user_visible_message_already_sent"] == "Done with the GitHub task."
     assert "do not repeat that message verbatim" in result["final_response_instruction"]
 
-    team_comms.send_message.assert_awaited_once()
-    sent = team_comms.send_message.await_args.kwargs
-    envelope = sent["message"]
-    assert sent["routing_key"] == "test_team_test-instance_user_gateway"
-    assert isinstance(envelope.msg_content, UserNotification)
-    assert envelope.msg_content.text == "Done with the GitHub task."
-    assert envelope.msg_content.urgency == "urgent"
-    assert envelope.msg_content.reason == "github_task_done"
-    assert len(envelope.msg_content.attachments) == 1
-    assert envelope.msg_content.attachments[0].path == str(screenshot)
-    assert envelope.msg_content.attachments[0].kind == "image"
-    assert envelope.msg_content.source_task_id == "task_1"
-    assert envelope.msg_meta.conversation_id == "conversation_1"
-    assert envelope.msg_meta.followup_to_task_id == "task_1"
-    assert envelope.msg_meta.gateway_context.channel_name == "telegram"
-    assert envelope.msg_meta.gateway_context.chat_id == "-100123"
-    assert envelope.msg_meta.gateway_context.thread_id == "42"
-    assert envelope.msg_meta.gateway_context.session_key == "preferred_session"
+    team_comms.send_message.assert_not_awaited()
+    notifies = agent._p1_harness.js.person_notifies()
+    assert len(notifies) == 1
+    body = notifies[0].body
+    assert body["text"] == "Done with the GitHub task."
+    assert body["urgency"] == "urgent"
+    assert body["conversation_id"] == "conversation_1"
+    assert body["task_id"] == "task_1"
+    assert body["recipient"] == {
+        "type": "person",
+        "delivery_ref": _expected_default_delivery_ref(config_path),
+    }
+    assert len(body["attachments"]) == 1
+    assert body["attachments"][0]["blob"]["name"] == "tesla.png"
+    assert body["attachments"][0]["blob"]["media_type"] == "image/png"
+    assert body["attachments"][0]["kind"] == "image"
+    assert body["attachments"][0]["blob"]["sha256"] in agent._p1_harness.blob_store.stored
+    assert agent._p1_harness.blob_store.stored[body["attachments"][0]["blob"]["sha256"]] == b"png-data"
+    for forbidden_field in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_field not in str(notifies[0].frame)
     agent.task_manager.append_history_entry.assert_called_once()
     history_call = agent.task_manager.append_history_entry.call_args
     assert history_call.args[0] == "task_1"
@@ -189,8 +231,8 @@ def test_notify_user_publishes_user_notification_to_gateway_preferred_target(
         == "User-visible notification sent through notify_user: Done with the GitHub task."
     )
     assert history_call.kwargs["details"]["event"] == "notify_user_sent"
-    assert "chat_id" not in history_call.kwargs["details"]
-    assert "thread_id" not in history_call.kwargs["details"]
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key"):
+        assert forbidden_key not in history_call.kwargs["details"]
     assert (
         history_call.kwargs["details"]["message_preview"]
         == "Done with the GitHub task."
@@ -219,15 +261,14 @@ def test_notify_user_records_scheduled_notification_in_memory(
             schedule_memory=ScheduleTaskMemory(schedule_kind="live_sports_monitor"),
         )
     )
+    from tests.broker_access_support import signed_task_token
+
     active_context = GatewayContext(
         canonical_user_id="usr_notify_owner",
-        task_context=context_signer().issue(
-            team_id="test_team", person_id="usr_notify_owner", person_roles=("member",)
+        task_context=signed_task_token(
+            "usr_notify_owner", team_id="test_team", roles=("member",)
         ),
-        session_key="source_session",
-        channel_name="telegram",
-        chat_id="-100999",
-        thread_id="99",
+        delivery_ref=DR_SOURCE_SESSION,
         delivery_mode="cron",
         scheduled_job_id="sched_notify_memory",
     )
@@ -270,15 +311,12 @@ def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeyp
     screenshot.write_bytes(b"png-data")
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="website:web-chat:browser_1",
-        channel_name="website",
-        user_id="browser_1",
+        delivery_ref=DR_WEB_BROWSER,
         canonical_user_id="canonical_test_user",
-        chat_id="web-chat",
         delivery_mode="interactive",
         original_message_id="browser_msg_1",
-        task_context=context_signer().issue(
-            team_id="test_team", person_id="canonical_test_user", person_roles=("member",)
+        task_context=signed_task_token(
+            "canonical_test_user", team_id="test_team", roles=("member",)
         ),
     )
     team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -302,17 +340,42 @@ def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeyp
         _agent_ctx.set(None)
 
     assert result["status"] == "success"
-    assert result["channel_name"] == "website"
-    assert "chat_id" not in result
+    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden_key not in result
     assert result["attachment_count"] == 1
 
-    team_comms.send_message.assert_awaited_once()
-    envelope = team_comms.send_message.await_args.kwargs["message"]
-    assert envelope.msg_meta.gateway_context.session_key == "website:web-chat:browser_1"
-    assert envelope.msg_meta.gateway_context.delivery_mode == "interactive"
-    assert envelope.msg_meta.gateway_context.channel_name == "website"
-    assert envelope.msg_meta.gateway_context.chat_id == "web-chat"
-    assert envelope.msg_content.attachments[0].path == str(screenshot)
+    team_comms.send_message.assert_not_awaited()
+    notifies = agent._p1_harness.js.person_notifies()
+    assert len(notifies) == 1
+    assert notifies[0].body["recipient"] == {"type": "person", "delivery_ref": DR_WEB_BROWSER}
+    assert len(notifies[0].body["attachments"]) == 1
+    assert notifies[0].body["attachments"][0]["blob"]["name"] == "reuters.png"
+    assert (
+        agent._p1_harness.blob_store.stored[notifies[0].body["attachments"][0]["blob"]["sha256"]]
+        == b"png-data"
+    )
+
+
+def test_notify_user_never_returns_or_embeds_chat_fields(tmp_path: Path) -> None:
+    """A2: agents never inspect or return channel/chat_id; the gateway resolves delivery targets."""
+    config_path = _write_config(tmp_path, channel_name="telegram", chat_id="")
+    team_comms = SimpleNamespace(send_message=AsyncMock())
+    agent = _fake_agent(config_path, team_comms=team_comms)
+    set_agent_ref(agent)
+    try:
+        result = _notify("Gateway resolves the target.")
+    finally:
+        _agent_ctx.set(None)
+
+    assert result["status"] == "success"
+    for forbidden in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden not in result
+    team_comms.send_message.assert_not_awaited()
+    notifies = agent._p1_harness.js.person_notifies()
+    assert len(notifies) == 1
+    dumped_frame = str(notifies[0].frame)
+    for forbidden in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
+        assert forbidden not in dumped_frame
 
 
 def test_notify_user_rejects_attachments_from_other_people_and_control_files(
@@ -328,11 +391,8 @@ def test_notify_user_rejects_attachments_from_other_people_and_control_files(
     control_file.write_text("# Soul\n", encoding="utf-8")
     active_context = GatewayContext(
         gateway_instance_name="test-instance",
-        session_key="website:web-chat:browser_1",
-        channel_name="website",
-        user_id="browser_1",
+        delivery_ref=DR_WEB_BROWSER,
         canonical_user_id="canonical_test_user",
-        chat_id="web-chat",
         delivery_mode="interactive",
     )
     team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -377,18 +437,19 @@ def test_a_default_notice_for_another_person_goes_to_their_route_never_the_first
     from custom_tools.providers.communication import _notify_user_gateway_context
 
     first = _notify_user_gateway_context(config, target="default", source_meta=None, person_id="usr_first")
-    assert (first.chat_id, first.canonical_user_id) == ("chat_first", "usr_first")
+    assert first.canonical_user_id == "usr_first"
+    assert not hasattr(first, "chat_id")
 
     ben = _notify_user_gateway_context(
         config, target="default", source_meta=_meta_for("usr_ben", scheduled_job_id="mem_rev_user_test_usr_ben"),
         person_id="usr_ben",
     )
     assert ben.canonical_user_id == "usr_ben" and ben.scheduled_job_id == "mem_rev_user_test_usr_ben"
-    assert ben.chat_id != "chat_first"
+    assert not hasattr(ben, "chat_id")
 
     with pytest.raises(ValueError, match="No chat is known"):
         _notify_user_gateway_context(config, target="default", source_meta=None, person_id="usr_ben")
     with pytest.raises(ValueError, match="No chat is known"):  # a route that belongs to someone else
         _notify_user_gateway_context(
-            config, target="default", source_meta=_meta_for("usr_first", session_key="session_first"), person_id="usr_ben"
+            config, target="default", source_meta=_meta_for("usr_first", delivery_ref="dr_first"), person_id="usr_ben"
         )

@@ -72,7 +72,8 @@ PROCESS_SECURE_BROKER = "secure_broker"
 PROCESS_ACTIVITY_COLLECTOR = "activity_collector"
 PROCESS_EXECUTION_CONTROLLER = "execution_controller"
 PROCESS_ADAPTER_HOST = "adapter_host"
-PROCESS_CONSUMER_CHECK = "consumer_check"
+PROCESS_INSTALLATION_AUTHORITY = "installation_authority"
+PROCESS_TEAM_SERVICES = "team_services"
 PROCESS_OPENSHELL_GATEWAY = "openshell_gateway"
 # Third-party servers and tools that receive no listed variable.
 PROCESS_NATS = "nats"
@@ -88,7 +89,8 @@ PROCESS_NAMES = frozenset(
         PROCESS_ACTIVITY_COLLECTOR,
         PROCESS_EXECUTION_CONTROLLER,
         PROCESS_ADAPTER_HOST,
-        PROCESS_CONSUMER_CHECK,
+        PROCESS_INSTALLATION_AUTHORITY,
+        PROCESS_TEAM_SERVICES,
         PROCESS_OPENSHELL_GATEWAY,
         PROCESS_NATS,
         PROCESS_OPENSHELL_CLI,
@@ -296,7 +298,12 @@ def withheld_names(
 
     if process not in PROCESS_NAMES:
         raise ValueError(f"Unknown process {process!r}; expected one of {sorted(PROCESS_NAMES)}")
+    from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+
     denying = [entry for entry in _entries_with_renames(listed, renamed or {}) if process not in entry.recipients]
+    denying.extend(ListedVariable(name=name, recipients=frozenset()) for name in REMOVED_SIGNING_KEY_ENV_VARS)
+    denying.extend(ListedVariable(name=name, recipients=frozenset()) for name in REMOVED_NATS_AUTH_ENV_VARS)
     return frozenset(key for key in env if any(entry.covers(key) for entry in denying))
 
 
@@ -315,6 +322,12 @@ def environment_for(
 
     withheld = withheld_names(process, env, renamed=renamed, listed=listed)
     return {key: value for key, value in env.items() if key not in withheld}
+
+
+def is_listed_variable(name: str, *, listed: Sequence[ListedVariable] = LISTED_VARIABLES) -> bool:
+    """Whether ``name`` is covered by any entry in the shared list (including ``_FILE``)."""
+
+    return any(entry.covers(name) for entry in listed)
 
 
 def is_withheld_from(process: str, name: str, *, listed: Sequence[ListedVariable] = LISTED_VARIABLES) -> bool:

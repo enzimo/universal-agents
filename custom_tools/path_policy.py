@@ -39,13 +39,14 @@ from custom_tools.path_rules import (
     SENSITIVE_PATH_DENIED,
     TEAM_SKILL_READ_ONLY,
     WORKSPACE_PATH_DENIED,
+    DataFoldersProvider,
     PathPolicyError,
     contains_protected_runtime_control_reference_in_scope,
     data_folder_of_in_folders,
     ensure_allowed_path_in_scope,
     in_other_persons_folder,
+    lazy_data_folders,
     protected_runtime_control_kind_in_scope,
-    resolve_in_scope as _resolve_in_scope,
 )
 from custom_tools.workspace_scope import (
     configured_data_folders,
@@ -70,9 +71,11 @@ def protected_runtime_control_kind(path: str | Path, agent: Any = None) -> str |
     ``ensure_allowed_path`` refuses writes to them separately.
     """
 
-    scope = current_workspace_scope(agent)
-    layout = current_instance_layout(agent)
-    return protected_runtime_control_kind_in_scope(path, scope=scope, layout=layout)
+    return protected_runtime_control_kind_in_scope(
+        path,
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+    )
 
 
 def is_protected_runtime_control_path(path: str | Path) -> bool:
@@ -87,7 +90,9 @@ def contains_protected_runtime_control_reference(value: str) -> bool:
     so commands can run a skill's bundled scripts.
     """
 
-    return contains_protected_runtime_control_reference_in_scope(value, layout=current_instance_layout())
+    return contains_protected_runtime_control_reference_in_scope(
+        value, layout=current_instance_layout()
+    )
 
 
 def _shares_decided(agent: Any) -> bool:
@@ -107,22 +112,27 @@ def data_folder_of(resolved: Path, agent: Any = None) -> DataFolder | None:
     return data_folder_of_in_folders(resolved, configured_data_folders(agent))
 
 
-def ensure_allowed_path(path: str, *, for_write: bool = False, agent: Any = None) -> Path:
+def ensure_allowed_path(
+    path: str,
+    *,
+    for_write: bool = False,
+    agent: Any = None,
+    data_folders: DataFoldersProvider | None = None,
+) -> Path:
     """Resolve ``path`` for the agent's current task, or raise ``PathPolicyError``.
 
     Reads and writes use the task's folders. The team skill folders are
     readable (``for_write=False``) and never writable. This judges where the
     path really points; tools then open it through ``custom_tools.file_access``,
-    never by name.
+    never by name. Registered data folders are resolved lazily only when
+    ``path`` falls outside the task's folders.
     """
 
-    scope = current_workspace_scope(agent)
-    layout = current_instance_layout(agent)
     return ensure_allowed_path_in_scope(
         path,
-        scope=scope,
-        layout=layout,
-        data_folders=configured_data_folders(agent),
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+        data_folders=lazy_data_folders(agent) if data_folders is None else data_folders,
         for_write=for_write,
         shares_decided=_shares_decided(agent),
     )
@@ -136,7 +146,7 @@ __all__ = [
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",
-    "_resolve_in_scope",
+    "_shares_decided",
     "contains_protected_runtime_control_reference",
     "data_folder_of",
     "ensure_allowed_path",

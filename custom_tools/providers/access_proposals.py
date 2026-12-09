@@ -40,9 +40,10 @@ from typing import Any
 
 from pydantic import ValidationError
 from strands import tool
+from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
-from access_catalog.catalog import CatalogError, ToolCatalog, load_catalog
+from access_catalog.catalog import CatalogError, load_catalog
 from access_catalog.instance_tools import (
     remove_instance_tool,
     remove_proposed_tool_file,
@@ -70,6 +71,7 @@ from access_control.proposals import (
     with_tool_change_baselines,
     with_tool_removal_baselines,
 )
+from access_control.requests import refused_when_applied_text
 from access_control.stale_blocks import active_operation_blocks_for_tool
 from access_control.tool_change_diffs import tool_change_rows
 from access_control.tool_removals import (
@@ -84,23 +86,16 @@ from custom_messages.contracts.access_v2 import (
     ChangeApprovalMode,
     ChangeApprovalRecordV1,
     ChangeProposalV1,
-    CredentialInjectionV1,
-    DataFolderRecordV1,
     LinkOwnerKind,
     LinkPurpose,
     SubjectKind,
     SubjectRefV1,
-    injections_match,
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
 from custom_tools.provider_contract import ToolProvider
-from custom_tools.runtime_context import (
-    active_task_context,
-    durable_wait_reservation,
-    get_agent_ref,
-    request_durable_wait,
-)
+from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
+from custom_tools.runtime_context import active_task_context, get_agent_ref
 from id_generation import new_id
 from storage.access_repository import AccessRepository, AccessStoreConflict
 
@@ -149,37 +144,11 @@ def _proposal(
     )
 
 
-def _expected_link_injections(
-    proposal: AccessProposalV1,
-    tool_id: str,
-    purpose: LinkPurpose,
-    catalog: ToolCatalog | None,
-) -> tuple[CredentialInjectionV1, ...] | None:
-    """Expected injections for ``tool_id`` and ``purpose`` after this proposal applied."""
-
-    for item in (*proposal.tool_changes, *proposal.tools):
-        if item.tool_id == tool_id:
-            return item.gate_injections if purpose is LinkPurpose.GATE else item.credential_injections
-    for cli in proposal.clis:
-        if cli.tool_id == tool_id:
-            return () if purpose is LinkPurpose.GATE else cli.credential_injections
-    tool_def = catalog.tools.get(tool_id) if catalog is not None else None
-    if tool_def is None:
-        return None
-    return tool_def.gate_injections if purpose is LinkPurpose.GATE else tool_def.credential_injections
-
-
-def _link_states(
-    store: AccessRepository | None,
-    request: AccessRequestV1,
-    catalog: ToolCatalog | None = None,
-) -> list[dict[str, Any]]:
-    """For each account or gate link the proposal asked for: whether a matching link exists now.
+def _link_states(store: AccessRepository | None, request: AccessRequestV1) -> list[dict[str, Any]]:
+    """For each account or gate link the proposal asked for: whether a link exists now.
 
     The approver's forms ended before the task was told of the decision, so
-    this says what was linked; ``person`` links belong to the approver. An
-    older active link whose injections no longer match the updated tool
-    definition is reported as not linked.
+    this says what was linked; ``person`` links belong to the approver.
     """
 
     if store is None or request.change is None:
@@ -193,15 +162,13 @@ def _link_states(
     for item in proposal.account_links:
         owner_kind = LinkOwnerKind(item.owner)
         owner_id = request.team_id if owner_kind is LinkOwnerKind.TEAM else approver
-        active = (
-            store.active_link(
+        linked = (
+            bool(owner_id)
+            and store.active_link(
                 request.team_id, item.tool_id, owner_kind, owner_id, purpose=item.link_purpose
             )
-            if owner_id
-            else None
+            is not None
         )
-        expected = _expected_link_injections(proposal, item.tool_id, item.link_purpose, catalog)
-        linked = active is not None and (expected is None or injections_match(active.injections, expected))
         entry: dict[str, Any] = {"tool_id": item.tool_id, "owner": item.owner, "linked": linked}
         if item.link_purpose is LinkPurpose.GATE:
             entry["link_purpose"] = item.link_purpose.value
@@ -209,47 +176,52 @@ def _link_states(
     return states
 
 
-def _result(
-    request: AccessRequestV1,
-    store: AccessRepository | None = None,
-    catalog: ToolCatalog | None = None,
-) -> dict[str, Any]:
+def _applied_result(request: AccessRequestV1, store: AccessRepository | None) -> dict[str, Any]:
+    """The result of a proposal trusted code applied, with the state of its account links."""
+
+    applied: dict[str, Any] = {
+        "status": "applied",
+        "proposal_id": request.change.change_id if request.change else None,
+        "grant_ids": list(request.grant_ids),
+        "kept_for_later_tasks": list(request.kept_item_ids),
+        "note": request.decision_note or None,
+        "message": (
+            "Applied. Tool catalog additions, changes, and removals are active now; an installed MCP server's tools appear "
+            "on the next model call of each agent that may use it, for the work of the person it serves."
+        ),
+    }
+    links = _link_states(store, request)
+    if links:
+        applied["account_links"] = links
+        applied["message"] += (
+            " account_links says which credentials were linked in the approver's forms. For an account that is "
+            "not linked, call set_up_tools for it (it opens the person's account link form), or tell them an "
+            "administrator can link the team's account with /link <tool_id> team. For a team gate credential "
+            "that is not linked, an administrator can link it with /link <tool_id> gate."
+        )
+    return applied
+
+
+def _result(request: AccessRequestV1, store: AccessRepository | None = None) -> dict[str, Any]:
     if request.status is AccessRequestStatus.GRANTED and request.applied_at_utc is not None:
-        applied: dict[str, Any] = {
-            "status": "applied",
-            "proposal_id": request.change.change_id if request.change else None,
-            "grant_ids": list(request.grant_ids),
-            "kept_for_later_tasks": list(request.kept_item_ids),
-            "note": request.decision_note or None,
-            "message": (
-                "Applied. Tool catalog additions, changes, and removals are active now; an installed MCP server's tools appear "
-                "on the next model call of each agent that may use it, for the work of the person it serves."
-            ),
-        }
-        links = _link_states(store, request, catalog=catalog)
-        if links:
-            applied["account_links"] = links
-            applied["message"] += (
-                " account_links says which credentials were linked in the approver's forms. For an account that is "
-                "not linked, call set_up_tools for it (it opens the person's account link form), or tell them an "
-                "administrator can link the team's account with /link <tool_id> team. For a team gate credential "
-                "that is not linked, an administrator can link it with /link <tool_id> gate."
-            )
-        return applied
+        return _applied_result(request, store)
     if request.status is AccessRequestStatus.DENIED:
         message = "The proposal was denied. Do not propose it again unchanged; tell the person what will not happen."
+    elif request.status is AccessRequestStatus.REFUSED:
+        message = (
+            f"{refused_when_applied_text(request)} Nothing in the proposal was applied. Correct it and propose it "
+            "again if it is still needed."
+        )
     elif request.status is AccessRequestStatus.WITHDRAWN:
         message = "The proposal was withdrawn because its task ended."
     elif request.status is AccessRequestStatus.GRANTED:
         message = f"Approved but not applied: {request.apply_error or 'the gateway could not apply it'}."
     else:
         message = "Still waiting for an administrator to decide. Do not propose it again."
-    return {
-        "status": request.status.value,
-        "request_id": request.request_id,
-        "proposal_id": request.change.change_id if request.change else None,
-        "message": message,
-    }
+    result: dict[str, Any] = {"status": request.status.value, "request_id": request.request_id, "message": message}
+    if request.status is AccessRequestStatus.REFUSED:
+        result["reason"] = request.apply_error or None
+    return result
 
 
 def _mcp_store(agent: Any) -> Any:
@@ -405,7 +377,7 @@ def _prepare_agreement_proposal(
 def _prepare_agreement_mcp_servers(store: Any, proposal: AccessProposalV1) -> list[Any]:
     """Validate every proposed MCP server record before activating any of them."""
 
-    from mcp_control.registry import MCPConnectionLifecycle
+    from mcp_control.registry import MCPConnectionLifecycle, validate_mcp_descriptor_endpoint
 
     records: list[Any] = []
     seen: set[str] = set()
@@ -421,6 +393,12 @@ def _prepare_agreement_mcp_servers(store: Any, proposal: AccessProposalV1) -> li
                 f"The MCP server {record.descriptor.connection_name} is not the pending server you proposed; "
                 "propose it again."
             )
+        try:
+            validate_mcp_descriptor_endpoint(record.descriptor)
+        except ValueError as exc:
+            raise ProposalRefused(
+                f"The MCP server {record.descriptor.connection_name} has an invalid endpoint: {exc}"
+            ) from exc
         records.append(record)
     return records
 
@@ -429,7 +407,6 @@ def _install_by_agreement(
     agent: Any,
     proposal: AccessProposalV1,
     *,
-    approval: ChangeApprovalRecordV1,
     mcp_originals: list[Any],
 ) -> list[Any]:
     """Activate the proposed MCP servers with the person's agreement, recording each original before activating."""
@@ -440,6 +417,9 @@ def _install_by_agreement(
         return []
     store = _mcp_store(agent)
     pending_records = _prepare_agreement_mcp_servers(store, proposal)
+    approval = ChangeApprovalRecordV1(
+        mode=ChangeApprovalMode.AGREEMENT, approved_by=AGREEMENT_APPROVER, approved_at_utc=datetime.now(timezone.utc)
+    )
     installed: list[Any] = []
     for record in pending_records:
         mcp_originals.append(record)
@@ -449,30 +429,6 @@ def _install_by_agreement(
     return installed
 
 
-def _restore_agreement_server(agent: Any, record: Any, approval: ChangeApprovalRecordV1) -> None:
-    """Restore one pending MCP server record activated before an agreement apply failed."""
-
-    from mcp_control.registry import MCPConnectionLifecycle
-
-    store = _mcp_store(agent)
-    current = store.require(record.connection_id)
-    if current.lifecycle is MCPConnectionLifecycle.PENDING and current.record_digest == record.record_digest:
-        return
-    ignored = {"record_digest", "updated_at_utc", "lifecycle", "approval"}
-    if (
-        current.lifecycle is not MCPConnectionLifecycle.ACTIVE
-        or current.approval != approval
-        or current.model_dump(exclude=ignored) != record.model_dump(exclude=ignored)
-    ):
-        logger.warning(
-            "An MCP record changed during agreement rollback; its replacement is kept. "
-            "event=proposal_agreement_mcp_changed connection_id=%s",
-            record.connection_id,
-        )
-        return
-    store.save(record)
-
-
 def _prepare_agreement_folders(
     proposal: AccessProposalV1,
     store: AccessRepository | None,
@@ -480,8 +436,8 @@ def _prepare_agreement_folders(
     protected_paths: tuple[Path, ...],
     *,
     now: datetime,
-) -> list[DataFolderRecordV1]:
-    """Pre-validate all proposed data folders (including intra-proposal overlaps) before writing anything."""
+) -> list[Any]:
+    """Validate and build ``DataFolderRecordV1`` entries for an authorization-off proposal."""
 
     if not proposal.data_folders:
         return []
@@ -490,18 +446,14 @@ def _prepare_agreement_folders(
     registry = DataFolderRegistry(store, team_id)
     owner = PersonPrincipal(AGREEMENT_APPROVER, team_id, ("owner",))
     existing = list(registry.records())
-    seen_names = {record.name for record in existing}
-    records: list[DataFolderRecordV1] = []
+    records = []
     for folder in proposal.data_folders:
-        name = str(folder.name).strip()
-        if name in seen_names:
-            raise DataFolderRefused(f"A data folder named {name!r} is already registered.")
-        problem = registration_problem(name, folder.path, protected=protected_paths, existing=existing)
+        problem = registration_problem(folder.name, folder.path, protected=protected_paths, existing=existing)
         if problem:
             raise DataFolderRefused(problem)
         record = registry.new_record(
             owner,
-            name=name,
+            name=folder.name,
             path=folder.path,
             writable=folder.writable,
             reason=proposal.reason,
@@ -509,14 +461,13 @@ def _prepare_agreement_folders(
         )
         records.append(record)
         existing.append(record)
-        seen_names.add(name)
     return records
 
 
 def _apply_agreement_db_changes(
     store: AccessRepository | None,
     team_id: str,
-    folder_records: list[DataFolderRecordV1],
+    folder_records: list[Any],
     proposal: AccessProposalV1,
     *,
     now: datetime,
@@ -553,11 +504,16 @@ def _discard_agreement_staging(tools_dir: Path, removed_tools: list[RemovedFile]
             )
 
 
+def _restore_agreement_mcp(agent: Any, saved: Any) -> None:
+    """Restore one MCP server record during authorization-off rollback."""
+
+    _mcp_store(agent).save(saved)
+
+
 def _rollback_agreement_changes(
     agent: Any,
     tools_dir: Path,
     *,
-    approval: ChangeApprovalRecordV1,
     written_tools: list[Path],
     replaced_tools: list[ReplacedFile],
     removed_tools: list[RemovedFile],
@@ -598,10 +554,7 @@ def _rollback_agreement_changes(
             for root, owned in reversed(programs)
         ),
         *(
-            (
-                f"MCP server {record.connection_id}",
-                lambda saved=record: _restore_agreement_server(agent, saved, approval),
-            )
+            (f"MCP server {record.connection_id}", lambda saved=record: _restore_agreement_mcp(agent, saved))
             for record in reversed(mcp_originals)
         ),
     ]
@@ -713,9 +666,6 @@ def apply_by_agreement(
             "conversation, and call again with confirmed=true. Grants and restrictions are not needed.",
         }
     now = datetime.now(timezone.utc)
-    approval = ChangeApprovalRecordV1(
-        mode=ChangeApprovalMode.AGREEMENT, approved_by=AGREEMENT_APPROVER, approved_at_utc=now
-    )
     team_id = str(getattr(agent, "team_id", "") or "")
     folder_records = _prepare_agreement_folders(
         proposal, store, team_id, tuple(protected_agent_locations(agent)), now=now
@@ -727,7 +677,7 @@ def apply_by_agreement(
     mcp_originals: list[Any] = []
     installed: list[Any] = []
     try:
-        installed = _install_by_agreement(agent, proposal, approval=approval, mcp_originals=mcp_originals)
+        installed = _install_by_agreement(agent, proposal, mcp_originals=mcp_originals)
         _apply_agreement_files(
             layout.root,
             proposal,
@@ -741,7 +691,6 @@ def apply_by_agreement(
         _rollback_agreement_changes(
             agent,
             layout.instance_tools_dir,
-            approval=approval,
             written_tools=written_tools,
             replaced_tools=replaced_tools,
             removed_tools=removed_tools,
@@ -750,11 +699,10 @@ def apply_by_agreement(
         )
         logger.warning(
             "Applying an access proposal by agreement failed; changes were rolled back. "
-            "event=proposal_agreement_apply_failed tools=%s tool_changes=%s tool_removals=%s mcp_servers=%s",
+            "event=proposal_agreement_apply_failed tools=%s tool_changes=%s tool_removals=%s",
             ",".join([*(t.tool_id for t in proposal.tools), *(c.tool_id for c in proposal.clis)]),
             ",".join(changed.tool_id for changed in proposal.tool_changes),
             ",".join(item.tool_id for item in proposal.tool_removals),
-            ",".join(record.connection_id for record in mcp_originals),
         )
         raise
     _discard_agreement_staging(layout.instance_tools_dir, removed_tools)
@@ -773,7 +721,31 @@ def apply_by_agreement(
     return applied
 
 
-def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> tuple[AccessRequestV1, bool]:
+def _existing_request(agent: Any, tool_context: ToolContext) -> AccessRequestV1 | None:
+    """The request this tool call already made (a resumed call finds it by live interrupt or tool-use id)."""
+
+    from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
+    from custom_tools.providers.access import interrupt_access_request_id
+
+    requests = runtime_requests(agent)
+    _person, task_id = task_person(agent, runtime_access(agent))
+    bound_request_id = interrupt_access_request_id(tool_context)
+    if bound_request_id is not None:
+        bound = requests.service.store.get_request(bound_request_id)
+        if bound is not None and bound.team_id == requests.service.team_id and (task_id is None or bound.task_id == task_id):
+            return bound
+    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
+    if not tool_use_id:
+        return None
+    return requests.service.store.request_for_tool_use(
+        team_id=requests.service.team_id,
+        agent_id=agent_principal(agent).agent_id,
+        task_id=task_id,
+        tool_use_id=tool_use_id,
+    )
+
+
+def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -> AccessRequestV1:
     from custom_agents.access_runtime import runtime_access, runtime_requests, task_access
     from custom_tools.path_rules import protected_agent_locations
     from custom_tools.workspace_scope import runtime_layout
@@ -811,6 +783,9 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
         grants_for_tool=lambda tool_id: active_grants_for_tool_in_store(
             service.store, service.team_id, tool_id, now=service.clock()
         ),
+        can_read_folder=lambda folder_id: service.can_read_folder(
+            agent=principal, person=person, folder_id=folder_id, task_id=principal.work_id
+        ),
     ).compile(proposal, person=person, task_id=principal.work_id)
     existing = find_waiting_proposal_request(
         requests,
@@ -822,7 +797,7 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
     )
     if existing is not None:
         requests.notify_stored(existing)
-        return existing, False
+        return existing
     change_id = new_id("proposal")
     service.store.save_plan(
         service.team_id,
@@ -854,49 +829,31 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
     )
     if outcome.request is None:
         raise HandDownRefused("Proposals are always reviewed by an administrator; nothing was applied.")
-    return outcome.request, True
+    return outcome.request
 
 
 def submit_and_wait(agent: Any, build: Callable[[], AccessProposalV1], tool_context: ToolContext) -> dict[str, Any]:
-    """Check wait eligibility, submit the proposal ``build`` returns, and pause durably until an administrator decides.
+    """Submit the proposal ``build`` returns (once per tool call) and pause until an administrator decides.
 
-    Checks ``check_can_start_durable_wait`` inside ``durable_wait_reservation()``
-    before calling ``build()`` or ``_submit()`` so an unpausable turn or an
-    incompatible existing wait never leaks an orphaned PENDING MCP connection
-    or saved proposal plan/Inbox card.
+    A resumed call finds its request by its tool-use id and does not build
+    the proposal again (``build`` may record things, such as a new MCP
+    connection).
     """
 
     from custom_agents.access_runtime import runtime_requests
-    from custom_tools.runtime_context import DurableWaitRefused, check_can_start_durable_wait
 
-    tool_use_id = str(tool_context.tool_use.get("toolUseId") or "")
-    tool_name = str(tool_context.tool_use.get("name") or "propose_access_change")
-    with durable_wait_reservation():
-        check_can_start_durable_wait(ACCESS_REQUEST_INTERRUPT_KIND)
-        request, created_request = _submit(agent, build(), tool_context)
-        if request.status is AccessRequestStatus.WAITING:
-            try:
-                request_durable_wait(
-                    kind=ACCESS_REQUEST_INTERRUPT_KIND,
-                    wait_id=request.request_id,
-                    reason={
-                        "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                        "access_request_id": request.request_id,
-                        "summary": f"Waiting for an administrator to review the proposal: "
-                        f"{request.change.title if request.change else ''}.",
-                    },
-                    tool_name=tool_name,
-                    tool_use_id=tool_use_id,
-                )
-            except DurableWaitRefused as exc:
-                if created_request:
-                    try:
-                        runtime_requests(agent).withdraw(request.request_id, why=str(exc))
-                    except HandDownRefused:
-                        pass
-                raise
-    service = runtime_requests(agent).service
-    return _result(request, service.store, service.catalog)
+    request = _existing_request(agent, tool_context) or _submit(agent, build(), tool_context)
+    if request.status is AccessRequestStatus.WAITING:
+        tool_context.interrupt(
+            ACCESS_REQUEST_INTERRUPT_NAME,
+            reason={
+                "kind": ACCESS_REQUEST_INTERRUPT_KIND,
+                "access_request_id": request.request_id,
+                "summary": f"Waiting for an administrator to review the proposal: {request.change.title if request.change else ''}.",
+            },
+        )
+        request = runtime_requests(agent).service.store.get_request(request.request_id) or request
+    return _result(request, runtime_requests(agent).service.store)
 
 
 def _propose(
@@ -1025,6 +982,8 @@ async def propose_access_change(
             tool_removals,
         )
         outcome = await asyncio.to_thread(_propose, proposal, tool_context, confirmed)
+    except InterruptException:
+        raise
     except ValidationError as exc:
         return _json({"status": "refused", "reason": f"The proposal is not valid: {exc.errors(include_url=False)}"})
     except (AuthorizationOff, *PROPOSAL_REFUSALS) as exc:
@@ -1047,7 +1006,7 @@ def get_proposal_status(proposal_id: str) -> str:
         _principal, person, _task_id = task_access(agent, access)
     except AuthorizationOff as exc:
         return _json({"status": "not_needed", "reason": str(exc)})
-    except (IdentityRejected, RuntimeError) as exc:
+    except (IdentityRejected, RuntimeError, ValueError) as exc:
         return _json({"status": "refused", "reason": str(exc)})
     clean_id = str(proposal_id or "").strip()
     person_id = person.person_id if person is not None else None
@@ -1059,7 +1018,7 @@ def get_proposal_status(proposal_id: str) -> str:
                 proposal_id=clean_id,
             ).allowed:
                 continue
-            return _json(_result(request, requests.service.store, requests.service.catalog))
+            return _json(_result(request, requests.service.store))
     return _json({"status": "unknown", "reason": f"There is no proposal {proposal_id}."})
 
 

@@ -195,14 +195,14 @@ def _failed_start_text(details: dict[str, Any], pool: dict[str, Any]) -> tuple[s
     log_pointers = _LOG_POINTERS
     if pool.get(POOL_QUEUE_UNAVAILABLE):
         happened = (
-            "The shared queue of this type on the NATS work stream cannot be created, so no "
-            f"worker of this type can take tasks: {reason}."
+            "The shared queue of this type on the NATS pool stream cannot be read or is not "
+            f"provisioned, so no worker of this type can take tasks: {reason}."
         )
         why = "no worker of this type can take tasks until its queue exists"
         # No start is tried, so the start events are never written for it.
         log_pointers = (
             "The runtime log has the full error on every pass: "
-            "event=worker_pool_queue_create_failed for this type."
+            "event=worker_pool_queue_inspect_failed (or event=worker_pool_queue_missing) for this type."
         )
     elif pool.get(POOL_FAILED_STARTS):
         happened = (
@@ -591,14 +591,8 @@ async def open_review(
     header = MessageHeader(from_agent_id=agent.id, to_routing_path=agent.id, agent_signature="")
     try:
         # Admitted directly: a lead-authored message on its own route is dropped
-        # as a self-message by the NATS intake. Mark it as an in-process
-        # scheduler task so NATS-delivered copies cannot claim this path.
-        await agent._handle_task_request(
-            task_request=task,
-            msg_header=header,
-            msg_meta=meta,
-            allow_in_process_scheduler_task=True,
-        )
+        # as a self-message by the NATS intake.
+        await agent._handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
     except Exception:
         logger.exception(
             "Could not give TeamArchitect a worker pool review; retrying next pass. "

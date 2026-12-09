@@ -26,8 +26,8 @@ from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
 from runtime_settings.instance_layout import person_folder_name
 from storage.access_repository import AccessRepository
 from team_transfer.access import AccessSection
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
@@ -108,7 +108,7 @@ def test_export_waits_for_unconfirmed_external_effects_to_be_reconciled(tmp_path
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
     from storage.access_repository import DecisionClaim, DecisionRecovery
-    from transfer_codec.errors import TransferError
+    from team_transfer.errors import TransferError
 
     config_path, _datasets = _old_instance(tmp_path)
     store = AccessRepository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
@@ -274,3 +274,52 @@ def test_every_renamed_operation_names_an_operation_this_version_has() -> None:
         assert catalog.tools[tool_id].operation(operation) is not None, new
         old_tool, _, old_operation = old.partition("#")
         assert catalog.tools[old_tool].operation(old_operation) is None, f"{old} still exists"
+
+
+def test_access_v5_export_upgrades_and_imports_to_current_v6(tmp_path: Path) -> None:
+    """A2: An access v5 export (GrantV1 without v6 action_digest/custody_token) upgrades cleanly into v6."""
+    from dataclasses import replace as _replace_export
+
+    from team_transfer.access import AccessSection
+
+    class AccessAsV5(AccessSection):
+        schema_version = 5
+
+        def export(self, source, files):  # type: ignore[override]
+            exported = super().export(source, files)
+            v5_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "grant" and isinstance(rec.get("document"), dict):
+                    doc = {
+                        k: v
+                        for k, v in rec["document"].items()
+                        if k not in ("action_digest", "custody_token")
+                    }
+                    rec = {**rec, "document": doc}
+                v5_records.append(rec)
+            return _replace_export(exported, records=v5_records)
+
+    config_path, _datasets = _old_instance(tmp_path)
+    out = tmp_path / "team_access_v5.uatransfer"
+    v5_sections = tuple(AccessAsV5() if s.name == "access" else s for s in SECTIONS)
+    export_team(
+        export_source(config_path),
+        out,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v5_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    target = tmp_path / "new_v6"
+    with TransferReader.open(out, PASSPHRASE) as reader:
+        plan = import_team(reader, target, dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "access"}
+    assert outcomes["grant/g_schedules"].outcome is RecordOutcome.IMPORT
+    assert outcomes["grant/g_data"].outcome is RecordOutcome.IMPORT
+    imported_store = _target_store(target)
+    g_sched = imported_store.get("g_schedules")
+    assert g_sched is not None
+    assert g_sched.action_digest is None
+    assert g_sched.custody_token is None

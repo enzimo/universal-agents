@@ -1,48 +1,34 @@
 """Plain words for the outcome of a person's Objective control.
 
-The manager answers an Objective control with a reply code in
-``ManagerRuntimeWorkCommand.message`` (``custom_messages.contracts.control_v1``).
-People saw those codes as they were ("Control incomplete:
-objective_action_unavailable:satisfied"), and a refused control was also shown
-as if it had worked. Chat replies (``operational_control``) and the Web
-Runtime controls page (``website_services``) word them here instead.
+The team services answer ``objectives.{pause,resume,stop,abandon,delete}``
+with a structured protocol 1 reply (``outcome``, ``status``, ``incomplete``,
+``current_status``, ``message``). Chat replies (``operational_control``) and
+the Web Objectives page (``website_services``) word those outcomes here so
+people see plain English instead of internal codes.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from collections.abc import Mapping, Sequence
+from typing import Any, Optional
 
 from custom_messages.contracts.control_v1 import (
-    ABANDON_OBJECTIVE,
-    DELETE_OBJECTIVE,
-    OBJECTIVE_ACTION_UNAVAILABLE,
-    OBJECTIVE_ALREADY_DELETED,
-    OBJECTIVE_CHANGED,
-    OBJECTIVE_CONTROL_INCOMPLETE,
-    OBJECTIVE_CONTROL_WORDS,
-    OBJECTIVE_DELETED,
-    OBJECTIVE_DELETION_INCOMPLETE,
-    OBJECTIVE_NOT_FOUND,
-    OBJECTIVE_OWNER_MISMATCH,
     OBJECTIVE_PART_HEARTBEAT,
     OBJECTIVE_PART_POLICY,
     OBJECTIVE_PART_RECORD,
     OBJECTIVE_PART_SCHEDULE,
     OBJECTIVE_PART_TASK,
-    OBJECTIVE_UPDATE_FAILED,
-    PAUSE_OBJECTIVE,
-    RESUME_OBJECTIVE,
-    STOP_OBJECTIVE,
-    ManagerRuntimeWorkCommand,
 )
 from custom_messages.enums import ObjectiveStatus
 
+OBJECTIVE_ACTIONS = frozenset({"pause", "resume", "stop", "abandon", "delete"})
+
 _DONE_WORDS = {
-    PAUSE_OBJECTIVE: "paused",
-    RESUME_OBJECTIVE: "resumed",
-    STOP_OBJECTIVE: "stopped",
-    ABANDON_OBJECTIVE: "abandoned",
-    DELETE_OBJECTIVE: "deleted",
+    "pause": "paused",
+    "resume": "resumed",
+    "stop": "stopped",
+    "abandon": "abandoned",
+    "delete": "deleted",
 }
 _PART_WORDS = {
     OBJECTIVE_PART_SCHEDULE: "schedule {id}",
@@ -51,7 +37,6 @@ _PART_WORDS = {
     OBJECTIVE_PART_TASK: "task {id} (its stop was not confirmed)",
     OBJECTIVE_PART_RECORD: "recording which links it changed",
 }
-_STATUS_PREFIX = "objective_"
 
 
 def objective_status_words(status: str) -> str:
@@ -60,15 +45,23 @@ def objective_status_words(status: str) -> str:
     return "being deleted" if status == ObjectiveStatus.DELETING.value else status
 
 
-def _parts(details: str) -> str:
-    words = []
-    for item in details.split(","):
-        part, _, item_id = item.partition(":")
+def _normalize_action(action: str) -> str:
+    normalized = str(action or "").strip().lower()
+    if normalized.endswith("_objective"):
+        normalized = normalized.removesuffix("_objective")
+    return normalized
+
+
+def _format_incomplete_parts(incomplete: Sequence[Mapping[str, Any]]) -> str:
+    words: list[str] = []
+    for item in incomplete:
+        part = str(item.get("part") or "").strip()
+        item_id = str(item.get("id") or "").strip()
         words.append(_PART_WORDS.get(part, part + " {id}").format(id=item_id).strip())
     return ", ".join(words)
 
 
-def _retry_hint(response: ManagerRuntimeWorkCommand, objective_id: str, *, for_web: bool) -> str:
+def _retry_hint(action: str, objective_id: str, *, for_web: bool) -> str:
     """How to repeat the control, on the surface the person used.
 
     The Web page offers Delete while an Objective is being deleted, but no
@@ -76,62 +69,77 @@ def _retry_hint(response: ManagerRuntimeWorkCommand, objective_id: str, *, for_w
     through chat.
     """
 
-    command = f"/{OBJECTIVE_CONTROL_WORDS[response.action]} objective {objective_id}"
+    command = f"/{action} objective {objective_id}"
     if not for_web:
         return f"Send {command} again to retry."
-    if response.action == DELETE_OBJECTIVE:
+    if action == "delete":
         return "Choose Delete again to retry."
     return f"In chat, send {command} to retry."
 
 
 def objective_control_text(
-    response: ManagerRuntimeWorkCommand, *, for_web: bool = False
+    action: str,
+    objective_id: str,
+    reply: Mapping[str, Any],
+    *,
+    for_web: bool = False,
 ) -> Optional[str]:
-    """One plain sentence for an Objective control's reply, or None when it is not one.
+    """One plain sentence for an ``objectives.*`` reply, or None when ``action`` is unknown.
 
-    ``for_web`` words the next step for the Web Runtime controls page instead
-    of chat.
+    ``for_web`` words the next step for the Web Objectives page instead of chat.
     """
 
-    objective_id = str(response.target_objective_id or "")
-    if response.action not in OBJECTIVE_CONTROL_WORDS or not objective_id:
+    normalized_action = _normalize_action(action)
+    clean_id = str(objective_id or "").strip()
+    if normalized_action not in OBJECTIVE_ACTIONS or not clean_id:
         return None
-    code, _, details = str(response.message or "").partition(":")
-    if code == OBJECTIVE_ACTION_UNAVAILABLE:
-        return (
-            f"Objective {objective_id} is {objective_status_words(details)}, so it can't be "
-            f"{_DONE_WORDS[response.action]}. Nothing was changed."
-        )
-    if code == OBJECTIVE_CONTROL_INCOMPLETE:
-        return (
-            f"Not every part finished: {_parts(details)}. "
-            + _retry_hint(response, objective_id, for_web=for_web)
-        )
-    if code == OBJECTIVE_DELETION_INCOMPLETE:
-        return (
-            f"Objective {objective_id} is still being deleted; these did not finish: "
-            f"{_parts(details)}. " + _retry_hint(response, objective_id, for_web=for_web)
-        )
+
+    outcome = str(reply.get("outcome") or "").strip()
     look_again = "Refresh the page" if for_web else "Check /objectives"
-    fixed = {
-        OBJECTIVE_CHANGED: (
-            f"Objective {objective_id} has changed since the version this request was based "
+
+    if outcome == "ok":
+        incomplete = [
+            item for item in (reply.get("incomplete") or ()) if isinstance(item, Mapping)
+        ]
+        if incomplete:
+            parts = _format_incomplete_parts(incomplete)
+            hint = _retry_hint(normalized_action, clean_id, for_web=for_web)
+            if normalized_action == "delete":
+                return (
+                    f"Objective {clean_id} is still being deleted; these did not finish: "
+                    f"{parts}. {hint}"
+                )
+            return f"Not every part finished: {parts}. {hint}"
+        status = str(reply.get("status") or "").strip()
+        if normalized_action == "delete" and status == ObjectiveStatus.DELETED.value:
+            return f"Objective {clean_id} was deleted."
+        if status:
+            return f"Objective {clean_id} is now {objective_status_words(status)}."
+        return None
+
+    if outcome == "action_unavailable":
+        current_status = str(reply.get("current_status") or "").strip()
+        if current_status == ObjectiveStatus.DELETED.value:
+            return f"Objective {clean_id} was already deleted."
+        return (
+            f"Objective {clean_id} is {objective_status_words(current_status)}, so it can't be "
+            f"{_DONE_WORDS[normalized_action]}. Nothing was changed."
+        )
+    if outcome == "changed_since_read":
+        return (
+            f"Objective {clean_id} has changed since the version this request was based "
             f"on, so nothing was done. {look_again} and try again."
-        ),
-        OBJECTIVE_NOT_FOUND: f"No Objective {objective_id} was found for you, so nothing was done.",
-        OBJECTIVE_OWNER_MISMATCH: f"Objective {objective_id} belongs to someone else, so you can't change it.",
-        OBJECTIVE_UPDATE_FAILED: (
-            f"The change to Objective {objective_id} could not be saved. Try again later; if it "
+        )
+    if outcome == "not_found":
+        return f"No Objective {clean_id} was found for you, so nothing was done."
+    if outcome == "not_allowed":
+        return f"Objective {clean_id} belongs to someone else, so you can't change it."
+    if outcome == "runtime_error":
+        return (
+            f"The change to Objective {clean_id} could not be saved. Try again later; if it "
             "keeps failing, tell an administrator."
-        ),
-        OBJECTIVE_ALREADY_DELETED: f"Objective {objective_id} was already deleted.",
-        OBJECTIVE_DELETED: f"Objective {objective_id} was deleted.",
-    }
-    if code in fixed:
-        return fixed[code]
-    if code.startswith(_STATUS_PREFIX) and response.success:
-        return f"Objective {objective_id} is now {objective_status_words(code.removeprefix(_STATUS_PREFIX))}."
+        )
     return None
 
 
-__all__ = ["objective_control_text", "objective_status_words"]
+__all__ = ["OBJECTIVE_ACTIONS", "objective_control_text", "objective_status_words"]

@@ -2,7 +2,7 @@
 
 Uploads are named by ``attachment_id``: the runtime decides which files the
 task may use (its own and, for a top-level task, its conversation's earlier
-files) and reads them only from this host's upload folders
+files) and reads them only from this host's upload folder
 (``custom_tools.task_uploads``); results by id never show where they are
 stored. A file named by path is checked and read once through the agent file
 library (``custom_tools.file_access``), and the inspection works on those
@@ -30,6 +30,7 @@ from custom_tools.task_uploads import (
     tool_result,
 )
 from custom_tools.workspace_scope import current_workspace_scope
+from custom_transport.protocol1.blob_errors import BlobError
 from runtime_settings.instance_layout import PERSON_UPLOADS_DIRNAME
 
 
@@ -70,7 +71,7 @@ def _path_summary(path: Path, size_bytes: Optional[int] = None) -> Dict[str, Any
         "kind": _kind_for_content_type(content_type),
         "size_bytes": size_bytes,
         "sha256": None,
-        "storage_refs": [{"storage_type": "local", "path": str(path)}],
+        "path": str(path),
     }
 
 
@@ -204,9 +205,27 @@ def inspect_user_attachment(
     """
     requested_chars = _safe_int(max_chars, default=DEFAULT_MAX_CHARS, minimum=1, maximum=HARD_MAX_CHARS)
     requested_lines = _safe_int(max_lines, default=DEFAULT_MAX_LINES, minimum=1, maximum=HARD_MAX_LINES)
-    if not attachment_id and path and copy_to_workspace:
-        return tool_result("error", {"error": "copy_to_workspace needs an attachment_id."})
-    source = _source(attachment_id, path)
+    resolved_attachment_id = attachment_id
+    if attachment_id and attachment_id.strip():
+        from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+        from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+        from custom_tools.runtime_context import get_agent_ref
+
+        agent = get_agent_ref()
+        if agent is not None:
+            try:
+                resolved_attachment_id = resolve_target_reference(
+                    agent,
+                    attachment_id,
+                    expected_kind=LABEL_KIND_ATTACHMENT,
+                    require_open=False,
+                )
+            except LabelIntentError as exc:
+                return tool_result(
+                    exc.code,
+                    {"error": str(exc), "valid_labels": list(exc.valid_labels)},
+                )
+    source = _source(resolved_attachment_id, path)
     if isinstance(source, dict):
         return source
     summary = source.summary()
@@ -219,14 +238,14 @@ def inspect_user_attachment(
     if copy_to_workspace and source.upload is not None:
         try:
             copied = _copy_into_task_folder(source.upload)
-        except (OSError, file_access.PathPolicyError) as exc:
+        except (OSError, file_access.PathPolicyError, BlobError) as exc:
             return _read_failed(source, exc)
         payload["workspace_path"] = str(copied)
         # Inspect the copy: the same bytes, still readable if the upload is deleted meanwhile.
         source = replace(source, copy=copied)
     try:
         payload["inspection"] = _inspection(source, content_type, max_chars=requested_chars, max_lines=requested_lines)
-    except (OSError, file_access.PathPolicyError) as exc:
+    except (OSError, file_access.PathPolicyError, BlobError) as exc:
         return _read_failed(source, exc)
     return tool_result("success", payload)
 
@@ -280,7 +299,7 @@ def _source(attachment_id: str, path: str) -> _Source | Dict[str, Any]:
     return _Source(location.path, entry.st_size)
 
 
-def _read_failed(source: _Source, exc: OSError) -> Dict[str, Any]:
+def _read_failed(source: _Source, exc: Exception) -> Dict[str, Any]:
     """The result when the file could not be read or copied; an upload's error never shows where it is stored.
 
     Once the upload was copied, an error comes from reading the copy in the

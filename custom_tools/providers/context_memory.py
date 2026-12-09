@@ -14,6 +14,7 @@ from custom_agents.after_action_report_knowledge import (
     save_review_lesson,
 )
 from custom_agents.conversation_attachments import INVENTORY_LIMIT
+from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
@@ -35,9 +36,11 @@ from custom_tools.runtime_context import (
     bound_task_id,
     get_agent_ref,
 )
+from custom_tools.tool_results import failed
 from id_generation import (
     new_id,
 )
+from storage.conversation_repository import is_memory_review_turn
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +176,9 @@ def get_conversation_turns(
             limit=limit,
             created_after=created_after or None,
             created_before=created_before or None,
+            include_memory_review_turns=False,
         )
+        turns = [turn for turn in turns if not is_memory_review_turn(turn)]
         return json.dumps(
             {
                 "conversation_id": conversation_id,
@@ -188,6 +193,62 @@ def get_conversation_turns(
         )
     except Exception as exc:
         return json.dumps({"error": str(exc)})
+
+
+@tool
+def get_history_overview(limit: int = 20) -> str:
+    """
+    See how much chat history and how many finished tasks the person you work for has stored.
+
+    Lists their conversations (newest first, with ids, the start of the first
+    request as a title, turns, dates and size) and how much is older than 30,
+    90, 180 and 365 days. Use it before `plan_history_cleanup` and to tell the
+    person what they have. It only reads, and only this person's history.
+    """
+    from access_control.identity import IdentityRejected
+    from custom_agents.history_cleanup import HistoryCleanupRefused, history_overview
+
+    agent = get_agent_ref()
+    if agent is None:
+        return json.dumps({"error": "Agent reference not set"})
+    try:
+        return json.dumps(history_overview(agent, limit=limit), default=str)
+    except (HistoryCleanupRefused, IdentityRejected) as exc:
+        return json.dumps({"error": str(exc)})
+
+
+@tool
+def plan_history_cleanup(what: str, older_than: str = "", conversation_ids: list[str] | None = None) -> str | dict[str, Any]:
+    """
+    Stage a clean-up of the person's own chat history; it deletes nothing yet.
+
+    Only when the person asks you to delete their history. `what` is
+    `conversations` (their chats everywhere, with summaries and saved tool
+    outputs), `tasks` (finished tasks) or `both`. Give `older_than` (a date,
+    YYYY-MM-DD: everything from before it) and/or `conversation_ids` (from
+    `get_history_overview`); with both, only those conversations' older part.
+    It always works on the history of the person this task is for. The
+    conversation you are answering in and conversations with work still
+    running are kept. Then show the person the result's `effect` and call
+    `apply_change(change_id, reason)`: it applies at once if they let you
+    clean up their history without asking (Settings > Access), otherwise they
+    approve this exact clean-up in the Inbox. Remembered facts are kept.
+    """
+    from access_control.identity import IdentityRejected
+    from custom_agents.history_cleanup import HistoryCleanupRefused, stage_history_cleanup
+
+    agent = get_agent_ref()
+    if agent is None:
+        return failed({"error": "Agent reference not set"})
+    try:
+        return json.dumps(
+            stage_history_cleanup(
+                agent, what=what, older_than=older_than, conversation_ids=list(conversation_ids or ())
+            ),
+            default=str,
+        )
+    except (HistoryCleanupRefused, IdentityRejected) as exc:
+        return failed({"status": "refused", "reason": str(exc)})
 
 
 def _conversation_turn_summary_payload(
@@ -351,9 +412,12 @@ def create_focused_conversation(
             conversation_id=resolved_source_conversation_id,
             start_turn=1,
             limit=200,
+            include_memory_review_turns=False,
         )
         source_turns = [
-            turn for turn in source_turns if turn.get("task_id") != current_task_id
+            turn
+            for turn in source_turns
+            if turn.get("task_id") != current_task_id and not is_memory_review_turn(turn)
         ]
         if selected_indexes is not None:
             selected_turns = [
@@ -451,8 +515,8 @@ def create_focused_conversation(
                 "context_epoch_id": epoch.get("context_epoch_id"),
                 "thread": thread,
                 "next_step_hint": (
-                    "Use this conversation_id in the generated site spec when publishing a website. "
-                    "Keep the original gateway session_key so browser chat can attach this focused thread to the user session."
+                    "Use this conversation_id in the generated site spec when publishing a website "
+                    "so browser chat attaches to this focused thread."
                 ),
             },
             default=str,
@@ -505,7 +569,9 @@ def get_conversation_context_slice(
             conversation_id=conversation_id,
             start_turn=safe_start,
             limit=safe_limit + 1,
+            include_memory_review_turns=False,
         )
+        rows = [turn for turn in rows if not is_memory_review_turn(turn)]
         has_more = len(rows) > safe_limit
         visible_rows = rows[:safe_limit]
         next_start_turn = None
@@ -631,23 +697,29 @@ def compact_conversation_context(
             thread = (
                 agent._conversation_store.get_thread(resolved_conversation_id) or {}
             )
+            summarized_through = int(thread.get("summarized_through_turn_index") or 0)
             turns = agent._conversation_store.get_recent_turns(
                 resolved_conversation_id,
                 include_pending_delivery=False,
+                after_turn_index=summarized_through,
             )
+            turns = [turn for turn in turns if not is_memory_review_turn(turn)]
             latest_turn = max(
-                [int(turn.get("turn_index") or 0) for turn in turns] or [0]
+                [int(turn.get("turn_index") or 0) for turn in turns]
+                or [summarized_through]
             )
             if latest_turn > 0:
+                through_turn = summarized_through or latest_turn
                 epoch = agent._conversation_store.create_context_epoch(
                     conversation_id=resolved_conversation_id,
                     trigger="manual",
-                    through_turn_index=int(
-                        thread.get("summarized_through_turn_index") or latest_turn
-                    ),
+                    through_turn_index=through_turn,
                     preserved_suffix_start_turn=latest_turn + 1,
                     latest_task_id=thread.get("latest_task_id"),
-                    summary_json=thread.get("synopsis_json") or {},
+                    summary_json=build_manual_epoch_summary_json(
+                        thread.get("synopsis_json") or {},
+                        through_turn_index=through_turn,
+                    ),
                     summary_markdown=thread.get("synopsis_markdown") or "",
                     rehydration_manifest={
                         "source_turn_range": [1, latest_turn],
@@ -1027,5 +1099,7 @@ CONVERSATIONS_PROVIDER = ToolProvider(
         get_conversation_context_slice,
         list_pending_after_action_reports,
         resolve_after_action_report_review,
+        get_history_overview,
+        plan_history_cleanup,
     ),
 )

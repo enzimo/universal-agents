@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -34,6 +35,7 @@ from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestRoute,
 )
+from assistant_gateway.application.response_coordinator import MESSAGE_NOT_SENT_RECONNECTING_TEXT
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.application.schedule_management import (
     GatewayScheduleApplication,
@@ -51,6 +53,9 @@ from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -206,24 +211,43 @@ class GatewayRuntimeApplication:
                 thread_id=thread_id,
             )
             current_session_key = active.session_key if active is not None else None
-        return await self._commands.execute(
-            GatewayCommandRequest(
-                raw_text=raw_text,
-                current_session_key=current_session_key,
-                channel_name=channel_name,
-                user_id=user_id,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                canonical_user_id=canonical_user_id,
-                help_text=help_text,
-                enable_debug_commands=enable_debug_commands,
-                enable_reply_command=enable_reply_command,
-                enable_channel_binding_commands=enable_channel_binding_commands,
-                query_handler=query_handler,
-                correlation_id=correlation_id,
-                private_chat=private_chat,
+        try:
+            return await self._commands.execute(
+                GatewayCommandRequest(
+                    raw_text=raw_text,
+                    current_session_key=current_session_key,
+                    channel_name=channel_name,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    canonical_user_id=canonical_user_id,
+                    help_text=help_text,
+                    enable_debug_commands=enable_debug_commands,
+                    enable_reply_command=enable_reply_command,
+                    enable_channel_binding_commands=enable_channel_binding_commands,
+                    query_handler=query_handler,
+                    correlation_id=correlation_id,
+                    private_chat=private_chat,
+                )
             )
-        )
+        except GatewayMessageServerReconnecting:
+            # Every chat app and Web Chat's message box run commands through
+            # here, so this one catch covers any command whose message to an
+            # agent the message server refused while reconnecting. Nothing was
+            # sent; the person sends the command again. (The command dispatcher
+            # itself stays free of transport imports.)
+            _LOGGER.warning(
+                "A command was not sent because the message server is reconnecting. "
+                "event=gateway_command_not_sent_reconnecting command=%s channel_name=%s session_key=%s",
+                raw_text.strip().split(maxsplit=1)[0] if raw_text.strip() else "-",
+                channel_name,
+                current_session_key or "-",
+            )
+            return GatewayCommandResult(
+                handled=True,
+                session_key=current_session_key,
+                text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+            )
 
     def is_task_progress_status_request(
         self,
@@ -266,7 +290,7 @@ class GatewayRuntimeApplication:
         thread_id: str | None = None,
         canonical_user_id: str | None = None,
     ) -> GatewaySession:
-        """Start a new chat thread; it starts with Run concurrently off."""
+        """Start a new chat thread; it starts with Run concurrently on."""
 
         route = GatewayRequestRoute(
             channel_name=channel_name,
@@ -324,30 +348,19 @@ class GatewayRuntimeApplication:
                 thread_id=thread_id,
             ),
         )
-        result: list[GatewayScheduledJob] = []
-        for schedule in schedules:
-            context = (
-                schedule.payload_meta.gateway_context if schedule.payload_meta else None
+        # A schedule the gateway made uses its schedule id as its job id (GatewayScheduleApplication.add).
+        return [
+            GatewayScheduledJob(
+                scheduled_job_id=schedule.schedule_id,
+                next_fire_at=schedule.next_fire_at,
+                task_summary=schedule.instruction_preview,
+                schedule_name=schedule.schedule_name,
+                enabled=schedule.enabled,
+                paused_until=schedule.paused_until,
+                session_key=schedule.session_key,
             )
-            scheduled_job_id = (
-                context.scheduled_job_id
-                if context is not None and context.scheduled_job_id
-                else schedule.schedule_id
-            )
-            result.append(
-                GatewayScheduledJob(
-                    scheduled_job_id=scheduled_job_id,
-                    next_fire_at=schedule.next_fire_at,
-                    task_summary=(
-                        schedule.payload.problem_statement or ""
-                    ).splitlines()[-1],
-                    schedule_name=schedule.schedule_name,
-                    enabled=schedule.enabled,
-                    paused_until=schedule.paused_until,
-                    session_key=context.session_key if context is not None else None,
-                )
-            )
-        return result
+            for schedule in schedules
+        ]
 
     def requester_timezone_for_context(
         self,
@@ -405,37 +418,43 @@ class GatewayRuntimeApplication:
         schedule_id: str,
         *,
         paused_until: str,
-        session_key: str | None = None,
     ) -> bool:
+        """Pause one scheduled job as the instance's own person (for the operator's command line)."""
         return await self._schedules.pause(
             schedule_id,
             paused_until=paused_until,
-            session_key=session_key,
+            route=self._request_context.console_route(),
         )
 
     async def resume_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.resume(schedule_id, session_key=session_key)
+        """Resume one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.resume(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     async def disable_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.disable(schedule_id, session_key=session_key)
+        """Disable one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.disable(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     async def remove_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        return await self._schedules.remove(schedule_id, session_key=session_key)
+        """Remove one scheduled job as the instance's own person (for the operator's command line)."""
+        return await self._schedules.remove(
+            schedule_id,
+            route=self._request_context.console_route(),
+        )
 
     def resolve_session(
         self,
@@ -481,9 +500,13 @@ class GatewayRuntimeApplication:
         correlation_id: str | None = None,
         expires_at: str | None = None,
         owner_canonical_user_id: str | None = None,
+        local_path: str | None = None,
     ) -> None:
-        local_path = attachment.local_path()
-        if local_path is None:
+        resolved_local_path = str(local_path or "").strip() or None
+        if resolved_local_path is None:
+            existing = self._delivery_repository.get_attachment(attachment.attachment_id)
+            resolved_local_path = existing.local_path if existing is not None and existing.local_path else None
+        if resolved_local_path is None:
             raise ValueError(
                 "Inbound attachments must include a validated local storage reference."
             )
@@ -497,7 +520,7 @@ class GatewayRuntimeApplication:
             kind=attachment.kind,
             size_bytes=attachment.size_bytes,
             sha256=attachment.sha256,
-            local_path=local_path,
+            local_path=resolved_local_path,
             expires_at=expires_at,
             owner_canonical_user_id=owner_canonical_user_id,
         )

@@ -16,7 +16,8 @@ from default_values import (
     STORAGE_DEFAULTS,
     TRANSPORT_DEFAULTS,
 )
-from runtime_settings.governance import ToolPolicySettings
+from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
+from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from runtime_settings.values import deep_merge_dicts
 from runtime_settings.values import (
     _normalize_positive_float,
@@ -60,20 +61,9 @@ def _project_transport(*, transport_cfg: dict[str, Any]) -> dict[str, Any]:
         "nats_work_max_age_seconds": transport_cfg.get(
             "work_max_age_seconds", TRANSPORT_DEFAULTS.work_max_age_seconds.value
         ),
-        "nats_presence_max_age_seconds": transport_cfg.get(
-            "presence_max_age_seconds",
-            TRANSPORT_DEFAULTS.presence_max_age_seconds.value,
-        ),
         "nats_process_consumer_inactive_threshold_seconds": transport_cfg.get(
             "process_consumer_inactive_threshold_seconds",
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
-        ),
-        "nats_user": transport_cfg.get("nats_user", TRANSPORT_DEFAULTS.nats_user.value),
-        "nats_password": transport_cfg.get(
-            "nats_password", TRANSPORT_DEFAULTS.nats_password.value
-        ),
-        "nats_credentials_file": transport_cfg.get(
-            "credentials_file", TRANSPORT_DEFAULTS.credentials_file.value
         ),
     }
 
@@ -184,6 +174,7 @@ def _project_agent(
 ) -> dict[str, Any]:
     """Project resolved agent values without reading configuration again."""
     tool_policy = ToolPolicySettings.model_validate(dict(raw_config.get("tool_policy") or {}))
+    row_retention = RowRetentionSettings.model_validate(dict(raw_config.get("retention") or {}))
     return {
         "compaction_model_provider": llm_cfg.get(
             "compaction_model_provider", LLM_DEFAULTS.compaction_model_provider.value
@@ -222,6 +213,7 @@ def _project_agent(
         # to say an output was deleted under it.
         "scratch_retention_days": tool_policy.scratch_retention_days,
         "output_retention_days": tool_policy.output_retention_days,
+        "row_retention": row_retention.model_dump(mode="json"),
         "team_templates_path": str(resolved_team_templates_path),
         "team_composition_path": str(resolved_team_composition_path),
         "mcp_profiles": dict(raw_config.get("mcp_profiles") or {}),
@@ -242,6 +234,7 @@ def _project_agent(
         ),
         "tool_allowlist": agent_cfg.get("tool_allowlist"),
         "tool_blocklist": list(agent_cfg.get("tool_blocklist", []) or []),
+        "tool_presentation": agent_cfg.get("tool_presentation", DEFAULT_TOOL_PRESENTATION),
         "network_public_origin": network_public_origin,
         "internal_website_base_url": internal_website_base_url,
         "internal_website_docs_root": internal_website_cfg.get("docs_root"),
@@ -286,6 +279,41 @@ def _project_agent(
         ),
         "request_conflict_checks": bool(
             agent_cfg.get("request_conflict_checks", AGENT_DEFAULTS.request_conflict_checks.value)
+        ),
+        "blob_retention_days": agent_cfg.get(
+            "blob_retention_days", AGENT_DEFAULTS.blob_retention_days.value
+        ),
+        "allowed_topologies": (
+            list(agent_cfg["allowed_topologies"])
+            if "allowed_topologies" in agent_cfg
+            and isinstance(agent_cfg["allowed_topologies"], (list, tuple))
+            else agent_cfg.get(
+                "allowed_topologies", list(AGENT_DEFAULTS.allowed_topologies.value)
+            )
+        ),
+        "steering_account_wait_seconds": agent_cfg.get(
+            "steering_account_wait_seconds",
+            AGENT_DEFAULTS.steering_account_wait_seconds.value,
+        ),
+        "steering_hold_seconds": agent_cfg.get(
+            "steering_hold_seconds",
+            AGENT_DEFAULTS.steering_hold_seconds.value,
+        ),
+        "steering_hold_margin_seconds": agent_cfg.get(
+            "steering_hold_margin_seconds",
+            AGENT_DEFAULTS.steering_hold_margin_seconds.value,
+        ),
+        "unreachable_overdue_seconds": agent_cfg.get(
+            "unreachable_overdue_seconds",
+            AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+        ),
+        "checkpoint_interval_seconds": agent_cfg.get(
+            "checkpoint_interval_seconds",
+            AGENT_DEFAULTS.checkpoint_interval_seconds.value,
+        ),
+        "cutoff_deadline_action": agent_cfg.get(
+            "cutoff_deadline_action",
+            AGENT_DEFAULTS.cutoff_deadline_action.value,
         ),
         "max_tool_calls_per_task": agent_cfg.get(
             "max_tool_calls_per_task", AGENT_DEFAULTS.max_tool_calls_per_task.value
@@ -345,6 +373,7 @@ def _project_security(
     secure_tool_broker_bind_host: str,
     secure_tool_broker_bind_port: int,
     secure_tool_broker_credentials_dir: str,
+    secure_tool_broker_api_request_user_agent: str,
     secure_tool_broker_internal_base_url: str,
     secure_tool_broker_public_base_url: str,
     secure_tool_broker_public_port: int,
@@ -363,6 +392,7 @@ def _project_security(
         "secure_tool_broker_bind_host": secure_tool_broker_bind_host,
         "secure_tool_broker_bind_port": secure_tool_broker_bind_port,
         "secure_tool_broker_credentials_dir": secure_tool_broker_credentials_dir,
+        "secure_tool_broker_api_request_user_agent": secure_tool_broker_api_request_user_agent,
         "secure_tool_broker_credential_state_backend": credential_state_backend,
         "secure_tool_broker_credential_catalog": credential_catalog,
         "secure_tool_broker_sealbox": sealbox,

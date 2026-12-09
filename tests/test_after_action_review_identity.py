@@ -39,7 +39,6 @@ from custom_agents import access_runtime
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.strands_agent import UniversalAgent
-from custom_agents.task_context_runtime import scheduler_signer
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -53,16 +52,23 @@ from custom_messages.enums import (
     SystemScheduleKind,
 )
 from custom_messages.records.reviews import AfterActionReportReviewBatchRecord, AfterActionReportReviewRecord
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.providers.context_memory import (
     list_pending_after_action_reports,
     resolve_after_action_report_review,
 )
+from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from tests.task_work_support import bind_task, set_agent_ref
 from storage.access_repository import AccessRepository
 from storage.knowledge_repository import create_knowledge_repository
-from tests.broker_access_support import context_signer, forget_task_context_keys, use_scheduler_key
+from tests.broker_access_support import (
+    broker_gateway_identity,
+    broker_person_ref,
+    broker_scheduler_identity,
+    forget_task_context_keys,
+)
 from tests.knowledge_support import BACKENDS, knowledge_storage
-from tests.scheduled_run_support import NOW
+from tests.scheduled_run_support import NOW, bind_test_scheduler
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -75,7 +81,7 @@ CEDAR = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 needs_cedar = pytest.mark.skipif(not CEDAR.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 
-def _build_world(db_path: str) -> SimpleNamespace:
+def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) -> SimpleNamespace:
     """The team lead in the manager process, over one SQLite database."""
 
     tasks = TaskManager(db_path=db_path)
@@ -109,7 +115,19 @@ def _build_world(db_path: str) -> SimpleNamespace:
         manager, batch
     )
     _record_people(tasks, {ANN: PersonStanding.ACTIVE, BOB: PersonStanding.ACTIVE})
-    return SimpleNamespace(tasks=tasks, store=store, manager=manager, db_path=db_path)
+    sched = (
+        bind_test_scheduler(monkeypatch, store=store, team_id=TEAM, storage_settings=tasks.storage_settings)
+        if monkeypatch is not None
+        else None
+    )
+    return SimpleNamespace(
+        tasks=tasks,
+        store=store,
+        manager=manager,
+        db_path=db_path,
+        scheduler=sched.scheduler if sched is not None else None,
+        verifier=sched.verifier if sched is not None else None,
+    )
 
 
 def _record_people(tasks: TaskManager, standings: dict[str, PersonStanding]) -> None:
@@ -119,6 +137,7 @@ def _record_people(tasks: TaskManager, standings: dict[str, PersonStanding]) -> 
         TEAM,
         [
             TeamPersonV1(
+                person_ref=broker_person_ref(person_id),
                 team_id=TEAM,
                 person_id=person_id,
                 standing=standing,
@@ -133,17 +152,20 @@ def _record_people(tasks: TaskManager, standings: dict[str, PersonStanding]) -> 
 
 @pytest.fixture
 def keys(monkeypatch: pytest.MonkeyPatch):
-    """This process holds the scheduler key and trusts the gateway's, as the manager process does."""
+    """Trust the test protocol 1 authority (gateway + scheduler)."""
 
-    use_scheduler_key(monkeypatch)
+    from tests.broker_access_support import use_broker_authority_verifier
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
     set_agent_ref(None)
 
 
 @pytest.fixture
-def world(tmp_path: Path, keys):
-    return _build_world(str(tmp_path / "manager.db"))
+def world(tmp_path: Path, keys, monkeypatch: pytest.MonkeyPatch):
+    return _build_world(str(tmp_path / "manager.db"), monkeypatch)
 
 
 # -- helpers ------------------------------------------------------------------------------
@@ -152,11 +174,13 @@ def world(tmp_path: Path, keys):
 def _person_meta(person_id: str) -> MessageMeta:
     """A request's meta as the gateway sends it: the person and their signed context."""
 
+    from tests.broker_access_support import signed_task_token
+
     return MessageMeta(
         from_agent_name="gateway",
         gateway_context=GatewayContext(
             canonical_user_id=person_id,
-            task_context=context_signer().issue(team_id=TEAM, person_id=person_id, person_roles=("admin",)),
+            task_context=signed_task_token(person_id, team_id=TEAM, roles=("admin",)),
         ),
     )
 
@@ -164,12 +188,12 @@ def _person_meta(person_id: str) -> MessageMeta:
 def _system_meta() -> MessageMeta:
     """A maintenance run's meta: signed by the scheduler for no person."""
 
-    signer = scheduler_signer()
-    assert signer is not None
+    from tests.broker_access_support import signed_scheduler_token
+
     return MessageMeta(
         from_agent_name="scheduler",
         gateway_context=GatewayContext(
-            task_context=signer.issue(team_id=TEAM, person_id=None, schedule_id="sched_maintenance")
+            task_context=signed_scheduler_token(None, team_id=TEAM, schedule_id="sched_maintenance")
         ),
     )
 
@@ -226,7 +250,24 @@ def _owner(schedule: ScheduledMessage) -> str | None:
 
 
 def _fire(world, schedule: ScheduledMessage) -> None:
-    assert asyncio.run(enqueue_fired_scheduled_task(world.manager, schedule.schedule_id, schedule)) is True
+    if world.scheduler is not None:
+        world.scheduler.renew_permits()
+    claim_token = None
+    if world.store.run_permit(schedule.schedule_id) is None and world.store.get_row(schedule.schedule_id) is not None:
+        with world.store._repository._connect() as conn:
+            conn.execute(
+                "UPDATE scheduled_messages SET next_fire_at = ?, claimed_by_agent_id = NULL, claim_token = NULL WHERE schedule_id = ?",
+                ("2000-01-01T00:00:00+00:00", schedule.schedule_id),
+            )
+            conn.commit()
+        claimed = world.store.claim_next_due(
+            claimer_agent_id=MANAGER_ID, claimer_named_agent_type=LEAD_TYPE, claimer_team_id=TEAM
+        )
+        if claimed is not None and claimed["schedule_id"] == schedule.schedule_id:
+            claim_token = claimed["claim_token"]
+    assert asyncio.run(
+        enqueue_fired_scheduled_task(world.manager, schedule.schedule_id, schedule, claim_token=claim_token)
+    ) is True
 
 
 def _access_agent(world, task_id: str) -> SimpleNamespace:
@@ -328,20 +369,37 @@ def test_an_existing_review_cannot_be_reassigned_to_another_person(world) -> Non
 
 
 def _historical_meta(world, source: str) -> MessageMeta:
-    started = datetime.now(timezone.utc) - timedelta(days=8)
+    now = datetime.now(timezone.utc)
+    started = now - timedelta(minutes=30)
+    expired = now - timedelta(minutes=5)
     if source == "expired_context":
-        signed = context_signer().issue(team_id=TEAM, person_id=ANN, person_roles=("admin",), now=started)
+        signed = AuthorityTokenRecord.model_validate(
+            root_task_token(
+                broker_gateway_identity(TEAM),
+                team=TEAM,
+                root_task_id="task_historical",
+                request_id="task_context_historical",
+                person_ref=broker_person_ref(ANN),
+                issued=started,
+                expires_at=expired,
+            )
+        )
         return MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, task_context=signed))
-    signer = scheduler_signer()
-    assert signer is not None
     schedule = ScheduledMessage(
         schedule_id="sched_finished_source", repeat_count=1,
         payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="One-shot delegated work."),
         payload_meta=_person_meta(ANN), next_fire_at=started.isoformat(),
     )
     world.store.add(schedule, claim_team_id=TEAM, claim_named_agent_type="WebResearchAgent")
-    permit = signer.issue_permit(
-        team_id=TEAM, schedule_id=schedule.schedule_id, person_id=ANN, now=started, lifetime=timedelta(days=7),
+    permit = AuthorityTokenRecord.model_validate(
+        schedule_permit_token(
+            broker_scheduler_identity(TEAM),
+            team=TEAM,
+            schedule_id=schedule.schedule_id,
+            person_ref=broker_person_ref(ANN),
+            issued=started,
+            expires_at=expired,
+        )
     )
     # A finished one-shot schedule no longer exists when the report arrives.
     world.store.update_after_fire(schedule.schedule_id)

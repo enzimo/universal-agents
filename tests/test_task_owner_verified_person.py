@@ -33,7 +33,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.identity import ENV_VERIFY_KEYS
 from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
@@ -42,7 +41,11 @@ from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 
 # The admission harness (tests.test_turn_action_outbox._make_agent) runs in this team.
 TEAM = "test_team"
@@ -55,8 +58,8 @@ NOW = "2026-10-11T00:00:00+00:00"
 
 @pytest.fixture(autouse=True)
 def _verify_keys(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
     forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
@@ -82,27 +85,21 @@ def _lead(tmp_path: Path):
     return agent
 
 
-def _request_task(task_id: str) -> Task:
-    return Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
-
-
 def _signed_for(
     person: str | None,
     *,
     claims: str | None,
     task_id: str = "t1",
-    conversation_id: str | None = None,
+    problem_statement: str = "Ann's private question",
 ) -> GatewayContext:
-    task = _request_task(task_id)
-    conv_id = f"c_{task_id}" if conversation_id is None else conversation_id
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=problem_statement)
     signed = (
-        context_signer().issue(
+        signed_task_token(
+            person,
             team_id=TEAM,
-            person_id=person,
-            person_roles=("member",),
-            root_task_id=task.task_id,
-            conversation_id=conv_id,
-            context_id=request_context_id(task),
+            roles=("member",),
+            root_task_id=task_id,
+            request_id=request_context_id(task, conversation_id=f"c_{task_id}"),
         )
         if person
         else None
@@ -113,7 +110,7 @@ def _signed_for(
 async def _admit(agent, gateway_context: GatewayContext, *, task_id: str = "t1") -> None:
     await task_message_runtime._handle_task_request(
         agent,
-        _request_task(task_id),
+        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question"),
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
         MessageMeta(
             conversation_id=f"c_{task_id}",
@@ -189,13 +186,12 @@ async def test_a_subtask_works_for_its_parents_verified_person(tmp_path) -> None
 def test_a_permit_backed_scheduled_run_is_archived_as_its_schedule_owners(tmp_path, monkeypatch) -> None:
     """A worker without the scheduler key starts the run with its schedule's permit (``schedule_permits``)."""
 
-    from custom_agents.schedule_permits import renew_schedule_permits
     from tests import scheduled_run_support as runs
 
     world = runs.build_world(tmp_path, monkeypatch)
     runs.record_people(world, (runs.ANN, PersonStanding.ACTIVE, ("member",)))
     runs.save_schedule(world)
-    renew_schedule_permits(world.manager, signer=world.signer)
+    runs.issue_permits(world)
 
     async def start_run() -> dict:
         await runs.subscribe(world)

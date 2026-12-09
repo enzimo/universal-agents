@@ -1,6 +1,7 @@
 """Agent management support for the trusted Strands tool surface."""
 
 import json
+from typing import Any
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -9,10 +10,8 @@ from strands import tool
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import AgentCreationResultV1
 from custom_agents.team_templates import load_team_templates, summarize_team_templates
-from custom_messages.contracts.control_v1 import AGENT_STATUS_RUNTIME_ONLY_FIELDS, AgentCreationRequest, AgentStatus
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.control_v1 import AGENT_STATUS_RUNTIME_ONLY_FIELDS, AgentCreationRequest
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import ControlType, MessageMetaType, RoutingType
 from custom_tools.agent_team_port import current_agent_type_map
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
@@ -25,8 +24,10 @@ if TYPE_CHECKING:
 
 
 from custom_tools.providers._runtime import (
+    CONTROL_WAIT_MARGIN_SECONDS,
     _run_agent_coroutine,
     _send_control_instruction_payload,
+    control_reply_seconds,
 )
 from custom_tools.providers.diagnostics import (
     build_runtime_pressure_snapshot,
@@ -65,14 +66,29 @@ def _instantiate_agent_request(
     return agent.handle_agent_creation_request(request, header, meta)
 
 
+def _refused_for_another_contract(result: AgentCreationResultV1) -> Optional[str]:
+    """The model's answer when the process runs another message contract and starts no agents; else None."""
+
+    from custom_agents.agent_instantiation_service import LAUNCH_REFUSED_OTHER_CONTRACT, NO_NEW_WORK_MESSAGE
+
+    if result.results and all(item.reason == LAUNCH_REFUSED_OTHER_CONTRACT for item in result.results):
+        return json.dumps({"error": NO_NEW_WORK_MESSAGE, "reason_code": LAUNCH_REFUSED_OTHER_CONTRACT})
+    return None
+
+
 @tool
 def get_known_agents() -> str:
     """
-    Get a map of all known agents and their current status.
+    Get the team's live agents as this agent knows them.
 
-    Returns information about other agents that this agent has received
-    status updates from. Useful for understanding what agents are available
-    for task delegation.
+    The list comes from the team's signed agent records: every other agent
+    whose host keeps reporting, with its type, name, whether it is the team
+    lead, paused or busy, and whether it takes new work. An agent that left,
+    or whose host stopped reporting, is not listed. Each entry's last_seen_at
+    is when this agent last took that entry as it now stands (its record last
+    changed), not a time the other agent wrote. What an agent is doing now
+    (its task, queue, skills or findings) is not here: ask it with
+    query_agent_state(live="true").
 
     Returns:
         JSON string containing a map of agent IDs to their AgentStatus objects.
@@ -84,6 +100,87 @@ def get_known_agents() -> str:
     return agent.known_agents.model_dump_json(
         exclude={"agent_map": {"__all__": set(AGENT_STATUS_RUNTIME_ONLY_FIELDS)}}
     )
+
+
+# How long query_agent_state(live=true) waits for the agents' answers, all asked at once.
+LIVE_STATUS_SECONDS = 10.0
+
+
+async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dict[str, dict[str, Any]]:
+    """Each target's own status answer (``agent.status``), asked at once under one deadline, or why it has none.
+
+    ``targets`` maps what the caller asked for (a name or an id) to the agent id. One target's
+    failure, whatever it is, is reported for that target only (``agent_requests.ask_each``).
+    """
+
+    from custom_agents.agent_requests import ask_each, cannot_ask
+
+    blocked = cannot_ask(agent, need_view=False)
+    if blocked is not None:
+        return {asked: {"outcome": "unavailable", "message": blocked.reason} for asked in targets}
+    answers = await ask_each(agent, "agent.status", {"level": level}, set(targets.values()), timeout=LIVE_STATUS_SECONDS)
+    found: dict[str, dict[str, Any]] = {}
+    for asked, target_id in targets.items():
+        answer = answers[target_id]
+        if isinstance(answer, Exception):
+            logger.info("An agent's live status could not be read. event=agent_live_status_unavailable agent_id=%s "
+                        "target_agent_id=%s error_type=%s error=%s", agent.id, target_id, type(answer).__name__, answer)
+            answer = {"outcome": "unavailable", "message": f"{type(answer).__name__}: {answer}"}
+        found[asked] = answer
+    return found
+
+
+def _matching_team_view_roster(
+    agent: Any,
+    filters: dict[str, Any],
+    *,
+    team_id: str,
+) -> Optional[list[dict[str, Any]]]:
+    """Return filtered roster entries from the host's ready ``TeamViewReader``, or ``None`` if unavailable (B6)."""
+
+    from custom_agents.agent_requests import process_host
+
+    host = process_host()
+    reader = getattr(host, "team_view_reader", None) if host is not None else None
+    ready = getattr(reader, "ready", None)
+    if reader is None or ready is None or not ready.is_set():
+        return None
+    snap = reader.snapshot()
+    effective_team = team_id or str(getattr(agent, "team_id", "") or "")
+    if effective_team and snap.team != effective_team:
+        return []
+    name_filter = str(filters.get("agent_name", "") or "").lower()
+    type_filter = str(filters.get("named_agent_type", "") or "")
+    exec_filter = filters.get("is_executing")
+    cap_filter = filters.get("has_execution_capacity")
+
+    matched: list[dict[str, Any]] = []
+    for agent_id in sorted(snap.roster):
+        entry = snap.roster[agent_id]
+        if type_filter and entry.agent_type != type_filter:
+            continue
+        if name_filter:
+            candidate_names = f"{entry.display_name or ''} {entry.agent}".lower()
+            if name_filter not in candidate_names:
+                continue
+        if exec_filter is True and entry.availability != "busy":
+            continue
+        if exec_filter is False and entry.availability == "busy":
+            continue
+        if cap_filter is True and entry.availability != "available":
+            continue
+        if cap_filter is False and entry.availability == "available":
+            continue
+        matched.append(
+            {
+                "agent": entry.agent,
+                "display_name": entry.display_name,
+                "agent_type": entry.agent_type,
+                "role": entry.role,
+                "availability": entry.availability,
+            }
+        )
+    return matched
 
 
 @tool
@@ -114,21 +211,29 @@ def query_agent_state(
         team_id: Filter by team ID (exact match).
 
     Args:
-        live: When "true", "1", or "yes", also send live AgentStatus request messages
-            before returning. This does not wait for replies; it triggers refresh and
-            returns the current persisted snapshot.
-        target_agent: Optional explicit agent ID/name to refresh when `live=true`.
-        info_level: Live refresh detail level when `live=true` - "basic" or "full".
+        live: When "true", "1", or "yes", also ask each matching live agent (or `target_agent`) for
+            its status now, all at once, waiting at most 10 seconds in all, and include each answer
+            under "live_status"; an agent that could not be asked or did not answer gets
+            {"outcome": "unavailable", "message": <why>}. When `target_agent` is omitted, roster
+            entries already marked `availability="offline"` are skipped from live probes.
+        target_agent: Optional explicit agent ID/name to ask when `live=true`.
+        info_level: Detail of the live answer when `live=true` - "basic" or "full" (full adds diagnostics).
 
     Returns:
-        JSON object containing matching AgentStatus rows and optional live-refresh metadata.
+        JSON object with:
+        - "returned": count of matching local AgentStatus rows.
+        - "agents": matching AgentStatus rows from the local state store.
+        - "roster" (included whenever the verified UA1_TEAM_VIEW_<team> reader is ready):
+          matching verified team-view roster entries with `agent`, `display_name`, `agent_type`,
+          `role`, and signed `availability` (`available`, `busy`, `paused`, `exiting`, `offline`).
+        - "live_status" (when `live` is true): each probed agent's direct `agent.status` answer.
     """
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
 
     agent_state_store = getattr(agent, "_agent_state_store", None)
-    filters = {}
+    filters: dict[str, Any] = {}
     if agent_name:
         filters["agent_name"] = agent_name
     if agent_type:
@@ -150,99 +255,67 @@ def query_agent_state(
 
     try:
         live_requested = live.lower() in ("true", "1", "yes")
-        live_targets: list[str] = []
-        if live_requested:
-            current_task_id = bound_task_id()
-            current_task_info = (
-                agent.task_manager.operations_runtime.run_sync(
-                    agent.task_manager.get_task_info, current_task_id
-                )
-                if current_task_id
-                else None
-            )
-            conversation_id = getattr(
-                getattr(current_task_info, "meta", None), "conversation_id", None
-            )
-            request_timezone = getattr(
-                getattr(current_task_info, "meta", None), "request_timezone", None
-            )
-            info_type = (
-                ControlType.STATUS_REQUEST_FULL
-                if info_level == "full"
-                else ControlType.STATUS_REQUEST_BASIC
-            )
-            status_request = AgentStatus(
-                self_id=agent.id,
-                team_id=agent.team_id,
-                named_agent_type=agent.named_agent_type,
-                is_paused=bool(getattr(agent, "paused", False)),
-                is_executing=bool(getattr(agent, "is_executing", False)),
-                has_execution_capacity=bool(
-                    getattr(agent, "_has_execution_capacity", lambda: False)()
-                ),
-                is_busy=bool(getattr(agent, "is_executing", False)),
-                name=agent.name,
-                agent_role=agent.role,
-                status_type=MessageMetaType.REQUEST,
-                info_type=info_type,
-            )
-
-            if target_agent:
-                live_targets = [target_agent]
-            else:
-                if agent_state_store is None:
-                    return json.dumps(
-                        {"error": "AgentStateStore not initialized on this agent."}
-                    )
-                matched_statuses = agent_state_store.query(filters)
-                live_targets = [
-                    status.self_id
-                    for status in matched_statuses
-                    if status.self_id
-                ]
-
-            for raw_target in live_targets:
-                routing_key = agent._agent_id_by_name.get(raw_target, raw_target)
-                target_is_known_name = raw_target in agent._agent_id_by_name
-                envelope = MessageEnvelope(
-                    msg_content=status_request,
-                    msg_header=MessageHeader(
-                        from_agent_id=agent.id,
-                        to_routing_path=RoutingType.ALL_AGENTS_ROUTE
-                        if target_is_known_name
-                        else routing_key,
-                        response_routing_key=getattr(
-                            agent, "_operational_queue_name", None
-                        )
-                        or agent.id,
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name=agent.name,
-                        to_agent_name=raw_target if target_is_known_name else None,
-                        conversation_id=conversation_id,
-                        request_timezone=request_timezone,
-                    ),
-                )
-                _run_agent_coroutine(agent, agent._send_operational_message(envelope))
-
+        roster_entries = _matching_team_view_roster(agent, filters, team_id=team_id)
         if agent_state_store is None:
-            if live_requested and target_agent:
-                results = []
-            else:
+            if not (live_requested and target_agent) and roster_entries is None:
                 return json.dumps(
                     {"error": "AgentStateStore not initialized on this agent."}
                 )
+            results = []
         else:
             results = agent_state_store.query(filters)
-        return json.dumps(
-            {
-                "returned": len(results),
-                "live_refresh_requested": live_requested,
-                "live_refresh_targets": live_targets,
-                "agents": [r.model_dump(exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS)) for r in results],
-            },
-            default=str,
-        )
+
+        live_answers: dict[str, Any] = {}
+        if live_requested:
+            if target_agent:
+                live_targets = [target_agent]
+            else:
+                # F9: Exclude agents marked offline in the verified team-view roster before
+                # adding targets from either AgentStateStore or the roster itself.
+                offline_roster_ids = {
+                    str(item["agent"])
+                    for item in (roster_entries or ())
+                    if str(item.get("availability", "")) == "offline"
+                }
+                seen_targets: set[str] = set()
+                live_targets = []
+                for status in results:
+                    if (
+                        status.self_id
+                        and status.self_id not in offline_roster_ids
+                        and status.self_id not in seen_targets
+                    ):
+                        seen_targets.add(status.self_id)
+                        live_targets.append(status.self_id)
+                for roster_item in roster_entries or ():
+                    roster_agent_id = str(roster_item["agent"])
+                    if (
+                        roster_agent_id
+                        and roster_agent_id not in offline_roster_ids
+                        and roster_agent_id not in seen_targets
+                    ):
+                        seen_targets.add(roster_agent_id)
+                        live_targets.append(roster_agent_id)
+            if live_targets:
+                level = "full" if info_level == "full" else "basic"
+                name_map = getattr(agent, "_agent_id_by_name", None) or {}
+                targets = {raw: name_map.get(raw, raw) for raw in live_targets}
+                # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
+                live_answers = _run_agent_coroutine(
+                    agent,
+                    _live_statuses(agent, targets, level),
+                    timeout=LIVE_STATUS_SECONDS + CONTROL_WAIT_MARGIN_SECONDS,
+                )
+
+        payload: dict[str, Any] = {
+            "returned": len(results),
+            "agents": [r.model_dump(exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS)) for r in results],
+        }
+        if roster_entries is not None:
+            payload["roster"] = roster_entries
+        if live_requested:
+            payload["live_status"] = live_answers
+        return json.dumps(payload, default=str)
     except Exception as e:
         return json.dumps({"error": f"Failed to query AgentStateStore: {e}"})
 
@@ -290,8 +363,9 @@ def instantiate_agent(
     Create a new agent of the specified type.
 
     Instantiates a new specialist agent that will connect to the NATS
-    message bus and be available for task delegation. The new agent
-    will broadcast its status when it becomes operational.
+    message bus and be available for task delegation. Once it has started
+    and takes work, its record lists it for the team (get_known_agents),
+    usually within seconds; a delegation to it by name waits for that.
 
     Args:
         agent_type: The named agent type to instantiate (e.g., "CodeWritingAgent",
@@ -334,15 +408,16 @@ def instantiate_agent(
         )
 
     try:
-        return _instantiate_agent_request(
+        result = _instantiate_agent_request(
             agent,
             agent_type,
             team_id,
             mcp_profile_names,
             idle_ttl_seconds,
-        ).model_dump_json()
+        )
     except Exception as e:
         return f"Error instantiating agent: {e}"
+    return _refused_for_another_contract(result) or result.model_dump_json()
 
 
 @tool
@@ -461,6 +536,9 @@ def instantiate_team_template(
                 result = _instantiate_agent_request(
                     agent, member_agent_type, target_team_id, mcp_profile_names
                 )
+                refused = _refused_for_another_contract(result)
+                if refused is not None:
+                    return refused  # nothing else would start either
                 if not result.accepted:
                     errors.append(f"{member_agent_type}: {result}")
                     continue
@@ -511,7 +589,7 @@ def send_control_instruction(target_agent: str, instruction: str) -> str:
         instruction: The control instruction - one of: "pause", "resume", "exit"
 
     Returns:
-        Confirmation that the instruction was sent, or error message.
+        What the agent answered (for example "paused" or "already paused"), or why it could not be reached.
     """
     valid_instructions = ["pause", "resume", "exit"]
     if instruction.lower() not in valid_instructions:
@@ -521,17 +599,21 @@ def send_control_instruction(target_agent: str, instruction: str) -> str:
     if agent is None:
         return "Error: Agent reference not set"
 
+    normalized_instruction = instruction.lower()
     try:
-        normalized_instruction = instruction.lower()
-        _run_agent_coroutine(
+        # Waits longer than the request may take, so the request's own deadline answers first.
+        return _run_agent_coroutine(
             agent,
             _send_control_instruction_payload(
                 agent, target_agent, normalized_instruction
             ),
+            timeout=control_reply_seconds() + CONTROL_WAIT_MARGIN_SECONDS,
         )
-
-        return f"Control instruction '{normalized_instruction}' sent to {target_agent}"
-
+    except TimeoutError as e:
+        return (
+            f"{target_agent} did not answer in time ({e}), so whether it will "
+            f"{normalized_instruction} is unknown. Check its state with query_agent_state(live=true)."
+        )
     except Exception as e:
         return f"Error sending control instruction: {e}"
 

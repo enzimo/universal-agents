@@ -225,17 +225,21 @@ async def send_chat_notice(
     reason: str,
     correlation_id: str,
     source_task_id: str | None,
+    for_administrators: bool = False,
 ) -> bool:
     """Send one notice to a person's chat through the gateway; False without a route."""
     if route is None:
         return False
-    # A standalone notice: never a scheduled run's result, and never the answer
-    # to the chat's current request.
+    # A standalone notice from the team lead: never a scheduled run's result,
+    # never the answer to the chat's current request, and never bound to an
+    # old task's (possibly already expired) root-task authority token.
     context = route.gateway_context.model_copy(
         update={
             "scheduled_job_id": None,
             "schedule_owner_agent_id": None,
             "heartbeat_source_id": None,
+            "task_context": None,
+            "schedule_run": None,
             "delivery_mode": "autonomous",
         }
     )
@@ -262,7 +266,14 @@ async def send_chat_notice(
             idempotency_key=correlation_id,
         ),
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=route.routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(
+        agent,
+        message=envelope,
+        routing_key=route.routing_key,
+        for_administrators=for_administrators,
+    )
     return True
 
 

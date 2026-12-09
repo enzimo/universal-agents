@@ -10,8 +10,12 @@ The service decides:
 2. **Where a team change goes.** An agent working for a person never changes
    the team space directly: its change becomes a pending contribution, private
    to that person, until the curator (working for that person) or the person
-   publishes it. System work and people editing in the gateway change the
-   team space directly.
+   publishes it. The one exception is advance approval: when the agent and
+   the person both hold ``fn:knowledge_publish`` for this work (decided by the
+   ``may_publish`` port, ``custom_agents.knowledge_publish_access``), a write,
+   note or archive without review flags is applied at once, with a fixed
+   history entry (``PUBLISHED_WITH_ADVANCE_APPROVAL``). System work and people
+   editing in the gateway change the team space directly.
 3. **What is never stored** (``knowledge_base.sensitive_content``): blocked
    content is refused everywhere; contact details, birth dates and text
    copied from the person's own memories are flagged for review on team-bound
@@ -29,7 +33,7 @@ The service decides:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
@@ -41,6 +45,7 @@ from access_control.ownership import (
 )
 from id_generation import new_id
 from knowledge_base.records import (
+    ConfirmedChange,
     ActivityReport,
     PageProblems,
     CODE_CONFLICT,
@@ -67,8 +72,10 @@ from knowledge_base.records import (
     PageMerge,
     SearchHit,
 )
+from knowledge_base.milestones import NoticeSender, notify_revision_milestone_if_needed
 from knowledge_base.sensitive_content import SensitiveContentRules
 from knowledge_base.text import link_targets, overlaps, query_terms, slugify, text_fingerprint, written_links
+from storage.operation_outcomes import CommandOutcome
 from storage.knowledge_repository import utc_text
 from knowledge_base.vocabulary import (
     CONTRIBUTION_ID_PREFIX,
@@ -95,6 +102,16 @@ PUBLISHED_AFTER_REVIEW: dict[ChangeKind, str] = {
     ChangeKind.EDIT: "Edit published after review",
     ChangeKind.ARCHIVE: "Archived after review",
 }
+# The team history entry of a change applied under the person's advance
+# approval (fn:knowledge_publish), written by trusted code for the same reason
+# as PUBLISHED_AFTER_REVIEW: the agent's own summary of work for one person may
+# carry that person's private context.
+PUBLISHED_WITH_ADVANCE_APPROVAL: dict[ChangeKind, str] = {
+    ChangeKind.CREATE: "New page published with advance approval",
+    ChangeKind.EDIT: "Edit published with advance approval",
+    ChangeKind.RESTORE: "Restored with advance approval",
+    ChangeKind.ARCHIVE: "Archived with advance approval",
+}
 # The longest freeze a curator or person may set (a week).
 MAX_FREEZE_MINUTES = 7 * 24 * 60
 _PERSONAL_PAGES_COMPARED = 100
@@ -108,6 +125,9 @@ _LINKS_RESOLVED = 100
 
 # Text of the person's own memories and personal pages, for the overlap check.
 PersonalTexts = Callable[[str], Iterable[str]]
+# Whether the acting agent may change team pages directly in this work for a
+# person (advance approval, fn:knowledge_publish); asked only when it applies.
+MayPublish = Callable[[KnowledgeActor], bool]
 
 
 @dataclass(frozen=True)
@@ -179,6 +199,8 @@ class KnowledgeService:
         *,
         settings: KnowledgeSettings,
         personal_texts: Optional[PersonalTexts] = None,
+        send_notice_once: Optional[NoticeSender] = None,
+        may_publish: Optional[MayPublish] = None,
         logger: Optional[logging.Logger] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -189,6 +211,8 @@ class KnowledgeService:
             (pattern.name, pattern.pattern) for pattern in settings.sensitive_content.blocked_patterns
         )
         self._personal_texts = personal_texts
+        self._send_notice_once = send_notice_once
+        self._may_publish = may_publish
         self._logger = logger or logging.getLogger(__name__)
         self._clock = clock
 
@@ -262,18 +286,22 @@ class KnowledgeService:
         limit: int,
         offset: int = 0,
         status: PageStatus = PageStatus.ACTIVE,
+        page_type: str = "",
+        tag: str = "",
     ) -> tuple[list[SearchHit], int]:
-        """One page of a person's page list in one space, and how many pages match in all.
+        """One page of a person's page list, and how many pages match in all.
 
         For the Web Chat Knowledge page, which pages 20 at a time with a total
         (``ui/DESIGN.md``); ``search`` stays bounded by ``search.max_results``
-        for agents. Spaces follow the same rules as ``search``. Active pages
+        for agents. Spaces, and the type and tag filters, follow the same rules
+        as ``search``, and the total counts with the same filters. Active pages
         are shown by default; archived pages can be listed separately to restore them.
         """
 
         self._require_enabled()
         spaces = self._readable_spaces(actor, space)
         terms = query_terms(query)
+        filters = {"page_type": _page_type(page_type) if page_type else "", "tag": slugify(tag) if tag else ""}
         hits = self._repository.search(
             team_id=actor.team_id,
             reader_person_id=actor.work_person_id,
@@ -282,13 +310,15 @@ class KnowledgeService:
             limit=min(max(int(limit), 1), _BROWSE_PAGE_LIMIT),
             offset=max(int(offset), 0),
             status=status,
+            **filters,
         )
         total = self._repository.count_pages(
-            team_id=actor.team_id, reader_person_id=actor.work_person_id, spaces=spaces, terms=terms, status=status
+            team_id=actor.team_id, reader_person_id=actor.work_person_id, spaces=spaces, terms=terms, status=status,
+            **filters,
         )
         return hits, total
 
-    def page_links(self, page: KnowledgePage, body: str) -> list[PageLink]:
+    def page_links(self, page: KnowledgePage, body: str, *, check_exists: bool = True) -> list[PageLink]:
         """Where each ``[[link]]`` in ``body`` (shown on ``page``) leads, for the Web Chat Knowledge page.
 
         The same rules as the stored links (``link_targets``): a bare name stays
@@ -296,6 +326,8 @@ class KnowledgeService:
         A merged page's name counts as existing, because opening it reaches the
         page it was merged into. Only pages the reader of ``page`` may read are
         named: a personal link stays in ``page``'s own person's space.
+        ``check_exists`` False reads nothing and marks every link missing (for
+        sizing a reply inside a change's transaction, ``team_services.knowledge``).
         """
 
         links: list[PageLink] = []
@@ -305,7 +337,7 @@ class KnowledgeService:
                 continue
             space, slug = resolved[0]
             key = PageKey(page.team_id, space, page.owner_person_id if space is KnowledgeSpace.PERSONAL else "", slug)
-            exists = (
+            exists = check_exists and (
                 self._repository.get_redirect_target(key) is not None or self._repository.get_page(key) is not None
             )
             links.append(PageLink(written=written, space=space.value, slug=slug, exists=exists))
@@ -335,6 +367,20 @@ class KnowledgeService:
             pending_contributions=pending,
             redirected_from=redirected_from,
         )
+
+    def backlinks_to_name(self, actor: KnowledgeActor, reference: str) -> list[KnowledgePage]:
+        """The backlinks ``read`` would show for a page not created yet: pages the actor may read that link to its name.
+
+        For sizing a new page's reply before it is saved (``team_services.knowledge``).
+        """
+
+        key = self.page_key(actor, reference)
+        stand_in = KnowledgePage(
+            page_id="", team_id=key.team_id, space=key.space, owner_person_id=key.owner_person_id, slug=key.slug,
+            title="", page_type="", summary="", tags=(), body="", status=PageStatus.ACTIVE, revision=0,
+            frozen_until_utc=None, created_at_utc="", updated_at_utc="", updated_by_kind="", updated_by_agent_type="",
+        )
+        return self._repository.backlinks(stand_in, reader_person_id=actor.work_person_id, limit=_BACKLINKS_SHOWN)
 
     def history(self, actor: KnowledgeActor, reference: str, *, limit: int = 10) -> tuple[KnowledgePage, list[KnowledgeRevision]]:
         page = self._existing_page(actor, reference)
@@ -370,8 +416,13 @@ class KnowledgeService:
         change_summary: str = "",
         confirm_review: bool = False,
         write_key: Optional[KnowledgeWriteKey] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> WriteResult:
-        """Create (``base_revision`` 0) or edit a page, or propose the change when it needs review."""
+        """Create (``base_revision`` 0) or edit a page, or propose the change when it needs review.
+
+        ``command_outcome``: a person's command from the team services, whose outcome the
+        store keeps with the change (``storage.operation_outcomes``).
+        """
 
         self._require_enabled()
         receipt = self._write_receipt(actor, write_key)
@@ -380,7 +431,7 @@ class KnowledgeService:
         try:
             return self._write_draft(
                 actor, reference, draft, base_revision=base_revision, change_summary=change_summary,
-                confirm_review=confirm_review, write_key=write_key,
+                confirm_review=confirm_review, write_key=write_key, command_outcome=command_outcome,
             )
         except KnowledgeError:
             # Another identical call may commit after the initial receipt read
@@ -401,6 +452,7 @@ class KnowledgeService:
         change_summary: str,
         confirm_review: bool,
         write_key: Optional[KnowledgeWriteKey],
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> WriteResult:
         """Validate and save the draft; the write dispatcher handles committed retries."""
 
@@ -440,18 +492,24 @@ class KnowledgeService:
             page_id=current.page_id if current else "",
             action=WriteAction.CREATE if current is None else WriteAction.EDIT,
         )
-        if self._needs_contribution(actor, key):
+        direct_summary = self._direct_summary(
+            actor, key, review, change_kind, change_summary, page_id=current.page_id if current else ""
+        )
+        if direct_summary is None:
             kind = ContributionKind.CREATE if current is None else ContributionKind.EDIT
             return self._propose(
                 actor, key, kind, page_draft, current, base_revision, change_summary, review, write_key=write_key
             )
+        change_summary = direct_summary
         self._require_review_confirmed(actor, review, confirm_review, page_id=current.page_id if current else "")
         page = self._repository.apply_page_change(
             self._change(key, base_revision, page_draft, PageStatus.ACTIVE, change_kind, change_summary, actor),
             limits=self._limits_for(actor),
             now=self._clock(),
             write_key=write_key,
+            command_outcome=_confirming(command_outcome, review),
         )
+        self._maybe_notify_revision_milestone(page)
         receipt = self._write_receipt(actor, write_key)
         return WriteResult(page=page, review_kinds=review, receipt=receipt)
 
@@ -477,7 +535,10 @@ class KnowledgeService:
             {"page_id": target.page_id, "redirects_to": target.reference()},
         )
 
-    def add_note(self, actor: KnowledgeActor, reference: str, note: str, *, confirm_review: bool = False) -> WriteResult:
+    def add_note(
+        self, actor: KnowledgeActor, reference: str, note: str, *, confirm_review: bool = False,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> WriteResult:
         page = self._existing_page(actor, reference)
         text = (note or "").strip()
         if not text:
@@ -488,19 +549,25 @@ class KnowledgeService:
                 f"The note has {len(text)} characters; the limit is {self._limits.max_note_chars}. Shorten it.",
             )
         review = self._check_content(actor, page.key, (text,), page_id=page.page_id, action=WriteAction.NOTE)
-        if self._needs_contribution(actor, page.key):
+        if self._needs_contribution(actor, page.key) and not self._publishes_directly(
+            actor, review, page_id=page.page_id, slug=page.slug
+        ):
             draft = PageDraft(title=page.title, page_type=page.page_type, summary="", tags=(), body=text)
             return self._propose(actor, page.key, ContributionKind.NOTE, draft, page, page.revision, "", review)
         self._require_review_confirmed(actor, review, confirm_review, page_id=page.page_id)
         stored = self._repository.add_note(
-            page, body=text, actor=actor, limits=self._limits_for(actor), now=self._clock()
+            page, body=text, actor=actor, limits=self._limits_for(actor), now=self._clock(),
+            command_outcome=_confirming(command_outcome, review),
         )
         if stored.page_id != page.page_id:
             # The store follows a merge that committed after our initial read.
             page = self._existing_page(actor, page.reference())
         return WriteResult(page=page, note=stored, review_kinds=review)
 
-    def archive(self, actor: KnowledgeActor, reference: str, *, base_revision: int, reason: str) -> WriteResult:
+    def archive(
+        self, actor: KnowledgeActor, reference: str, *, base_revision: int, reason: str,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> WriteResult:
         page = self._existing_page(actor, reference)
         if page.status is PageStatus.ARCHIVED:
             raise KnowledgeError(CODE_INVALID, f"{page.reference()} is already archived.")
@@ -516,14 +583,18 @@ class KnowledgeService:
         # The reason goes into the page's history, so it is checked like page text.
         review = self._check_content(actor, page.key, (summary,), page_id=page.page_id, action=WriteAction.ARCHIVE)
         draft = PageDraft(page.title, page.page_type, page.summary, page.tags, page.body)
-        if self._needs_contribution(actor, page.key):
+        direct_summary = self._direct_summary(actor, page.key, review, ChangeKind.ARCHIVE, summary, page_id=page.page_id)
+        if direct_summary is None:
             return self._propose(actor, page.key, ContributionKind.ARCHIVE, draft, page, base_revision, summary, review)
+        summary = direct_summary
         self._require_review_confirmed(actor, review, False, page_id=page.page_id)
         changed = self._repository.apply_page_change(
             self._change(page.key, base_revision, draft, PageStatus.ARCHIVED, ChangeKind.ARCHIVE, summary, actor),
             limits=self._limits_for(actor),
             now=self._clock(),
+            command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(changed)
         return WriteResult(page=changed)
 
     # -- contributions -----------------------------------------------------------------
@@ -597,6 +668,7 @@ class KnowledgeService:
         base_revision: int = 0,
         note: Optional[str] = None,
         page: str = "",
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> WriteResult:
         """Publish one pending contribution to the team space, optionally as an edited version.
 
@@ -609,9 +681,13 @@ class KnowledgeService:
         (``PUBLISHED_AFTER_REVIEW``), never the proposal's own change summary
         or the reviewer's description of it (live privacy tests 2026-10-10:
         reviewers' summaries said which kinds of private detail they removed).
-        A proposed new page is published under the reviewer's ``page`` name,
-        or else under a name made from its reviewed title, never under the
-        proposed name unless the reviewer repeats it.
+        A proposed new page is published under the reviewer's ``page`` name.
+        Without one, the person whose proposal it is publishes it under the
+        proposed name, which the Knowledge page shows beside every proposal,
+        so links between pages an agent proposed together keep working (owner's
+        decision 2026-12-08). The curator, which may rewrite a title to remove
+        private details, publishes under a name made from its reviewed title
+        unless it repeats the proposed name.
 
         An omitted note publishes the proposed text; an explicitly empty note
         is refused. An archive changes only status and keeps the current page's
@@ -637,9 +713,7 @@ class KnowledgeService:
         if page and contribution.kind is not ContributionKind.CREATE:
             raise KnowledgeError(CODE_INVALID, "Only a proposed new page can be published under another name.")
         if contribution.kind is ContributionKind.CREATE:
-            # A title is always a name, even when it contains a slash. Only an
-            # explicit page argument can name a space.
-            raw_reference = _team_reference(page) if page else f"{KnowledgeSpace.TEAM.value}/{chosen.title}"
+            raw_reference = _new_page_reference(actor, page, key, chosen.title)
         metadata = (raw_reference, *(str(tag) for tag in chosen.tags or ()))
         self._require_not_blocked(actor, metadata, page_id=contribution.page_id)
         if contribution.kind is ContributionKind.CREATE:
@@ -660,7 +734,8 @@ class KnowledgeService:
                 )
             self._require_not_blocked(actor, (text,), page_id=current.page_id, action=WriteAction.NOTE)
             stored = self._repository.add_note(
-                current, body=text, actor=actor, limits=None, now=self._clock(), contribution_id=contribution_id
+                current, body=text, actor=actor, limits=None, now=self._clock(), contribution_id=contribution_id,
+                command_outcome=command_outcome,
             )
             if stored.page_id != current.page_id:
                 current = self._existing_page(actor, current.reference())
@@ -698,7 +773,9 @@ class KnowledgeService:
             self._change(key, revision, page_draft, status, kind, summary, actor, contribution_id=contribution_id),
             limits=None,
             now=self._clock(),
+            command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(published)
         return WriteResult(page=published)
 
     def reject_contribution(self, actor: KnowledgeActor, contribution_id: str, *, reason: str) -> KnowledgeContribution:
@@ -711,10 +788,13 @@ class KnowledgeService:
             contribution_id, status=ContributionStatus.REJECTED, actor=actor, reason=text, now=self._clock()
         )
 
-    def withdraw_contribution(self, actor: KnowledgeActor, contribution_id: str) -> KnowledgeContribution:
+    def withdraw_contribution(
+        self, actor: KnowledgeActor, contribution_id: str, *, command_outcome: Optional[CommandOutcome] = None
+    ) -> KnowledgeContribution:
         self._pending(actor, contribution_id)
         return self._repository.decide_contribution(
-            contribution_id, status=ContributionStatus.WITHDRAWN, actor=actor, reason="withdrawn", now=self._clock()
+            contribution_id, status=ContributionStatus.WITHDRAWN, actor=actor, reason="withdrawn", now=self._clock(),
+            command_outcome=command_outcome,
         )
 
     def _pending(self, actor: KnowledgeActor, contribution_id: str) -> KnowledgeContribution:
@@ -732,7 +812,8 @@ class KnowledgeService:
     # curator is the guard the limits report to.
 
     def revert(
-        self, actor: KnowledgeActor, reference: str, *, to_revision: int, base_revision: int, reason: str
+        self, actor: KnowledgeActor, reference: str, *, to_revision: int, base_revision: int, reason: str,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> WriteResult:
         """Make an earlier revision current again, as a new revision."""
 
@@ -763,7 +844,9 @@ class KnowledgeService:
             ),
             limits=None,
             now=self._clock(),
+            command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(changed)
         return WriteResult(page=changed)
 
     def merge(
@@ -776,6 +859,7 @@ class KnowledgeService:
         base_revision: int,
         source_revision: int,
         confirm_review: bool = False,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> MergeResult:
         """Merge the source page into the target: one page, and the source's name leads to it.
 
@@ -829,7 +913,10 @@ class KnowledgeService:
                 refuse_frozen=actor.is_agent,
             ),
             now=self._clock(),
+            command_outcome=command_outcome,
         )
+        self._maybe_notify_revision_milestone(stored_source)
+        self._maybe_notify_revision_milestone(stored_target)
         return MergeResult(source=stored_source, target=stored_target, review_kinds=review)
 
     def _require_mergeable(self, actor: KnowledgeActor, source: KnowledgePage, target: KnowledgePage) -> None:
@@ -930,6 +1017,17 @@ class KnowledgeService:
 
     # -- rules -------------------------------------------------------------------------
 
+    def _maybe_notify_revision_milestone(self, page: KnowledgePage) -> None:
+        if self._send_notice_once is None:
+            return
+        notify_revision_milestone_if_needed(
+            self._repository,
+            page,
+            send_notice_once=self._send_notice_once,
+            now=self._clock(),
+            event_logger=self._logger,
+        )
+
     def _require_enabled(self) -> None:
         if not self._settings.enabled:
             raise KnowledgeError(CODE_DISABLED, "The knowledge base is turned off (agent.knowledge.enabled).")
@@ -939,6 +1037,49 @@ class KnowledgeService:
         """An agent working for a person proposes team changes; it never makes them."""
 
         return key.space is KnowledgeSpace.TEAM and actor.is_agent and bool(actor.work_person_id)
+
+    def _direct_summary(
+        self,
+        actor: KnowledgeActor,
+        key: PageKey,
+        review: tuple[str, ...],
+        change_kind: ChangeKind,
+        change_summary: str,
+        *,
+        page_id: str,
+    ) -> Optional[str]:
+        """The history entry for a change applied directly, or None when it must be proposed.
+
+        Changes that need no proposal keep their own summary; an agent's team
+        change for a person under advance approval gets the fixed entry.
+        """
+
+        if not self._needs_contribution(actor, key):
+            return change_summary
+        if self._publishes_directly(actor, review, page_id=page_id, slug=key.slug):
+            return PUBLISHED_WITH_ADVANCE_APPROVAL[change_kind]
+        return None
+
+    def _publishes_directly(self, actor: KnowledgeActor, review: tuple[str, ...], *, page_id: str, slug: str) -> bool:
+        """Whether a team change an agent makes for a person skips the proposal (advance approval).
+
+        Only without review flags: flagged private details always wait for the
+        person or the curator, even with advance approval (owner's decision
+        2026-12-08), so a flagged change is proposed without asking the port
+        (whose check may record a worker's hand-on). The port is asked only
+        here, so writes that need no decision cost no access check.
+        """
+
+        if self._may_publish is None or review:
+            return False
+        if not self._may_publish(actor):
+            return False
+        self._logger.info(
+            "A team knowledge change is applied under the person's advance approval. "
+            "event=knowledge_advance_approval_applied agent_type=%s task_id=%s work_id=%s page_id=%s slug=%s",
+            actor.agent_type, actor.task_id, actor.work_id, page_id, slug,
+        )
+        return True
 
     def _limits_for(self, actor: KnowledgeActor) -> Optional[KnowledgeWriteLimits]:
         return self._limits if actor.is_agent else None
@@ -1152,6 +1293,21 @@ def _page_texts(key: PageKey, draft: PageDraft) -> tuple[str, ...]:
     return (key.slug, draft.title, draft.summary, draft.body, *draft.tags)
 
 
+def _new_page_reference(actor: KnowledgeActor, page: str, proposed: PageKey, title: str) -> str:
+    """Where a proposed new page is published (``publish_contribution`` docstring).
+
+    The reviewer's explicit ``page``; else the proposed name when the person
+    decides; else the reviewed title. A title is always a name, even when it
+    contains a slash: only an explicit page argument can name a space.
+    """
+
+    if page:
+        return _team_reference(page)
+    if actor.is_person:
+        return proposed.reference()
+    return f"{KnowledgeSpace.TEAM.value}/{title}"
+
+
 def _team_reference(name: str) -> str:
     """An explicit page reference, with ``team/`` optional for a bare name."""
 
@@ -1190,7 +1346,50 @@ __all__ = [
     "MAX_FREEZE_MINUTES",
     "MergeResult",
     "PERSONAL_OVERLAP_KIND",
+    "PUBLISHED_WITH_ADVANCE_APPROVAL",
     "PageLink",
     "PageView",
     "WriteResult",
 ]
+
+
+def _confirming(outcome: Optional[CommandOutcome], review: tuple[str, ...]) -> Optional[CommandOutcome]:
+    """``outcome``, whose stored receipt also names the review kinds the person confirmed (``ConfirmedChange``)."""
+
+    if outcome is None:
+        return None
+    reply_for = outcome.reply_for
+    return replace(outcome, reply_for=lambda result: reply_for(ConfirmedChange(result, review)))
+
+
+def knowledge_service_for(
+    repository: KnowledgeRepository,
+    *,
+    settings: KnowledgeSettings,
+    personal_memory: Any = None,
+    send_notice_once: Optional[NoticeSender] = None,
+    may_publish: Optional[MayPublish] = None,
+    logger: Optional[logging.Logger] = None,
+) -> KnowledgeService:
+    """The knowledge service on a store, with a person's memories for the overlap check.
+
+    One builder for agents' tools (``custom_tools.providers.knowledge.knowledge_service``)
+    and the team services' people's commands (``team_services.knowledge``), so both apply
+    the same settings. ``personal_memory`` is the pinned memory store, or None.
+    ``may_publish`` decides advance approval for agents (None: agents always propose).
+    """
+
+    def personal_texts(person_id: str) -> list[str]:
+        if personal_memory is None:
+            return []
+        return [fact.fact_text for fact in personal_memory.list_usermem(canonical_user_id=person_id)]
+
+    return KnowledgeService(
+        repository,
+        settings=settings,
+        personal_texts=personal_texts,
+        send_notice_once=send_notice_once,
+        may_publish=may_publish,
+        logger=logger,
+    )
+

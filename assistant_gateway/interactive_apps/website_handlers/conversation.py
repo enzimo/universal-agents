@@ -1,25 +1,42 @@
 from __future__ import annotations
+import asyncio
 from assistant_gateway.interactive_apps.website_support import require_website_runtime
 import json
 import logging
 from typing import Any
 from aiohttp import web
+from assistant_gateway.attachment_media import (
+    attachment_disposition_for_content_type,
+    attachment_response_content_type,
+)
 from assistant_gateway.attachments import StagedAttachmentUnavailable
 from assistant_gateway.application.command_help import (
     build_web_chat_help,
 )
 from assistant_gateway.application.transient_presentation import GatewayTransientAction
 from assistant_gateway.application.commands.account_link import ACCOUNT_LINK_COMMAND
+from secure_tools.broker_pages import card_view_url
 from secure_tools.chat_commands import UPGRADE_COMMAND
-from assistant_gateway.domain.message_types import ACCOUNT_LINK_COMMAND_MESSAGE_TYPE, TEAM_EXPORT_COMMAND_MESSAGE_TYPE
+from assistant_gateway.domain.message_types import (
+    ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
+    AUTH_COMMAND_MESSAGE_TYPE,
+    COMMAND_REPLY_MESSAGE_TYPE,
+    SENSITIVE_USER_COMMAND_MESSAGE_TYPE,
+    TEAM_EXPORT_COMMAND_MESSAGE_TYPE,
+)
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewaySession,
 )
 from assistant_gateway.application.transcript_service import TranscriptCursorError
+from assistant_gateway.application.web_chat_threads import InvalidThreadPlacement, thread_list_payload
 from assistant_gateway.application.website_application import (
+    WEB_CHAT_THREAD_ACTION_REFUSAL,
+    WEB_CHAT_THREAD_LIST_LIMIT,
     GatewaySessionAliasConflict,
     WebChatParallelSettingResult,
+    WebChatThreadAction,
+    WebChatThreadPlacementResult,
     WebTranscriptMessageV1,
     WebsiteGatewayApplication,
     web_chat_threads_revision,
@@ -45,7 +62,28 @@ from assistant_gateway.interactive_apps.website_support import (
 from .off_loop import off_loop
 from .operations import WebsiteConversationHandlersOperations
 from .event_stream import stream_events
+from .workspace_download import (
+    build_content_disposition,
+    download_security_headers,
+)
 
+
+def transient_action_fields(action: GatewayTransientAction) -> dict[str, Any]:
+    """The browser's view of a memory-only action: its label, address and expiry.
+
+    A broker page also gets ``frame_url``, its card view, which Web Chat shows
+    inside the conversation in a sandboxed frame (assets/broker_card.js); ``url``
+    stays the full page for "Open in its own tab" and for every other link.
+    """
+
+    fields: dict[str, Any] = {
+        "label": action.label,
+        "url": action.url,
+        "expires_at_utc": action.expires_at_utc,
+    }
+    if action.broker_page and action.url:
+        fields["frame_url"] = card_view_url(action.url)
+    return fields
 
 class WebsiteConversationHandlers:
     """Own conversation HTTP behavior with explicit state and bound operations."""
@@ -65,30 +103,15 @@ class WebsiteConversationHandlers:
         self.runtime = runtime
         self.settings = config
 
-    @off_loop
-    def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
-        web_session = self.operations._require_web_chat_session(request)
-        owner = self.operations._required_web_chat_owner(web_session)
-        event_cursor = self.application.transcripts.snapshot_cursor()
-        listed = self.application.sessions.list_web_chat_threads(
-            owner_canonical_user_id=owner,
-            limit=50,
+    async def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
+        owner, event_cursor, listed = await asyncio.to_thread(
+            self._read_web_chat_sessions_sync, request
         )
-        # `title` is the thread's fixed name (web_chat_threads); null until
-        # its first ordinary message, and the page shows "New Chat" then.
-        # `parallel_thread` is its Run concurrently setting; whether a request
-        # is open, which locks that switch, rides on every event page.
-        sessions = [
-            {
-                "session_key": thread.session_key,
-                "session_alias": thread.session_alias,
-                "conversation_id": thread.conversation_id,
-                "title": thread.title,
-                "updated_at": thread.updated_at,
-                "parallel_thread": thread.parallel_thread,
-            }
-            for thread in listed
-        ]
+        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
+        sessions = [thread_list_payload(thread) for thread in listed]
         return web.json_response(
             {
                 "status": "ok",
@@ -99,14 +122,29 @@ class WebsiteConversationHandlers:
             }
         )
 
+    def _read_web_chat_sessions_sync(
+        self, request: web.Request
+    ) -> tuple[str, str, list[Any]]:
+        web_session = self.operations._require_web_chat_session(request)
+        owner = self.operations._required_web_chat_owner(web_session)
+        event_cursor = self.application.transcripts.snapshot_cursor()
+        # The live read lists the same number of threads (one constant), so
+        # both give the same revision.
+        listed = self.application.sessions.list_web_chat_threads(
+            owner_canonical_user_id=owner,
+            limit=WEB_CHAT_THREAD_LIST_LIMIT,
+            include_last_message=True,
+        )
+        return owner, event_cursor, listed
+
     async def _handle_web_chat_new_session(
         self,
         request: web.Request,
     ) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        # A new thread starts with Run concurrently off; the person turns it
-        # on with the switch (``_set_web_chat_session_parallel``).
+        # A new thread starts with Run concurrently on; the person can turn it
+        # off with the switch (``_set_web_chat_session_parallel``).
         session = self.application.start_new_session(
             channel_name=self.channel_name,
             user_id=owner,
@@ -151,28 +189,81 @@ class WebsiteConversationHandlers:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         if page is None:
             raise web.HTTPNotFound(text="Thread not found.")
+        extra: dict[str, Any] = {}
+        # Only the thread list's hover preview asks for the thread's turn
+        # count: it reads every row, so ordinary history pages skip it.
+        if str(request.query.get("turn_count") or "") == "1":
+            extra["turn_count"] = self.application.transcripts.count_turns(
+                owner_canonical_user_id=owner, session_key=session_key
+            )
         return web.json_response(
             {
                 "status": "ok",
                 **page.model_dump(mode="json"),
+                **extra,
                 "event_cursor": self.application.transcripts.snapshot_cursor(),
             }
         )
 
-    @off_loop
-    def _handle_web_chat_events(self, request: web.Request) -> web.Response:
-        return self._web_chat_events_response(
+    async def _handle_web_chat_events(self, request: web.Request) -> web.Response:
+        return await self._web_chat_events_response_async(
             request, str(request.query.get("after") or "").strip() or None
         )
 
     async def _handle_web_chat_event_stream(self, request: web.Request) -> web.StreamResponse:
-        return await stream_events(
-            request, lambda cursor: self._web_chat_events_response(request, cursor)
-        )
+        async def _read_page(cursor: str | None) -> web.Response:
+            return await self._web_chat_events_response_async(request, cursor)
 
-    def _web_chat_events_response(
+        return await stream_events(request, _read_page)
+
+    async def _web_chat_events_response_async(
         self, request: web.Request, after_cursor: str | None
     ) -> web.Response:
+        sync_result = await asyncio.to_thread(
+            self._read_web_chat_events_sync, request, after_cursor
+        )
+        if isinstance(sync_result, web.Response):
+            return sync_result
+        owner, web_session, page, actions, listed = sync_result
+        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
+        build_states = getattr(self.application.sessions, "build_thread_states", None)
+        if callable(build_states):
+            thread_states = build_states(owner_canonical_user_id=owner, threads=listed)
+        else:
+            thread_states = await asyncio.to_thread(
+                self.application.sessions.web_chat_thread_states,
+                owner_canonical_user_id=owner,
+            )
+        return web.json_response(
+            {
+                "status": "ok",
+                **page.model_dump(mode="json"),
+                **thread_states.model_dump(mode="json"),
+                "team_activity": self._team_activity(web_session),
+                "transient_actions": [
+                    {
+                        "session_key": item.session_key,
+                        "kind": item.action.kind,
+                        "item_id": f"{item.action.kind}:{item.request_id}",
+                        "request_id": item.request_id,
+                        "correlation_id": item.correlation_id,
+                        "session_sequence": item.anchor.session_sequence,
+                        "created_at_utc": item.anchor.created_at_utc,
+                        "content": item.action.description,
+                        "action": transient_action_fields(item.action),
+                    }
+                    for item in actions
+                ],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _read_web_chat_events_sync(
+        self, request: web.Request, after_cursor: str | None
+    ) -> web.Response | tuple[str, Any, Any, Any, list[Any]]:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
         try:
@@ -204,36 +295,10 @@ class WebsiteConversationHandlers:
         )
         # Thread renames, archives, new threads and running tasks write no
         # transcript row, so every read also carries live thread-list state.
-        thread_states = self.application.sessions.web_chat_thread_states(
-            owner_canonical_user_id=owner
+        listed = self.application.sessions.list_web_chat_threads(
+            owner_canonical_user_id=owner,
         )
-        return web.json_response(
-            {
-                "status": "ok",
-                **page.model_dump(mode="json"),
-                **thread_states.model_dump(mode="json"),
-                "team_activity": self._team_activity(web_session),
-                "transient_actions": [
-                    {
-                        "session_key": item.session_key,
-                        "kind": item.action.kind,
-                        "item_id": f"{item.action.kind}:{item.request_id}",
-                        "request_id": item.request_id,
-                        "correlation_id": item.correlation_id,
-                        "session_sequence": item.anchor.session_sequence,
-                        "created_at_utc": item.anchor.created_at_utc,
-                        "content": item.action.description,
-                        "action": {
-                            "label": item.action.label,
-                            "url": item.action.url,
-                            "expires_at_utc": item.action.expires_at_utc,
-                        },
-                    }
-                    for item in actions
-                ],
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+        return owner, web_session, page, actions, listed
 
     def _team_activity(self, web_session: Any) -> dict[str, Any] | None:
         """The team's live status for every live page (registered people only, as on /api/web-chat/team).
@@ -282,15 +347,19 @@ class WebsiteConversationHandlers:
                 exc.reason,
             )
             raise web.HTTPGone(text="This attachment is no longer available.") from exc
-        disposition = (
-            "inline" if record.kind in {"image", "audio", "video"} else "attachment"
-        )
+        disposition = attachment_disposition_for_content_type(record.content_type)
+        response_content_type = attachment_response_content_type(record.content_type)
+        headers = {
+            **download_security_headers(),
+            "Content-Disposition": build_content_disposition(
+                record.filename,
+                disposition=disposition,
+            ),
+        }
         return web.Response(
             body=data,
-            headers={
-                "Content-Type": record.content_type,
-                "Content-Disposition": f'{disposition}; filename="{record.filename}"',
-            },
+            content_type=response_content_type,
+            headers=headers,
         )
 
     async def _handle_web_chat_archive_session(
@@ -310,16 +379,51 @@ class WebsiteConversationHandlers:
     async def _handle_web_chat_update_session(
         self, request: web.Request
     ) -> web.Response:
-        """Change one thing about a thread: its name or its Run concurrently setting."""
+        """Change one thing about a thread: its name, its Run concurrently setting, or its place in the list."""
 
         web_session = self.operations._require_web_chat_session(request)
         session_key = str(request.match_info.get("session_key") or "").strip()
         payload = await self.operations._json_payload(request)
+        changes: list[str] = [key for key in ("thread_action", "parallel_thread") if key in payload]
+        if "session_alias" in payload or "title" in payload:
+            changes.append("name")
+        if len(changes) > 1:
+            raise web.HTTPBadRequest(text="Change one thing about a thread at a time.")
+        if "thread_action" in payload:
+            return self._set_web_chat_thread_placement(web_session, session_key, payload)
         if "parallel_thread" in payload:
-            if "session_alias" in payload or "title" in payload:
-                raise web.HTTPBadRequest(text="Change a thread's name and Run concurrently separately.")
             return self._set_web_chat_session_parallel(web_session, session_key, payload)
         return self._rename_web_chat_session(web_session, session_key, payload)
+
+    def _set_web_chat_thread_placement(
+        self, web_session: Any, session_key: str, payload: dict[str, Any]
+    ) -> web.Response:
+        """Pin, unpin, snooze, dismiss or restore a thread (the thread list's menu), or clear its Woke mark.
+
+        The same route and checks as a rename; the service checks the owner
+        before the snooze time or sequence, so another person's thread reads
+        as not found whatever the payload holds.
+        """
+
+        try:
+            action = WebChatThreadAction(str(payload.get("thread_action") or ""))
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=WEB_CHAT_THREAD_ACTION_REFUSAL) from exc
+        snooze_until = payload.get("snooze_until")
+        seen_sequence = payload.get("seen_sequence")
+        try:
+            outcome = self.application.sessions.set_web_chat_thread_placement(
+                session_key=session_key,
+                action=action,
+                owner_canonical_user_id=self.operations._web_session_owner_scope(web_session),
+                snooze_until=snooze_until if isinstance(snooze_until, str) else None,
+                seen_sequence=seen_sequence if isinstance(seen_sequence, int) else None,
+            )
+        except InvalidThreadPlacement as refused:
+            raise web.HTTPBadRequest(text=str(refused)) from refused
+        if outcome is WebChatThreadPlacementResult.NOT_FOUND:
+            raise web.HTTPNotFound(text="Thread not found.")
+        return web.json_response({"status": "ok", "session_key": session_key, "thread_action": action.value})
 
     def _set_web_chat_session_parallel(
         self, web_session: Any, session_key: str, payload: dict[str, Any]
@@ -655,7 +759,7 @@ class WebsiteConversationHandlers:
                 client_request_id=client_request_id,
                 user_text=text,
                 response_text="The /reply command is available only in the local CLI.",
-                response_message_type="command",
+                response_message_type=COMMAND_REPLY_MESSAGE_TYPE,
             )
         if command_name not in _WEB_CHAT_ALLOWED_COMMANDS:
             return self._local_exchange_response(
@@ -665,7 +769,7 @@ class WebsiteConversationHandlers:
                 client_request_id=client_request_id,
                 user_text=text,
                 response_text=_WEB_CHAT_COMMAND_NOT_AVAILABLE,
-                response_message_type="command",
+                response_message_type=COMMAND_REPLY_MESSAGE_TYPE,
             )
         acceptance = self.application.transcripts.record_local_user_message(
             owner_canonical_user_id=owner,
@@ -812,10 +916,10 @@ class WebsiteConversationHandlers:
             "event_cursor": self.application.transcripts.snapshot_cursor(),
         }
         if response_message_type in {
-            "command_auth",
+            AUTH_COMMAND_MESSAGE_TYPE,
             ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
             TEAM_EXPORT_COMMAND_MESSAGE_TYPE,
-            "command_user_sensitive",
+            SENSITIVE_USER_COMMAND_MESSAGE_TYPE,
         }:
             response_message = exchange[-1]
             payload["transient"] = {
@@ -847,7 +951,7 @@ class WebsiteConversationHandlers:
     def _command_message_type(command: str) -> str:
         tokens = str(command or "").strip().lower().split()
         if tokens and tokens[0] == "/auth":
-            return "command_auth"
+            return AUTH_COMMAND_MESSAGE_TYPE
         if tokens and tokens[0] == ACCOUNT_LINK_COMMAND:
             # The reply holds a one-time form link; keep it out of history.
             return ACCOUNT_LINK_COMMAND_MESSAGE_TYPE
@@ -859,8 +963,8 @@ class WebsiteConversationHandlers:
             and tokens[0] == "/user"
             and any(token in {"token", "invite", "code"} for token in tokens[1:])
         ):
-            return "command_user_sensitive"
-        return "command"
+            return SENSITIVE_USER_COMMAND_MESSAGE_TYPE
+        return COMMAND_REPLY_MESSAGE_TYPE
 
     @staticmethod
     def _safe_command_transcript_text(command: str) -> str:
@@ -913,11 +1017,7 @@ class WebsiteConversationHandlers:
             "session_sequence": anchor.session_sequence,
             "created_at_utc": anchor.model_dump(mode="json")["created_at_utc"],
             "content": action.description,
-            "action": {
-                "label": action.label,
-                "url": action.url,
-                "expires_at_utc": action.expires_at_utc,
-            },
+            "action": transient_action_fields(action),
         }
         if action.request_id:
             payload["request_id"] = action.request_id

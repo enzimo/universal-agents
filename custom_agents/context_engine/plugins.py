@@ -13,10 +13,32 @@ from custom_agents.context_engine.base import (
     TurnFinalizationRequest,
 )
 from custom_agents.conversation_compaction.base import CompactionResult
+from rotating_log import append_rotating_log
+
+DEFAULT_LIFECYCLE_LOG_MAX_BYTES = 50 * 1024 * 1024
+DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT = 3
+
+
+def _resolve_lifecycle_log_target(
+    output_path: str, diagnostics_dir: str | Path
+) -> tuple[Path, Path, tuple[str, ...]]:
+    """Resolve display path and symlink-safe ``(root, parts)`` for ``rotating_log``."""
+
+    raw_path = Path(output_path).expanduser()
+    if raw_path.is_absolute():
+        parent = raw_path.parent
+        if parent != parent.parent:
+            return raw_path, parent.parent.resolve(), (parent.name, raw_path.name)
+        return raw_path, parent.resolve(), (raw_path.name,)
+    diag_abs = Path(diagnostics_dir).expanduser().absolute()
+    display = diag_abs.parent.resolve() / diag_abs.name / raw_path if diag_abs != diag_abs.parent else diag_abs / raw_path
+    if diag_abs != diag_abs.parent:
+        return display, diag_abs.parent.resolve(), (diag_abs.name, *raw_path.parts)
+    return display, diag_abs.resolve(), raw_path.parts
 
 
 class ContextLifecycleRecorderPlugin:
-    """Record context lifecycle hook calls to JSONL for diagnostics and live tests."""
+    """Record context lifecycle hook calls to rotating JSONL for diagnostics and live tests."""
 
     def __init__(
         self,
@@ -24,17 +46,22 @@ class ContextLifecycleRecorderPlugin:
         output_path: str,
         diagnostics_dir: str | Path,
         logger: logging.Logger | None = None,
+        max_bytes: int = DEFAULT_LIFECYCLE_LOG_MAX_BYTES,
+        backup_count: int = DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT,
     ) -> None:
+        if max_bytes <= 0:
+            raise ValueError(f"max_bytes must be positive, got {max_bytes}.")
+        if backup_count < 0:
+            raise ValueError(f"backup_count must be zero or greater, got {backup_count}.")
         # Diagnostics are runtime records (state/diagnostics); agents cannot
         # open them. A configured absolute path stays as given.
-        raw_path = Path(output_path).expanduser()
-        self.output_path = (
-            raw_path
-            if raw_path.is_absolute()
-            else Path(diagnostics_dir).expanduser().resolve() / raw_path
+        self.output_path, self._log_root, self._log_parts = _resolve_lifecycle_log_target(
+            output_path, diagnostics_dir
         )
+        self.max_bytes = max_bytes
+        self.backup_count = backup_count
         self.logger = logger or logging.getLogger(__name__)
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_root.mkdir(parents=True, exist_ok=True)
 
     def ingest(self, request: ContextAssemblyRequest) -> None:
         self._append(
@@ -93,9 +120,16 @@ class ContextLifecycleRecorderPlugin:
             "event": event,
             **payload,
         }
+        line = (json.dumps(record, sort_keys=True, default=str) + "\n").encode("utf-8")
         try:
-            with self.output_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+            append_rotating_log(
+                self._log_root,
+                self._log_parts,
+                line,
+                max_bytes=self.max_bytes,
+                backup_count=self.backup_count,
+                mode=0o600,
+            )
         except Exception as exc:
             self.logger.warning("Failed to record context lifecycle event %s to %s: %s", event, self.output_path, exc)
 

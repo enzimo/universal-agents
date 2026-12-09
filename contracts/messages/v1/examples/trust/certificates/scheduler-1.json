@@ -1,0 +1,46 @@
+{
+  "record": "certificate",
+  "protocol": "1.0",
+  "key": "host.install_example.scheduler-1.1",
+  "writer": {
+    "type": "authority",
+    "installation": "install_example",
+    "key_id": "test-authority-key-1"
+  },
+  "sequence": 1,
+  "issued_at": "2026-10-22T00:00:00.000Z",
+  "expires_at": "2026-11-21T00:00:00.000Z",
+  "body": {
+    "certificate_id": "cert_scheduler_1",
+    "installation": "install_example",
+    "runtime": "scheduler-1",
+    "teams": [
+      "team_example"
+    ],
+    "roles": [
+      "scheduler"
+    ],
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "application_key": {
+      "key_id": "test-scheduler-key-1",
+      "public_key": "UX8YDKs4vuGr34IjMFYE8FVBJUkCJ1p6znXk1ExO87g"
+    },
+    "nats_public_key": "USSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS",
+    "agent_types": [],
+    "session_limit": 0,
+    "connection_class": "connected",
+    "protocol": "1.0",
+    "deployment": "local",
+    "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
+    "software": {
+      "name": "universal-agents",
+      "version": "0.10.0"
+    },
+    "issued_at": "2026-10-22T00:00:00.000Z",
+    "expires_at": "2026-11-21T00:00:00.000Z"
+  },
+  "algorithm": "ed25519",
+  "body_digest": "TgtUMvUoJty0I67LuNXZUcdDHAQrlWmNnC2Gq5T70to",
+  "signature": "oZ1mqpQEbf_hzb7lvnqK-xdbcEEywuyFOIC1aP41oZj3rDBMJdKoAF9gHLXGJk13NVfD3OjnXk9RYtOX-ImcDA"
+}

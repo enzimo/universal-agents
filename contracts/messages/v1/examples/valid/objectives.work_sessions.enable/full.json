@@ -1,0 +1,62 @@
+{
+  "protocol": "1.0",
+  "kind": "objectives.work_sessions.enable",
+  "message_id": "15b21dbb-4a20-7d8a-86df-e9b5eae852ed",
+  "idempotency_key": "objectives.work_sessions.enable:DxK1A-GfCsIf-IccSdbmBdZmhVkvYYBTvnbGWkY0hXA",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7154-9000-000000000154",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-23T04:29:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "d8kMThqfs-m6uNngZIXzKlXOG8bmAhejyxGbQMeTaOzzHOQE5flOb9RiyVQn2UefqdXerAIxFcA2tia-T6pxBw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "request_objectives_work_sessions_enable",
+    "objective_id": "objective_dependency_watch",
+    "task_id": "task_root_7f",
+    "confirmation_summary": {
+      "type": "inline",
+      "text": "The person accepted a daily twenty-minute work session for this Objective."
+    },
+    "profile_name": "daily",
+    "confirmed": true
+  },
+  "body_digest": "nqNaUbU9kkUEsx7NbRCL6n1UkiPUjat-mi0NJgBqoiI",
+  "signature": "544AxvrS0yEkBP51UAPRsBaenOoL8yl_Yl39HzCFnjdlFp4gqZsdCrorlUrCvf_I1C1Rv_2-VGzWf7FkaW-zAQ"
+}

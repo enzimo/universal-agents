@@ -1,0 +1,33 @@
+{
+  "record": "team_view",
+  "protocol": "1.0",
+  "key": "team_example.task.t1",
+  "writer": {
+    "type": "host",
+    "installation": "install_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "key_id": "test-services-key-1"
+  },
+  "sequence": 4,
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "body": {
+    "entry": "task",
+    "task_id": "task_sub_1",
+    "request_id": "req_1",
+    "number": 2,
+    "holder": "researcher-2",
+    "requester": "lead",
+    "state": "in_progress",
+    "custody_token": 3,
+    "custody_window": {
+      "renewed_by": "host_record",
+      "seconds": 300
+    },
+    "since": "2026-10-22T04:10:00.000Z",
+    "objective_id": "obj_1"
+  },
+  "algorithm": "ed25519",
+  "body_digest": "wbfdzm3_yHhKTiKn4QqFVRjapNg562VVJ7BDMNXchok",
+  "signature": "8vWzKF0jWnZ9BBxs5WkLvEdFH9DN0D5vDd7JK1Iv8rduvGLkWGAUPHD74Hee_STb_afBhbg89tAiQDevD268Cg"
+}

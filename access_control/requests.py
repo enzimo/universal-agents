@@ -33,23 +33,6 @@ Grants that agents give are recorded under the giver's agent type, because
 access goes to agent types and an agent's instance id changes on restart. The
 team lead acts under its configured agent type.
 
-Crash-window retry reuse (``_find_or_decided_access_request``, ``rebind_waiting_request``):
-when a worker crashes after ``submit`` stores a request and before the task's
-durable wait blocker is saved, a retried call for the same task, person,
-requester agent type, target, level, hand-on, lifetime, duration, and
-``person_lacks_access`` reuses the existing ``WAITING`` request (re-binding
-``requester_agent_id`` if the process id changed) instead of opening a second
-Inbox card. If ``person_lacks_access`` changed in either direction meanwhile
-(the person lost access or gained access), the stale card is withdrawn before
-resolving the retry fresh (a new administrator review, lead hand-down, or the
-person's own review), leaving only one ``WAITING`` card; if both the agent and
-the person already hold the access on retry, the stale card is withdrawn and
-unlinked from any workflow step via ``RequestWatcher.clear_superseded``. Only
-``WAITING`` requests are ever reused, never decided or withdrawn ones. Because
-both ``request_access`` and ``set_up_tools`` call ``submit``, ``request_access``
-may reuse and wait on a still-``WAITING`` request first created by an orphaned
-or stopped ``set_up_tools`` run of the same task.
-
 The Inbox is reached through ``AccessInbox`` so this module stays free of
 gateway and messaging code. Trusted code that shows requests elsewhere (the
 access workflows of ``custom_agents.access_workflows``) watches them through
@@ -63,7 +46,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Protocol
 
-from access_control.decisions import AccessService, HandDownRefused
+from access_control.decisions import (
+    AccessService,
+    FolderTargetRefused,
+    HandDownBlockedInside,
+    HandDownDiskCheck,
+    HandDownRefused,
+)
+from access_control.folders import FOLDER_ROOT_USERS, parent_folder_for_read_check
 from access_control.entities import (
     AGENT_ROLE_TEAM_LEAD,
     AGENT_ROLE_WORKER,
@@ -72,7 +62,7 @@ from access_control.entities import (
     agent_type_id,
     schedule_subject,
 )
-from access_control.people import PERSON_ROLE_ADMIN, is_administrator
+from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, is_administrator
 from access_control.standard_grants import is_standard_grant
 from access_catalog.catalog import missing_operation
 from custom_messages.contracts.access_v2 import (
@@ -96,7 +86,12 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from storage.access_repository import (
-    REQUEST_MOVED_REFUSAL, AccessStoreConflict, DecisionClaim, DecisionInProgress, DecisionRecovery, store_unavailable,
+    REQUEST_MOVED_REFUSAL,
+    AccessStoreConflict,
+    DecisionClaim,
+    DecisionInProgress,
+    DecisionRecovery,
+    store_unavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,6 +99,61 @@ logger = logging.getLogger(__name__)
 LEVEL_WORDS = {AccessLevel.READ: "read", AccessLevel.WRITE: "read-and-change", AccessLevel.FULL: "full"}
 REQUESTABLE_LIFETIMES = (GrantLifetime.ONE_TIME, GrantLifetime.TASK, GrantLifetime.UNTIL, GrantLifetime.UNTIL_REVOKED)
 MAX_REQUEST_HOURS = 24 * 90
+# Stored as decision_note when a task moves to another agent (custody.moved 'reassigned'
+# or verified new-holder predecessor cleanup on custody.confirmed). Wording is intentionally
+# distinct from the pre-fix release note ("The task moved to another agent, which asks again
+# if it needs to.") that earlier releases wrote for every release reason including task stops,
+# so pre-upgrade stopped-task withdrawals are never misclassified as non-blocking task_moved.
+CUSTODY_MOVE_WITHDRAWAL_REASON = (
+    "Withdrawn because the task moved to another agent; the new agent asks again if it needs this access."
+)
+CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
+# Stored as decision_note when a set_up_tools call rolls back requests it just submitted
+# before persisting its ToolSetupRunV1. Distinct from task-ended withdrawals so an aborted
+# setup attempt never permanently blocks an existing or sibling workflow step.
+SETUP_ABORTED_WITHDRAWAL_REASON = (
+    "Withdrawn because the tool setup call could not start; the agent asks again if it still needs this access."
+)
+SETUP_ABORTED_WITHDRAWAL_CODE = "setup_aborted"
+# Stored as decision_note when a newer set_up_tools run supersedes an orphaned
+# WAITING run of the same task and withdraws its unreferenced WAITING request.
+# Distinct from task-ended withdrawals so a superseded setup run never permanently
+# blocks a shared workflow access step once a replacement request is approved.
+SETUP_SUPERSEDED_WITHDRAWAL_REASON = (
+    "Withdrawn because a newer tool setup run superseded this request; "
+    "the newer setup run asks again if it still needs this access."
+)
+SETUP_SUPERSEDED_WITHDRAWAL_CODE = "setup_superseded"
+
+
+def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because its task moved to another agent."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
+        and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+
+
+def is_setup_aborted_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because a ``set_up_tools`` call aborted before starting."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note == SETUP_ABORTED_WITHDRAWAL_REASON
+    )
+
+
+def is_setup_superseded_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because a newer ``set_up_tools`` run superseded it."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note == SETUP_SUPERSEDED_WITHDRAWAL_REASON
+    )
 # What people may block: an agent type, one agent, a person, a role or the
 # whole team, from a tool set, a tool, one of its operations, a folder or a
 # file (access plan section 6.7). Blocking the team from the internet set turns
@@ -148,13 +198,12 @@ SAVED_BEFORE_WORK_IDS = (
     "This request was made before an upgrade, for a task that has ended, so it can only be denied. "
     "The agent asks again if it still needs the access."
 )
-# Withdrawal reasons written only by trusted code when a crash-retry supersedes
-# a stale WAITING request or when a task moves to another agent. These strings
-# are persisted in ``decision_note`` and matched by workflow linking, clearing,
-# display, and completion checks, so do not reword them (if a new crash-retry
-# reason is ever introduced, keep existing strings in
+# Withdrawal reasons written only by AccessRequests when a crash-retry supersedes
+# a stale WAITING request. These strings are persisted in ``decision_note`` and
+# matched by workflow linking, clearing, and completion checks, so do not reword
+# them (if a new reason is ever introduced, keep existing strings in
 # ``SUPERSEDED_ACCESS_REQUEST_REASONS``). Unrelated withdrawals (ended tasks,
-# person-withdrawn requests, tool setup runs) remain untouched and blocking.
+# custody moves, tool setup runs) are untouched.
 SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON = (
     "The person no longer holds this access; superseded by an administrator review."
 )
@@ -171,14 +220,6 @@ SUPERSEDED_ACCESS_REQUEST_REASONS = frozenset(
         SUPERSEDED_ALREADY_HELD_REASON,
     }
 )
-# Written by ``custom_agents.access_runtime._clean_up_released_task`` when a
-# task moves to another agent so the old holder's Inbox card closes.
-CUSTODY_MOVE_WITHDRAWAL_REASON = (
-    "The task moved to another agent, which asks again if it needs to."
-)
-# Shared outcome / withdrawal-reason code identifying a custody-move withdrawal
-# across workflow views, gateway Inbox cards, and chat review buttons.
-CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
 
 
 def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
@@ -192,17 +233,6 @@ def is_superseded_withdrawal(request: AccessRequestV1 | None) -> bool:
     )
 
 
-def is_custody_move_withdrawal(request: AccessRequestV1 | None) -> bool:
-    """True when ``request`` was withdrawn because its task moved to another agent."""
-
-    return (
-        request is not None
-        and request.status is AccessRequestStatus.WITHDRAWN
-        and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
-        and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
-    )
-
-
 def before_work_ids(request: AccessRequestV1) -> bool:
     """A request for one task saved before access for one task covered the whole request (v0.6.0).
 
@@ -211,6 +241,26 @@ def before_work_ids(request: AccessRequestV1) -> bool:
     """
 
     return request.lifetime in TASK_BOUND_LIFETIMES and not request.work_id
+
+
+REFUSED_WHEN_APPLIED = "Approved, but refused when applied"
+# Log event for an approved request closed as refused when applied (the
+# request ends; its task is told). A refusal that leaves the request waiting
+# logs access_decision_folder_target_refused or access_decision_refused.
+CLOSED_REFUSED_EVENT = "access_request_closed_refused"
+
+
+def refused_when_applied_text(request: AccessRequestV1) -> str:
+    """Why an approved request ended REFUSED, as one sentence starting with ``REFUSED_WHEN_APPLIED``.
+
+    A request is REFUSED when a person approved it and the checks run while
+    applying it (a folder grant naming a file, a misspelled path) refused it;
+    ``apply_error`` holds the reason. Agent tool results, the restart
+    directive and ``/access`` use this text, each adding what to do next.
+    """
+
+    reason = (request.apply_error or "it could not be applied").strip().rstrip(".")
+    return f"{REFUSED_WHEN_APPLIED}: {reason}."
 
 
 class AccessInbox(Protocol):
@@ -245,6 +295,9 @@ class Decided:
             "decision": self.choice,
             "decision_note": self.note,
             "decided_at_utc": self.at,
+            "keep_hours": self.keep_hours,
+            "decision_keep": self.keep,
+            "decision_hand_on": self.hand_on,
         }
 
 
@@ -284,28 +337,7 @@ class ChangeApplier(Protocol):
 
 @dataclass(frozen=True)
 class SupersededAccessKey:
-    """Identity of a replaceable withdrawn ACCESS or CHANGE request, shared by durable swap and already-held unlink.
-
-    Matches both crash-retry superseded withdrawals (``is_superseded_withdrawal``,
-    ACCESS only) and custody-move withdrawals (``is_custody_move_withdrawal``,
-    ACCESS and CHANGE) by ``team_id``, ``task_id``, ``person_id``,
-    ``requester_agent_type``, ``kind``, ``target``, ``level``, ``hand_on``,
-    and ``change_kind`` — never ``requester_agent_id``, ``change_id``, or
-    ``plan_digest``.
-
-    - ``hand_on`` equality applies to both crash-retry and custody-move matches
-      (always ``False`` for workers and CHANGE requests), so a narrower
-      ``hand_on=False`` request on a team-lead task never silently replaces a
-      ``hand_on=True`` request.
-    - For ``CHANGE`` requests, a new holder cannot apply the previous holder's
-      staged plan and must re-stage (producing a new ``change_id`` and
-      ``plan_digest``), so matching is by ``change_kind`` plus the catalog
-      target (``tool#operation``) and level. Workflow linking and held-access
-      clearing (run once after ``apply_change`` actually applies a held-access
-      plan) then replace at most one matching withdrawn change per stored
-      request or applied plan (the oldest still unreplaced), leaving any other
-      withdrawn change of that kind visible as ``task_moved``.
-    """
+    """Identity of a superseded ACCESS request, shared by durable swap and already-held unlink."""
 
     team_id: str
     task_id: str
@@ -314,20 +346,10 @@ class SupersededAccessKey:
     target: TargetRefV1
     level: AccessLevel
     hand_on: bool
-    kind: AccessRequestKind = AccessRequestKind.ACCESS
-    change_kind: str | None = None
 
     @classmethod
     def from_request(cls, request: AccessRequestV1) -> SupersededAccessKey | None:
-        if not request.task_id or not request.requester_agent_type:
-            return None
-        if request.kind is AccessRequestKind.ACCESS:
-            change_kind = None
-        elif request.kind is AccessRequestKind.CHANGE:
-            if request.change is None or not request.change.kind:
-                return None
-            change_kind = request.change.kind
-        else:
+        if request.kind is not AccessRequestKind.ACCESS or not request.task_id or not request.requester_agent_type:
             return None
         return cls(
             team_id=request.team_id,
@@ -337,28 +359,15 @@ class SupersededAccessKey:
             target=request.target,
             level=request.level,
             hand_on=request.hand_on,
-            kind=request.kind,
-            change_kind=change_kind,
         )
 
     def matches_withdrawn(self, candidate: AccessRequestV1 | None) -> bool:
-        """True when ``candidate`` is a superseded or custody-move WITHDRAWN request with this exact identity."""
+        """True when ``candidate`` is a superseded WITHDRAWN access request with this exact identity."""
 
-        if candidate is None or not (
-            is_superseded_withdrawal(candidate) or is_custody_move_withdrawal(candidate)
-        ):
-            return False
-        candidate_change_kind = candidate.change.kind if candidate.change is not None else None
         return (
-            candidate.kind is self.kind
-            and candidate.team_id == self.team_id
-            and candidate.task_id == self.task_id
-            and candidate.person_id == self.person_id
-            and candidate.requester_agent_type == self.requester_agent_type
-            and candidate.target == self.target
-            and candidate.level is self.level
-            and candidate.hand_on == self.hand_on
-            and candidate_change_kind == self.change_kind
+            is_superseded_withdrawal(candidate)
+            and candidate is not None
+            and SupersededAccessKey.from_request(candidate) == self
         )
 
 
@@ -411,6 +420,10 @@ class AccessRequests:
     watcher: RequestWatcher | None = None
     # Change kind -> trusted code that applies it at the decision (see ChangeApplier).
     appliers: dict[str, ChangeApplier] = field(default_factory=dict)
+    # Optional live team-role lookup (from gateway memberships) so ``may_decide``
+    # checks whether ``request.person_id`` still holds reusable access using
+    # their current roles even before ``access_people`` syncs.
+    person_roles_of: Callable[[str], tuple[str, ...] | None] | None = None
 
     # -- watching ---------------------------------------------------------------
 
@@ -465,10 +478,10 @@ class AccessRequests:
 
     # -- descriptions ---------------------------------------------------------
 
-    def target_name(self, target: TargetRefV1) -> str:
+    def target_name(self, target: TargetRefV1, *, for_block: bool = False) -> str:
         catalog = self.service.catalog
         if target.kind is TargetKind.FOLDER:
-            return f"the {target.id}/ folder"
+            return f"the path {target.id}" if for_block else f"the {target.id}/ folder"
         if target.kind is TargetKind.FILE:
             return f"the file {target.id}"
         if target.kind is TargetKind.TOOL_SET and target.id in catalog.tool_sets:
@@ -502,9 +515,12 @@ class AccessRequests:
         delegation_depth: int = 0,
         for_person_id: str | None = None,
         for_agent_type: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> GrantV1:
         task_bound = lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME}
         bound_agent = str(for_agent_type or "").strip() or None
+        is_one_time = lifetime is GrantLifetime.ONE_TIME
         return GrantV1(
             grant_id="new",
             team_id=self.service.team_id,
@@ -514,7 +530,7 @@ class AccessRequests:
             lifetime=lifetime,
             expires_at_utc=expires_at if lifetime is GrantLifetime.UNTIL else None,
             task_id=task_id if task_bound else None,
-            uses_remaining=1 if lifetime is GrantLifetime.ONE_TIME else None,
+            uses_remaining=1 if is_one_time else None,
             delegation_depth=delegation_depth,
             granted_by=granted_by,
             reason=reason,
@@ -522,9 +538,11 @@ class AccessRequests:
             for_person_id=for_person_id if subject.kind is not SubjectKind.USER else None,
             for_agent_type=(
                 bound_agent
-                if subject.kind is SubjectKind.USER and lifetime is GrantLifetime.ONE_TIME
+                if subject.kind is SubjectKind.USER and is_one_time
                 else None
             ),
+            action_digest=action_digest if is_one_time else None,
+            custody_token=custody_token if is_one_time else None,
         )
 
     def approval_specs(
@@ -536,6 +554,7 @@ class AccessRequests:
         expires_at: datetime | None,
         granted_by: SubjectRefV1,
         hand_on: bool = False,
+        person_lacks_access: bool | None = None,
     ) -> list[GrantV1]:
         """The grants approving an access request creates, main holder first ("access follows the work").
 
@@ -550,9 +569,10 @@ class AccessRequests:
         - Kept, another worker's request: the team lead's lasting access for the
           person, which it may hand on without asking, so the worker's later
           tasks get it at once; and the worker's grant for this task, handed
-          down from it (``_approve``), so removing the team lead's access ends
-          it too. Workers keep no lasting access of their own
-          (``AccessService.agent_grants``).
+          down from it (``_worker_task_grant``), so removing the team lead's
+          access ends it too (given on the reviewer's authority instead when
+          the team lead is blocked inside the folder). Workers keep no
+          lasting access of their own (``AccessService.agent_grants``).
         - The person too, when they lack the access (agents never exceed their person).
         """
 
@@ -580,6 +600,10 @@ class AccessRequests:
                 for_person_id=request.person_id,
                 for_agent_type=for_agent_type,
                 delegation_depth=depth,
+                # F11: Drop action_digest if the reviewer downgraded the level (e.g. approve_read on a write ask)
+                # so the approved read-only grant is not locked to a write-level digest.
+                action_digest=request.action_digest if (when is GrantLifetime.ONE_TIME and level == request.level) else None,
+                custody_token=request.custody_token if when is GrantLifetime.ONE_TIME else None,
             )
 
         if not lasting:
@@ -593,7 +617,8 @@ class AccessRequests:
             specs = [grant(self.lead().type_subject(), lifetime, depth=1)]
             if request.work_id:
                 specs.append(grant(request.subject, GrantLifetime.TASK))
-        if request.person_lacks_access and request.person_id:
+        include_person = request.person_lacks_access if person_lacks_access is None else person_lacks_access
+        if include_person and request.person_id:
             specs.append(
                 grant(
                     SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
@@ -645,7 +670,7 @@ class AccessRequests:
         *,
         now: datetime | None = None,
     ) -> datetime | None:
-        """Validate what is asked for; returns the expiry for access until a time."""
+        """Validate what is asked for (without touching disk); returns expiry for access until a time."""
 
         # Access is a level on a whole tool (owner's decision 2026-09-30):
         # operation names are fragile (sending mail is both gmail_send and
@@ -659,6 +684,19 @@ class AccessRequests:
             )
         # Raises HandDownRefused for targets outside the catalog.
         self.service.target_entities_for_ref(target)
+        if target.kind in {TargetKind.FOLDER, TargetKind.FILE} and target.id.split("/", 1)[0] == FOLDER_ROOT_USERS:
+            # Refuse before any disk check so agents cannot probe other people's folders.
+            raise HandDownRefused(
+                "Agents reach a person's folder only while working for that person, or for someone it "
+                "was shared with; share it with a person instead."
+            )
+        if self.service.person_owned(target.id):
+            # A person's own tool is opened only by that person, never on an
+            # agent's request (AccessService.person_owned_refusal).
+            raise HandDownRefused(
+                f"Nobody asks for {target.id}: only the person opens it to TeamLead, in Settings > Access or with "
+                "/access grant. Without it, each change it covers is approved on its own when you apply it."
+            )
         if lifetime not in REQUESTABLE_LIFETIMES:
             raise ValueError(f"Unknown lifetime {lifetime!r}.")
         if lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME} and not task_id:
@@ -677,15 +715,31 @@ class AccessRequests:
         *,
         work_id: str | None,
         hand_on: bool,
+        allow_one_time: bool,
     ) -> tuple[bool, bool]:
         person_id = person.person_id if person else None
-        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
+        agent_holds = self.service.holds(
+            requester,
+            target,
+            level,
+            task_id=work_id,
+            person_id=person_id,
+            include_one_time=allow_one_time,
+        ) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_lacks = person is not None and not self.service.holds(
-            person, target, level, task_id=work_id, agent_type=requester.agent_type
+        person_holds_now = person is None or self.service.holds(
+            person,
+            target,
+            level,
+            task_id=work_id,
+            agent_type=requester.agent_type,
+            include_one_time=allow_one_time,
         )
-        return agent_holds and not person_lacks, person_lacks
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, include_one_time=False
+        )
+        return agent_holds and person_holds_now, person_lacks
 
     def rebind_waiting_request(
         self, request: AccessRequestV1, requester: AgentPrincipal
@@ -695,11 +749,14 @@ class AccessRequests:
         if request.status is not AccessRequestStatus.WAITING:
             return None
         if request.requester_agent_id != requester.agent_id:
+            if not request.task_id:
+                return None
             self.service.store.rebind_requests(
                 self.service.team_id,
                 [request.request_id],
                 agent_type=requester.agent_type,
                 to_agent_id=requester.agent_id,
+                task_id=request.task_id,
             )
             current = self.service.store.get_request(request.request_id)
             if current is None or current.status is not AccessRequestStatus.WAITING:
@@ -727,6 +784,8 @@ class AccessRequests:
         effective_hand_on: bool,
         lifetime: GrantLifetime | None,
         hours: int | None,
+        action_digest: str | None,
+        custody_token: int | None = None,
         now: datetime,
     ) -> bool:
         if (
@@ -738,6 +797,8 @@ class AccessRequests:
             or candidate.level is not level
             or candidate.hand_on != effective_hand_on
             or (lifetime is not None and candidate.lifetime is not lifetime)
+            or candidate.action_digest != action_digest
+            or (candidate.lifetime is GrantLifetime.ONE_TIME and candidate.custody_token != custody_token)
         ):
             return False
         if lifetime is GrantLifetime.UNTIL:
@@ -805,12 +866,14 @@ class AccessRequests:
         hand_on: bool,
         lifetime: GrantLifetime,
         hours: int | None,
+        action_digest: str | None,
+        custody_token: int | None,
         now: datetime,
     ) -> None:
         """Withdraw stale matching WAITING cards when a retry finds both sides already hold the access."""
 
         person_id = person.person_id if person else None
-        candidates = self.service.store.waiting_for_task(
+        candidates = self.service.store.waiting_for_task_id(
             self.service.team_id, task_id, agent_type=requester.agent_type
         )
         for candidate in candidates:
@@ -823,6 +886,8 @@ class AccessRequests:
                 effective_hand_on=hand_on,
                 lifetime=lifetime,
                 hours=hours,
+                action_digest=action_digest,
+                custody_token=custody_token,
                 now=now,
             ):
                 continue
@@ -853,6 +918,8 @@ class AccessRequests:
         hand_on: bool,
         lifetime: GrantLifetime,
         hours: int | None,
+        action_digest: str | None,
+        custody_token: int | None,
         now: datetime,
         withdraw_waiting: bool,
     ) -> RequestOutcome:
@@ -867,6 +934,8 @@ class AccessRequests:
                     hand_on=hand_on,
                     lifetime=lifetime,
                     hours=hours,
+                    action_digest=action_digest,
+                    custody_token=custody_token,
                     now=now,
                 )
             self._clear_superseded(
@@ -932,6 +1001,50 @@ class AccessRequests:
             return None, current
         return None, None
 
+    def find_matching_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on: bool = False,
+        lifetime: GrantLifetime | None = None,
+        hours: int | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
+        now: datetime | None = None,
+    ) -> AccessRequestV1 | None:
+        """Read-only lookup for a WAITING access request matching these inputs (no rebind or withdrawal)."""
+
+        if not task_id:
+            return None
+        person_id = person.person_id if person else None
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        effective_digest = action_digest if lifetime is GrantLifetime.ONE_TIME else None
+        effective_custody = custody_token if lifetime is GrantLifetime.ONE_TIME else None
+        moment = now if now is not None else self.service.clock()
+        candidates = self.service.store.waiting_for_task_id(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if self._matches_waiting_access_candidate(
+                candidate,
+                requester=requester,
+                person_id=person_id,
+                target=target,
+                level=level,
+                effective_hand_on=effective_hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                action_digest=effective_digest,
+                custody_token=effective_custody,
+                now=moment,
+            ):
+                return candidate
+        return None
+
     def _find_or_decided_access_request(
         self,
         *,
@@ -944,26 +1057,18 @@ class AccessRequests:
         lifetime: GrantLifetime | None = None,
         hours: int | None = None,
         person_lacks: bool = False,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
         now: datetime | None = None,
     ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
-        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, and duration, or one concurrently decided during rebind.
-
-        Used to avoid duplicate Inbox cards when a worker crashes after
-        ``submit`` and before the task's WAITING blocker is saved. Only WAITING
-        requests are reused, and only when ``person_lacks_access`` is unchanged;
-        if ``person_lacks_access`` changed in either direction, the stale card
-        is withdrawn before resolving the retry fresh so only one card stays
-        open. If a matching request is decided while rebinding, the decided row
-        is returned as the second tuple element so ``submit`` reports the
-        decision instead of opening a second Inbox card.
-        """
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, duration, action digest, and one-time custody token, or one concurrently decided during rebind."""
 
         if not task_id:
             return None, None
         person_id = person.person_id if person else None
         effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
         moment = now if now is not None else self.service.clock()
-        candidates = self.service.store.waiting_for_task(
+        candidates = self.service.store.waiting_for_task_id(
             self.service.team_id, task_id, agent_type=requester.agent_type
         )
         for candidate in candidates:
@@ -976,6 +1081,8 @@ class AccessRequests:
                 effective_hand_on=effective_hand_on,
                 lifetime=lifetime,
                 hours=hours,
+                action_digest=action_digest,
+                custody_token=custody_token,
                 now=moment,
             ):
                 continue
@@ -991,6 +1098,211 @@ class AccessRequests:
                 return rebound, decided
         return None, None
 
+    def _validate_submit_inputs(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        lifetime: GrantLifetime,
+        hours: int | None,
+        hand_on: bool,
+        action_digest: str | None,
+        custody_token: int | None,
+        now: datetime,
+    ) -> tuple[datetime | None, bool, str, bool, str | None, int | None, bool]:
+        work_id = requester.work_id
+        expires_at = self._check_request(target, lifetime, work_id, hours, now=now)
+        # Refuse agent and person blocks before any disk check so blocked agents
+        # cannot probe which files exist or their spelling inside a blocked folder.
+        self._refuse_when_blocked(requester, person, target, work_id)
+        can_read_parent = self._can_read_target_parent(requester, person, target, work_id)
+        if can_read_parent:
+            self.service.check_folder_target(target, for_block=False)
+        name = self.target_name(target)
+        # hand_on: only the team lead asks for access its workers' tasks can draw on.
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        from access_control.action_binding import validate_action_digest
+
+        validated_digest = validate_action_digest(action_digest)
+        validated_custody = int(custody_token) if custody_token is not None else None
+        if validated_custody is not None and validated_custody < 1:
+            raise ValueError("custody_token must be >= 1.")
+        # A bound one-time ask (action_digest or custody_token) cannot short-circuit on an
+        # unrelated existing one-time grant; check only grants compatible with this ask.
+        allow_one_time = lifetime is GrantLifetime.ONE_TIME and not validated_digest and validated_custody is None
+        effective_digest = validated_digest if lifetime is GrantLifetime.ONE_TIME else None
+        effective_custody = validated_custody if lifetime is GrantLifetime.ONE_TIME else None
+        return (
+            expires_at,
+            can_read_parent,
+            name,
+            effective_hand_on,
+            effective_digest,
+            effective_custody,
+            allow_one_time,
+        )
+
+    def _build_access_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime,
+        expires_at: datetime | None,
+        task_id: str | None,
+        conversation_id: str | None,
+        tool_use_id: str | None,
+        hand_on: bool,
+        person_lacks: bool,
+        request_id: str | None,
+        action_digest: str | None,
+        custody_token: int | None,
+        now: datetime,
+    ) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=str(request_id).strip() if request_id and str(request_id).strip() else new_id("access_req"),
+            team_id=self.service.team_id,
+            requester_agent_id=requester.agent_id,
+            requester_agent_type=requester.agent_type,
+            person_id=person.person_id if person else None,
+            subject=requester.type_subject(),
+            target=target,
+            level=level,
+            lifetime=lifetime,
+            expires_at_utc=expires_at,
+            reason=reason,
+            task_id=task_id,
+            work_id=requester.work_id,
+            schedule_id=requester.schedule_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            person_lacks_access=person_lacks,
+            hand_on=hand_on,
+            action_digest=action_digest,
+            custody_token=custody_token,
+            created_at_utc=now,
+        )
+
+    def _prepare_submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
+    ) -> tuple[AccessRequestV1 | None, RequestOutcome | None, bool, bool]:
+        """Validate and draft an access request without storing it or notifying anyone."""
+
+        now = self.service.clock()
+        (
+            expires_at,
+            can_read_parent,
+            name,
+            effective_hand_on,
+            effective_digest,
+            effective_custody,
+            allow_one_time,
+        ) = self._validate_submit_inputs(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            lifetime=lifetime,
+            hours=hours,
+            hand_on=hand_on,
+            action_digest=action_digest,
+            custody_token=custody_token,
+            now=now,
+        )
+        already_held, person_lacks = self._holds_and_person_lacks(
+            requester,
+            person,
+            target,
+            level,
+            work_id=requester.work_id,
+            hand_on=effective_hand_on,
+            allow_one_time=allow_one_time,
+        )
+        if already_held:
+            return (
+                None,
+                RequestOutcome(f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True),
+                False,
+                can_read_parent,
+            )
+        request = self._build_access_request(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            expires_at=expires_at,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=effective_hand_on,
+            person_lacks=person_lacks,
+            request_id=request_id,
+            action_digest=effective_digest,
+            custody_token=effective_custody,
+            now=now,
+        )
+        self._check(request)
+        return request, None, person_lacks, can_read_parent
+
+    def check_submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
+    ) -> None:
+        """Run every pre-submission check (including workflow step denial checks) without side effects."""
+
+        self._prepare_submit(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            hours=hours,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=hand_on,
+            request_id=request_id,
+            action_digest=action_digest,
+            custody_token=custody_token,
+        )
+
     def submit(
         self,
         *,
@@ -1005,6 +1317,9 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> RequestOutcome:
         """Ask for access for the requester's agent type (see module docstring).
 
@@ -1013,15 +1328,35 @@ class AccessRequests:
         (``requester.work_id``).
         """
 
-        work_id = requester.work_id
         now = self.service.clock()
-        expires_at = self._check_request(target, lifetime, work_id, hours, now=now)
-        name = self.target_name(target)
-        self._refuse_when_blocked(requester, person, target, work_id)
-        # hand_on: only the team lead asks for access its workers' tasks can draw on.
-        hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        (
+            expires_at,
+            can_read_parent,
+            name,
+            effective_hand_on,
+            effective_digest,
+            effective_custody,
+            allow_one_time,
+        ) = self._validate_submit_inputs(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            lifetime=lifetime,
+            hours=hours,
+            hand_on=hand_on,
+            action_digest=action_digest,
+            custody_token=custody_token,
+            now=now,
+        )
         already_held, person_lacks = self._holds_and_person_lacks(
-            requester, person, target, level, work_id=work_id, hand_on=hand_on
+            requester,
+            person,
+            target,
+            level,
+            work_id=requester.work_id,
+            hand_on=effective_hand_on,
+            allow_one_time=allow_one_time,
         )
         if already_held:
             return self._finish_already_held(
@@ -1031,9 +1366,11 @@ class AccessRequests:
                 level=level,
                 name=name,
                 task_id=task_id,
-                hand_on=hand_on,
+                hand_on=effective_hand_on,
                 lifetime=lifetime,
                 hours=hours,
+                action_digest=effective_digest,
+                custody_token=effective_custody,
                 now=now,
                 withdraw_waiting=True,
             )
@@ -1043,10 +1380,12 @@ class AccessRequests:
             target=target,
             level=level,
             task_id=task_id,
-            hand_on=hand_on,
+            hand_on=effective_hand_on,
             lifetime=lifetime,
             hours=hours,
             person_lacks=person_lacks,
+            action_digest=effective_digest,
+            custody_token=effective_custody,
             now=now,
         )
         if existing is not None:
@@ -1076,7 +1415,13 @@ class AccessRequests:
             )
         # Re-check after candidate lookup in case an earlier request was approved right before lookup.
         already_held, person_lacks = self._holds_and_person_lacks(
-            requester, person, target, level, work_id=work_id, hand_on=hand_on
+            requester,
+            person,
+            target,
+            level,
+            work_id=requester.work_id,
+            hand_on=effective_hand_on,
+            allow_one_time=allow_one_time,
         )
         if already_held:
             return self._finish_already_held(
@@ -1086,39 +1431,61 @@ class AccessRequests:
                 level=level,
                 name=name,
                 task_id=task_id,
-                hand_on=hand_on,
+                hand_on=effective_hand_on,
                 lifetime=lifetime,
                 hours=hours,
+                action_digest=effective_digest,
+                custody_token=effective_custody,
                 now=now,
                 withdraw_waiting=False,
             )
-        request = AccessRequestV1(
-            request_id=new_id("access_req"),
-            team_id=self.service.team_id,
-            requester_agent_id=requester.agent_id,
-            requester_agent_type=requester.agent_type,
-            person_id=person.person_id if person else None,
-            subject=requester.type_subject(),
+        request = self._build_access_request(
+            requester=requester,
+            person=person,
             target=target,
             level=level,
-            lifetime=lifetime,
-            expires_at_utc=expires_at,
             reason=reason,
+            lifetime=lifetime,
+            expires_at=expires_at,
             task_id=task_id,
-            work_id=work_id,
-            schedule_id=requester.schedule_id,
             conversation_id=conversation_id,
             tool_use_id=tool_use_id,
-            person_lacks_access=person_lacks,
-            hand_on=hand_on,
-            created_at_utc=now,
+            hand_on=effective_hand_on,
+            person_lacks=person_lacks,
+            request_id=request_id,
+            action_digest=effective_digest,
+            custody_token=effective_custody,
+            now=now,
         )
         self._check(request)
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
-            handed = self._lead_hands_down(request)
+            # A worker that cannot read the folder holding a folder or file
+            # target gets only a hand-down that waits for approval (checked
+            # then); one that would be active at once goes to a person, so no
+            # reply depends on the disk. Tools have no disk check.
+            unreadable_path = target.kind in {TargetKind.FOLDER, TargetKind.FILE} and not can_read_parent
+            handed = self._lead_hands_down(request, disk="pending_only" if unreadable_path else "always")
             if handed is not None:
                 return handed
         return self._wait_for_review(request)
+
+    def _can_read_target_parent(
+        self,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        work_id: str | None,
+    ) -> bool:
+        """Whether the requester may already read the folder holding ``target`` (gates request-time disk checks)."""
+
+        if target.kind not in {TargetKind.FOLDER, TargetKind.FILE}:
+            return False
+        return self.service.can_read_folder(
+            agent=requester,
+            person=person,
+            folder_id=parent_folder_for_read_check(target.id),
+            task_id=work_id,
+        )
 
     def _refuse_when_blocked(
         self, requester: AgentPrincipal, person: PersonPrincipal | None, target: TargetRefV1, task_id: str | None
@@ -1146,7 +1513,7 @@ class AccessRequests:
             "Tell the person you work for; only a person can remove the block."
         )
 
-    def _lead_hands_down(self, request: AccessRequestV1) -> RequestOutcome | None:
+    def _lead_hands_down(self, request: AccessRequestV1, *, disk: HandDownDiskCheck = "always") -> RequestOutcome | None:
         """The team lead adds access it may hand on to the worker's task (for that task only).
 
         Not in a scheduled job's run: there the worker works for the schedule,
@@ -1156,18 +1523,28 @@ class AccessRequests:
         if request.schedule_id or not request.work_id:
             return None
         lead = self.lead()
+        hand_down_lifetime = (
+            GrantLifetime.ONE_TIME
+            if request.lifetime is GrantLifetime.ONE_TIME
+            and (request.action_digest is not None or request.custody_token is not None)
+            else GrantLifetime.TASK
+        )
         spec = self._spec(
             subject=request.subject,
             target=request.target,
             level=request.level,
-            lifetime=GrantLifetime.TASK,
+            lifetime=hand_down_lifetime,
             task_id=request.work_id,
             granted_by=lead.type_subject(),
             reason=f"Asked for by {request.requester_agent_type}: {request.reason}",
             for_person_id=request.person_id,
+            action_digest=request.action_digest if hand_down_lifetime is GrantLifetime.ONE_TIME else None,
+            custody_token=request.custody_token if hand_down_lifetime is GrantLifetime.ONE_TIME else None,
         )
         try:
-            grant = self.service.hand_down(lead, spec, task_id=request.work_id, person_id=request.person_id)
+            grant = self.service.hand_down(
+                lead, spec, task_id=request.work_id, person_id=request.person_id, disk=disk
+            )
         except HandDownRefused as exc:
             logger.info(
                 "The team lead cannot hand this access down; a person decides. "
@@ -1278,16 +1655,20 @@ class AccessRequests:
 
         target, level = self.change_target(proposal.kind)
         agent_holds = self.service.holds(
-            requester, target, level, task_id=requester.work_id, person_id=person.person_id if person else None
+            requester,
+            target,
+            level,
+            task_id=requester.work_id,
+            person_id=person.person_id if person else None,
         )
         person_holds = person is None or self.service.holds(
-            person, target, level, task_id=requester.work_id, agent_type=requester.agent_type
+            person,
+            target,
+            level,
+            task_id=requester.work_id,
+            agent_type=requester.agent_type,
         )
         if agent_holds and person_holds:
-            # Do not clear superseded workflow cards here: submit_change is a
-            # non-applying check called by both request_access_workflow_approvals
-            # and apply_change (plus held-to-Inbox fallback). apply_change calls
-            # clear_superseded_change once after adapter.apply succeeds.
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -1318,39 +1699,6 @@ class AccessRequests:
             proposal.change_id,
         )
         return RequestOutcome(f"{proposal.title}: waiting for a person to approve it.", request=request)
-
-    def clear_superseded_change(
-        self,
-        *,
-        requester: AgentPrincipal,
-        person: PersonPrincipal | None,
-        proposal: ChangeProposalV1,
-        task_id: str | None,
-    ) -> None:
-        """Remove at most one matching withdrawn change after a held-access plan is applied.
-
-        Called once by ``apply_change`` after ``adapter.apply`` succeeds on the
-        ``held_access`` path (never inside ``submit_change``), so non-applying
-        checks like ``request_access_workflow_approvals`` or a held-to-Inbox
-        fallback never clear a second withdrawn change.
-        """
-
-        if not task_id or not requester.agent_type:
-            return
-        target, level = self.change_target(proposal.kind)
-        self._clear_superseded(
-            SupersededAccessKey(
-                team_id=self.service.team_id,
-                task_id=task_id,
-                person_id=person.person_id if person else None,
-                requester_agent_type=requester.agent_type,
-                target=target,
-                level=level,
-                hand_on=False,
-                kind=AccessRequestKind.CHANGE,
-                change_kind=proposal.kind,
-            )
-        )
 
     def submit_person_change(
         self, *, requester: PersonPrincipal, proposal: ChangeProposalV1, reason: str
@@ -1388,28 +1736,58 @@ class AccessRequests:
         )
         return request
 
+    def _subject_person_holds_reusable(self, request: AccessRequestV1, viewer: PersonPrincipal) -> bool:
+        """Whether ``request.person_id`` currently holds reusable access to the requested target."""
+
+        assert request.person_id is not None
+        if viewer.person_id == request.person_id:
+            subject = viewer
+        else:
+            roles: tuple[str, ...] | None = None
+            if self.person_roles_of is not None:
+                roles = self.person_roles_of(request.person_id)
+                if not roles:
+                    return False
+            else:
+                stored = self.service.store.team_person(self.service.team_id, request.person_id)
+                if stored is not None:
+                    if not stored.roles:
+                        return False
+                    roles = stored.roles
+                else:
+                    roles = (PERSON_ROLE_MEMBER,)
+            subject = PersonPrincipal(request.person_id, self.service.team_id, roles)
+        return self.service.holds(
+            subject, request.target, request.level, task_id=request.work_id, include_one_time=False
+        )
+
     def may_decide(self, person: PersonPrincipal, request: AccessRequestV1) -> bool:
         """Who decides a request (decision D13: people authorize their own work).
 
         - A staged change: its owner, or anyone who could give the level
           (administrators for team and platform kinds).
-        - Access for work for a person who holds it themselves: only that
-          person. What an agent may do for someone is theirs to authorize;
+        - Access for work for a person who still holds reusable access: only
+          that person. What an agent may do for someone is theirs to authorize;
           an administrator does not decide it for them.
-        - Access the person lacks, and work for nobody: anyone who could give
-          it (administrators for team targets); approving then gives the
-          person the access too.
+        - Access the person lacks (including when they no longer hold reusable
+          access while the request waits), and work for nobody: anyone who
+          could give it (administrators for team targets); approving then gives
+          the person the access too.
         """
 
+        work_id = request.work_id
         if request.change is not None and request.change.owner_person_id == person.person_id:
             return True
         if request.kind is AccessRequestKind.ACCESS and request.person_id and not request.person_lacks_access:
-            if request.person_id != person.person_id:
-                return False
-            return self.service.holds(
-                person, request.target, request.level, task_id=request.task_id, agent_type=request.requester_agent_type
+            if self._subject_person_holds_reusable(request, person):
+                return request.person_id == person.person_id
+        if self.service.person_owned(request.target.id):
+            # A person's own tool belongs to the person the request is for,
+            # never to the reviewer (``AccessService.person_owner``).
+            return bool(request.person_id) and self.service.may_give(
+                person, request.target, request.level, task_id=work_id, for_person_id=request.person_id
             )
-        return self.service.may_give(person, request.target, request.level, task_id=request.task_id)
+        return self.service.may_give(person, request.target, request.level, task_id=work_id)
 
     def may_change_directly(self, person: PersonPrincipal, kind: str) -> bool:
         """Whether a person may make a change of this kind in the gateway's own controls.
@@ -1473,9 +1851,18 @@ class AccessRequests:
         and a decision that fails stores nothing. A change applied at the
         decision does work outside the database first, so it claims the
         request instead (``_apply_with_claim``).
+
+        A decision refused when applying its folder target (a file path or a
+        misspelling) stores nothing in that transaction and is then closed as
+        refused in a second one (``_close_refused``). That one closes the
+        request only while it still waits, so a deny, withdrawal or other
+        decision stored between the two wins and this decision is refused as
+        already made.
         """
 
-        if keep_hours is not None and not 1 <= keep_hours <= MAX_REQUEST_HOURS:
+        if keep_hours is not None and (
+            isinstance(keep_hours, bool) or not isinstance(keep_hours, int) or not 1 <= keep_hours <= MAX_REQUEST_HOURS
+        ):
             raise HandDownRefused(f"Keep access for between 1 and {MAX_REQUEST_HOURS} hours, or until removed.")
 
         request = self.waiting_request(request_id)
@@ -1499,7 +1886,9 @@ class AccessRequests:
         if not self.may_decide(reviewer, request):
             raise HandDownRefused(
                 "Only the person this work is for decides this request."
-                if request.person_id and not request.person_lacks_access
+                if request.person_id
+                and not request.person_lacks_access
+                and self._subject_person_holds_reusable(request, reviewer)
                 else "Only someone who can give this access decides this request."
             )
         if choice is not AccessReviewChoice.DENY and before_work_ids(request):
@@ -1535,14 +1924,45 @@ class AccessRequests:
     def _decide_in_one_transaction(self, request_id: str, decided: "Decided") -> AccessRequestV1:
         """Store the decision's grants and its outcome together (see ``decide``)."""
 
+        target_kind: TargetKind | None = None
+        target_id = ""
         try:
             with self.service.store.decision_transaction(request_id, at=decided.at) as request:
+                target_kind = request.target.kind
+                target_id = request.target.id
                 finished = self._outcome(request, decided)
                 self.service.store.finish_request(finished)
         except DecisionInProgress as exc:
             raise HandDownRefused(DECIDING_NOW) from exc
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
+        except FolderTargetRefused as exc:
+            logger.warning(
+                "An access decision was refused when applying its folder target; nothing was granted and the request "
+                "is closed. event=%s request_id=%s by=%s target=%s reason=%s",
+                CLOSED_REFUSED_EVENT,
+                request_id,
+                decided.reviewer.person_id,
+                target_id,
+                exc,
+            )
+            return self._close_refused(request_id, decided, str(exc))
+        except HandDownRefused as exc:
+            event = (
+                "access_decision_folder_target_refused"
+                if target_kind in {TargetKind.FOLDER, TargetKind.FILE}
+                else "access_decision_refused"
+            )
+            logger.warning(
+                "An access decision was refused; nothing was changed. event=%s "
+                "request_id=%s by=%s target=%s reason=%s",
+                event,
+                request_id,
+                decided.reviewer.person_id,
+                target_id,
+                exc,
+            )
+            raise
         except Exception as exc:
             # A lost PostgreSQL commit answer may hide an outcome that was stored.
             stored = None
@@ -1573,6 +1993,79 @@ class AccessRequests:
         )
         if store_unavailable(error):
             raise HandDownRefused(DECISION_NOT_SAVED) from error
+
+    @staticmethod
+    def _refused_outcome(request: AccessRequestV1, decided: "Decided", reason: str) -> AccessRequestV1:
+        """A decision whose target was refused when applying: closed with the reason, nothing granted.
+
+        ``grant_ids`` stay as the waiting request had them (a hand-down that
+        waited for this approval), so the record still links to that grant;
+        closing the request denies it (``finish_request``).
+        """
+
+        return request.model_copy(
+            update={
+                **decided.fields(),
+                "status": AccessRequestStatus.REFUSED,
+                "apply_error": reason[:2000],
+            }
+        )
+
+    def _close_refused(
+        self,
+        request_id: str,
+        decided: "Decided",
+        reason: str,
+        *,
+        request: AccessRequestV1 | None = None,
+        claim: DecisionClaim | None = None,
+    ) -> AccessRequestV1:
+        """Close a waiting request as REFUSED with zero stored grants and the apply-time reason."""
+
+        if claim is not None:
+            assert request is not None
+            return self._close_refused_with_claim(request, decided, reason, claim)
+        try:
+            with self.service.store.decision_transaction(request_id, at=decided.at) as waiting:
+                refused = self._refused_outcome(waiting, decided, reason)
+                finished = self.service.store.finish_request(refused)
+            return finished
+        except DecisionInProgress as exc:
+            raise HandDownRefused(DECIDING_NOW) from exc
+        except AccessStoreConflict as exc:
+            raise HandDownRefused(str(exc)) from exc
+        except Exception as exc:
+            stored = None
+            if store_unavailable(exc):
+                stored = self.outcome_stored_despite(exc, request_id, decided.reviewer, decided.at)
+            if stored is None:
+                self._not_saved(exc, request_id, decided.reviewer)
+                raise
+            return stored
+
+    def _close_refused_with_claim(
+        self,
+        request: AccessRequestV1,
+        decided: "Decided",
+        reason: str,
+        claim: DecisionClaim,
+    ) -> AccessRequestV1:
+        """Close a claimed change request as REFUSED; release the claim if storing fails."""
+
+        refused = self._refused_outcome(request, decided, reason)
+        try:
+            return self.service.store.finish_request(refused, claim_id=claim.claim_id)
+        except BaseException as exc:
+            if isinstance(exc, Exception) and store_unavailable(exc):
+                stored = self.outcome_stored_despite(exc, request.request_id, decided.reviewer, decided.at)
+                if stored is not None:
+                    return stored
+            self._release(claim, decided.reviewer, exc)
+            if isinstance(exc, AccessStoreConflict):
+                raise HandDownRefused(str(exc)) from exc
+            if isinstance(exc, Exception) and not isinstance(exc, HandDownRefused):
+                self._not_saved(exc, request.request_id, decided.reviewer)
+            raise
 
     def _outcome(self, request: AccessRequestV1, decided: "Decided") -> AccessRequestV1:
         """The decided request; an approved access request's grants are stored on the way."""
@@ -1622,6 +2115,9 @@ class AccessRequests:
         level = AccessLevel.READ if choice is AccessReviewChoice.APPROVE_READ else request.level
         lifetime, expires_at = self._chosen_lifetime(request, choice, keep, decided.keep_hours)
         reviewer_ref = SubjectRefV1(kind=SubjectKind.USER, id=reviewer.person_id)
+        person_needs_grant = request.person_lacks_access or (
+            bool(request.person_id) and not self._subject_person_holds_reusable(request, reviewer)
+        )
         specs = self.approval_specs(
             request,
             level=level,
@@ -1629,6 +2125,7 @@ class AccessRequests:
             expires_at=expires_at,
             granted_by=reviewer_ref,
             hand_on=decided.hand_on is not False,
+            person_lacks_access=person_needs_grant,
         )
         return self._give_specs(request, reviewer, specs)
 
@@ -1643,13 +2140,40 @@ class AccessRequests:
         for spec in specs:
             spec = spec.model_copy(update={"approval_id": request.request_id})
             if kept_by_lead and spec.subject == request.subject:
-                # The worker's access for this task comes from what the team
-                # lead now keeps, so removing that also ends it.
-                grant = self.service.hand_down(self.lead(), spec, task_id=request.work_id, person_id=request.person_id)
+                grant = self._worker_task_grant(request, reviewer, spec)
             else:
                 grant = self.service.grant_by_person(reviewer, spec)
             given.append(grant)
         return given
+
+    def _worker_task_grant(self, request: AccessRequestV1, reviewer: PersonPrincipal, spec: GrantV1) -> GrantV1:
+        """The worker's grant for this task when the person keeps its request for the team lead.
+
+        Normally handed down from what the team lead now keeps, so removing
+        that also ends it. When the team lead is blocked from a path inside
+        the folder, it may not pass the folder on
+        (``HandDownBlockedInside``), but the person has just approved this
+        worker's request: the worker gets this task's grant on the person's
+        authority, exactly as "approve for this task only" gives it, and the
+        team lead keeps its access for later tasks. Any other refusal stays a
+        refusal.
+        """
+
+        try:
+            return self.service.hand_down(self.lead(), spec, task_id=request.work_id, person_id=request.person_id)
+        except HandDownBlockedInside as exc:
+            logger.warning(
+                "The team lead is blocked inside the approved folder, so the worker's task access is given on "
+                "the reviewer's authority. event=approval_worker_grant_by_person request_id=%s by=%s "
+                "worker_type=%s target=%s blocked_paths=%s block_ids=%s",
+                request.request_id,
+                reviewer.person_id,
+                request.requester_agent_type,
+                spec.target.id,
+                ",".join(exc.blocked_paths),
+                ",".join(exc.block_ids),
+            )
+            return self.service.grant_by_person(reviewer, spec)
 
     def _chosen_lifetime(
         self, request: AccessRequestV1, choice: AccessReviewChoice, keep: bool | None, keep_hours: int | None
@@ -1685,6 +2209,17 @@ class AccessRequests:
             # Its durable recovery record must establish what committed before
             # files are removed or a new decision takes over.
             raise
+        except FolderTargetRefused as exc:
+            logger.warning(
+                "A change decision was refused when applying its folder target; nothing was applied and the request "
+                "is closed. event=%s request_id=%s kind=%s by=%s reason=%s",
+                CLOSED_REFUSED_EVENT,
+                request_id,
+                request.change.kind if request.change else "",
+                decided.reviewer.person_id,
+                exc,
+            )
+            return self._close_refused(request_id, decided, str(exc), request=request, claim=claim)
         except BaseException as exc:
             self._release(claim, decided.reviewer, exc)
             if isinstance(exc, AccessStoreConflict):
@@ -1758,7 +2293,8 @@ class AccessRequests:
             raise DecisionOutcomeUnknown(DECISION_UNCONFIRMED) from exc
         if (
             stored is None
-            or stored.status not in {AccessRequestStatus.GRANTED, AccessRequestStatus.DENIED}
+            or stored.status
+            not in {AccessRequestStatus.GRANTED, AccessRequestStatus.DENIED, AccessRequestStatus.REFUSED}
             or stored.decided_by != SubjectRefV1(kind=SubjectKind.USER, id=reviewer.person_id)
             or stored.decided_at_utc != decided_at
         ):
@@ -1798,6 +2334,7 @@ class AccessRequests:
         *,
         require_record: bool = False,
         skip_live_claim: bool | None = None,
+        release_claim: bool = True,
     ) -> AccessRequestV1 | None:
         """Check the outcome and claim without a takeover racing the local cleanup."""
 
@@ -1807,6 +2344,7 @@ class AccessRequests:
                 require_record=require_record,
                 skip_live_claim=skip_live_claim,
                 now=self.service.clock(),
+                release_claim=release_claim,
             ) as state:
                 if state is None:
                     return None
@@ -1916,19 +2454,17 @@ class AccessRequests:
         why: str,
         expected_requester_agent_id: str | None = None,
     ) -> AccessRequestV1:
-        """The waiting task ended first (or its person left or moved); close the review.
+        """The waiting task ended or moved first (or its person left); close the review.
 
         A decision in progress holds the store's write lock, so the withdrawal
         waits for it and then finds the request decided. A change applied at
         the decision does its outside work before its transaction: the
         withdrawal closes the request even while it runs, and that decision
-        then fails to store its outcome and takes back its work. Waiting
+        then fails to store its outcome and takes back its work. When
+        ``expected_requester_agent_id`` is given, the withdrawal is refused if
+        the request has already been rebound to another agent. Waiting
         hand-downs are denied in the same transaction
         (``AccessRepository.finish_request``).
-
-        When ``expected_requester_agent_id`` is set (custody-move release from
-        an old holder), refuses with ``HandDownRefused`` if the request was
-        already rebound to another agent before the write executes.
         """
 
         request = self.waiting_request(request_id)
@@ -1943,7 +2479,8 @@ class AccessRequests:
         )
         try:
             self.service.store.finish_request(
-                withdrawn, expected_requester_agent_id=expected_requester_agent_id
+                withdrawn,
+                expected_requester_agent_id=expected_requester_agent_id,
             )
         except AccessStoreConflict as exc:
             raise HandDownRefused(str(exc)) from exc
@@ -2055,8 +2592,10 @@ class AccessRequests:
             raise HandDownRefused("Agents can restrict only workers; people restrict team leads and system agents.")
         if not self.service.may_give(grantor, target, AccessLevel.READ, task_id=task_id, person_id=person_id):
             raise HandDownRefused(
-                f"You can restrict only access you could give; you cannot give access to {self.target_name(target)}."
+                f"You can restrict only access you could give; you cannot give access to "
+                f"{self.target_name(target, for_block=True)}."
             )
+        self.service.check_folder_target(target, for_block=True)
         now = self.service.clock()
         block = GrantV1(
             grant_id=new_id("grant"),
@@ -2117,7 +2656,7 @@ class AccessRequests:
             raise ValueError(f"A block for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
         # Raises HandDownRefused for targets outside the catalog.
         self.service.target_entities_for_ref(target)
-        name = self.target_name(target)
+        name = self.target_name(target, for_block=True)
         previous = self._replacement_block(person, replace_block_id, subject, target) if replace_block_id else None
         if previous is not None and hours is not None:
             raise ValueError("A replacement keeps the old block's expiry; leave out --hours.")
@@ -2142,6 +2681,10 @@ class AccessRequests:
             reason=str(reason).strip(),
             created_at_utc=now,
         )
+        owned_refusal = self.service.person_owned_refusal(person, block)
+        if owned_refusal:
+            raise HandDownRefused(owned_refusal)
+        self.service.check_folder_target(target, for_block=True)
         created = self.service.store.replace_block(previous, block) if previous else self.service.store.create(block)
         logger.warning(
             "A person blocked access. event=access_blocked grant_id=%s by=%s subject=%s:%s target=%s expires_at=%s "
@@ -2286,23 +2829,31 @@ class AccessRequests:
 __all__ = [
     "BLOCKABLE_SUBJECTS",
     "BLOCKABLE_TARGETS",
+    "CUSTODY_MOVE_WITHDRAWAL_CODE",
+    "CUSTODY_MOVE_WITHDRAWAL_REASON",
     "LEVEL_WORDS",
+    "REFUSED_WHEN_APPLIED",
     "ACCESS_PROPOSAL_CHANGE",
     "APPLIED_AT_DECISION",
     "AccessInbox",
     "AccessRequests",
     "AgentRevocation",
-    "CUSTODY_MOVE_WITHDRAWAL_CODE",
-    "CUSTODY_MOVE_WITHDRAWAL_REASON",
     "ChangeApplier",
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "SETUP_ABORTED_WITHDRAWAL_CODE",
+    "SETUP_ABORTED_WITHDRAWAL_REASON",
+    "SETUP_SUPERSEDED_WITHDRAWAL_CODE",
+    "SETUP_SUPERSEDED_WITHDRAWAL_REASON",
     "SUPERSEDED_ACCESS_REQUEST_REASONS",
     "SUPERSEDED_ALREADY_HELD_REASON",
     "SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON",
     "SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON",
     "SupersededAccessKey",
     "is_custody_move_withdrawal",
+    "is_setup_aborted_withdrawal",
+    "is_setup_superseded_withdrawal",
     "is_superseded_withdrawal",
+    "refused_when_applied_text",
 ]

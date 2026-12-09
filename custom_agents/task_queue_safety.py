@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from custom_agents.execution_lanes import lane_for_task
-from custom_messages.contracts.task_v1 import written_by_this_task
+from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from runtime_hosting.agent_execution import MAIN_LANE
 
@@ -18,6 +18,20 @@ FINAL_REVIEW_STALLED_EVENT = "final_review_stalled"
 SAFETY_EVENTS = frozenset(
     {QUEUE_REPAIR_EVENT, FINAL_REVIEW_WAIT_EVENT, FINAL_REVIEW_STALLED_EVENT}
 )
+
+
+def is_awaiting_custody(manager: Any, task_id: str) -> bool:
+    """Whether ``task_id`` was admitted locally on protocol 1 and still waits for ``custody.confirmed``."""
+
+    info = manager.get_task_info(task_id)
+    return bool(info is not None and getattr(info, "awaiting_custody", False))
+
+
+def is_steering_held(manager: Any, task_id: str) -> bool:
+    """Whether ``task_id`` is on an active worker steering hold (Phase 4 Step 5)."""
+
+    checker = getattr(manager, "_is_task_actively_steering_held", None)
+    return bool(callable(checker) and checker(task_id))
 
 
 def is_ready(manager: Any, task_id: str) -> bool:
@@ -36,6 +50,35 @@ def remove_queue_entry(manager: Any, task_id: str) -> None:
     manager.task_state.task_queue = deque(
         item for item in manager.task_state.task_queue if item != task_id
     )
+
+
+def enqueue_priority_task(manager: Any, task_id: str) -> bool:
+    """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5, C39).
+
+    Delegates to ``manager.enqueue_task(task_id, front=True)`` whenever ``manager`` provides
+    it (including real ``TaskManager`` instances), keeping a single queue-mutation and
+    persistence path. For minimal test doubles without ``enqueue_task``, promotes directly
+    on ``task_state.task_queue`` with rollback on persistence failure.
+    """
+
+    enqueue_fn = getattr(manager, "enqueue_task", None)
+    if callable(enqueue_fn):
+        return bool(enqueue_fn(task_id, front=True))
+    if not is_ready(manager, task_id):
+        return False
+    queue = manager.task_state.task_queue
+    previous = deque(queue)
+    filtered = deque(item for item in queue if item != task_id)
+    filtered.appendleft(task_id)
+    manager.task_state.task_queue = filtered
+    try:
+        persist = getattr(manager, "_persist_runtime_state", None)
+        if callable(persist):
+            persist(task_id=task_id)
+    except Exception:
+        manager.task_state.task_queue = previous
+        raise
+    return True
 
 
 def reconcile_queue(manager: Any) -> None:
@@ -79,7 +122,13 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
     reconcile_queue(manager)
     queue = manager.task_state.task_queue
     position = next(
-        (index for index, task_id in enumerate(queue) if lane_for_task(manager, task_id) == lane),
+        (
+            index
+            for index, task_id in enumerate(queue)
+            if lane_for_task(manager, task_id) == lane
+            and not is_awaiting_custody(manager, task_id)
+            and not is_steering_held(manager, task_id)
+        ),
         None,
     )
     if position is None:
@@ -103,6 +152,8 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
     reconcile_queue(manager)
     lanes: list[str] = []
     for task_id in manager.task_state.task_queue:
+        if is_awaiting_custody(manager, task_id) or is_steering_held(manager, task_id):
+            continue
         lane = lane_for_task(manager, task_id)
         if lane != MAIN_LANE and lane not in lanes:
             lanes.append(lane)
@@ -127,7 +178,7 @@ def _inspect_final_review(manager: Any, info: Any) -> None:
     )
     event = FINAL_REVIEW_WAIT_EVENT if waiting else FINAL_REVIEW_STALLED_EVENT
     if any(
-        written_by_this_task(entry, events=event)
+        entry_written_by_this_task(entry, events=event)
         for entry in info.task.execution_history
     ):
         return
@@ -162,12 +213,12 @@ def pending_safety_notices(manager: Any) -> list[tuple[Any, Any]]:
         delivered = {
             (entry.details or {}).get("source_entry_id")
             for entry in history
-            if written_by_this_task(entry, events=QUEUE_NOTICE_EVENT)
+            if entry_written_by_this_task(entry, events=QUEUE_NOTICE_EVENT)
         }
         notices.extend(
             (info, entry)
             for entry in history
-            if written_by_this_task(entry, events=SAFETY_EVENTS)
+            if entry_written_by_this_task(entry, events=SAFETY_EVENTS)
             and entry.entry_id not in delivered
         )
     return notices

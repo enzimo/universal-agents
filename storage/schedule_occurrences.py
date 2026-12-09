@@ -1,28 +1,114 @@
 """Shared occurrence-table setup and facts, independent of worker policy services."""
 
+from __future__ import annotations
+
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from pydantic import ValidationError
 
 from access_control.identity import DEFAULT_CONTEXT_LIFETIME
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import SqlDialect
+from storage.table_columns import ensure_column
+
+logger = logging.getLogger(__name__)
 
 # Receipt states whose run may still be working (a merged fire follows its run).
 UNFINISHED_RUN_STATES = frozenset({"admitted", "coalesced"})
 
+_OCCURRENCE_INDEXED_COLUMNS = ("state", "due_at", "admitted_at", "finished_at")
+
+
+def canonical_utc_iso(value: datetime | str | None) -> str | None:
+    """Format a timestamp as fixed-width UTC ISO-8601 so SQL text order matches time order.
+
+    ``due_at`` strings from callers or earlier releases can omit microseconds or carry
+    non-UTC offsets or a trailing ``Z``. Fixed-width microsecond UTC strings
+    (``YYYY-MM-DDTHH:MM:SS.ffffff+00:00``) compare identically as text on both SQLite
+    and PostgreSQL.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    else:
+        parsed = value
+    utc = (
+        parsed.replace(tzinfo=timezone.utc)
+        if parsed.tzinfo is None
+        else parsed.astimezone(timezone.utc)
+    )
+    return utc.isoformat(timespec="microseconds")
+
+
+def occurrence_index_columns(
+    record: ScheduleOccurrenceV1,
+) -> tuple[str, str, str, str | None]:
+    """Derive ``(state, due_at, admitted_at, finished_at)`` from a validated receipt."""
+
+    due_iso = canonical_utc_iso(record.due_at)
+    admitted_iso = canonical_utc_iso(record.admitted_at_utc or record.created_at_utc)
+    assert due_iso is not None and admitted_iso is not None
+    return (
+        record.state,
+        due_iso,
+        admitted_iso,
+        canonical_utc_iso(record.finished_at_utc),
+    )
+
 
 def ensure_occurrence_schema(conn: Any) -> None:
+    begin_schema_setup(conn, __name__)
     conn.execute("""CREATE TABLE IF NOT EXISTS schedule_occurrences (
         occurrence_id TEXT PRIMARY KEY, schedule_id TEXT NOT NULL,
         task_id TEXT NOT NULL UNIQUE, team_id TEXT NOT NULL,
         owner_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+        state TEXT, due_at TEXT, admitted_at TEXT, finished_at TEXT,
         payload_json TEXT NOT NULL
     )""")
+    for column_name in _OCCURRENCE_INDEXED_COLUMNS:
+        ensure_column(
+            conn,
+            "schedule_occurrences",
+            column_name,
+            "TEXT",
+            logger=logger,
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS schedule_occurrence_schedule ON schedule_occurrences(schedule_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_agent_unfinished "
+        "ON schedule_occurrences(agent_id, team_id) WHERE finished_at IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_schedule_unfinished "
+        "ON schedule_occurrences(schedule_id, finished_at, team_id) WHERE finished_at IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_team_unfinished_admitted "
+        "ON schedule_occurrences(team_id, admitted_at) WHERE finished_at IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_unbackfilled "
+        "ON schedule_occurrences(occurrence_id) WHERE state IS NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_team_schedule_due "
+        "ON schedule_occurrences(team_id, schedule_id, due_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_team_schedule_admitted "
+        "ON schedule_occurrences(team_id, schedule_id, admitted_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_schedule_occurrences_team_finished "
+        "ON schedule_occurrences(team_id, finished_at, occurrence_id, schedule_id) "
+        "WHERE finished_at IS NOT NULL"
     )
 
 
@@ -45,7 +131,8 @@ def has_unfinished_runs(
     """
 
     rows = conn.execute(
-        f"SELECT occurrence_id, payload_json FROM schedule_occurrences WHERE schedule_id={dialect.bind}",
+        f"SELECT occurrence_id, payload_json FROM schedule_occurrences "
+        f"WHERE schedule_id={dialect.bind} AND finished_at IS NULL",
         (schedule_id,),
     ).fetchall()
     oldest = now - DEFAULT_CONTEXT_LIFETIME

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from pathlib import Path
 
 import pytest
 
@@ -96,11 +98,19 @@ class _ConversationStore:
         ]
 
     def get_recent_turns(
-        self, conversation_id, limit=None, *, include_pending_delivery=True
+        self,
+        conversation_id,
+        limit=None,
+        *,
+        include_pending_delivery=True,
+        after_turn_index=None,
     ):
         assert conversation_id == "conversation_context_1"
         assert include_pending_delivery is False
-        return list(self.turns[:limit])
+        turns = list(self.turns)
+        if after_turn_index is not None:
+            turns = [t for t in turns if int(t.get("turn_index") or 0) > int(after_turn_index)]
+        return turns[:limit]
 
 
 class _CountingModel:
@@ -212,7 +222,9 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
     assert "Turn summary:" not in prompt
     assert "Incoming Message Envelope:" in prompt
     assert not prompt.endswith(message_json)
-    assert prompt.rstrip().endswith("Current Request:\nUse the prior turn.")
+    assert prompt.rstrip().endswith(
+        "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>\n> Use the prior turn.\n<<<END MESSAGE CONTENT>>>"
+    )
 
     sources = {item["name"]: item for item in assembly.source_lengths}
     assert sources["system_prompt"]["chars"] == len("System prompt text")
@@ -338,7 +350,7 @@ def test_default_context_engine_adds_model_visible_soft_budget_warning():
     message_json = json.dumps({"message_class": "CommsMessage", "payload": "x" * 200})
 
     assembly = _engine(
-        context_window_tokens=600,
+        context_window_tokens=700,
         soft_context_ratio=0.2,
         reserved_output_tokens=100,
     ).assemble(
@@ -359,7 +371,7 @@ def test_default_context_engine_adds_model_visible_soft_budget_warning():
         warning["warning"] == "context_soft_limit_reached"
         for warning in assembly.warnings
     )
-    assert assembly.hard_limit_tokens == 500
+    assert assembly.hard_limit_tokens == 600
     assert assembly.reserved_output_tokens == 100
 
 
@@ -441,17 +453,23 @@ def test_default_context_engine_compacts_gateway_request_payload():
         )
     )
 
-    assert "Current Request:\nhello" in assembly.prompt
-    assert "Current User Context:" in assembly.prompt
+    # Phase 4 Step 2 (11A.6): untrusted problem_statement is strictly fenced and never promoted into
+    # top-level Current User Context sections, and unverified meta.from_agent_name is never shown.
+    assert "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>" in assembly.prompt
+    assert "> [User Profile]" in assembly.prompt
+    assert "> hello" in assembly.prompt
+    assert "<<<END MESSAGE CONTENT>>>" in assembly.prompt
+    assert "Current User Context:" not in assembly.prompt
+    assert "- From: Taylor" not in assembly.prompt
     assert "Name: Taylor" in assembly.prompt
     assert "Default delivery channel: telegram" in assembly.prompt
     assert "--- Incoming Message ---" not in assembly.prompt
     assert '"problem_statement"' not in assembly.prompt
-    assert assembly.prompt.count("[Request]") == 0
+    assert all(line.strip() != "[Request]" for line in assembly.prompt.splitlines())
     assert assembly.prompt.index("Gateway Delivery Context:") < assembly.prompt.index(
         "Current Request:"
     )
-    assert assembly.prompt.rstrip().endswith("Current Request:\nhello")
+    assert assembly.prompt.rstrip().endswith("<<<END MESSAGE CONTENT>>>")
 
 
 def _soul_layout(tmp_path) -> InstanceLayout:
@@ -616,3 +634,68 @@ def test_default_context_engine_runs_plugin_lifecycle_hooks():
     assert ("after_turn", "completed") in plugin.events
     assert ("post_invocation", "ok") in plugin.events
     assert {"warning": "plugin_seen"} in assembly.warnings
+
+
+def test_context_lifecycle_recorder_rotates_and_refuses_symlinks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_agents.context_engine.plugins import (
+        ContextLifecycleRecorderPlugin,
+        DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT,
+        DEFAULT_LIFECYCLE_LOG_MAX_BYTES,
+    )
+
+    assert DEFAULT_LIFECYCLE_LOG_MAX_BYTES == 50 * 1024 * 1024
+    assert DEFAULT_LIFECYCLE_LOG_BACKUP_COUNT == 3
+
+    diag_dir = tmp_path / "state" / "diagnostics"
+    plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=diag_dir,
+        max_bytes=220,
+        backup_count=3,
+    )
+    for index in range(15):
+        plugin._append("assemble", {"task_id": f"task_{index:02d}", "warning_count": index})
+
+    active = diag_dir / "context_lifecycle.jsonl"
+    backups = [diag_dir / f"context_lifecycle.jsonl.{i}" for i in range(1, 4)]
+    assert active.is_file()
+    assert all(path.is_file() for path in backups)
+    assert not (diag_dir / "context_lifecycle.jsonl.4").exists()
+    for path in [active, *backups]:
+        assert path.stat().st_size <= 220
+        assert path.stat().st_mode & 0o077 == 0
+    assert "task_14" in active.read_text(encoding="utf-8")
+
+    # Symlink at context_lifecycle.jsonl is refused without modifying its target.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep-me", encoding="utf-8")
+    symlink_diag = tmp_path / "case_file" / "diagnostics"
+    symlink_diag.mkdir(parents=True)
+    (symlink_diag / "context_lifecycle.jsonl").symlink_to(outside)
+    symlink_plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=symlink_diag,
+        max_bytes=220,
+        backup_count=3,
+    )
+    with caplog.at_level(logging.WARNING):
+        symlink_plugin._append("ingest", {"task_id": "task_blocked"})
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+    assert "Failed to record context lifecycle event" in caplog.text
+
+    # Symlink at diagnostics/ directory itself is also refused.
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    case_dir = tmp_path / "case_dir"
+    case_dir.mkdir()
+    (case_dir / "diagnostics").symlink_to(outside_dir)
+    dir_plugin = ContextLifecycleRecorderPlugin(
+        output_path="context_lifecycle.jsonl",
+        diagnostics_dir=case_dir / "diagnostics",
+        max_bytes=220,
+        backup_count=3,
+    )
+    dir_plugin._append("ingest", {"task_id": "task_blocked_dir"})
+    assert not list(outside_dir.iterdir())

@@ -9,9 +9,8 @@ import pytest
 
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import TaskTerminalizationRecord
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.enums import MessageMetaType
 from custom_messages.records.task_results import TaskResultUpdate
 from storage.config import resolve_storage_settings
 from storage.runtime_custody import RuntimeRecoveryConflict
@@ -161,65 +160,237 @@ def test_former_owner_cannot_recreate_custody_with_a_history_write(manager):
 
 @pytest.mark.parametrize("taker_finished", [False, True])
 def test_partial_write_releases_only_a_task_that_moved_elsewhere(manager, taker_finished):
-    """Partial writes enforce per-task custody on both database backends."""
-    from datetime import datetime, timezone
+    """F3/EV-2/DI-2: Moving one task to another holder (active OR already finished) releases ONLY
+    that task from the former holder on subsequent saves while keeping its other task intact."""
+    from datetime import datetime, timedelta, timezone
+
+    from storage.runtime_custody import RuntimeCustodyLost
+    from storage.team_custody_repository import (
+        CommandOutcome,
+        NewTaskCustodyRequest,
+        TeamCustodyRepository,
+    )
 
     owner = manager.identity.owner_agent_id
-    taker = TaskManager(storage_settings=manager.storage_settings, db_path=manager.storage_settings.sqlite_path or "unused.db")
-    taker.set_owner_identity(owner + "_taker", "Taker", manager.identity.team_id, "Worker")
-    info = manager.get_task_info("small")
-    released = []
-    manager.set_custody_lost_listener(released.append)
-    try:
-        assert taker.add_task(
-            info.task.model_copy(deep=True), info.header, info.meta,
-            owner_person_id=None, custody_takeover_from=owner,
+    other_holder = owner + "_taker"
+    now = datetime.now(timezone.utc)
+    custody_repo = TeamCustodyRepository(manager.storage_settings)
+    for idx, tid in enumerate(("small", "large"), start=1):
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=owner,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=idx,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Worker",
+                dispatch_message_id=f"msg_{tid}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
         )
-        if taker_finished:
-            taker.complete_task("small", datetime.now(timezone.utc).isoformat())
-        assert manager.append_history_entry("small", "A stale owner's late result") is None
-        assert released == [("small",)]
-        assert manager.get_task_info("small") is None
-        assert manager.get_task_info("large") is not None
-        saved = json.loads(manager.runtime_state_store.load_task_runtime_by_owner(owner)[0].runtime_state_json)
-        assert [task["task_id"] for task in saved["tasks"]] == ["large"]
-    finally:
-        taker.runtime_state_store.clear_task_runtime(taker.identity.owner_agent_id)
+        claim = custody_repo.process_claim(
+            team_id=owner,
+            task_id=tid,
+            claimant_agent_id=owner,
+            claimant_runtime_id="rt_owner",
+            claimant_agent_type="Worker",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Worker"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now + timedelta(seconds=1),
+        )
+        assert claim.decision == "confirmed"
 
-
-def test_history_write_commits_matching_terminalization_record_atomically(manager, monkeypatch):
-    """Single-task history write includes terminalization_records only when task state matches."""
-    repo = manager.runtime_state_store._repository
-    write = repo._write_task_records
-    written = []
-
-    def observe(conn, owner, records, *, replace_all, team_id):
-        written.append((dict(records), replace_all))
-        return write(conn, owner, records, replace_all=replace_all, team_id=team_id)
-
-    monkeypatch.setattr(repo, "_write_task_records", observe)
-    record = TaskTerminalizationRecord(
+    # Move ONLY "small" to other_holder via custody reassignment (and optionally finish it there).
+    decided = custody_repo.decide_custody_reassign(
+        team_id=owner,
         task_id="small",
-        terminal_state=ProgressState.FAILED,
-        reason="boom",
-        timestamp="2026-12-05T00:00:00+00:00",
+        seen_custody_token=1,
+        target_kind="agent",
+        target_id=other_holder,
+        new_holder_runtime_id="rt_other",
+        new_holder_agent_type="Worker",
+        new_holder_session_id="sess_other",
+        new_custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now + timedelta(seconds=2),
+        command_outcome=CommandOutcome(
+            team_id=owner,
+            retry_key=f"rk_{uuid4().hex}",
+            person_id="p_admin",
+            kind="custody.decide",
+            body_digest="bd_1",
+            now=now + timedelta(seconds=2),
+            reply_for=lambda r: r,
+        ),
     )
-    manager.execution_state.terminalization_records["small"] = record
+    assert decided.record is not None and decided.record.holder_agent_id == other_holder
+    if taker_finished:
+        res = custody_repo.record_task_result_copy(
+            team_id=owner,
+            task_id="small",
+            sender_agent_id=other_holder,
+            sender_is_team_services=False,
+            outcome_state="completed",
+            outcome_custody_token=int(decided.record.custody_token),
+            now=now + timedelta(seconds=3),
+        )
+        assert res.record is not None and res.record.state == "completed"
 
-    # Before the task reaches FAILED, a history write (e.g., rejected transition) must not save the record.
-    manager.append_history_entry("small", "still accepted")
-    assert len(written) == 1
-    assert ("terminalization_records", "small") not in written[0][0]
-
-    # Once the task transitions to FAILED, the history write commits both task state and record together.
-    manager.get_task_info("small").update_state(ProgressState.FAILED, "2026-12-05T00:00:00+00:00")
-    manager.append_history_entry("small", "State changed to failed.")
-    assert len(written) == 2
-    assert ("tasks", "small") in written[1][0]
-    assert ("terminalization_records", "small") in written[1][0]
-
-    restored = json.loads(
-        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    # Simulate stale owner whose saved task_order lost "small" (or full rewrite) trying to write "large" vs "small":
+    manager.runtime_state_store._repository.commit_incremental_task_adoption(
+        source=manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[0],
+        remaining_source=replace(
+            manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[0],
+            runtime_state_json=json.dumps(
+                {
+                    **json.loads(
+                        manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[
+                            0
+                        ].runtime_state_json
+                    ),
+                    "tasks": [
+                        t
+                        for t in json.loads(
+                            manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[
+                                0
+                            ].runtime_state_json
+                        )["tasks"]
+                        if t["task_id"] != "small"
+                    ],
+                }
+            ),
+        ),
+        replacement=None,
+        adopted_task_ids=("small",),
+        expect_replacement_existing=False,
     )
-    assert restored["terminalization_records"]["small"]["terminal_state"] == "failed"
-    assert restored["terminalization_records"]["small"]["reason"] == "boom"
+
+    # Writing to the moved task raises RuntimeCustodyLost and drops ONLY "small"; "large" survives!
+    with pytest.raises(RuntimeCustodyLost) as exc_info:
+        manager.append_history_entry("small", "late write after move")
+    assert exc_info.value.lost_task_ids == ("small",)
+    assert manager.get_task_info("small") is None
+    assert manager.get_task_info("large") is not None
+
+    # Healthy task "large" continues saving cleanly!
+    manager.append_history_entry("large", "still owned by original holder")
+    assert manager.get_task_info("large").task.execution_history[-1].summary == "still owned by original holder"
+
+
+@pytest.mark.parametrize("non_claimed_transition", ["handed_back", "cancelled"])
+def test_former_holder_cannot_resurrect_handed_back_or_cancelled_task(manager, non_claimed_transition):
+    """F3/DI-2: A former holder saving another task drops a handed_back or cancelled task instead of
+    resurrecting it in active_task_runtime or crashing with unhandled TaskCustodyFinished."""
+    from datetime import datetime, timedelta, timezone
+
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    owner = manager.identity.owner_agent_id
+    now = datetime.now(timezone.utc)
+    custody_repo = TeamCustodyRepository(manager.storage_settings)
+    for idx, tid in enumerate(("small", "large"), start=1):
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=owner,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=idx,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Worker",
+                dispatch_message_id=f"msg_{tid}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
+        )
+        custody_repo.process_claim(
+            team_id=owner,
+            task_id=tid,
+            claimant_agent_id=owner,
+            claimant_runtime_id="rt_owner",
+            claimant_agent_type="Worker",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Worker"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now + timedelta(seconds=1),
+        )
+
+    if non_claimed_transition == "handed_back":
+        hb = custody_repo.record_task_handback_copy(
+            team_id=owner,
+            task_id="small",
+            sender_agent_id=owner,
+            handback_id="hb_small_1",
+            disposition="not_started",
+            handback_custody_token=1,
+            now=now + timedelta(seconds=2),
+        )
+        assert hb.record is not None and hb.record.state == "handed_back"
+    else:
+        stop_res = custody_repo.record_task_stop_copy(
+            team_id=owner,
+            task_id="small",
+            sender_agent_id="lead_1",
+            sender_is_lead=True,
+            sender_is_team_services=False,
+            now=now + timedelta(seconds=2),
+        )
+        assert stop_res.action == "forwarded_to_holder"
+        closed = custody_repo.close_dead_holder_stop_requested(
+            team_id=owner,
+            task_id="small",
+            expected_custody_token=int(stop_res.record.custody_token),
+            expected_custody_sequence=int(stop_res.record.custody_sequence),
+            now=now + timedelta(seconds=3),
+        )
+        assert closed is not None and closed[0].state == "cancelled"
+
+    # Remove "small" from DB snapshot so next full rewrite sees "small" entering while still in memory.
+    snap = manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[0]
+    snap_doc = json.loads(snap.runtime_state_json)
+    snap_doc["tasks"] = [t for t in snap_doc["tasks"] if t["task_id"] != "small"]
+    manager.runtime_state_store._repository.commit_incremental_task_adoption(
+        source=snap,
+        remaining_source=replace(snap, runtime_state_json=json.dumps(snap_doc)),
+        replacement=None,
+        adopted_task_ids=("small",),
+        expect_replacement_existing=False,
+    )
+
+    # Full-snapshot write targeting "large" must drop ONLY "small" and persist "large" cleanly!
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="large")
+    assert manager.get_task_info("small") is None
+    assert manager.get_task_info("large") is not None
+    persisted_tasks = [
+        t["task_id"]
+        for t in json.loads(
+            manager.runtime_state_store._repository.load_task_runtime_by_owner(owner)[0].runtime_state_json
+        )["tasks"]
+    ]
+    assert persisted_tasks == ["large"]

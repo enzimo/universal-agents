@@ -1,0 +1,32 @@
+{
+  "protocol": "1.0",
+  "kind": "team.delete_person_data.reply",
+  "message_id": "01928f3a-7b2c-7e13-8000-000000000e13",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7e10-8000-000000000e10",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "not_allowed",
+    "message": "The person is still active, or the sender is not authorized to delete a departed person's team-held data."
+  },
+  "causation_id": "01928f3a-7b2c-7e10-8000-000000000e10",
+  "idempotency_key": "team.delete_person_data.reply:GrfBFilVVnigSJW3BQFsiHstQCnWuqjjH7tkavGqP4Y",
+  "body_digest": "QHkFRvq5jAHBLoMiuXyKnEncObWLjHTtA0fxILmzYhI",
+  "signature": "nQrj_euqgDJE59LaycWlbugB4JjPFCt11PEEbELx1Xz5NLGE40JNVc8c7ObHoMeLz2TFHv_YAXO9J7W5cFbSCQ"
+}

@@ -10,7 +10,7 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from access_control.ownership import answer_context_id
@@ -28,12 +28,20 @@ from assistant_gateway.application.pending_questions import (
     stored_task_query,
 )
 from assistant_gateway.application.ports import GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskAnswerDispatch,
+    TargetWorkerEndedError,
+)
 from assistant_gateway.application.request_context import (
+    GatewayAuthorityTokenUnavailable,
     GatewayRequestContextService,
     GatewayRequestRoute,
+    SIGNER_UNAVAILABLE_USER_MESSAGE,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_coordinator import (
+    MESSAGE_NOT_SENT_RECONNECTING_TEXT,
     GatewayResponseCoordinator,
 )
 from assistant_gateway.application.response_models import GatewayResponse
@@ -41,38 +49,38 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
+from assistant_gateway.application.team_commands import (
+    GatewayTeamCommandService,
+    TeamCommandRefused,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
 )
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE
 from custom_messages.contracts.task_v1 import (
     TaskQuery,
     TaskQueryChoiceOption,
-    TaskStatus,
 )
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 # Shown after a refused answer when the next question is shown in its reply.
 NEXT_QUESTION_INTRO_TEXT = "This question is waiting for your answer:"
+WORKER_ENDED_TEXT = "That task is no longer running, so your answer could not be sent."
 
 
 @dataclass(frozen=True)
 class GatewayClarificationSettings:
     """Stable configuration for question validity checks and answers."""
 
-    instance_name: str
-    response_route: str
-    manager_named_agent_type: str
-    request_timezone: str
     default_session_key: str
     default_owner_canonical_user_id: str
-    parent_probe_timeout_seconds: float
     manager_unavailable_text: str
 
 
@@ -151,6 +159,9 @@ class GatewayClarificationCore:
         request_context: GatewayRequestContextService,
         manager: GatewayManagerClient,
         id_generator: GatewayIdGenerator,
+        team_commands: GatewayTeamCommandService | None = None,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
+        is_agent_live: Callable[[str], bool] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -161,6 +172,9 @@ class GatewayClarificationCore:
         self._request_context = request_context
         self._manager = manager
         self._id_generator = id_generator
+        self._team_commands = team_commands
+        self._protocol1_work = protocol1_work
+        self._is_agent_live = is_agent_live
         self._logger = logger or logging.getLogger(__name__)
 
     def expire_stale_on_startup(self) -> int:
@@ -197,73 +211,40 @@ class GatewayClarificationCore:
         parent_task_id = pending_query.parent_task_id
         if not parent_task_id:
             return False
-        manager_id = self._manager.manager_id
-        if manager_id is None or not self._manager.connected:
+        if self._team_commands is None:
+            # Conservatively keep waiting questions open when no team_services probe client is wired.
             return True
         session = self._session_repository.get_session(pending_query.session_key)
         canonical_user_id = str(
             getattr(session, "owner_canonical_user_id", "") or ""
         ).strip()
-        correlation_id = self._id_generator.new_correlation_id()
-        request = TaskStatus(
-            status_type=MessageMetaType.REQUEST,
-            task_id=parent_task_id,
-            target_agent_id=manager_id,
-            target_named_agent_type=self._settings.manager_named_agent_type,
-            correlation_id=correlation_id,
-        )
-        async with self._manager.control_channel(correlation_id) as queue:
-            try:
-                envelope = MessageEnvelope(
-                    msg_content=request,
-                    msg_header=MessageHeader(
-                        from_agent_id=self._settings.response_route,
-                        to_routing_path=manager_id,
-                        response_routing_key=self._settings.response_route,
-                        agent_signature="",
-                        idempotency_key=request.task_status_id,
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name=f"{self._settings.instance_name}_gateway",
-                        msg_correlation_id=correlation_id,
-                        conversation_id=pending_query.conversation_id,
-                        request_timezone=self._settings.request_timezone,
-                        requester_type=RequesterType.USER_REQUESTER,
-                        is_response_requested=True,
-                        gateway_context=(
-                            self._request_context.build_gateway_context(
-                                session_key=pending_query.session_key,
-                                delivery_mode="task_status_probe",
-                                route=GatewayRequestRoute(
-                                    canonical_user_id=(canonical_user_id or None)
-                                ),
-                                manager_agent_id=manager_id,
-                            )
-                        ),
-                    ),
-                )
-                await self._manager.publish_operational(envelope)
-                response_envelope = await asyncio.wait_for(
-                    queue.get(),
-                    timeout=self._settings.parent_probe_timeout_seconds,
-                )
-                response = response_envelope.msg_content
-                if (
-                    response_envelope.msg_header.from_agent_id != manager_id
-                    or not isinstance(response, TaskStatus)
-                    or response.task_status_id != request.task_status_id
-                ):
-                    return True
-                return bool(response.is_known_task)
-            except (asyncio.TimeoutError, RuntimeError) as exc:
-                self._logger.warning(
-                    "Gateway could not validate parent task %s for pending "
-                    "TaskQuery %s; preserving pending query: %s",
-                    parent_task_id,
-                    pending_query.task_query_id,
-                    exc,
-                )
+        if not canonical_user_id:
+            return True
+        try:
+            reply = await self._team_commands.request(
+                "tasks.probe",
+                {"task_id": parent_task_id},
+                person_id=canonical_user_id,
+                attempts=1,
+            )
+            if reply.get("outcome") != "ok":
                 return True
+            return bool(reply.get("known"))
+        except (
+            asyncio.TimeoutError,
+            TeamServicesUnavailable,
+            TeamCommandRefused,
+            GatewayAuthorityTokenUnavailable,
+            RuntimeError,
+        ) as exc:
+            self._logger.warning(
+                "Gateway could not validate parent task %s for pending "
+                "TaskQuery %s; preserving pending query: %s",
+                parent_task_id,
+                pending_query.task_query_id,
+                exc,
+            )
+            return True
 
     async def reply_to_task_query(
         self,
@@ -275,6 +256,8 @@ class GatewayClarificationCore:
         conversation_id: str | None,
         replied_message: RepliedMessage | None = None,
         attachments: Sequence[UserTaskAttachment] = (),
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> None:
         """Send the person's answer, with the files they sent with it, to the question's task.
 
@@ -299,13 +282,14 @@ class GatewayClarificationCore:
             route=GatewaySessionRoute(),
             enforce_owner_scope=False,
         )
-        presentation = self._request_context.requester_presentation_for_session(session)
+        source_attachments = tuple(attachments)
+        answer_attachments = [a.to_blob_attachment() for a in source_attachments]
         answer = TaskQuery(
             task_query_id=task_query.task_query_id,
             query_type=MessageMetaType.RESPONSE,
             message=response_text,
             replied_message=replied_message,
-            attachments=list(attachments),
+            attachments=answer_attachments,
             parent_task_id=task_query.parent_task_id,
             choice_mode=task_query.choice_mode,
             choices=task_query.choices,
@@ -315,38 +299,53 @@ class GatewayClarificationCore:
                 response_text,
             ),
         )
-        envelope = MessageEnvelope(
-            msg_content=answer,
-            msg_meta=MessageMeta(
-                from_agent_name=presentation.display_name,
-                msg_correlation_id=correlation_id,
-                conversation_id=conversation_id,
-                request_timezone=presentation.timezone,
-                requester_type=RequesterType.USER_REQUESTER,
-                is_response_requested=True,
-                gateway_context=self._request_context.build_gateway_context(
-                    session_key=session.session_key,
-                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                    route=GatewayRequestRoute(
-                        channel_name=session.channel_name,
-                        user_id=session.user_id,
-                        chat_id=session.chat_id,
-                        thread_id=session.thread_id,
-                        canonical_user_id=session.owner_canonical_user_id,
-                    ),
-                    manager_agent_id=manager_id,
-                    root_task_id=task_query.parent_task_id,
-                    conversation_id=conversation_id,
-                    context_id=answer_context_id(answer),
-                ),
+        await self._request_context.ensure_signer_ready()
+        gateway_context = self._request_context.build_gateway_context(
+            session_key=session.session_key,
+            delivery_mode=DELIVERY_MODE_INTERACTIVE,
+            route=GatewayRequestRoute(
+                channel_name=session.channel_name,
+                user_id=session.user_id,
+                chat_id=session.chat_id,
+                thread_id=session.thread_id,
+                canonical_user_id=session.owner_canonical_user_id,
             ),
-            msg_header=MessageHeader(
-                from_agent_id=self._settings.response_route,
-                to_routing_path=manager_id,
-                response_routing_key=self._settings.response_route,
-                agent_signature="",
-                idempotency_key=f"question_answer:{task_query.task_query_id}",
+            manager_agent_id=manager_id,
+            root_task_id=task_query.parent_task_id,
+            conversation_id=conversation_id,
+            context_id=answer_context_id(answer),
+        )
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                "Gateway protocol 1 work bridge is required to send task.answer."
+            )
+        stored = self._questions.get(task_query.task_query_id)
+        resolved_agent_id = asking_agent_id or (stored.asking_agent_id if stored is not None else None)
+        resolved_role = asking_agent_role or (stored.asking_agent_role if stored is not None else None)
+        if not resolved_role:
+            resolved_role = "lead" if (not resolved_agent_id or resolved_agent_id == manager_id) else "worker"
+        token = getattr(gateway_context, "task_context", None)
+        person_ref = getattr(token, "person", None)
+        if not person_ref or not task_query.parent_task_id:
+            raise RuntimeError("Protocol 1 task.answer requires a signed person token and parent task id.")
+        live_fn = self._is_agent_live or (lambda agent_id: agent_id == manager_id)
+        await self._protocol1_work.send_task_answer(
+            GatewayTaskAnswerDispatch(
+                question_id=answer.task_query_id,
+                task_id=task_query.parent_task_id,
+                root_task_id=task_query.parent_task_id,
+                person_ref=person_ref,
+                request_id=answer_context_id(answer),
+                correlation_id=correlation_id,
+                asking_agent_id=resolved_agent_id,
+                asking_agent_role=resolved_role,
+                text=response_text,
+                source_attachments=source_attachments,
+                selected_choice_ids=tuple(answer.selected_choice_ids or ()),
+                replied_message=replied_message,
             ),
+            current_lead_id=manager_id,
+            is_agent_live=live_fn,
         )
         self._requests.record(
             correlation_id=correlation_id,
@@ -357,7 +356,6 @@ class GatewayClarificationCore:
             followup_to_task_id=task_query.parent_task_id,
             status="responded",
         )
-        await self._manager.publish_durable(envelope, routing_key=manager_id)
 
 
 class GatewayClarificationApplication:
@@ -458,6 +456,8 @@ class GatewayClarificationApplication:
                     conversation_id=question.conversation_id,
                     replied_message=replied_message,
                     attachments=attachments,
+                    asking_agent_id=question.asking_agent_id,
+                    asking_agent_role=question.asking_agent_role,
                 )
                 published = True
                 self._logger.info(
@@ -479,12 +479,99 @@ class GatewayClarificationApplication:
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
+        except TargetWorkerEndedError:
+            return not_sent(
+                await self._handle_worker_ended(
+                    question=question,
+                    published=published,
+                    correlation_id=correlation_id,
+                    session_key=session_key,
+                )
+            )
+        except GatewayMessageServerReconnecting:
+            # The transport refused it before sending anything (the message
+            # server is reconnecting), so the question stays open and the
+            # person is told to answer again instead of getting no reply.
+            if published:
+                raise
+            self._questions.release_answer(question)
+            self._logger.warning(
+                "A person's answer was not sent while the message server is reconnecting. "
+                "event=gateway_question_answer_reconnecting task_query_id=%s correlation_id=%s session_key=%s",
+                task_query_id,
+                correlation_id,
+                session_key,
+            )
+            return not_sent(
+                self._local_responses.create(
+                    text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+                    message_type=NOTE_MESSAGE_TYPE,
+                    conversation_id=question.conversation_id,
+                )
+            )
+        except GatewayAuthorityTokenUnavailable:
+            return not_sent(
+                self._handle_signer_unavailable(
+                    question=question,
+                    published=published,
+                    correlation_id=correlation_id,
+                    session_key=session_key,
+                )
+            )
         except BaseException:
             # Channel acquisition and cancellation can both fail before the
             # transport sends anything. Neither consumes the person's answer.
             if not published:
                 self._questions.release_answer(question)
             raise
+
+    async def _handle_worker_ended(
+        self,
+        *,
+        question: PendingQueryRecord,
+        published: bool,
+        correlation_id: str,
+        session_key: str,
+    ) -> GatewayResponse:
+        if not published:
+            self._questions.release_answer(question)
+            self._questions.close(question, status=PendingQueryStatus.REQUEST_ENDED)
+        self._logger.warning(
+            "Closed question because its asking non-lead worker has ended; did not redirect answer to lead. "
+            "event=gateway_question_worker_ended task_query_id=%s asking_agent_id=%s session_key=%s",
+            question.task_query_id,
+            question.asking_agent_id or "-",
+            session_key,
+        )
+        await self._questions.show_next(session_key)
+        return self._local_responses.create(
+            text=WORKER_ENDED_TEXT,
+            message_type=NOTE_MESSAGE_TYPE,
+            correlation_id=correlation_id,
+            conversation_id=question.conversation_id,
+        )
+
+    def _handle_signer_unavailable(
+        self,
+        *,
+        question: PendingQueryRecord,
+        published: bool,
+        correlation_id: str,
+        session_key: str,
+    ) -> GatewayResponse:
+        if not published:
+            self._questions.release_answer(question)
+        self._logger.warning(
+            "Could not sign a person's answer to a question yet; leaving the question open. "
+            "event=gateway_question_answer_signer_unavailable task_query_id=%s session_key=%s",
+            question.task_query_id,
+            session_key,
+        )
+        return self._local_responses.create(
+            text=SIGNER_UNAVAILABLE_USER_MESSAGE,
+            correlation_id=correlation_id,
+            conversation_id=question.conversation_id,
+        )
 
     def _not_sent(self, question: PendingQueryRecord) -> GatewayResponse:
         """Refuse a message for a question that is no longer open.

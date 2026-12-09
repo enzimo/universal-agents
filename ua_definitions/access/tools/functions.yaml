@@ -16,11 +16,31 @@
 # (custom_agents.sdk.strands.changes_first). In a tool where any operation
 # names one, every changing operation must name one, or none.
 #
+# Per-function presentation and runtime metadata:
+#   always_shown: true - keep this function's full definition in tool-index
+#     setups (index / index_and_scripts) without pulling its whole tool group
+#     into the core. Has no effect in full_definitions.
+#   key_inputs: [...] - optional inputs a model commonly needs to call this
+#     function accurately without describe_tools (for example action-dispatcher
+#     payload/target fields or primary optional search/content inputs). Rendered
+#     with a trailing '?' on the function's compact index line. Every entry
+#     must name an optional property in the tool's JSON schema.
+#   pauses_task: true - marks a function that pauses the running task with a
+#     local Strands interrupt, so tool scripts (run_tool_script) never run it.
+#
 # owner_scope: platform marks platform objects (settings, access, capabilities,
 # restarts): only administrators hold full on them, and agents may only propose.
 # owner_scope: administrators marks team settings every person shares (model
 # choice): only administrators hold them at any level, and agents may hold
 # them for an administrator's work.
+# owner_scope: person marks a tool that acts on each person's own records
+# (their history clean-up): it belongs to the person whose work or request it
+# is, so only that person holds it and opens it, only to TeamLead, only for
+# their own work and never handed on; administrators neither use it for
+# others nor give it for everyone, only the person decides its reviews, and
+# only administrators block it (a block is team-wide). It is in no tool set and
+# no starter profile; the rules are in access_control.decisions
+# (person_owner, person_owned_refusal) and access_control.requests (may_decide).
 #
 # Tool sets with standard grants (access_control.standard_grants), which need no
 # grant rows: agent_runtime (every agent's own work: messages, its task queue,
@@ -60,6 +80,13 @@ tool_sets:
   - tool_set_id: knowledge_review
     display_name: Knowledge review
     description: Publishing or rejecting team knowledge changes proposed from a person's work, and keeping the knowledge base tidy.
+  # Advance approval for team knowledge changes (fn:knowledge_publish, owner's
+  # decision 2026-12-08). Members hold it so each person can give it to agents
+  # for their own work; no agent holds it by default and no starter profile
+  # gives it, so agents keep proposing until a person says otherwise.
+  - tool_set_id: knowledge_publishing
+    display_name: Knowledge publishing without review
+    description: Letting agents working for a person change team knowledge pages directly instead of proposing each change.
   - tool_set_id: internet
     display_name: Internet access
     description: Web search and research tools, and the network for code in the sandbox. Every agent and person holds it unless someone blocks it.
@@ -126,14 +153,14 @@ tools:
     description: Pause this task for a set number of minutes (within the team's without-approval total, default 20 minutes) and continue in the same task when the timer ends.
     tool_sets: [agent_runtime]
     functions:
-      wait: {level: read, pauses_turn: true}
+      wait: {level: read, pauses_task: true}
 
   - tool_id: fn:long_wait
     provider: long_wait
     display_name: Long wait
     description: Pause this task for a longer duration (up to 24 hours total per task) with a person's approval, and continue in the same task when the timer ends.
     functions:
-      long_wait: {level: write, pauses_turn: true}
+      long_wait: {level: write, pauses_task: true}
 
   - tool_id: fn:web_research
     provider: web_research
@@ -146,7 +173,7 @@ tools:
       brave_web_search_artifact: read
       brave_llm_context_artifact: read
       capture_web_screenshot: read
-      searxng: read
+      searxng: {level: read, key_inputs: [query]}
       web_artifact_inspect: read
 
   - tool_id: fn:publishing
@@ -155,7 +182,7 @@ tools:
     description: Publish a single-page website (with embedded chat, except for a coder-critic work report).
     tool_sets: [standard]
     functions:
-      publish_single_page_site: write
+      publish_single_page_site: {level: write, key_inputs: [site_kind, site_spec_json, site_spec_path]}
 
   - tool_id: fn:task_queue
     provider: task_queue
@@ -165,6 +192,52 @@ tools:
     functions:
       list_task_queue: read
       control_task_queue: write
+
+  - tool_id: fn:shared_work
+    provider: shared_work
+    display_name: Shared work coordination
+    description: Check the person's other running requests, reserve files or records before editing them, leave handoff notes, and wait until a busy resource or request is free.
+    tool_sets: [agent_runtime, standard]
+    functions:
+      shared_work:
+        argument: action
+        key_inputs: [resources, resource, reason]
+        values:
+          list: read
+          check: read
+          claim: write
+          extend: write
+          release: write
+          note: write
+          wait: write
+        pauses_task_values: [wait]
+
+  - tool_id: fn:work_ledger
+    provider: work_ledger
+    display_name: Work ledger
+    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label, and record working assumptions on the current task.
+    tool_sets: [agent_runtime, standard]
+    functions:
+      inspect_work_ledger: read
+      record_task_assumption: write
+
+  - tool_id: fn:steering
+    provider: steering
+    display_name: Request steering and intent
+    description: Decide how held workers respond to a person's mid-flight steering (guide, pass on as-is, release, stop, or extend hold once) and update the shared request intent record.
+    tool_sets: [team_lead_runtime]
+    functions:
+      decide_steering: write
+      set_intent: write
+
+  - tool_id: fn:custody
+    provider: custody
+    display_name: Task custody and late work
+    description: Reassign a cut-off or overdue subtask to another agent or worker pool (optionally from its latest checkpoint) and adopt, merge, or drop late work from a former holder.
+    tool_sets: [team_lead_runtime]
+    functions:
+      reassign_subtask_custody: write
+      decide_late_work: write
 
   # Worker pools (owner's decision 2026-10-04): delegated tasks wait in their
   # worker type's shared queue and the runtime starts workers up to each pool
@@ -185,6 +258,7 @@ tools:
   - tool_id: fn:diagnostics
     provider: diagnostics
     display_name: Task notes and diagnostics
+    description: Log notes on your task, read its earlier history and pinned digest, and get a recovery task's context.
     tool_sets: [agent_runtime]
     functions:
       get_recovery_context: read
@@ -208,6 +282,7 @@ tools:
   - tool_id: fn:solution_variations
     provider: solution_variations
     display_name: Solution comparisons
+    description: Compare several candidate solutions for a task, record evaluations, and select one.
     tool_sets: [team_lead_runtime]
     functions:
       start_solution_variation: write
@@ -219,17 +294,18 @@ tools:
 
   - tool_id: fn:communication
     provider: communication
-    display_name: Messages to people and agents
+    display_name: Messages to the person
+    description: Send the person a notification while you work.
     tool_sets: [agent_runtime]
     functions:
-      send_message: write
       notify_user: write
 
   # Conversations and memory are split by who needs them (as the tool groups
-  # did before Phase 7): every agent reads its own task history and context;
-  # reading people's conversations is the team lead's; team and personal
-  # memory is the team lead's and the memory review agent's. A worker that
-  # needs more asks with request_access.
+  # did before Phase 7): every agent reads its own task history and context and
+  # reads full pinned memory facts (fn:memory_read) for the compact facts shown
+  # in its prompt; reading people's conversations is the team lead's; managing
+  # team and personal memory (fn:memory) is the team lead's and the memory
+  # review agent's. A worker that needs more asks with request_access.
   - tool_id: fn:own_context
     provider: own_context
     display_name: Own task history and context
@@ -255,6 +331,20 @@ tools:
       get_conversation_context_slice: read
       list_pending_after_action_reports: read
       resolve_after_action_report_review: write
+      # The person's own stored history and its size, and a staged clean-up
+      # plan (custom_agents.history_cleanup): staging deletes nothing; the
+      # plan is applied with apply_change as the history_cleanup change of
+      # fn:history_cleanup.
+      get_history_overview: read
+      plan_history_cleanup: write
+
+  - tool_id: fn:memory_read
+    provider: memory_read
+    display_name: Read memory facts
+    description: Read the full text, dates, tags, metadata, summary, and record digest of specific pinned team or personal memory facts by ID.
+    tool_sets: [agent_runtime]
+    functions:
+      read_memory_facts: read
 
   - tool_id: fn:memory
     provider: memory
@@ -266,13 +356,15 @@ tools:
     functions:
       memory:
         argument: action
-        values: {list: read, create: write, replace: write, delete: full, undo: write}
-        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact}
+        values: {list: read, create: write, replace: write, delete: full, undo: write, summarize: write}
+        record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact, summarize: none}
+        always_shown: true
       # Topic tags are not ordered with other changes yet.
       topic_tags:
         argument: action
         values: {list: read, tag_thread: write, tag_turn: write, untag: write, find: read}
         record_kinds: {tag_thread: none, tag_turn: none, untag: none}
+        key_inputs: [conversation_id, tags]
       resolve_memory_review_job: {level: write, record_kind: none}
 
   # The shared knowledge base (knowledge_base.service): every agent searches
@@ -285,12 +377,29 @@ tools:
     description: Search, read and add to the team's and the person's knowledge pages.
     tool_sets: [agent_runtime]
     functions:
-      knowledge_search: read
+      knowledge_search: {level: read, key_inputs: [query, space]}
       knowledge_read: read
       knowledge_history: read
-      knowledge_write: {level: write, record_kind: knowledge_page}
+      knowledge_write: {level: write, record_kind: knowledge_page, key_inputs: [body, title, base_revision]}
       knowledge_add_note: {level: write, record_kind: knowledge_page}
       knowledge_archive: {level: write, record_kind: knowledge_page}
+
+  # Decided inside knowledge_write, knowledge_add_note and knowledge_archive
+  # (custom_agents.knowledge_publish_access) when an agent working for a person
+  # changes a team page: with it, held by both the agent and the person, the
+  # change is applied at once instead of becoming a proposal (owner's decision
+  # 2026-12-08, an exception to the 2026-10-10 rule that only the curator or
+  # the person publishes). Changes with flagged private details still wait for
+  # review; blocked content and write limits apply as always. One-time grants
+  # never count (one page is not an approval of a request's pages), so agents
+  # ask for it for their task or until revoked; the Knowledge page's switch
+  # gives it to TeamLead, to hand on, for the person's work.
+  - tool_id: fn:knowledge_publish
+    display_name: Publish team knowledge pages without review
+    description: Let agents working for you change team knowledge pages directly instead of proposing each change. Changes with private details such as contact details still wait for your review.
+    tool_sets: [knowledge_publishing]
+    operations:
+      publish: write
 
   # KnowledgeCuratorAgent's tools (custom_tools/providers/knowledge_curation.py).
   # A contribution is reachable only in work for its own person; decisions are
@@ -344,14 +453,17 @@ tools:
         argument: action
         values: {get: read, list: read, update_progress: write, update_status: write}
         record_kinds: {update_progress: objective, update_status: objective}
+        key_inputs: [objective_id, status, progress_summary]
       objective_work_sessions:
         argument: action
         values: {suggest: read, enable: write, disable: write, status: read, start: write}
         record_kinds: {enable: objective, disable: objective, start: objective}
+        key_inputs: [objective_id, profile_name]
       objective_work_profiles:
         argument: action
         values: {list: read, export: write, apply: write, remove: full}
         record_kinds: {apply: objective, export: none, remove: none}
+        key_inputs: [profile_name, objective_id]
       propose_objective_work_profile: {level: write, record_kind: none}
       record_objective_work_checkpoint: {level: write, record_kind: objective}
       create_objective: {level: write, record_kind: objective}
@@ -366,18 +478,36 @@ tools:
   - tool_id: fn:schedules
     provider: schedules
     display_name: Schedules
+    description: Create, change, pause, resume and remove the person's scheduled jobs and reminders, and choose the worker that runs them.
     tool_sets: [standard]
     functions:
       # Gives a schedule access; access changes are not ordered with other changes.
       authorize_scheduled_job_access: {level: full, record_kind: none}
       configure_scheduled_worker: {level: full, record_kind: schedule}
       prepare_scheduled_job_access: read
-      create_scheduled_job: {level: write, record_kind: schedule}
+      create_scheduled_job: {level: write, record_kind: schedule, key_inputs: [interval_seconds, cron_expression, delay_seconds]}
       update_scheduled_job: {level: write, record_kind: schedule}
       remove_scheduled_job: {level: full, record_kind: schedule}
       disable_scheduled_job: {level: write, record_kind: schedule}
       resume_scheduled_job: {level: write, record_kind: schedule}
       pause_scheduled_job: {level: write, record_kind: schedule}
+
+  - tool_id: fn:schedule_kind_defaults
+    provider: schedule_kind_defaults
+    display_name: Schedule kind defaults
+    description: View, set, or remove team-wide default agent types for schedule kinds.
+    owner_scope: administrators
+    tool_sets: [team_lead_runtime]
+    functions:
+      manage_schedule_kind_defaults:
+        argument: action
+        key_inputs: [schedule_kind, target_agent_type]
+        values:
+          list: read
+          set: write
+          remove: write
+    changes:
+      schedule_kind_default: full
 
   # Changes to schedules the runtime manages (memory review, heartbeat,
   # Objective work sessions), staged by the schedule tools and applied with
@@ -414,6 +544,7 @@ tools:
   - tool_id: fn:memory_review_inspection
     provider: memory_review_inspection
     display_name: Memory review queue
+    description: List the queued memory review jobs and read one job's status.
     tool_sets: [team_lead_runtime, system_duties]
     functions:
       list_pending_memory_review_jobs: read
@@ -422,6 +553,7 @@ tools:
   - tool_id: fn:memory_review_maintenance
     provider: memory_review_maintenance
     display_name: Memory review cleanup
+    description: Find expired or archived memory reviews, archive them, and purge their content after retention.
     tool_sets: [system_duties]
     functions:
       inspect_memory_review_cleanup: read
@@ -435,9 +567,9 @@ tools:
     description: See agents, steer them, and create new ones.
     tool_sets: [team_lead_runtime]
     functions:
-      get_known_agents: read
+      get_known_agents: {level: read, always_shown: true}
       query_agent_state: read
-      get_available_agent_types: read
+      get_available_agent_types: {level: read, always_shown: true}
       instantiate_agent: full
       list_team_templates: read
       instantiate_team_template: full
@@ -464,6 +596,8 @@ tools:
       plan_managed_execution_service: write
       plan_managed_execution_service_state: write
       list_managed_execution_services: read
+      probe_execution_ssh_host_key: read
+      plan_execution_ssh_target: write
       list_execution_ssh_targets: read
       create_execution_ssh_session: write
       open_execution_ssh_session: write
@@ -478,8 +612,30 @@ tools:
       resize_execution_ssh_session: write
       close_execution_ssh_session: write
       list_execution_ssh_sessions: read
+      run_execution_ssh_command: write
+      get_execution_ssh_command: read
+      enroll_execution_ssh_key: write
+      run_execution_ssh_sudo: write
+      upload_execution_ssh_bundle: write
+    # Broker-owned SSH actions called by the fn:execution_control SSH tools
+    # (secure_tool_broker.execution_ssh); decided by the broker access gate
+    # under this same fn:execution_control tool and matching operation names.
+    broker_provider: execution_ssh
+    broker_actions:
+      probe_execution_ssh_host_key: read
+      open_execution_ssh_session: write
+      read_execution_ssh_session: read
+      write_execution_ssh_session: write
+      resize_execution_ssh_session: write
+      close_execution_ssh_session: write
+      run_execution_ssh_command: write
+      get_execution_ssh_command: read
+      enroll_execution_ssh_key: write
+      run_execution_ssh_sudo: write
+      upload_execution_ssh_bundle: write
     changes:
       managed_execution_service: full
+      execution_ssh_target_enroll: full
       execution_ssh_interaction: full
 
   - tool_id: fn:capabilities
@@ -496,20 +652,23 @@ tools:
       mcp_connections:
         argument: action
         values: {list: read, propose: write}
-        pauses_turn: [propose]
+        key_inputs: [connection_name, endpoint, reason]
       # plan_install and plan_remove only stage the change (hosted_mcp_server
       # below), which a person approves.
       hosted_mcp_servers:
         argument: action
         values: {list: read, propose: write, start: write, stop: write, plan_install: write, plan_remove: write}
+        key_inputs: [hosted_server_id, server_name, purpose]
       installed_permissions:
         argument: action
         values: {list: read, propose: write}
+        key_inputs: [handler_id, purpose]
       # plan and plan_removal stage the changes agent_definition and
       # agent_definition_rollback below.
       specialist_definitions:
         argument: action
         values: {plan: write, status: read, plan_removal: write}
+        key_inputs: [agent_type, description, prompt]
     changes:
       agent_definition: full
       agent_definition_rollback: full
@@ -550,25 +709,59 @@ tools:
   - tool_id: fn:access
     provider: access
     display_name: Asking for and restricting access
+    description: List the tools you may use, ask for access to a tool or folder, and restrict or revoke what you handed a worker.
     tool_sets: [agent_runtime]
     functions:
       list_my_access: read
-      request_access: {level: write, pauses_turn: true}
+      request_access: {level: write, pauses_task: true}
       restrict_access: write
       revoke_access: write
+      withdraw_access_request: write
 
-  # Searching the catalog and adding tools that load on request (on_request
-  # below) to the agent's tool list for its task. It changes what the model is
-  # shown, never what it may use, so it is read and works in both
-  # authorization modes (custom_agents.tool_loading).
+  # Asking the person the request works for to decide a record change conflict
+  # or repeated-conflict case (Phase 4 Step 7 R2). Standard for every role
+  # (agent_runtime); kept in the index rather than always_shown so core tool
+  # budgets stay unchanged.
+  - tool_id: fn:change_review
+    provider: change_review
+    display_name: Asking about record changes
+    description: Ask the person this request works for to decide when another writer changed a stored record while this request worked on it.
+    tool_sets: [agent_runtime]
+    functions:
+      ask_about_change: {level: write, pauses_task: true}
+
+  # Searching the catalog, inspecting tool inputs, adding tools that load on
+  # request (on_request below) to the agent's tool list for its task, and
+  # invoking an indexed function in one step (call_tool). find_tools,
+  # describe_tools and use_tools only change what the model is shown, never what
+  # it may use. call_tool is also read level because CallToolHook rewrites it to
+  # the target function before AccessDecisionHook runs, so the target function's
+  # own level and grants decide every call (and call_tool's fallback body raises
+  # if called without the hook). Works in both authorization modes
+  # (custom_agents.tool_loading, custom_agents.tool_calling).
   - tool_id: fn:tool_loading
     provider: tool_loading
     display_name: Finding and loading tools
-    description: Search the tool catalog and add tools that load on request to your tool list for this task.
+    description: Search the tool catalog, look up exact tool inputs, and add tools that load on request to your tool list for this task.
     tool_sets: [agent_runtime]
     functions:
       find_tools: read
+      describe_tools: read
       use_tools: read
+      call_tool: read
+
+  # A short sandboxed script that chains read-level tool calls (agent.tool_presentation
+  # index_and_scripts; custom_agents.tool_script_runtime). The script reaches
+  # nothing by itself: no folders, no network, only a pipe to the agent's
+  # process, where each call is checked (read level only) and decided like a
+  # direct call. So it is read and every agent and member holds it.
+  - tool_id: fn:tool_scripts
+    provider: tool_scripts
+    display_name: Tool scripts
+    description: Chain several read-only tool calls in one short sandboxed Python script and return only the result you need.
+    tool_sets: [agent_runtime]
+    functions:
+      run_tool_script: read
 
   # The team lead sets up the tools a request needs in one call, without asking
   # the person first (owner's decision 2026-09-28): trusted code checks access
@@ -584,7 +777,7 @@ tools:
     description: Set up the tools a request needs for the person (access, sign-in, linked account, team sign-in app, steps outside Universal Agents) and wait until they are ready.
     tool_sets: [team_lead_runtime]
     functions:
-      set_up_tools: {level: write, pauses_turn: true}
+      set_up_tools: {level: write, pauses_task: true}
 
   # The team lead's published plans. They coordinate and grant nothing: each
   # request a plan shows is decided by a person or the access service, and each
@@ -600,11 +793,12 @@ tools:
       update_access_workflow: write
       revise_access_workflow_step: write
       get_access_workflow: read
-      request_access_workflow_approvals: {level: write, pauses_turn: true}
+      request_access_workflow_approvals: {level: write, pauses_task: true}
 
   - tool_id: fn:runtime_control
     provider: runtime_control
     display_name: Runtime restarts
+    description: Stage a supervised restart of the runtime and check whether its approval still applies.
     owner_scope: platform
     tool_sets: [team_lead_runtime]
     functions:
@@ -616,7 +810,7 @@ tools:
   - tool_id: fn:runtime_status
     provider: runtime_status
     display_name: Own status and configuration
-    description: Read the agent's own status and configuration.
+    description: Read the agent's own status and configuration, such as the model and provider it runs on.
     tool_sets: [agent_runtime]
     functions:
       get_self_status: read
@@ -637,7 +831,7 @@ tools:
   - tool_id: fn:runtime_settings
     provider: runtime_settings
     display_name: Runtime settings and team roster
-    description: Read the team roster and settings options, and stage exact changes to settings, the team lead's profile and the startup roster.
+    description: Read the team roster and settings options, and stage exact changes to settings (such as a model's tool cap), the team lead's profile and the startup roster.
     owner_scope: platform
     tool_sets: [team_lead_runtime]
     functions:
@@ -668,6 +862,23 @@ tools:
     changes:
       model_choice: write
 
+  # Cleaning up a person's own chat history and finished tasks (owner's
+  # decision 2026-10-27). TeamLead stages an exact plan with
+  # plan_history_cleanup (fn:conversations) and applies it with apply_change:
+  # at once when the person gave TeamLead full access to this tool for their
+  # own work, otherwise the person approves that exact plan in the Inbox. The
+  # person gets a notice after every clean-up. It is each person's own tool
+  # (owner_scope person, see the top of this file).
+  - tool_id: fn:history_cleanup
+    display_name: History clean-up
+    description: >-
+      Lets TeamLead delete your own old chats and finished tasks when you ask, without approving each
+      clean-up. Only you can give it, and TeamLead never hands it on.
+    owner_scope: person
+    functions: {}
+    changes:
+      history_cleanup: full
+
   # apply_change both waits for approval and applies the exact plan. In
   # particular, system schedule tools only stage their changes; this is the
   # call that changes their records. Every plan application runs first so a
@@ -678,7 +889,7 @@ tools:
     description: Apply a staged change after a person approves it (or with agreement when authorization is off).
     tool_sets: [team_lead_runtime]
     functions:
-      apply_change: {level: write, record_kind: staged_change, pauses_turn: true}
+      apply_change: {level: write, record_kind: staged_change, pauses_task: true}
 
   # Code runs in the sandbox, reaching only the folders its agent and person
   # may use (custom_agents.code_access). The network comes from fn:internet.
@@ -693,7 +904,7 @@ tools:
     owner_scope: platform
     tool_sets: [team_lead_runtime]
     functions:
-      propose_access_change: {level: write, pauses_turn: true}
+      propose_access_change: {level: write, pauses_task: true}
       get_proposal_status: read
     changes:
       access_proposal: full
@@ -701,7 +912,7 @@ tools:
   - tool_id: code:shell
     provider: execution
     display_name: Shell commands
-    description: Run shell commands in the code sandbox. The commands reach the network only with internet access.
+    description: Run shell commands (list and search files, run programs and scripts) in the code sandbox. The commands reach the network only with internet access.
     tool_sets: [sandboxed_code]
     functions:
       shell: write
@@ -725,6 +936,7 @@ tools:
         # Environments themselves and the code run in them are not ordered
         # with other changes yet; writing and deleting files are.
         record_kinds: {write_file: file, delete: file, create: none, install: none, run: none}
+        key_inputs: [env_name, code, command, packages]
 
   # Decided by the sandbox launcher for every command (decision D14): with it
   # the command may open TCP connections. Standard for every role, so code
@@ -757,11 +969,9 @@ tools:
 
 # Functions that keep a catalog level (every function needs one) but are never
 # offered to models: agents' tool lists follow their grants (access Phase 7),
-# and no agent was ever given these. send_message is the raw transport (agents
-# use the typed task and escalation tools); the context-epoch tools and
+# and no agent was ever given these. The context-epoch tools and
 # get_current_task_status are internal views kept for runtime code and tests.
 not_offered:
-  - send_message
   - get_context_status
   - compact_conversation_context
   - list_context_epochs
@@ -792,6 +1002,25 @@ on_request:
   fn:access_workflows: {}
   fn:access_proposals: {}
   fn:worker_pools: {}
+  fn:schedule_kind_defaults: {}
+
+# Tools whose full definitions every agent keeps when agent.tool_presentation
+# shows the rest through a one-line index (index, index_and_scripts;
+# custom_agents.tool_presentation): talking to the person, files, finding and
+# loading tools, asking for access, the execution plan, and the task queue.
+# Individual frequently needed functions outside these groups (memory,
+# get_known_agents, get_available_agent_types) carry per-function
+# always_shown: true above. Every other held tool waits in the index and is
+# reachable through call_tool or use_tools. With full_definitions only
+# on_request applies.
+always_shown:
+  - fn:communication
+  - fn:files
+  - fn:tool_loading
+  - fn:tool_scripts
+  - fn:access
+  - fn:execution_plan
+  - fn:task_queue
 
 # Functions whose operations belong to the tools they reach: secure_cli runs a
 # broker action (cli:*, http:*, procedure:credentials) and

@@ -24,12 +24,17 @@ from custom_messages.contracts.runtime_v1 import (
 from access_control.changes import ChangeApproval
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
+from strands.interrupt import Interrupt, InterruptException
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import AccessReviewChoice, ChangeApprovalMode
 from custom_agents.runtime_settings_service import RuntimeSettingsService
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
-from custom_tools.runtime_context import _agent_ctx, bound_task_id, pending_durable_wait, task_work
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
+from custom_tools.runtime_context import _agent_ctx
 from tests.task_work_support import bind_task, set_agent_ref
 from custom_tools.providers.runtime_control import (
     plan_runtime_restart,
@@ -56,7 +61,7 @@ class _FakeTaskManager:
         self.current_task_id = "task_settings"
         # The agent's direct calls work for this task (tests.task_work_support).
         bind_task(self.current_task_id)
-        signed = context_signer().issue(team_id="test_team", person_id="user_1", person_roles=("owner",))
+        signed = signed_task_token("user_1", team_id="test_team", roles=("owner",), root_task_id=self.current_task_id)
         self._meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv_1")
 
     def get_task_info(self, task_id):
@@ -76,10 +81,15 @@ class _ToolCall:
         raise AssertionError(f"unexpected pause for approval: {reason}")
 
 
-def _agreement() -> ChangeApproval:
+def _agreement(plan_digest: str) -> ChangeApproval:
     """What apply_change passes to the service when authorization is off."""
 
-    return ChangeApproval(ChangeApprovalMode.AGREEMENT, "agreement", datetime.now(timezone.utc))
+    return ChangeApproval(
+        ChangeApprovalMode.AGREEMENT,
+        "agreement",
+        datetime.now(timezone.utc),
+        plan_digest=plan_digest,
+    )
 
 
 def _apply_settings_change(change_id: str, confirmed: bool = False) -> str:
@@ -93,10 +103,10 @@ def _apply_settings_change(change_id: str, confirmed: bool = False) -> str:
 
 @pytest.fixture(autouse=True)
 def _signed_task_contexts(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
 
 
 class _FakeAgent(SimpleNamespace):
@@ -236,7 +246,7 @@ def test_lead_cannot_allow_automatic_manager_or_exceed_worker_ceiling(tmp_path):
             path="agent.schedule_workers.eligible_agent_types", value=["TeamArchitect"], target_scope="team"
         ))
         assert "change_id" not in denied
-        assert "automatic_manager_launch_forbidden" in denied["error"]
+        assert "manager_launch_forbidden" in denied["error"]
         plan = json.loads(plan_runtime_setting_change._tool_func(
             path="agent.schedule_worker_rules.claim_wait_seconds", value=60,
             target_scope="agent_type", target_agent_type="WebResearchAgent"
@@ -290,7 +300,7 @@ def test_worker_eligibility_rechecks_before_apply(tmp_path, change_after_plan, r
         config.save(path)
     original = path.read_bytes()
     with pytest.raises((ValueError, PermissionError), match=reason):
-        service.apply(plan["change_id"], _agreement())
+        service.apply(plan["change_id"], _agreement(plan["plan_digest"]))
     assert path.read_bytes() == original
 
 
@@ -589,21 +599,18 @@ def test_baseline_apply_refuses_an_edit_during_its_model_test(tmp_path: Path) ->
 
 
 class _PausingToolCall:
-    """A Strands tool context capturing durable wait reasons."""
+    """A Strands tool context whose interrupt pauses until a response is set."""
 
-    def __init__(self, tool_use_id: str = "tooluse_person_approval") -> None:
-        self.tool_use = {"toolUseId": tool_use_id, "name": "apply_change"}
+    def __init__(self) -> None:
+        self.tool_use = {"toolUseId": "tooluse_person_approval", "name": "apply_change"}
+        self.response = None
         self.reasons: list[dict] = []
 
-
-def _run_apply(agent, change_id: str, reason: str, call: _PausingToolCall, **kwargs) -> dict:
-    task_id = bound_task_id() or getattr(agent, "test_task_id", "task_settings_1")
-    with task_work(task_id, can_pause=True):
-        result = tool_json(asyncio.run(apply_change._tool_func(change_id, reason, call, **kwargs)))
-        wait = pending_durable_wait()
-        if wait is not None:
-            call.reasons.append(dict(wait.reason))
-    return result
+    def interrupt(self, name, reason=None):
+        if self.response is not None:
+            return self.response
+        self.reasons.append(reason)
+        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
 
 
 def _authorization_on(agent) -> None:
@@ -628,13 +635,14 @@ def test_runtime_settings_with_authorization_on_wait_for_a_person_then_apply_onc
                 reason="Temporarily capture debug context dumps.",
             )
         )
-        waiting = _run_apply(agent, plan["change_id"], "Capture dumps", call, confirmed=True)
-        assert waiting["status"] == "waiting", waiting
+        with pytest.raises(InterruptException):
+            asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call, confirmed=True))
         requests = access_runtime.runtime_requests(agent)
         request = requests.service.store.get_request(call.reasons[0]["access_request_id"])
         requests.decide(request.request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.APPROVE)
-        applied = _run_apply(agent, plan["change_id"], "Capture dumps", _PausingToolCall("tooluse_resumed"))
-        again = _run_apply(agent, plan["change_id"], "Capture dumps", _PausingToolCall("tooluse_replay"))
+        call.response = {"kind": "access_request_decision", "status": "granted"}
+        applied = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call)))
+        again = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Capture dumps", call)))
     finally:
         _agent_ctx.set(None)
 
@@ -667,14 +675,15 @@ def test_runtime_settings_denied_change_is_not_applied(tmp_path: Path) -> None:
         plan = json.loads(
             plan_runtime_setting_change._tool_func(path="heartbeat.enabled", value=True, reason="Enable heartbeat.")
         )
-        waiting = _run_apply(agent, plan["change_id"], "Enable heartbeat", call)
-        assert waiting["status"] == "waiting", waiting
+        with pytest.raises(InterruptException):
+            asyncio.run(apply_change._tool_func(plan["change_id"], "Enable heartbeat", call))
         requests = access_runtime.runtime_requests(agent)
         request_id = call.reasons[0]["access_request_id"]
         with pytest.raises(HandDownRefused, match="approved as it is or denied"):
             requests.decide(request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.APPROVE_READ)
         requests.decide(request_id, PersonPrincipal("user_1", "test_team", ("owner",)), AccessReviewChoice.DENY)
-        result = _run_apply(agent, plan["change_id"], "Enable heartbeat", _PausingToolCall("tooluse_denied"))
+        call.response = {"kind": "access_request_decision", "status": "denied"}
+        result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Enable heartbeat", call)))
     finally:
         _agent_ctx.set(None)
 

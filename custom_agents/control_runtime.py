@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
@@ -17,7 +18,11 @@ from custom_agents.message_routing import (
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
-from custom_agents.task_terminalization_runtime import run_cancel_task
+from custom_agents.task_terminalization_runtime import (
+    failure_reply_in_flight,
+    mark_requester_notified_best_effort,
+    run_cancel_task,
+)
 from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     SystemStatusMessage,
@@ -137,13 +142,6 @@ async def send_control_status_response(
 
     response_key = await resolve_requester_routing_key(
         incoming_header=msg_header,
-        incoming_meta=msg_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
-        logger=agent._logger,
-        agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     if not response_key:
         agent._logger.warning(
@@ -174,6 +172,8 @@ async def send_task_cancel_response(
     msg_header: MessageHeader,
     msg_meta: MessageMeta,
     cancel_reason: str,
+    *,
+    custody_token: Optional[int] = None,
 ) -> None:
     cancelled_at = datetime.now(timezone.utc).isoformat()
     error_list = list(task_request.errors or [])
@@ -198,39 +198,36 @@ async def send_task_cancel_response(
         incoming_meta=msg_meta,
         content=cancelled_task,
         from_agent_name=agent.name,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     header = await construct_header(
         comms_message=CommsMessage(msg_content=cancelled_task, msg_meta=cancel_meta),
         explicit_to_path=None,
         route_response_to_self=False,
         agent_id=agent.id,
-        agent_name=agent.name,
         team_id=agent.team_id,
         named_agent_type_queue_map=agent.named_agent_type_queue_map,
         agent_id_by_name=agent._agent_id_by_name,
         logger=agent._logger,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     routing_key = await resolve_outgoing_routing(
         content=cancelled_task,
         header=header,
         incoming_header=msg_header,
         incoming_meta=msg_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
         logger=agent._logger,
         agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
-    await agent.team_comms.send_message(
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(
+        agent,
         message=MessageEnvelope(
             msg_content=cancelled_task,
             msg_meta=cancel_meta,
             msg_header=header,
         ),
         routing_key=routing_key,
+        custody_token=custody_token,
     )
 
 
@@ -279,11 +276,17 @@ async def _execution_graph_for_task(
     return root_task_id, graph or [task_info]
 
 
-async def _pending_graph_subtasks(agent: Any, graph: list[TaskInfo]) -> list[TaskInfo]:
+async def _pending_graph_subtasks(
+    agent: Any,
+    graph: list[TaskInfo],
+    *,
+    root_task_id: Optional[str] = None,
+) -> list[TaskInfo]:
     return [
         item
         for item in graph
-        if await agent.task_manager.operations_runtime.run(
+        if item.task.task_id != root_task_id
+        and await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_parent_task_id, item.task.task_id
         )
         and not await agent.task_manager.operations_runtime.run(
@@ -353,24 +356,34 @@ async def _terminalize_cancelled_graph(
     graph: list[TaskInfo],
     reason: str,
     timestamp: str,
+    defer_root_notification: bool = False,
 ) -> int:
     cancelled = 0
     for item in sorted(
         graph,
         key=lambda candidate: candidate.task.task_id == root_task_id,
     ):
+        is_root = item.task.task_id == root_task_id
         outcome = await run_cancel_task(
             agent,
             item.task.task_id,
             reason,
             timestamp,
             review_objective=False,
+            requester_notified=False if (is_root and defer_root_notification) else None,
             post_write_event="cancel_graph_post_write_error",
             custody_moved_event="cancel_graph_custody_moved",
         )
         if outcome.terminalized:
             cancelled += 1
     return cancelled
+
+
+def _captured_custody_token(task_info: Any) -> Optional[int]:
+    raw = getattr(task_info, "custody_token", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return raw
+    return None
 
 
 async def cancel_task_tree_locally(
@@ -383,10 +396,12 @@ async def cancel_task_tree_locally(
     command_id: Optional[str] = None,
     send_response: bool = True,
     durable_cancellation_recorded: Optional[bool] = None,
+    defer_requester_notification: Optional[bool] = None,
 ) -> Dict[str, Any]:
     task_id, cancel_tree = await _execution_graph_for_task(agent, task_info)
     root = next((item for item in cancel_tree if item.task.task_id == task_id), task_info)
-    pending_subtasks = await _pending_graph_subtasks(agent, cancel_tree)
+    captured_token = _captured_custody_token(root)
+    pending_subtasks = await _pending_graph_subtasks(agent, cancel_tree, root_task_id=task_id)
     if durable_cancellation_recorded is None:
         durable_cancellation_recorded = await _record_execution_graph_cancellation(
             agent, root_task_id=task_id, task_ids=[item.task.task_id for item in cancel_tree],
@@ -399,33 +414,71 @@ async def cancel_task_tree_locally(
             agent, root_task_id=task_id, pending_subtasks=pending_subtasks, reason=reason,
         ) if signal_pending_subtasks else 0
     )
-    key = (id(agent), task_id)
-    lock = _CANCELLATION_LOCKS.setdefault(key, asyncio.Lock())
-    async with lock:
-        current = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
-        if current is not None:
-            result = await _cancel_task_tree_once(
-                agent, task_id=task_id, cancel_tree=cancel_tree, root_task_info=current,
-                reason=reason, signal_pending_subtasks=signal_pending_subtasks,
-                durable_cancellation_recorded=durable_cancellation_recorded,
+    defer_root = send_response if defer_requester_notification is None else bool(defer_requester_notification)
+    # Hold failure_reply_in_flight across the entire cancel -> reply -> mark_notified
+    # window so non-spaced or spaced recovery sweeps cannot emit a second reply (C03).
+    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    with in_flight_guard:
+        key = (id(agent), task_id)
+        lock = _CANCELLATION_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            current = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
+            already_terminal = bool(
+                current is not None
+                and await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.is_terminal_state, current.state
+                )
             )
-        else:
-            result = {
-                "task_id": task_id, "cancelled_task_count": 0,
-                "durable_cancellation_recorded": bool(durable_cancellation_recorded),
-            }
-    result.update(
-        pending_subtask_count=len(pending_subtasks), stop_signals_sent=stop_signals_sent,
-        unconfirmed_worker_count=len(pending_subtasks),
-    )
-    if send_response:
-        await send_task_cancel_response(agent, root.task, root.header, root.meta, reason)
+            raced_non_cancelled = bool(
+                current is not None
+                and already_terminal
+                and current.state != ProgressState.CANCELLED
+            )
+            if current is not None and not already_terminal:
+                result = await _cancel_task_tree_once(
+                    agent, task_id=task_id, cancel_tree=cancel_tree, root_task_info=current,
+                    reason=reason, signal_pending_subtasks=signal_pending_subtasks,
+                    durable_cancellation_recorded=durable_cancellation_recorded,
+                    defer_root_notification=defer_root,
+                )
+            else:
+                result = {
+                    "task_id": task_id, "cancelled_task_count": 0,
+                    "durable_cancellation_recorded": bool(durable_cancellation_recorded),
+                }
+        result.update(
+            pending_subtask_count=len(pending_subtasks), stop_signals_sent=stop_signals_sent,
+            unconfirmed_worker_count=len(pending_subtasks),
+        )
+        if send_response and not raced_non_cancelled:
+            await send_task_cancel_response(
+                agent,
+                root.task,
+                root.header,
+                root.meta,
+                reason,
+                custody_token=captured_token,
+            )
+            # Mark requester_notified=True only after send_task_cancel_response succeeds (C31).
+            # Confirmed cancelled tasks archive immediately once notified; awaiting_custody tasks
+            # stay unarchived until custody.confirmed or timeout (C30).
+            remaining_info = await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_info, task_id
+            )
+            if remaining_info is not None and remaining_info.state == ProgressState.CANCELLED:
+                await mark_requester_notified_best_effort(
+                    agent,
+                    agent.task_manager,
+                    task_id,
+                    finish_archive=not bool(getattr(remaining_info, "awaiting_custody", False)),
+                )
     return result
 
 
 async def _cancel_task_tree_once(
     agent: Any, *, task_id: str, cancel_tree: list[TaskInfo], root_task_info: TaskInfo,
     reason: str, signal_pending_subtasks: bool, durable_cancellation_recorded: bool,
+    defer_root_notification: bool = False,
 ) -> Dict[str, Any]:
     now_ts = datetime.now(timezone.utc).isoformat()
     await _record_graph_stop_history(
@@ -446,6 +499,7 @@ async def _cancel_task_tree_once(
         graph=cancel_tree,
         reason=reason,
         timestamp=now_ts,
+        defer_root_notification=defer_root_notification,
     )
 
     return {
@@ -498,17 +552,24 @@ async def handle_interrupted_turn(
     # including when this handler resumes after its grace period.
     stop_reason = agent._consume_stop_reason(task_id)
     cancel_reason = stop_reason or "Task cancelled by stop command."
+    explicit_stop_owns_reply = agent._stop_reply_owner_counts.get(task_id, 0) > 0
     if (
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
         )
         is not None
     ):
+        # Hold back requester_notified only when a closing reply will still be sent:
+        # either by this handler itself (stop_reason is None) or by an explicit
+        # stop_task_execution(send_response=True). A no-reply stop (e.g. cut-off
+        # deadline stop_task_execution(send_response=False)) archives immediately so
+        # recovery sweeps never emit a duplicate cancelled result (C07).
         await agent._cancel_task_tree_locally(
             task_info=task_info,
             reason=cancel_reason,
             signal_pending_subtasks=False,
             send_response=stop_reason is None,
+            defer_requester_notification=(stop_reason is None) or explicit_stop_owns_reply,
         )
 
 
@@ -632,61 +693,92 @@ async def stop_task_execution(
     )
     for graph_task_id in graph_task_ids:
         agent._stop_reasons_by_task_id[graph_task_id] = reason
-    stopped = await _interrupt_active_execution(
-        agent,
-        root_task_id=task_id,
-        graph_task_ids=graph_task_ids,
-        reason=TASK_STOPPED_REASON,
-    )
-    # Every stopped request gets one final reply, which ends it for its
-    # requester (the gateway frees the thread only then). This stop owns
-    # the reply; handle_interrupted_turn may clean up but suppresses its own
-    # reply for this explicit stop, even when cleanup exceeds the grace.
-    if stopped is not None:
-        active_task = stopped.turn_owner
-        assert active_task is not None
-        current_task_info = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.get_task_info, task_id
-        ) or await agent.task_manager.operations_runtime.run(
-            agent.task_manager.get_task_info, stopped.task_id
-        )
-        if current_task_info is None:
-            if send_response:
-                await send_task_cancel_response(
-                    agent, root_task_info.task, root_task_info.header, root_task_info.meta, reason,
+    if send_response:
+        for graph_task_id in graph_task_ids:
+            agent._stop_reply_owner_counts[graph_task_id] = (
+                agent._stop_reply_owner_counts.get(graph_task_id, 0) + 1
+            )
+    # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
+    # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
+    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    try:
+        with in_flight_guard:
+            stopped = await _interrupt_active_execution(
+                agent,
+                root_task_id=task_id,
+                graph_task_ids=graph_task_ids,
+                reason=TASK_STOPPED_REASON,
+            )
+            # Every stopped request gets one final reply, which ends it for its
+            # requester (the gateway frees the thread only then). This stop owns
+            # the reply; handle_interrupted_turn may clean up but suppresses its own
+            # reply for this explicit stop, even when cleanup exceeds the grace.
+            if stopped is not None:
+                active_task = stopped.turn_owner
+                assert active_task is not None
+                current_task_info = await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.get_task_info, task_id
+                ) or await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.get_task_info, stopped.task_id
                 )
-            return {
-                "task_id": task_id,
-                "cancelled_task_count": 1,
-                "pending_subtask_count": 0,
-                "stop_signals_sent": 0,
-                "active_execution_cancelled": True,
-                "durable_cancellation_recorded": (durable_cancellation_recorded),
-            }
+                if current_task_info is None:
+                    if send_response:
+                        await send_task_cancel_response(
+                            agent,
+                            root_task_info.task,
+                            root_task_info.header,
+                            root_task_info.meta,
+                            reason,
+                            custody_token=_captured_custody_token(root_task_info),
+                        )
+                    return {
+                        "task_id": task_id,
+                        "cancelled_task_count": 1,
+                        "pending_subtask_count": 0,
+                        "stop_signals_sent": 0,
+                        "active_execution_cancelled": True,
+                        "durable_cancellation_recorded": (durable_cancellation_recorded),
+                    }
 
-        result = await cancel_task_tree_locally(
-            agent,
-            task_info=current_task_info,
-            reason=reason,
-            signal_pending_subtasks=cascade_to_subtasks,
-            canonical_user_id=canonical_user_id,
-            command_id=command_id,
-            send_response=send_response,
-            durable_cancellation_recorded=durable_cancellation_recorded,
-        )
-        result["active_execution_cancelled"] = (
-            active_task.cancelled() or not active_task.done()
-        )
-        return result
-    result = await cancel_task_tree_locally(
-        agent,
-        task_info=root_task_info,
-        reason=reason,
-        signal_pending_subtasks=cascade_to_subtasks,
-        canonical_user_id=canonical_user_id,
-        command_id=command_id,
-        send_response=send_response,
-        durable_cancellation_recorded=durable_cancellation_recorded,
-    )
-    result["active_execution_cancelled"] = False
-    return result
+                result = await cancel_task_tree_locally(
+                    agent,
+                    task_info=current_task_info,
+                    reason=reason,
+                    signal_pending_subtasks=cascade_to_subtasks,
+                    canonical_user_id=canonical_user_id,
+                    command_id=command_id,
+                    send_response=send_response,
+                    durable_cancellation_recorded=durable_cancellation_recorded,
+                )
+                result["active_execution_cancelled"] = (
+                    active_task.cancelled() or not active_task.done()
+                )
+                return result
+            result = await cancel_task_tree_locally(
+                agent,
+                task_info=root_task_info,
+                reason=reason,
+                signal_pending_subtasks=cascade_to_subtasks,
+                canonical_user_id=canonical_user_id,
+                command_id=command_id,
+                send_response=send_response,
+                durable_cancellation_recorded=durable_cancellation_recorded,
+            )
+            result["active_execution_cancelled"] = False
+            return result
+    finally:
+        if send_response:
+            for graph_task_id in graph_task_ids:
+                remaining = agent._stop_reply_owner_counts.get(graph_task_id, 0) - 1
+                if remaining > 0:
+                    agent._stop_reply_owner_counts[graph_task_id] = remaining
+                else:
+                    agent._stop_reply_owner_counts.pop(graph_task_id, None)
+
+
+def register_protocol1_stop_executor_hook() -> None:
+    """Register ``stop_task_execution`` for protocol 1 ``task.stop`` handling without a module cycle (C36, C45)."""
+
+    from custom_agents.protocol1_control_work import register_task_stop_executor
+
+    register_task_stop_executor(stop_task_execution)

@@ -22,6 +22,10 @@ Why these choices:
   original author and creation time in ``imported_from`` metadata, as the
   memory import does.
 - The learned memory graph is not carried; the new instance learns it again.
+- Derived fact summaries (``summary_text`` and summary tracking state) are
+  intentionally omitted from the transfer; the destination instance regenerates
+  summaries in the background according to its own ``agent.memory.review``
+  settings.
 """
 
 from __future__ import annotations
@@ -31,8 +35,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field, JsonValue
 
-from transfer_codec.format import TransferModel
+from team_transfer.format import TransferModel
 from team_transfer.sections import (
+    TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
     PlannedRecord,
@@ -40,6 +45,7 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
+    holds_no_team_id,
 )
 
 if TYPE_CHECKING:
@@ -65,19 +71,11 @@ def _fact_key(fact: "ExportedFactV1") -> str:
 
 
 def memory_config(config: "GatewayInstanceConfig") -> dict[str, Any]:
-    """The memory limits of the team lead, which owns the pinned memory store (as ``open_memory_instance``)."""
+    """The memory limits of the team lead, which owns the pinned memory store (``lead_memory_config``)."""
 
-    from assistant_gateway.runtime_config import (
-        build_runtime_config_from_instance_config,
-    )
-    from config_loader import resolve_agent_type_settings
-    from custom_agents.memory_plugins.config import normalize_memory_config
+    from assistant_gateway.runtime_config import lead_memory_config
 
-    runtime = resolve_agent_type_settings(
-        build_runtime_config_from_instance_config(config),
-        config.gateway.named_agent_type,
-    )
-    return normalize_memory_config(runtime.get("memory_config"))
+    return lead_memory_config(config)
 
 
 def _removed_people(source: ExportSource) -> list[str]:
@@ -172,6 +170,7 @@ class PinnedMemorySection:
             create_pinned_memory_repository(config.manager_storage_settings),
             planned,
             memory_config=memory_config(config),
+            team_id=context.team_id,
         )
         no_room = [
             _fact_key(fact.fact)
@@ -184,7 +183,7 @@ class PinnedMemorySection:
                 "event=team_transfer_pinned_memory_no_room facts=%s",
                 ",".join(no_room),
             )
-            from transfer_codec.errors import TransferError
+            from team_transfer.errors import TransferError
 
             raise TransferError(
                 "Pinned memory capacity changed while importing; the import is unfinished."
@@ -208,6 +207,8 @@ def _document(
     return PinnedMemoryExportV1(
         exported_at_utc=manifest.exported_at_utc,
         source_instance=manifest.instance_name,
+        # Where the facts came from: the export's id. Nothing stores it; the planner and the
+        # writer use only the id the import writes (``context.team_id``).
         source_team_id=manifest.team_id,
         facts=[
             ExportedFactV1.model_validate(
@@ -238,12 +239,15 @@ def _plan(records: SectionRecords, context: ImportContext) -> list["PlannedFact"
     return plan_import(
         _document(records, context),
         existing_rows=existing_rows,
-        team_id=context.reader.manifest.team_id,
+        team_id=context.team_id,
         targets=PersonTargets(
             explicit={person: person for person in people}, known=None
         ),
         memory_config=memory_config(planned_config(context)),
     )
 
+
+# Facts name no team; the team's facts are written to ``ImportContext.team_id``.
+TEAM_ID_RENAMES[PinnedMemorySection.name] = holds_no_team_id
 
 __all__ = ["PinnedMemoryFactRecordV1", "PinnedMemorySection", "memory_config"]

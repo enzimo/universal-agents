@@ -19,7 +19,10 @@ Why these choices:
   (owner's decision 2026-10-05). The raw token never leaves the browser.
   Invites and link codes are one-time and stay behind.
 - The gateway's copy of the people in the access store (``access_people``) is
-  rebuilt at every gateway start, so it is not carried.
+  written again from the gateway's records at every gateway start, so it is not
+  carried. Its opaque person references (``person_ref``, plan decision 64) stay
+  behind with it: a moved team's people get new ones in the new instance, and
+  nothing outside the old instance keeps them.
 
 The import refuses the whole section when no active owner would remain, and
 refuses a person whose role this version does not know or whose chat account
@@ -35,8 +38,9 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from transfer_codec.format import TransferModel
+from team_transfer.format import TransferModel
 from team_transfer.sections import (
+    TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
     PlannedRecord,
@@ -44,6 +48,7 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
+    holds_no_team_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -226,7 +231,7 @@ class PeopleSection:
     ) -> None:
         outcomes = {record.key: record.outcome for record in plan}
         repository = _gateway_repository(_gateway_storage(context.layout))
-        team_id = context.reader.manifest.team_id
+        team_id = context.team_id
         for raw in records:
             person = PersonV1.model_validate(raw)
             outcome = outcomes.get(person.person_id)
@@ -295,7 +300,7 @@ def _require_active_owner(people: list[PersonV1]) -> None:
         person.role == PERSON_ROLE_OWNER and person.status == PERSON_STATUS_ACTIVE
         for person in people
     ):
-        from transfer_codec.errors import TransferError
+        from team_transfer.errors import TransferError
 
         raise TransferError(
             "No active owner would be imported, so nobody could administer the new instance."
@@ -372,6 +377,9 @@ def _appearance_problem(appearance: Optional[dict[str, Any]]) -> str:
         return f"their appearance is reset to the default; this version refuses it: {exc.errors()[0]['msg']}"
     return ""
 
+
+# People's records name no team; each membership is written with ``ImportContext.team_id``.
+TEAM_ID_RENAMES[PeopleSection.name] = holds_no_team_id
 
 __all__ = [
     "ChatAccountV1",

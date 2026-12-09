@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -21,13 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from access_control.identity import ContextSigner, generate_signing_key, guidance_delivery_digest
-from access_control.ownership import steering_context_id
-from assistant_gateway.application.thread_guidance import (
-    GUIDANCE_ANSWER_IGNORED_EVENT,
-    GUIDANCE_REASON_PROOF_INVALID,
-    GUIDANCE_REASON_PROOF_MISSING,
-)
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
@@ -40,19 +32,10 @@ from custom_agents.structured_llm_messages import (
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.enums import (
-    MessageMetaType,
-    RequesterType,
-    TaskSteeringStatus,
-    TaskSteeringType,
-)
+from custom_messages.contracts.routing_v1 import MessageHeader
+from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
 from id_generation import new_id
-from live_nats_client import LiveNatsClient, resolve_live_transport_settings
-from tests.broker_access_support import (
-    forget_task_context_keys,
-    use_gateway_and_scheduler_keys,
-)
+from live_nats_client import resolve_live_transport_settings
 from tests.test_live_multi_agent_state_boundaries import _agent, _start_agent, _stop_agents
 
 
@@ -140,6 +123,7 @@ class _Gateway:
     gateway: UserGateway
     held_statuses: list[MessageEnvelope]
     deliver_inbound: Callable[[MessageEnvelope], object]
+    p1_handle: object = None
 
 
 @dataclass
@@ -148,13 +132,13 @@ class _Team:
     config: GatewayInstanceConfig
     lead: object
     lead_model: _ScriptedLead
+    js: object = None
     published_tasks: list[MessageEnvelope] = field(default_factory=list)
     published_steering: list[MessageEnvelope] = field(default_factory=list)
     steering_statuses: list[MessageEnvelope] = field(default_factory=list)
     # Task ids of the lead's final replies (Task responses) the gateway received.
     final_replies: list[str] = field(default_factory=list)
     hold_steering_status: bool = False
-    drop_steering_publish: bool = False
     current: _Gateway | None = None
 
     @property
@@ -163,61 +147,138 @@ class _Team:
         return self.current.gateway
 
     async def start_gateway(self) -> UserGateway:
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+        from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+        from tests.live_protocol1_work_support import start_live_gateway_protocol1_work
+
+        ensure_delivery_ref_key(self.config.layout)
         gateway = UserGateway(
             self.config,
             state_store=GatewayStateStore(str(self.tmp_path / "gateway.db")),
         )
         client = gateway._manager_client
-        publish_durable = client.publish_durable
-        publish_operational = client.publish_operational
         handle_response = client.handle_response
-        held: list[MessageEnvelope] = []
 
-        async def record_durable(envelope: MessageEnvelope, **kwargs: object) -> None:
-            self.published_tasks.append(envelope)
-            await publish_durable(envelope, **kwargs)
-
-        async def record_operational(envelope: MessageEnvelope) -> None:
-            if isinstance(envelope.msg_content, TaskSteering):
-                self.published_steering.append(envelope)
-                if self.drop_steering_publish:
-                    return
-            await publish_operational(envelope)
+        def record_p1_request(dispatch: object) -> None:
+            self.published_tasks.append(
+                MessageEnvelope(
+                    msg_content=Task(
+                        task_id=dispatch.task_id,
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement=dispatch.instructions,
+                    ),
+                    msg_header=MessageHeader(
+                        from_agent_id="gateway",
+                        to_routing_path=self.config.manager.manager_agent_id,
+                    ),
+                    msg_meta=MessageMeta(
+                        msg_correlation_id=dispatch.correlation_id,
+                        conversation_id=dispatch.conversation_id,
+                        gateway_context=GatewayContext(
+                            delivery_ref=dispatch.delivery_ref,
+                            canonical_user_id=self.config.user.canonical_user_id,
+                        ),
+                    ),
+                )
+            )
 
         async def hold_statuses(envelope: MessageEnvelope) -> None:
             content = envelope.msg_content
             if isinstance(content, Task) and content.task_type == MessageMetaType.RESPONSE:
                 self.final_replies.append(content.task_id)
-            if isinstance(content, TaskSteering) and content.steering_type == TaskSteeringType.STATUS:
-                self.steering_statuses.append(envelope)
-            if (
-                self.hold_steering_status
-                and isinstance(content, TaskSteering)
-                and content.steering_type == TaskSteeringType.STATUS
-            ):
-                held.append(envelope)
-                return
             await handle_response(envelope)
 
-        client.publish_durable = record_durable
-        client.publish_operational = record_operational
         client.handle_response = hold_statuses
         await gateway.connect(start_services=False)
-        self.current = _Gateway(gateway, held, handle_response)
+        p1_handle = await start_live_gateway_protocol1_work(
+            gateway,
+            js=self.js,
+            edge_id="web",
+            on_task_request_enqueued=record_p1_request,
+        )
+        orig_request = gateway._team_commands.request
+
+        async def _recording_team_request(
+            kind: str,
+            body: dict[str, object],
+            *,
+            person_id: str,
+            request_id: str | None = None,
+            person_ref: str | None = None,
+            attempts: int | None = None,
+        ) -> dict[str, object]:
+            if kind == "tasks.steer":
+                from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+
+                held_rec = gateway.request_repository.get_held_guidance(request_id) if request_id else None
+                target_corr = held_rec.target_correlation_id if held_rec is not None else None
+                steering_env = MessageEnvelope(
+                    msg_content=TaskSteering(
+                        steering_id=request_id or "",
+                        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+                        target_task_id=str(body.get("task_id") or ""),
+                        target_correlation_id=target_corr,
+                        guidance_text=str(body.get("text") or ""),
+                    ),
+                    msg_header=MessageHeader(
+                        from_agent_id="gateway",
+                        to_routing_path=self.config.manager.manager_agent_id,
+                    ),
+                    msg_meta=MessageMeta(msg_correlation_id=request_id),
+                )
+                self.published_steering.append(steering_env)
+                reply = await orig_request(
+                    kind,
+                    body,
+                    person_id=person_id,
+                    request_id=request_id,
+                    person_ref=person_ref,
+                    attempts=attempts,
+                )
+                if self.hold_steering_status:
+                    raise TeamServicesNoAnswer("Simulated steering confirmation timeout.")
+                if reply.get("outcome") == "ok" and reply.get("state") == "accepted":
+                    self.steering_statuses.append(
+                        MessageEnvelope(
+                            msg_content=TaskSteering(
+                                steering_id=request_id or "",
+                                steering_type=TaskSteeringType.STATUS,
+                                target_task_id=str(body.get("task_id") or ""),
+                                target_correlation_id=target_corr,
+                                status=TaskSteeringStatus.ACCEPTED,
+                            ),
+                            msg_header=MessageHeader(
+                                from_agent_id="team_services",
+                                to_routing_path="gateway",
+                            ),
+                            msg_meta=MessageMeta(msg_correlation_id=request_id),
+                        )
+                    )
+                return reply
+            return await orig_request(
+                kind,
+                body,
+                person_id=person_id,
+                request_id=request_id,
+                person_ref=person_ref,
+                attempts=attempts,
+            )
+
+        gateway._team_commands.request = _recording_team_request  # type: ignore[method-assign]
+        self.current = _Gateway(gateway, [], handle_response, p1_handle=p1_handle)
         return gateway
 
     async def stop_gateway(self) -> None:
         if self.current is not None:
+            if self.current.p1_handle is not None:
+                await self.current.p1_handle.stop()
             await self.current.gateway.close()
             self.current = None
 
     async def release_held_statuses(self) -> None:
         assert self.current is not None
         self.hold_steering_status = False
-        held = list(self.current.held_statuses)
-        self.current.held_statuses.clear()
-        for envelope in held:
-            await self.current.deliver_inbound(envelope)
+        await self.current.gateway._thread_guidance.retry_held()
 
     def send(self, text: str, *, session_key: str) -> asyncio.Task:
         return asyncio.create_task(
@@ -253,8 +314,19 @@ async def _team(
     *turns: _Turn,
     request_timeout_seconds: float | None = None,
     configure: Callable[[GatewayInstanceConfig], None] | None = None,
+    pool_types: tuple[str, ...] = (),
+    enable_custody: bool = True,
 ) -> AsyncIterator[_Team]:
-    team_id = new_id("team_busy")
+    from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+    from tests.broker_access_support import broker_people_store, broker_trust_store
+    from tests.live_protocol1_work_support import (
+        delete_live_protocol1_streams,
+        ensure_live_protocol1_streams,
+        start_live_agent_protocol1_work,
+        start_live_team_services_custody,
+    )
+
+    team_id = new_id("busy")
     manager_id = new_id("manager")
     lead_model = _ScriptedLead(*turns)
     workspace = tmp_path / "workspace"
@@ -272,35 +344,52 @@ async def _team(
         config.manager.request_timeout_seconds = request_timeout_seconds
     if configure is not None:
         configure(config)
-    try:
-        with (
-            pytest.MonkeyPatch.context() as monkeypatch,
-            patch("custom_agents.strands_agent.Agent", return_value=lead_model),
-            patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
-        ):
-            use_gateway_and_scheduler_keys(monkeypatch)
-            lead = _agent(
-                agent_id=manager_id,
-                name="manager",
-                team_id=team_id,
-                named_agent_type="TeamArchitect",
-                db_path=tmp_path / "manager.db",
-                workspace_dir=workspace,
-                is_lead=True,
+    with (
+        use_process_verifier(
+            AuthorityTokenVerifier(trust=broker_trust_store, people=broker_people_store())
+        ),
+        patch("custom_agents.strands_agent.Agent", return_value=lead_model),
+        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+    ):
+        lead = _agent(
+            agent_id=manager_id,
+            name="manager",
+            team_id=team_id,
+            named_agent_type="TeamArchitect",
+            db_path=tmp_path / "manager.db",
+            workspace_dir=workspace,
+            is_lead=True,
+        )
+        agents = [(lead, await _start_agent(lead))]
+        config_path = tmp_path / "instance.yaml"
+        config.save(config_path)
+        lead.instance_config_path = str(config_path)
+        js = lead._ensure_nats_transport_adapter()._js
+        created_streams = await ensure_live_protocol1_streams(
+            js, team_id, agent_ids=[manager_id], pool_types=pool_types, create_team_view=enable_custody
+        )
+        custody_handle = None
+        if enable_custody:
+            custody_handle = await start_live_team_services_custody(
+                js=js, team_id=team_id, storage_settings=lead.task_manager.storage_settings
             )
-            team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model)
-            agents = [(lead, await _start_agent(lead))]
-            await team.start_gateway()
-            try:
-                yield team
-            finally:
-                for turn in turns:
-                    if turn.release is not None:
-                        turn.release.set()
-                await team.stop_gateway()
-                await _stop_agents(agents)
-    finally:
-        forget_task_context_keys()
+        lead_p1 = await start_live_agent_protocol1_work(
+            lead, js=js, tmp_path=tmp_path, default_edge="web", subscribe_inbox=True, enable_custody=enable_custody
+        )
+        team = _Team(tmp_path=tmp_path, config=config, lead=lead, lead_model=lead_model, js=js)
+        await team.start_gateway()
+        try:
+            yield team
+        finally:
+            for turn in turns:
+                if turn.release is not None:
+                    turn.release.set()
+            await team.stop_gateway()
+            await lead_p1.stop()
+            if custody_handle is not None:
+                await custody_handle.stop()
+            await delete_live_protocol1_streams(js, created_streams)
+            await _stop_agents(agents)
 
 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = WAIT_SECONDS) -> None:
@@ -330,7 +419,6 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         _Turn("BRAVO-REQUEST", _answer("Bravo finished with guidance."), release=hold_bravo),
     )
     async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
         session = team.gateway.application.start_new_session().session_key
         other = team.gateway.application.start_new_session().session_key
         await asyncio.wait_for(team.send("ALPHA-REQUEST", session_key=session), WAIT_SECONDS)
@@ -339,6 +427,12 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         bravo = team.send("BRAVO-REQUEST", session_key=session)
         await _wait_until(lambda: bool(team.root_tasks_named("BRAVO-REQUEST")))
         task_b = team.root_tasks_named("BRAVO-REQUEST")[0].task_id
+        # Wait for the busy lead to admit and confirm custody of the queued request
+        # (without a model slot) so team_services has recorded its holder before steering.
+        await _wait_until(
+            lambda: (info := team.lead.task_manager.get_task_info(task_b)) is not None
+            and not getattr(info, "awaiting_custody", False)
+        )
 
         guidance = await asyncio.wait_for(team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS)
         logger.warning(
@@ -373,241 +467,6 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         assert "BRAVO-GUIDANCE" in turns[2].prompt
         assert statuses() == [TaskSteeringStatus.ACCEPTED]
         assert team.lead_model.unexpected == []
-
-
-async def test_forged_status_reply_over_nats_does_not_settle_held_guidance(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A1/A2 live NATS: forged REJECTED replies over NATS leave guidance held until the lead's signed ACCEPTED arrives."""
-    hold_b = asyncio.Event()
-    turns = (
-        _Turn("BRAVO-REQUEST", _answer("Bravo draft."), release=hold_b),
-        _Turn("BRAVO-GUIDANCE", _answer("Bravo finished with the guidance.")),
-    )
-    async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
-        delivered: list[str] = []
-        team.gateway._event_output.emit = _recording_emit(
-            team.gateway._event_output.emit, delivered
-        )
-        session = team.gateway.application.start_new_session().session_key
-        bravo = team.send("BRAVO-REQUEST", session_key=session)
-        try:
-            await asyncio.wait_for(turns[0].started.wait(), WAIT_SECONDS)
-            task_b = team.root_tasks_named("BRAVO-REQUEST")[0].task_id
-            correlation_b = team.request_for(session, "BRAVO-REQUEST").correlation_id
-
-            # Hold the real lead's signed ACCEPTED reply while the guidance times out inline.
-            team.hold_steering_status = True
-            await asyncio.wait_for(
-                team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS
-            )
-            guidance_correlation = team.request_for(session, "BRAVO-GUIDANCE").correlation_id
-            held = team.gateway.request_repository.get_held_guidance(guidance_correlation)
-            assert held is not None
-            await _wait_until(lambda: len(team.current.held_statuses) >= 1)
-            genuine_reply = team.current.held_statuses[0]
-            assert genuine_reply.msg_content.status is TaskSteeringStatus.ACCEPTED
-            assert genuine_reply.msg_content.status_proof is not None
-
-            # Stop intercepting statuses so forged replies published over NATS reach the real gateway handler.
-            team.hold_steering_status = False
-            expected_ctx = steering_context_id(
-                TaskSteering.model_validate_json(held.steering_json)
-            )
-            sent_ctx = team.published_steering[-1].msg_meta.gateway_context.task_context
-            assert sent_ctx is not None
-            rogue_priv, _rogue_pub = generate_signing_key("scheduler")
-            rogue_proof = ContextSigner.from_value(
-                "scheduler", rogue_priv
-            ).issue_guidance_status(
-                team_id=team.config.gateway.team_id,
-                agent_id=team.config.manager.manager_agent_id,
-                correlation_id=guidance_correlation,
-                steering_context_id=expected_ctx,
-                delivery_digest=guidance_delivery_digest(sent_ctx),
-                target_task_id=task_b,
-                status=TaskSteeringStatus.REJECTED,
-                status_reason="Forged rejection with rogue key.",
-            )
-
-            caplog.clear()
-            with caplog.at_level(logging.WARNING):
-                async with LiveNatsClient(
-                    team.config.gateway.team_id, transport=team.config.transport
-                ) as rogue:
-                    for proof, reason in (
-                        (None, "Forged unsigned rejection."),
-                        (rogue_proof, "Forged rejection with rogue key."),
-                    ):
-                        await rogue.publish(
-                            team.config.manager.response_queue_name,
-                            MessageEnvelope(
-                                msg_content=TaskSteering(
-                                    steering_type=TaskSteeringType.STATUS,
-                                    target_task_id=task_b,
-                                    target_correlation_id=correlation_b,
-                                    conversation_id=held.conversation_id,
-                                    status=TaskSteeringStatus.REJECTED,
-                                    status_reason=reason,
-                                    idempotency_key=guidance_correlation,
-                                    status_proof=proof,
-                                ),
-                                msg_header=MessageHeader(
-                                    from_agent_id=team.config.manager.manager_agent_id,
-                                    to_routing_path=team.config.manager.response_queue_name,
-                                ),
-                                msg_meta=MessageMeta(
-                                    msg_correlation_id=guidance_correlation,
-                                    conversation_id=held.conversation_id,
-                                    requester_type=RequesterType.AGENT_REQUESTER,
-                                ),
-                            ),
-                        )
-                    await _wait_until(
-                        lambda: any(
-                            f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
-                            and f"reason={GUIDANCE_REASON_PROOF_MISSING}" in record.getMessage()
-                            for record in caplog.records
-                        )
-                        and any(
-                            f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
-                            and f"reason={GUIDANCE_REASON_PROOF_INVALID}" in record.getMessage()
-                            for record in caplog.records
-                        )
-                    )
-
-            # Both forged replies were ignored: guidance stays held and the person received no notice.
-            assert team.gateway.request_repository.get_held_guidance(guidance_correlation) is not None
-            assert delivered == []
-
-            # Now deliver the real lead's signed ACCEPTED reply: guidance settles and reaches the model.
-            await team.release_held_statuses()
-            await _wait_until(
-                lambda: team.gateway.request_repository.get_held_guidance(guidance_correlation)
-                is None
-            )
-            assert team.gateway.state_store.get_request(guidance_correlation).status == "accepted"
-            assert delivered == []
-            hold_b.set()
-            await _settle(bravo)
-            await _wait_until(lambda: turns[1].prompt is not None)
-            assert "BRAVO-GUIDANCE" in turns[1].prompt
-            assert team.lead_model.unexpected == []
-        finally:
-            hold_b.set()
-            await _settle(bravo)
-
-
-async def test_forged_predictable_nats_msg_id_published_first_does_not_suppress_genuine_reply(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """F1 live NATS: forged replies claiming the old predictable Nats-Msg-Id cannot preempt the lead's signed reply."""
-    hold_b = asyncio.Event()
-    turns = (
-        _Turn("BRAVO-REQUEST", _answer("Bravo draft."), release=hold_b),
-        _Turn("BRAVO-GUIDANCE", _answer("Bravo finished with the guidance.")),
-    )
-    async with _team(tmp_path, *turns) as team:
-        _short_steering_status_wait(team.gateway)
-        delivered: list[str] = []
-        team.gateway._event_output.emit = _recording_emit(
-            team.gateway._event_output.emit, delivered
-        )
-        session = team.gateway.application.start_new_session().session_key
-        bravo = team.send("BRAVO-REQUEST", session_key=session)
-        try:
-            await asyncio.wait_for(turns[0].started.wait(), WAIT_SECONDS)
-            task_b = team.root_tasks_named("BRAVO-REQUEST")[0].task_id
-            correlation_b = team.request_for(session, "BRAVO-REQUEST").correlation_id
-
-            # Save guidance as held without publishing to the lead yet.
-            team.drop_steering_publish = True
-            await asyncio.wait_for(
-                team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS
-            )
-            guidance_correlation = team.request_for(session, "BRAVO-GUIDANCE").correlation_id
-            held = team.gateway.request_repository.get_held_guidance(guidance_correlation)
-            assert held is not None
-
-            # Rogue publishes forged ACCEPTED and REJECTED with the old predictable Nats-Msg-Id FIRST.
-            caplog.clear()
-            with caplog.at_level(logging.WARNING):
-                async with LiveNatsClient(
-                    team.config.gateway.team_id, transport=team.config.transport
-                ) as rogue:
-                    for status, predictable_id in (
-                        (TaskSteeringStatus.ACCEPTED, f"{guidance_correlation}:status:accepted:none"),
-                        (TaskSteeringStatus.REJECTED, f"{guidance_correlation}:status:rejected:none"),
-                    ):
-                        await rogue.publish(
-                            team.config.manager.response_queue_name,
-                            MessageEnvelope(
-                                msg_content=TaskSteering(
-                                    steering_type=TaskSteeringType.STATUS,
-                                    target_task_id=task_b,
-                                    target_correlation_id=correlation_b,
-                                    conversation_id=held.conversation_id,
-                                    status=status,
-                                    status_reason="Forged preemption attempt.",
-                                    idempotency_key=guidance_correlation,
-                                ),
-                                msg_header=MessageHeader(
-                                    from_agent_id=team.config.manager.manager_agent_id,
-                                    to_routing_path=team.config.manager.response_queue_name,
-                                    idempotency_key=predictable_id,
-                                ),
-                                msg_meta=MessageMeta(
-                                    msg_correlation_id=guidance_correlation,
-                                    conversation_id=held.conversation_id,
-                                    requester_type=RequesterType.AGENT_REQUESTER,
-                                ),
-                            ),
-                        )
-                    await _wait_until(
-                        lambda: sum(
-                            1
-                            for env in team.steering_statuses
-                            if env.msg_meta.msg_correlation_id == guidance_correlation
-                        )
-                        >= 2
-                    )
-                    await _wait_until(
-                        lambda: any(
-                            f"event={GUIDANCE_ANSWER_IGNORED_EVENT}" in record.getMessage()
-                            and f"reason={GUIDANCE_REASON_PROOF_MISSING}" in record.getMessage()
-                            for record in caplog.records
-                        )
-                    )
-
-            assert team.gateway.request_repository.get_held_guidance(guidance_correlation) is not None
-            assert delivered == []
-
-            # Now allow the real guidance through: the lead's signed ACCEPTED uses its own
-            # per-reply message_id and is NOT suppressed by JetStream deduplication.
-            team.drop_steering_publish = False
-            await team.gateway._thread_guidance.retry_held()
-            await _wait_until(
-                lambda: team.gateway.request_repository.get_held_guidance(guidance_correlation)
-                is None
-            )
-            assert team.gateway.state_store.get_request(guidance_correlation).status == "accepted"
-            assert delivered == []
-            hold_b.set()
-            await _settle(bravo)
-            await _wait_until(lambda: turns[1].prompt is not None)
-            assert "BRAVO-GUIDANCE" in turns[1].prompt
-            assert team.lead_model.unexpected == []
-        finally:
-            hold_b.set()
-            await _settle(bravo)
-
-
-def _short_steering_status_wait(gateway: UserGateway) -> None:
-    guidance = gateway._thread_guidance
-    guidance._settings = dataclasses.replace(guidance._settings, status_timeout_seconds=0.5)
 
 
 def _recording_emit(emit, delivered: list[str]):

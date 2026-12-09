@@ -1,7 +1,7 @@
 """routing v1 contracts, independent of runtime hosts and SDKs."""
 
 from custom_messages.contracts.access_v2 import ScheduleRunIdentityV1
-from custom_messages.contracts.access_v2 import SignedTaskContextV1
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.contracts.redispatch_v1 import TaskRedispatchNoticeV1
 from custom_messages.contracts.task_v1 import TaskQueryChoiceOption
 from custom_messages.enums import RequesterType
@@ -12,6 +12,7 @@ from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 from typing import Any
 from typing import Dict
 from typing import List
@@ -87,6 +88,18 @@ class MessageHeader(BaseModel):
         default=None,
         description="Optional logical idempotency key for at-least-once delivery handling.",
     )
+    stored_at: Optional[datetime] = Field(
+        default=None,
+        description="Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
+    )
+    verified_issuer_kind: SkipJsonSchema[Optional[Literal["gateway", "agent", "scheduler"]]] = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Transient runtime-only verified issuer kind derived from the Protocol 1 certificate/frame "
+            "or local schedule dispatcher ('gateway', 'agent', or 'scheduler'); never persisted or model-supplied."
+        ),
+    )
 
     model_config = ConfigDict(extra="allow")
 
@@ -140,6 +153,64 @@ class ManagerEscalationContext(BaseModel):
         default_factory=list,
         description="Optional non-secret config/runtime changes requiring manager or user approval.",
     )
+    reply_question_id: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.question id to answer via task.answer when this lead escalation turn finishes.",
+    )
+    reply_worker_agent_id: Optional[str] = Field(
+        default=None,
+        description="Worker agent id that sent the protocol 1 task.question for this lead escalation turn.",
+    )
+    reply_worker_task_id: Optional[str] = Field(
+        default=None,
+        description="Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
+    )
+    can_answer: Optional[Literal["lead", "person"]] = Field(
+        default=None,
+        description="Who the worker believes can answer a protocol 1 task.question ('lead' or 'person').",
+    )
+    allow_free_text: Optional[bool] = Field(
+        default=None,
+        description="Whether free-text replies are allowed alongside choices on a task.question.",
+    )
+    question_purpose_type: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.question purpose.type (input, setup, scope, budget, coordination, help, outside_help).",
+    )
+    question_purpose_details: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Typed fields carried by the protocol 1 task.question purpose/deadline/assumption.",
+    )
+    for_person: Optional[bool] = Field(
+        default=None,
+        description="Whether a worker task.report requests telling the person something now.",
+    )
+    notice_urgency: Optional[Literal["normal", "urgent"]] = Field(
+        default=None,
+        description="Urgency of a worker task.report(kind='notice').",
+    )
+
+
+# Contract note_text cap for work.intent and intent.set (contracts/messages/v1/schemas/common.schema.json).
+INTENT_TEXT_MAX_CHARS = 2000
+
+# Canonical Protocol 1 task.steer guidance sources shared across custom_agents and team_services (C31).
+LEAD_GUIDANCE_SOURCE = "lead"
+PERSON_GUIDANCE_SOURCE = "person_as_is"
+TIMEOUT_GUIDANCE_SOURCE = "person_after_timeout"
+SESSION_GUIDANCE_SOURCES = frozenset({PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE})
+VALID_GUIDANCE_SOURCES = frozenset(
+    {LEAD_GUIDANCE_SOURCE, PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE}
+)
+
+
+def normalize_intent_text(text: str, *, max_chars: int = INTENT_TEXT_MAX_CHARS) -> str:
+    """Normalize request intent text to the wire contract's ``note_text`` cap (<= 2000 chars, C06, C25)."""
+
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
 
 
 class MessageMeta(BaseModel):
@@ -216,6 +287,21 @@ class MessageMeta(BaseModel):
         default=None,
         description="(optional) set by the TeamLead when it sends a task out again after a worker handed it back; the receiving worker tells the model what an interrupted run already did",
     )
+    root_request_blob_ref: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified Protocol 1 work.root_request blob_ref propagated untouched across delegations.",
+    )
+    root_request_context_text: Optional[str] = Field(
+        default=None,
+        description="Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
+    )
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description=(
+            "Optional pre-approved team-lead decisions_ahead entries attached to a delegated "
+            "Protocol 1 task.request (work.decisions_ahead)."
+        ),
+    )
 
     model_config = ConfigDict(extra="allow")
 
@@ -232,12 +318,8 @@ PERSON_GATEWAY_FIELDS = (
     "task_context",
     "schedule_run",
     "canonical_user_id",
-    "user_id",
     "gateway_instance_name",
-    "session_key",
-    "channel_name",
-    "chat_id",
-    "thread_id",
+    "delivery_ref",
 )
 
 
@@ -245,9 +327,10 @@ class GatewayContext(BaseModel):
     """
     Optional gateway-specific metadata that should survive task scheduling and replies.
 
-    This keeps channel/session/delivery information grouped under one stable
-    sub-object instead of spreading many transport-specific fields across
-    MessageMeta.
+    Chat coordinates (session key, channel, external user id, chat id, thread id) never
+    travel on ``GatewayContext`` or any agent-side record (plan 13C.6, principle 9); the
+    gateway carries only the opaque ``delivery_ref`` and ``delivery_mode`` and resolves
+    ``delivery_ref`` back to a chat from its own session records.
     """
 
     message_class: Literal["GatewayContext"] = Field(
@@ -256,25 +339,17 @@ class GatewayContext(BaseModel):
     gateway_instance_name: Optional[str] = Field(
         default=None, description="Logical gateway instance name."
     )
-    session_key: Optional[str] = Field(
-        default=None, description="Gateway session key used to group user interactions."
-    )
-    channel_name: Optional[str] = Field(
-        default=None, description="Logical channel name such as telegram or local."
-    )
-    user_id: Optional[str] = Field(
-        default=None, description="Gateway/user identifier from the channel layer."
+    delivery_ref: Optional[str] = Field(
+        default=None,
+        description=(
+            "Opaque keyed delivery reference (dr_<hmac>) for the gateway session. "
+            "Safe to travel on protocol 1 frames and resolved back to the session "
+            "only by the gateway."
+        ),
     )
     canonical_user_id: Optional[str] = Field(
         default=None,
         description="Stable gateway-owned user identifier used for usermem ownership.",
-    )
-    chat_id: Optional[str] = Field(
-        default=None, description="Channel conversation identifier."
-    )
-    thread_id: Optional[str] = Field(
-        default=None,
-        description="Optional channel thread or topic identifier scoped within chat_id.",
     )
     delivery_mode: Optional[str] = Field(
         default=None,
@@ -296,21 +371,22 @@ class GatewayContext(BaseModel):
         default=None,
         description="Optional channel message identifier that originated the request.",
     )
-    task_context: Optional[SignedTaskContextV1] = Field(
+    task_context: Optional[AuthorityTokenRecord] = Field(
         default=None,
         description=(
-            "Signed statement of the person (and roles) this work is for, from the "
-            "gateway or scheduler (access_control.identity). Copied unchanged onto "
-            "delegated tasks; enforcement points trust only this, not canonical_user_id."
+            "Protocol 1 authority token proving who this work acts for, signed by the "
+            "gateway or scheduler host certificate (access_control.authority_verifier). "
+            "Copied unchanged onto delegated tasks; enforcement points trust only this, "
+            "not canonical_user_id."
         ),
     )
     schedule_run: Optional[ScheduleRunIdentityV1] = Field(
         default=None,
         description=(
-            "Who a scheduled run works for when the agent that started it holds no "
-            "scheduler key: the schedule's manager-signed permit and this run's own "
-            "fields (access_control.task_identity). Set instead of task_context, never "
-            "with it; copied unchanged onto delegated tasks and never saved on a schedule."
+            "Who a scheduled run works for using the schedule's scheduler-signed permit "
+            "token plus this run's own fields (access_control.task_identity). Set instead "
+            "of task_context, never with it; copied unchanged onto delegated tasks and "
+            "never saved on a schedule."
         ),
     )
     # The description still names the switch's old label (now Run

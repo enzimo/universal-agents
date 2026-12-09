@@ -1,7 +1,7 @@
 """Tools for inserting local media files into the Strands model context.
 
 A file comes from one of two places: an upload the task may use, named by
-``attachment_id`` and read from this host's upload folders
+``attachment_id`` and read from this host's upload folder
 (``custom_tools.task_uploads``), or a file in the task's folders, named by
 ``path`` and read through the agent file library (``custom_tools.file_access``).
 Results for an upload name it by id and file name, never by where it is stored.
@@ -23,6 +23,7 @@ from strands import tool
 from custom_tools import file_access
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.task_uploads import TaskUpload, open_task_upload, read_failed
+from custom_transport.protocol1.blob_errors import BlobError
 
 
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
@@ -258,7 +259,28 @@ def load_local_media_for_model_context(
     (deleted or unreadable here; ask the person to send it again) or
     `remote_copy_required`.
     """
-    media = _media_source(str(path or "").strip(), str(attachment_id or "").strip())
+    resolved_attachment_id = str(attachment_id or "").strip()
+    if resolved_attachment_id:
+        from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+        from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+        from custom_tools.runtime_context import get_agent_ref
+
+        agent = get_agent_ref()
+        if agent is not None:
+            try:
+                resolved_attachment_id = resolve_target_reference(
+                    agent,
+                    resolved_attachment_id,
+                    expected_kind=LABEL_KIND_ATTACHMENT,
+                    require_open=False,
+                )
+            except LabelIntentError as exc:
+                return {
+                    "status": exc.code,
+                    "error": str(exc),
+                    "valid_labels": list(exc.valid_labels),
+                }
+    media = _media_source(str(path or "").strip(), resolved_attachment_id)
     if isinstance(media, dict):
         return media
     return _load(media, purpose=purpose, content_type=content_type, max_bytes=max_bytes)
@@ -322,7 +344,7 @@ def _load(media: _Media, *, purpose: str, content_type: str, max_bytes: int) -> 
         return _tool_result("error", [_json_text(refusal)])
     try:
         data = media.read(max_bytes=requested_max_bytes)
-    except (OSError, file_access.PathPolicyError) as exc:
+    except (OSError, file_access.PathPolicyError, BlobError) as exc:
         return _tool_result("error", [_json_text(_read_error(media, exc))])
     metadata = _metadata(
         media,
@@ -390,7 +412,7 @@ def _refusal(media: _Media, media_kind: str, content_type: str, max_bytes: int) 
     return None
 
 
-def _read_error(media: _Media, exc: OSError) -> dict[str, Any]:
+def _read_error(media: _Media, exc: Exception) -> dict[str, Any]:
     """The error for a file that could not be read; an upload's never shows where it is stored."""
 
     if media.upload is None:

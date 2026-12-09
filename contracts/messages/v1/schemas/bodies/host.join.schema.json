@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/host.join.schema.json",
+  "title": "host.join body",
+  "description": "A new host asks to join the installation; the frame is signed with the key it presents.",
+  "type": "object",
+  "properties": {
+    "join_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "installation": {
+      "$ref": "../common.schema.json#/$defs/token_id"
+    },
+    "runtime": {
+      "$ref": "../common.schema.json#/$defs/runtime_id"
+    },
+    "teams": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/team_id"
+      },
+      "maxItems": 64,
+      "minItems": 1
+    },
+    "roles": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/host_role"
+      },
+      "maxItems": 7,
+      "minItems": 1
+    },
+    "application_key": {
+      "$ref": "../common.schema.json#/$defs/application_key"
+    },
+    "nats_public_key": {
+      "$ref": "../common.schema.json#/$defs/nats_user_key"
+    },
+    "agent_types": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/agent_type"
+      },
+      "maxItems": 256
+    },
+    "session_limit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "connection_class": {
+      "description": "How the host expects to be connected; an administrator approves it with the join.",
+      "$ref": "../common.schema.json#/$defs/connection_class"
+    },
+    "tools": {
+      "description": "The tools the host can run. Ids the catalog lacks are the host's proposal, which an administrator reviews with the join; the certificate names at most these.",
+      "$ref": "../common.schema.json#/$defs/tool_list"
+    },
+    "protocol": {
+      "$ref": "../common.schema.json#/$defs/protocol_label"
+    },
+    "contract_sha256": {
+      "description": "The host's contract digest; while the label is a pre-release, the authority answers protocol_mismatch when it differs from its own.",
+      "$ref": "../common.schema.json#/$defs/contract_sha256"
+    },
+    "deployment": {
+      "type": "string",
+      "enum": [
+        "local",
+        "operator_managed",
+        "third_party"
+      ]
+    },
+    "profile_sha256": {
+      "$ref": "../common.schema.json#/$defs/sha256_digest"
+    },
+    "software": {
+      "$ref": "../common.schema.json#/$defs/software"
+    }
+  },
+  "required": [
+    "join_id",
+    "installation",
+    "runtime",
+    "teams",
+    "roles",
+    "application_key",
+    "nats_public_key",
+    "agent_types",
+    "session_limit",
+    "connection_class",
+    "protocol",
+    "deployment",
+    "profile_sha256",
+    "contract_sha256"
+  ],
+  "additionalProperties": false
+}

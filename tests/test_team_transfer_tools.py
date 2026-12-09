@@ -8,8 +8,8 @@ from pathlib import Path
 
 from access_catalog.instance_tools import write_instance_tool
 from custom_messages.contracts.access_v2 import ProposedCliToolV1, ProposedHttpToolV1
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection

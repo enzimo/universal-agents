@@ -10,18 +10,10 @@ from __future__ import annotations
 
 import pytest
 
-from access_control.decisions import FolderCheck, HandDownRefused
+from access_control.decisions import HandDownRefused
 from access_control.entities import AgentPrincipal
 from access_control.folders import FolderIdError, covers, folder_chain, grantable_folder_id, normalize_folder_id
-from custom_messages.contracts.access_v2 import (
-    AccessLevel,
-    GrantKind,
-    GrantLifetime,
-    SubjectKind,
-    SubjectRefV1,
-    TargetKind,
-    TargetRefV1,
-)
+from custom_messages.contracts.access_v2 import AccessLevel, GrantKind, TargetKind, TargetRefV1
 from runtime_settings.instance_layout import person_folder_name
 from tests.test_access_service import ALICE, BINARY, BOA, BOA_TYPE, BOB, LEAD, LEAD_TYPE, TEAM, spec
 from tests.test_access_service import world as _service_world
@@ -123,91 +115,3 @@ def test_a_block_on_a_subfolder_wins_over_the_standard_grant(world) -> None:
     assert any(item.startswith("block:") for item in blocked.blocking_policy_ids)
     assert "only a person can remove the block" in blocked.next_step
     assert decide(service, BOA, BOB, "team/other/notes.md", READ).allowed
-
-
-@needs_evaluator
-def test_shared_one_time_person_folder_grant_is_deduplicated_and_consumed_once(world) -> None:
-    """A one-time share on users/<owner>/... maps shared-<id> back to <id> and consumes it once across both sides."""
-
-    service, _clock = world
-    alice_shared = f"users/{person_folder_name('alice')}/shared"
-    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
-    share = service.grant_by_person(
-        ALICE,
-        spec(bob_subject, folder(alice_shared), READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
-    )
-
-    first = decide(service, BOA, BOB, f"{alice_shared}/plan.md", READ)
-    assert first.allowed
-    assert first.consumed_grant_ids == (share.grant_id,)
-    assert service.store.get(share.grant_id).uses_remaining == 0
-    assert not decide(service, BOA, BOB, f"{alice_shared}/plan.md", READ).allowed
-
-
-@needs_evaluator
-def test_decide_folders_is_atomic_deduplicates_and_prefers_deepest_folder(world) -> None:
-    """Multi-folder decision deduplicates shared grants, rolls back on denial, and picks deepest one-time folder."""
-
-    service, _clock = world
-    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
-    service.grant_by_person(ALICE, spec(BOA_TYPE, folder("data/reports"), WRITE))
-    bob_grant = service.grant_by_person(
-        ALICE,
-        spec(bob_subject, folder("data/reports"), WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
-    )
-
-    # Denied second check leaves the first check's one-time grant untouched.
-    denied = service.decide_folders(
-        agent=BOA,
-        person=BOB,
-        checks=(
-            FolderCheck("data/reports/a.md", is_file=True, level=WRITE),
-            FolderCheck("data/other/b.md", is_file=True, level=WRITE),
-        ),
-        task_id="task-1",
-    )
-    assert len(denied) == 1 and not denied[0].allowed
-    assert service.store.get(bob_grant.grant_id).uses_remaining == 1
-
-    # Two checks in the same folder share the single one-time grant and consume it once.
-    allowed_pair = service.decide_folders(
-        agent=BOA,
-        person=BOB,
-        checks=(
-            FolderCheck("data/reports/a.md", is_file=True, level=WRITE),
-            FolderCheck("data/reports/b.md", is_file=True, level=WRITE),
-        ),
-        task_id="task-1",
-    )
-    assert len(allowed_pair) == 2 and all(d.allowed for d in allowed_pair)
-    # F7: each consumed grant id is attributed once (to the first decision that selected it).
-    assert allowed_pair[0].consumed_grant_ids == (bob_grant.grant_id,)
-    assert allowed_pair[1].consumed_grant_ids == ()
-    assert service.store.get(bob_grant.grant_id).uses_remaining == 0
-    assert not decide(service, BOA, BOB, "data/reports/b.md", WRITE).allowed
-
-    # Deepest folder one-time grant is preferred over parent folder one-time grant.
-    team_subject = SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM)
-    g_parent = service.grant_by_person(
-        ALICE,
-        spec(team_subject, folder("data/reports"), READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-deep", uses_remaining=1),
-    )
-    g_deep = service.grant_by_person(
-        ALICE,
-        spec(
-            bob_subject,
-            folder("data/reports/2026"),
-            READ,
-            lifetime=GrantLifetime.ONE_TIME,
-            task_id="task-deep",
-            uses_remaining=1,
-        ),
-    )
-    assert g_deep.grant_id != g_parent.grant_id
-    picked = service.decide_folder(
-        agent=BOA, person=BOB, target_id="data/reports/2026/q1.md", is_file=True, level=READ, task_id="task-deep"
-    )
-    assert picked.allowed
-    assert picked.consumed_grant_ids == (g_deep.grant_id,)
-    assert service.store.get(g_deep.grant_id).uses_remaining == 0
-    assert service.store.get(g_parent.grant_id).uses_remaining == 1

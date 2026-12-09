@@ -1,7 +1,7 @@
 """The team lead's and the memory review agent's memory tools (catalog tool ``fn:memory``).
 
 - ``memory``: pinned memory facts, the team's (coremem) or the person's
-  (usermem), one action per call (list, create, replace, delete, undo).
+  (usermem), one action per call (list, create, replace, delete, undo, summarize).
 - ``topic_tags``: topic tags on conversations and their turns.
 - ``resolve_memory_review_job``: record the outcome of one memory review job.
 
@@ -16,12 +16,15 @@ person the task works for, from its signed context
 
 A memory change can arrive long after the model read the fact, and another
 request may have changed the fact, or deleted it and given its number to a new
-fact, meanwhile. So ``replace`` and ``delete`` take the fact's
-``record_digest`` from the result the model read (a list, or its own create
-or replace), and the store acts only on that exact version
-(``storage.pinned_memory_repository``). A change refused because the fact is
-no longer that version, and an undo refused because the fact changed after
-the event, are failed results with the shared reason ``changed_since_read``.
+fact, meanwhile. So ``replace``, ``delete``, and ``summarize`` take the fact's
+``record_digest`` from the result the model read (a list, ``read_memory_facts``,
+or its own create or replace), and the store acts only on that exact version
+(``storage.pinned_memory_repository``). ``summarize`` writes only a derived
+summary bound to the exact fact text, leaving the fact, its ``record_digest``,
+undo history, and the change ledger untouched. A change or summary refused
+because the fact is no longer that version, and an undo refused because the
+fact changed after the event, are failed results with the shared reason
+``changed_since_read``.
 """
 
 from __future__ import annotations
@@ -33,6 +36,12 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_UPDATE
+from custom_agents.memory_review_runtime import (
+    FACT_SUMMARY_REVIEW_KIND,
+    expected_fact_summary_hashes,
+    fact_summary_conversation_id,
+    handle_failed_memory_review_job,
+)
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
@@ -48,12 +57,20 @@ from custom_tools.providers._user_scope import (
 from custom_tools.providers.memory_review_inspection import review_job_in_scope
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_results import failed
-from storage.conversation_repository import normalize_topic_tag
-from storage.pinned_memory_repository import USERMEM_BANK, PinnedMemoryConflictError
+from topic_tags import normalize_topic_tag, normalize_topic_tags
+from storage.change_ledger import ChangeRefused
+from storage.pinned_memory_repository import (
+    COREMEM_BANK,
+    USERMEM_BANK,
+    PinnedMemoryCapacityError,
+    PinnedMemoryConflictError,
+    PinnedMemoryInputError,
+    PinnedMemoryNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
 
-MemoryAction = Literal["list", "create", "replace", "delete", "undo"]
+MemoryAction = Literal["list", "create", "replace", "delete", "undo", "summarize"]
 MemoryBank = Literal["coremem", "usermem"]
 MemorySort = Literal["memory_id", "newest", "valid_from_utc", "invalid_after_utc"]
 TopicTagsAction = Literal["list", "tag_thread", "tag_turn", "untag", "find"]
@@ -65,6 +82,7 @@ MEMORY_ACTIONS = actions(
     replace=(("memory_id", "record_digest"), ("fact_text", *_FACT_DETAILS)),
     delete=(("memory_id", "record_digest"), ()),
     undo=(("event_id",), ()),
+    summarize=(("memory_id", "record_digest", "summary_text"), ()),
 )
 TOPIC_TAGS_ACTIONS = actions(
     list=((), ("limit",)),
@@ -82,17 +100,166 @@ def _memory_error(error_code: str, message: str) -> dict[str, Any]:
     return failed({"ok": False, "error_code": error_code, "message": message, "error": message})
 
 
+def _refuse_memory(
+    action: Any,
+    bank: Any,
+    memory_id: Any,
+    reason: str,
+    message: str,
+    *,
+    agent: Any = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    logger.warning(
+        "Refused memory request. event=pinned_memory_request_refused "
+        "action=%s bank=%s memory_id=%s reason=%s agent_id=%s team_id=%s",
+        action,
+        bank,
+        memory_id,
+        reason,
+        getattr(agent, "id", None),
+        getattr(agent, "team_id", None),
+    )
+    return _memory_error(error_code or reason, message)
+
+
+def _validate_memory_inputs(action: Any, bank: Any, inputs: dict[str, Any]) -> str | None:
+    problem = input_problem("memory", action, MEMORY_ACTIONS, inputs)
+    if problem is not None:
+        return problem
+    if bank not in PINNED_MEMORY_BANKS:
+        return f"memory takes bank {' or '.join(sorted(PINNED_MEMORY_BANKS))}, not {bank!r}."
+    memory_id = inputs.get("memory_id")
+    if "memory_id" in MEMORY_ACTIONS[action].required and (
+        isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id <= 0
+    ):
+        return f"memory_id must be a positive integer, not {memory_id!r}."
+    return None
+
+
 def _changed_since_read(action: str, bank: str, memory_id: Optional[int], error: PinnedMemoryConflictError) -> dict[str, Any]:
     """The failed result of a change or undo refused because the fact is no longer the version it was based on."""
 
     if action == "undo":
         message = f"{error} Nothing was undone. List {bank} again to see the fact as it is now."
+    elif action == "summarize":
+        message = (
+            f"{bank} #{memory_id} changed after you read it, so no summary was saved. "
+            f"Read it again with read_memory_facts(bank={bank!r}, memory_ids=[{memory_id}]) and, "
+            "if a summary is still needed, send it with the fact's current record_digest."
+        )
     else:
         message = (
             f"{bank} #{memory_id} changed after you read it, so nothing was changed. List {bank} again and, "
             "if the change is still right, send it with the fact's current record_digest."
         )
     return _memory_error(ChangeRefusal.CHANGED_SINCE_READ.value, message)
+
+
+def _refused_by_ledger(bank: str, memory_id: Optional[int], refused: ChangeRefused) -> dict[str, Any]:
+    """The failed result of a change the change ledger refused: its reason, message, case id and brief."""
+
+    from custom_agents.record_busy_enrichment import refusal_details
+
+    message = refused.message
+    details = refusal_details(get_agent_ref(), refused.reason, refused.details)
+    return failed(
+        {
+            "ok": False,
+            "error_code": refused.reason.value,
+            "message": message,
+            "error": message,
+            "bank": bank,
+            "memory_id": memory_id,
+            **details,
+        }
+    )
+
+
+def _authorize_fact_summary_write(
+    agent: Any,
+    *,
+    bank: str,
+    memory_id: int,
+    person: str,
+) -> tuple[Optional[tuple[str, ...]], Optional[str], Optional[tuple[str, str]]]:
+    """Verify the calling agent owns an active in-scope fact_summary job listing ``(bank, memory_id)``.
+
+    Looks up pending jobs directly by the deterministic queue key
+    (``fact_summary_conversation_id``) and matches the job's ``owner_team_id``
+    and ``owner_named_agent_type`` against the calling agent rather than
+    hardcoding an agent type.
+
+    Returns ``(allowed_fact_text_hashes, review_job_id, refusal)`` where
+    ``refusal`` is ``(reason, message)`` on denial.
+    """
+    store = getattr(agent, "_memory_review_store", None)
+    if store is None:
+        return (
+            None,
+            None,
+            (
+                "review_store_missing",
+                "Memory review store is not initialized, so fact_summary job scope cannot be verified.",
+            ),
+        )
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    agent_named_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    agent_id = getattr(agent, "id", None)
+    if not team_id or not agent_named_type:
+        return (
+            None,
+            None,
+            (
+                "fact_summary_job_required",
+                f"No active in-scope fact_summary review job owned by this agent lists {bank} #{memory_id}.",
+            ),
+        )
+    queue_key = fact_summary_conversation_id(
+        team_id=team_id,
+        bank=bank,
+        canonical_user_id=person,
+    )
+    jobs = store.list_review_jobs(
+        limit=20,
+        owner_team_id=team_id,
+        owner_named_agent_type=agent_named_type,
+        conversation_id=queue_key,
+        pending_only=True,
+    )
+    allowed_hashes: list[str] = []
+    matched_job_id: Optional[str] = None
+    for job in jobs:
+        if job.owner_team_id != team_id or job.owner_named_agent_type != agent_named_type:
+            continue
+        if job.status == "claimed" and job.claim_owner_agent_id != agent_id:
+            continue
+        payload = dict(job.source_payload or {})
+        if payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
+            continue
+        if str(payload.get("bank") or "").strip().lower() != bank:
+            continue
+        if bank == USERMEM_BANK and str(payload.get("canonical_user_id") or "").strip() != person:
+            continue
+        if not review_job_in_scope(agent, job, action=PRIVATE_UPDATE):
+            continue
+        expected_hashes = expected_fact_summary_hashes(payload.get("facts"))
+        matched_hash = expected_hashes.get(memory_id)
+        if matched_hash:
+            if matched_hash not in allowed_hashes:
+                allowed_hashes.append(matched_hash)
+            if matched_job_id is None:
+                matched_job_id = str(job.review_job_id)
+    if not allowed_hashes:
+        return (
+            None,
+            None,
+            (
+                "fact_summary_job_required",
+                f"No active in-scope fact_summary review job owned by this agent lists {bank} #{memory_id}.",
+            ),
+        )
+    return tuple(allowed_hashes), matched_job_id, None
 
 
 @tool
@@ -102,6 +269,7 @@ def memory(
     memory_id: Optional[int] = None,
     record_digest: Optional[str] = None,
     fact_text: Optional[str] = None,
+    summary_text: Optional[str] = None,
     tags: Optional[List[str]] = None,
     valid_from_utc: Optional[str] = None,
     invalid_after_utc: Optional[str] = None,
@@ -113,51 +281,60 @@ def memory(
 ) -> str | dict[str, Any]:
     """Read and change pinned memory facts: the team's (coremem) or the person's (usermem).
 
-    coremem holds facts every person on the team sees; usermem holds durable
-    facts about the person this task works for. Each fact has a numeric
-    memory_id and a record_digest that names its current version; each change
-    returns an event_id that undo reverses. A deleted fact's number is given
-    to the next new fact.
+    coremem holds facts every team member sees; usermem holds durable facts
+    about the person this task works for. Each fact has a numeric memory_id
+    and a record_digest naming its current version; each change returns an
+    event_id that undo reverses. A deleted fact's number is reused by the
+    next new fact.
 
     Actions:
-    - `list`: the active facts; `start` and `end` pick rows (1 to 50 by default), `sort` orders them.
+    - `list`: active facts; `start` and `end` pick rows (1 to 50 default), `sort` orders them.
     - `create`: add one fact (`fact_text`), optionally with `tags`, `valid_from_utc`, `invalid_after_utc`
       and `metadata`.
-    - `replace`: change fact `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
-      and `metadata`; `invalid_after_utc="never"` clears its expiry. Needs `record_digest`.
-    - `delete`: remove fact `memory_id`. Needs `record_digest`.
-    - `undo`: reverse a create, replace, delete or expiry by its `event_id`, while the fact is still as that
-      change left it.
+    - `replace`: change `memory_id`: any of `fact_text`, `tags`, `valid_from_utc`, `invalid_after_utc`
+      (`"never"` clears expiry) and `metadata`. Needs `record_digest`.
+    - `delete`: remove `memory_id`. Needs `record_digest`.
+    - `undo`: reverse a create, replace, delete or expiry by `event_id` while the fact is still as that change left it.
+    - `summarize`: memory review `fact_summary` jobs only; store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
 
-    `record_digest` is the fact's record_digest in the result you based the change on: a `list`, or your own
-    create or replace. Facts shown in your instructions carry none; list them first. If the fact changed
-    after you read it (another request edited it, or deleted it and its number now names another fact),
-    the change is refused with `changed_since_read` and nothing changes: list again and decide with the
-    current fact.
+    `record_digest` comes from `list`, `read_memory_facts`, or your own create or replace; facts in your
+    instructions carry none, so read or list first. If the fact changed since you read it (edited, or
+    deleted and its number reused), the call is refused with `changed_since_read` and nothing changes:
+    read or list again and decide with the current fact.
+
+    While this request runs, another of the person's requests, their scheduled jobs, Settings, or for
+    coremem another team member may change a fact. Your next change to that fact is refused once with
+    `change_conflict`, `case_id` and `brief` (who changed which of fact_text, tags, metadata,
+    valid_from_utc, invalid_after_utc and when, current and planned values). After that you may change
+    only untouched fields; changing the same fields or deleting is refused with `needs_person_decision`:
+    leave the fact as is and tell the person in your reply what changed and what you planned. Creating
+    is never refused this way.
 
     Args:
         action: What to do; see Actions.
-        bank: coremem for the team's facts, usermem for the person's.
-        memory_id: The fact to replace or delete.
-        record_digest: The record_digest of fact memory_id as you read it (replace and delete).
-        fact_text: The fact, as one durable statement.
+        bank: coremem (team) or usermem (this person).
+        memory_id: Fact to replace, delete or summarize.
+        record_digest: Fact's record_digest as read (replace, delete, summarize).
+        fact_text: Fact, as one durable statement.
+        summary_text: Summary text (`fact_summary` review jobs only).
         tags: Topic tags for the fact.
-        valid_from_utc: When the fact starts to hold, ISO 8601 UTC.
-        invalid_after_utc: When the fact stops holding, ISO 8601 UTC ("never" with replace clears it).
-        metadata: Structured details to keep with the fact.
-        event_id: The change to undo, from an earlier result.
-        start: The first row to list, from 1.
-        end: The last row to list.
-        sort: How listed facts are ordered.
+        valid_from_utc: Start time, ISO 8601 UTC.
+        invalid_after_utc: Expiry time, ISO 8601 UTC ("never" with replace clears it).
+        metadata: Structured details for the fact.
+        event_id: Change to undo, from an earlier result.
+        start: First row to list, from 1.
+        end: Last row to list.
+        sort: Row order for list.
     """
 
     agent = get_agent_ref()
     if agent is None:
-        return _memory_error("agent_ref_missing", "Agent reference not set")
+        return _refuse_memory(action, bank, memory_id, "agent_ref_missing", "Agent reference not set")
     inputs = {
         "memory_id": memory_id,
         "record_digest": record_digest,
         "fact_text": fact_text,
+        "summary_text": summary_text,
         "tags": tags,
         "valid_from_utc": valid_from_utc,
         "invalid_after_utc": invalid_after_utc,
@@ -167,25 +344,38 @@ def memory(
         "end": end,
         "sort": sort,
     }
-    problem = input_problem("memory", action, MEMORY_ACTIONS, inputs)
-    if problem is None and bank not in PINNED_MEMORY_BANKS:
-        problem = f"memory takes bank {' or '.join(sorted(PINNED_MEMORY_BANKS))}, not {bank!r}."
+    problem = _validate_memory_inputs(action, bank, inputs)
     if problem is not None:
-        return _memory_error("invalid_input", problem)
+        return _refuse_memory(action, bank, memory_id, "invalid_input", problem, agent=agent)
     try:
         person = ""
         if bank == USERMEM_BANK:
             # The person the task works for; usermem has no other owner here.
             resolved, denial = _private_user_scope(agent, resource_name="User memory")
             if denial is not None:
-                return failed(_pinned_memory_scope_denial_payload(denial))
+                payload = _pinned_memory_scope_denial_payload(denial)
+                return _refuse_memory(action, bank, memory_id, payload["error_code"], payload["message"], agent=agent)
             person = resolved or ""
+        allowed_summary_hashes: Optional[tuple[str, ...]] = None
+        summary_review_job_id: Optional[str] = None
+        if action == "summarize":
+            assert memory_id is not None
+            allowed_summary_hashes, summary_review_job_id, refusal = _authorize_fact_summary_write(
+                agent,
+                bank=bank,
+                memory_id=int(memory_id),
+                person=person,
+            )
+            if refusal is not None:
+                reason, message = refusal
+                return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
         command = PinnedMemoryCommand(
             bank=bank,
             action=action,
             memory_id=memory_id,
             event_id=event_id or None,
             fact_text=fact_text or None,
+            summary_text=summary_text or None,
             tags=tags,
             metadata=metadata,
             valid_from_utc=valid_from_utc or None,
@@ -194,6 +384,8 @@ def memory(
             range_start=start or 1,
             range_end=end or 50,
             expected_record_digest=record_digest or None,
+            allowed_summary_fact_text_hashes=allowed_summary_hashes,
+            summary_review_job_id=summary_review_job_id,
         )
         result = _pinned_memory_service_for_agent(agent).execute(
             command, context=_pinned_memory_context_for_agent(agent, canonical_user_id=person)
@@ -201,7 +393,26 @@ def memory(
         return json.dumps(result, default=str)
     except PinnedMemoryConflictError as exc:
         return _changed_since_read(action, bank, memory_id, exc)
+    except ChangeRefused as refused:
+        return _refused_by_ledger(bank, memory_id, refused)
+    except PinnedMemoryInputError as exc:
+        return _refuse_memory(action, bank, memory_id, "invalid_input", str(exc), agent=agent)
+    except PinnedMemoryNotFoundError as exc:
+        return _refuse_memory(action, bank, memory_id, "not_found", str(exc), agent=agent)
+    except PinnedMemoryCapacityError as exc:
+        return _refuse_memory(action, bank, memory_id, "capacity_reached", str(exc), agent=agent)
     except Exception as exc:  # noqa: BLE001 - the model gets the reason and may try again
+        logger.error(
+            "Failed memory request. event=pinned_memory_request_failed "
+            "action=%s bank=%s memory_id=%s error_type=%s agent_id=%s team_id=%s",
+            action,
+            bank,
+            memory_id,
+            type(exc).__name__,
+            getattr(agent, "id", None),
+            getattr(agent, "team_id", None),
+            exc_info=True,
+        )
         return _memory_error("pinned_memory_error", str(exc))
 
 
@@ -217,17 +428,11 @@ def _list_tags(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, An
 
 def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
-    rows = [
-        store.tag_thread(
-            conversation_id=inputs["conversation_id"],
-            tag=tag,
-            team_id=getattr(agent, "team_id", None),
-            canonical_user_id=person,
-            source="agent_tool",
-            created_by_agent_id=getattr(agent, "id", None),
-        )
-        for tag in inputs["tags"]
-    ]
+    rows = store.tag_thread_with_tags(
+        conversation_id=inputs["conversation_id"], tags=normalize_topic_tags(inputs["tags"]),
+        team_id=getattr(agent, "team_id", None), canonical_user_id=person,
+        source="agent_tool", created_by_agent_id=getattr(agent, "id", None),
+    )
     return {"conversation_id": inputs["conversation_id"], "tags": rows}
 
 
@@ -244,7 +449,7 @@ def _tag_turn(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any
             source="agent_tool",
             created_by_agent_id=getattr(agent, "id", None),
         )
-        for tag in inputs["tags"]
+        for tag in normalize_topic_tags(inputs["tags"])
     ]
     return {"conversation_id": inputs["conversation_id"], "turn_index": turn_index, "tags": rows}
 
@@ -256,7 +461,7 @@ def _untag(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
             "tag": normalize_topic_tag(tag),
             "deleted": store.untag_thread(conversation_id=inputs["conversation_id"], tag=normalize_topic_tag(tag)),
         }
-        for tag in inputs["tags"]
+        for tag in normalize_topic_tags(inputs["tags"])
     ]
     return {"conversation_id": inputs["conversation_id"], "removed": removed}
 
@@ -302,7 +507,8 @@ def topic_tags(
     Args:
         action: What to do; see Actions.
         conversation_id: The conversation to tag or untag.
-        tags: Topic tags, such as "travel" or "taxes".
+        tags: Topic tags, such as "travel" or "taxes", at most 64 characters after normalization.
+            Changes accept at most 20 tags per call.
         turn_index: The turn of the conversation to tag.
         limit: How many tags or conversations to return at most.
     """
@@ -465,6 +671,47 @@ def _mark_reviewed_turns(agent: Any, job: Any, review_job_id: str, status: str) 
     )
 
 
+def _mark_reviewed_fact_summaries(agent: Any, job: Any, review_job_id: str, status: str) -> None:
+    """Record a fact-summary review job's outcome on the facts it listed."""
+    source_payload = dict(job.source_payload or {})
+    if source_payload.get("review_kind") != FACT_SUMMARY_REVIEW_KIND:
+        return
+    bank = str(source_payload.get("bank") or "").strip().lower()
+    if bank not in {COREMEM_BANK, USERMEM_BANK}:
+        return
+    repo = getattr(agent, "_pinned_memory_repository", None)
+    if status == "failed":
+        handle_failed_memory_review_job(
+            job,
+            pinned_memory_repository=repo,
+            reason="resolved_failed",
+            count_as_failure=True,
+            logger=logger,
+        )
+        return
+    expected_hashes = expected_fact_summary_hashes(source_payload.get("facts"))
+    if repo is None or not expected_hashes:
+        return
+    scope_team_id = str(job.owner_team_id or "") if bank == COREMEM_BANK else ""
+    scope_user_id = str(source_payload.get("canonical_user_id") or "") if bank == USERMEM_BANK else ""
+    declined_ids = repo.mark_summary_declined(
+        bank=bank,
+        team_id=scope_team_id,
+        canonical_user_id=scope_user_id,
+        expected_hashes=expected_hashes,
+        review_job_id=review_job_id,
+    )
+    if declined_ids:
+        logger.warning(
+            "Fact summary job left facts unsummarized; marked declined for current version. "
+            "event=fact_summary_declined bank=%s review_job_id=%s status=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            status,
+            declined_ids,
+        )
+
+
 @tool
 def resolve_memory_review_job(
     review_job_id: str, status: str = "completed", error_text: str = ""
@@ -498,6 +745,7 @@ def resolve_memory_review_job(
             return json.dumps(refusal)
         _finish_review_job(agent, store, review_job_id, normalized_status, error_text)
         _mark_reviewed_turns(agent, job, review_job_id, normalized_status)
+        _mark_reviewed_fact_summaries(agent, job, review_job_id, normalized_status)
         updated = store.get_review_job(review_job_id)
         return json.dumps(
             {

@@ -10,9 +10,12 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
-from access_control.identity import ContextSigner, ISSUER_SCHEDULER
 from custom_agents.objective_work_config import load_objective_work_execution_config
-from custom_agents.manager_control_runtime import CommandPerson, _apply_objective_control
+from custom_agents.objective_lifecycle import (
+    LinkSwitchResult,
+    ObjectiveStatusChange,
+    apply_objective_lifecycle,
+)
 from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
@@ -21,16 +24,13 @@ from custom_messages.contracts.routing_v1 import (
     MessageMeta,
     GatewayContext,
 )
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     ObjectiveEventType,
-    ObjectiveHealthDisposition,
     ScheduleManagementClass,
     SystemScheduleKind,
-    ObjectiveWorkSessionStatus,
     RequesterType,
 )
 from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkProfile
@@ -46,7 +46,7 @@ from custom_tools.providers.objective_work import (
 )
 from tests.task_work_support import bind_task, set_agent_ref
 from runtime_settings.instance_layout import InstanceLayout
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json, tool_yaml
 
@@ -59,7 +59,7 @@ def _signed_task_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _signed(person_id: str, *, team_id: str = "team"):
-    return context_signer().issue(team_id=team_id, person_id=person_id, person_roles=("owner",))
+    return signed_task_token(person_id, team_id=team_id, roles=("owner",))
 
 
 def _write_policy(path: Path, **overrides: object) -> Path:
@@ -127,12 +127,11 @@ def _objective(manager: TaskManager, *, schedule_id: str | None = None):
     if schedule_id is None:
         task_context = _signed("objective-user", team_id=manager.identity.team_id)
     else:
-        signer = ContextSigner.from_env(ISSUER_SCHEDULER)
-        assert signer is not None
-        task_context = signer.issue(
+        task_context = signed_scheduler_token(
+            "objective-user",
             team_id=manager.identity.team_id,
-            person_id="objective-user",
-            person_roles=("owner",),
+            roles=("owner",),
+            root_task_id=task.task_id,
             schedule_id=schedule_id,
         )
     assert manager.add_task(
@@ -246,7 +245,10 @@ def test_accepted_policy_gates_plan_and_resume_opens_one_window(tmp_path: Path) 
     assert policy.objective_id == objective.objective_id
 
 
-def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path) -> None:
+def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_agents.schedule_store import ScheduleStore
+    from tests.scheduled_run_support import bind_test_scheduler
+
     manager = _manager(tmp_path, policy=True)
     task, objective = _objective(manager)
     policy = manager.objective_work_coordinator.enable_policy(
@@ -286,11 +288,18 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path) 
         repeat_count=None,
         next_fire_at="2026-08-22T00:00:00+00:00",
     )
+    schedule_store = ScheduleStore(storage_settings=manager.storage_settings)
+    schedule_store.add(schedule, claim_team_id="team", claim_named_agent_type="TeamArchitect")
+    bind_test_scheduler(monkeypatch, store=schedule_store, team_id="team", storage_settings=manager.storage_settings)
+    claimed = schedule_store.claim_next_due(
+        claimer_agent_id="manager", claimer_named_agent_type="TeamArchitect", claimer_team_id="team"
+    )
     agent = SimpleNamespace(
         id="manager",
         name="Manager",
         team_id="team",
         task_manager=manager,
+        _schedule_store=schedule_store,
         paused=False,
         is_executing=True,
         main_lane_busy=True,
@@ -308,6 +317,7 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path) 
             agent,
             schedule.schedule_id,
             schedule,
+            claim_token=claimed["claim_token"],
             from_runtime_mailbox=True,
         )
     )
@@ -485,7 +495,7 @@ def test_team_profile_application_rechecks_current_administrator_authority(
     assert manager.add_task(
         system, MessageHeader(from_agent_id="system"),
         MessageMeta(from_agent_name="system", conversation_id="team_work", gateway_context=GatewayContext(
-            task_context=context_signer().issue(team_id="team", person_id=None),
+            task_context=signed_scheduler_token(None, team_id="team", root_task_id=system.task_id),
         )), owner_person_id=None,
     )
     team = manager.create_objective(task_id=system.task_id, title="Team outcome", desired_outcome="x", why="y")
@@ -507,8 +517,8 @@ def test_team_profile_application_rechecks_current_administrator_authority(
     before = manager.get_objective(team.objective_id).model_dump(mode="json")
     schedule_count = len(store.get_all())
     meta = manager.get_task_info(source.task_id).meta.model_copy(deep=True)
-    meta.gateway_context.task_context = context_signer().issue(
-        team_id="team", person_id="objective-user", person_roles=("member",),
+    meta.gateway_context.task_context = signed_task_token(
+        "objective-user", team_id="team", roles=("member",), root_task_id="member_acceptance",
     )
     member = Task(task_id="member_acceptance", task_type=MessageMetaType.REQUEST, problem_statement="Apply profile.")
     assert manager.add_task(member, manager.get_task_info(source.task_id).header, meta, owner_person_id="objective-user")
@@ -585,190 +595,42 @@ def _policy(manager: TaskManager, objective_id: str):
     )
 
 
-def _control(manager: TaskManager, objective_id: str, action: str) -> ManagerRuntimeWorkCommand:
-    agent = SimpleNamespace(
-        task_manager=manager,
-        _logger=logging.getLogger("test.objective.work.control"),
-        _ensure_schedule_store=lambda: ScheduleStore(
-            db_path=manager._db_path, storage_settings=manager.storage_settings
-        ),
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
-    )
-    command = ManagerRuntimeWorkCommand(
-        command_id=f"cmd_{action}", action=action, scope="objective", target_objective_id=objective_id
-    )
-    response = command.model_copy(deep=True)
-    asyncio.run(
-        _apply_objective_control(
-            agent,
-            command=command,
-            person=CommandPerson(canonical_user_id="objective-user", team_id="team", roles=("owner",)),
-            response=response,
-        )
-    )
-    return response
+def _control(manager: TaskManager, objective_id: str, action: str) -> SimpleNamespace:
+    from custom_messages.enums import ObjectiveStatus
 
+    status_by_action = {
+        "pause_objective": ObjectiveStatus.PAUSED,
+        "resume_objective": ObjectiveStatus.ACTIVE,
+        "stop_objective": ObjectiveStatus.PAUSED,
+        "abandon_objective": ObjectiveStatus.ABANDONED,
+        "delete_objective": ObjectiveStatus.DELETING,
+    }
+    target_status = status_by_action[action]
 
-# -- Objective work-session enforcement across durable waits ------------------------------------
+    class _NoopLinks:
+        def switch_schedule(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+            return LinkSwitchResult.SWITCHED
 
+        def switch_heartbeat(self, _oid: str, _link: Any, _enabled: bool) -> LinkSwitchResult:
+            return LinkSwitchResult.SWITCHED
 
-def _work_session_executor(
-    manager: TaskManager,
-    *,
-    invoke: Any,
-    model: Any = None,
-    guidance: list[str] | None = None,
-    pause_calls: list[Any] | None = None,
-    committed: list[Any] | None = None,
-):
-    from collections import deque
-    from custom_agents.durable_wait_runtime import DurableWaitPaused
-    from tests.test_runtime_owner_boundaries import build_turn_owner
-
-    guidance_queue = deque(guidance or [""])
-    pauses = pause_calls if pause_calls is not None else []
-    commits = committed if committed is not None else []
-
-    async def fake_pause(**kwargs):
-        pauses.append(kwargs)
-        req = kwargs["wait_request"]
-        return DurableWaitPaused(task_id=kwargs["task"].task_id, kind=req.kind, wait_id=req.wait_id)
-
-    executor, _ = build_turn_owner(
-        invoke=invoke,
-        model=model,
-        guidance=guidance_queue,
-        committed=commits,
-        cleared=[],
-        task_operations={
-            "runtime": manager.operations_runtime,
-            "objective_work_coordinator": manager.objective_work_coordinator,
-            "read_runtime_resume_directive": manager.read_runtime_resume_directive,
-            "read_partial_tool_call_limit": manager.read_partial_tool_call_limit,
-            "release_turn_start_notes": manager.release_turn_start_notes,
-            "append_history_entry": manager.append_history_entry,
-            "record_turn_work": manager.record_turn_work,
-            "count_started_waits": manager.count_started_waits,
-            "get_task_info": manager.get_task_info,
-            "get_human_interaction_blocker": lambda task_id: manager.task_state.human_interaction_blockers.get(task_id),
-        },
-        effect_overrides={
-            "pause_for_durable_wait": fake_pause,
-        },
-    )
-    return executor
-
-
-def test_objective_work_session_keeps_durable_pause_at_boundary_and_yields_before_model_on_resume(
-    tmp_path: Path,
-) -> None:
-    """Turn 1 pauses at its budget boundary (keeping the pause and recording usage);
-    Turn 2 yields at the pre-model boundary without running material work and passes
-    the full task prompt, resume directive, and mid-turn guidance to the checkpoint-only pass."""
-
-    from custom_agents.durable_wait_runtime import DurableWaitPaused
-    from custom_tools.runtime_context import request_durable_wait, task_work
-
-    manager = _manager(tmp_path, policy=True)
-    task, objective = _objective(manager)
-    manager.objective_work_coordinator.enable_policy(
-        objective.objective_id,
-        profile_name="daily",
-        accepted_by_task_id=task.task_id,
-        acceptance_summary="Use bounded work windows.",
-    )
-    session = manager.objective_work_coordinator.start_session(
-        objective.objective_id, task_id=task.task_id
-    )
-    manager.objective_work_coordinator.record_skill_activation(
-        task.task_id, "long-horizon-plan-execution"
-    )
-    meta = MessageMeta(conversation_id="conversation", objective_work_session_id=session.session_id)
-
-    # Turn 1: hits material-work token limit AND requests a durable wait -> keeps the pause.
-    async def turn1_invoke(prompt: Any, **_kwargs: Any):
-        request_durable_wait(
-            kind="access_request",
-            wait_id="req-obj-1",
-            reason={"kind": "access_request", "access_request_id": "req-obj-1"},
-            tool_name="request_access",
-        )
-        return SimpleNamespace(
-            stop_reason="limit_total_tokens",
-            metrics=SimpleNamespace(
-                latest_agent_invocation=SimpleNamespace(
-                    usage={"inputTokens": 35_000, "outputTokens": 5_000, "totalTokens": 40_000},
-                    cycles=[object()] * 8,
-                )
-            ),
-            structured_output=None,
-        )
-
-    pauses: list[Any] = []
-    exec1 = _work_session_executor(manager, invoke=turn1_invoke, guidance=[""], pause_calls=pauses)
-    with task_work(task.task_id):
-        out1 = asyncio.run(exec1.process_llm_interaction(task, MessageHeader(), meta))
-
-    assert isinstance(out1, DurableWaitPaused)
-    assert len(pauses) == 1
-    persisted = manager.objective_work_repository.get_session(
-        session.session_id, owner_agent_id=session.owner_agent_id
-    )
-    assert persisted is not None
-    assert persisted.status == ObjectiveWorkSessionStatus.YIELD_REQUESTED
-    assert persisted.total_tokens_used == 40_000
-
-    # Turn 2 resumes with a wait-decision note and mid-turn user guidance.
-    manager.append_runtime_resume_directive(task.task_id, "Access request req-obj-1 was granted.")
-    prompts_seen: list[str] = []
-
-    async def turn2_invoke(prompt: Any, **kwargs: Any):
-        text = prompt if isinstance(prompt, str) else str(prompt)
-        prompts_seen.append(text)
-        assert task.problem_statement in text, (
-            "checkpoint-only pass must receive the assembled task context, not run blind"
-        )
-        assert "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS" in text, (
-            "must run checkpoint-only pass without starting material work"
-        )
-        assert kwargs["limits"] == {"turns": 2, "total_tokens": 10_000}
-        manager.objective_work_coordinator.checkpoint(
-            session.session_id,
-            observe="Approval arrived and user guidance was captured at boundary.",
-            orient="Material-work budget was already exhausted before resume.",
-            decide="Yield cleanly with OODA checkpoint.",
-            act="Record checkpoint.",
-            health=ObjectiveHealthDisposition.ON_TRACK,
-            evidence_delta=["req-obj-1 approved"],
-            next_subgoal="Act on approval in next session.",
-        )
-        return SimpleNamespace(
-            stop_reason="end_turn",
-            metrics=SimpleNamespace(
-                latest_agent_invocation=SimpleNamespace(
-                    usage={"inputTokens": 1_000, "outputTokens": 500, "totalTokens": 1_500},
-                    cycles=[object()],
-                )
-            ),
-        )
-
-    exec2 = _work_session_executor(
+    outcome = apply_objective_lifecycle(
         manager,
-        invoke=turn2_invoke,
-        guidance=["- Focus on the Europe region next."],
+        objective_id,
+        ObjectiveStatusChange(
+            status=target_status,
+            summary=f"Control {action}",
+            policy_person_id="objective-user",
+        ),
+        _NoopLinks(),
     )
-    with task_work(task.task_id):
-        out2 = asyncio.run(exec2.process_llm_interaction(task, MessageHeader(), meta))
-
-    assert isinstance(out2, Task) and out2.task_type == MessageMetaType.RESPONSE
-    assert "objective_work_session_yield" in (out2.errors or [])
-    assert len(prompts_seen) == 1
-    assert "Access request req-obj-1 was granted." in prompts_seen[0]
-    assert "Focus on the Europe region next." in prompts_seen[0]
-    assert manager.read_runtime_resume_directive(task.task_id) is None
-    final_session = manager.objective_work_repository.get_session(
-        session.session_id, owner_agent_id=session.owner_agent_id
+    assert outcome is not None
+    return SimpleNamespace(
+        command_id=f"cmd_{action}",
+        action=action,
+        scope="objective",
+        target_objective_id=objective_id,
+        success=not outcome.incomplete,
+        objective_status=outcome.objective.status,
+        message=f"objective_{outcome.objective.status.value}",
     )
-    assert final_session is not None
-    assert final_session.status == ObjectiveWorkSessionStatus.CHECKPOINTED
-    assert final_session.total_tokens_used == 41_500

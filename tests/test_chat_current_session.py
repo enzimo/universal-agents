@@ -38,13 +38,14 @@ from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
+from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
 
 TEAM = "team_a"
 PERSON = "usr_ana"
@@ -145,8 +146,8 @@ def _schedule_in_the_older_session(config: Any) -> None:
     """A daily report set up before ``/new`` keeps delivering through the older session."""
 
     context = GatewayContext(
-        gateway_instance_name="alpha", canonical_user_id=PERSON, session_key=OLDER,
-        delivery_mode="proactive", **TELEGRAM,
+        gateway_instance_name="alpha", canonical_user_id=PERSON,
+        delivery_mode="proactive",
     )
     ScheduleStore(storage_settings=config.manager_storage_settings, default_cron_timezone="UTC").add(
         ScheduledMessage(
@@ -157,6 +158,12 @@ def _schedule_in_the_older_session(config: Any) -> None:
             claim_team_id=TEAM, claim_named_agent_type="TeamArchitect",
             interval_ms=86_400_000, repeat_count=None, next_fire_at="2020-01-01T00:00:00+00:00",
         )
+    )
+    create_gateway_state_repository(config.state_storage_settings).upsert_scheduled_target(
+        scheduled_job_id="sched_daily_report",
+        session_key=OLDER,
+        conversation_id=f"conv_{OLDER}",
+        owner_canonical_user_id=PERSON,
     )
 
 
@@ -226,9 +233,32 @@ class _Manager:
         self.gateway = gateway
         self.published: list[MessageEnvelope] = []
         self.hold = False
-        gateway._manager_client.publish_durable = self.publish  # type: ignore[method-assign]
+        attach_gateway_protocol1_work(gateway, on_publish=self.on_protocol1_publish)
 
-    async def publish(self, envelope: MessageEnvelope, routing_key: str) -> None:
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind != "task.request":
+            return
+        body = captured.body
+        work = body.get("work") or {}
+        task_id = str(body["task_id"])
+        req = self.gateway.state_store.get_request_by_task_id(task_id)
+        corr_id = req.correlation_id if req is not None else None
+        envelope = MessageEnvelope(
+            msg_content=Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+            ),
+            msg_meta=MessageMeta(
+                msg_correlation_id=corr_id,
+                conversation_id=work.get("conversation_id"),
+                gateway_context=GatewayContext(
+                    delivery_ref=work.get("delivery_ref"),
+                    delivery_mode=work.get("delivery_mode") or "interactive",
+                ),
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="manager_1234", agent_signature=""),
+        )
         self.published.append(envelope)
         if not self.hold:
             await self.answer(envelope)
@@ -247,8 +277,11 @@ def _message(text: str) -> ChannelInboundMessage:
     return ChannelInboundMessage(text=text, **TELEGRAM)
 
 
-def _session_of(envelope: MessageEnvelope) -> str:
-    return envelope.msg_meta.gateway_context.session_key
+def _session_of(gateway: UserGateway, envelope: MessageEnvelope) -> str:
+    correlation_id = envelope.msg_meta.msg_correlation_id
+    record = gateway.state_store.get_request(correlation_id) if correlation_id else None
+    assert record is not None and record.session_key
+    return record.session_key
 
 
 # -- import -----------------------------------------------------------------------------
@@ -291,7 +324,7 @@ async def test_a_reply_that_arrives_after_new_leaves_the_chat_in_the_new_session
     first = asyncio.create_task(bridge.handle_inbound(_message("Compare these three laptops.")))
     try:
         request = await manager.wait_for(1)
-        earlier = _session_of(request)
+        earlier = _session_of(gateway, request)
         # While the comparison runs, Ana starts a new session in the same chat.
         await _command(gateway, "/new")
         newer = _current(repository)
@@ -307,7 +340,7 @@ async def test_a_reply_that_arrives_after_new_leaves_the_chat_in_the_new_session
 
     manager.hold = False
     await bridge.handle_inbound(_message("Now a new topic."))
-    assert _session_of(await manager.wait_for(2)) == newer
+    assert _session_of(gateway, await manager.wait_for(2)) == newer
 
 
 # -- live chat traffic still chooses the current session -------------------------------
@@ -320,7 +353,8 @@ def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Back
     _person(repository)
     _two_sessions_of_one_chat(repository)
 
-    # An import or a late reply writes the older session with its full chat route.
+    # Explicitly turn OLDER off; an import or late reply updating it without switching chat preserves False (C04/C05).
+    repository.set_session_parallel(OLDER, conversation_id=f"conv_{OLDER}", parallel_thread=False)
     repository.upsert_session_without_switching_chat(
         session_key=OLDER, session_alias="garden", conversation_id=None, last_task_id="task_late",
         manager_agent_id="mgr_new", status="active", owner_canonical_user_id=PERSON, **TELEGRAM,
@@ -330,15 +364,18 @@ def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Back
         "garden", "task_late", "mgr_new", "42",
     )
     assert older.conversation_id == f"conv_{OLDER}", "an unset field keeps its saved value"
+    assert older.parallel_thread is False, "existing False setting survives upsert_session_without_switching_chat"
     assert repository.get_session_by_conversation_id(f"conv_{OLDER}").last_task_id == "task_late"
     assert _current(repository) == NEWER
 
-    # A session the store has not seen yet, on a chat with no current session.
+    # A session the store has not seen yet, on a chat with no current session (team transfer import, C04).
     repository.upsert_session_without_switching_chat(
         session_key="session_imported", conversation_id=None, last_task_id=None, manager_agent_id=None,
         owner_canonical_user_id=PERSON, channel_name="telegram", user_id="tg-42", chat_id="other",
     )
-    assert repository.get_session("session_imported").status == "active"
+    imported = repository.get_session("session_imported")
+    assert imported.status == "active"
+    assert imported.parallel_thread is True, "imported new sessions take the concurrent default"
     assert repository.get_active_session_for_channel(channel_name="telegram", user_id="tg-42", chat_id="other") is None
 
     # The person's own chat traffic still moves the chat, as before.

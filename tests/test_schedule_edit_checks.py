@@ -58,7 +58,7 @@ from custom_tools.providers.schedules import (
 )
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json
 
@@ -151,9 +151,11 @@ def _lead(tmp_path: Path, store: ScheduleStore):
             is_team_lead=True,
             task_manager=manager,
             id="agent_lead",
+            instance_root=str(tmp_path / "instance"),
         )
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
     agent._schedule_store = store
+    set_agent_ref(agent)
     return agent
 
 
@@ -166,7 +168,11 @@ def _persons_running_task(agent: Any, person: str) -> tuple[Task, MessageHeader,
         is_response_requested=True,
         msg_correlation_id=f"corr_{person}",
         conversation_id=f"conv_{person}",
-        gateway_context=GatewayContext(canonical_user_id=person, session_key=f"session_{person}"),
+        gateway_context=GatewayContext(
+            canonical_user_id=person,
+            session_key=f"session_{person}",
+            task_context=signed_task_token(person, team_id=TEAM, roles=("owner",)),
+        ),
     )
     manager = agent.task_manager
     assert manager.add_task(task, header, meta, owner_person_id=None)
@@ -255,13 +261,22 @@ class _ToolAgent:
     """TeamArchitect working on one person's gateway-signed request (one request of that person)."""
 
     def __init__(self, tmp_path: Path, store: ScheduleStore, person: str = PERSON_A) -> None:
+        from storage.change_ledger import ChangeRequestStore
+
+        token = signed_task_token(person, team_id=TEAM, roles=("owner",), root_task_id="task_current")
+        ChangeRequestStore(store._storage_settings).open(
+            team_id=TEAM,
+            request_id=token.bound_to.request_id,
+            person_id=person,
+            now=_now(),
+        )
         context = GatewayContext(
             canonical_user_id=person,
             user_id=person,
             session_key=f"session_{person}",
             chat_id=f"chat_{person}",
             channel_name="telegram",
-            task_context=context_signer().issue(team_id=TEAM, person_id=person, person_roles=("owner",)),
+            task_context=token,
         )
         task_info = SimpleNamespace(
             header=MessageHeader(from_agent_id="gateway", to_routing_path="agent_lead", response_routing_key="gateway", agent_signature=""),

@@ -5,9 +5,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from access_control.identity import ContextVerifier, IdentityRejected
+from access_control.authority_verifier import IdentityRejected
 from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
-from custom_agents.schedule_permits import renew_schedule_permits
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import (
     AccessLevel, GrantStatus, GrantV1, PersonStanding, SubjectKind, SubjectRefV1, TargetKind, TargetRefV1,
@@ -19,7 +18,7 @@ from custom_messages.system_schedules import MEMORY_REVIEW_PREPARER, USERMEM_AUD
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import forget_task_context_keys
 from tests.scheduled_run_support import (
-    ANN, SCHEDULE_ID, TEAM, build_world, fire, queued_run, record_ann, save_schedule, subscribe,
+    ANN, SCHEDULE_ID, TEAM, build_world, fire, issue_permits, queued_run, record_ann, save_schedule, subscribe,
 )
 
 USER = "user"
@@ -60,7 +59,7 @@ def start_final_run(world, *, interval=None, count=1, expires=None, followup=Non
         )
     else:
         world.store.update(changed, base=base)
-    renew_schedule_permits(world.manager, signer=world.signer)
+    issue_permits(world)
 
     async def scenario():
         await subscribe(world)
@@ -76,7 +75,7 @@ def start_final_run(world, *, interval=None, count=1, expires=None, followup=Non
 
 def resolve(world, run):
     return resolve_task_identity(
-        verifier=ContextVerifier.from_env(), team_id=TEAM,
+        verifier=world.verifier, team_id=TEAM,
         task_context=run.meta.gateway_context.task_context,
         schedule_run=run.meta.gateway_context.schedule_run,
         schedule_runs=ScheduleRunLookup.from_storage(world.tasks.storage_settings),

@@ -47,6 +47,8 @@ def may_take_pool_task(agent: Any) -> bool:
     state = manager.task_state
     if state.current_in_progress_task_id or state.task_queue:
         return False
+    if getattr(agent, "_pending_interrupt_responses", None):
+        return False
     if len(agent.deferred_inbox):
         return False
     return not manager.is_buffer_full()
@@ -62,3 +64,17 @@ def mailbox_has_room(agent: Any) -> bool:
 
     inbox = agent.deferred_inbox
     return bool(len(inbox) < inbox.capacity)
+
+
+def register_pool_ready_hook() -> None:
+    """Register ``may_take_pool_task`` for protocol 1 pool intake (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_pool_ready_checker
+
+    register_pool_ready_checker(may_take_pool_task)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_pool_ready_hook()

@@ -22,6 +22,7 @@ from assistant_gateway.domain.identity import (
 )
 from assistant_gateway.domain.request_state import (
     CredentialCollectionRecord,
+    CredentialCollectionWaiterRecord,
     PendingQueryAdded,
     HeldGuidanceRecord,
     PendingQueryRecord,
@@ -35,6 +36,8 @@ from assistant_gateway.domain.sessions import (
     SessionListRecord,
     WebChatThreadRecord,
     SessionRecord,
+    ThreadHiddenAs,
+    ThreadPlacementRecord,
     SessionSearchRecord,
 )
 from assistant_gateway.domain.transcript import (
@@ -84,6 +87,12 @@ class SessionRepository(Protocol):
         owner_canonical_user_id: str | None = None,
     ) -> list[SessionRecord]: ...
 
+    def list_unowned_sessions(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[SessionRecord]: ...
+
     def count_sessions(
         self,
         *,
@@ -103,10 +112,11 @@ class SessionRepository(Protocol):
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
+        owner_canonical_user_id: str,
         channel_name: str,
         chat_id: str,
         limit: int,
+        include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
     def search_sessions(
@@ -155,7 +165,6 @@ class SessionRepository(Protocol):
         thread_id: str | None = None,
         status: str | None = None,
         owner_canonical_user_id: str | None = None,
-        parallel_thread: bool | None = None,
     ) -> None:
         """Save a session and make it its chat's current one (the person's own chat traffic only).
 
@@ -191,6 +200,32 @@ class SessionRepository(Protocol):
         self, session_key: str, *, conversation_id: str, parallel_thread: bool
     ) -> ParallelSettingOutcome:
         """Save the Run concurrently setting unless a request is open in the conversation."""
+        ...
+
+    def set_session_pinned(self, session_key: str, *, pinned: bool) -> bool:
+        """Pin or unpin an active thread; pinning also brings it back from snooze or dismiss."""
+        ...
+
+    def set_session_hidden(
+        self,
+        session_key: str,
+        *,
+        hidden_as: ThreadHiddenAs,
+        hidden_until: str | None,
+        seen_sequence: int,
+    ) -> bool:
+        """Snooze or dismiss an active thread as of the last message the person saw."""
+        ...
+
+    def get_session_placement(self, session_key: str) -> ThreadPlacementRecord | None:
+        """Where an active thread sits now, with what the woke rule needs; ``None`` when not active."""
+        ...
+
+    def clear_session_hidden(self, session_key: str, *, only_if: ThreadPlacementRecord | None = None) -> bool:
+        """Bring an active thread back from snooze or dismiss and clear its Woke mark.
+
+        With ``only_if``, only while its stored placement still equals that read.
+        """
         ...
 
     def set_active_session_for_channel(
@@ -230,6 +265,7 @@ class RequestRepository(Protocol):
         owner_canonical_user_id: str | None = None,
         active_task_id: str | None = None,
         run_state: str | None = None,
+        original_message_id: str | None = None,
     ) -> None:
         """Insert or update a request row.
 
@@ -241,6 +277,24 @@ class RequestRepository(Protocol):
 
     def get_request(self, correlation_id: str) -> RequestRecord | None: ...
 
+    def get_request_by_task_id(self, active_task_id: str) -> RequestRecord | None: ...
+
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> str | None:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id``."""
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, str | None]:
+        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id``."""
+
     def get_running_request(
         self,
         *,
@@ -251,6 +305,12 @@ class RequestRepository(Protocol):
 
     def finish_request(self, correlation_id: str) -> bool:
         """Mark a running request finished; False when it was not running."""
+
+    def record_request_agent(self, *, active_task_id: str, agent_type: str, lead: bool) -> str | None:
+        """Record an agent type that worked on the person's request of this task (any request the gateway
+        admitted, running or finished, whatever continuations made its kind), once, first recorded first, and
+        rebuild its thread's agent trail; the thread's session key when anything changed.
+        Raises ``ValueError`` for an agent type a stored list could not hold, before writing anything."""
 
     def hold_guidance(self, record: HeldGuidanceRecord) -> None:
         """Keep guidance until its running request confirms it."""
@@ -292,6 +352,8 @@ class RequestRepository(Protocol):
         query_text: str,
         query_payload_json: str | None = None,
         owner_canonical_user_id: str | None = None,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> PendingQueryRecord | None: ...
@@ -316,13 +378,27 @@ class RequestRepository(Protocol):
 
 @runtime_checkable
 class CredentialCollectionRepository(Protocol):
-    """Keep open broker form watches until their result has been published."""
+    """Keep open broker form watches and deduplicated waiters until results are published."""
 
     def record_credential_collection(self, record: CredentialCollectionRecord) -> None: ...
 
     def list_credential_collections(self) -> list[CredentialCollectionRecord]: ...
 
     def remove_credential_collection(self, credential_request_id: str) -> None: ...
+
+    def record_credential_waiter(self, record: CredentialCollectionWaiterRecord) -> None: ...
+
+    def get_credential_waiter(
+        self, waiter_credential_request_id: str
+    ) -> CredentialCollectionWaiterRecord | None: ...
+
+    def list_credential_waiters(
+        self, primary_credential_request_id: str | None = None
+    ) -> list[CredentialCollectionWaiterRecord]: ...
+
+    def remove_credential_waiter(self, waiter_credential_request_id: str) -> None: ...
+
+    def remove_credential_waiters_for_primary(self, primary_credential_request_id: str) -> None: ...
 
 
 @runtime_checkable
@@ -435,6 +511,12 @@ class DeliveryRepository(Protocol):
         conversation_id: str,
     ) -> ScheduledTargetRecord | None: ...
 
+    def list_scheduled_targets(
+        self,
+        *,
+        limit: int = 10_000,
+    ) -> list[ScheduledTargetRecord]: ...
+
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 
 
@@ -473,6 +555,10 @@ class TranscriptRepository(Protocol):
         before_session_sequence: int | None,
         limit: int,
     ) -> list[GatewayTranscriptMessage]: ...
+
+    def count_transcript_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int:
+        """Ordinary messages (no system cards, no slash commands) in one person's thread."""
+        ...
 
     def list_transcript_events(
         self,

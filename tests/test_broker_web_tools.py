@@ -23,7 +23,7 @@ from tests.task_work_support import set_agent_ref
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from tests.broker_access_support import TEST_TEAM
-from tests.broker_web_support import CEDAR_BINARY, build_gate, isolate_credentials, start_broker, work_for
+from tests.broker_web_support import CEDAR_BINARY, build_gate, fake_sealbox, isolate_credentials, start_broker, work_for
 
 TEAM_EXA_KEY = "team-exa-secret-value"
 PERSON_EXA_KEY = "person-exa-secret-value"
@@ -66,10 +66,7 @@ def agent(tmp_path: Path):
 @pytest.fixture
 def secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     isolate_credentials(tmp_path, monkeypatch)
-    monkeypatch.setenv("TEST_TEAM_EXA_KEY", TEAM_EXA_KEY)
-    monkeypatch.setenv("TEST_PERSON_EXA_KEY", PERSON_EXA_KEY)
-    monkeypatch.setenv("TEST_TEAM_BRAVE_KEY", TEAM_BRAVE_KEY)
-    monkeypatch.setenv("TEST_CRAWL4AI_TOKEN", CRAWL4AI_TOKEN)
+    fake_sealbox(monkeypatch)
 
 
 @pytest.fixture
@@ -100,7 +97,7 @@ def _assert_no_secret_left_the_broker(broker) -> None:
 
 
 def _team_exa(broker) -> None:
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "exa_team", "TEST_TEAM_EXA_KEY", "api_key")
+    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "exa_team", TEAM_EXA_KEY, "api_key")
     broker.link("http:exa", "exa_team")
 
 
@@ -126,7 +123,7 @@ def test_the_persons_own_linked_key_beats_the_teams(broker, agent) -> None:
     from custom_tools.exa_tools import exa_get_contents
 
     _team_exa(broker)
-    broker.store_credential(CredentialOwnerScope.user("user-1"), "exa_mine", "TEST_PERSON_EXA_KEY", "api_key")
+    broker.store_credential(CredentialOwnerScope.user("user-1"), "exa_mine", PERSON_EXA_KEY, "api_key")
     broker.link("http:exa", "exa_mine", person_id="user-1")
     broker.answer_with({"results": [], "statuses": []})
 
@@ -137,6 +134,86 @@ def test_the_persons_own_linked_key_beats_the_teams(broker, agent) -> None:
     assert call.url == "https://api.exa.ai/contents" and call.body == {"urls": ["https://example.com/page"], "text": True}
     assert _header(call, "x-api-key") == PERSON_EXA_KEY
     _assert_no_secret_left_the_broker(broker)
+
+
+def test_f4_expired_brave_and_crawl4ai_links_give_link_setup_hints_not_retry_advice(
+    broker, agent, monkeypatch
+) -> None:
+    """F4: Brave and Crawl4AI give /link setup hints (not retry advice) for account_link_credential_expired."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from access_control.account_sharing import TeamAccountSharing
+    from custom_messages.contracts.access_v2 import AccountSharing
+    from custom_tools.web_research_artifact_tools import brave_llm_context_artifact
+    from custom_tools.web_service_tools import capture_web_screenshot
+    from secure_tool_broker.credential_catalog import (
+        CatalogCredential,
+        CatalogCredentialField,
+        CatalogSourceRef,
+    )
+    from secure_tool_broker.credential_catalog_store import CredentialCatalogStore, resolve_catalog_db_path
+
+    assert broker.gate.links is not None
+    past_expiry = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    user_scope = CredentialOwnerScope.user("user-1")
+    catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
+    sharing = TeamAccountSharing(broker.gate.links, TEST_TEAM)
+
+    # Expired personal Brave key on a private tool (no team fallback).
+    sharing.choose_tool(broker.gate.catalog.tools["http:brave-search"], AccountSharing.PRIVATE, by="admin-1")
+    catalog_store.put_credential(
+        user_scope,
+        "brave_expired",
+        CatalogCredential(
+            display_name="Brave Expired",
+            purpose="test",
+            expires_at=past_expiry,
+            fields={
+                "api_key": CatalogCredentialField(
+                    kind="api_key",
+                    visibility="secret",
+                    resolution_order=[CatalogSourceRef(source="env", env_var="TEST_BRAVE_EXPIRED")],
+                )
+            },
+        ).model_dump(mode="json", exclude_none=True),
+    )
+    broker.link("http:brave-search", "brave_expired", person_id="user-1")
+    brave_result = brave_llm_context_artifact("expired brave link")
+    brave_payload = json.loads(_text(brave_result))
+    assert brave_result["status"] == "error"
+    assert brave_payload["failure_stage"] == "authentication"
+    assert brave_payload["failure_reason"] == "account_link_credential_expired"
+    assert any("/link http:brave-search" in hint for hint in brave_payload["mitigation_hints"])
+    assert not any("retry shortly" in hint for hint in brave_payload["mitigation_hints"])
+
+    # Expired team Crawl4AI key (Crawl4AI is always team-scoped).
+    monkeypatch.setenv("CRAWL4AI_BASE_URL", CRAWL4AI_URL)
+    catalog_store.put_credential(
+        CredentialOwnerScope.team(TEST_TEAM),
+        "crawl4ai_expired",
+        CatalogCredential(
+            display_name="Crawl4AI Expired",
+            purpose="test",
+            expires_at=past_expiry,
+            fields={
+                "api_token": CatalogCredentialField(
+                    kind="token",
+                    visibility="secret",
+                    resolution_order=[CatalogSourceRef(source="env", env_var="TEST_CRAWL4AI_EXPIRED")],
+                )
+            },
+        ).model_dump(mode="json", exclude_none=True),
+    )
+    broker.link("http:crawl4ai", "crawl4ai_expired")
+    crawl_result = capture_web_screenshot(url="https://example.com", width_px=8, height_px=6)
+    crawl_payload = json.loads(_text(crawl_result))
+    assert crawl_result["status"] == "error"
+    assert crawl_payload["failure_stage"] == "authentication"
+    assert crawl_payload["failure_reason"] == "account_link_credential_expired"
+    assert any("/link http:crawl4ai team" in hint for hint in crawl_payload["mitigation_hints"])
+    assert not any("retry" in hint.lower() for hint in crawl_payload["mitigation_hints"])
+    assert broker.sent == []
 
 
 def _png(width: int, height: int) -> bytes:
@@ -170,7 +247,7 @@ def test_with_authorization_on_agents_use_the_web_tools_without_asking_unless_bl
     running, stop = start_broker(gate, monkeypatch)
     try:
         work_for(monkeypatch, "user-1")
-        running.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", "TEST_TEAM_BRAVE_KEY", "api_key")
+        running.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", TEAM_BRAVE_KEY, "api_key")
         running.link("http:brave-search", "brave_team")
         running.answer_with({"web": {"results": []}})
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from transfer_codec.errors import TransferError
+from team_transfer.errors import TransferError
 from team_transfer.review import ReviewFiles
 from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
 

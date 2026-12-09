@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import List, Optional, Protocol
+from typing import Any, List, Optional, Protocol
 
 from .backends import STORAGE_BACKEND_POSTGRES
 
@@ -23,8 +23,17 @@ from .postgres_connection import (
     redact_postgres_dsn,
     validate_postgres_connection,
 )
+from .retention_runner import (
+    RetentionRuleContext,
+    RetentionRuleHandler,
+    RetentionRuleOutcome,
+    run_batched_sql_delete,
+    storage_dialect,
+)
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column, sqlite_column_names
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 
 
 _ACTIVITY_EVENT_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -81,6 +90,63 @@ class ActivityCollectorRepository(Protocol):
     def get_health(self) -> ActivityCollectorHealth: ...
 
 
+_SELECT_EVENT_COLUMNS = (
+    "activity_event_id, created_at, sequence, team_id, manager_agent_id, manager_name, "
+    "top_level_task_id, task_id, parent_task_id, objective_id, objective_title, "
+    "correlation_id, conversation_id, session_key, agent_id, agent_name, named_agent_type, "
+    "activity_type, stage, summary, detail, user_visible, trace_id, span_id, "
+    "details_json, full_event_json"
+)
+
+
+def _event_from_row(row: Any) -> TaskActivityEvent:
+    """Reconstruct ``TaskActivityEvent`` from columns + ``details_json``, reading legacy ``full_event_json`` too.
+
+    Accepts any integer-indexed row (``tuple``, ``sqlite3.Row``, or PostgreSQL
+    ``DatabaseRow``). Do NOT pass ``tuple(row)`` because ``DatabaseRow`` is a
+    ``Mapping`` whose iterator yields column names rather than values (F1).
+    """
+
+    legacy_json = row[25]
+    if isinstance(legacy_json, str) and legacy_json.strip():
+        return TaskActivityEvent.model_validate_json(legacy_json)
+    raw_details = row[24]
+    details: dict[str, object] = {}
+    if isinstance(raw_details, str) and raw_details.strip():
+        parsed = json.loads(raw_details)
+        if isinstance(parsed, dict):
+            details = parsed
+    return TaskActivityEvent.model_validate(
+        {
+            "activity_event_id": row[0],
+            "created_at": row[1],
+            "sequence": int(row[2] or 0) if isinstance(row[2], (int, str)) else 0,
+            "team_id": row[3],
+            "manager_agent_id": row[4],
+            "manager_name": row[5],
+            "top_level_task_id": row[6],
+            "task_id": row[7],
+            "parent_task_id": row[8],
+            "objective_id": row[9],
+            "objective_title": row[10],
+            "correlation_id": row[11],
+            "conversation_id": row[12],
+            "session_key": row[13],
+            "agent_id": row[14],
+            "agent_name": row[15],
+            "named_agent_type": row[16],
+            "activity_type": row[17],
+            "stage": row[18],
+            "summary": row[19],
+            "detail": row[20],
+            "user_visible": bool(row[21]),
+            "trace_id": row[22],
+            "span_id": row[23],
+            "details": details,
+        }
+    )
+
+
 class _RelationalActivityCollectorRepository:
     _dialect: SqlDialect
 
@@ -95,7 +161,7 @@ class _RelationalActivityCollectorRepository:
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
     ) -> List[TaskActivityEvent]:
-        query_parts = ["SELECT full_event_json FROM activity_events WHERE 1=1"]
+        query_parts = [f"SELECT {_SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1"]
         params: list[object] = []
         if team_id:
             query_parts.append(f"AND team_id = {self._dialect.bind}")
@@ -117,7 +183,7 @@ class _RelationalActivityCollectorRepository:
         try:
             with self._connect() as conn:
                 rows = conn.execute(" ".join(query_parts), params).fetchall()
-            return [TaskActivityEvent.model_validate_json(row[0]) for row in rows if row[0]]
+            return [_event_from_row(row) for row in rows]
         except Exception as exc:
             self._logger.error("Failed to query activity events: %s", exc)
             return []
@@ -159,16 +225,15 @@ class SqliteActivityCollectorRepository(_RelationalActivityCollectorRepository):
 
 
     def _ensure_activity_event_columns(self, conn: sqlite3.Connection) -> None:
-        columns = sqlite_column_names(conn, "activity_events")
         for column_name, column_type in _ACTIVITY_EVENT_COLUMNS:
-            if column_name not in columns:
-                ensure_sqlite_column(conn, "activity_events", column_name, column_type, logger=self._logger)
+            ensure_column(conn, "activity_events", column_name, column_type, logger=self._logger)
 
 
     def _init_schema(self) -> None:
         try:
             ensure_storage_parent_dir(self._db_path)
             with self._connect() as conn:
+                begin_schema_setup(conn, __name__)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS activity_events (
@@ -266,7 +331,10 @@ class SqliteActivityCollectorRepository(_RelationalActivityCollectorRepository):
                             event.trace_id,
                             event.span_id,
                             json.dumps(event.details or {}),
-                            event.model_dump_json(),
+                            # Stop duplicating the entire event JSON: all scalar fields live in
+                            # dedicated columns + details_json (full_event_json stays TEXT NOT NULL
+                            # for zero-DDL 0.9 upgrade compatibility).
+                            "",
                         ),
                     )
                     if cursor.rowcount > 0:
@@ -291,23 +359,14 @@ class PostgresActivityCollectorRepository(_RelationalActivityCollectorRepository
         return connect_postgres(self._dsn)
 
     def _ensure_activity_event_columns(self, conn: PostgresConnection) -> None:
-        rows = conn.execute(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'public'
-              AND table_name = 'activity_events'
-            """
-        ).fetchall()
-        columns = {str(row[0]) for row in rows}
         for column_name, column_type in _ACTIVITY_EVENT_COLUMNS:
-            if column_name not in columns:
-                conn.execute(f"ALTER TABLE activity_events ADD COLUMN {column_name} {column_type}")
+            ensure_column(conn, "activity_events", column_name, column_type, logger=self._logger)
 
     def _init_schema(self) -> None:
         storage_target = redact_postgres_dsn(self._dsn)
         try:
             with self._connect() as conn:
+                begin_schema_setup(conn, __name__)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS activity_events (
@@ -406,7 +465,10 @@ class PostgresActivityCollectorRepository(_RelationalActivityCollectorRepository
                             event.trace_id,
                             event.span_id,
                             json.dumps(event.details or {}),
-                            event.model_dump_json(),
+                            # Stop duplicating the entire event JSON: all scalar fields live in
+                            # dedicated columns + details_json (full_event_json stays TEXT NOT NULL
+                            # for zero-DDL 0.9 upgrade compatibility).
+                            "",
                         ),
                     )
                     if cursor.rowcount > 0:
@@ -435,3 +497,21 @@ def create_activity_collector_repository(
         storage_settings.sqlite_path or STORAGE_DEFAULTS.activity_collector_db_path.value,
         logger=logger,
     )
+
+
+def build_activity_collector_retention_handlers(
+    settings: StorageSettings,
+) -> dict[str, RetentionRuleHandler]:
+    """Return retention rule handlers for the activity collector database."""
+
+    def _prune_activity_events(ctx: RetentionRuleContext) -> RetentionRuleOutcome:
+        p = storage_dialect(settings).bind
+        return run_batched_sql_delete(
+            settings,
+            ctx=ctx,
+            pk_columns=("activity_event_id",),
+            where_sql=f"created_at < {p}",
+            params=(ctx.cutoff_iso,),
+        )
+
+    return {"activity_events": _prune_activity_events}

@@ -21,7 +21,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_CODE
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
 
 # Chat buttons (no checkbox there): "keep" is its own button (ui/DESIGN.md,
@@ -32,7 +31,16 @@ ACCESS_REVIEW_CHOICE_LABELS: dict[str, str] = {
     AccessReviewChoice.APPROVE_READ.value: "Allow reading only",
     AccessReviewChoice.APPROVE_ALL.value: "Approve all as proposed",
     AccessReviewChoice.DENY.value: "Deny",
+    "keep_current": "Keep current",
+    "use_change": "Use this change",
+    "stop_request": "Stop request",
 }
+CHANGE_REVIEW_CHOICE_LABELS: dict[str, str] = {
+    "keep_current": "Keep current",
+    "use_change": "Use this change",
+    "stop_request": "Stop request",
+}
+CHANGE_REVIEW_CHOICES: tuple[str, ...] = ("keep_current", "use_change", "stop_request")
 # The web card's buttons: the "Keep for later tasks" checkbox says how long.
 WEB_REVIEW_CHOICE_LABELS: dict[str, str] = {
     AccessReviewChoice.APPROVE.value: "Approve",
@@ -59,6 +67,9 @@ _CHOICE_CODES = {
     AccessReviewChoice.APPROVE_TASK.value: "t",
     AccessReviewChoice.APPROVE_ALL.value: "p",
     AccessReviewChoice.DENY.value: "d",
+    "keep_current": "k",
+    "use_change": "u",
+    "stop_request": "s",
 }
 _CODE_CHOICES = {code: choice for choice, code in _CHOICE_CODES.items()}
 DECIDED_WORDS = {
@@ -67,16 +78,37 @@ DECIDED_WORDS = {
     AccessReviewChoice.APPROVE_TASK.value: "Allowed for this task",
     AccessReviewChoice.APPROVE_ALL.value: "Approved as proposed",
     AccessReviewChoice.DENY.value: "Denied",
+    "keep_current": "Kept current record",
+    "use_change": "Approved planned change",
+    "stop_request": "Stopped request",
 }
+# The status of a request a person approved that was refused when applied.
+REFUSED_STATUS = AccessRequestStatus.REFUSED.value
+# Matches access_control.requests.CUSTODY_MOVE_WITHDRAWAL_CODE (kept literal here so
+# lightweight chat adapter hosts do not pull in access_control/storage).
+TASK_MOVED_STATUS = "task_moved"
 CLOSED_TEXT = {
     AccessRequestStatus.GRANTED.value: "This request was already approved.",
     AccessRequestStatus.DENIED.value: "This request was already denied.",
+    AccessRequestStatus.REFUSED.value: "This request was approved, but it could not be applied, so nothing was given.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
-    CUSTODY_MOVE_WITHDRAWAL_CODE: (
-        "This request is no longer waiting: the task moved to another agent, "
-        "which asks again if it still needs this."
-    ),
+    TASK_MOVED_STATUS: "This request is no longer waiting: the task moved to another agent, which asks again if it needs to.",
+    "kept": "This change review was already decided (current record kept).",
+    "used": "This change review was already decided (planned change approved).",
+    "stopped": "This change review was already decided (request stopped).",
+    "expired": "This change review expired before a decision was made.",
+    "sending": "Your decision is already queued and waiting to be delivered.",
 }
+
+
+def refused_when_applied_chat_text(name: str, reason: str | None) -> str:
+    """The chat line after a press approved a request that was then refused when applied."""
+
+    because = (reason or "").strip().rstrip(".")
+    detail = f": {because}." if because else "."
+    return f"Approved by {name}, but it could not be applied, so nothing was given{detail}"[:2000]
+
+
 NOT_LINKED_TEXT = (
     "This chat account is not linked to a gateway user, so it cannot decide requests. "
     "Link it with /user code and /user link, or decide in the Inbox."
@@ -144,16 +176,21 @@ class AccessReviewDecisionResultV1(BaseModel):
 __all__ = [
     "ACCESS_REVIEW_CHOICE_LABELS",
     "ACCESS_REVIEW_CONTROL_PREFIX",
+    "CHANGE_REVIEW_CHOICES",
+    "CHANGE_REVIEW_CHOICE_LABELS",
     "AccessReviewDecisionRequestV1",
     "AccessReviewDecisionResultV1",
     "AccessReviewOutcome",
     "CLOSED_TEXT",
     "DECIDED_WORDS",
     "NOT_LINKED_TEXT",
+    "REFUSED_STATUS",
+    "TASK_MOVED_STATUS",
     "WEB_CHANGE_CHOICE_LABELS",
     "WEB_PROPOSAL_CHOICE_LABELS",
     "WEB_REVIEW_CHOICE_LABELS",
     "decode_review_control",
     "encode_review_control",
+    "refused_when_applied_chat_text",
     "review_choice_label",
 ]

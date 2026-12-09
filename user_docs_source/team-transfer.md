@@ -1,9 +1,11 @@
-# Moving a team to a new version
+# Moving a team to a fresh instance
 
-Export the old instance's setup, then import it into a fresh instance of the
-new version. The simplest way needs no host commands: an owner types
-`/upgrade` in a chat and the launcher writes the export
-([Export from chat with /upgrade](#export-from-chat-with-upgrade)); then
+To move a team to another machine, or across a jump the in-place upgrade does
+not cover, export the old instance's setup and import it into a fresh instance
+of the new version. To upgrade the instance you have, install the new version
+over it instead ([Upgrading](upgrading.md)). The simplest way needs no host
+commands: an owner types `/upgrade` in a chat and the launcher writes the
+export ([Export from chat with /upgrade](#export-from-chat-with-upgrade)); then
 onboarding's **Import a team export** choice opens it in the new data folder,
 you choose what to bring, and the team starts
 ([Import during onboarding](#import-during-onboarding)). Host commands do the
@@ -13,11 +15,7 @@ same and can also bring more records from the same backup later
 ## What moves
 
 - **Settings** you changed in `instance_config.yaml`, editable individually in
-  YAML. Unchanged settings use the new release's defaults. On `0.9.x`, the two
-  timed-wait limits (`agent.max_wait_minutes_without_approval` and
-  `agent.max_wait_minutes_with_approval`) do not move with the team and must be
-  set again in the new `instance_config.yaml` after the move; the export output
-  lists them when either was changed from its default.
+  YAML. Unchanged settings use the new release's defaults.
 - **Control files**: `SOUL.md`, chosen model overrides, the roster, templates,
   agent definitions, specialist bundles, and Objective profiles.
 - **Skills and tools**: reviewed skills, added web API and CLI tools with their
@@ -36,7 +34,9 @@ same and can also bring more records from the same backup later
   After the move, a person's next message continues in the session that was
   current in the old instance, even when an older session of the same chat
   moves too.
-- **Pinned memories**, selected and editable one fact at a time.
+- **Pinned memories**, selected and editable one fact at a time (derived
+  summaries of long facts are not exported and are regenerated on the new
+  instance).
 - **Knowledge pages**: the team's pages and each imported person's own pages,
   with every revision, notes, links, the names of merged pages and pending
   contributions. Pages of people who are not imported stay behind. Selected
@@ -46,7 +46,10 @@ same and can also bring more records from the same backup later
   page's current text; validation refuses links removed by destination edits.
 - **Credentials**: operator secrets from `team.env`, model keys, stored
   sign-ins, catalog entries, and password-manager sessions. The page shows
-  names and owners, never secret values.
+  names and owners, never secret values. NATS operator and account signing
+  keys belong to the installation and never move with a team export; configure
+  an external NATS server on the destination instance separately
+  ([An external NATS server](#an-external-nats-server)).
 
 Agent-type grants and blocks keep their `<team>/<type>` IDs. Import checks the
 type against this release's agents and the specialist definitions selected for
@@ -64,9 +67,9 @@ An owner exports the whole team from a chat:
 
 1. **Type `/upgrade`** in a private chat with the assistant: Web Chat, or a
    direct message in Telegram, Discord, Signal, iMessage (Photon) or WhatsApp.
-   The reply holds a link to a private page, and anyone who sees the link can
-   open the page, so `/upgrade` in a group chat is refused and asks you to
-   send it in a direct message. Only owners can export the team;
+   In Web Chat the private page appears inside the chat; other chats get a
+   link to it. Anyone who sees the link can open the page, so `/upgrade` in a
+   group chat is refused and asks you to send it in a direct message. Only owners can export the team;
    administrators who are not owners are refused.
 2. **Open the page and choose a passphrase.** Type it twice, at least 12
    characters and at most 1,024. It goes to the secure broker, is never sent to the agent and is
@@ -76,7 +79,10 @@ An owner exports the whole team from a chat:
    `exports/` folder, for example
    `~/.universal-agents/data/exports/alpha-20261014-101500Z.uatransfer`. This
    usually takes under a minute. The page and the chat then show the file's
-   name and size, what it holds and the next steps.
+   name and size, what it holds and the next steps. When the team uses an
+   external NATS server, they also show the `NATS:` line under **Before you
+   start the new instance**: what to set on the new instance before it starts
+   ([An external NATS server](#an-external-nats-server)).
 4. **Stop this instance, then import.** Its chat bot tokens and model sign-ins
    move with the file, and two running instances must not use them at once.
    Continue with [Import during onboarding](#import-during-onboarding).
@@ -116,7 +122,7 @@ still finish, so check `exports/`.
    ([Export from chat with /upgrade](#export-from-chat-with-upgrade)) or run
    `team export` on the old instance as shown in
    [Export and review](#export-and-review), then stop the old instance.
-2. **Start the new version with an empty data folder.** Onboarding opens, as for
+2. **Start the new instance with a blank data folder.** Onboarding opens, as for
    a new team. Import works only on a fresh data folder and, for PostgreSQL, an
    empty database named by `POSTGRES_DSN` in the container's environment.
 3. **Copy the export into the new data folder's `import/` folder**, for example
@@ -125,15 +131,25 @@ still finish, so check `exports/`.
 4. **On Let's Begin, choose Import a team export.** Choose the file, type its
    passphrase and select **Open export**. A wrong passphrase is refused; try
    again.
-5. **Choose what to import.** Records are grouped by kind and shown by name:
+5. **If the page asks for a new team id, choose one.** This happens only when
+   the team's id does not fit this version (see
+   [A team id this version cannot carry](#a-team-id-this-version-cannot-carry)).
+   The page says why, and the **New team id** field starts with the old id cut
+   to fit; change it if you like and select **Continue**. An id the page
+   refuses is shown under the field with the reason. To choose another id
+   later, open the export again: the field then starts with the id you chose,
+   keeping it keeps your selections and edits, and another id starts the
+   review again with everything selected. A page you opened the export on
+   before then saves nothing more; continue on the newest page.
+6. **Choose what to import.** Records are grouped by kind and shown by name:
    people, schedules, memories, knowledge pages and so on. Everything starts
    selected; unselect what you don't want. Settings, memories and schedules can
    be edited as in the host-command review below. Open each selected schedule,
    check it, and confirm it.
-6. **Choose where secrets come from.** It starts with the old instance's choice.
+7. **Choose where secrets come from.** It starts with the old instance's choice.
    Turn on **Secrets come from the environment** when every secret reaches the
    container as an environment variable or Docker secret, as in Docker Swarm.
-7. **Validate, then select Import and start the team.** Onboarding writes the
+8. **Validate, then select Import and start the team.** Onboarding writes the
    instance and the container starts the team. The page opens Web Chat when it
    is ready.
 
@@ -253,7 +269,18 @@ old instance, the session is imported and marked for attention, and people's
 next messages still go to the session they use now.
 Distinct credential and field names keep separate secret values, including
 names that differ only in punctuation. Importing a catalog credential does
-not overwrite a secret used by another existing catalog entry.
+not overwrite a secret used by another existing catalog entry. Temporary
+credentials carry their expiry timestamp across the transfer, and the broker
+applies the remaining time as the Sealbox TTL on import. Entries already
+expired at export are recorded by key only (no secret values) and appear in the
+import result as `expired before import`; entries that expire between export
+and import are skipped the same way. If an active destination account link
+names a credential that expired before import, the broker revokes that link and
+sends the same Inbox notice with `/link` as the broker janitor (and marks the
+record retryable if revoking that link fails). If replacing an expired
+destination catalog entry cannot immediately delete its replaced Sealbox
+record, the import reports a retryable outcome and queues the record for
+automatic cleanup on the next import retry or maintenance janitor run.
 If storing a catalog credential fails, retry the same backup. The broker reuses
 that record's stored secret items and saves its complete catalog entry together,
 so a partial attempt does not block the retry or create duplicate secret items.
@@ -274,6 +301,90 @@ marker that blocks every runtime entry point. For a failed first import, use a
 fresh root and empty databases. For a failed later batch, restore the pre-batch
 root and database backups before retrying. Removing the marker does not repair
 partially written records.
+
+## A team id this version cannot carry
+
+This version carries the team id in every message address, so a team id may
+have at most 24 characters: letters, digits, `-` and `_`, starting with a
+letter or digit. Older versions made the team id from the assistant's name with
+no limit, so an older team's id may not fit. Such a team moves to a fresh
+instance under a new team id; an instance cannot change its own id.
+
+- **In onboarding's Import**, the page asks for the new id when you open the
+  export (step 5 of [Import during onboarding](#import-during-onboarding)).
+- **On the command line**, `team review` and `team import --dry-run` refuse
+  such an export and name the option: add `--new-team-id <id>`. The review
+  folder records the id, so `team import --review <folder>` uses it without
+  the option, and a different `--new-team-id` is refused. Later batches and
+  `team import-credentials` take the id from the first import's receipt.
+
+The new id is checked as onboarding checks a typed team id, before anything is
+written, and it may not be an id another team already uses in the team's
+knowledge. The team is imported under it: its settings, people, access, account
+links, knowledge, objectives, memory, schedules, MCP servers, procedures and
+stored sign-ins all belong to the new id. The review page names both ids,
+and the command line's summary says "Team X was imported as Y". The export
+file stays as it is. Some things are
+kept as they were:
+
+- Text you wrote, such as a schedule's instructions, `SOUL.md` or a grant's
+  reason, is kept as written, even where it mentions the old id. A setting
+  whose value mentions the old id, other than the message prefix and the
+  gateway's reply queue (which follow the new id), is imported as it is and
+  listed for you to check.
+- Schedules carry their vouched-owner mark (`owner_vouched`) without any old
+  signing keys; team services on the new instance issues fresh scheduler-signed
+  permits after import.
+- Agent types, agent ids, person ids, grant ids and your schedules' ids keep
+  theirs. Ids the team builds from its own id follow the new one: the
+  built-in maintenance schedule's id and name, and a hosted MCP server's id
+  and address. An agent type over 24 characters is still refused; rename it
+  on the old instance and export again.
+- An external operator-mode NATS server uses team-agnostic account signing keys
+  and wildcard partition mappings; the destination installation authority mints
+  per-process JWTs for the new team id automatically
+  ([An external NATS server](#an-external-nats-server)).
+
+## An external NATS server
+
+The team's processes send their messages through NATS in operator mode, where
+every process authenticates with its own short-lived user JWT issued by the
+installation authority (shared `NATS_USER` and `NATS_PASSWORD` login was
+removed in 0.10). Usually the container or native bundle runs its own bundled
+NATS server and manages its own operator keys under `trust/authority/`, so the
+new instance needs nothing from the old one.
+
+Because NATS operator and account signing keys belong to the installation
+rather than a team export, team transfer never exports or imports NATS login
+credentials. These installation settings do not move:
+
+- `TEAM_LOCAL_NATS_ENABLED=false`, which stops the image from starting its own
+  NATS server.
+- `NATS_URL` or `NATS_SERVERS` when `team.env` or the container's environment
+  sets them (an address saved in `instance_config.yaml` moves with the
+  settings).
+- The installation's `trust/authority/` NKeys (including
+  `nats-account-signing.json` for an external operator-mode server).
+- `transport.nats.credential_lifetime_seconds` (the installation's NATS user
+  credential lifetime, 900 seconds by default), which stays tied to each
+  installation's broker deployment alongside `transport.queues.partitions`.
+
+When the old instance used an external NATS server, prepare the new instance
+before starting it:
+
+1. Set `TEAM_LOCAL_NATS_ENABLED=false` in its `team.env` or container
+   environment. Without it, the new instance starts its own bundled NATS
+   server.
+2. Set `NATS_URL` or `NATS_SERVERS` in the new `team.env` or container
+   environment to point at the external NATS server.
+3. Run `python -m assistant_cli nats external-account-setup --config <path> --account-public-key <A...>`
+   on the new instance and register the printed account signing key and
+   partition mappings in your external NATS operator
+   ([Message host trust](docker.md#message-host-trust)).
+
+Make sure neither `team.env` nor the container environment contains removed
+`NATS_USER` or `NATS_PASSWORD` (or `*_FILE`) variables, which 0.10 refuses at
+startup.
 
 ## CLI and Docker
 
@@ -300,6 +411,11 @@ docker exec -it <old-container> python -m assistant_cli team export \
 docker exec -it <new-container> python -m assistant_cli team import-credentials \
   --in /data/team.uatransfer --config /data/instance_config.yaml --review /review
 ```
+
+Run the export inside the old container, as shown. Its `team.env` may point
+`*_FILE` variables at secret files that exist only inside the container (for
+example under `/run/secrets`), and an export run on the host stops with an
+error naming the file it cannot read.
 
 For browser review on Linux, use a disposable container with host networking.
 Mount the destination and review folders at the **same absolute paths** used by

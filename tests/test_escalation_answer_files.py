@@ -34,7 +34,7 @@ and on the run's: the specialist and the run both get it.
 The other tests cover the refusals: an escalation whose request, or whose
 run's escalation, works for someone else, a run's escalation held by an
 agent that is not the team lead, a result that is not for an escalation,
-records outside the upload folders, and which results carry files at all.
+records outside the upload folder, and which results carry files at all.
 
 A worker's own question (a ``TaskQuery`` to the lead) never reaches the
 person: the lead's turn on it must answer it (``_validate_task_turn_llm_output``),
@@ -53,7 +53,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from custom_agents import task_message_runtime
+from custom_agents import task_message_runtime, task_steering_runtime
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
     QUESTION_ANSWER_MESSAGE_TYPE,
@@ -71,18 +71,18 @@ from custom_agents.structured_llm_messages import (
     TaskQueryAction,
     TaskResponseAction,
 )
-from custom_agents.task_context_runtime import sign_system_context
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_v1 import INTERNAL_IMPROVEMENT_AGENT_TYPE
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
-from custom_messages.transport_codec import decode_envelope, encode_envelope
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
-from tests.broker_access_support import forget_task_context_keys, use_gateway_key, use_scheduler_key
+from tests.broker_access_support import forget_task_context_keys
+from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_question_answer_files import (
@@ -106,8 +106,11 @@ MAINTENANCE_CONVERSATION = "conv_maintenance"
 
 @pytest.fixture(autouse=True)
 def _keys(monkeypatch: pytest.MonkeyPatch):
-    # The gateway signs with the test gateway key; agents trust it.
-    use_gateway_key(monkeypatch)
+    # The gateway signs with the test protocol 1 gateway certificate; agents trust it.
+    from tests.broker_access_support import use_broker_authority_verifier
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
@@ -116,6 +119,7 @@ def _keys(monkeypatch: pytest.MonkeyPatch):
 def _no_background_work(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the model turns itself.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture
@@ -150,6 +154,9 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
     agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
+    from tests.conversation_attachment_support import _TestUploadDirBlobStore
+
+    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
     return agent
 
@@ -158,7 +165,10 @@ def _sent(agent: Any) -> list[tuple[str, MessageEnvelope]]:
     """Every envelope the agent published, as NATS delivers it, with its routing key."""
 
     return [
-        (call.kwargs["routing_key"], decode_envelope(encode_envelope(call.kwargs["message"])))
+        (
+            call.kwargs["routing_key"],
+            MessageEnvelope.model_validate_json(call.kwargs["message"].model_dump_json()),
+        )
         for call in agent.team_comms.send_message.await_args_list
     ]
 
@@ -215,19 +225,92 @@ class _Team:
 
     connected = True
 
-    def __init__(self, lead: Any, worker: Any) -> None:
+    def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
         self.lead = lead
         self.worker = worker
+        self.lead_p1 = lead_p1
         self.gateway: Any = None
+        self.p1: Any = None
         self.request: MessageEnvelope | None = None
         self.question: MessageEnvelope | None = None
         self.answer: MessageEnvelope | None = None
         self.work_id = ""
         self.later: list[MessageEnvelope] = []
 
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind not in ("task.request", "task.answer"):
+            return
+        assert self.gateway is not None
+        body = captured.body
+        token = (
+            AuthorityTokenRecord.model_validate(captured.authority)
+            if captured.authority is not None
+            else None
+        )
+        if self.p1 is not None:
+            self.lead._protocol1_blob_store = self.p1.blob_store
+            self.worker._protocol1_blob_store = self.p1.blob_store
+        if captured.kind == "task.request":
+            work = body.get("work") or {}
+            task_id = str(body["task_id"])
+            req_record = self.gateway.state_store.get_request_by_task_id(task_id)
+            corr_id = req_record.correlation_id if req_record is not None else None
+            content: Any = Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=self.lead.id, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=work.get("conversation_id"),
+                    followup_to_task_id=work.get("follows_task_id"),
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_ref=work.get("delivery_ref"),
+                        delivery_mode=work.get("delivery_mode") or "interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        else:
+            question_id = str(body["question_id"])
+            task_id = str(body["task_id"])
+            pending = self.gateway.state_store.get_pending_query(question_id)
+            corr_id = pending.correlation_id if pending is not None else None
+            conv_id = pending.conversation_id if pending is not None else None
+            content = TaskQuery(
+                task_query_id=question_id,
+                parent_task_id=task_id,
+                query_type=MessageMetaType.RESPONSE,
+                message=str(body.get("text") or body.get("decision") or ""),
+                attachments=decode_protocol1_attachments(body.get("attachments")),
+                selected_choice_ids=list(body.get("selected_choice_ids") or ()),
+            )
+            envelope = MessageEnvelope(
+                msg_content=content,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path=self.lead.id, agent_signature=""),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    is_response_requested=True,
+                    gateway_context=GatewayContext(
+                        delivery_ref="dr_" + "A" * 43,
+                        delivery_mode="interactive",
+                        task_context=token,
+                    ),
+                ),
+            )
+        await self.publish_durable(envelope, routing_key=self.lead.id)
+
     async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
         del routing_key
-        envelope = decode_envelope(encode_envelope(envelope))
+        envelope = MessageEnvelope.model_validate_json(envelope.model_dump_json())
         content = envelope.msg_content
         if isinstance(content, TaskQuery):
             self.answer = envelope
@@ -258,7 +341,26 @@ class _Team:
                 )
             ],
         )
-        delegated = _last_sent(lead, Task)
+        assert self.lead_p1 is not None
+        req_frames = [
+            f for f in self.lead_p1.js.published if f.kind == "task.request" and not f.is_team_copy
+        ]
+        assert req_frames
+        req_frame = req_frames[-1]
+        delegated_task_id = str(req_frame.body["task_id"])
+        delegated_info = lead.task_manager.get_task_info(delegated_task_id)
+        assert delegated_info is not None
+        delegated = MessageEnvelope(
+            msg_content=Task(
+                task_id=delegated_task_id,
+                parent_task_id=(req_frame.body.get("work") or {}).get("parent_task_id"),
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=str(req_frame.body.get("instructions") or ""),
+                attachments=decode_protocol1_attachments(req_frame.body.get("attachments")),
+            ),
+            msg_header=delegated_info.header.model_copy(deep=True),
+            msg_meta=delegated_info.meta.model_copy(deep=True),
+        )
         self.work_id = delegated.msg_content.task_id
         await task_message_runtime._handle_task_request(worker, delegated.msg_content, delegated.msg_header, delegated.msg_meta)
         await _deliver_claims(worker, lead)
@@ -266,28 +368,63 @@ class _Team:
         escalation = _last_sent(worker, Task)
         await task_message_runtime._handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
         await _deliver_claims(lead, worker)
+        for frame in self.lead_p1.js.published:
+            if frame.kind == "task.claimed" and not frame.is_team_copy:
+                await handle_delegated_task_claimed(
+                    worker,
+                    claim=DelegatedTaskClaimedV1(
+                        claim_id=str(frame.message_id),
+                        team_id=TEAM,
+                        task_id=str(frame.body["task_id"]),
+                        parent_task_id=escalation.msg_content.parent_task_id,
+                        worker_agent_id=lead.id,
+                        claimed_at_utc=NOW,
+                    ),
+                    msg_header=MessageHeader(from_agent_id=lead.id, to_routing_path=worker.id),
+                    msg_meta=MessageMeta(),
+                )
         await _turn(
             lead,
             escalation.msg_content.task_id,
             [TaskQueryAction(task_query=TaskQuery(query_type=MessageMetaType.REQUEST, message=QUESTION))],
         )
-        self.question = _last_sent(lead, TaskQuery)
-
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        # The gateway checks that a question's task is still known.
-        request = envelope.msg_content
-        if not isinstance(request, TaskStatus) or self.gateway is None:
-            return
-        known = self.lead.task_manager.get_task_info(request.task_id) is not None
-        await self.gateway._manager_client.get_control_channel(envelope.msg_meta.msg_correlation_id).put(
-            MessageEnvelope(
-                msg_content=request.model_copy(
-                    update={"status_type": MessageMetaType.RESPONSE, "is_known_task": known, "responder_agent_id": self.lead.id}
-                ),
-                msg_header=MessageHeader(from_agent_id=self.lead.id),
-                msg_meta=envelope.msg_meta,
-            )
+        assert self.lead_p1 is not None
+        question_frame = self.lead_p1.js.task_questions()[-1]
+        qbody = question_frame.body
+        self.question = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id=str(qbody["question_id"]),
+                parent_task_id=str(qbody["task_id"]),
+                query_type=MessageMetaType.REQUEST,
+                message=str(qbody["text"]),
+            ),
+            msg_header=MessageHeader(from_agent_id=lead.id, agent_signature=""),
+            msg_meta=envelope.msg_meta.model_copy(
+                update={
+                    "requester_type": RequesterType.USER_REQUESTER,
+                    "is_response_requested": False,
+                    "gateway_context": GatewayContext(
+                        delivery_ref=qbody.get("delivery_ref") or envelope.msg_meta.gateway_context.delivery_ref,
+                        delivery_mode="interactive",
+                    ),
+                }
+            ),
         )
+
+    async def command(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        person_ref: str,
+        request_id: str,
+    ) -> dict[str, Any]:
+        del person_ref, request_id
+        # The gateway checks that a question's task is still known via svc.team.tasks.probe.
+        if kind == "tasks.probe":
+            known = self.lead.task_manager.get_task_info(str(body.get("task_id") or "")) is not None
+            return {"outcome": "ok", "known": known, "active": known}
+        raise AssertionError(f"Unexpected team service command {kind!r} in _Team")
 
     async def reply(self, envelope: MessageEnvelope, content: Any) -> None:
         await self.gateway._manager_client.handle_response(
@@ -304,15 +441,17 @@ class _Team:
 class _LeadTurns:
     """The lead's model after the answer: records the escalation's prompt, then sends the worker its result."""
 
-    def __init__(self, lead: Any, worker: Any) -> None:
+    def __init__(self, lead: Any, worker: Any, *, lead_p1: Any = None) -> None:
         self.lead = lead
         self.worker = worker
+        self.lead_p1 = lead_p1
         self.prompts: list[Any] = []
         self.result: MessageEnvelope | None = None
 
     async def __call__(self, *, msg_content: Any, msg_header: MessageHeader, msg_meta: MessageMeta) -> Any:
         use_agent(self.lead, msg_content.task_id)
         self.prompts.append(_prompt(self.lead, msg_content, msg_header, msg_meta))
+        p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         sent_before = len(_sent(self.lead))
         result = await self.lead._execute_turn_decision_outbox(
             decision=StructuredAgentTurnDecision(
@@ -326,8 +465,40 @@ class _LeadTurns:
             incoming_header=msg_header,
             incoming_meta=msg_meta,
         )
-        [(route, self.result)] = [item for item in _sent(self.lead)[sent_before:] if isinstance(item[1].msg_content, Task)]
-        assert route == self.worker.id
+        if self.lead_p1 is not None:
+            res_frames = [
+                f
+                for f in self.lead_p1.js.published[p1_before:]
+                if f.kind == "task.result" and not f.is_team_copy
+            ]
+            assert len(res_frames) == 1
+            res_frame = res_frames[0]
+            assert res_frame.frame["audience"]["id"] == self.worker.id
+            outcome = res_frame.body.get("outcome") or {}
+            answer_obj = outcome.get("answer") or {}
+            self.result = MessageEnvelope(
+                msg_content=Task(
+                    task_id=str(res_frame.body["task_id"]),
+                    parent_task_id=msg_content.parent_task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=str(answer_obj.get("text") or ""),
+                    attachments=decode_protocol1_attachments(outcome.get("artifacts")),
+                ),
+                msg_header=MessageHeader(
+                    from_agent_id=self.lead.id,
+                    to_routing_path=self.worker.id,
+                    agent_signature="",
+                ),
+                msg_meta=msg_meta.model_copy(
+                    update={
+                        "requester_type": RequesterType.AGENT_REQUESTER,
+                        "is_response_requested": False,
+                    }
+                ),
+            )
+        else:
+            [(route, self.result)] = [item for item in _sent(self.lead)[sent_before:] if isinstance(item[1].msg_content, Task)]
+            assert route == self.worker.id
         await task_message_runtime._handle_task_response(
             self.worker, self.result.msg_content, self.result.msg_header, self.result.msg_meta
         )
@@ -369,78 +540,9 @@ async def _until(condition: Any) -> None:
 # --- An escalation from work the lead never held ------------------------------------------------
 
 
-async def _admit_worker_job_run(
-    lead: Any,
-    worker: Any,
-    *,
-    tmp_path: Path,
-    task_id: str,
-    text: str,
-) -> None:
-    """Admit a worker-claimed scheduled job run signed by the scheduler and recorded in worker_records."""
-
-    from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.task_context_runtime import scheduler_signer
-    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
-    from storage.config import resolve_storage_settings
-    from storage.schedule_occurrences import ensure_occurrence_schema
-
-    store = getattr(lead, "_schedule_store", None)
-    if store is None:
-        store = ScheduleStore(
-            storage_settings=resolve_storage_settings(
-                {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}}
-            )
-        )
-        with store.worker_records._connect() as conn:
-            ensure_occurrence_schema(conn)
-            conn.commit()
-        object.__setattr__(lead, "_schedule_store", store)
-    object.__setattr__(worker, "_schedule_store", store)
-    occ = ScheduleOccurrenceV1(
-        occurrence_id=f"occ_{task_id}",
-        schedule_id="sched_dinners",
-        due_at="2026-10-01T00:00:00+00:00",
-        task_id=task_id,
-        team_id=TEAM,
-        owner_canonical_user_id=ANN,
-        named_agent_type=WORKER_TYPE,
-        execution_digest="digest_dinners",
-        agent_id=worker.id,
-        claim_token=f"claim_{task_id}",
-    )
-    with store.worker_records._connect() as conn:
-        conn.execute(
-            "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
-            "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
-            (occ.occurrence_id, occ.schedule_id, occ.task_id, occ.team_id, occ.owner_canonical_user_id, occ.agent_id, occ.model_dump_json()),
-        )
-        conn.commit()
-    sched_ctx = scheduler_signer().issue(
-        team_id=TEAM,
-        person_id=ANN,
-        person_roles=("member",),
-        schedule_id="sched_dinners",
-        root_task_id=task_id,
-        conversation_id=CONVERSATION,
-    )
-    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=text)
-    meta = MessageMeta(
-        conversation_id=CONVERSATION,
-        msg_correlation_id=f"corr_{task_id}",
-        requester_type=RequesterType.TIMER_REQUESTER,
-        gateway_context=GatewayContext(
-            canonical_user_id=ANN, scheduled_job_id="sched_dinners", task_context=sched_ctx
-        ),
-    )
-    await task_message_runtime._handle_task_request(
-        worker, task, MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler"), meta
-    )
-
-
 @pytest.mark.asyncio
 async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalation_and_on_the_runs_turn(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A worker's own top-level task escalates, so the lead holds no task the escalation runs for.
 
@@ -454,12 +556,11 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     covers the gateway's side.
     """
 
-    use_scheduler_key(monkeypatch)
     lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
     lead_turns, worker_turns = _LeadTurns(lead, worker), _WorkerTurns(worker)
     object.__setattr__(lead, "process_llm_interaction", lead_turns)
     object.__setattr__(worker, "process_llm_interaction", worker_turns)
-    await _admit_worker_job_run(lead, worker, tmp_path=tmp_path, task_id="task_run", text="Plan this week's dinners.")
+    await _admit(worker, task_id="task_run", text="Plan this week's dinners.", attachments=[])
     await _turn(worker, "task_run", [_escalate()])
     escalation = _last_sent(worker, Task)
     escalation_id = escalation.msg_content.task_id
@@ -682,20 +783,25 @@ async def test_a_worker_keeps_files_only_from_its_escalations_results_and_only_f
     assert (entry.details["message_id"], entry.details["message_type"]) == ("task_escalation", ESCALATION_RESULT_MESSAGE_TYPE)
     [refused] = _messages(caplog, "result_file_refused")
     assert f"reason=not_an_escalation attachment_id={other.attachment_id} task_id=task_work subtask_id=task_helper" in refused
-    [outside] = _messages(caplog, "attachment_outside_upload_folders")
+    [outside] = _messages(caplog, "attachment_missing_blob_ref")
     assert "task_id=task_work" in outside
 
 
 async def _admit_maintenance_run(worker: Any, task_id: str) -> None:
     """Admit a maintenance run as the scheduler signs one: system work for no person, in its own conversation."""
 
+    from tests.broker_access_support import signed_scheduler_token
+
     meta = MessageMeta(
         conversation_id=MAINTENANCE_CONVERSATION,
         msg_correlation_id=f"corr_{task_id}",
         requester_type=RequesterType.AGENT_REQUESTER,
-        gateway_context=GatewayContext(),
+        gateway_context=GatewayContext(
+            task_context=signed_scheduler_token(
+                None, team_id=TEAM, root_task_id=task_id, schedule_id="sched_maintenance"
+            )
+        ),
     )
-    sign_system_context(meta, team_id=TEAM, schedule_id="sched_maintenance", root_task_id=task_id)
     task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Weekly maintenance check.")
     await task_message_runtime._handle_task_request(
         worker, task, MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler_response"), meta
@@ -719,10 +825,8 @@ async def test_a_maintenance_run_keeps_none_of_the_files_its_escalations_answer_
     test above).
     """
 
-    use_scheduler_key(monkeypatch)
     worker = _worker(tmp_path, layout)
     object.__setattr__(worker, "access_role", "system")  # a built-in system agent runs maintenance
-    object.__setattr__(worker, "named_agent_type", INTERNAL_IMPROVEMENT_AGENT_TYPE)
     await _admit_maintenance_run(worker, "task_maintenance_1")
     assert worker.task_manager.get_task_info("task_maintenance_1").owner_person_id is None
     await _turn(worker, "task_maintenance_1", [_escalate()])
@@ -761,3 +865,253 @@ async def test_a_maintenance_run_keeps_none_of_the_files_its_escalations_answer_
         opened = inspect_user_attachment._tool_func(attachment_id=private.attachment_id, copy_to_workspace=copy)
         assert opened["status"] == "error" and '"result": "unknown_attachment_id"' in opened["content"][0]["text"]
     assert not (layout.workspaces_dir / "agents" / "uploads").exists()
+
+
+@pytest.mark.asyncio
+async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_attachments(
+    tmp_path: Path,
+) -> None:
+    """F15 (GEN-2/DI-4): Protocol 1 task.answer with attachments for a blocking worker escalation
+    attaches UserTaskAttachment items onto Task.attachments without raising ValidationError."""
+
+    import json
+    import logging
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from custom_agents.protocol1_work import (
+        DecodedProtocol1TaskAnswer,
+        build_agent_protocol1_work_bridge,
+        decode_task_answer_envelope,
+    )
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.contracts.routing_v1 import ManagerEscalationContext
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_messages.wire.frame import Receiver, verify_frame
+    from custom_messages.wire.kinds import PROTOCOL
+    from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
+    from custom_transport.protocol1 import host_keys
+    from custom_transport.protocol1.blobs import sha256_unpadded
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.identity import HostIdentity
+    from installation_authority.service import (
+        CERTIFICATE_LIFETIME,
+        REVOCATIONS_LIFETIME,
+        certificate_key,
+        revocations_key,
+    )
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+    from team_services.sessions import SESSION_LIFETIME, session_key
+
+    now = datetime(2026, 12, 2, 16, 0, 0, tzinfo=timezone.utc)
+    inst_id = "inst-f15"
+    team_id = "team_f15"
+    trust_layout = InstanceLayout(tmp_path / "trust_inst")
+    auth_keys, _ = host_keys.ensure_authority_keys(trust_layout, inst_id)
+    lead_keys, _ = host_keys.ensure_host_keys(trust_layout, "lead-host-1")
+    w_keys, _ = host_keys.ensure_host_keys(trust_layout, "worker-host-1")
+    ts_keys, _ = host_keys.ensure_host_keys(trust_layout, "team-services-1")
+    auth_key = AuthorityKey(inst_id, auth_keys.key_id, auth_keys.private_key.public_key())
+
+    def _cert(k: host_keys.HostKeys, roles: list[str]) -> dict[str, Any]:
+        return sign_state(
+            {
+                "record": "certificate",
+                "protocol": PROTOCOL,
+                "key": certificate_key(inst_id, k.runtime, 1),
+                "writer": {"type": "authority", "installation": inst_id, "key_id": auth_keys.key_id},
+                "sequence": 1,
+                "issued_at": format_timestamp(now),
+                "body": {
+                    "certificate_id": f"cert.{k.runtime}.1",
+                    "installation": inst_id,
+                    "runtime": k.runtime,
+                    "teams": [team_id],
+                    "roles": roles,
+                    "membership_epoch": 1,
+                    "revocation_epoch": 1,
+                    "application_key": {"key_id": k.key_id, "public_key": k.public_key_text},
+                    "nats_public_key": k.nats_public_key,
+                    "agent_types": ["Researcher"],
+                    "session_limit": 4,
+                    "connection_class": "connected",
+                    "protocol": PROTOCOL,
+                    "deployment": "local",
+                    "profile_sha256": sha256_unpadded(k.runtime.encode("utf-8")),
+                    "software": {"name": "universal-agents", "version": "0.10.0"},
+                    "issued_at": format_timestamp(now),
+                    "expires_at": format_timestamp(now + CERTIFICATE_LIFETIME),
+                },
+            },
+            auth_keys.private_key,
+        )
+
+    def _sess(sid: str, aid: str, role: str, runtime: str) -> dict[str, Any]:
+        return sign_state(
+            {
+                "record": "agent_session",
+                "protocol": PROTOCOL,
+                "key": session_key(inst_id, team_id, sid),
+                "writer": {
+                    "type": "host",
+                    "installation": inst_id,
+                    "runtime": "team-services-1",
+                    "membership_epoch": 1,
+                    "key_id": ts_keys.key_id,
+                },
+                "sequence": 1,
+                "issued_at": format_timestamp(now),
+                "body": {
+                    "session": sid,
+                    "installation": inst_id,
+                    "team": team_id,
+                    "agent": aid,
+                    "agent_type": "Researcher",
+                    "agent_role": role,
+                    "runtime": runtime,
+                    "placement_revision": 1,
+                    "started_at": format_timestamp(now),
+                    "ends_at": format_timestamp(now + SESSION_LIFETIME),
+                },
+            },
+            ts_keys.application_key,
+        )
+
+    rev = sign_state(
+        {
+            "record": "revocations",
+            "protocol": PROTOCOL,
+            "key": revocations_key(inst_id),
+            "writer": {"type": "authority", "installation": inst_id, "key_id": auth_keys.key_id},
+            "sequence": 1,
+            "issued_at": format_timestamp(now),
+            "body": {
+                "installation": inst_id,
+                "revocation_epoch": 1,
+                "entries": [],
+                "expires_at": format_timestamp(now + REVOCATIONS_LIFETIME),
+            },
+        },
+        auth_keys.private_key,
+    )
+    trust_store = TrustStore(inst_id, [auth_key], partition_count=8)
+    for doc in (
+        _cert(lead_keys, ["lead_host"]),
+        _cert(w_keys, ["worker_host"]),
+        _cert(ts_keys, ["team_services"]),
+        rev,
+        _sess("s-lead", "lead_1", "lead", "lead-host-1"),
+        _sess("s-w1", "worker_1", "worker", "worker-host-1"),
+    ):
+        trust_store.add(json.dumps(doc).encode("utf-8"), now=now)
+    lead_id = HostIdentity(lead_keys, trust_store.host_certificate(inst_id, "lead-host-1", 1), sessions={"lead_1": "s-lead"})
+    w_id = HostIdentity(w_keys, trust_store.host_certificate(inst_id, "worker-host-1", 1), sessions={"worker_1": "s-w1"})
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f15.db")))
+    tm = TaskManager(db_path=str(tmp_path / "f15.db"), storage_settings=storage)
+    tm.set_owner_identity("worker_1", "Worker 1", team_id, "Researcher")
+    tm.add_task(
+        Task(task_id="work_f15", parent_task_id="root_f15", task_type=MessageMetaType.REQUEST, problem_statement="Check invoice"),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+        MessageMeta(from_agent_name="lead_1"),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+    )
+    tm.add_subtask(
+        "work_f15",
+        Task(task_id="esc_f15_1", parent_task_id="work_f15", task_type=MessageMetaType.REQUEST, problem_statement="Need invoice PDF"),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1", response_routing_key="worker_1"),
+        MessageMeta(
+            from_agent_name="worker_1",
+            is_response_requested=True,
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="esc_f15_1",
+                escalation_type="needs_user_input",
+                source_task_id="work_f15",
+                source_agent_id="worker_1",
+                source_agent_name="Worker 1",
+                original_requester="worker_task",
+            ),
+        ),
+    )
+
+    admitted_envelopes: list[MessageEnvelope] = []
+
+    class _FakeInbox:
+        async def admit_with_replay(self, envelope: MessageEnvelope, *, replay_admission: ReplayAdmission) -> ReplayStatus:
+            _ = replay_admission
+            admitted_envelopes.append(envelope)
+            return ReplayStatus.NEW
+
+    worker_stub = SimpleNamespace(
+        id="worker_1",
+        team_id=team_id,
+        is_team_lead=False,
+        named_agent_type="Researcher",
+        task_manager=tm,
+        deferred_inbox=_FakeInbox(),
+        _logger=logging.getLogger("test.f15"),
+    )
+    host_stub = SimpleNamespace(
+        profile=SimpleNamespace(runtime="worker-host-1"),
+        host=SimpleNamespace(identity=w_id, nc=None),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        agent=worker_stub,
+        host=host_stub,
+        inbox_ready=lambda: None,
+        on_admitted=lambda: None,
+    )
+
+    att_ref = {
+        "attachment_id": "att_invoice_1",
+        "kind": "document",
+        "blob": {
+            "name": "invoice.pdf",
+            "media_type": "application/pdf",
+            "size": 1024,
+            "sha256": "A" * 43,
+        },
+    }
+    signed = sign_durable_frame(
+        identity=lead_id,
+        kind="task.answer",
+        team=team_id,
+        body={
+            "question_id": "esc_f15_1",
+            "task_id": "work_f15",
+            "text": "Here is the invoice PDF from the user.",
+            "attachments": [att_ref],
+        },
+        audience={"installation": inst_id, "team": team_id, "target": "agent", "id": "worker_1"},
+        issued_at=now,
+        agent="lead_1",
+    )
+    verified = verify_frame(
+        signed.frame_bytes,
+        arrived_on=signed.subject,
+        receiver=Receiver(inst_id, team_id, "agent", "worker_1", w_id.runtime, agent_role="worker"),
+        trust=trust_store,
+        now=now,
+        replay=lambda _k: None,
+        headers=signed.headers,
+        stored_at=now,
+    )
+    decoded: DecodedProtocol1TaskAnswer = decode_task_answer_envelope(verified, receiver_agent_id="worker_1")
+    adm = ReplayAdmission.from_verified(f"agent:{team_id}:worker_1", verified, now=now)
+    assert bridge._on_task_answer is not None
+    status = await bridge._on_task_answer(decoded, adm)
+    assert status is ReplayStatus.NEW
+    assert len(admitted_envelopes) == 1
+    admitted_task = admitted_envelopes[0].msg_content
+    assert isinstance(admitted_task, Task)
+    assert admitted_task.task_id == "esc_f15_1"
+    assert admitted_task.parent_task_id == "work_f15"
+    assert admitted_task.answer == "Here is the invoice PDF from the user."
+    assert len(admitted_task.attachments) == 1
+    assert isinstance(admitted_task.attachments[0], UserTaskAttachment)
+    assert admitted_task.attachments[0].attachment_id == "att_invoice_1"
+    assert admitted_task.attachments[0].filename == "invoice.pdf"
+    assert admitted_task.attachments[0].content_type == "application/pdf"

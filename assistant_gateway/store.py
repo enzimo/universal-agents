@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Sequence, cast
+from typing import Callable, Optional, Sequence, cast
 
 from assistant_gateway.domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
+from assistant_gateway.domain.history import GatewayHistoryDeleted, GatewayHistoryScope
 from assistant_gateway.domain.identity import (
     GatewayTeamPersonRecord,
     GatewayUserChannelBindingRecord,
@@ -20,6 +21,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
 )
 from assistant_gateway.domain.request_state import (
     PendingQueryAdded,
@@ -262,6 +264,13 @@ class GatewayStateStore:
             owner_canonical_user_id=owner_canonical_user_id,
         )
 
+    def list_unowned_sessions(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[SessionRecord]:
+        return self._repository.list_unowned_sessions(limit=limit)
+
     def count_sessions(
         self,
         *,
@@ -290,16 +299,18 @@ class GatewayStateStore:
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
+        owner_canonical_user_id: str,
         channel_name: str,
         chat_id: str,
         limit: int,
+        include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]:
         return self._repository.list_web_chat_threads(
             owner_canonical_user_id=owner_canonical_user_id,
             channel_name=channel_name,
             chat_id=chat_id,
             limit=limit,
+            include_last_message=include_last_message,
         )
 
     def search_sessions(
@@ -370,7 +381,6 @@ class GatewayStateStore:
         thread_id: Optional[str] = None,
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: Optional[bool] = None,
     ) -> None:
         self._repository.upsert_session(
             session_key=session_key,
@@ -384,7 +394,6 @@ class GatewayStateStore:
             thread_id=thread_id,
             status=status,
             owner_canonical_user_id=owner_canonical_user_id,
-            parallel_thread=parallel_thread,
         )
 
     def set_session_alias(self, session_key: str, session_alias: Optional[str]) -> None:
@@ -438,6 +447,7 @@ class GatewayStateStore:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         self._repository.record_request(
             correlation_id=correlation_id,
@@ -450,10 +460,36 @@ class GatewayStateStore:
             owner_canonical_user_id=owner_canonical_user_id,
             active_task_id=active_task_id,
             run_state=run_state,
+            original_message_id=original_message_id,
         )
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request(correlation_id)
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        return self._repository.get_request_by_task_id(active_task_id)
+
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        return self._repository.get_request_terminal_result_message_id(
+            active_task_id=active_task_id,
+        )
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]:
+        return self._repository.claim_request_terminal_result(
+            active_task_id=active_task_id,
+            message_id=message_id,
+            answered_at=answered_at,
+        )
 
     def update_request_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)
@@ -573,6 +609,8 @@ class GatewayStateStore:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         return self._repository.add_pending_query(
             session_key=session_key,
@@ -583,6 +621,8 @@ class GatewayStateStore:
             query_text=query_text,
             query_payload_json=query_payload_json,
             owner_canonical_user_id=owner_canonical_user_id,
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]:
@@ -634,6 +674,11 @@ class GatewayStateStore:
         self, conversation_id: str
     ) -> Optional[ScheduledTargetRecord]:
         return self._repository.get_scheduled_target_by_conversation_id(conversation_id)
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]:
+        return self._repository.list_scheduled_targets(limit=limit)
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         return self._repository.remove_scheduled_target(scheduled_job_id)
@@ -923,8 +968,49 @@ class GatewayStateStore:
             canonical_user_id, now_utc=now_utc
         )
 
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        return self._repository.list_person_session_keys(canonical_user_id)
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        return self._repository.record_pending_departure_refs(
+            team_id, person_id, delivery_refs, actor_person_id=actor_person_id
+        )
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        return self._repository.get_pending_departure_refs(team_id, person_id)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        return self._repository.list_pending_departure_refs(team_id)
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]:
+        return self._repository.clear_pending_departure_refs(team_id, person_id, deleted_refs=deleted_refs)
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         return self._repository.forget_person_records(canonical_user_id)
+
+    def delete_history_records(
+        self, scope: GatewayHistoryScope, *, removable_thread: Callable[[SessionRecord], bool]
+    ) -> GatewayHistoryDeleted:
+        return self._repository.delete_history_records(scope, removable_thread=removable_thread)
+
+    def history_cleanup_order_ids(self) -> tuple[str, ...]:
+        return self._repository.history_cleanup_order_ids()
+
+    def forget_history_cleanup_order(self, order_id: str) -> None:
+        self._repository.forget_history_cleanup_order(order_id)
 
     def list_team_members(self, team_id: str) -> list[GatewayUserTeamMembershipRecord]:
         return self._repository.list_team_members(team_id)

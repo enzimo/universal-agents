@@ -11,6 +11,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ExecutionPlanItemStatus, MessageMetaType, ObjectiveCompletionPolicy, ObjectiveCriterionStatus, ObjectiveEventType, ObjectiveHorizon, ObjectiveStatus, PlanStatus
 from storage.config import resolve_storage_settings
 from storage.objective_repository import ObjectiveView
+from storage.sqlite_connection import connect_sqlite
 
 
 def _task_manager(tmp_path: Path, manager_type: type[TaskManager] = TaskManager) -> TaskManager:
@@ -30,6 +31,21 @@ def _task_manager(tmp_path: Path, manager_type: type[TaskManager] = TaskManager)
         named_agent_type="TeamArchitect",
     )
     return manager
+
+
+def _reconciliation_archive(db_path: str) -> list[tuple] | None:
+    """The owner-scope archive's rows, or None when the table does not exist.
+
+    A new database has none until something is archived; one an earlier release
+    created already has the table (scripts/run_tests.sh upgrade).
+    """
+
+    with connect_sqlite(db_path) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='durable_owner_scope_reconciliation_archive'"
+        ).fetchone():
+            return None
+        return conn.execute("SELECT * FROM durable_owner_scope_reconciliation_archive ORDER BY archive_id").fetchall()
 
 
 def _add_root_task(manager: TaskManager, task_id: str = "task_root") -> Task:

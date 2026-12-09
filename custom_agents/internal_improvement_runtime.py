@@ -18,10 +18,10 @@ The clean-ups run only with this schedule. With
 at 0 or less it is never installed, so they never run; the manager says so
 in its log when it starts (``note_trusted_cleanups_at_start``).
 
-A maintenance run is system work (access plan 7c): the scheduler signs it for
-no person (``custom_agents.task_context_runtime.sign_system_context``; without
-the key, the run carries the schedule's permit for no person,
-``custom_agents.schedule_permits.sign_system_run``), and
+A maintenance run is system work (access plan 7c): ``team_services.scheduler``
+issues a standing permit for no person (``custom_agents.schedule_permits.sign_system_run``)
+or signs the claimed run via ``svc.scheduler``
+(``custom_agents.scheduled_run_contexts.sign_system_run_async``), and
 InternalImprovementAgent is a built-in system agent (``access_role: system``),
 so the run may use its role's standard tools on the shared ``team/`` and
 ``agents/`` folders and record its own schedule's run, and reaches nothing of
@@ -45,6 +45,10 @@ import hashlib
 import logging
 from typing import Any, Mapping, Optional
 
+from custom_agents.context_debug_dump import (
+    merge_context_debug_dump_config,
+    prune_context_dumps,
+)
 from custom_agents.conversation_runtime import start_new_conversation
 from custom_agents.output_retention import (
     OutputRetentionResult,
@@ -53,9 +57,21 @@ from custom_agents.output_retention import (
     remove_old_outputs_and_record,
 )
 from custom_agents.scratch_retention import prune_scratch_folders
+from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
-from custom_agents.schedule_permits import sign_system_run
-from default_values import AGENT_DEFAULTS, TOOL_POLICY_DEFAULTS
+from team_transfer.review_cleanup import prune_finished_team_import_reviews
+from custom_agents.scheduled_run_contexts import sign_system_run_async
+from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.execution_retention import build_execution_retention_handlers
+from storage.manager_retention import build_manager_retention_handlers
+from storage.retention_rules import RetentionProcess, RetentionSettingGroup, rules_for_owner
+from storage.retention_runner import (
+    RetentionPassResult,
+    ensure_row_retention_run_record,
+    grace_notice as row_retention_grace_notice,
+    run_retention_pass,
+)
 from custom_messages.contracts.runtime_v1 import (
     INTERNAL_IMPROVEMENT_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,
@@ -70,7 +86,6 @@ from custom_messages.system_schedules import (
     INTERNAL_IMPROVEMENT_SCHEDULE_NAME_PREFIX,
 )
 from id_generation import (
-    INTERNAL_IMPROVEMENT_ID_PREFIX,
     INTERNAL_IMPROVEMENT_LAUNCH_ID_PREFIX,
     INTERNAL_IMPROVEMENT_REVIEW_ID_PREFIX,
     operational_id,
@@ -106,6 +121,19 @@ def internal_improvement_schedule_id(team_id: str) -> str:
 
 def internal_improvement_schedule_name(team_id: str) -> str:
     return f"{INTERNAL_IMPROVEMENT_SCHEDULE_NAME_PREFIX}{team_id or 'NO_TEAM'}"
+
+
+def internal_improvement_task_id(team_id: str) -> str:
+    """The id of the task the team's maintenance schedule launches, stable for the team.
+
+    The team transfer computes it again when an import gives the team a new team id
+    (``team_transfer.schedule_team_ids``), so it must stay the one place that builds it.
+    """
+
+    return operational_id(
+        INTERNAL_IMPROVEMENT_LAUNCH_ID_PREFIX,
+        hashlib.sha256(team_id.encode("utf-8")).hexdigest()[:12],
+    )
 
 
 def is_internal_improvement_schedule_name(schedule_name: Optional[str]) -> bool:
@@ -159,10 +187,7 @@ def build_internal_improvement_schedule(agent: Any) -> Optional[ScheduledMessage
         system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
         install_mode="ensure",
         payload=Task(
-            task_id=operational_id(
-                INTERNAL_IMPROVEMENT_LAUNCH_ID_PREFIX,
-                hashlib.sha256(team_id.encode("utf-8")).hexdigest()[:12],
-            ),
+            task_id=internal_improvement_task_id(team_id),
             task_type=MessageMetaType.REQUEST,
             problem_statement=INTERNAL_IMPROVEMENT_TASK_INSTRUCTION,
         ),
@@ -198,49 +223,153 @@ def build_internal_improvement_schedule(agent: Any) -> Optional[ScheduledMessage
     )
 
 
-async def publish_internal_improvement_schedule_ensure(agent: Any) -> bool:
-    """Ask TeamArchitect to install the singleton schedule without replacement."""
+_ENSURE_SCHEDULE_RETRY_SECONDS = 30.0
 
-    if getattr(agent, "named_agent_type", None) != INTERNAL_IMPROVEMENT_AGENT_TYPE:
+
+def ensure_internal_improvement_schedule_for_manager(
+    agent: Any,
+    *,
+    retry_interval_seconds: float = _ENSURE_SCHEDULE_RETRY_SECONDS,
+) -> bool:
+    """Ensure the team's singleton internal-improvement maintenance schedule exists in the manager's store.
+
+    Called directly during manager bootstrap (in-process) so TeamArchitect owns its
+    maintenance schedule without needing a startup message over NATS. Uses ``add_if_absent``
+    so any operator pause, disable, or custom cadence on an existing schedule is preserved.
+    Distinguishes a database failure (``add_if_absent(...) is None`` or raised exception)
+    from ``False`` (already present): on failure, logs a structured warning and leaves
+    ``agent._internal_improvement_schedule_ensured = False`` so subsequent scheduler passes
+    retry via ``retry_internal_improvement_schedule_ensure_if_pending``.
+    """
+
+    import time
+
+    if (
+        not getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
+    ):
         return False
-    scheduled_message = build_internal_improvement_schedule(agent)
-    if scheduled_message is None:
+    raw = build_internal_improvement_schedule(agent)
+    if raw is None:
+        agent._internal_improvement_schedule_ensured = True
+        return False
+    prepared = prepare_internal_improvement_schedule_for_manager(agent, raw)
+    if prepared is None:
+        agent._internal_improvement_schedule_ensured = True
         return False
 
-    team_id = str(getattr(agent, "team_id", None) or "NO_TEAM")
-    envelope = MessageEnvelope(
-        msg_content=scheduled_message,
-        msg_meta=scheduled_message.payload_meta.model_copy(deep=True),
-        msg_header=MessageHeader(
-            from_agent_id=getattr(agent, "id", None),
-            to_routing_path=team_id,
-            response_routing_key=getattr(agent, "id", None),
-            agent_signature="",
-            idempotency_key=(
-                f"internal_improvement_schedule_ensure:{team_id}:{getattr(agent, 'id', 'unknown')}"
-            ),
-        ),
-    )
-    try:
-        await agent.team_comms.send_message(message=envelope, routing_key=team_id)
-    except Exception:
-        agent._logger.exception(
-            "[%s] Failed to request the manager-owned internal improvement schedule. "
-            "event=internal_improvement_schedule_ensure_publish_failed schedule_id=%s team_id=%s",
-            agent.id,
-            scheduled_message.schedule_id,
-            team_id,
+    store = getattr(agent, "_schedule_store", None)
+    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
+        try:
+            store = agent._ensure_schedule_store()
+        except Exception as exc:
+            agent._internal_improvement_schedule_ensured = False
+            agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+                0.0, float(retry_interval_seconds)
+            )
+            agent._logger.warning(
+                "[%s] Failed to initialize schedule store while ensuring internal improvement schedule %s; will retry. "
+                "event=internal_improvement_schedule_ensure_failed error=%s",
+                getattr(agent, "id", "unknown"),
+                prepared.schedule_id,
+                exc,
+            )
+            return False
+    if store is None:
+        agent._internal_improvement_schedule_ensured = False
+        agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+            0.0, float(retry_interval_seconds)
+        )
+        agent._logger.warning(
+            "[%s] Skipped internal improvement schedule %s installation because no schedule store is attached; will retry. "
+            "event=internal_improvement_schedule_store_missing",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
         )
         return False
 
-    agent._logger.info(
-        "[%s] Requested ensure-only installation of internal improvement schedule %s for team %s. "
-        "event=internal_improvement_schedule_ensure_published",
-        agent.id,
-        scheduled_message.schedule_id,
-        team_id,
+    try:
+        ensured = store.add_if_absent(
+            prepared,
+            claim_team_id=prepared.claim_team_id,
+            claim_named_agent_type=prepared.claim_named_agent_type,
+            claim_agent_id=prepared.claim_agent_id,
+        )
+    except Exception as exc:
+        agent._internal_improvement_schedule_ensured = False
+        agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+            0.0, float(retry_interval_seconds)
+        )
+        agent._logger.warning(
+            "[%s] Failed to install internal improvement schedule %s due to database error; will retry. "
+            "event=internal_improvement_schedule_ensure_failed error=%s",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+            exc,
+        )
+        return False
+
+    if ensured is True:
+        agent._internal_improvement_schedule_ensured = True
+        agent._logger.info(
+            "[%s] Installed internal improvement schedule %s once. Next fire at %s. "
+            "event=internal_improvement_schedule_ensured",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+            prepared.next_fire_at,
+        )
+        wake = getattr(agent, "_scheduler_wake", None)
+        if wake is not None:
+            wake.set()
+        return True
+    if ensured is False:
+        agent._internal_improvement_schedule_ensured = True
+        agent._logger.info(
+            "[%s] Internal improvement schedule %s already exists; preserved persisted state. "
+            "event=internal_improvement_schedule_preserved",
+            getattr(agent, "id", "unknown"),
+            prepared.schedule_id,
+        )
+        return False
+
+    # store.add_if_absent returns None when the underlying database write failed.
+    agent._internal_improvement_schedule_ensured = False
+    agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
+        0.0, float(retry_interval_seconds)
     )
-    return True
+    agent._logger.warning(
+        "[%s] Internal improvement schedule %s installation failed (database returned None); will retry on next scheduler pass. "
+        "event=internal_improvement_schedule_ensure_failed",
+        getattr(agent, "id", "unknown"),
+        prepared.schedule_id,
+    )
+    return False
+
+
+def retry_internal_improvement_schedule_ensure_if_pending(
+    agent: Any,
+    *,
+    now_monotonic: Optional[float] = None,
+    retry_interval_seconds: float = _ENSURE_SCHEDULE_RETRY_SECONDS,
+) -> bool:
+    """Retry manager-owned internal-improvement schedule installation after a transient startup failure."""
+
+    import time
+
+    if getattr(agent, "_internal_improvement_schedule_ensured", False):
+        return False
+    if (
+        not getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
+    ):
+        return False
+    now_m = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    next_retry = float(getattr(agent, "_internal_improvement_schedule_next_retry_at", 0.0) or 0.0)
+    if now_m < next_retry:
+        return False
+    return ensure_internal_improvement_schedule_for_manager(
+        agent, retry_interval_seconds=retry_interval_seconds
+    )
 
 
 def prepare_internal_improvement_schedule_for_manager(
@@ -299,10 +428,10 @@ def prepare_internal_improvement_schedule_for_manager(
     canonical_user_id = str(bootstrap.get("canonical_user_id") or "").strip() or None
     # The schedule records the person who set up the instance only because a
     # worker launch names the person it was started for; its runs still work
-    # for no person (sign_system_context in enqueue_internal_improvement_job).
+    # for no person (sign_system_run_async in enqueue_internal_improvement_job).
     # This context is only for a new row: installs here are ensure-only, so a
-    # stored schedule, and the chat session the gateway refreshes on it
-    # (install mode refresh, custom_agents.schedule_context_refresh), is never
+    # stored schedule, and the delivery target the gateway refreshes on it
+    # (install mode refresh, team_services.schedules), is never
     # replaced. Escalations take the owner's current roles from the gateway's
     # copy of the team's people (access_control.people_directory), so a
     # schedule created here after the gateway's last refresh works at once.
@@ -348,6 +477,8 @@ async def enqueue_internal_improvement_job(
     agent: Any,
     schedule_id: str,
     scheduled_message: ScheduledMessage,
+    *,
+    claim_token: Optional[str] = None,
 ) -> bool:
     """Ensure one worker is live and dispatch one idempotent maintenance occurrence."""
 
@@ -366,7 +497,14 @@ async def enqueue_internal_improvement_job(
         f"{schedule_id}:{scheduled_message.next_fire_at or 'unknown'}".encode("utf-8")
     ).hexdigest()[:20]
     # Before the worker check, so a worker that cannot start never skips them.
-    scratch_sentence, outputs_sentence = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
+    (
+        scratch_sentence,
+        outputs_sentence,
+        context_dumps_sentence,
+        skill_staging_sentence,
+        import_reviews_sentence,
+        db_retention_sentence,
+    ) = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
     if not await ensure_maintenance_worker(agent, scheduled_message, occurrence_key):
         agent._logger.warning(
             "[%s] Could not verify or start an InternalImprovementAgent for schedule %s. "
@@ -380,8 +518,14 @@ async def enqueue_internal_improvement_job(
 
     python_sentence = await prune_python_envs_for_maintenance(agent, schedule_id)
     schedules_sentence = await check_schedules_for_maintenance(agent, schedule_id)
+    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
     task = scheduled_message.payload.model_copy(deep=True)
-    occurrence_id = operational_id(INTERNAL_IMPROVEMENT_ID_PREFIX, occurrence_key)
+    occurrence_id = expected_scheduled_run_task_id(scheduled_message)
+    if occurrence_id is None:
+        raise ValueError(
+            f"Could not derive internal improvement task_id for schedule {schedule_id!r}"
+        )
     task.task_id = occurrence_id
     task.parent_task_id = None
     memory_json = (
@@ -395,6 +539,10 @@ async def enqueue_internal_improvement_job(
         f"{scratch_sentence}\n\n"
         f"{python_sentence}\n\n"
         f"{outputs_sentence}\n\n"
+        f"{context_dumps_sentence}\n\n"
+        f"{skill_staging_sentence}\n\n"
+        f"{import_reviews_sentence}\n\n"
+        f"{db_retention_sentence}\n\n"
         f"{schedules_sentence}\n\n"
         f"Canonical schedule_id: {schedule_id}\n"
         "Current compact schedule memory:\n"
@@ -418,11 +566,18 @@ async def enqueue_internal_improvement_job(
     meta.gateway_context.delivery_mode = INTERNAL_IMPROVEMENT_DELIVERY_MODE
     meta.gateway_context.scheduled_job_id = schedule_id
     meta.gateway_context.schedule_owner_agent_id = getattr(agent, "id", None)
-    # System work for no person, naming this schedule and occurrence task id:
-    # signed by the scheduler here, or else carrying the schedule's permit.
-    await asyncio.to_thread(
-        sign_system_run, agent, meta, schedule_id=schedule_id, root_task_id=occurrence_id
-    )
+    # System work for no person, naming this schedule: cross-process protocol 1 dispatches
+    # require a real per-run root_task token bound to task.task_id (C04). Never dispatch unsigned.
+    require_wire_token = getattr(agent, "_protocol1_work_bridge", None) is not None
+    if not await sign_system_run_async(
+        agent,
+        meta,
+        schedule_id=schedule_id,
+        claim_token=claim_token,
+        root_task_id=task.task_id,
+        require_wire_token=require_wire_token,
+    ):
+        return False
 
     envelope = MessageEnvelope(
         msg_content=task,
@@ -436,7 +591,9 @@ async def enqueue_internal_improvement_job(
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     except Exception:
         agent._logger.exception(
             "[%s] Failed to dispatch internal improvement occurrence %s for schedule %s. "
@@ -461,27 +618,73 @@ async def enqueue_internal_improvement_job(
 _CLEANUPS_DONE_ATTRIBUTE = "_maintenance_cleanups_done"
 
 
-async def trusted_cleanups_for_occurrence(agent: Any, schedule_id: str, occurrence_key: str) -> tuple[str, str]:
-    """Scratch and saved output clean-ups, once per occurrence; their sentences for the run's instructions.
+async def trusted_cleanups_for_occurrence(
+    agent: Any, schedule_id: str, occurrence_key: str
+) -> tuple[str, str, str, str, str, str]:
+    """Trusted file and database clean-ups, once per occurrence; their sentences for the run's instructions.
 
     A retried occurrence (its worker did not start) gets the sentences of
     the clean-ups that already ran for it.
     """
 
     done = getattr(agent, _CLEANUPS_DONE_ATTRIBUTE, None)
-    if isinstance(done, tuple) and len(done) == 3 and done[0] == occurrence_key:
-        return done[1], done[2]
-    scratch_sentence = await prune_scratch_for_maintenance(agent, schedule_id)
-    outputs_sentence = await remove_old_outputs_for_maintenance(agent, schedule_id)
-    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, scratch_sentence, outputs_sentence))
-    return scratch_sentence, outputs_sentence
+    if (
+        isinstance(done, tuple)
+        and len(done) == 2
+        and done[0] == occurrence_key
+        and isinstance(done[1], tuple)
+        and len(done[1]) == 6
+    ):
+        return done[1]
+    sentences = (
+        await prune_scratch_for_maintenance(agent, schedule_id),
+        await remove_old_outputs_for_maintenance(agent, schedule_id),
+        await prune_context_dumps_for_maintenance(agent, schedule_id),
+        await prune_expired_skill_staging_for_maintenance(agent, schedule_id),
+        await prune_team_import_reviews_for_maintenance(agent, schedule_id),
+        await prune_database_rows_for_maintenance(agent, schedule_id),
+    )
+    setattr(agent, _CLEANUPS_DONE_ATTRIBUTE, (occurrence_key, sentences))
+    return sentences
+
+
+def _manager_row_retention_group_days(agent: Any) -> dict[str, int]:
+    """Effective configurable database row-retention days from ``agent.row_retention``."""
+
+    raw = dict(getattr(agent, "row_retention", None) or {})
+    return {
+        RetentionSettingGroup.QUIET_SCHEDULED_RUNS.value: int(
+            raw.get("quiet_scheduled_runs_days", RETENTION_DEFAULTS.quiet_scheduled_runs_days.value)
+        ),
+        RetentionSettingGroup.AUDIT_AND_ACCESS.value: int(
+            raw.get("audit_history_days", RETENTION_DEFAULTS.audit_history_days.value)
+        ),
+        RetentionSettingGroup.ACTIVITY_EVENTS.value: int(
+            raw.get("activity_events_days", RETENTION_DEFAULTS.activity_events_days.value)
+        ),
+        RetentionSettingGroup.EXECUTION_RECORDS.value: int(
+            raw.get("execution_records_days", RETENTION_DEFAULTS.execution_records_days.value)
+        ),
+    }
+
+
+def _manager_storage_settings(agent: Any, layout: Any) -> StorageSettings:
+    task_manager = getattr(agent, "task_manager", None)
+    configured = getattr(task_manager, "storage_settings", None)
+    if isinstance(configured, StorageSettings):
+        return configured
+    return StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(layout.task_database_path)),
+    )
 
 
 def note_trusted_cleanups_at_start(agent: Any) -> None:
-    """At manager start: start the saved output cleanup's record, and log when the clean-ups can never run."""
+    """At manager start: start retention run records, and log when the clean-ups can never run."""
 
     from custom_tools.workspace_scope import current_instance_layout
 
+    group_days = _manager_row_retention_group_days(agent)
     layout = current_instance_layout(agent)
     if layout is not None:
         try:
@@ -495,13 +698,26 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
                 "event=output_retention_record_failed",
                 agent.id,
             )
+        try:
+            ensure_row_retention_run_record(
+                layout.row_retention_record_path(RetentionProcess.MANAGER.value),
+                owner=RetentionProcess.MANAGER,
+                group_days=group_days,
+            )
+        except OSError:
+            agent._logger.exception(
+                "[%s] The record of the manager database row retention cleanup could not be started. "
+                "event=row_retention_record_failed",
+                agent.id,
+            )
     scratch_days = int(getattr(agent, "scratch_retention_days", 0) or 0)
     output_days = int(getattr(agent, "output_retention_days", 0) or 0)
-    if _review_interval_seconds(agent) <= 0 and (scratch_days > 0 or output_days > 0):
+    row_retention_enabled = any(days > 0 for days in group_days.values())
+    if _review_interval_seconds(agent) <= 0 and (scratch_days > 0 or output_days > 0 or row_retention_enabled):
         agent._logger.warning(
-            "[%s] The internal-improvement maintenance schedule is turned off, so old scratch files and saved "
-            "tool outputs are never deleted. event=retention_cleanup_off reason=maintenance_schedule_off "
-            "scratch_retention_days=%s output_retention_days=%s",
+            "[%s] The internal-improvement maintenance schedule is turned off, so old scratch files, saved "
+            "tool outputs, and manager database rows are never deleted. event=retention_cleanup_off "
+            "reason=maintenance_schedule_off scratch_retention_days=%s output_retention_days=%s",
             agent.id,
             scratch_days,
             output_days,
@@ -611,6 +827,186 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
     return result.instruction_sentence()
 
 
+async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Clean old ``state/diagnostics/context_dumps`` even when debug dumping is disabled."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    dump_config = merge_context_debug_dump_config(
+        (getattr(agent, "debug", None) or {}).get("context_dump")
+    )
+    try:
+        retention_days = int(dump_config.get("retention_days") or 0)
+    except (TypeError, ValueError):
+        retention_days = 0
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
+            "event=context_dump_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
+    try:
+        result = await asyncio.to_thread(
+            prune_context_dumps,
+            layout.diagnostics_dir / "context_dumps",
+            retention_days=retention_days,
+            logger=agent._logger,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Context debug dump cleanup failed. event=context_dump_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Context debug dump cleanup failed before this review (manager log event=context_dump_prune_failed); "
+            "report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove expired, never-applied ``runtime/skill-installation`` staging artifacts older than 7 days."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
+            "event=skill_staging_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(
+            prune_expired_skill_staging,
+            layout.skill_installation_dir,
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Skill-installation staging cleanup failed. event=skill_staging_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Skill-installation staging cleanup failed before this review "
+            "(manager log event=skill_staging_prune_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Remove finished ``runtime/team-import/review`` folders older than 30 days after the import receipt."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
+            "event=team_import_review_prune_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    try:
+        result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
+    except Exception:
+        agent._logger.exception(
+            "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Team-import review cleanup failed before this review "
+            "(manager log event=team_import_review_prune_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> str:
+    """Run batched manager database row retention and execution artifact mark-and-sweep."""
+
+    from custom_tools.workspace_scope import current_instance_layout
+
+    layout = current_instance_layout(agent)
+    if layout is None:
+        agent._logger.warning(
+            "[%s] Manager database row retention did not run because this runtime has no instance folder layout. "
+            "event=store_retention_skipped reason=no_instance_layout schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Manager database row retention did not run because this runtime has no instance folder layout; "
+            "report it."
+        )
+    settings = _manager_storage_settings(agent, layout)
+    group_days = _manager_row_retention_group_days(agent)
+    rules = rules_for_owner(RetentionProcess.MANAGER)
+    handlers = build_manager_retention_handlers(
+        settings,
+        extra_handlers=build_execution_retention_handlers(
+            settings,
+            artifacts_dir=layout.execution_artifacts_dir,
+        ),
+    )
+    try:
+        result = await asyncio.to_thread(
+            run_retention_pass,
+            owner=RetentionProcess.MANAGER,
+            rules=rules,
+            handlers=handlers,
+            group_days=group_days,
+            record_path=layout.row_retention_record_path(RetentionProcess.MANAGER.value),
+            sqlite_db_path=settings.sqlite_path,
+            notify_grace=lambda pass_result: tell_administrators_of_row_retention_grace_period(
+                agent, pass_result
+            ),
+        )
+    except Exception:
+        agent._logger.exception(
+            "[%s] Manager database row retention failed. event=store_retention_failed schedule_id=%s",
+            agent.id,
+            schedule_id,
+        )
+        return (
+            "Manager database row retention failed before this review "
+            "(manager log event=store_retention_failed); report it to TeamArchitect."
+        )
+    return result.instruction_sentence()
+
+
+def tell_administrators_of_row_retention_grace_period(agent: Any, result: RetentionPassResult) -> None:
+    """One silent administrator Inbox notice per database row-retention grace window."""
+
+    from access_control.people import PERSON_ROLE_ADMIN
+    from custom_agents.access_runtime import send_runtime_notice_once
+    from custom_messages.contracts.access_v2 import AccessNoticeKind
+
+    notice_id, title, summary = row_retention_grace_notice(result)
+    send_runtime_notice_once(
+        agent,
+        notice_id=notice_id,
+        kind=AccessNoticeKind.DATABASE_ROW_RETENTION,
+        roles=(PERSON_ROLE_ADMIN,),
+        title=title,
+        summary=summary,
+        raise_on_error=True,
+    )
+
+
 def tell_administrators_of_grace_period(agent: Any, result: OutputRetentionResult) -> None:
     """One Inbox notice to administrators per grace period, with the first dry run's counts.
 
@@ -659,7 +1055,14 @@ async def check_schedules_for_maintenance(agent: Any, schedule_id: str) -> str:
 
 
 async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occurrence_key: str) -> bool:
-    """Use the timer's trusted owner when the manager has no current chat task."""
+    """Whether a maintenance worker runs, or was started now: the occurrence may then be sent.
+
+    A live worker of the type in the team's records is enough. Otherwise the lead starts one,
+    as the timer's trusted owner when the manager has no current chat task, and a launch
+    that is ready, starting or waiting counts: the occurrence goes to the type's shared queue,
+    which holds it until the new worker takes it (ADR-019). Nothing waits for the worker's
+    record here; before step 7b a status probe right after the launch usually missed it.
+    """
     from custom_agents.agent_instantiation_service import AgentInstantiationService
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
@@ -685,4 +1088,9 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
             schedule.schedule_id, result.reason,
         )
         return False
-    return await agent._probe_live_named_agent_type(INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None
+    agent._logger.info(
+        "A maintenance worker was started; the occurrence waits in its type's queue for it. "
+        "event=internal_improvement_worker_started schedule_id=%s launch_status=%s",
+        schedule.schedule_id, result.status,
+    )
+    return True

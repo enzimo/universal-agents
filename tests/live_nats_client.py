@@ -1,4 +1,3 @@
-import argparse
 import asyncio
 import json
 import logging
@@ -8,21 +7,17 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
 # Add parent directory to path to import strands components
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskAnswer
-from custom_messages.enums import ControlType, MessageMetaType, RoutingType
-from custom_transport.base import TransportPublishOptions
+from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
-from id_generation import new_id, new_id_suffix
+from id_generation import new_id_suffix
 from runtime_settings.transport import TransportSettings
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -74,17 +69,27 @@ def nats_transport_config_from_env(
     """Build the live-test transport with the production NATS auth contract."""
 
     settings = transport if transport is not None else resolve_live_transport_settings()
-    values = settings.model_dump(exclude={"type", "nats_url"})
+    # transport.queues and transport.nats configure protocol 1 streams and operator-mode
+    # credentials rather than a single NATS client connection.
+    values = settings.model_dump(exclude={"type", "nats_url", "nats", "queues"})
     for source, target in (
         ("nats_servers", "servers"),
         ("nats_name", "name"),
-        ("nats_user", "user"),
-        ("nats_password", "password"),
     ):
         values[target] = values.pop(source)
     values["servers"] = servers or settings.nats_servers or [settings.nats_url]
     values.update(overrides)
     return NatsTransportConfig(**values)
+
+
+def nats_connect_options(config: NatsTransportConfig) -> dict[str, Any]:
+    """``nats.connect`` arguments for ``config``'s servers and operator-mode JWT credential source."""
+
+    options: dict[str, Any] = {"servers": list(config.servers)}
+    if config.credential_source is not None:
+        options["user_jwt_cb"] = config.credential_source.user_jwt_cb
+        options["signature_cb"] = config.credential_source.signature_cb
+    return options
 
 
 def response_route_for_team(team_id: str) -> str:
@@ -121,52 +126,18 @@ class LiveNatsClient:
             servers=servers,
             name=f"live-nats-client-{new_id_suffix()}",
         )
-        self.mapper = NatsSubjectMapper(
-            team_id=team_id,
-            subject_prefix=config.subject_prefix,
-            user_queue_name=f"{team_id}_user_interact_queue",
-        )
         self.adapter = NatsTransportAdapter(
             config=config,
-            mapper=self.mapper,
+            team_id=team_id,
             logger=logger,
         )
 
     async def __aenter__(self) -> "LiveNatsClient":
-        await self.adapter.connect(reconcile_topology=True)
+        await self.adapter.connect()
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.adapter.close()
-
-    async def subscribe_route(self, route: str) -> LiveNatsQueue:
-        queue = LiveNatsQueue(route)
-
-        async def handler(delivery) -> None:
-            await queue.push(delivery.envelope)
-            await delivery.ack()
-
-        await self.adapter.subscribe_route(
-            name=f"live-client:{route}",
-            routing_key=route,
-            handler=handler,
-            durable_name=self.mapper.durable_name(new_id("live_client")),
-        )
-        return queue
-
-    async def publish(
-        self,
-        routing_key: str,
-        envelope: MessageEnvelope,
-        *,
-        operational: bool = False,
-        durable: bool = True,
-    ) -> None:
-        await self.adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(operational=operational, durable=durable),
-        )
 
 
 def _ensure_response_metadata(envelope: MessageEnvelope, default_from_agent_name: str = "user") -> MessageEnvelope:
@@ -265,227 +236,26 @@ def persist_final_answer(
     logger.info(f"Stored final answer artifacts in {result_dir}")
 
 async def discover_manager_id(client: LiveNatsClient, team_id: str, user_queue: LiveNatsQueue) -> str:
-    """Discovers the TeamArchitect's ID by sending an operational status request."""
-    logger.info(f"Discovering TeamArchitect ID for team '{team_id}'...")
+    """The team lead's agent id, from the agents' own status rows in the team's database.
 
-    status_msg = AgentStatus(
-        self_id="user_client",
-        status_type=MessageMetaType.REQUEST,
-        info_type=ControlType.STATUS_REQUEST_BASIC,
-        named_agent_type="user_client",
-        is_paused=False,
-        is_executing=False,
-        has_execution_capacity=True,
-        is_busy=False,
-        name="user_client",
-        agent_role="user_client"
-    )
+    Agents no longer answer a status request on the operational subject (message contract
+    step 7d): who is live comes from the team's signed agent records, and every agent keeps
+    its own row in ``agent_states``, the lead's marked as the lead. ``client`` and
+    ``user_queue`` are kept for the callers' signature.
+    """
 
-    envelope = _ensure_response_metadata(MessageEnvelope(
-        msg_content=status_msg,
-        msg_meta=MessageMeta(from_agent_name="user", to_named_agent_type=None),
-        msg_header=MessageHeader(
-            from_agent_id="user_client",
-            to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
-            response_routing_key=user_queue.name,
-            agent_signature=""
-        )
-    ))
+    from custom_agents.agent_state_store import AgentStateStore
 
-    try:
-        await client.publish(RoutingType.ALL_AGENTS_ROUTE, envelope, operational=True, durable=False)
-        logger.info("Published operational presence request over NATS")
-    except Exception as e:
-        logger.error(f"Failed to publish status request (is the team running?): {e}")
-        sys.exit(1)
-
-    logger.info("Waiting for answers from team to find TeamArchitect...")
-    manager_id = None
-
-    try:
-        deadline = asyncio.get_running_loop().time() + 20.0
-        while asyncio.get_running_loop().time() < deadline:
-            env = await user_queue.get(timeout=max(0.1, deadline - asyncio.get_running_loop().time()))
-            if isinstance(env.msg_content, AgentStatus) and env.msg_content.named_agent_type == "TeamArchitect":
-                manager_id = env.msg_content.self_id
-                logger.info(f"Found TeamArchitect with ID: {manager_id}")
-                break
-    except asyncio.TimeoutError:
-        logger.error("Timed out waiting for TeamArchitect to respond.")
-        sys.exit(1)
-
-    return manager_id
-
-async def main():
-    parser = argparse.ArgumentParser(description="Live NATS Test Client")
-    parser.add_argument("--template", required=True, help="Path to JSON template file")
-    parser.add_argument("--team-id", required=True, help="Active Team ID")
-    parser.add_argument("--agent-id", help="Target agent ID (will auto-discover TeamArchitect if not provided)")
-    parser.add_argument("--timeout", type=int, default=120, help="Timeout in seconds to wait for final response")
-    parser.add_argument("--env", type=str, default=None, help="Path to a .env file to load")
-
-    args = parser.parse_args()
-    cleaned_paths = cleanup_live_test_artifacts(args.template)
-    result_dir = prepare_test_result_dir(args.template)
-    task_history_db_path = get_live_test_task_history_db_path()
-
-    if args.env and load_dotenv:
-        load_dotenv(args.env)
-        logger.info(f"Loaded environment variables from {args.env}")
-
-    logger.info("Connecting to NATS server(s): %s", nats_servers_from_env())
-
-    async with LiveNatsClient(args.team_id) as client:
-        user_queue_name = response_route_for_team(args.team_id)
-        user_queue = await client.subscribe_route(user_queue_name)
-        logger.info(f"Purged and listening on queue: {user_queue_name}")
-
-        # Auto-discover target agent ID if not provided
-        target_agent_id = args.agent_id
-        if not target_agent_id:
-            target_agent_id = await discover_manager_id(client, args.team_id, user_queue)
-
-        # Read matching JSON template
-        try:
-            with open(args.template, 'r') as f:
-                template_str = f.read()
-        except Exception as e:
-            logger.error(f"Failed to read template file: {e}")
-            sys.exit(1)
-
-        # Variables for injection
-        correlation_id = new_id("corr_id")
-        initial_msg_id = new_id("msg_id")
-        event_log_path = result_dir / "message_events.jsonl"
-
-        # Substitute placeholders
-        message_str = template_str.replace("{{MESSAGE_ID}}", initial_msg_id)
-        message_str = message_str.replace("{{TEAM_ID}}", args.team_id)
-        message_str = message_str.replace("{{USER_QUEUE}}", user_queue_name)
-        message_str = message_str.replace("{{CORRELATION_ID}}", correlation_id)
-        message_str = message_str.replace("{{TARGET_AGENT_ID}}", target_agent_id)
-        message_str = message_str.replace("{{TIMESTAMP}}", datetime.now(timezone.utc).isoformat())
-        message_str = message_str.replace("{{TEST_OUTPUT_DIR}}", str(result_dir))
-
-        try:
-            # Parse just to ensure valid JSON and extract task info if available
-            env_test = _ensure_response_metadata(
-                MessageEnvelope.model_validate_json(message_str)
-            )
-            task_text = ""
-            if isinstance(env_test.msg_content, Task) and env_test.msg_content.problem_statement:
-                task_text = env_test.msg_content.problem_statement
-            elif isinstance(env_test.msg_content, AgentStatus):
-                task_text = "STATUS_REQUEST_FULL"
-
-        except Exception as e:
-            logger.error(f"Template parsing error after substitution: {e}")
-            sys.exit(1)
-
-        # Publish message
-        message_str = env_test.model_dump_json()
-        write_json_file(result_dir / "request_envelope.json", env_test.model_dump(mode="json"))
-        write_json_file(
-            result_dir / "run_metadata.json",
-            {
-                "template": str(Path(args.template).resolve()),
-                "test_number": extract_test_number(args.template),
-                "result_dir": str(result_dir),
-                "task_history_db_path": str(task_history_db_path),
-                "team_id": args.team_id,
-                "target_agent_id": target_agent_id,
-                "correlation_id": correlation_id,
-                "message_id": initial_msg_id,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-                "pre_run_cleanup_paths": cleaned_paths,
-            },
-        )
-
-        await client.publish(target_agent_id, env_test, durable=True)
-        logger.info(f"Published message {initial_msg_id} to {target_agent_id} (Correlation: {correlation_id})")
-
-        # Wait for response
-        logger.info(f"Waiting up to {args.timeout}s for responses...")
-        start_time = asyncio.get_event_loop().time()
-
-        while True:
-            elapsed = asyncio.get_event_loop().time() - start_time
-            if elapsed >= args.timeout:
-                logger.error("Timed out waiting for final task response.")
-                break
-
-            try:
-                remaining = args.timeout - elapsed
-                resp_env = await user_queue.get(timeout=remaining)
-                if resp_env:
-                        try:
-                            append_jsonl_file(
-                                event_log_path,
-                                {
-                                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                                    "event": "received_message",
-                                    "envelope": resp_env.model_dump(mode="json"),
-                                },
-                            )
-
-                            # Discard messages that don't match our current request
-                            if resp_env.msg_meta.msg_correlation_id != correlation_id:
-                                logger.info(f"Ignored message with unmatched correlation ID: {resp_env.msg_meta.msg_correlation_id}")
-                                continue
-
-                            logger.info(f"Received message type: {type(resp_env.msg_content).__name__}")
-
-                            if isinstance(resp_env.msg_content, AgentStatus):
-                                logger.info(
-                                    "Agent Status received: "
-                                    f"Executing={resp_env.msg_content.is_executing}, "
-                                    f"HasCapacity={resp_env.msg_content.has_execution_capacity}, "
-                                    f"Paused={resp_env.msg_content.is_paused}"
-                                )
-                                if "status_request" in args.template:
-                                    answer_text = json.dumps(resp_env.msg_content.model_dump(), default=str)
-                                    persist_final_answer(
-                                        result_dir=result_dir,
-                                        correlation_id=correlation_id,
-                                        task_text=task_text,
-                                        answer_text=answer_text,
-                                        response_envelope=resp_env,
-                                    )
-                                    break
-                            elif isinstance(resp_env.msg_content, Task):
-                                if resp_env.msg_content.task_type == MessageMetaType.RESPONSE:
-                                    logger.info("Task response received!")
-                                    answer_obj = resp_env.msg_content.answer
-
-                                    answer_text = ""
-                                    if isinstance(answer_obj, TaskAnswer):
-                                        logger.info(f"Answer: {answer_obj.answer}")
-                                        if answer_obj.tools_used:
-                                            logger.info(f"Tools Used: {answer_obj.tools_used}")
-                                        answer_text = answer_obj.answer
-                                    else:
-                                        logger.info(f"Answer: {answer_obj}")
-                                        answer_text = str(answer_obj)
-
-                                    persist_final_answer(
-                                        result_dir=result_dir,
-                                        correlation_id=correlation_id,
-                                        task_text=task_text,
-                                        answer_text=answer_text,
-                                        response_envelope=resp_env,
-                                    )
-                                    break
-                                else:
-                                    logger.info(f"Received intermediate Task request. "
-                                                f"Problem statement: {resp_env.msg_content.problem_statement}")
-                        except Exception as e:
-                            logger.warning(f"Error processing response envelope: {e}")
-            except asyncio.TimeoutError:
-                logger.error("Timed out waiting for final task response.")
-                break
-
-        await user_queue.purge()
-        logger.info(f"Purged queue: {user_queue_name} to ensure test atomicity.")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+    del client, user_queue
+    store = AgentStateStore(db_path=get_live_test_task_history_db_path())
+    deadline = asyncio.get_running_loop().time() + 20.0
+    while asyncio.get_running_loop().time() < deadline:
+        leads = [row for row in store.get_all()
+                 if row.team_id == team_id and row.is_team_lead and not row.is_exiting]
+        if leads:
+            lead = max(leads, key=lambda row: str(row.last_seen_at or ""))
+            logger.info("Found the team lead with ID: %s", lead.self_id)
+            return str(lead.self_id)
+        await asyncio.sleep(0.5)
+    logger.error("No live team lead in the team's status rows (is the team running?)")
+    sys.exit(1)

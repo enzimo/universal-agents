@@ -12,8 +12,11 @@ from custom_agents.internal_improvement_runtime import (
     INTERNAL_IMPROVEMENT_DELIVERY_MODE,
     build_internal_improvement_schedule,
     enqueue_internal_improvement_job,
+    ensure_internal_improvement_schedule_for_manager,
+    internal_improvement_schedule_id,
     prepare_internal_improvement_schedule_for_manager,
 )
+from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
@@ -23,14 +26,14 @@ from custom_agents.schedule_management import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from custom_agents.scheduled_runtime import handle_scheduled_message
-from access_control.identity import ISSUER_SCHEDULER, ContextVerifier
-from tests.broker_access_support import forget_task_context_keys, use_scheduler_key
+from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
+from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
+from tests.broker_access_support import forget_task_context_keys
+from tests.scheduled_run_support import bind_test_scheduler
 
 
 @pytest.fixture
 def scheduler_key(monkeypatch):
-    use_scheduler_key(monkeypatch)
     yield
     forget_task_context_keys()
 
@@ -73,8 +76,11 @@ class _Manager:
     is_team_lead = True
     default_request_timezone = "America/Chicago"
 
-    def __init__(self, db_path=None) -> None:
+    def __init__(self, db_path=None, interval_seconds: float = 21600) -> None:
         self.task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
+        self.schedule_maintenance = {
+            "internal_improvement_review_interval_seconds": interval_seconds,
+        }
         self.bootstrap_config = {
             "instance_name": "nova",
             "canonical_user_id": "user_123",
@@ -100,20 +106,14 @@ class _Manager:
 
 
 @pytest.mark.asyncio
-async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_operator_state(
+async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_operator_state(
     tmp_path,
 ) -> None:
-    manager = _Manager(tmp_path / "schedules.db")
-    first = build_internal_improvement_schedule(
-        _Worker("worker_first", interval_seconds=60)
-    )
-    second = build_internal_improvement_schedule(
-        _Worker("worker_second", interval_seconds=5)
-    )
-    assert first is not None and second is not None
+    manager = _Manager(tmp_path / "schedules.db", interval_seconds=60)
+    expected_id = internal_improvement_schedule_id(manager.team_id)
 
-    await handle_scheduled_message(manager, first)
-    original = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    assert ensure_internal_improvement_schedule_for_manager(manager) is True
+    original = manager._schedule_store.get_scheduled_message(expected_id)
     assert original is not None
     original_next_fire_at = original.next_fire_at
     disabled = original.model_copy(deep=True)
@@ -128,12 +128,12 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         candidate=disabled,
     )
     assert manager._schedule_store.set_enabled(
-        first.schedule_id,
+        expected_id,
         False,
         system_mutation_permit=disable_permit,
     )
     paused_until = "2026-07-20T12:00:00+00:00"
-    disabled = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    disabled = manager._schedule_store.get_scheduled_message(expected_id)
     assert disabled is not None
     paused = disabled.model_copy(deep=True)
     paused.paused_until = paused_until
@@ -147,15 +147,17 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         candidate=paused,
     )
     assert manager._schedule_store.set_paused_until(
-        first.schedule_id,
+        expected_id,
         paused_until,
         system_mutation_permit=pause_permit,
     )
 
-    await handle_scheduled_message(manager, second)
+    # Second startup with a different interval preserves the operator-paused/disabled row.
+    manager.schedule_maintenance["internal_improvement_review_interval_seconds"] = 5
+    assert ensure_internal_improvement_schedule_for_manager(manager) is False
 
     rows = manager._schedule_store.get_all()
-    restored = manager._schedule_store.get_scheduled_message(first.schedule_id)
+    restored = manager._schedule_store.get_scheduled_message(expected_id)
     assert len(rows) == 1
     assert restored is not None
     assert restored.interval_ms == 60_000
@@ -172,6 +174,39 @@ async def test_multiple_worker_starts_share_one_manager_schedule_and_preserve_op
         == INTERNAL_IMPROVEMENT_DELIVERY_MODE
     )
     assert manager._scheduler_wake.was_set is True
+
+
+def test_run_manager_bootstrap_installs_internal_improvement_schedule_even_without_bootstrap_config(
+    tmp_path,
+) -> None:
+    """C01: run_manager_bootstrap ensures the schedule before bootstrap_config/owner early returns."""
+
+    manager = _Manager(tmp_path / "schedules.db", interval_seconds=120)
+    manager.bootstrap_config = {}
+    manager._schedule_store = None
+    store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
+    manager._ensure_schedule_store = lambda: store
+
+    run_manager_bootstrap(manager)
+
+    saved = store.get_scheduled_message(internal_improvement_schedule_id(manager.team_id))
+    assert saved is not None
+    assert saved.interval_ms == 120_000
+    assert manager._scheduler_wake.was_set is True
+
+
+def test_run_manager_bootstrap_skips_internal_improvement_schedule_cleanly_without_store(
+    caplog,
+) -> None:
+    """C01: minimal manager stubs without a schedule store return cleanly without raising."""
+
+    manager = _Manager(db_path=None, interval_seconds=120)
+    manager.bootstrap_config = {}
+
+    with caplog.at_level(logging.WARNING):
+        run_manager_bootstrap(manager)
+
+    assert "event=internal_improvement_schedule_store_missing" in caplog.text
 
 
 def test_manager_rejects_non_singleton_internal_schedule() -> None:
@@ -193,17 +228,153 @@ def _due_maintenance_schedule(manager):
 
 
 @pytest.mark.asyncio
-async def test_a_maintenance_run_is_signed_by_the_scheduler_as_work_for_no_person(scheduler_key) -> None:
-    manager = _Manager()
+async def test_a_maintenance_run_is_signed_by_the_scheduler_as_work_for_no_person(tmp_path, monkeypatch, scheduler_key) -> None:
+    manager = _Manager(tmp_path / "schedules.db")
     schedule = _due_maintenance_schedule(manager)
+    manager._schedule_store.add(schedule)
+    sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
+    sched.scheduler.renew_permits()
 
     assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
 
+    from storage.config import resolve_storage_settings
+
     gateway_context = manager.team_comms.sent[0][0].msg_meta.gateway_context
-    context = ContextVerifier.from_env().verify(gateway_context.task_context, team_id=manager.team_id)
-    assert context.issuer == ISSUER_SCHEDULER
+    lookup = ScheduleRunLookup.from_storage(
+        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}})
+    )
+    context = resolve_task_identity(
+        verifier=sched.verifier,
+        team_id=manager.team_id,
+        task_context=gateway_context.task_context,
+        schedule_run=gateway_context.schedule_run,
+        schedule_runs=lookup,
+    )
+    assert context.issuer == SCHEDULER_ISSUER_ROLE
     assert context.person_id is None and context.person_roles == ()
     # The context names the schedule, so the run may record that schedule's run.
     assert context.schedule_id == schedule.schedule_id
     # No part of the run names a person it does not work for.
     assert gateway_context.canonical_user_id is None
+
+
+@pytest.mark.asyncio
+async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_and_finished_import_reviews(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    import json
+    import os
+    from datetime import datetime, timedelta, timezone
+
+    from runtime_settings.instance_layout import InstanceLayout
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    now = datetime.now(timezone.utc)
+    old_dump_ts = (now - timedelta(days=20)).timestamp()
+    old_import_ts = (now - timedelta(days=45)).timestamp()
+
+    # 1. Context dumps older than 14 days while agent.debug.context_dump.enabled is False.
+    old_dump = layout.diagnostics_dir / "context_dumps" / "task_old" / "20261101T000000Z_post_c1"
+    old_dump.mkdir(parents=True)
+    (old_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+    os.utime(old_dump / "post_metadata.json", (old_dump_ts, old_dump_ts))
+    os.utime(old_dump, (old_dump_ts, old_dump_ts))
+    recent_dump = layout.diagnostics_dir / "context_dumps" / "task_new" / "20261130T000000Z_post_c2"
+    recent_dump.mkdir(parents=True)
+    (recent_dump / "post_metadata.json").write_text("{}", encoding="utf-8")
+
+    # 2. Expired never-applied skill staging (>7 days) vs active plan.
+    skill_root = layout.skill_installation_dir
+    for sub in ("plans", "quarantine", "reports", "receipts"):
+        (skill_root / sub).mkdir(parents=True)
+    expired_id = "skill_install_123456789abc"
+    (skill_root / "plans" / f"{expired_id}.json").write_text(
+        json.dumps({"change_id": expired_id, "expires_at_utc": (now - timedelta(days=10)).isoformat()}),
+        encoding="utf-8",
+    )
+    (skill_root / "quarantine" / expired_id).mkdir()
+    (skill_root / "quarantine" / expired_id / "SKILL.md").write_text("stale", encoding="utf-8")
+    active_id = "skill_install_abcdef123456"
+    (skill_root / "plans" / f"{active_id}.json").write_text(
+        json.dumps({"change_id": active_id, "expires_at_utc": (now + timedelta(hours=12)).isoformat()}),
+        encoding="utf-8",
+    )
+
+    # 3. Finished team-import review (>30 days after receipt).
+    layout.team_import_dir.mkdir(parents=True, exist_ok=True)
+    layout.team_import_receipt_path.write_text('{"source_mac": "abc"}', encoding="utf-8")
+    os.utime(layout.team_import_receipt_path, (old_import_ts, old_import_ts))
+    old_review = layout.team_import_review_dir / "mac_done_1"
+    old_review.mkdir(parents=True)
+    (old_review / "review.json").write_text('{"schema_version": 1}', encoding="utf-8")
+    os.utime(old_review / "review.json", (old_import_ts, old_import_ts))
+    os.utime(old_review, (old_import_ts, old_import_ts))
+
+    manager = _Manager(layout.dbs_dir / "schedules.db")
+    manager.instance_root = str(layout.root)
+    manager.workspace_dir = str(layout.workspaces_dir)
+    manager.debug = {"context_dump": {"enabled": False, "retention_days": 14}}
+    schedule = _due_maintenance_schedule(manager)
+    manager._schedule_store.add(schedule)
+    sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
+    sched.scheduler.renew_permits()
+
+    with caplog.at_level(logging.INFO):
+        assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
+
+    assert not old_dump.exists()
+    assert recent_dump.exists()
+    assert not (skill_root / "plans" / f"{expired_id}.json").exists()
+    assert not (skill_root / "quarantine" / expired_id).exists()
+    assert (skill_root / "plans" / f"{active_id}.json").exists()
+    assert not old_review.exists()
+    assert "event=context_dumps_pruned" in caplog.text
+    assert "event=skill_staging_pruned" in caplog.text
+    assert "event=team_import_reviews_pruned" in caplog.text
+
+    problem = manager.team_comms.sent[0][0].msg_content.problem_statement
+    assert "removed 1 context debug dumps" in problem
+    assert "removed 1 expired never-applied skill plans and 1 quarantine folders" in problem
+    assert "removed 1 finished team-import review folders" in problem
+
+
+def test_ensure_internal_improvement_schedule_retries_after_transient_db_failure(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """F3 (CON-2): DB failure (add_if_absent returning None) logs a warning and retries on scheduler ticks."""
+    from custom_agents.internal_improvement_runtime import (
+        ensure_internal_improvement_schedule_for_manager,
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
+
+    manager = _Manager(tmp_path / "schedules.db")
+    real_add = manager._schedule_store.add_if_absent
+    calls = {"n": 0}
+
+    def _flaky_add(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # Transient DB failure
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(manager._schedule_store, "add_if_absent", _flaky_add)
+
+    with caplog.at_level(logging.WARNING):
+        assert ensure_internal_improvement_schedule_for_manager(manager, retry_interval_seconds=10.0) is False
+    assert "event=internal_improvement_schedule_ensure_failed" in caplog.text
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is False
+
+    # Throttled before retry deadline: does not hit the DB again yet.
+    next_retry = float(getattr(manager, "_internal_improvement_schedule_next_retry_at"))
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry - 1.0) is False
+    assert calls["n"] == 1
+
+    # Once retry window elapses, retries and succeeds, marking ensured=True.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 1.0) is True
+    assert calls["n"] == 2
+    assert getattr(manager, "_internal_improvement_schedule_ensured", False) is True
+
+    # Subsequent scheduler passes are a zero-DB no-op.
+    assert retry_internal_improvement_schedule_ensure_if_pending(manager, now_monotonic=next_retry + 100.0) is False
+    assert calls["n"] == 2

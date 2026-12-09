@@ -13,6 +13,7 @@ pip-audit>=2.10.0
 setuptools>=84.2.1
 pytest>=9.2.0
 pytest-asyncio>=1.4.1
+pytest-timeout>=2.4.0  # fails a hung test instead of stalling the run (pytest.ini timeout)
 ruff>=0.15.12
 types-jsonschema>=4.26.0.20260518
 types-PyYAML>=6.0.12.20260724

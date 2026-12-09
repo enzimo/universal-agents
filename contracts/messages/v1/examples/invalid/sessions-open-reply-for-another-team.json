@@ -1,0 +1,32 @@
+{
+  "description": "The session in a reply is for the team the host asked: even if a team services certificate ever named another team too, which the authority never issues (single_team_roles), a session for that team is refused.",
+  "refusal": "invalid_body",
+  "at": "/body/session/body/team",
+  "base": "sessions.open.reply/ok.json",
+  "changes": [
+    {
+      "set": "/issuer/membership_epoch",
+      "to": 3
+    },
+    {
+      "set": "/body/session/writer/membership_epoch",
+      "to": 3
+    },
+    {
+      "set": "/body/session/body/team",
+      "to": "team_other"
+    },
+    {
+      "set": "/body/session/key",
+      "to": "session.install_example.team_other.s-researcher-3-1"
+    }
+  ],
+  "context": {
+    "trust": {
+      "add": [
+        "extra/team-services-1-two-teams.json"
+      ]
+    }
+  },
+  "frame_text": "{\"protocol\": \"1.0\", \"kind\": \"sessions.open.reply\", \"message_id\": \"01928f3a-7b2c-7d02-8000-000000000d02\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"team-services-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-services-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"host\", \"id\": \"worker-host-1\", \"runtime\": \"worker-host-1\"}, \"subject\": \"_INBOX.worker-host-1.01928f3a-7b2c-7d01-8000-000000000d01\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"outcome\": \"ok\", \"session\": {\"record\": \"agent_session\", \"protocol\": \"1.0\", \"key\": \"session.install_example.team_other.s-researcher-3-1\", \"writer\": {\"type\": \"host\", \"installation\": \"install_example\", \"runtime\": \"team-services-1\", \"membership_epoch\": 3, \"key_id\": \"test-services-key-1\"}, \"sequence\": 1, \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"body\": {\"session\": \"s-researcher-3-1\", \"installation\": \"install_example\", \"team\": \"team_other\", \"agent\": \"researcher-3\", \"agent_type\": \"researcher\", \"agent_role\": \"worker\", \"runtime\": \"worker-host-1\", \"placement_revision\": 13, \"started_at\": \"2026-10-22T04:30:00.000Z\", \"ends_at\": \"2026-10-29T04:00:00.000Z\"}, \"algorithm\": \"ed25519\", \"body_digest\": \"y-u5eudWy5KR9JkKLoAWGeuU4qJD8GHNp_JV1Ro2ljw\", \"signature\": \"451nFsrizPsMeZJyYj2aakxBsKoonje4IzywmAibLTwGDT3pzEuqjI9r2mA6E9xM_I6uNlLyexM6vZ8uTe7RCQ\"}}, \"causation_id\": \"01928f3a-7b2c-7d01-8000-000000000d01\", \"idempotency_key\": \"sessions.open.reply:qmtAD6PHu3tQl7GC5BTqgfjITseV0dTWp-i3NnOdKLo\", \"body_digest\": \"ZO92fqxrJSGkAg_jNbsUB1WjCeoGA02iQSZT6ZIp3bc\", \"signature\": \"a-eP14JH-DGn3uvvl6soZ_SzgtFerakUJw960QtSwhYSWIb18NdveMXSvokk1I7f6L09FFdXo8jfGrYWdwBmBA\"}"
+}

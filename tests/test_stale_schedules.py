@@ -27,7 +27,7 @@ from custom_agents.stale_schedules import (
     classify,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
+from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1, new_person_ref
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
@@ -80,7 +80,7 @@ def world(tmp_path: Path):
 def _people(world, **standings: PersonStanding) -> None:
     roles = {PersonStanding.ACTIVE: ("member",)}
     records = [
-        TeamPersonV1(team_id=TEAM, person_id=person, standing=standing, roles=roles.get(standing, ()), changed_at_utc=NOW)
+        TeamPersonV1(person_ref=new_person_ref(), team_id=TEAM, person_id=person, standing=standing, roles=roles.get(standing, ()), changed_at_utc=NOW)
         for person, standing in {ADMIN: PersonStanding.ACTIVE, **standings}.items()
     ]
     records[0] = records[0].model_copy(update={"roles": ("admin",)})
@@ -95,6 +95,67 @@ def _notices(world, *, person_id: str, roles: tuple[str, ...] = ()):
     ]
 
 
+def _run_departure_sweep(world, *, now: datetime = NOW) -> None:
+    from access_control.people_directory import PeopleDirectory
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from custom_agents.person_departure_runtime import (
+        DepartureDependencies,
+        settle_departed_people_with_deps,
+    )
+    from custom_messages.contracts.access_v2 import AccessNoticeV1
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    storage = world.agent.task_manager.storage_settings
+    people = PeopleDirectory(world.access, TEAM)
+    departures = PersonDepartureRepository(storage)
+    heartbeats = HeartbeatStore(db_path=str(storage.sqlite_path), storage_settings=storage)
+
+    async def _noop_stop(_person_id: str, _reason: str, _command_id: str) -> tuple[int, list[str]]:
+        return (0, [])
+
+    async def _noop_team_data(_person_id: str, _command_id: str | None) -> list[str]:
+        return []
+
+    def _send_notice_once(
+        *,
+        notice_id: str,
+        kind: AccessNoticeKind,
+        title: str,
+        summary: str,
+        recipient_person_id: str | None = None,
+        roles: tuple[str, ...] = (),
+    ) -> None:
+        world.access.create_notice(
+            AccessNoticeV1(
+                notice_id=notice_id,
+                team_id=TEAM,
+                kind=kind,
+                recipient_person_id=recipient_person_id,
+                recipient_roles=list(roles),
+                title=title,
+                summary=summary,
+                created_at_utc=now,
+            )
+        )
+
+    deps = DepartureDependencies(
+        team_id=TEAM,
+        actor_principal_id="team_services",
+        people=people,
+        departures=departures,
+        schedule_store=world.store,
+        heartbeat_store=heartbeats,
+        layout=None,
+        security_layer_mode="broker",
+        stop_person_tasks=_noop_stop,
+        stop_person_objectives=_noop_stop,
+        delete_person_team_data=_noop_team_data,
+        send_notice_once=_send_notice_once,
+        clock=lambda: now,
+    )
+    asyncio.run(settle_departed_people_with_deps(deps, now=now))
+
+
 def test_departed_owners_are_handled_first_and_unused_schedules_reported_once(world) -> None:
     _people(world, **{ANN: PersonStanding.REMOVED, BEN: PersonStanding.DISABLED, CAROL: PersonStanding.ACTIVE})
     world.store.add(_schedule("sched_ann", ANN))
@@ -106,6 +167,9 @@ def test_departed_owners_are_handled_first_and_unused_schedules_reported_once(wo
     gone.payload_meta.to_named_agent_type = "GoneAgent"
     world.store.add(gone)
 
+    # C05: team_services owns mutating departure sweeps and records the summary;
+    # lead maintenance check_schedules reads that summary read-only before checking stale schedules.
+    _run_departure_sweep(world, now=NOW)
     sentence = asyncio.run(check_schedules(world.agent))
 
     # Ann was removed and Ben disabled: their own schedules are deleted, and

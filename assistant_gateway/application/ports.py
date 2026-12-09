@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from custom_messages.contracts.access_v2 import (
@@ -11,10 +11,19 @@ from custom_messages.contracts.access_v2 import (
     OnboardingAccountKeysV1,
     PersonCredentialDeletionV1,
 )
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 
 
-GatewayManagerEnvelopeHandler = Callable[[MessageEnvelope], Awaitable[None]]
+class GatewayMessageServerReconnecting(RuntimeError):
+    """The message server is reconnecting and the message was not sent.
+
+    The gateway's protocol 1 work and team-services boundaries raise it when the
+    message server is reconnecting or unavailable, so application code catches
+    it without importing the transport layer. Nothing was handed to the client's
+    buffer, so it is never delivered later.
+    """
+
+    def __init__(self, message: str = "The message server is reconnecting; please try again shortly.") -> None:
+        super().__init__(message)
 
 
 class GatewaySecureBrokerRefusal(RuntimeError):
@@ -32,6 +41,13 @@ class GatewaySecureBrokerRefusal(RuntimeError):
         self.message = message
         self.status = status
         self.reason_code = reason_code
+
+
+@runtime_checkable
+class GatewayDeliveryRefLookup(Protocol):
+    """Opaque delivery references of the gateway's chat sessions."""
+
+    def ref(self, session_key: str) -> str: ...
 
 
 @runtime_checkable
@@ -69,45 +85,18 @@ class GatewayIdGenerator(Protocol):
 
 
 @runtime_checkable
-class GatewayManagerTransport(Protocol):
-    """Publish typed gateway envelopes to the manager transport boundary."""
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish durable user or scheduled work."""
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish non-durable operational control traffic."""
-
-
-@runtime_checkable
-class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
+class GatewayManagerRuntime(Protocol):
     """Own the gateway's connection to its manager messaging runtime."""
 
     @property
     def connected(self) -> bool:
         """Return whether the runtime connection is active."""
 
-    async def connect(
-        self,
-        *,
-        on_response: GatewayManagerEnvelopeHandler,
-        on_operational: GatewayManagerEnvelopeHandler,
-        on_presence: GatewayManagerEnvelopeHandler,
-    ) -> None:
-        """Connect and install the gateway's inbound envelope handlers."""
+    async def connect(self) -> None:
+        """Connect the gateway messaging runtime and start its protocol 1 host."""
 
     async def close(self) -> None:
-        """Close subscriptions and the underlying runtime connection."""
+        """Close the protocol 1 host and the underlying runtime connection."""
 
     def stopped_receivers(self) -> tuple[Any, ...]:
         """Receive loops that ended without being asked to (shown on the Status page)."""
@@ -115,23 +104,11 @@ class GatewayManagerRuntime(GatewayManagerTransport, Protocol):
     async def jetstream_usage(self) -> Any:
         """The messaging account's stored messages and limits, or None when it keeps none (Status page)."""
 
-    async def manager_has_live_consumer(
-        self,
-        manager_id: str,
-    ) -> bool | None:
-        """Return whether the manager route has an active consumer when known."""
+    async def team_streams(self, team: str) -> Any:
+        """The team's protocol 1 streams with their limits and sizes, and those the server could not measure.
 
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        """Store an attachment object in the messaging runtime."""
+        None without JetStream (Status page).
+        """
 
 
 @runtime_checkable
@@ -353,14 +330,6 @@ class GatewaySecureBroker(Protocol):
         needs no account, or a team link by someone who is not an
         administrator).
         """
-
-    async def execute_approved_signup(
-        self,
-        *,
-        request: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        """Attempt or classify an approved signup workflow."""
 
     async def get_collection_status(
         self,

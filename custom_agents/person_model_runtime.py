@@ -25,7 +25,7 @@ How a turn uses it, without touching the agent's own model settings:
   (``access_control.task_identity``), never from message fields.
 - **Using it.** ``PersonModelHook`` runs before every model call and sets the
   model of the Strands agent being called to the turn's choice: the person's
-  model, or the team's for work for nobody. A resumed task turn, a
+  model, or the team's for work for nobody. A resumed interrupted task, a
   fresh Strands agent made for a turn, and a rebuild after failover or a live
   settings change all go through it. The turn settings
   (``TurnRuntimeSettings``) show its provider, model, address and image
@@ -490,7 +490,7 @@ class PersonModelHook(HookProvider):
 
         work = current_task_work()
         if work is not None:
-            # Ensure the person's model bundle is bound even if a caller entered without select_turn_model.
+            # A resumed interrupted turn did not run select_turn_model again.
             person = person_for_task(self._agent, work.task_id)
             current = work.person_model
             if current is None or current.person_id != person:

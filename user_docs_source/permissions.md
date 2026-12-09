@@ -207,9 +207,11 @@ and the next step:
    get no notice: TeamLead's access is what you already agreed to. Otherwise
    the agent calls `request_access` with a reason.
 2. Otherwise the request waits in the **Inbox**, and the agent's task pauses.
-   If the person the task works for holds the access, only that person
-   decides. If they do not hold it, or the task works for nobody, an
-   administrator decides, and approving gives the person the access as well.
+   If the person the task works for holds reusable access (a lasting or
+   task-wide grant, not a one-time grant), only that person decides. If they do
+   not hold reusable access (or lose it while the request waits), or the task
+   works for nobody, an administrator decides, and approving gives the person
+   the access as well.
 3. The request is announced once in the task's conversation when the person
    there can decide it; otherwise in the chat that receives proactive
    messages, when its owner can decide it. Decide in the Inbox
@@ -265,28 +267,53 @@ words. On an access request:
   also says what approving does to access the agent already has on the tool,
   for example "TeamArchitect now has read access to Schedules until someone
   removes it. Approving replaces it."
-- **One use, in this task** (`one_time`) lets the agent use the access once
-  during this request. When the person the task works for did not already hold
-  that access, the approval gives that person one use for that agent in the
-  same request too. The first allowed call uses up one one-time grant on each
-  side that needs one, in one all-or-nothing step (including when one tool call
-  needs a second decision such as `code:unconfined`, saving a review lesson to
-  `fn:knowledge`, execution or SSH checks, or opening folders); a refused call,
-  a read-only check, or a staged change waiting in the Inbox uses nothing, and
-  a side that already holds lasting or standard access for the call keeps any
-  one-time grant untouched. Once a call's access checks pass, the one-time
-  grants for that call are used even if the tool fails later for a non-access
-  reason (such as a command exiting with an error or the task being stopped).
-  One use covers one tool call: a one-time `code:unconfined` grant
-  covers one `shell` or `python_env` call (including all commands in that
-  call), and a one-time folder grant covers one tool call that may check or
-  open several files in the folder (for example, reading and then writing with
-  a write grant), after which the next tool call is refused. One-time access to
-  a single shared file covers only that file. A block or a removal still takes
-  effect at once, even inside that call. For changes that can apply without an
-  Inbox review (`fn:model_choice` and `fn:team_skills`), a one-time grant
-  covers one applied change; the next change in the same request waits in the
-  Inbox.
+- **One-time approvals** cover one allowed tool call during this task for both
+  the agent and the person the task works for. When an administrator approves a
+  one-time request because the person lacks access, the person's one-time grant
+  is tied to the requesting agent type so another agent working on the same
+  request cannot spend that approval first. When a single tool call needs
+  more than one access decision (such as `code:unconfined`, saving a review
+  lesson to `fn:knowledge`, a web research call and its backing web service
+  `http:exa`, `http:brave-search`, or `http:crawl4ai`, a `set_up_tools` call
+  and its `procedure:tool_setup` check when the call reaches the broker,
+  execution or SSH access checks, or opening folders), all required checks on
+  both sides are decided together so one-time grants are used in one
+  all-or-nothing step. A refused call (including when a backing web service or
+  `procedure:tool_setup` is blocked or denied), or a check that only looks at
+  access without running the tool, uses nothing on either side. Whenever the
+  agent side or the person side already holds lasting or standard access for the
+  call, that side keeps its one-time grant untouched. Once a call's access
+  checks pass, the one-time grants for that call stay used even if the tool
+  fails later for a non-access reason (such as a command exiting with an error,
+  a missing or expired linked account, an unlisted host, or the task being
+  stopped). One use covers one tool call: a one-time `code:unconfined` grant
+  covers one `shell` or `python_env` call (including all commands in that call),
+  a one-time `fn:web_research`, `http:exa`, `http:brave-search`, `http:crawl4ai`,
+  or `internet` grant covers one allowed web research call across both the agent
+  check and the broker check, a one-time `fn:tool_setup` or
+  `procedure:tool_setup` grant covers one allowed `set_up_tools` call (when a
+  paused `set_up_tools` call resumes and finds its stored setup run, it makes no
+  broker request, so it is decided on `fn:tool_setup` alone, uses no
+  `procedure:tool_setup` grant, and is not affected by a `procedure:tool_setup`
+  block), a one-time `fn:execution_control` grant covers one allowed
+  broker-backed SSH tool call across both the agent check and the broker check,
+  and a one-time folder or file-share grant covers one tool call that may check
+  or open several files in the folder, after which the next tool call is
+  refused. For staged changes (`apply_change`), a one-time grant on
+  `fn:changes` stays unspent while the change waits in the Inbox (or if the
+  plan is stale or refused) and is consumed atomically with claiming the
+  approval right before applying; for changes that can apply under held access
+  (such as model choice, team skills, or history clean-up), a one-time grant on
+  `fn:changes` or the change target covers one applied change (consumed together
+  right before applying), after which the next change in the same request waits
+  in the Inbox.
+  A block or a removal still takes effect at once on every check that
+  the call actually runs. Execution jobs and SSH sessions that rely on held
+  access (including polling a running command with `get_execution_ssh_command`)
+  require lasting access on both the agent and the person rather than one-time
+  approvals — if either side holds only a one-time grant, the call is refused
+  before anything is used, so give lasting access (`Until I remove it` or a time
+  limit) for those tools instead.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
@@ -335,14 +362,15 @@ as "Switch TeamArchitect to deepseek/deepseek-v4.1-flash (images on). Takes
 effect now.": only values that change are named, and it says when the change
 takes effect (now, or after a restart). Approving
 applies that plan once; if the file or the running work changed meanwhile,
-TeamLead must stage it again. Administrators approve these changes; a setting
-that belongs to one person, such as their own delivery target, can also be
-approved by that person. Team skills are the team's own: an administrator can
+TeamLead must stage it again. Administrators approve these changes. A few
+settings are marked so that the person who asked may approve them too (today
+the proactive delivery target and the context-debug dump settings); a plan
+made only of those settings can also be approved by the person who asked. A
+plan that mixes one of them with any other setting waits for an administrator.
+Team skills are the team's own: an administrator can
 let TeamLead install and remove them itself (full access to `fn:team_skills`),
 and then every change sends administrators a notice; without that, you approve
-each change the same way. When that access was given for one use, applying one
-change uses it up and the next change waits in the Inbox. With authorization
-off, TeamLead asks for your
+each change the same way. With authorization off, TeamLead asks for your
 agreement in the chat instead.
 
 **Switching models (model choice).** Switching an agent's model is the one
@@ -385,6 +413,82 @@ With authorization off (`authorization.enabled: false`, see
 without asking, the access tools are not given to agents, and the sandbox, the
 broker, and the protected folders still apply.
 
+## Cleaning up your chat history
+
+Your chats and finished tasks are kept until you delete them. To delete
+some, ask TeamLead, for example "delete my chats and finished tasks from before
+April" or "delete the trip planning conversation". TeamLead can show you what
+you have stored first: your conversations with their size and dates, and how
+much is older than 30, 90, 180 and 365 days.
+
+- **What is deleted.** For chats: the conversation in every chat app (Web
+  Chat, Telegram, Discord and the others), with its summaries, saved tool
+  outputs and uploaded files. A clean-up by date also deletes your older
+  messages outside conversations, including the **Updates** and **Memory
+  review** threads. For finished tasks: the tasks and the tasks delegated from
+  them. Remembered facts are kept; you manage them under **Memories**.
+- **What is kept.** The conversation you are asking in, conversations with
+  work still running, and everything newer than the date you name. A
+  conversation that is only partly deleted keeps its newer messages, and in
+  Web Chat it is then named after its earliest remaining message. A file sent
+  with that earliest remaining message can be deleted with the older ones; if
+  the team says it is no longer stored, send it again. A file you send with
+  your answer to a question stays with the chat you sent it in, also when the
+  question came from scheduled work with its own conversation: cleaning up
+  that chat deletes the file, cleaning up the scheduled work's conversation
+  does not. A Web Chat
+  thread left empty disappears from the list; another chat continues, and its
+  next message starts a new conversation.
+- **Who decides.** Only you. Each clean-up waits for you in the Inbox, where
+  the card lists the conversations by the start of their first message, their
+  dates and size. Once you decide, the card keeps only their ids, dates and
+  counts. Administrators cannot approve your clean-ups, delete your history or
+  let TeamLead do it for you.
+- **Without asking each time.** Turn on **Let TeamLead clean up my history
+  without asking** under **Settings → Access → By Agent Type**, or send
+  `/access grant agent-type:TeamArchitect fn:history_cleanup full`. TeamLead
+  then applies each clean-up you ask for at once. It keeps this to itself and
+  never passes it to other agents. Turn the switch off, use **Remove** on the
+  row, or `/access revoke <grant id>` to go back to approving each clean-up.
+  It is never part of a starter profile.
+- **You are told every time.** After every clean-up your Inbox gets a notice
+  with what was deleted (counts and sizes, never the content) and how it was
+  approved; when TeamLead used your permission, the notice lets you remove
+  that permission. A schedule you made yourself can also ask TeamLead to clean
+  up regularly; the runtime's own schedules never do.
+- **Open pages.** A Web Chat page that is already open keeps showing deleted
+  messages until you reload it.
+
+With authorization off, TeamLead asks for your agreement in the chat before
+each clean-up.
+
+## Publishing team knowledge pages without asking
+
+Agents working for you only *propose* changes to team knowledge pages; each
+proposal waits under **Knowledge → My proposals** until you or the knowledge
+curator publish it. When you ask an agent for many team pages, you can approve
+them ahead of time instead (tool `fn:knowledge_publish`):
+
+- **Ahead of a request.** Before writing several team pages for you, an agent
+  asks once. In the Inbox, **Approve** with **Keep for later tasks** unticked
+  covers that request's pages; ticked, it also covers later requests until you
+  remove it. When TeamLead asks with **TeamLead may hand on** ticked, the
+  agents it asks to help get it too.
+- **For all your work.** Turn on **Let agents publish team pages without
+  asking** at the top of **My proposals**, or send
+  `/access grant agent-type:TeamArchitect fn:knowledge_publish write --delegate-depth 1`.
+  TeamLead passes it on to the agents it asks to help with your work. Turning
+  the switch off removes every approval of this tool for your work, including
+  ones for a single request, and agents propose again from their next change.
+- **What still waits for you.** Changes with private details the fixed rules
+  notice (contact details, birth dates, text copied from your memories) stay
+  proposals. Passwords, keys, tokens and identity numbers are refused as always,
+  and the agents' write limits still apply. The page history says "published
+  with advance approval", never the agent's own description of your work.
+- One-time approvals are never offered for it: one page is not a request's
+  pages. With access control off (`authorization.enabled: false`) there are no
+  approvals, so agents always propose and you publish from **My proposals**.
+
 ## Access proposals
 
 Some access cannot be handed on or asked for one tool at a time: a service that
@@ -421,10 +525,11 @@ once. A proposal can contain:
   command-line tools, and noting explicitly that workspace files under
   `team/tools/<name>/` are not deleted for a command-line tool) along with
   every active grant, active whole-tool or single-operation block, and active
-  account or gate link that approval will revoke (in the Inbox, non-admin
-  viewers see only their own and team-wide detail rows);
+  account or gate link that approval will revoke;
 - access for TeamLead to tools, tool sets or folders (a level on a whole tool,
-  never one operation), optionally with the right to hand it on to workers'
+  never one operation; folder grants must name a folder rather than an existing
+  file and use the exact on-disk spelling of existing paths), optionally with
+  the right to hand it on to workers'
   tasks; a worker type may get access only for this task, since workers keep
   nothing between tasks;
 - restrictions (blocks) on agent types;
@@ -442,10 +547,10 @@ widen access or affect existing restrictions carry a warning: **New host**,
 **Credentials to new host**, **Private address** (a host on a local or private
 network), **Block widens to whole tool** (`block_widened`), **Blocked route
 changes** (`block_moved`), **Full access**, **Can hand on**, **Runs code** or
-**New folder**. The access in a proposal serves the work of the person the
-proposal's task works for. When that person lacks the access, the proposal
-gives it to them too, on its own row. A person's own folder is never part of a
-proposal; its owner shares it instead.
+**New folder**. The access in a
+proposal serves the work of the person the proposal's task works for. When that
+person lacks the access, the proposal gives it to them too, on its own row. A
+person's own folder is never part of a proposal; its owner shares it instead.
 
 An administrator approves or denies the proposal as a whole: in the Inbox,
 where each row that gives access has its own **Keep for later tasks** box
@@ -457,22 +562,28 @@ matches what was reviewed, and that the administrator may give or revoke each
 item, adds, replaces or removes the tool files, and stores the access, blocks,
 data folders and revocations (including revoking every active grant,
 whole-tool or single-operation block, and account or gate link for removed
-tools, and clearing their saved setup and sharing state) in one step. If any
-part fails, new files are removed, replaced and removed files are restored,
-nothing is applied, and the reason is shown. TeamLead's waiting task then
+tools, and clearing their saved setup state) in one step. If any part fails,
+new files are removed, replaced and removed files are restored, nothing is
+applied, and the reason is shown. TeamLead's waiting task then
 continues and learns what was applied.
 
 When the proposal asked for an account link or a team gate link, the
-administrator who approved it chooses the credential straight away: the
-approved card shows a link such as **Choose the credential for Portainer** (or
-**Choose the team gate credential for Portainer**), and a notice with the same
-link waits in the Inbox, so a decision made with a chat button can be finished
-there. Only the administrator who approved sees that button; it stays on the
-Web Chat card across reloads (and the Inbox notice keeps the link in Settings)
-until the form is used, closed or expires, and is then replaced on the card by
-a short line saying what happened (if the form's time runs out while the
-gateway is still checking with the broker, the card briefly says it is checking
-whether the form finished for up to about a minute first). The broker's form
+administrator who approved it chooses the credential straight away. In Web Chat
+the broker's form, such as **Choose the credential for Portainer** (or **Choose
+the team gate credential for Portainer**), appears as a secure card in the
+conversation: under the request's card when you approved it there, or after
+the latest message when you approved it in the Inbox (its **Show in the
+conversation** button takes you there). A notice with the same link waits in
+the Inbox, so the form can also be opened from there. Only the administrator
+who approved sees the inline form or fallback link; it stays available across
+reloads while the form is open, and once each form is used, closed or expires
+the approved card clears the prompt (or fallback button) and shows a short line
+saying what happened (if the form's time runs out while the gateway is still
+checking with the broker, the card briefly says it is checking whether the form
+finished for up to about a minute first). If you finish or decline the form in
+its own tab or on another device, its card in the conversation closes to "This
+secure page is closed." (or the expired line if its time ran out) while the
+approved card says whether it was done or declined. The broker's form
 can also take a new credential in the same step
 ([Account links](#account-links)). TeamLead's task keeps waiting until those
 forms are used, closed or expired, and then learns which credentials were
@@ -527,7 +638,10 @@ Administrators turn internet access off with a [block](#blocking-access):
   whole `internet` set.
 
 The block applies from the next action; `/access unblock <block id>` turns
-internet access on again.
+internet access on again. Blocking an individual backing web service (`http:exa`,
+`http:brave-search`, or `http:crawl4ai`) refuses the matching web research tool
+call before it runs, leaving any one-time grant untouched and writing no
+research artifact.
 
 ## Files and folders
 
@@ -548,11 +662,37 @@ Control files, databases, runtime records, credentials, the instance
 configuration and other people's folders (except what they shared) are never
 reachable, whatever the grants say.
 
-**Folder names.** Grants, requests, shares and blocks name a folder by where
-it sits, never by its path on the host: `team/…`, `agents/…`, `data/<name>/…`,
-or `users/<folder>/…` for a person's folder, for example `data/reports/2026`
-or `team/finance`. Access to a folder covers everything inside it. Reading a
-file needs `read`, and creating or changing one needs `write`.
+**Folder names and exact spelling.** Grants, requests, shares and blocks name a
+folder by where it sits, never by its path on the host: `team/…`, `agents/…`,
+`data/<name>/…`, or `users/<folder>/…` for a person's folder, for example
+`data/reports/2026` or `team/finance`. Access to a folder covers everything
+inside it. Reading a file needs `read`, and creating or changing one needs
+`write`. Existing paths must use the exact spelling on disk (letter case and
+Unicode normalization) across file tools, shares, grants, blocks, requests and
+proposals: a mismatch is refused with the disk's exact spelling up to the first
+mismatched component (without inspecting deeper paths), so an agent cannot
+sidestep a block on macOS, Windows or Docker Desktop bind mounts. New files
+being created and paths that do not exist yet are accepted as typed. Folder
+grants (`request_access`, `propose_access_change`, `/access grant` and
+`assistant_cli access grant --folder`) only open folders; if a path names an
+existing file, creating or applying the grant is refused at once and names the
+containing folder to grant instead (or `/share` for a person's own file).
+`request_access` refuses blocks and private person folders before checking the
+disk. `request_access` and `propose_access_change` refuse a file path or a
+misspelling at once only when the agent asking can already read the folder that
+holds the path. Otherwise the request goes to a person as usual, whether or not
+the path exists, so an agent cannot use requests to find out which files exist
+in a folder it cannot read. For the same reason, TeamLead hands folder access
+on to a worker without asking only when the worker can already read the folder
+that holds the path; otherwise a person decides, even where TeamLead could
+normally hand it on. The same checks run when an approval is applied: if
+the path turns out to be a file or misspelled, nothing is granted, the request
+closes as refused with the reason, the Inbox shows **Approved, not applied**
+with that reason, and the waiting agent is told so it can ask again with the
+corrected path. In an access workflow, the refused request holds its step open
+until the corrected request succeeds. If the folder cannot be checked at that
+moment (for example, a data folder on a network drive that is offline), the
+request keeps waiting instead.
 
 **Standard access.** Every agent and every person holds `write` on `team/` and
 `agents/` without a grant. An agent may also use the folder of the person its
@@ -572,13 +712,26 @@ request_access(folder='data/reports/2026', level='read', reason='Summarize the 2
 The request goes through the same steps as a request for a tool (see
 [How agents get access](#how-agents-get-access)). A worker's task gets a
 folder from TeamLead's access the same way as a tool, only a folder inside the
-one TeamLead holds, and TeamLead can block a worker from one in the current
-request with `restrict_access(agent_type=..., folder=..., reason=...)`. People give and
-block folders with `/access` and `assistant_cli access` (examples below).
+one TeamLead holds, and TeamLead can block a worker from a folder or file path
+in the current request with `restrict_access(agent_type=..., folder=..., reason=...)`.
+TeamLead does not pass on a folder that holds a file or folder TeamLead itself
+is blocked from, because the worker would get the blocked path with it; the
+worker then asks with `request_access` and a person decides. If the person
+approves, the worker gets the whole folder for its task, including the path
+TeamLead is blocked from, because that block applies only to TeamLead; with
+**Keep**, TeamLead also keeps the folder for later tasks but still does not
+pass it on while the block is inside it. To keep a file from every agent,
+block it for the `worker` role as well (`--role worker`), or, to keep it
+from people too, for the whole team (`--team`).
+People give and block folders (and block file paths) with `/access` and
+`assistant_cli access` (examples below).
 
 A grant, revocation or block applies to the next file an agent opens. An
-allowed answer is kept for up to 10 seconds per folder, so a grant that ends
-at a set time can still be used for those few seconds.
+allowed answer for a folder is kept for up to 10 seconds per folder (excluding
+any blocked direct children, which are always checked against the access
+service), so a grant that ends at a set time can still be used for those few
+seconds. Access to a single shared file is kept only for that exact file and
+never opens its sibling files or its parent folder.
 
 **Links.** File tools look at where a path really points. A link inside the
 person's folder that points at their own files works; a link that points
@@ -613,8 +766,20 @@ copies it once into `scratch/sent/` of that person's folder, recording the
 copy's fingerprint (SHA-256). Every chat and Web Chat send that copy only while
 it still matches, so the file the person receives is the file that was
 checked; a copy that was changed or replaced by a link afterwards is not sent,
-and Web Chat shows it as no longer available. Copies are deleted with the rest
-of `scratch/` ([Scratch retention](configuration.md#scratch-retention)).
+and Web Chat shows it as no longer available. In Web Chat, every attachment
+response is sandboxed with `nosniff` so attachments cannot run scripts on the
+Web Chat site: PNG, JPEG, GIF, and WebP images open inline, audio and video play
+in the chat and download if opened directly in a new tab, and all other files
+(including SVG and HTML) download as binary attachments. Copies are deleted
+with the rest of `scratch/` ([Scratch retention](configuration.md#scratch-retention)).
+
+After an upgrade, a message an agent sent with the older attachment format can
+arrive without some of its files. The gateway checks every attachment again
+and leaves out a file whose stated kind does not match its media type (for
+example an SVG, HEIC or other non-PNG/JPEG/GIF/WebP image marked as an image, or
+a PNG marked as a document) or whose `content_type` is not a media type (such
+as `png`). The message text still arrives, and the gateway log records each
+left-out file as `outgoing_attachment_skipped`.
 
 With authorization off there are no folder decisions: agents use the task's
 folders and every data folder, read-only where it was registered so.
@@ -752,9 +917,19 @@ works for, checked for every command:
   work are made available read-write where both may write, read-only where
   they may only read, and not at all otherwise. One-time grants do not count
   here, because a command keeps its folders until it ends. The sandbox cannot
-  leave out part of a folder, so a folder with a blocked folder inside it is
-  left out entirely; the command result's sandbox note says so, and file tools
-  still reach the rest.
+  leave out part of a folder, so a folder with a blocked folder or file inside
+  it is left out entirely; the command result's sandbox note says so, and file
+  tools still reach the rest. This holds for a block on a single file too: a
+  block on one file in a person's own folder or in `team/` keeps that whole
+  folder out of every shell and Python command the block applies to, even
+  when it is the folder commands start in, and for as long as the block
+  exists, including after the file itself is deleted. To give code the folder
+  back, remove the block with `/access unblock <block id>` (`/access list`
+  shows its id). Code mounts are folders only, and the sandbox
+  never mounts a folder whose path contains a symbolic link, whose stored
+  spelling does not match the path on disk, or that the runtime
+  itself cannot open; those are skipped with a sandbox note and a warning log
+  (and any link appearing after planning is refused before the command starts).
 - **Network.** Commands can open network connections when the agent and its
   person hold [internet access](#internet-access), which everyone has until
   someone blocks it. The level on `code:shell` or `code:python` has nothing to
@@ -818,21 +993,29 @@ checks the following, whether authorization is on or off:
    broker never accepts the secret itself. A gateway or agent started by hand
    with the `team.env` value makes its own token from it at start.
 2. **Who the task works for.** When the gateway accepts a request, it signs a
-   record of the person and their current team roles (a *signed task
-   context*). The manager's scheduler signs one for each scheduled run's
-   owner, and the manager runtime also uses that same scheduler key (under its
-   own signature domain) to sign the team lead's guidance status replies so the
-   gateway can verify them with `ACCESS_CONTEXT_VERIFY_KEYS`. Delegated tasks
-   carry the record unchanged, so a later step cannot
-   change whom the work is for. The broker refuses a request whose record is
-   missing, forged, or names a different person. The signing keys
-   (`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,
-   `ACCESS_CONTEXT_VERIFY_KEYS`) are generated into `team.env` with the other
-   internal credentials; do not edit them.
+   protocol 1 *authority token* with its host certificate, naming the person by
+   their opaque reference (`person_ref`) and the root task. For scheduled runs,
+   the team services process (which holds the `scheduler` role) signs the run's
+   authority token or standing schedule permit; no agent or model-running
+   process holds a signing key. Delegated tasks carry the token unchanged, so a
+   later step cannot change whom the work is for. Every verifier resolves the
+   person's current standing and roles live from the team's people records and
+   checks the current revocations record, refusing requests whose token is
+   missing, forged, expired, from another team, or signed by a revoked
+   certificate. Host keys and certificates are managed automatically by the
+   installation authority rather than stored in `team.env`.
 3. **What the operation is and its level**, from the tool catalog.
 4. **For web requests, the web API tool that covers the host.** Requests to
    any other host are refused (`access_unlisted_host`). Public pages remain
    available through the web research tools.
+5. **For `gh`, `gog` and installed CLIs, that the argument list can be read.**
+   A list the command parser refuses (for example a combined short flag such
+   as `-abc`, a `--` separator, an option between command words, arguments
+   sent as one string instead of a list, or a `gh api` line with an unknown
+   or repeated option) is refused with `cli_command_line_rejected` before any
+   access decision, even for full access holders. The reply says what to
+   change; there is no access to request, because no grant makes the line
+   readable.
 
 With authorization enabled, the broker then checks that the agent holds the
 needed level for the work of the person it works for, and that the person
@@ -841,6 +1024,16 @@ administrators hold full access to team tools, members hold the standard tool
 set and sandboxed code, and anything else needs a grant. For a personal login, such as a person's
 own Google or GitHub sign-in, the person counts as its owner, so only the
 agent needs a grant.
+
+Local files a `gog` command reads or writes (`drive upload`, `--attach`,
+`--out` and similar) are decided too, file by file, for the same agent and
+person, by the same rules as the agent's own file tools. A block on a file or
+folder, or a folder the person may not use, refuses the command with
+`access_denied` before it runs. Every agent's standard access already
+includes the shared `team/` and `agents/` folders, so a worker's narrower
+handed-on access does not limit these files there. Credential files (such as `.env`,
+`team.env`, `.ssh` keys or `.pem` files) are always refused, as they are for
+the file tools, so no grant lets a command upload or overwrite one.
 
 Last, if the tool uses a stored credential, the broker picks it through an
 [account link](#account-links).
@@ -943,7 +1136,9 @@ work, give access to TeamArchitect with `--delegate-depth 1`: its workers get it
 for each task. Only a team default (`--everyone`, administrators) may go to a
 worker type directly. Name the target as a tool (`cli:github`), a tool set
 (`github`), or a folder: a name with `/` (`data/reports/2026`), or
-`folder:team` for a whole shared folder. `/access revoke` removes all of that
+`folder:team` for a whole shared folder. Folder grants refuse existing file
+paths (naming the folder to grant instead, or `/share` for a person's file) and
+require the exact on-disk spelling of existing paths. `/access revoke` removes all of that
 agent's access to the tool, and what was handed on from it. `/access requests` lists agents'
 requests you can decide, with a link to the Inbox where you decide them.
 `/access profile` shows or sets [TeamLead's standing access for your
@@ -962,8 +1157,8 @@ single-person mode) and that nothing needs to be given or blocked;
 ### Blocking access
 
 A block stops an agent type, one agent, a person, everyone with a role, or the
-whole team from using a tool set, a tool, one of its operations, or a folder,
-whatever grants exist. It applies from the next action, and blocks always win
+whole team from using a tool set, a tool, one of its operations, a folder, or a
+file path, whatever grants exist. It applies from the next action, and blocks always win
 over grants, including standard access such as [internet
 access](#internet-access). An administrator's block is immediate and recorded
 in the access log. Use blocks to stop access now.
@@ -982,6 +1177,10 @@ assistant_cli.py access block --config /data/instance_config.yaml \
 assistant_cli.py access block --config /data/instance_config.yaml \
   --agent-type ResearchComparisonAgent --folder team/finance --reason "Payroll files"
 
+# Block one file while leaving sibling files in the same folder readable.
+assistant_cli.py access block --config /data/instance_config.yaml \
+  --agent-type WebResearchAgent --folder team/finance/payroll.csv --reason "Payroll is private"
+
 # Turn internet access off for everyone in the team (--tool also takes a tool set).
 assistant_cli.py access block --config /data/instance_config.yaml \
   --team --tool internet --reason "Offline week"
@@ -993,13 +1192,15 @@ assistant_cli.py access unblock grant_4567efgh --config /data/instance_config.ya
 | Option | Meaning |
 | --- | --- |
 | `--agent-type`, `--agent`, `--person`, `--role`, `--team` | Who is blocked: every agent of a type, one agent by id, a person and every agent working for them, everyone holding a role (such as `worker` or `member`), or the whole team (exactly one) |
-| `--tool`, `--operation`, `--folder` | What is blocked: a tool id or tool set id (such as `internet`), one operation as `tool#operation`, or a folder below `team/`, `agents/` or `data/<name>/` (exactly one) |
+| `--tool`, `--operation`, `--folder` | What is blocked: a tool id or tool set id (such as `internet`), one operation as `tool#operation`, or a folder or file path below `team/`, `agents/` or `data/<name>/` (exactly one) |
 | `--reason` | Why; required, and shown wherever the block is listed |
 | `--hours` | End the block after this many hours; without it the block lasts until removed |
 | `--replace <block id>` | Replace a block on a removed operation with a block on a current operation of the same tool, for the same subject. Keeps the old expiry; cannot be combined with `--hours` |
 
 In chat, `/access block <who> <target> --reason "why" [--hours 24]` names who
-as `agent-type:<Type>`, `agent:<id>`, `user:<id>`, `role:<name>` or `team`.
+as `agent-type:<Type>`, `agent:<id>`, `user:<id>`, `role:<name>` or `team`,
+and accepts a tool, tool set, operation, folder, or file path (for example
+`/access block agent-type:WebResearchAgent team/finance/payroll.csv --reason "Payroll is private"`).
 
 Who may block and unblock:
 
@@ -1013,10 +1214,31 @@ Who may block and unblock:
 - `revoke` does not remove blocks; use `unblock`.
 - An agent that is blocked is told so when it tries the tool, and asking for
   access is refused, because no grant can override a block.
-- A folder block covers everything inside the folder, including the standard
-  `team/` and `agents/` access. Shell and Python commands then do not get the
-  folder that contains the blocked one at all (see
-  [Shell and Python code](#shell-and-python-code)).
+- A block on a folder covers everything inside the folder, including the
+  standard `team/` and `agents/` access. A block on a file path stops file
+  tools from reading, writing, moving, or inspecting that file (including
+  before the file is created), while sibling files stay accessible and the
+  blocked file's name and size still show in its folder's listing. Shell and
+  Python commands then do not get the folder that contains the blocked folder
+  or file at all (see [Shell and Python code](#shell-and-python-code)).
+  Existing paths must use their exact on-disk spelling (letter case and Unicode
+  form) whenever files are opened or grants, blocks and shares are created, so
+  a different spelling cannot sidestep a block on macOS, Windows or Docker
+  Desktop bind mounts. Blocks on paths that do not exist yet are stored as
+  typed; if a file is later created under a different letter case or Unicode
+  form, the old block will not match that file. At gateway startup, Universal
+  Agents checks active stored grants and blocks without changing or deleting
+  them, logs warnings, and sends administrators an Inbox notice for any
+  confirmed legacy file-path grant or stored path whose spelling no longer
+  matches disk (targets that cannot be checked due to a temporary I/O error are
+  logged and checked again on the next start).
+- Folder grants cannot target an existing file: `/access grant`,
+  `assistant_cli access grant --folder`, `request_access`,
+  `propose_access_change` and approval apply steps refuse a folder grant whose
+  path names an existing file (even if the file appeared after the request was
+  made), telling you to grant the containing folder instead (or, for a person's
+  own file, to share it with `/share`). Single-file shares (`/share`) and
+  blocks on file paths remain allowed.
 
 TeamLead's `restrict_access` creates the same kind of block on a worker, but
 only for the request TeamLead is working on: it counts in that request, ends
@@ -1053,9 +1275,12 @@ showing 20 items per page:
 
 - **By Agent Type** starts with **TeamLead's standing access for your work**:
   the three [profiles](#how-agents-get-access), the one in use marked **In
-  use**, and **Save**, which changes only your own work. Below it, one card per
-  agent type, and one per scheduled job that holds access (**Scheduled job
-  <name>**), shows its access in groups, with one row per tool:
+  use**, and **Save**, which changes only your own work. Below them is
+  **Cleaning up your chat history**, a switch that lets TeamLead delete your
+  old chats and finished tasks when you ask without approving each clean-up
+  (see [Cleaning up your chat history](#cleaning-up-your-chat-history)). Below
+  that, one card per agent type, and one per scheduled job that holds access
+  (**Scheduled job <name>**), shows its access in groups, with one row per tool:
     - **Standard for its role**: access that comes with the role, such as the
       tools every agent needs, internet access, and write access to `team/`
       and `agents/`. It cannot be removed, but a block can stop it.
@@ -1180,14 +1405,16 @@ The broker sends account and gate credentials only to the tool's hosts, and a
 request cannot set a header or query value that either `credential_injections`
 or `gate_injections` sets. Both account secrets and gate values are removed
 from returned content and error text. When a web API request sets no
-`User-Agent` header, the broker sends a browser-like default (Chrome's reduced
-Linux User-Agent used by Helium); a `User-Agent` header set on the request
-keeps winning. Requests carry no credentials and no `${...}` placeholders.
-Redirects are returned to the agent, not followed, and the next request is
-checked again. TeamLead can propose changes to (`tool_changes`) or removal of
-(`tool_removals`) a proposal-written file (`proposed-*.yaml`) through
-`propose_access_change`, while operator-written files stay operator-edited.
-The broker reads these files again when they change. If a changed file is invalid, it keeps the previous
+`User-Agent` header, the broker sends `security_layer.api_request_user_agent`
+(configured in `config.yaml` or `instance_config.yaml`, defaulting to Chrome's
+reduced Linux User-Agent used by Helium); a `User-Agent` header set on the
+request keeps winning. Requests carry no credentials and no `${...}`
+placeholders. Redirects are returned to the agent, not followed, and the next
+request is checked again. TeamLead can propose changes to (`tool_changes`) or
+removal of (`tool_removals`) a proposal-written file (`proposed-*.yaml`)
+through `propose_access_change`, while operator-written files stay
+operator-edited. The broker reads these files
+again when they change. If a changed file is invalid, it keeps the previous
 definitions and logs `tool_catalog_reload_failed`; an invalid file at startup
 stops the broker.
 
@@ -1334,15 +1561,16 @@ open it:
   form in the chat of the person the task works for (see
   [Setup pages in chat](#setup-pages-in-chat)).
 - When an administrator approves an [access proposal](#access-proposals) that
-  asks for an account link, the form opens for that administrator: a link such
-  as **Choose the credential for Portainer** on the approved card in chat and
-  the Inbox, and in an Inbox notice. Only the administrator who approved sees
-  that button; it stays on the Web Chat card across reloads while the form is
-  open (while the Inbox notice keeps the link in Settings), and is replaced on
-  the card by a short line saying what happened once the form is used, closed
-  or expires (if its time runs out while the gateway is still checking with the
-  broker, the card briefly says it is checking whether the form finished for up
-  to about a minute first).
+  asks for an account link, the form opens for that administrator: in Web Chat
+  as a secure card in the conversation (**Choose the credential for
+  Portainer**), and as a link in an Inbox notice. Only the administrator who
+  approved sees that form or fallback link; it stays available across reloads
+  while the form is open (while the Inbox notice keeps the link in Settings),
+  and once each form is used, closed or expires the approved card clears the
+  prompt (or fallback button) and shows a short line saying what happened (if
+  its time runs out while the gateway is still checking with the broker, the
+  card briefly says it is checking whether the form finished for up to about a
+  minute first).
 
 The form shows whose account it is, which agents use it (**Used by**: the agent
 types holding access to the tool for your work, or for anyone's work for a team
@@ -1352,6 +1580,8 @@ you do one of two things and confirm:
 
 - **Use a stored credential** lists the stored credentials that have every
   field the tool needs: yours for your own link, the team's for a team link.
+  Temporary credentials show their UTC deletion time next to their name, and
+  credentials whose expiry has passed are hidden.
 - **Add a new credential** has one masked field for each value the tool needs.
   The broker saves the values in your own credentials, or in the team's for a
   team link, and links them in the same step. The new credential gets a name
@@ -1376,6 +1606,36 @@ people who already signed in to X keep working, while a person without their
 own X sign-in gets X's usual no-account result. A web API tool with
 `gate_injections` and no active gate link is refused before sending with
 `gate_link_missing` and `/link <tool_id> gate`.
+
+When a linked temporary credential reaches its expiry time, the broker stops
+using it immediately before any background cleanup runs. For a shared service,
+your expired personal link (and any personal link whose stored credential was
+deleted) is treated as absent so your work falls back to the team's shared
+account; otherwise requests are refused with
+`account_link_credential_expired` (or `account_link_missing`) and
+the `/link` command. The broker's 6-hour maintenance janitor — and deleting an
+already-expired credential by hand — deletes the expired credential, revokes
+every active link that used it, and sends one Inbox notice per revoked link (to
+the link's owner for a personal link, or to team administrators for a team or
+gate link) stating whether the team's shared account now applies or no linked
+account remains, along with the exact `/link` command.
+
+Agents that hold `write` access to `procedure:credentials` (and write access to
+the file's folder) can store a temporary secret they already hold in a task
+file with `credential.capture_file`. Captured credentials always expire
+(5 minutes to 90 days), stay strictly in the task person's own Sealbox scope,
+never replace credentials a person entered or team credentials, delete the
+source file after saving, and send the person one Inbox notice unless the
+operator sets `security_layer.credential_catalog.notify_on_agent_capture: false`.
+That switch only quiets routine captures: whenever the captured key is used by
+any of the person's active account links (whether on a re-capture or a first
+capture onto a previously linked key), the links keep working with the new value
+and the broker always sends an Inbox notice naming the credential, the linked
+tools, the expiry, and how to undo it with `/link <tool>` (recorded atomically
+with the saved credential and retried by the maintenance janitor if immediate
+delivery fails), so a person never silently signs in to a linked tool with an
+agent-supplied value. Captures whose `field_name` does not cover every field
+read by those active links are refused before anything is written.
 
 Operators can list links (including each link's `[account]` or `[gate]`
 purpose) and remove them (including gate links):
@@ -1664,7 +1924,10 @@ The task waits until everything is done, then continues on its own:
   explains which step is missing and who can do it, and ends the task.
 
 No access request or page is opened by the model itself: `set_up_tools` is the
-only way, and setting a tool up grants no access.
+only way, and setting a tool up grants no access. If `procedure:tool_setup` is
+blocked or denied for TeamLead or the person the task works for, `set_up_tools`
+is refused before it starts (rather than continuing without the broker's sign-in
+and account-link check), and any one-time grant stays unused.
 
 TeamLead does not check again each time: trusted code keeps each person's last
 known setup state per tool (from every tool call, setup page, `/link` and check,
@@ -1711,8 +1974,13 @@ Agents, and a final work step). You can also open
 over the ordinary requests you decide in the Inbox, and a plan grants nothing.
 
 Each step shows the requests the agent made for it and their current status:
-waiting for a decision, approved, approved and applied, denied, or withdrawn. A
-waiting request links to its Inbox review. A request made by a worker for its
+waiting for a decision, approved, approved and applied, denied, withdrawn
+because the task ended first, or withdrawn because the task moved to another
+agent. A request withdrawn because the task moved to another agent does not
+block its step: the new agent's replacement request takes over if it asks
+again, and otherwise the step explains that it is waiting to see whether the
+new agent asks again. A waiting request links to its Inbox review. A request
+made by a worker for its
 team lead's plan shows on the team lead's step with the worker's name. Requests
 that matched no single step are listed separately; so are folder requests,
 because steps name tools and changes, not folders.
@@ -1835,8 +2103,10 @@ current definition before any request is sent, carry a purpose (`account` or
   `access_account_links`, treats existing links as `account` links, and updates
   the one-active-link index to cover `(tool, owner, purpose)`. In team
   transfers, link purpose travels in the `access` section (v4, converting older
-  v3 exports on import) and `gate_injections` travel inside the tool files in
-  the `team_tools` section (still v1); the `settings` section remains at v9.
+  v3 exports on import), `gate_injections` travel inside the tool files in the
+  `team_tools` section (still v1), and `security_layer.api_request_user_agent`
+  travels in the `settings` section (v13, converting older v12 exports on
+  import).
 
 ### Upgrading to shared or private accounts
 
@@ -1906,21 +2176,17 @@ Account links replace credential bindings, OpenShell bindings, and
 stored-credential consent for MCP connections. Stored credentials stay where
 they are; each needs to be linked to its tool once.
 
-1. Stop Universal Agents and add the task-context signing keys to `team.env`.
-    Rerunning onboarding adds them, or run the following. It adds only missing
-    values and keeps existing ones:
+1. Stop Universal Agents. If your instance is missing internal credentials such
+   as `SECURE_TOOL_BROKER_TOKEN`, rerun onboarding or run the following (it adds
+   only missing values and keeps existing ones):
 
     ```bash
     .venv/bin/python scripts/generate_internal_credentials.py \
       --instance-name <name> --env-file <instance_root>/team.env --write
     ```
 
-    To use Docker secrets instead, set `ACCESS_GATEWAY_SIGNING_KEY_FILE` and
-    `ACCESS_SCHEDULER_SIGNING_KEY_FILE` to files holding the values that the
-    same script prints with `--print` in place of `--env-file ... --write`
-    (see [Docker](docker.md#useful-environment-variables)). Startup refuses
-    while either key is missing (`task_context_keys_missing`) and prints this
-    command.
+    When upgrading from 0.9, see [Upgrading](upgrading.md) for the one-time
+    authority-token conversion and removal of obsolete signing-key variables.
 
 2. Start Universal Agents. If installed MCP connection records still carry
     credential binding data (every install from before this version that has
@@ -2049,12 +2315,12 @@ The earlier approval system in the gateway is removed:
   upgraded keeps waiting, because nothing can answer that approval any more.
   Stop it (`/stop` lists active work with the exact command to stop each
   task) and ask again.
-- A task left waiting on a tool setup (`set_up_tools`) or a timer (`wait` or
-  `long_wait`) saved by an older version before durable waits ends cleanly as
-  failed with a plain message telling the person it cannot continue and to ask
-  again, clears its wait record, and stops retrying instead of hanging silently.
-  An unfinished task that only holds an older finished tool-setup record
-  continues newer access decisions without delay.
+- A task left waiting on an unreadable tool setup (`set_up_tools`) or a timer
+  (`wait` or `long_wait`) saved by an older version ends cleanly as failed with
+  a plain message telling the person it cannot continue and to ask again, clears
+  its wait record, and stops retrying instead of hanging silently. An unfinished
+  task that only holds an older finished tool-setup record continues newer
+  access decisions without delay.
 - Agents no longer pass a worker's questions up to you through the lead. A
   worker that needs access asks with `request_access` and waits for your
   decision in the Inbox.
@@ -2082,9 +2348,8 @@ assistant_cli.py access drop-old-tables --config /data/instance_config.yaml --ye
 
 Deleting cannot be undone, so back up the databases first if you may want the
 old records. The command removes only the listed tables of the older system
-(its approvals, reviews, grants, policies, Inbox items, version 1 workflows,
-old schedule and credential-binding records, and the retired
-`access_grant_uses` table); your conversations, tasks,
+(its approvals, reviews, grants, policies, Inbox items, version 1 workflows and
+old schedule and credential-binding records); your conversations, tasks,
 schedules, memory and current access stay as they are. You can run it while
 Universal Agents is running, and running it again reports nothing left.
 

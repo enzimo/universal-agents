@@ -4,8 +4,11 @@ Exa, Brave Search and this instance's Crawl4AI server need a key. The keys are
 linked accounts in the credential store (``http:exa``, ``http:brave-search``,
 ``http:crawl4ai`` in ``ua_definitions/access/tools/broker.yaml``), not
 environment variables. Each request goes to the broker's ``secure_requests``
-action: the broker's access gate checks the signed task context, decides the
-request with the access service (the three tools are in the ``internet`` set
+action with the verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``): the broker's access gate checks the
+signed task context, decides the request fresh with the access service (claiming
+any matching hook-held one-time use for ``http:exa``, ``http:brave-search``, or
+``http:crawl4ai`` at most once; the three tools are in the ``internet`` set
 that every agent and person holds unless someone blocks it) and chooses the
 account link, the person's own first and then the team's. The broker then adds
 the key where the link says and sends the request.
@@ -27,6 +30,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from custom_messages.contracts.access_v2 import (
+    REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
     REASON_ACCOUNT_LINK_MISSING,
     REASON_ACCOUNT_LINK_OUTDATED,
     REASON_GATE_LINK_MISSING,
@@ -79,6 +83,9 @@ class BrokerWebRequestError(Exception):
         retryable: bool = False,
         tool_id: str = "",
         next_step: str = "",
+        operation: str = "",
+        level: str = "",
+        action_digest: str = "",
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -86,6 +93,9 @@ class BrokerWebRequestError(Exception):
         self.retryable = retryable
         self.tool_id = tool_id
         self.next_step = next_step
+        self.operation = operation
+        self.level = level
+        self.action_digest = action_digest
 
 
 def send_web_request(
@@ -131,7 +141,7 @@ def _broker_connection() -> tuple[str, str]:
 
 
 def _task_context() -> dict[str, Any]:
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_tools.secure_cli_tool import attach_active_call_operation_id, trusted_broker_context
 
     context = trusted_broker_context(allow_system_work=True)
     if context is None or not ({"task_context", "schedule_run"} & context.keys()):
@@ -140,7 +150,7 @@ def _task_context() -> dict[str, Any]:
             "for. This is a runtime problem, not a missing key.",
             reason_code=REASON_NO_TASK_CONTEXT,
         )
-    return context
+    return attach_active_call_operation_id(context)
 
 
 def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict[str, Any]:
@@ -154,7 +164,12 @@ def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict
         with urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except HTTPError as exc:
-        raise _refusal(exc.code, exc.read().decode("utf-8", errors="replace")) from exc
+        raw_params = body.get("params")
+        raise _refusal(
+            exc.code,
+            exc.read().decode("utf-8", errors="replace"),
+            request_params=raw_params if isinstance(raw_params, Mapping) else None,
+        ) from exc
     except (URLError, TimeoutError, OSError) as exc:
         logger.warning("The broker did not answer a web request. event=broker_web_request_unreachable error=%s", exc)
         raise BrokerWebRequestError(
@@ -171,7 +186,12 @@ def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict
     return payload if isinstance(payload, dict) else {}
 
 
-def _refusal(status: int, detail: str) -> BrokerWebRequestError:
+def _refusal(
+    status: int,
+    detail: str,
+    *,
+    request_params: Mapping[str, Any] | None = None,
+) -> BrokerWebRequestError:
     """The broker's refusal (access denied, no linked key, identity) as one plain message."""
 
     try:
@@ -181,7 +201,14 @@ def _refusal(status: int, detail: str) -> BrokerWebRequestError:
     payload = payload if isinstance(payload, dict) else {}
     reason_code = str(payload.get("reason_code") or REASON_BROKER_ERROR)
     tool_id = str(payload.get("tool_id") or "")
+    operation = str(payload.get("operation") or "")
+    level = str(payload.get("level") or "")
+    action_digest = str(payload.get("action_digest") or "")
     next_step = str(payload.get("next_step") or "").strip()
+    if status == 403 and reason_code == REASON_ACCESS_DENIED:
+        from custom_agents.access_runtime import record_broker_access_refusal
+
+        record_broker_access_refusal(payload, arguments=request_params, http_status=status)
     message = " ".join(part for part in (str(payload.get("error") or detail[:500]).strip(), next_step) if part)
     logger.warning(
         "The broker refused a web request. event=broker_web_request_refused http_status=%s reason_code=%s tool_id=%s",
@@ -194,6 +221,9 @@ def _refusal(status: int, detail: str) -> BrokerWebRequestError:
         reason_code=reason_code,
         tool_id=tool_id,
         next_step=next_step,
+        operation=operation,
+        level=level,
+        action_digest=action_digest,
     )
 
 
@@ -222,8 +252,13 @@ def is_missing_key(error: BrokerWebRequestError) -> bool:
 
 
 def credential_setup_hint(error: BrokerWebRequestError) -> str | None:
-    """Actionable hint for an outdated link or missing team gate refusal, or None for other errors."""
+    """Actionable hint for an expired, outdated, or missing team gate link refusal, or None for other errors."""
 
+    if error.reason_code == REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED:
+        return (
+            error.next_step
+            or "the temporary linked credential expired; link a new one with the /link command in the message"
+        )
     if error.reason_code == REASON_ACCOUNT_LINK_OUTDATED:
         return (
             error.next_step
@@ -242,6 +277,7 @@ __all__ = [
     "BrokerWebRequestError",
     "BrokerWebResponse",
     "REASON_ACCESS_DENIED",
+    "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
     "REASON_ACCOUNT_LINK_MISSING",
     "REASON_ACCOUNT_LINK_OUTDATED",
     "REASON_GATE_LINK_MISSING",

@@ -26,11 +26,17 @@ from typing import Any, Callable, Dict, List, Literal, Tuple, Union
 from strands import tool
 from strands.types.tools import ToolContext
 
-from custom_tools.path_policy import (
-    PathPolicyError,
-    _shares_decided,
+from custom_tools.call_arg_rules import (
+    BLOCKED_CREDENTIAL_COMMANDS,
+    blocked_credential_command as _contains_blocked_credential_command,
+    loopback_target as _contains_loopback_target,
+    normalize_shell_commands as _normalize_commands,
+    parse_bool_arg,
+    validate_shell_command as _validate_command,
 )
+from custom_tools.path_policy import PathPolicyError
 from custom_tools.path_rules import (
+    lazy_data_folders,
     resolve_shell_work_dir_in_scope,
     validate_shell_command_path_tokens_in_scope,
 )
@@ -41,22 +47,15 @@ from custom_tools.workspace_scope import (
     ensure_scope_home,
     workspaces_root,
 )
-from custom_tools.call_arg_rules import (
-    BLOCKED_CREDENTIAL_COMMANDS,
-    blocked_credential_command as _contains_blocked_credential_command,
-    loopback_target as _contains_loopback_target,
-    normalize_shell_commands as _normalize_commands,
-    parse_bool_arg,
-    validate_shell_command as _validate_command,
-)
 from custom_tools.code_sandbox import (
     CodeSandboxUnavailable,
     prepare_sandboxed_command,
     release_sandboxed_command,
     sandbox_denial_note,
+    sandbox_link_refusal_path,
 )
 from custom_tools.openshell_sandboxes import OpenShellSandboxError, ensure_sandbox, workspace_mount
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from runtime_hosting.process_run import PROCESS_RUN_ENV_PREFIX
 from runtime_settings.security import SECURITY_LAYER_MODE_BROKER, SECURITY_LAYER_MODE_OPENSHELL
 from custom_tools.shell_execution import (
@@ -108,8 +107,8 @@ def _resolve_work_dir(base_dir: str, override: str | None) -> str:
         override,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
-        shares_decided=_shares_decided(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
     )
 
 
@@ -151,8 +150,8 @@ def _validate_command_path_tokens(command: str, *, cwd: str) -> None:
         cwd=cwd,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
-        shares_decided=_shares_decided(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
     )
 
 
@@ -403,10 +402,22 @@ def _planned_access(cmd_str: str, *, code_tool: str, unconfined: bool) -> tuple[
         return _refused(cmd_str, str(exc), reason_code=exc.reason_code, termination_reason="spawn_error")
 
 
-def _sandbox_note(planned_notes: tuple[str, ...], sandboxed: Any, completed: Any) -> str:
+def _sandbox_note(
+    planned_notes: tuple[str, ...],
+    sandboxed: Any,
+    completed: Any,
+    *,
+    refused_link: str | None = None,
+) -> str:
     """Folders left out of the sandbox, and what the sandbox allows when the command hit it."""
 
     notes = list(planned_notes)
+    if refused_link is not None:
+        notes.append(
+            "The sandbox launcher reported that a mounted folder path contains a symbolic link; "
+            "the sandbox never mounts a folder reached through a link."
+        )
+        return " ".join(notes)
     denial = sandbox_denial_note(sandboxed, completed.stderr) if completed.exit_code != 0 else None
     return " ".join([*notes, denial] if denial else notes)
 
@@ -538,6 +549,16 @@ def _run_in_sandbox(
         )
     finally:
         release_sandboxed_command(sandboxed)
+    refused_link = sandbox_link_refusal_path(sandboxed, completed.exit_code, completed.stderr)
+    if refused_link is not None:
+        agent = get_agent_ref()
+        logger.warning(
+            "Sandbox launcher reported a symbolic link on a mounted path and exited with status 126. "
+            "event=code_sandbox_link_refused agent_id=%s task_id=%s path=%s",
+            getattr(agent, "id", None),
+            bound_task_id(),
+            refused_link,
+        )
     error = completed.stderr
     if completed.termination_reason == "timeout":
         error = f"{error}\nCommand timed out after {timeout} seconds".strip()
@@ -555,7 +576,7 @@ def _run_in_sandbox(
         "duration_seconds": completed.duration_seconds,
         "sandbox": sandboxed.sandbox,
     }
-    note = _sandbox_note(grants.notes, sandboxed, completed)
+    note = _sandbox_note(grants.notes, sandboxed, completed, refused_link=refused_link)
     if note:
         result["sandbox_note"] = note
     return result
@@ -827,6 +848,7 @@ def shell(
     timeout: int | None = None,
     work_dir: str | None = None,
     unconfined: bool = False,
+    claims_seen: bool = False,
 ) -> dict[str, Any]:
     """
     Execute shell commands in a fail-fast non-interactive mode without a PTY.
@@ -855,7 +877,9 @@ def shell(
     If a task needs more, ask with request_access and say exactly why:
     folder='<folder>' for a folder, or tool_id='code:unconfined' with
     level='full' to run outside the sandbox. With that approved, pass unconfined=true for the commands that
-    need it; every such command is logged.
+    need it; every such command is logged. If another request holds a live claim
+    inside a writable folder, the call returns those claims once before running;
+    pass claims_seen=true to proceed after reviewing them.
     """
     if command is None:
         return {
@@ -878,7 +902,22 @@ def shell(
     with tracked_tool_call(tool_context, "shell") as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():
             return {"status": "error", "content": [{"text": _TASK_STOPPED_ERROR}]}
-        home = ensure_scope_home(current_workspace_scope())
+        scope = current_workspace_scope()
+        home = ensure_scope_home(scope)
+        is_unconfined = parse_bool_arg(unconfined, default=False)
+        if not parse_bool_arg(claims_seen, default=False):
+            from custom_agents.record_busy_enrichment import check_writable_folder_claims
+
+            agent = get_agent_ref()
+            claim_hold = check_writable_folder_claims(
+                agent,
+                scope,
+                tool_id=CODE_SHELL_TOOL_ID,
+                unconfined=is_unconfined,
+                data_folders=configured_data_folders(agent) if agent is not None else (),
+            )
+            if claim_hold is not None:
+                return claim_hold
         resolved_work_dir = _resolve_work_dir(work_dir or str(home), None)
         try:
             results = _execute_commands(
@@ -887,7 +926,7 @@ def shell(
                 ignore_errors=ignore_errors,
                 work_dir=resolved_work_dir,
                 timeout=timeout_seconds,
-                unconfined=parse_bool_arg(unconfined, default=False),
+                unconfined=is_unconfined,
                 tool_stop=tool_stop,
             )
         except Exception as exc:

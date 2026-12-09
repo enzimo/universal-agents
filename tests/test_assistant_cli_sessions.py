@@ -5,6 +5,7 @@ import io
 import os
 import re
 from types import SimpleNamespace
+from unittest.mock import sentinel
 from urllib.request import urlopen
 
 from aiohttp.test_utils import TestServer
@@ -15,6 +16,7 @@ from assistant_cli import (
     GatewayOnboardingSeed,
     _handle_local_session_command as _handle_application_session_command,
     _onboard,
+    _run_gateway_services,
     _run_secure_tool_broker_service,
     build_parser,
 )
@@ -575,6 +577,30 @@ async def test_handle_local_session_auth_command_uses_live_broker_signed_github_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("switched_off", ["enabled", "web_chat_enabled"])
+async def test_broker_gets_no_web_chat_origin_when_web_chat_is_off(tmp_path, monkeypatch, switched_off):
+    """Without Web Chat nothing legitimate frames a card, so the broker allows no framing."""
+
+    config = GatewayInstanceConfig.create(
+        instance_name="test_instance",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    setattr(config.interactive_apps.internal_website, switched_off, False)
+    config_path = config.save()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-token")
+    observed: dict[str, object] = {}
+
+    async def fake_run_secure_tool_broker(*, host, port, token, **authorization):
+        observed["web_chat_origin"] = authorization["web_chat_origin"]
+
+    monkeypatch.setattr("assistant_cli.run_secure_tool_broker", fake_run_secure_tool_broker)
+    await _run_secure_tool_broker_service(str(config_path))
+    assert observed == {"web_chat_origin": None}
+
+
+@pytest.mark.asyncio
 async def test_run_secure_tool_broker_service_cli_overrides_env_and_config_bind_settings(
     tmp_path, monkeypatch
 ):
@@ -648,8 +674,8 @@ def test_onboard_generated_instance_config_omits_transport_credentials_and_postg
     assert "postgresql://team:topsecret@db.internal:5432/team_runtime" not in saved_text
     assert "dsn:" not in saved_text
     env_text = (tmp_path / "instance" / "team.env").read_text(encoding="utf-8")
-    assert "NATS_USER=team_mybot" in env_text
-    assert "NATS_PASSWORD=nats_" in env_text
+    assert "NATS_USER=" not in env_text
+    assert "NATS_PASSWORD=" not in env_text
     assert (
         "POSTGRES_DSN=postgresql://team:topsecret@db.internal:5432/team_runtime"
         in env_text
@@ -820,3 +846,76 @@ def test_onboard_base_config_refuses_custom_removed_locations(monkeypatch, tmp_p
     assert "workspace.skills_dir=custom-skills" in str(raised.value)
     assert "workspace.llm_override_path=CUSTOM_OVERRIDES.yaml" in str(raised.value)
     assert not (tmp_path / "instances" / "mybot" / "instance_config.yaml").exists()
+
+
+@pytest.mark.asyncio
+async def test_run_gateway_services_exits_with_code_1_after_cleanup_when_nats_closes_for_good(
+    monkeypatch, caplog
+):
+    """A gateway whose NATS connection closes for good stops and exits 1 so the supervisor restarts it."""
+
+    events: list[str] = []
+    handlers: list = []
+    waiting_for_stop = asyncio.Event()
+    config_fixture = SimpleNamespace(
+        assistant=SimpleNamespace(manager_transition_notices_enabled=False),
+        manager=SimpleNamespace(manager_agent_id="manager_1"),
+        interactive_apps=SimpleNamespace(adapter_host=SimpleNamespace(enabled=False)),
+    )
+
+    real_event_cls = asyncio.Event
+
+    class _ObservedStopEvent(real_event_cls):
+        async def wait(self) -> bool:
+            events.append("stop_event.wait")
+            waiting_for_stop.set()
+            return await super().wait()
+
+    def for_gateway_service(config, *, on_unexpected_close):
+        handlers.append(on_unexpected_close)
+        return sentinel.gateway_service_runtime
+
+    class FakeGateway:
+        def __init__(self, config, output_sink, manager_runtime):
+            assert manager_runtime is sentinel.gateway_service_runtime
+            self.application = sentinel.application
+
+        async def connect(self):
+            events.append("gateway.connect")
+
+        async def close(self):
+            events.append("gateway.close")
+
+    class FakeAppManager:
+        def __init__(self, loaded_config, application, output_sink, include_apps):
+            self.registry = sentinel.registry
+            self.has_enabled_apps = False
+
+        async def stop(self):
+            events.append("app.stop")
+
+    monkeypatch.setattr("assistant_cli._load_gateway_instance_config", lambda *args, **kwargs: config_fixture)
+    monkeypatch.setattr("assistant_cli._use_gateway_broker_token", lambda: None)
+    monkeypatch.setattr("assistant_cli._consume_headless_startup_notices", lambda: [])
+    monkeypatch.setattr("assistant_cli.NatsGatewayManagerRuntime.for_gateway_service", for_gateway_service)
+    monkeypatch.setattr("assistant_cli.UserGateway", FakeGateway)
+    monkeypatch.setattr("assistant_cli.InteractiveAppManager", FakeAppManager)
+    monkeypatch.setattr("assistant_cli.asyncio.Event", _ObservedStopEvent)
+    # The forced-exit watchdog would call os._exit in the test process after the grace.
+    monkeypatch.setattr("assistant_cli.DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+
+    async def _fire_close_after_wait() -> None:
+        await asyncio.wait_for(waiting_for_stop.wait(), timeout=5.0)
+        handlers[0](RuntimeError("nats: 'Authorization Violation'"))
+
+    trigger = asyncio.create_task(_fire_close_after_wait())
+    try:
+        with pytest.raises(SystemExit) as exited:
+            await _run_gateway_services("instance_config.yaml", env_path=None, include_apps=None, disable_apps=True)
+    finally:
+        await trigger
+
+    assert exited.value.code == 1
+    assert events == ["gateway.connect", "stop_event.wait", "app.stop", "gateway.close"]
+    assert "event=gateway_nats_close" in caplog.text
+    assert "Authorization Violation" in caplog.text

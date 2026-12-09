@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 
+import json
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,26 @@ def test_model_task_response_action_rejects_runtime_owned_ids_after_normalizatio
                 "task_id": "model_authored_task_id",
             }
         )
+
+
+@pytest.mark.parametrize(
+    "decision_type", [ModelAgentTurnDecision, FireworksModelAgentTurnDecision, CompatibleModelAgentTurnDecision]
+)
+def test_a_model_cannot_put_files_on_a_question_or_answer(decision_type) -> None:
+    """Files on an answer come only from the gateway (``TaskQuery.attachments``); no model schema offers them."""
+
+    stored_file = {
+        "attachment_id": "att_other", "filename": "passport.jpg", "content_type": "image/jpeg", "kind": "image",
+        "size_bytes": 4, "sha256": "0" * 64, "storage_refs": [{"storage_type": "local", "path": "/tmp/passport.jpg"}],
+    }
+    action = {
+        "action_type": "task_query",
+        "task_query": {"query_type": "response", "message": "Here it is.", "attachments": [stored_file]},
+    }
+
+    with pytest.raises(ValidationError, match="attachments"):
+        decision_type.model_validate({"actions": [action], "summary_for_history": "Answered."})
+    assert "attachments" not in json.dumps(decision_type.model_json_schema())
 
 
 def _schema_paths_with_key(schema: object, key: str, path: str = "") -> list[str]:

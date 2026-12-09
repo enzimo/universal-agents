@@ -6,6 +6,7 @@ from storage.read_only import repositories_are_read_only
 
 from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -21,13 +22,19 @@ from runtime_hosting.execution_contracts import (
     AutomationJobV2,
     BuildAttestationV1,
     CodeArtifactV1,
+    EnrolledSSHTargetV1,
     ExecutionRevisionV1,
     InteractiveSessionStatus,
     InteractiveSessionV1,
     ManagedServiceV1,
     RunAttemptStatus,
     RunAttemptV1,
+    SSHDelegationBoundsV1,
+    SSHInteractionRecordV1,
+    SSHRevocationStateV1,
+    SSHTargetStatus,
     ServiceDesiredState,
+    TERMINAL_INTERACTIVE_SESSION_STATUSES,
     TERMINAL_RUN_ATTEMPT_STATUSES,
 )
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
@@ -40,7 +47,9 @@ from storage.postgres_connection import (
     validate_postgres_connection,
 )
 from storage.runtime import describe_storage_capabilities, require_repository_backend
+from storage.schema_setup import begin_schema_setup
 from storage.sqlite_connection import connect_sqlite
+from storage.table_columns import ensure_column
 
 
 _ImmutableModel = CodeArtifactV1 | BuildAttestationV1 | ExecutionRevisionV1 | ActivationRecordV2
@@ -306,16 +315,82 @@ class ExecutionControlRepository(Protocol):
         fence: int,
         release: bool = False,
     ) -> InteractiveSessionV1: ...
+    def close_unleased_interactive_session(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        disconnected: bool = False,
+        updated_at_utc: datetime | None = None,
+    ) -> InteractiveSessionV1 | None: ...
     def list_interactive_sessions(
         self, *, team_id: str
     ) -> tuple[InteractiveSessionV1, ...]: ...
     def mark_interactive_sessions_lost(
         self, *, team_id: str, updated_at_utc: datetime
     ) -> tuple[InteractiveSessionV1, ...]: ...
-    def put_ssh_interaction(self, activation: ActivationRecordV2) -> ActivationRecordV2: ...
+    def revoke_interactive_session(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> SSHRevocationStateV1 | None: ...
+    def get_interactive_session_revocation(
+        self, *, team_id: str, session_id: str
+    ) -> SSHRevocationStateV1 | None: ...
+    def list_interactive_session_revocations(
+        self, *, team_id: str
+    ) -> dict[str, SSHRevocationStateV1]: ...
+    def put_ssh_interaction(
+        self,
+        activation: ActivationRecordV2,
+        *,
+        bounds: SSHDelegationBoundsV1 | None = None,
+    ) -> SSHInteractionRecordV1: ...
     def get_ssh_interaction(
         self, *, team_id: str, session_id: str
-    ) -> ActivationRecordV2 | None: ...
+    ) -> SSHInteractionRecordV1 | None: ...
+    def list_ssh_interactions(
+        self, *, team_id: str
+    ) -> tuple[SSHInteractionRecordV1, ...]: ...
+    def revoke_ssh_interaction(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> SSHInteractionRecordV1 | None: ...
+    def put_ssh_target(self, target: EnrolledSSHTargetV1) -> EnrolledSSHTargetV1: ...
+    def get_ssh_target(
+        self, *, team_id: str, target_id: str
+    ) -> EnrolledSSHTargetV1 | None: ...
+    def list_ssh_targets(
+        self, *, team_id: str, include_inactive: bool = True
+    ) -> tuple[EnrolledSSHTargetV1, ...]: ...
+    def revoke_ssh_target(
+        self,
+        *,
+        team_id: str,
+        target_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> EnrolledSSHTargetV1 | None: ...
+    def claim_ssh_target_password_bootstrap(
+        self, *, team_id: str, target_id: str, session_id: str
+    ) -> bool: ...
+    def release_ssh_target_password_bootstrap_claim(
+        self, *, team_id: str, target_id: str, session_id: str
+    ) -> bool: ...
+    def mark_ssh_target_password_bootstrap_completed(
+        self,
+        *,
+        team_id: str,
+        target_id: str,
+        completed_at_utc: datetime | None = None,
+    ) -> EnrolledSSHTargetV1 | None: ...
     def old_format_records(self, *, team_id: str) -> OldExecutionRecords: ...
     def retire_old_format_records(self, *, team_id: str) -> OldExecutionRecords: ...
 
@@ -351,15 +426,93 @@ class _RelationalExecutionControlRepository:
     """Shared execution records; concrete adapters own lease transactions."""
 
     _dialect: SqlDialect
+    _db_path: str
+    _logger: logging.Logger
+
+    def _connect(self) -> Any:
+        raise NotImplementedError
+
+    # Canonical row-lock order for all multi-table SSH transactions:
+    #   1. execution_ssh_targets (ascending target_id via SQL ORDER BY)
+    #   2. execution_interactive_sessions (ascending session_id via SQL ORDER BY)
+    #   3. execution_ssh_interactions (ascending session_id via SQL ORDER BY)
+    # Every multi-table SSH write locks or updates tables strictly in this order
+    # and iterates rows in the order returned by SQL ORDER BY (never re-sorting
+    # in Python, whose code-point order can differ from PostgreSQL collations).
+
+    @staticmethod
+    def _begin_claim(connection: Any) -> None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _row_lock_suffix() -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _row_share_lock_suffix() -> str:
+        raise NotImplementedError
+
+    @classmethod
+    def _lock_clause(cls) -> str:
+        suffix = cls._row_lock_suffix()
+        return f" {suffix}" if suffix else ""
+
+    @classmethod
+    def _share_lock_clause(cls) -> str:
+        suffix = cls._row_share_lock_suffix()
+        return f" {suffix}" if suffix else ""
+
+    @staticmethod
+    def _is_integrity_error(exc: Exception) -> bool:
+        raise NotImplementedError
+
+    def _setup_schema(self, connection: Any) -> None:
+        begin_schema_setup(connection, __name__)
+        for statement in _SCHEMA_STATEMENTS:
+            connection.execute(statement)
+        ensure_column(
+            connection,
+            "execution_ssh_interactions",
+            "delegation_json",
+            "TEXT",
+            logger=self._logger,
+        )
+        ensure_column(
+            connection,
+            "execution_ssh_interactions",
+            "revoked_at_utc",
+            "TEXT",
+            logger=self._logger,
+        )
+        ensure_column(
+            connection,
+            "execution_ssh_interactions",
+            "revoked_by",
+            "TEXT",
+            logger=self._logger,
+        )
+        ensure_column(
+            connection,
+            "execution_interactive_sessions",
+            "revoked_at_utc",
+            "TEXT",
+            logger=self._logger,
+        )
+        ensure_column(
+            connection,
+            "execution_interactive_sessions",
+            "revoked_by",
+            "TEXT",
+            logger=self._logger,
+        )
+        connection.commit()
 
     def _initialize_schema(self) -> None:
         if repositories_are_read_only():
             return
         ensure_storage_parent_dir(self._db_path)
         with self._connect() as connection:
-            for statement in _SCHEMA_STATEMENTS:
-                connection.execute(statement)
-            connection.commit()
+            self._setup_schema(connection)
         self._logger.info(
             "SQLite execution control repository initialized at %s", self._db_path
         )
@@ -396,31 +549,622 @@ class _RelationalExecutionControlRepository:
             model_type=ExecutionRevisionV1,
         )
 
-    def put_ssh_interaction(self, activation: ActivationRecordV2) -> ActivationRecordV2:
-        """Record a person's approval to type into one SSH session (once per session).
+    @staticmethod
+    def _interaction_from_row(row: Any) -> SSHInteractionRecordV1:
+        activation = ActivationRecordV2.model_validate_json(str(row["record_json"]))
+        raw_bounds = row["delegation_json"]
+        bounds = (
+            None
+            if raw_bounds is None
+            else SSHDelegationBoundsV1.model_validate_json(str(raw_bounds))
+        )
+        raw_revoked_at = row["revoked_at_utc"]
+        revoked_at = None if raw_revoked_at is None else _parse_datetime(raw_revoked_at)
+        raw_revoked_by = row["revoked_by"]
+        revoked_by = None if raw_revoked_by is None else str(raw_revoked_by)
+        return SSHInteractionRecordV1(
+            activation=activation,
+            bounds=bounds,
+            revoked_at_utc=revoked_at,
+            revoked_by=revoked_by,
+        )
+
+    def put_ssh_interaction(
+        self,
+        activation: ActivationRecordV2,
+        *,
+        bounds: SSHDelegationBoundsV1 | None = None,
+    ) -> SSHInteractionRecordV1:
+        """Record a person's approval (and optional delegation bounds) for one SSH session.
 
         Kept apart from the session record, which the broker rewrites on every
         lease renewal, so an approval can never be written over.
         """
 
-        return self._put_immutable(
-            table="execution_ssh_interactions",
-            id_column="session_id",
-            record_id=activation.resource_id,
-            model=activation,
-            model_type=ActivationRecordV2,
-        )
+        payload = _json(activation)
+        bounds_payload = _json(bounds) if bounds is not None else None
+        with self._connect() as connection:
+            connection.execute(
+                f"""
+                INSERT INTO execution_ssh_interactions (
+                    session_id, team_id, owner_scope_kind, owner_id, record_json, delegation_json
+                )
+                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                ON CONFLICT(session_id) DO NOTHING
+                """,
+                (
+                    activation.resource_id,
+                    activation.owner.team_id,
+                    activation.owner.scope_kind.value,
+                    activation.owner.owner_id,
+                    payload,
+                    bounds_payload,
+                ),
+            )
+            row = connection.execute(
+                f"""
+                SELECT record_json, delegation_json, revoked_at_utc, revoked_by
+                  FROM execution_ssh_interactions
+                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (activation.resource_id, activation.owner.team_id),
+            ).fetchone()
+            connection.commit()
+        if row is None:
+            raise ImmutableRecordConflict(
+                "Immutable execution id is already owned by another team."
+            )
+        if str(row["record_json"]) != payload or row["delegation_json"] != bounds_payload:
+            raise ImmutableRecordConflict(
+                f"Immutable execution record {activation.resource_id!r} already has different content."
+            )
+        return self._interaction_from_row(row)
 
     def get_ssh_interaction(
         self, *, team_id: str, session_id: str
-    ) -> ActivationRecordV2 | None:
+    ) -> SSHInteractionRecordV1 | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT record_json, delegation_json, revoked_at_utc, revoked_by
+                  FROM execution_ssh_interactions
+                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+        return None if row is None else self._interaction_from_row(row)
+
+    def list_ssh_interactions(
+        self, *, team_id: str
+    ) -> tuple[SSHInteractionRecordV1, ...]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT record_json, delegation_json, revoked_at_utc, revoked_by
+                  FROM execution_ssh_interactions
+                 WHERE team_id = {self._dialect.bind}
+                 ORDER BY session_id
+                """,
+                (team_id,),
+            ).fetchall()
+        return tuple(self._interaction_from_row(row) for row in rows)
+
+    def revoke_ssh_interaction(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> SSHInteractionRecordV1 | None:
+        """Mark an SSH interaction approval revoked without rewriting its immutable record JSON."""
+
+        with self._connect() as connection:
+            effective_time = revoked_at_utc or self._database_now(connection)
+            connection.execute(
+                f"""
+                UPDATE execution_ssh_interactions
+                   SET revoked_at_utc = COALESCE(revoked_at_utc, {self._dialect.bind}),
+                       revoked_by = COALESCE(revoked_by, {self._dialect.bind})
+                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (_iso(effective_time), revoked_by, session_id, team_id),
+            )
+            row = connection.execute(
+                f"""
+                SELECT record_json, delegation_json, revoked_at_utc, revoked_by
+                  FROM execution_ssh_interactions
+                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+            connection.commit()
+        return None if row is None else self._interaction_from_row(row)
+
+    def put_ssh_target(self, target: EnrolledSSHTargetV1) -> EnrolledSSHTargetV1:
+        """Persist an admin-approved enrolled SSH target (idempotent on exact replay)."""
+
+        payload = _json(target)
+        with self._connect() as connection:
+            connection.execute(
+                f"""
+                INSERT INTO execution_ssh_targets (
+                    target_id, team_id, owner_scope_kind, owner_id, status,
+                    host, port, username, platform,
+                    host_key_algorithm, host_key_fingerprint,
+                    expires_at_utc, revoked_at_utc, revoked_by,
+                    password_bootstrap_claimed_by_session_id,
+                    password_bootstrap_completed_at_utc,
+                    record_json
+                )
+                VALUES (
+                    {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind},
+                    {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind},
+                    {self._dialect.bind}, {self._dialect.bind},
+                    {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind},
+                    NULL,
+                    {self._dialect.bind},
+                    {self._dialect.bind}
+                )
+                ON CONFLICT(target_id) DO NOTHING
+                """,
+                (
+                    target.target_id,
+                    target.owner.team_id,
+                    target.owner.scope_kind.value,
+                    target.owner.owner_id,
+                    target.status.value,
+                    target.host,
+                    target.port,
+                    target.username,
+                    target.platform.value,
+                    target.host_key_algorithm,
+                    target.host_key_fingerprint,
+                    _iso(target.expires_at_utc),
+                    _iso(target.revoked_at_utc),
+                    target.revoked_by,
+                    _iso(target.password_bootstrap_completed_at_utc),
+                    payload,
+                ),
+            )
+            row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_ssh_targets
+                 WHERE target_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (target.target_id, target.owner.team_id),
+            ).fetchone()
+            connection.commit()
+        if row is None:
+            raise ImmutableRecordConflict(
+                "Enrolled SSH target id is already owned by another team."
+            )
+        if str(row["record_json"]) != payload:
+            raise ImmutableRecordConflict(
+                f"Enrolled SSH target {target.target_id!r} already exists with different content."
+            )
+        return EnrolledSSHTargetV1.model_validate_json(str(row["record_json"]))
+
+    def get_ssh_target(
+        self, *, team_id: str, target_id: str
+    ) -> EnrolledSSHTargetV1 | None:
         row = self._get_owned_runtime(
-            table="execution_ssh_interactions",
-            id_column="session_id",
-            record_id=session_id,
+            table="execution_ssh_targets",
+            id_column="target_id",
+            record_id=target_id,
             team_id=team_id,
         )
-        return None if row is None else ActivationRecordV2.model_validate_json(row)
+        return None if row is None else EnrolledSSHTargetV1.model_validate_json(row)
+
+    def list_ssh_targets(
+        self, *, team_id: str, include_inactive: bool = True
+    ) -> tuple[EnrolledSSHTargetV1, ...]:
+        with self._connect() as connection:
+            if include_inactive:
+                rows = connection.execute(
+                    f"""
+                    SELECT record_json FROM execution_ssh_targets
+                     WHERE team_id = {self._dialect.bind}
+                     ORDER BY target_id
+                    """,
+                    (team_id,),
+                ).fetchall()
+                return tuple(
+                    EnrolledSSHTargetV1.model_validate_json(str(row["record_json"]))
+                    for row in rows
+                )
+            database_now = self._database_now(connection)
+            rows = connection.execute(
+                f"""
+                SELECT record_json FROM execution_ssh_targets
+                 WHERE team_id = {self._dialect.bind}
+                   AND status = {self._dialect.bind}
+                   AND revoked_at_utc IS NULL
+                   AND (expires_at_utc IS NULL OR expires_at_utc > {self._dialect.bind})
+                 ORDER BY target_id
+                """,
+                (team_id, SSHTargetStatus.ACTIVE.value, _iso(database_now)),
+            ).fetchall()
+        targets = (
+            EnrolledSSHTargetV1.model_validate_json(str(row["record_json"]))
+            for row in rows
+        )
+        return tuple(target for target in targets if target.is_usable(now=database_now))
+
+    @staticmethod
+    def _extract_target_id_from_session_json(raw: Any) -> str | None:
+        """Extract ``target.target_id`` from session JSON without failing on schema v1 rows."""
+
+        try:
+            payload = json.loads(str(raw))
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        target = payload.get("target")
+        if not isinstance(target, dict):
+            return None
+        target_id = target.get("target_id")
+        return target_id if isinstance(target_id, str) and target_id else None
+
+    def _clear_password_bootstrap_claims_for_sessions(
+        self,
+        connection: Any,
+        *,
+        team_id: str,
+        session_ids: Sequence[str],
+        target_ids: Sequence[str] = (),
+    ) -> None:
+        """Lock unlatched target rows in SQL ``target_id`` order and clear bootstrap claims.
+
+        Runs before acquiring any row lock on ``execution_interactive_sessions`` so
+        every multi-table SSH write follows the canonical lock order
+        (``execution_ssh_targets`` -> ``execution_interactive_sessions`` ->
+        ``execution_ssh_interactions``). Keeping
+        ``password_bootstrap_completed_at_utc IS NULL`` outside the OR avoids
+        locking already-latched targets during steady-state session operations
+        while still serializing unlatched targets against concurrent bootstrap claims.
+        """
+
+        unique_sessions = tuple(dict.fromkeys(session_ids))
+        if not unique_sessions:
+            return
+        unique_targets = tuple(dict.fromkeys(tid for tid in target_ids if tid))
+        bind = self._dialect.bind
+        session_placeholders = ", ".join(bind for _ in unique_sessions)
+        lock_clause = self._lock_clause()
+        if unique_targets:
+            target_placeholders = ", ".join(bind for _ in unique_targets)
+            match_clause = (
+                f"(target_id IN ({target_placeholders}) "
+                f"OR password_bootstrap_claimed_by_session_id IN ({session_placeholders}))"
+            )
+            select_params: tuple[Any, ...] = (team_id, *unique_targets, *unique_sessions)
+        else:
+            match_clause = f"password_bootstrap_claimed_by_session_id IN ({session_placeholders})"
+            select_params = (team_id, *unique_sessions)
+        rows = connection.execute(
+            f"""
+            SELECT target_id, password_bootstrap_claimed_by_session_id
+              FROM execution_ssh_targets
+             WHERE team_id = {bind}
+               AND password_bootstrap_completed_at_utc IS NULL
+               AND {match_clause}
+             ORDER BY target_id{lock_clause}
+            """,
+            select_params,
+        ).fetchall()
+        session_set = set(unique_sessions)
+        # Preserve the exact row order returned by SQL ORDER BY target_id.
+        for row in rows:
+            claimed_by = row["password_bootstrap_claimed_by_session_id"]
+            if claimed_by is None or str(claimed_by) not in session_set:
+                continue
+            connection.execute(
+                f"""
+                UPDATE execution_ssh_targets
+                   SET password_bootstrap_claimed_by_session_id = NULL
+                 WHERE target_id = {bind}
+                   AND team_id = {bind}
+                   AND password_bootstrap_claimed_by_session_id IN ({session_placeholders})
+                   AND password_bootstrap_completed_at_utc IS NULL
+                """,
+                (str(row["target_id"]), team_id, *unique_sessions),
+            )
+
+    def revoke_ssh_target(
+        self,
+        *,
+        team_id: str,
+        target_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> EnrolledSSHTargetV1 | None:
+        """Revoke an enrolled SSH target and mark all sessions targeting it revoked."""
+
+        bind = self._dialect.bind
+        lock_clause = self._lock_clause()
+        with self._connect() as connection:
+            self._begin_claim(connection)
+            effective_time = revoked_at_utc or self._database_now(connection)
+            # 1. execution_ssh_targets (by target_id)
+            row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_ssh_targets
+                 WHERE target_id = {bind} AND team_id = {bind}{lock_clause}
+                """,
+                (target_id, team_id),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return None
+            current = EnrolledSSHTargetV1.model_validate_json(str(row["record_json"]))
+            final_revoked_at = current.revoked_at_utc or effective_time
+            final_revoked_by = current.revoked_by or revoked_by
+            updated = current.model_copy(
+                update={
+                    "status": SSHTargetStatus.REVOKED,
+                    "revoked_at_utc": final_revoked_at,
+                    "revoked_by": final_revoked_by,
+                    "updated_at_utc": effective_time,
+                }
+            )
+            connection.execute(
+                f"""
+                UPDATE execution_ssh_targets
+                   SET status = {bind},
+                       revoked_at_utc = {bind},
+                       revoked_by = {bind},
+                       password_bootstrap_claimed_by_session_id = NULL,
+                       record_json = {bind}
+                 WHERE target_id = {bind} AND team_id = {bind}
+                """,
+                (
+                    updated.status.value,
+                    _iso(final_revoked_at),
+                    final_revoked_by,
+                    _json(updated),
+                    target_id,
+                    team_id,
+                ),
+            )
+            session_rows = connection.execute(
+                f"""
+                SELECT session_id, record_json FROM execution_interactive_sessions
+                 WHERE team_id = {bind}
+                 ORDER BY session_id
+                """,
+                (team_id,),
+            ).fetchall()
+            # Keep matching session ids in the exact SQL ORDER BY session_id order.
+            matching_session_ids: list[str] = []
+            for sess_row in session_rows:
+                try:
+                    sess = _authority_record(InteractiveSessionV1, sess_row["record_json"])
+                except OldExecutionRecordFormat:
+                    continue
+                if sess.target.target_id == target_id:
+                    matching_session_ids.append(sess.session_id)
+            # 2. execution_interactive_sessions (ascending session_id)
+            effective_iso = _iso(effective_time)
+            for matching_session_id in matching_session_ids:
+                connection.execute(
+                    f"""
+                    UPDATE execution_interactive_sessions
+                       SET revoked_at_utc = COALESCE(revoked_at_utc, {bind}),
+                           revoked_by = COALESCE(revoked_by, {bind})
+                     WHERE session_id = {bind} AND team_id = {bind}
+                    """,
+                    (effective_iso, revoked_by, matching_session_id, team_id),
+                )
+            # 3. execution_ssh_interactions (ascending session_id)
+            for matching_session_id in matching_session_ids:
+                connection.execute(
+                    f"""
+                    UPDATE execution_ssh_interactions
+                       SET revoked_at_utc = COALESCE(revoked_at_utc, {bind}),
+                           revoked_by = COALESCE(revoked_by, {bind})
+                     WHERE session_id = {bind} AND team_id = {bind}
+                    """,
+                    (effective_iso, revoked_by, matching_session_id, team_id),
+                )
+            connection.commit()
+        return EnrolledSSHTargetV1.model_validate(updated.model_dump(mode="python"))
+
+    def _live_session_rows(
+        self,
+        connection: Any,
+        *,
+        team_id: str,
+        session_ids: Sequence[str],
+        now: datetime,
+    ) -> dict[str, InteractiveSessionV1]:
+        """Return parsed live, unrevoked, actively leased sessions keyed by ``session_id``.
+
+        Locks rows in SQL ``ORDER BY session_id`` order (``FOR SHARE`` on PostgreSQL)
+        after ``execution_ssh_targets`` is already locked.
+        """
+
+        unique_ids = tuple(dict.fromkeys(session_ids))
+        if not unique_ids:
+            return {}
+        bind = self._dialect.bind
+        placeholders = ", ".join(bind for _ in unique_ids)
+        share_clause = self._share_lock_clause()
+        rows = connection.execute(
+            f"""
+            SELECT session_id, desired_or_status, lease_owner, lease_expires_at_utc, revoked_at_utc, record_json
+              FROM execution_interactive_sessions
+             WHERE team_id = {bind}
+               AND session_id IN ({placeholders})
+             ORDER BY session_id{share_clause}
+            """,
+            (team_id, *unique_ids),
+        ).fetchall()
+        live_statuses = {
+            InteractiveSessionStatus.PENDING.value,
+            InteractiveSessionStatus.CONNECTING.value,
+            InteractiveSessionStatus.OPEN.value,
+        }
+        live: dict[str, InteractiveSessionV1] = {}
+        for row in rows:
+            if row["revoked_at_utc"] is not None:
+                continue
+            if str(row["desired_or_status"]) not in live_statuses:
+                continue
+            if row["lease_owner"] is None or row["lease_expires_at_utc"] is None:
+                continue
+            if _parse_datetime(row["lease_expires_at_utc"]) <= now:
+                continue
+            try:
+                live[str(row["session_id"])] = _authority_record(
+                    InteractiveSessionV1, row["record_json"]
+                )
+            except OldExecutionRecordFormat:
+                continue
+        return live
+
+    def claim_ssh_target_password_bootstrap(
+        self, *, team_id: str, target_id: str, session_id: str
+    ) -> bool:
+        """Atomically claim one-time password bootstrap for ``target_id`` by a live leased ``session_id``.
+
+        Refuses expired/revoked/latched targets, unknown/revoked/unleased sessions,
+        or sessions for another target. Allows takeover if a prior claiming session
+        is no longer live (closed, failed, lost, revoked, or lease expired).
+        """
+
+        bind = self._dialect.bind
+        lock_clause = self._lock_clause()
+        with self._connect() as connection:
+            self._begin_claim(connection)
+            database_now = self._database_now(connection)
+            # 1. execution_ssh_targets (by target_id)
+            row = connection.execute(
+                f"""
+                SELECT status, expires_at_utc, revoked_at_utc,
+                       password_bootstrap_claimed_by_session_id,
+                       password_bootstrap_completed_at_utc
+                  FROM execution_ssh_targets
+                 WHERE target_id = {bind} AND team_id = {bind}{lock_clause}
+                """,
+                (target_id, team_id),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return False
+            if (
+                str(row["status"]) != SSHTargetStatus.ACTIVE.value
+                or row["revoked_at_utc"] is not None
+                or row["password_bootstrap_completed_at_utc"] is not None
+            ):
+                connection.rollback()
+                return False
+            if row["expires_at_utc"] is not None and _parse_datetime(row["expires_at_utc"]) <= database_now:
+                connection.rollback()
+                return False
+            holder_session_id = row["password_bootstrap_claimed_by_session_id"]
+            # 2. execution_interactive_sessions (ascending session_id, FOR SHARE on PostgreSQL)
+            session_ids_to_check = (
+                (session_id,)
+                if holder_session_id is None or str(holder_session_id) == session_id
+                else (session_id, str(holder_session_id))
+            )
+            live_sessions = self._live_session_rows(
+                connection,
+                team_id=team_id,
+                session_ids=session_ids_to_check,
+                now=database_now,
+            )
+            claiming_session = live_sessions.get(session_id)
+            if claiming_session is None or claiming_session.target.target_id != target_id:
+                connection.rollback()
+                return False
+            if (
+                holder_session_id is not None
+                and str(holder_session_id) != session_id
+                and live_sessions.get(str(holder_session_id)) is not None
+            ):
+                connection.rollback()
+                return False
+            # Update the exact execution_ssh_targets row already locked FOR UPDATE above.
+            cursor = connection.execute(
+                f"""
+                UPDATE execution_ssh_targets
+                   SET password_bootstrap_claimed_by_session_id = {bind}
+                 WHERE target_id = {bind}
+                   AND team_id = {bind}
+                   AND status = {bind}
+                   AND revoked_at_utc IS NULL
+                   AND password_bootstrap_completed_at_utc IS NULL
+                """,
+                (session_id, target_id, team_id, SSHTargetStatus.ACTIVE.value),
+            )
+            connection.commit()
+        return bool(cursor.rowcount == 1)
+
+    def release_ssh_target_password_bootstrap_claim(
+        self, *, team_id: str, target_id: str, session_id: str
+    ) -> bool:
+        """Release an incomplete password bootstrap claim if enrollment failed before latch."""
+
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"""
+                UPDATE execution_ssh_targets
+                   SET password_bootstrap_claimed_by_session_id = NULL
+                 WHERE target_id = {self._dialect.bind}
+                   AND team_id = {self._dialect.bind}
+                   AND password_bootstrap_claimed_by_session_id = {self._dialect.bind}
+                   AND password_bootstrap_completed_at_utc IS NULL
+                """,
+                (target_id, team_id, session_id),
+            )
+            connection.commit()
+        return bool(cursor.rowcount == 1)
+
+    def mark_ssh_target_password_bootstrap_completed(
+        self,
+        *,
+        team_id: str,
+        target_id: str,
+        completed_at_utc: datetime | None = None,
+    ) -> EnrolledSSHTargetV1 | None:
+        """Permanently latch off password bootstrap for ``target_id``."""
+
+        with self._connect() as connection:
+            self._begin_claim(connection)
+            effective_time = completed_at_utc or self._database_now(connection)
+            row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_ssh_targets
+                 WHERE target_id = {self._dialect.bind} AND team_id = {self._dialect.bind}{self._lock_clause()}
+                """,
+                (target_id, team_id),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return None
+            current = EnrolledSSHTargetV1.model_validate_json(str(row["record_json"]))
+            latched_at = current.password_bootstrap_completed_at_utc or effective_time
+            updated = current.model_copy(
+                update={
+                    "password_bootstrap_completed_at_utc": latched_at,
+                    "updated_at_utc": effective_time,
+                }
+            )
+            connection.execute(
+                f"""
+                UPDATE execution_ssh_targets
+                   SET password_bootstrap_claimed_by_session_id = NULL,
+                       password_bootstrap_completed_at_utc = {self._dialect.bind},
+                       record_json = {self._dialect.bind}
+                 WHERE target_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (_iso(latched_at), _json(updated), target_id, team_id),
+            )
+            connection.commit()
+        return EnrolledSSHTargetV1.model_validate(updated.model_dump(mode="python"))
 
     def old_format_records(self, *, team_id: str) -> OldExecutionRecords:
         """Jobs, services and SSH sessions saved before schema version 2."""
@@ -453,7 +1197,7 @@ class _RelationalExecutionControlRepository:
             now = self._database_now(connection)
             for table, id_column in _AUTHORITY_TABLES:
                 rows = connection.execute(
-                    f"SELECT {id_column} AS record_id, record_json FROM {table} WHERE team_id = {self._dialect.bind}",
+                    f"SELECT {id_column} AS record_id, record_json FROM {table} WHERE team_id = {self._dialect.bind} ORDER BY {id_column}",
                     (team_id,),
                 ).fetchall()
                 for row in rows:
@@ -746,7 +1490,7 @@ class _RelationalExecutionControlRepository:
                 ),
             )
             connection.commit()
-        return cursor.rowcount == 1
+        return bool(cursor.rowcount == 1)
 
     def has_active_run(self, *, team_id: str, job_id: str) -> bool:
         with self._connect() as connection:
@@ -1235,6 +1979,8 @@ class _RelationalExecutionControlRepository:
         lease_token: str,
         lease_ttl_seconds: int,
     ) -> InteractiveSessionV1:
+        pending_status = InteractiveSessionStatus.PENDING.value
+        lock_clause = self._lock_clause()
         with self._connect() as connection:
             self._begin_claim(connection)
             database_now = self._database_now(connection)
@@ -1242,16 +1988,23 @@ class _RelationalExecutionControlRepository:
                 f"""
                 SELECT record_json FROM execution_interactive_sessions
                  WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
-                   AND (lease_owner IS NULL OR lease_expires_at_utc IS NULL OR lease_expires_at_utc <= {self._dialect.bind})
+                   AND desired_or_status = {self._dialect.bind}
+                   AND revoked_at_utc IS NULL
+                   AND (lease_owner IS NULL OR lease_expires_at_utc IS NULL OR lease_expires_at_utc <= {self._dialect.bind}){lock_clause}
                 """,
-                (session_id, team_id, _iso(database_now)),
+                (session_id, team_id, pending_status, _iso(database_now)),
             ).fetchone()
             if row is None:
                 connection.rollback()
                 raise StaleExecutionFence(
-                    "Interactive session is already leased or unavailable."
+                    "Interactive session is already leased, revoked, closed, or unavailable."
                 )
             current = _authority_record(InteractiveSessionV1, row["record_json"])
+            if current.status is not InteractiveSessionStatus.PENDING:
+                connection.rollback()
+                raise StaleExecutionFence(
+                    f"Interactive session is {current.status.value} and cannot be claimed."
+                )
             claimed = current.model_copy(
                 update={
                     "fence": current.fence + 1,
@@ -1268,6 +2021,9 @@ class _RelationalExecutionControlRepository:
                    SET generation = {self._dialect.bind}, lease_owner = {self._dialect.bind}, lease_token = {self._dialect.bind}, lease_expires_at_utc = {self._dialect.bind},
                        record_json = {self._dialect.bind}
                  WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                   AND desired_or_status = {self._dialect.bind}
+                   AND generation = {self._dialect.bind}
+                   AND revoked_at_utc IS NULL
                 """,
                 (
                     claimed.fence,
@@ -1277,15 +2033,126 @@ class _RelationalExecutionControlRepository:
                     _json(claimed),
                     session_id,
                     team_id,
+                    pending_status,
+                    current.fence,
                 ),
             )
             if cursor.rowcount != 1:
                 connection.rollback()
                 raise StaleExecutionFence(
-                    "Interactive session disappeared during claim."
+                    "Interactive session changed or disappeared during claim."
                 )
             connection.commit()
         return InteractiveSessionV1.model_validate(claimed.model_dump(mode="python"))
+
+    @staticmethod
+    def _has_active_lease(session: InteractiveSessionV1, *, now: datetime) -> bool:
+        return (
+            session.lease_owner is not None
+            and session.lease_expires_at_utc is not None
+            and session.lease_expires_at_utc > now
+        )
+
+    def close_unleased_interactive_session(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        disconnected: bool = False,
+        updated_at_utc: datetime | None = None,
+    ) -> InteractiveSessionV1 | None:
+        """Atomically persist ``CLOSED``/``DISCONNECTED`` for a non-terminal unleased session."""
+
+        bind = self._dialect.bind
+        lock_clause = self._lock_clause()
+        with self._connect() as connection:
+            self._begin_claim(connection)
+            database_now = self._database_now(connection)
+            # Unlocked snapshot peek to exit early and learn target_id before taking locks.
+            peek_row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_interactive_sessions
+                 WHERE session_id = {bind} AND team_id = {bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+            if peek_row is None:
+                connection.rollback()
+                return None
+            peeked = _authority_record(InteractiveSessionV1, peek_row["record_json"])
+            if peeked.status in TERMINAL_INTERACTIVE_SESSION_STATUSES:
+                connection.rollback()
+                return peeked
+            if self._has_active_lease(peeked, now=database_now):
+                connection.rollback()
+                raise StaleExecutionFence(
+                    "Interactive session is currently leased by another operation or broker."
+                )
+            # 1. execution_ssh_targets (by target_id)
+            target_ids = (peeked.target.target_id,) if peeked.target.target_id else ()
+            self._clear_password_bootstrap_claims_for_sessions(
+                connection,
+                team_id=team_id,
+                session_ids=(session_id,),
+                target_ids=target_ids,
+            )
+            # 2. execution_interactive_sessions (by session_id)
+            row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_interactive_sessions
+                 WHERE session_id = {bind} AND team_id = {bind}{lock_clause}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                return None
+            current = _authority_record(InteractiveSessionV1, row["record_json"])
+            if current.status in TERMINAL_INTERACTIVE_SESSION_STATUSES:
+                connection.rollback()
+                return current
+            if self._has_active_lease(current, now=database_now):
+                connection.rollback()
+                raise StaleExecutionFence(
+                    "Interactive session is currently leased by another operation or broker."
+                )
+            target_status = (
+                InteractiveSessionStatus.DISCONNECTED
+                if disconnected
+                else InteractiveSessionStatus.CLOSED
+            )
+            closed = current.model_copy(
+                update={
+                    "status": target_status,
+                    "lease_owner": None,
+                    "lease_token": None,
+                    "lease_expires_at_utc": None,
+                    "updated_at_utc": updated_at_utc or database_now,
+                }
+            )
+            cursor = connection.execute(
+                f"""
+                UPDATE execution_interactive_sessions
+                   SET desired_or_status = {bind}, lease_owner = NULL, lease_token = NULL,
+                       lease_expires_at_utc = NULL, record_json = {bind}
+                 WHERE session_id = {bind} AND team_id = {bind}
+                   AND generation = {bind}
+                """,
+                (
+                    closed.status.value,
+                    _json(closed),
+                    session_id,
+                    team_id,
+                    current.fence,
+                ),
+            )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise StaleExecutionFence(
+                    "Interactive session changed during close."
+                )
+            connection.commit()
+        return InteractiveSessionV1.model_validate(closed.model_dump(mode="python"))
 
     def update_claimed_interactive_session(
         self,
@@ -1307,14 +2174,27 @@ class _RelationalExecutionControlRepository:
             if release
             else session
         )
+        bind = self._dialect.bind
+        revocation_guard = "" if release else " AND revoked_at_utc IS NULL"
         with self._connect() as connection:
+            if release:
+                self._begin_claim(connection)
+                # 1. execution_ssh_targets (by target_id); rolled back if the fenced update below fails.
+                target_ids = (updated.target.target_id,) if updated.target.target_id else ()
+                self._clear_password_bootstrap_claims_for_sessions(
+                    connection,
+                    team_id=updated.owner.team_id,
+                    session_ids=(updated.session_id,),
+                    target_ids=target_ids,
+                )
+            # 2. execution_interactive_sessions (by session_id)
             cursor = connection.execute(
                 f"""
                 UPDATE execution_interactive_sessions
-                   SET desired_or_status = {self._dialect.bind}, lease_owner = {self._dialect.bind}, lease_token = {self._dialect.bind},
-                       lease_expires_at_utc = {self._dialect.bind}, record_json = {self._dialect.bind}
-                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind} AND generation = {self._dialect.bind}
-                   AND lease_owner = {self._dialect.bind} AND lease_token = {self._dialect.bind}
+                   SET desired_or_status = {bind}, lease_owner = {bind}, lease_token = {bind},
+                       lease_expires_at_utc = {bind}, record_json = {bind}
+                 WHERE session_id = {bind} AND team_id = {bind} AND generation = {bind}
+                   AND lease_owner = {bind} AND lease_token = {bind}{revocation_guard}
                 """,
                 (
                     updated.status.value,
@@ -1329,12 +2209,128 @@ class _RelationalExecutionControlRepository:
                     lease_token,
                 ),
             )
+            if cursor.rowcount != 1:
+                connection.rollback()
+                raise StaleExecutionFence(
+                    "Interactive-session lease changed or session was revoked before update."
+                )
             connection.commit()
-        if cursor.rowcount != 1:
-            raise StaleExecutionFence(
-                "Interactive-session lease changed before update."
-            )
         return updated
+
+    def revoke_interactive_session(
+        self,
+        *,
+        team_id: str,
+        session_id: str,
+        revoked_by: str,
+        revoked_at_utc: datetime | None = None,
+    ) -> SSHRevocationStateV1 | None:
+        """Mark an interactive SSH session (and any interaction approval) revoked in dedicated columns.
+
+        Stored outside ``record_json`` so concurrent broker lease renewals can
+        never overwrite a revocation and immediately see ``StaleExecutionFence``.
+        """
+
+        bind = self._dialect.bind
+        with self._connect() as connection:
+            self._begin_claim(connection)
+            effective_time = revoked_at_utc or self._database_now(connection)
+            # Unlocked snapshot peek to discover target_id without locking sessions first.
+            peek_row = connection.execute(
+                f"""
+                SELECT record_json FROM execution_interactive_sessions
+                 WHERE session_id = {bind} AND team_id = {bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+            target_id = (
+                self._extract_target_id_from_session_json(peek_row["record_json"])
+                if peek_row is not None
+                else None
+            )
+            # 1. execution_ssh_targets (by target_id)
+            self._clear_password_bootstrap_claims_for_sessions(
+                connection,
+                team_id=team_id,
+                session_ids=(session_id,),
+                target_ids=(target_id,) if target_id else (),
+            )
+            effective_iso = _iso(effective_time)
+            # 2. execution_interactive_sessions (by session_id)
+            connection.execute(
+                f"""
+                UPDATE execution_interactive_sessions
+                   SET revoked_at_utc = COALESCE(revoked_at_utc, {bind}),
+                       revoked_by = COALESCE(revoked_by, {bind})
+                 WHERE session_id = {bind} AND team_id = {bind}
+                """,
+                (effective_iso, revoked_by, session_id, team_id),
+            )
+            # 3. execution_ssh_interactions (by session_id)
+            connection.execute(
+                f"""
+                UPDATE execution_ssh_interactions
+                   SET revoked_at_utc = COALESCE(revoked_at_utc, {bind}),
+                       revoked_by = COALESCE(revoked_by, {bind})
+                 WHERE session_id = {bind} AND team_id = {bind}
+                """,
+                (effective_iso, revoked_by, session_id, team_id),
+            )
+            row = connection.execute(
+                f"""
+                SELECT revoked_at_utc, revoked_by
+                  FROM execution_interactive_sessions
+                 WHERE session_id = {bind} AND team_id = {bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+            connection.commit()
+        if row is None or row["revoked_at_utc"] is None:
+            return None
+        return SSHRevocationStateV1(
+            revoked_at_utc=_parse_datetime(row["revoked_at_utc"]),
+            revoked_by=None if row["revoked_by"] is None else str(row["revoked_by"]),
+        )
+
+    def get_interactive_session_revocation(
+        self, *, team_id: str, session_id: str
+    ) -> SSHRevocationStateV1 | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT revoked_at_utc, revoked_by
+                  FROM execution_interactive_sessions
+                 WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
+                """,
+                (session_id, team_id),
+            ).fetchone()
+        if row is None or row["revoked_at_utc"] is None:
+            return None
+        return SSHRevocationStateV1(
+            revoked_at_utc=_parse_datetime(row["revoked_at_utc"]),
+            revoked_by=None if row["revoked_by"] is None else str(row["revoked_by"]),
+        )
+
+    def list_interactive_session_revocations(
+        self, *, team_id: str
+    ) -> dict[str, SSHRevocationStateV1]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT session_id, revoked_at_utc, revoked_by
+                  FROM execution_interactive_sessions
+                 WHERE team_id = {self._dialect.bind}
+                   AND revoked_at_utc IS NOT NULL
+                """,
+                (team_id,),
+            ).fetchall()
+        return {
+            str(row["session_id"]): SSHRevocationStateV1(
+                revoked_at_utc=_parse_datetime(row["revoked_at_utc"]),
+                revoked_by=None if row["revoked_by"] is None else str(row["revoked_by"]),
+            )
+            for row in rows
+        }
 
     def get_interactive_session(
         self, *, team_id: str, session_id: str
@@ -1364,44 +2360,114 @@ class _RelationalExecutionControlRepository:
             _authority_record(InteractiveSessionV1, row["record_json"]) for row in rows
         )
 
+    @staticmethod
+    def _needs_restart_recovery(session: InteractiveSessionV1) -> bool:
+        if session.status in {
+            InteractiveSessionStatus.CONNECTING,
+            InteractiveSessionStatus.OPEN,
+        }:
+            return True
+        return session.status is InteractiveSessionStatus.PENDING and (
+            session.lease_owner is not None
+            or session.lease_token is not None
+            or session.lease_expires_at_utc is not None
+        )
+
     def mark_interactive_sessions_lost(
         self,
         *,
         team_id: str,
         updated_at_utc: datetime,
     ) -> tuple[InteractiveSessionV1, ...]:
+        bind = self._dialect.bind
+        lock_clause = self._lock_clause()
         recovered: list[InteractiveSessionV1] = []
         with self._connect() as connection:
-            rows = connection.execute(
-                f"SELECT record_json FROM execution_interactive_sessions WHERE team_id = {self._dialect.bind}",
+            self._begin_claim(connection)
+            # Unlocked snapshot scan in SQL ORDER BY session_id to discover recovery candidates.
+            peek_rows = connection.execute(
+                f"""
+                SELECT session_id, record_json FROM execution_interactive_sessions
+                 WHERE team_id = {bind}
+                 ORDER BY session_id
+                """,
                 (team_id,),
             ).fetchall()
-            for row in rows:
+            candidate_session_ids: list[str] = []
+            candidate_target_ids: list[str] = []
+            for row in peek_rows:
                 current = _authority_record(InteractiveSessionV1, row["record_json"])
-                if current.status not in {
+                if not self._needs_restart_recovery(current):
+                    continue
+                candidate_session_ids.append(current.session_id)
+                if current.target.target_id:
+                    candidate_target_ids.append(current.target.target_id)
+            if not candidate_session_ids:
+                connection.commit()
+                return ()
+            # 1. execution_ssh_targets (ascending target_id)
+            self._clear_password_bootstrap_claims_for_sessions(
+                connection,
+                team_id=team_id,
+                session_ids=candidate_session_ids,
+                target_ids=candidate_target_ids,
+            )
+            # 2. execution_interactive_sessions (ascending session_id)
+            placeholders = ", ".join(bind for _ in candidate_session_ids)
+            locked_rows = connection.execute(
+                f"""
+                SELECT session_id, record_json FROM execution_interactive_sessions
+                 WHERE team_id = {bind}
+                   AND session_id IN ({placeholders})
+                 ORDER BY session_id{lock_clause}
+                """,
+                (team_id, *candidate_session_ids),
+            ).fetchall()
+            # Iterate in the exact order returned by SQL ORDER BY session_id.
+            for row in locked_rows:
+                current = _authority_record(InteractiveSessionV1, row["record_json"])
+                if current.status in {
                     InteractiveSessionStatus.CONNECTING,
                     InteractiveSessionStatus.OPEN,
                 }:
+                    lost = current.model_copy(
+                        update={
+                            "status": InteractiveSessionStatus.LOST,
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_expires_at_utc": None,
+                            "updated_at_utc": updated_at_utc,
+                        }
+                    )
+                    connection.execute(
+                        f"""
+                        UPDATE execution_interactive_sessions
+                           SET desired_or_status = {bind}, lease_owner = NULL, lease_token = NULL,
+                               lease_expires_at_utc = NULL, record_json = {bind}
+                         WHERE session_id = {bind} AND team_id = {bind}
+                        """,
+                        (lost.status.value, _json(lost), lost.session_id, team_id),
+                    )
+                    recovered.append(lost)
                     continue
-                lost = current.model_copy(
-                    update={
-                        "status": InteractiveSessionStatus.LOST,
-                        "lease_owner": None,
-                        "lease_token": None,
-                        "lease_expires_at_utc": None,
-                        "updated_at_utc": updated_at_utc,
-                    }
-                )
-                connection.execute(
-                    f"""
-                    UPDATE execution_interactive_sessions
-                       SET desired_or_status = {self._dialect.bind}, lease_owner = NULL, lease_token = NULL,
-                           lease_expires_at_utc = NULL, record_json = {self._dialect.bind}
-                     WHERE session_id = {self._dialect.bind} AND team_id = {self._dialect.bind}
-                    """,
-                    (lost.status.value, _json(lost), lost.session_id, team_id),
-                )
-                recovered.append(lost)
+                if self._needs_restart_recovery(current):
+                    released = current.model_copy(
+                        update={
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_expires_at_utc": None,
+                            "updated_at_utc": updated_at_utc,
+                        }
+                    )
+                    connection.execute(
+                        f"""
+                        UPDATE execution_interactive_sessions
+                           SET lease_owner = NULL, lease_token = NULL,
+                               lease_expires_at_utc = NULL, record_json = {bind}
+                         WHERE session_id = {bind} AND team_id = {bind}
+                        """,
+                        (_json(released), released.session_id, team_id),
+                    )
             connection.commit()
         return tuple(recovered)
 
@@ -1517,6 +2583,14 @@ class SqliteExecutionControlRepository(_RelationalExecutionControlRepository):
         connection.execute("BEGIN IMMEDIATE")
 
     @staticmethod
+    def _row_lock_suffix() -> str:
+        return ""
+
+    @staticmethod
+    def _row_share_lock_suffix() -> str:
+        return ""
+
+    @staticmethod
     def _is_integrity_error(exc: Exception) -> bool:
         return isinstance(exc, sqlite3.IntegrityError)
 
@@ -1534,9 +2608,7 @@ class PostgresExecutionControlRepository(_RelationalExecutionControlRepository):
             return
         validate_postgres_connection(dsn)
         with self._connect() as connection:
-            for statement in _SCHEMA_STATEMENTS:
-                connection.execute(statement)
-            connection.commit()
+            self._setup_schema(connection)
         self._logger.info(
             "Postgres execution control repository initialized at %s",
             redact_postgres_dsn(dsn),
@@ -1548,6 +2620,14 @@ class PostgresExecutionControlRepository(_RelationalExecutionControlRepository):
     @staticmethod
     def _begin_claim(connection: Any) -> None:
         del connection
+
+    @staticmethod
+    def _row_lock_suffix() -> str:
+        return "FOR UPDATE"
+
+    @staticmethod
+    def _row_share_lock_suffix() -> str:
+        return "FOR SHARE"
 
     @classmethod
     def _claim_select_sql(cls) -> str:
@@ -1592,8 +2672,6 @@ _OWNED_IMMUTABLE_TABLES = (
     ("execution_code_artifacts", "code_artifact_id"),
     ("execution_build_attestations", "build_id"),
     ("execution_revisions", "revision_id"),
-    # One person-approved typing activation per SSH session (insert-once).
-    ("execution_ssh_interactions", "session_id"),
 )
 _SCHEMA_STATEMENTS = tuple(
     f"""
@@ -1607,6 +2685,18 @@ _SCHEMA_STATEMENTS = tuple(
     """
     for table, id_column in _OWNED_IMMUTABLE_TABLES
 ) + (
+    """
+    CREATE TABLE IF NOT EXISTS execution_ssh_interactions (
+        session_id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        owner_scope_kind TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        delegation_json TEXT,
+        revoked_at_utc TEXT,
+        revoked_by TEXT
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS execution_automation_jobs (
         job_id TEXT PRIMARY KEY,
@@ -1649,6 +2739,10 @@ _SCHEMA_STATEMENTS = tuple(
     ON execution_run_attempts(team_id, status, lease_expires_at_utc, scheduled_for_utc)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_execution_attempts_status_scheduled
+    ON execution_run_attempts(status, scheduled_for_utc)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS execution_managed_services (
         service_id TEXT PRIMARY KEY,
         team_id TEXT NOT NULL,
@@ -1682,12 +2776,39 @@ _SCHEMA_STATEMENTS = tuple(
         lease_owner TEXT,
         lease_token TEXT,
         lease_expires_at_utc TEXT,
+        revoked_at_utc TEXT,
+        revoked_by TEXT,
         record_json TEXT NOT NULL
     )
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_execution_sessions_owner
     ON execution_interactive_sessions(team_id, owner_scope_kind, owner_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS execution_ssh_targets (
+        target_id TEXT PRIMARY KEY,
+        team_id TEXT NOT NULL,
+        owner_scope_kind TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        host_key_algorithm TEXT NOT NULL,
+        host_key_fingerprint TEXT NOT NULL,
+        expires_at_utc TEXT,
+        revoked_at_utc TEXT,
+        revoked_by TEXT,
+        password_bootstrap_claimed_by_session_id TEXT,
+        password_bootstrap_completed_at_utc TEXT,
+        record_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_execution_ssh_targets_owner
+    ON execution_ssh_targets(team_id, owner_scope_kind, owner_id, status)
     """,
 )
 

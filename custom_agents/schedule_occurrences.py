@@ -2,66 +2,65 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from custom_agents.schedule_execution_identity import execution_digest
-
+from custom_agents.schedule_management import effective_system_schedule_kind
 from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
-
+from custom_messages.contracts.schedule_v1 import is_recurring_schedule
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleExecutionScopeV1,
     ScheduleOccurrenceV1,
     occurrence_identity,
 )
+from custom_messages.enums import SystemScheduleKind
+from id_generation import INTERNAL_IMPROVEMENT_ID_PREFIX, operational_id
 
 
-def _task_id_for_occurrence(occurrence_id: str) -> str:
-    return f"task_{occurrence_id}"
+def expected_scheduled_run_task_id(
+    schedule: Any,
+    *,
+    heartbeat_item_id: str | None = None,
+) -> str | None:
+    """Return the deterministic task id for one claimed schedule occurrence.
 
-
-def worker_occurrence_id(schedule: Any) -> str | None:
-    """Deterministic occurrence id for a worker-claimed local schedule, or None."""
+    Shared by ``prepare_occurrence``, ``scheduled_runtime._fired_task``,
+    ``scheduled_runtime._prepared_heartbeat_run``,
+    ``internal_improvement_runtime.enqueue_internal_improvement_job``, and
+    ``team_services.scheduler.SchedulerOperations._sign_or_refuse`` (C02, F12)
+    so claim-bound ``run_context.sign`` checks match every scheduled firing path
+    identically and a claim holder cannot mint a run token for an arbitrary task id.
+    """
 
     from custom_agents.local_schedule_policy import supports_local_worker
 
-    if not supports_local_worker(schedule) or not (
-        schedule.claim_named_agent_type or schedule.claim_agent_id
-    ):
-        return None
-    return occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
-
-
-def occurrence_task_id(
-    schedule: Any, *, heartbeat_item_id: str | None = None
-) -> str | None:
-    """Deterministic task id for the currently claimed occurrence of ``schedule``.
-
-    Single source of truth shared by ``prepare_occurrence`` (worker-claimed
-    schedules), ``scheduled_runtime._prepared_heartbeat_run`` (heartbeat items),
-    ``scheduled_runtime._fired_task`` (fixed one-off/child timers), and
-    ``scheduled_run_contexts`` (manager signing check). Returns ``None`` when
-    the schedule has no deterministic occurrence task id.
-    """
-
-    from custom_messages.contracts.schedule_v1 import is_recurring_schedule
-
-    if heartbeat_item_id:
-        # Persisted launchers always have a due time. A directly constructed
-        # launcher has only its creation time, which still identifies that fire.
-        due_ref = schedule.next_fire_at or schedule.created_at
-        occ_id = occurrence_identity(f"{schedule.schedule_id}:{heartbeat_item_id}", due_ref)
-        return _task_id_for_occurrence(occ_id)
-    occ_id = worker_occurrence_id(schedule)
-    if occ_id is not None:
-        return _task_id_for_occurrence(occ_id)
-    if schedule.payload.parent_task_id is not None or not is_recurring_schedule(schedule):
-        return schedule.payload.task_id
-    return None
+    cleaned_hb = str(heartbeat_item_id or "").strip() or None
+    if cleaned_hb is not None:
+        occurrence_id = occurrence_identity(
+            f"{schedule.schedule_id}:{cleaned_hb}",
+            schedule.next_fire_at or schedule.created_at,
+        )
+        return f"task_{occurrence_id}"
+    if effective_system_schedule_kind(schedule) == SystemScheduleKind.INTERNAL_IMPROVEMENT.value:
+        occurrence_key = hashlib.sha256(
+            f"{schedule.schedule_id}:{schedule.next_fire_at or 'unknown'}".encode("utf-8")
+        ).hexdigest()[:20]
+        return operational_id(INTERNAL_IMPROVEMENT_ID_PREFIX, occurrence_key)
+    if supports_local_worker(schedule) and (schedule.claim_named_agent_type or schedule.claim_agent_id):
+        return f"task_{occurrence_identity(schedule.schedule_id, schedule.next_fire_at)}"
+    payload = getattr(schedule, "payload", None)
+    if not is_recurring_schedule(schedule) or getattr(payload, "parent_task_id", None) is not None:
+        payload_task_id = str(getattr(payload, "task_id", "") or "").strip()
+        return payload_task_id or None
+    return f"task_{occurrence_identity(schedule.schedule_id, schedule.next_fire_at or schedule.created_at)}"
 
 
 def prepare_occurrence(
     agent: Any, schedule: Any, claim_token: str
 ) -> ScheduleOccurrenceV1 | None:
+    from custom_agents.local_schedule_policy import supports_local_worker
+
     # Receipts are for runs a worker claims: a person's schedules and the
     # system timers the table marks local_worker. Such a run proves whom it
     # works for with the schedule's permit, checked live against the row, so
@@ -73,9 +72,14 @@ def prepare_occurrence(
     # review). Child timers keep their existing correlation.
     # Exact-agent targets need the same final-run authority as type targets.
     # The admitted worker supplies its type under the durable custody guard.
-    occurrence_id = worker_occurrence_id(schedule)
-    if occurrence_id is None:
+    if not supports_local_worker(schedule) or not (schedule.claim_named_agent_type or schedule.claim_agent_id):
         return None
+    occurrence_id = occurrence_identity(schedule.schedule_id, schedule.next_fire_at)
+    expected_task_id = expected_scheduled_run_task_id(schedule)
+    if expected_task_id is None:
+        raise ValueError(
+            f"Could not derive scheduled occurrence task_id for schedule {schedule.schedule_id!r}"
+        )
     binding = agent._schedule_store.worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
@@ -84,7 +88,7 @@ def prepare_occurrence(
         occurrence_id=occurrence_id,
         schedule_id=schedule.schedule_id,
         due_at=schedule.next_fire_at,
-        task_id=_task_id_for_occurrence(occurrence_id),
+        task_id=expected_task_id,
         team_id=agent.team_id,
         owner_canonical_user_id=owner_canonical_user_id_for_schedule(schedule) or "",
         named_agent_type=agent.named_agent_type,

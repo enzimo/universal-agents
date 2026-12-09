@@ -113,6 +113,7 @@ class GatewayTeamPersonRecord:
     role: str
     membership_status: str
     person_status: str
+    display_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,18 @@ class GatewayPersonRecordsDeleted:
     transcript_messages: int
     sign_ins: int
     attachment_paths: tuple[str, ...] = ()
+    session_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PendingDepartureRefsRecord:
+    """Gateway-owned unconfirmed delivery references for a departed person (F9, C08)."""
+
+    team_id: str
+    person_id: str
+    actor_person_id: str
+    delivery_refs: tuple[str, ...]
+    updated_at_utc: str
 
 
 class TeamRoleHolderRequired(ValueError):

@@ -17,6 +17,7 @@ from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
     RecoverablePauseTrigger,
+    RequesterType,
     TaskQueryDecision,
     TaskQueryReason,
 )
@@ -54,7 +55,9 @@ async def test_a_deferred_pause_decision_survives_shutdown_before_resolution(tmp
         query_type=MessageMetaType.RESPONSE, message=decision.value,
     )
     envelope = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="gateway"), msg_meta=MessageMeta(), msg_content=response,
+        msg_header=MessageHeader(from_agent_id="gateway"),
+        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        msg_content=response,
     )
     await agent.deferred_inbox.admit(envelope)
     original_run = task_manager.operations_runtime.run
@@ -198,7 +201,9 @@ async def test_a_delayed_retry_decision_creates_one_schedule_across_restart(tmp_
         query_type=MessageMetaType.RESPONSE, message="retry in 5 minutes",
     )
     envelope = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="gateway"), msg_meta=MessageMeta(), msg_content=response,
+        msg_header=MessageHeader(from_agent_id="gateway"),
+        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        msg_content=response,
     )
     await agent.deferred_inbox.admit(envelope)
     original = agent._schedule_provider_overload_retry

@@ -32,7 +32,6 @@ from pathlib import Path
 
 import pytest
 
-from access_control.identity import ENV_VERIFY_KEYS
 from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
@@ -43,7 +42,11 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from storage.config import resolve_storage_settings
 from storage.person_departure_repository import PersonDepartureRepository
-from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 
 # The admission harness (tests.test_turn_action_outbox._make_agent) runs in this team.
 TEAM = "test_team"
@@ -54,8 +57,8 @@ ACCESS_LOGGER = "custom_agents.access_runtime"
 
 @pytest.fixture(autouse=True)
 def _verify_keys(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
     forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
@@ -76,32 +79,14 @@ def _lead(tmp_path: Path):
     return agent
 
 
-def _task(task_id: str) -> Task:
+def _admitted_task(task_id: str) -> Task:
     return Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
-
-
-def _bound_signed(
-    *,
-    task_id: str,
-    conversation_id: str,
-    person_id: str | None,
-    roles: tuple[str, ...] = ("member",),
-):
-    task = _task(task_id)
-    return context_signer().issue(
-        team_id=TEAM,
-        person_id=person_id,
-        person_roles=roles,
-        root_task_id=task.task_id,
-        conversation_id=conversation_id,
-        context_id=request_context_id(task),
-    )
 
 
 async def _admit(agent, gateway_context: GatewayContext, *, task_id: str, conversation_id: str) -> None:
     await task_message_runtime._handle_task_request(
         agent,
-        _task(task_id),
+        _admitted_task(task_id),
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
         MessageMeta(
             conversation_id=conversation_id,
@@ -125,7 +110,13 @@ def _listed(store: ConversationStore, person: str) -> list[str]:
 @pytest.mark.asyncio
 async def test_a_task_signed_for_ann_that_claims_bob_makes_anns_conversation(tmp_path, caplog) -> None:
     agent = _lead(tmp_path)
-    signed = _bound_signed(task_id="t1", conversation_id="c1", person_id=ANN)
+    signed = signed_task_token(
+        ANN,
+        team_id=TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
 
     with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
         await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
@@ -153,14 +144,13 @@ async def test_a_claim_without_a_signed_context_makes_a_conversation_with_no_own
 def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path, monkeypatch) -> None:
     """A worker without the scheduler key starts the run with its schedule's permit (``schedule_permits``)."""
 
-    from custom_agents.schedule_permits import renew_schedule_permits
     from tests import scheduled_run_support as runs
 
     world = runs.build_world(tmp_path, monkeypatch)
     world.worker._conversation_store = ConversationStore(world.db_path, artifacts_dir=tmp_path / "artifacts")
     runs.record_people(world, (runs.ANN, PersonStanding.ACTIVE, ("member",)))
     runs.save_schedule(world)
-    renew_schedule_permits(world.manager, signer=world.signer)
+    runs.issue_permits(world)
 
     async def start_run() -> dict:
         await runs.subscribe(world)
@@ -176,7 +166,13 @@ def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path,
 @pytest.mark.asyncio
 async def test_a_conversation_leaves_with_its_owner_not_with_the_claimed_person(tmp_path) -> None:
     agent = _lead(tmp_path)
-    signed = _bound_signed(task_id="t1", conversation_id="c1", person_id=ANN)
+    signed = signed_task_token(
+        ANN,
+        team_id=TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
     await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
     departures = PersonDepartureRepository(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "tasks.db")}}))
     now = datetime.now(timezone.utc)

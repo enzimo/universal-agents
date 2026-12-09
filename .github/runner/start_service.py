@@ -9,50 +9,42 @@ from pathlib import Path
 
 LABEL = "com.universalagents.ci.job"
 LOG = logging.getLogger("ua.ci.service")
+# Where a NATS configuration file is mounted in the container; beside, not over, the image's own.
+NATS_CONFIG_IN_CONTAINER = "/etc/ua-nats/server.conf"
 
 
-def docker(*args: str) -> subprocess.CompletedProcess[str]:
+def docker(*args):
     return subprocess.run(
         ["rtk", "proxy", "docker", *args], text=True, capture_output=True, timeout=180
     )
 
 
-def verify_binary(binary: Path) -> str:
-    result = subprocess.run(
-        [str(binary), "--version"], text=True, capture_output=True, timeout=30
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            result.stderr.strip()
-            or f"{binary} --version exited with status {result.returncode}"
-        )
-    return result.stdout.strip()
+def nats_image_args(config):
+    """The NATS container's image and arguments, with ``config`` mounted read-only when given.
+
+    The live tests need the server to apply the partition mappings
+    (scripts/write_nats_mapping_config.py writes them).
+    """
+    if config is None:
+        return ["nats:2.15.1-alpine", "--jetstream"]
+    return [
+        "--volume",
+        f"{Path(config).resolve()}:{NATS_CONFIG_IN_CONTAINER}:ro",
+        "nats:2.15.1-alpine",
+        "-c",
+        NATS_CONFIG_IN_CONTAINER,
+        "--jetstream",
+    ]
 
 
-def export_nats_server(container: str, cache_dir: Path) -> Path:
-    """Copy the static nats-server binary from the owned container into job cache."""
-    binary = cache_dir / "nats-server"
-    copied = docker("cp", "-L", f"{container}:/usr/local/bin/nats-server", str(binary))
-    if copied.returncode != 0:
-        raise RuntimeError(
-            copied.stderr.strip() or f"Failed to copy nats-server from {container}"
-        )
-    if not binary.is_file():
-        raise RuntimeError(f"Copied nats-server binary missing at {binary}")
-    binary.chmod(0o755)
-    version = verify_binary(binary)
-    LOG.info("Exported %s (%s)", binary, version)
-    return binary
-
-
-def start(service: str) -> None:
+def start(service, config=None):
     job_id = os.environ["UA_CI_ID"]
     name = os.environ[
         "NATS_DOCKER_CONTAINER" if service == "nats" else "UA_CI_POSTGRES"
     ]
     container_port = 4222 if service == "nats" else 5432
     image_args = (
-        ["nats:2.10-alpine", "--jetstream"]
+        nats_image_args(config)
         if service == "nats"
         else [
             "--env",
@@ -64,8 +56,7 @@ def start(service: str) -> None:
             "postgres:16-alpine",
         ]
     )
-    cache_dir = Path(os.environ["UA_CI_CACHE"])
-    (cache_dir / "docker-used").touch()
+    (Path(os.environ["UA_CI_CACHE"]) / "docker-used").touch()
     for attempt in range(5):
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -112,12 +103,7 @@ def start(service: str) -> None:
         )
     if service == "nats":
         endpoint = f"nats://127.0.0.1:{port}"
-        binary = export_nats_server(name, cache_dir)
-        values = {
-            "NATS_URL": endpoint,
-            "NATS_SERVERS": endpoint,
-            "LIVE_TEST_NATS_SERVER": str(binary),
-        }
+        values = {"NATS_URL": endpoint, "NATS_SERVERS": endpoint}
     else:
         dsn = f"postgresql://postgres:postgres@127.0.0.1:{port}/ua_live_tests"
         values = {"POSTGRES_DSN": dsn, "LIVE_TEST_POSTGRES_DSN": dsn}
@@ -129,6 +115,9 @@ def start(service: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", choices=("nats", "postgres"))
+    parser.add_argument("--config", help="A NATS server configuration file to start with (nats only).")
     args = parser.parse_args()
+    if args.config and args.service != "nats":
+        parser.error("--config is for the nats service")
     logging.basicConfig(level=logging.INFO)
-    start(args.service)
+    start(args.service, args.config)

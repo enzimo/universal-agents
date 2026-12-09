@@ -27,9 +27,25 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # Objective functions became objectives, objective_work_sessions and objective_work_profiles.
     # The knowledge base adds six operations and the curator adds twelve
     # (merging pages and lifting a freeze were added on 2026-10-11).
+    # TeamLead's history overview and clean-up plan were added on 2026-10-27.
+    # Admin-bounded brokered SSH adds seven operations to fn:execution_control
+    # (probe_execution_ssh_host_key, plan_execution_ssh_target, run_execution_ssh_command,
+    # get_execution_ssh_command, enroll_execution_ssh_key, run_execution_ssh_sudo,
+    # upload_execution_ssh_bundle).
     # workspace_file_link was added to FILES_PROVIDER (fn:files).
+    # describe_tools (fn:tool_loading) and run_tool_script (fn:tool_scripts) were added
+    # for the tool index experiment (2026-11-26).
+    # call_tool (fn:tool_loading) was added for round two of the tool index experiment (2026-11-26).
     # wait (fn:wait) and long_wait (fn:long_wait) were added on 2026-11-26.
-    assert len(ALL_PROVIDER_TOOLS) == 173
+    # read_memory_facts (fn:memory_read) was added for compact memory hydration lookup (2026-12-02).
+    # send_message was removed from fn:communication in Phase 4 Step 2 (2026-12-06).
+    # inspect_work_ledger (fn:work_ledger) was added in Phase 4 Step 3,
+    # withdraw_access_request (fn:access) in Phase 4 Step 4,
+    # decide_steering + set_intent (fn:steering) in Phase 4 Step 5, and
+    # record_task_assumption (fn:work_ledger) + decide_late_work + reassign_subtask_custody
+    # (fn:custody) in Phase 4 Step 6, ask_about_change (fn:change_review) in Phase 4 Step 7,
+    # and shared_work (fn:shared_work) + manage_schedule_kind_defaults (fn:schedule_kind_defaults) in Phase 4 Step 8.
+    assert len(ALL_PROVIDER_TOOLS) == 195
 
 
 def test_provider_rejects_module_with_multiple_operations():

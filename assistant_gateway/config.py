@@ -1,11 +1,12 @@
 """Config configuration and contracts."""
 
 from __future__ import annotations
+import copy
 import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, cast
+from typing import Any, Callable, Dict, Mapping, Optional, cast
 import yaml
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from config_backup_retention import prune_config_backups
@@ -60,10 +61,12 @@ from runtime_settings.legacy_layout import (
 )
 from runtime_settings.appearance import UISettings
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.memory import validate_agent_type_memory_config
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.worker_pools import move_worker_capacity_settings
 from runtime_settings.governance import (
     AuthorizationSettings,
+    RowRetentionSettings,
     ToolPolicySettings,
     refuse_removed_access_settings,
 )
@@ -90,7 +93,21 @@ from runtime_settings.storage import (
     StateStorageSettings,
 )
 from runtime_settings.telemetry import ActivityCollectorSettings, OTelSettings
-from runtime_settings.transport import TransportSettings
+from runtime_settings.retired_concurrency import (
+    drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
+)
+from runtime_settings.transport import (
+    PARTITION_COUNT_SETTING,
+    TransportSettings,
+    drop_retired_nats_auth_settings,
+    drop_retired_presence_setting,
+    refuse_retired_nats_auth_settings,
+    refuse_retired_presence_setting,
+    replicas_step,
+    store_partition_count,
+    write_upgraded_replicas,
+)
+from runtime_settings.values import whole_number
 from runtime_settings.voice import VoiceSettings
 from runtime_settings.workspace import WorkspaceSettings
 from secure_tools.chat_commands import ACCOUNTS_MODEL_SUBJECT, ACCOUNTS_PRIVATE, ACCOUNTS_SHARE, accounts_command
@@ -102,7 +119,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 12
+INSTANCE_CONFIG_SCHEMA_VERSION = 17
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -301,11 +318,6 @@ def _strip_persisted_instance_config_secrets(data: Dict[str, Any]) -> Dict[str, 
     """Remove secrets and secret-like runtime credentials before writing YAML."""
     sanitized = dict(data)
 
-    transport = dict(sanitized.get("transport") or {})
-    transport.pop("nats_password", None)
-    if transport:
-        sanitized["transport"] = transport
-
     gateway = dict(sanitized.get("gateway") or {})
     gateway_storage = dict(gateway.get("storage") or {})
     gateway_postgres = dict(gateway_storage.get(STORAGE_BACKEND_POSTGRES) or {})
@@ -379,16 +391,28 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "transport.nats_url": "Single-server URL.",
     "transport.storage_dir": "Transport-owned local storage directory. Relative paths resolve under instance_root.",
     "transport.nats_servers": "NATS server URLs.",
-    "transport.jetstream_enabled": "Use JetStream for durable work/reply/presence messages.",
+    "transport.jetstream_enabled": "Use JetStream for durable work and reply messages.",
     "transport.subject_prefix": "Team subject prefix. Empty uses team_id, e.g. team_303. Use per-team values for external NATS ACLs.",
     "transport.storage": 'JetStream storage: "file" or "memory".',
-    "transport.replicas": "JetStream stream replica count.",
+    "transport.replicas": "JetStream stream replica count (1 to 5).",
     "transport.ack_wait_seconds": "Delivery ack wait for long-running agent work.",
     "transport.max_deliver": "Maximum redelivery attempts before termination.",
     "transport.duplicate_window_seconds": "JetStream duplicate message-id window.",
     "transport.work_max_age_seconds": "Durable work/reply retention age.",
-    "transport.presence_max_age_seconds": "Replayable presence retention age.",
     "transport.process_consumer_inactive_threshold_seconds": "Expiry delay for unbound process-scoped JetStream consumers.",
+    "transport.nats": "NATS operator-mode account and user credential settings.",
+    "transport.nats.credential_lifetime_seconds": "Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.",
+    "transport.queues": "Every team's protocol 1 work and dead-letter streams and the installation-wide blob store stream. NATS sets each stream's whole byte limit aside when it creates the stream, so a team reserves partitions x partition plus the other four team limits, plus max_bytes.blobs once for the installation.",
+    "transport.queues.max_bytes": "Byte limit of each stream, by kind (1 MiB = 1,048,576 bytes; at least 1 MiB). Lowering one drops nothing: a stream above it refuses new messages until it drains.",
+    "transport.queues.max_bytes.partition": "Each of a team's partition streams, which hold the inboxes and control queues of the partition's agents. Must be at least 5 x max_messages_per_subject x (263,168 bytes + 128 bytes storage overhead) (10,531,840 at a cap of 8), so lower the cap with it.",
+    "transport.queues.max_bytes.pool": "A team's worker pool stream.",
+    "transport.queues.max_bytes.edge": "A team's edge stream: work for people's chat routes and outside agents.",
+    "transport.queues.max_bytes.team_services": "A team's team-services stream: the copies of every task, result and handback the team services record.",
+    "transport.queues.max_bytes.dead_letter": "A team's dead-letter stream: set-aside copies and notices.",
+    "transport.queues.max_bytes.blobs": "The installation-wide protocol 1 blob store stream (OBJ_UA1_BLOBS): files and long text across every team.",
+    "transport.queues.warn_at_percent": "Administrators get an Inbox notice and the Status page shows a problem when a stream holds this percent of its limit (10 to 99).",
+    "transport.queues.partitions": "Partition streams per team (1 to 128). Fixed when the instance is created: the instance refuses to start with another count.",
+    "transport.queues.max_messages_per_subject": "Most messages one sender may have waiting in one agent's inbox or control queue; more are refused, so one busy agent leaves room for the others. max_bytes.partition must be at least 5 x this x (263,168 bytes + 128 bytes storage overhead), so raise it with the cap.",
     "mcp": "Installed MCP connection, transport, authorization, and managed-host settings.",
     "mcp.enabled": "Run the brokered MCP control/data plane before the first dynamic proposal exists.",
     "mcp.protocol_adapter": "Protocol adapter seam; use mcp_v1 until Strands supports MCP v2.",
@@ -403,7 +427,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "gateway": "Gateway routing, Web Chat, request waiting, and gateway-local state settings.",
     "gateway.team_id": "Team id used for routing and subject-prefix defaults.",
     "gateway.named_agent_type": "Manager agent type the gateway targets.",
-    "gateway.manager_agent_id": "Optional direct manager agent id. Blank uses live manager presence discovery.",
+    "gateway.manager_agent_id": "Team lead agent id to use until the team's signed agent records name the live lead. Blank waits for the records.",
     "gateway.request_timeout_seconds": "Seconds to wait for one terminal manager reply before timing out locally.",
     "gateway.response_queue_name": "Gateway response queue name for manager replies.",
     "gateway.startup_agents": "Specialist agent processes supervised at headless startup.",
@@ -426,6 +450,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "gateway.users.removed_data_retention_days": "Days a removed person's folder, personal memory, own knowledge pages and conversations are held for /user restore before a maintenance run deletes them. 0 deletes them at the next maintenance run.",
     "gateway.storage_warnings": "When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.",
     "gateway.storage_warnings.person_step_gb": "Each person gets one Inbox notice when their stored data (chats, completed tasks, their files and folder) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the gateway and the manager measure it daily. 0 turns these notices off.",
+    "gateway.storage_warnings.team_step_gb": "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the manager measures it daily. 0 turns these notices off.",
     "gateway.storage_warnings.nearing_limit_percent": "The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage reaches this percent of its limit.",
     "gateway.storage_warnings.nearly_full_percent": "At this percent of its limit the Status page reports a problem and administrators get another notice. Must be above nearing_limit_percent.",
     "state": "Manager, task-history, schedule, and heartbeat state settings.",
@@ -456,11 +481,16 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "execution_control.kubernetes": "Kubernetes adapter settings.",
     "execution_control.kubernetes.kubectl_executable": "Operator-installed kubectl binary path or name.",
     "execution_control.kubernetes.network_policy_enforced": "Assert that execution namespaces enforce profile network labels.",
-    "execution_control.ssh": "Interactive SSH PTY broker settings.",
-    "execution_control.ssh.enabled": "Enable brokered interactive SSH sessions.",
+    "execution_control.ssh": "Brokered SSH session, network guardrail, and host-bootstrap settings.",
+    "execution_control.ssh.enabled": "Enable brokered SSH sessions and host bootstrapping.",
     "execution_control.ssh.ssh_executable": "OpenSSH client binary path or name.",
     "execution_control.ssh.lease_ttl_seconds": "Live PTY lease lifetime renewed on interaction.",
     "execution_control.ssh.transcript_limit_bytes": "Maximum captured remote-output transcript bytes.",
+    "execution_control.ssh.allowed_cidrs": "Optional IP/CIDR allowlist for SSH probing and dynamic targets. Setting any entry in allowed_cidrs or allowed_domains switches SSH to allowlist-only mode; opening a special or local-machine address requires both removing it from denied_cidrs and adding it here.",
+    "execution_control.ssh.allowed_domains": "Optional domain allowlist (exact host or subdomain) for SSH probing and dynamic targets. When non-empty, hostnames must match this list before DNS resolution (they do not also have to match allowed_cidrs), while IP literals are checked against allowed_cidrs.",
+    "execution_control.ssh.denied_cidrs": "Denied IP/CIDR ranges refused before probing or connecting dynamic SSH targets. Replacing this list replaces the defaults; loopback, unspecified, link-local, multicast, cloud metadata (including fd00:ec2::254), and this machine's own addresses remain refused in code unless allowed_cidrs covers them. Container installs should add their host gateway address here.",
+    "execution_control.ssh.max_delegation_ttl_seconds": "Maximum duration in seconds an administrator may grant for one delegated SSH session.",
+    "execution_control.ssh.allow_password_bootstrap": "Allow one-time admin-approved password authentication to install an SSH key on a newly enrolled target.",
     "execution_control.ssh.targets": "Operator-owned pinned SSH targets and broker-only key-file references.",
     "web_services": "Internal web research services the agents' tools call; the Crawl4AI token is a linked account (/link http:crawl4ai team), never a setting.",
     "web_services.crawl4ai": "This instance's Crawl4AI server; the screenshot tool reaches it through the secure tool broker.",
@@ -519,6 +549,8 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.memory.review.claim_ttl_seconds": "Review-job claim TTL used by MemReview workers.",
     "agent.memory.review.memreview_agent_count": "Default managed MemReview worker count.",
     "agent.memory.review.review_task_ttl_seconds": "MemReview task NATS TTL in seconds.",
+    "agent.memory.review.fact_summary_min_chars": "Facts longer than this many characters are summarized in the background for compact context (minimum 50).",
+    "agent.memory.review.fact_summary_max_chars": "Maximum length in characters of a stored fact summary (minimum 20, maximum 4000, strictly less than fact_summary_min_chars).",
     "agent.memory.notifications": "Memory and topic notice delivery settings.",
     "agent.memory.notifications.quiet_hours_aware": "Route memory/topic notices through quiet-hours-aware gateway delivery.",
     "agent.memory.notifications.active_engagement_grace_seconds": "Grace window for treating a source conversation as actively engaged.",
@@ -545,7 +577,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.knowledge.limits.edit_war_freeze_minutes": "How long a frozen page refuses agent edits; agents add notes instead.",
     "agent.knowledge.limits.max_title_chars": "Longest page title.",
     "agent.knowledge.limits.max_summary_chars": "Longest page summary or change description.",
-    "agent.knowledge.limits.max_body_chars": "Longest page text; longer pages should be split into linked pages.",
+    "agent.knowledge.limits.max_body_chars": "Longest page text in characters (up to 500000); longer pages should be split into linked pages.",
     "agent.knowledge.limits.max_note_chars": "Longest note.",
     "agent.knowledge.limits.max_tags": "Most tags on one page.",
     "agent.knowledge.sensitive_content": "Content the knowledge base never stores, beyond the built-in rules (credentials and identity numbers).",
@@ -577,6 +609,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.schedule_workers.eligible_agent_types": "TeamLead-managed automatic-start candidates; registered custom specialists may be added through runtime settings. Operator denies still win.",
     "agent.schedule_workers.default_startup_policy_enabled": "Give schedules for specialist types that ship with Universal Agents a default startup policy. Team-written types need eligible_agent_types. Grants no tool or credential access.",
     "agent.schedule_workers.defaults": "TeamLead-editable launch rules within the current operator ceilings.",
+    "agent.schedule_workers.retention_days": "Days finished schedule run receipts (for both live and deleted schedules) and ended worker start records are kept before hourly pruning removes them (14 by default; 0 keeps them forever). Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept.",
     "agent.worker_pools": "Worker pools: trusted code starts workers while delegated tasks wait and no worker is free, up to each type's pool size; one limit covers delegated and scheduled work.",
     "agent.worker_pools.enabled": "Start workers automatically for waiting delegated tasks.",
     "agent.worker_pools.default_max_workers_per_type": "Pool size of each worker type until TeamArchitect sets another (inside the ceiling).",
@@ -601,7 +634,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.worker_pools.progress_notices": "Counts trusted code sends the person while delegated tasks run.",
     "agent.worker_pools.progress_notices.min_tasks": "Requests with fewer delegated tasks get no progress notes.",
     "agent.worker_pools.progress_notices.interval_minutes": "At most one progress note per interval, and only when the counts changed.",
-    "agent.schedule_maintenance.internal_improvement_review_interval_seconds": "InternalImprovement review cadence in seconds; each worker startup ensures one shared team schedule, the stale-schedule check runs before each review, and non-positive disables installation.",
+    "agent.schedule_maintenance.internal_improvement_review_interval_seconds": "InternalImprovement review cadence in seconds; TeamArchitect bootstrap ensures one shared team schedule in-process, the stale-schedule check runs before each review, and non-positive disables installation.",
     "agent.max_queued_top_level_tasks": "Maximum admitted top-level tasks tracked at once.",
     "agent.task_queue_warning_threshold": "Warn when pending top-level task count reaches this threshold.",
     "agent.subtask_timeout_seconds": "Local timeout for delegated subtasks and unanswered TaskQuery waits.",
@@ -613,6 +646,39 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
         "Refuse a request's change to a record another of the person's requests changed while it ran, and any "
         "change from a stopped or ended request; false keeps only \"changed since you read it\" checks. Agents "
         "cannot change it."
+    ),
+    "agent.blob_retention_days": (
+        "Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services "
+        "delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it."
+    ),
+    "agent.allowed_topologies": (
+        "Team communication topologies allowed for new requests (default ['hub_and_spoke'], mirrored to "
+        "UA1_TEAM_VIEW_<team>). Only the operator changes it."
+    ),
+    "agent.steering_account_wait_seconds": (
+        "Seconds team services wait for held workers' task.account reports before starting the lead "
+        "steering turn (default 15, 1 to 120, strictly less than steering_hold_seconds). Only the "
+        "operator changes it."
+    ),
+    "agent.steering_hold_seconds": (
+        "Seconds a steering hold waits for the lead's decision before releasing held workers with "
+        "person_after_timeout (default 300, 2 to 3600). Only the operator changes it."
+    ),
+    "agent.steering_hold_margin_seconds": (
+        "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback "
+        "deadline (default 30, 1 to 600). Only the operator changes it."
+    ),
+    "agent.unreachable_overdue_seconds": (
+        "Seconds to wait for unreachable delegated work with no task deadline before marking it "
+        "overdue (default 86400 = 24h, 5 to 604800 = 7d cap). Only the operator changes it."
+    ),
+    "agent.checkpoint_interval_seconds": (
+        "Maximum seconds between periodic task.progress checkpoints sent by holders (default 300 "
+        "= 5m, 5 to 300). Only the operator changes it."
+    ),
+    "agent.cutoff_deadline_action": (
+        "Default rule a cut-off holder follows when a task deadline expires ('partial_result', "
+        "'continue', or 'stop'; default 'partial_result'). Only the operator changes it."
     ),
     "agent.max_tool_calls_per_task": "Cumulative tool calls across one ordinary local task-processing invocation, not per model turn. Accepted Objective work profiles use their own session total. Set null or <=0 to disable.",
     "agent.max_wait_minutes_without_approval": "Minutes one task may pause itself in total with the wait tool, without anyone's approval (all its waits together). Only the operator changes it.",
@@ -733,6 +799,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.conversation_summary_generator_type": 'Durable per-turn summary generator. "heuristic" is deterministic; "llm_summarizing" uses model summaries with fallback.',
     "agent.tool_allowlist": "Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.",
     "agent.tool_blocklist": "Optional exact tool-name blocklist applied after allowlist filtering. A name that is no tool function is refused.",
+    "agent.tool_presentation": "How agents' tools are shown to the model: index_and_scripts (default: a small core, a one-line index for the rest, and read-only tool scripts), index (core plus index without scripts), or full_definitions (every held tool).",
     "agent.external_mcp_servers": "Static named MCP servers for every agent type; with authorization on an agent uses one only with access to its mcp:<name> tool. Empty global values configure none. Agents start without a server that does not answer and load it when it does (mcp.load_retry_window_minutes).",
     "agent.agent_definition_paths": "Additional YAML agent-definition files or directories. Relative paths resolve under control/.",
     "agent.prompt_skill_description_exclusions": "Skill names hidden from AgentSkills menu/XML prompt content.",
@@ -888,6 +955,11 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "tool_policy": "Tool settings that are not access (access is given with grants).",
     "tool_policy.scratch_retention_days": "Days a file stays in a scratch/ folder (people's and agents/, including copies of files sent to people) before the internal-improvement maintenance run deletes it; 0 keeps them. Administrators can also change it in Settings > Team; it applies after a restart.",
     "tool_policy.output_retention_days": "Days saved tool outputs are kept after they were written before the internal-improvement maintenance run deletes them: oversized tool results (state/tool_results), long tool output offloaded from conversations (dbs/conversation_artifacts and their records), research results (research/ in people's folders and agents/) and execution run folders (agents/execution). Conversations, their summaries, task links and completed tasks stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.",
+    "retention": "Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent administrator Inbox notice.",
+    "retention.quiet_scheduled_runs_days": "Days quiet scheduled runs (timer runs that did not notify anyone) and their matching completed task records, turn tags, deltas, and snapshots are kept before maintenance prunes them (14 by default; 0 keeps them forever; at most 3650). Human chats and delivered/visible scheduled runs are always kept.",
+    "retention.audit_history_days": "Days access refusals, grant history, decided access requests, after-action report reviews, and gateway identity audit events are kept before retention prunes them (90 by default; 0 keeps them forever; at most 3650). Active/pending records and lasting grants stay.",
+    "retention.activity_events_days": "Days curated activity dashboard events are kept in the activity collector database before retention prunes them (45 by default; 0 keeps them forever; at most 3650).",
+    "retention.execution_records_days": "Days finished execution run attempts and unreferenced execution artifacts (state/execution_artifacts) are kept before maintenance prunes them (60 by default; 0 keeps them forever; at most 3650). Active attempts and any artifact still referenced by an execution table are kept.",
     "authorization": "Access checks: agents and people need grants for the tools they use.",
     "authorization.enabled": "Check every agent tool call and broker request against grants; false runs every tool without requests while the sandbox, broker and protected folders still apply.",
     "authorization.cedar_binary_path": "Optional path or command name of the ua-cedar-authorizer access evaluator; null finds it.",
@@ -941,6 +1013,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "security_layer.broker_bind_port": "Broker listener port.",
     "security_layer.broker_credentials_dir": "Broker credential-state directory. Relative paths resolve under instance_root.",
     "security_layer.tool_setup_recheck_days": "Days after which the broker re-checks a ready tool setup nobody used or checked since, and tells the person in the Inbox when it needs setting up again; 0 turns it off.",
+    "security_layer.api_request_user_agent": "Default User-Agent header sent on brokered web API requests (credential.api_request) when the request sets none. Omitted or empty uses the built-in browser-like default; a User-Agent header set on the request keeps winning.",
     "security_layer.code_execution": "Sandbox for agent-run shell and python_env commands outside OpenShell mode.",
     "security_layer.code_execution.sandbox": "required confines each command to the workspace, a private temp HOME, and read-only OS files, refusing commands when the sandbox cannot apply; off runs agent code unconfined.",
     "security_layer.code_execution.extra_read_paths": "Extra absolute paths sandboxed code may read. Never list the instance root.",
@@ -958,6 +1031,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "security_layer.credential_catalog.openshell_binding_ttl_seconds": "Per-use OpenShell credential binding lease lifetime.",
     "security_layer.credential_catalog.collection_session_ttl_seconds": "Secure broker form session lifetime.",
     "security_layer.credential_catalog.secret_cache_ttl_seconds": "In-memory broker cache TTL for resolved catalog secrets; 0 disables.",
+    "security_layer.credential_catalog.notify_on_agent_capture": "Send the person one Inbox notice for routine credential.capture_file writes; captures onto a key used by the person's active account links always send a notice (retried by the janitor on delivery failure).",
     "security_layer.bitwarden_server_url": "Optional Bitwarden/Vaultwarden server URL configured before broker-side bw commands.",
     "security_layer.sealbox": "Independent encrypted credential service used by the broker; relative client paths resolve under broker_credentials_dir.",
     "security_layer.sealbox.enabled": "Configure Sealbox as a broker credential source.",
@@ -1062,10 +1136,6 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.max_file_bytes": "Maximum accepted Web Chat attachment size in bytes.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.retention_days": "Days the gateway keeps a file people send in any chat app (state/uploads and its record) before deleting it; 0 keeps them. Administrators can also change it in Settings > Team.",
     "interactive_apps.plugins.builtin.internal_website.settings.attachments.allowed_kinds": "Attachment kinds accepted by Web Chat.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_bucket": "NATS Object Store bucket for team-lead-coordinated remote copies.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_ttl_seconds": "Retention seconds for NATS Object Store attachment copies.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes": "Optional max bytes for the attachment Object Store bucket.",
-    "interactive_apps.plugins.builtin.internal_website.settings.attachments.remote_copy_enabled": "Allow gateway-owned on-demand mirroring to NATS Object Store.",
     "interactive_apps.plugins.builtin.telegram.settings": "Telegram app settings.",
     "interactive_apps.plugins.builtin.discord.settings": "Discord app settings.",
     "interactive_apps.plugins.builtin.whatsapp.settings": "WhatsApp app settings.",
@@ -1520,7 +1590,85 @@ def _migrate_instance_config_dict(
         )
         version = 12
 
+    if version == 12:
+        # The presence stream was removed (message contract step 7d), and with it
+        # the setting for how long it kept messages; every 0.9 file holds it.
+        removed = drop_retired_presence_setting(migrated)
+        migrated["schema_version"] = 13
+        applied_steps.append(
+            "12 -> 13: the presence stream was removed"
+            + ("; transport.presence_max_age_seconds removed" if removed else "")
+        )
+        version = 13
+
+    if version == 13:
+        removed = drop_retired_concurrency_setting(migrated)
+        migrated["schema_version"] = 14
+        applied_steps.append(
+            "13 -> 14: remove the obsolete per-agent concurrency setting"
+            + ("; agent.max_concurrent_top_level_tasks removed" if removed else "")
+        )
+        version = 14
+
+    if version == 14:
+        # The protocol 1 partition count is fixed when an installation is created, so it is
+        # written into the file rather than left to the code's default
+        # (runtime_settings.transport.store_partition_count). A replica count earlier releases
+        # read but this one refuses (0, which they read as one copy, "3", 1.0, true) is written
+        # as the whole number they read (runtime_settings.transport.write_upgraded_replicas).
+        stored = store_partition_count(migrated)
+        partitions = migrated["transport"]["queues"]["partitions"] if stored else None
+        replicas = write_upgraded_replicas(migrated)
+        migrated["schema_version"] = 15
+        applied_steps.append(
+            "14 -> 15: store the protocol 1 partition count"
+            + (f"; {'.'.join(PARTITION_COUNT_SETTING)} set to {partitions}" if stored else "")
+            + replicas_step(replicas)
+        )
+        version = 15
+
+    if version == 15:
+        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
+
+        removed_keys = drop_retired_ua_attachments_settings(migrated)
+        migrated["schema_version"] = 16
+        applied_steps.append(
+            "15 -> 16: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 16
+
+    if version == 16:
+        removed_keys = drop_retired_nats_auth_settings(migrated)
+        migrated["schema_version"] = 17
+        applied_steps.append(
+            "16 -> 17: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 17
+
     return migrated, tuple(applied_steps)
+
+
+# Changes upgraded settings before validation, in memory only (``GatewayInstanceConfig.load``).
+SettingsPreparation = Callable[[Dict[str, Any]], Dict[str, Any]]
+
+
+def read_upgraded_instance_config(path: str | Path) -> Dict[str, Any]:
+    """The saved file's settings as this version reads them, without validation.
+
+    The file is parsed and passed through the upgrade steps in memory, as
+    ``GatewayInstanceConfig.load`` does before it validates, with no deployment
+    details applied. For readers that compare the saved choices with this
+    version's defaults (the team export, ``team_transfer.settings``): a file the
+    launcher has not rewritten since the code was upgraded must not carry
+    settings this version no longer has.
+    """
+
+    config_path = Path(path).expanduser().resolve()
+    data = _parse_instance_config_yaml(config_path.read_bytes(), config_path)
+    migrated, _steps = _migrate_instance_config_dict(data, source_path=config_path)
+    return migrated
 
 
 def migrate_instance_config_file(
@@ -1582,6 +1730,12 @@ class StartupAgentSettings(BaseModel):
             raise ValueError(
                 "gateway.startup_agents.named_agent_type must be non-empty."
             )
+        from custom_messages.wire.ids import AGENT_TYPE
+
+        problem = AGENT_TYPE.problem(normalized)
+        if problem is not None:
+            raise ValueError(f"The startup agent type {normalized!r} {problem}, so its message host cannot "
+                             "name it.")
         return normalized
 
     @field_validator("count", mode="before")
@@ -1613,6 +1767,88 @@ def ensure_required_startup_agents(
             enabled=True,
         ),
     ]
+
+
+def startup_agent_label(agent_type: str, index: int, count: int) -> str:
+    """Canonical process label for one startup agent replica (``Type`` or ``Type#<n>``)."""
+
+    return f"{agent_type}#{index}" if int(count) > 1 else agent_type
+
+
+def startup_agent_type(label: str) -> str:
+    """The agent type of a startup agent label (``Type`` or ``Type#<n>``)."""
+
+    return label.split("#", 1)[0]
+
+
+def resolve_team_composition_startup_agents(
+    config: "GatewayInstanceConfig",
+    *,
+    logger: logging.Logger | None = None,
+) -> list[StartupAgentSettings]:
+    """Single source of truth for effective startup agents combining config.yaml, TEAM_AGENTS.yaml, and required agents."""
+
+    from custom_agents.team_composition import load_team_composition
+
+    base_agents = ensure_required_startup_agents(config.gateway.startup_agents)
+    try:
+        composition_path = config.layout.team_composition_path
+        composition = load_team_composition(composition_path)
+    except Exception as exc:
+        if logger is not None:
+            logger.warning(
+                "Failed to load team composition file for startup overrides; using config.yaml startup_agents. "
+                "event=team_composition_startup_load_failed team_composition_path=%s error=%s",
+                config.layout.team_composition_path,
+                exc,
+            )
+        return base_agents
+
+    composition_agents = [
+        StartupAgentSettings(
+            named_agent_type=agent.named_agent_type,
+            count=agent.count,
+            enabled=agent.enabled,
+        )
+        for agent in composition.startup_agents.agents
+    ]
+    if not composition_agents:
+        return base_agents
+
+    if composition.startup_agents.mode == "replace":
+        return ensure_required_startup_agents(composition_agents)
+
+    merged: dict[str, StartupAgentSettings] = {}
+    for agent in composition_agents:
+        merged[agent.named_agent_type] = agent
+    for agent in base_agents:
+        if agent.named_agent_type not in merged:
+            merged[agent.named_agent_type] = agent
+    return ensure_required_startup_agents(list(merged.values()))
+
+
+def configured_startup_agent_labels(
+    config: "GatewayInstanceConfig",
+    *,
+    logger: logging.Logger | None = None,
+) -> list[tuple[str, str]]:
+    """Return ``(label, agent_type)`` for every enabled non-lead startup worker process."""
+
+    labels: list[tuple[str, str]] = []
+    for startup_agent in resolve_team_composition_startup_agents(config, logger=logger):
+        if not startup_agent.enabled:
+            continue
+        agent_type = startup_agent.named_agent_type
+        if agent_type == config.manager.named_agent_type:
+            if logger is not None:
+                logger.warning(
+                    "Ignoring startup agent %s because it is the configured team lead.",
+                    agent_type,
+                )
+            continue
+        for index in range(1, int(startup_agent.count) + 1):
+            labels.append((startup_agent_label(agent_type, index, startup_agent.count), agent_type))
+    return labels
 
 
 def _default_startup_agents() -> list[StartupAgentSettings]:
@@ -1678,28 +1914,19 @@ class GatewayUsersSettings(BaseModel):
         return parsed
 
 
-def _whole_number(value: Any, *, name: str) -> int:
-    """An int, or a string of digits, as a whole number; refuses true/false and fractions."""
-
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    raise ValueError(f"{name} must be a whole number.")
-
-
 class StorageWarningSettings(BaseModel):
-    """When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``)."""
+    """When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``)."""
 
     person_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_person_step_gb.value
+    team_step_gb: int = GATEWAY_DEFAULTS.storage_warnings_team_step_gb.value
     nearing_limit_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearing_limit_percent.value
     nearly_full_percent: int = GATEWAY_DEFAULTS.storage_warnings_nearly_full_percent.value
 
-    @field_validator("person_step_gb", mode="before")
+    @field_validator("person_step_gb", "team_step_gb", mode="before")
     @classmethod
-    def _step_in_range(cls, value: Any) -> int:
-        name = "gateway.storage_warnings.person_step_gb"
-        parsed = _whole_number(value, name=name)
+    def _step_in_range(cls, value: Any, info: Any) -> int:
+        name = f"gateway.storage_warnings.{info.field_name}"
+        parsed = whole_number(value, name=name)
         if not 0 <= parsed <= MAX_STORAGE_WARNING_STEP_GB:
             raise ValueError(f"{name} must be from 0 (no notices) to {MAX_STORAGE_WARNING_STEP_GB}.")
         return parsed
@@ -1708,7 +1935,7 @@ class StorageWarningSettings(BaseModel):
     @classmethod
     def _percent_in_range(cls, value: Any, info: Any) -> int:
         name = f"gateway.storage_warnings.{info.field_name}"
-        parsed = _whole_number(value, name=name)
+        parsed = whole_number(value, name=name)
         if not 1 <= parsed <= 100:
             raise ValueError(f"{name} must be from 1 to 100.")
         return parsed
@@ -1938,6 +2165,7 @@ class GatewayInstanceConfig(BaseModel):
     )
     launch: LaunchSettings = Field(default_factory=LaunchSettings)
     tool_policy: ToolPolicySettings = Field(default_factory=ToolPolicySettings)
+    retention: RowRetentionSettings = Field(default_factory=RowRetentionSettings)
     authorization: AuthorizationSettings = Field(default_factory=AuthorizationSettings)
     access_workflows: AccessWorkflowSettings = Field(default_factory=AccessWorkflowSettings)
     security_layer: SecurityLayerSettings = Field(default_factory=SecurityLayerSettings)
@@ -1985,6 +2213,15 @@ class GatewayInstanceConfig(BaseModel):
         # The old permission system's settings (authorization.permission_delegation,
         # emergency_deny, human_interactions, ...); named one by one.
         refuse_removed_access_settings(value)
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_runtime_settings(cls, value: Any) -> Any:
+        # Configuration upgrades remove retired keys from older files before validation.
+        refuse_retired_presence_setting(value)
+        refuse_retired_concurrency_setting(value)
+        refuse_retired_nats_auth_settings(value)
         return value
 
     @model_validator(mode="before")
@@ -2047,6 +2284,25 @@ class GatewayInstanceConfig(BaseModel):
             raise ValueError(
                 "interactive_apps.website has been removed. Use interactive_apps.plugins.builtin.internal_website.settings instead."
             )
+        return value
+
+    @field_validator("agent_types")
+    @classmethod
+    def _validate_merged_agent_type_memory(
+        cls,
+        value: Dict[str, AgentTypeRuntimeSettings],
+        info: Any,
+    ) -> Dict[str, AgentTypeRuntimeSettings]:
+        base_agent = info.data.get("agent")
+        base_memory = (
+            dict(base_agent.memory)
+            if base_agent is not None
+            else copy.deepcopy(AGENT_DEFAULTS.memory.value)
+        )
+        for type_name, type_settings in value.items():
+            if type_settings.agent.memory is None:
+                continue
+            validate_agent_type_memory_config(base_memory, type_name, type_settings.agent.memory)
         return value
 
     @property
@@ -2410,6 +2666,7 @@ class GatewayInstanceConfig(BaseModel):
                 "broker_bind_host",
                 "broker_bind_port",
                 "broker_credentials_dir",
+                "api_request_user_agent",
             ):
                 if field_name not in explicit_security_fields:
                     security_layer_payload.pop(field_name, None)
@@ -2449,18 +2706,29 @@ class GatewayInstanceConfig(BaseModel):
         return config_path
 
     @classmethod
-    def load(cls, path: str | Path) -> "GatewayInstanceConfig":
+    def load(cls, path: str | Path, *, prepare: SettingsPreparation | None = None) -> "GatewayInstanceConfig":
+        """The file's settings, upgraded in memory and validated.
+
+        ``prepare`` changes the upgraded settings before validation, in memory only. It is
+        for the protocol 1 id check, which must read a file whose startup agents this version
+        refuses so it can name them with every other id
+        (``instance_upgrades.protocol1_ids.load_saved_for_check``); a configuration loaded
+        with it is never saved.
+        """
+
         config_path = Path(path).expanduser().resolve()
         content = config_path.read_bytes()
         data = _parse_instance_config_yaml(content, config_path)
         migrated, _ = _migrate_instance_config_dict(data, source_path=config_path)
+        if prepare is not None:
+            migrated = prepare(migrated)
         config = cls.model_validate(migrated)
         config._config_path = config_path
         config._source_revision = config_revision(content)
         return config
 
     @classmethod
-    def load_saved(cls, path: str | Path) -> "GatewayInstanceConfig":
+    def load_saved(cls, path: str | Path, *, prepare: SettingsPreparation | None = None) -> "GatewayInstanceConfig":
         """The saved instance configuration, exactly as stored, for a process started from ``path``.
 
         Owner's decision (2026-09-29): one saved settings file,
@@ -2470,13 +2738,13 @@ class GatewayInstanceConfig(BaseModel):
         method, changes only its own fields and saves it back. A process started
         from another file (for example ``TEAM_INSTANCE_CONFIG`` pointing
         elsewhere) still reads and writes the saved file when one exists.
-        Processes that run from it use ``load_for_process``.
+        Processes that run from it use ``load_for_process``. ``prepare`` is ``load``'s.
         """
 
-        loaded = cls.load(path)
+        loaded = cls.load(path, prepare=prepare)
         saved = loaded.layout.instance_config_path
         if saved.is_file() and saved != loaded.config_path:
-            return cls.load(saved)
+            return cls.load(saved, prepare=prepare)
         return loaded
 
     @classmethod
@@ -2493,7 +2761,7 @@ class GatewayInstanceConfig(BaseModel):
         """
 
         from assistant_gateway.deployment_environment import apply_deployment_environment
-        from transfer_codec.runtime_guard import require_finished_import
+        from team_transfer.runtime_guard import require_finished_import
 
         saved = cls.load_saved(path)
         require_finished_import(saved.layout)

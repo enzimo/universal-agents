@@ -1,0 +1,399 @@
+{
+  "description": "Ed25519 signatures over a domain prefix and the RFC 8785 canonical document without its signature: frames, authority tokens and state records each have their own prefix. Each implementation re-signs from the seed and must produce the same bytes, decodes keys, digests and signatures as unpadded base64url, refuses every other spelling in base64url_refused, and refuses the public keys in public_key_refused (README, \"Canonical form and signatures\").",
+  "frames": [
+    {
+      "name": "ascii",
+      "key_id": "test-lead-key-1",
+      "seed": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "public_key": "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ",
+      "frame": {
+        "protocol": "1.0",
+        "kind": "task.stop",
+        "message_id": "01928f3a-7b2c-7001-8000-000000000001",
+        "idempotency_key": "task.stop:U4tM9vOywwgHU_aC_5CvRx833uRNK7enxSgIBy3SkvA",
+        "issuer": {
+          "installation": "install_example",
+          "team": "team_example",
+          "runtime": "lead-host-1",
+          "agent": "lead",
+          "session": "s-lead-1",
+          "membership_epoch": 3,
+          "revocation_epoch": 1,
+          "key_id": "test-lead-key-1"
+        },
+        "audience": {
+          "installation": "install_example",
+          "team": "team_example",
+          "target": "agent",
+          "id": "researcher-2"
+        },
+        "subject": "ua.v1.team_example.lead-host-1.work.control.researcher-2",
+        "issued_at": "2026-10-22T04:30:00.000Z",
+        "expires_at": "2026-10-23T04:30:00.000Z",
+        "algorithm": "ed25519",
+        "body": {
+          "task_id": "task_7f3a",
+          "stop_id": "stop_1",
+          "reason": "The person cancelled the request.",
+          "cascade_to_subtasks": true
+        },
+        "body_digest": "NQVHb1wr_tFo5VU7huWwM0jQ7uKDjMvo8rcS0SxcgyQ",
+        "signature": "kipKKlp_CxMDsRVH6hMIluktNgI4mBzIhU20nCRwx3QeXtFbBT3cmTVDXjwp6UiHH8nLNrIG5ZdmwI0crpA9DQ"
+      },
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f6d6573736167652d6672616d652f76310a7b22616c676f726974686d223a2265643235353139222c2261756469656e6365223a7b226964223a22726573656172636865722d32222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c22746172676574223a226167656e74222c227465616d223a227465616d5f6578616d706c65227d2c22626f6479223a7b22636173636164655f746f5f7375627461736b73223a747275652c22726561736f6e223a2254686520706572736f6e2063616e63656c6c65642074686520726571756573742e222c2273746f705f6964223a2273746f705f31222c227461736b5f6964223a227461736b5f37663361227d2c22626f64795f646967657374223a224e515648623177725f74466f35565537687557774d306a5137754b446a4d766f3872635330537863677951222c22657870697265735f6174223a22323032362d31302d32335430343a33303a30302e3030305a222c226964656d706f74656e63795f6b6579223a227461736b2e73746f703a5534744d39764f7977776748555f61435f354376527838333375524e4b37656e78536749427933536b7641222c226973737565645f6174223a22323032362d31302d32325430343a33303a30302e3030305a222c22697373756572223a7b226167656e74223a226c656164222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d6c6561642d6b65792d31222c226d656d626572736869705f65706f6368223a332c227265766f636174696f6e5f65706f6368223a312c2272756e74696d65223a226c6561642d686f73742d31222c2273657373696f6e223a22732d6c6561642d31222c227465616d223a227465616d5f6578616d706c65227d2c226b696e64223a227461736b2e73746f70222c226d6573736167655f6964223a2230313932386633612d376232632d373030312d383030302d303030303030303030303031222c2270726f746f636f6c223a22312e30222c227375626a656374223a2275612e76312e7465616d5f6578616d706c652e6c6561642d686f73742d312e776f726b2e636f6e74726f6c2e726573656172636865722d32227d",
+      "body_digest": "NQVHb1wr_tFo5VU7huWwM0jQ7uKDjMvo8rcS0SxcgyQ",
+      "signature": "kipKKlp_CxMDsRVH6hMIluktNgI4mBzIhU20nCRwx3QeXtFbBT3cmTVDXjwp6UiHH8nLNrIG5ZdmwI0crpA9DQ"
+    },
+    {
+      "name": "non-ascii",
+      "key_id": "test-lead-key-1",
+      "seed": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "public_key": "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ",
+      "frame": {
+        "protocol": "1.0",
+        "kind": "task.stop",
+        "message_id": "01928f3a-7b2c-7005-8000-000000000005",
+        "idempotency_key": "task.stop:UhjiqKHc78FaXTuyJ3f0gs3lQdA1qWs0SM7Dtx_DRGo",
+        "issuer": {
+          "installation": "install_example",
+          "team": "team_example",
+          "runtime": "lead-host-1",
+          "agent": "lead",
+          "session": "s-lead-1",
+          "membership_epoch": 3,
+          "revocation_epoch": 1,
+          "key_id": "test-lead-key-1"
+        },
+        "audience": {
+          "installation": "install_example",
+          "team": "team_example",
+          "target": "agent",
+          "id": "researcher-2"
+        },
+        "subject": "ua.v1.team_example.lead-host-1.work.control.researcher-2",
+        "issued_at": "2026-10-22T04:30:00.000Z",
+        "expires_at": "2026-10-23T04:30:00.000Z",
+        "algorithm": "ed25519",
+        "body": {
+          "task_id": "task_7f3b",
+          "stop_id": "stop_2",
+          "reason": "Arrêt demandé — 停止 ☕ 😀",
+          "cascade_to_subtasks": false
+        },
+        "body_digest": "LFkJOWJ3Ued7kT_sr2_SrGwSWw5QdHXfx2lTVr9O5Z8",
+        "signature": "ZGvvEcgg_Eqv6S_uM0JxtsLshlpYG60E-rshTF4fGj7uMSSDgmbY1waMoRqJkjqEw5bhM5cW4GKq6a8NsxASBg"
+      },
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f6d6573736167652d6672616d652f76310a7b22616c676f726974686d223a2265643235353139222c2261756469656e6365223a7b226964223a22726573656172636865722d32222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c22746172676574223a226167656e74222c227465616d223a227465616d5f6578616d706c65227d2c22626f6479223a7b22636173636164655f746f5f7375627461736b73223a66616c73652c22726561736f6e223a22417272c3aa742064656d616e64c3a920e2809420e5819ce6ada220e2989520f09f9880222c2273746f705f6964223a2273746f705f32222c227461736b5f6964223a227461736b5f37663362227d2c22626f64795f646967657374223a224c466b4a4f574a33556564376b545f7372325f5372477753577735516448586678326c545672394f355a38222c22657870697265735f6174223a22323032362d31302d32335430343a33303a30302e3030305a222c226964656d706f74656e63795f6b6579223a227461736b2e73746f703a55686a69714b486337384661585475794a3366306773336c5164413171577330534d374474785f4452476f222c226973737565645f6174223a22323032362d31302d32325430343a33303a30302e3030305a222c22697373756572223a7b226167656e74223a226c656164222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d6c6561642d6b65792d31222c226d656d626572736869705f65706f6368223a332c227265766f636174696f6e5f65706f6368223a312c2272756e74696d65223a226c6561642d686f73742d31222c2273657373696f6e223a22732d6c6561642d31222c227465616d223a227465616d5f6578616d706c65227d2c226b696e64223a227461736b2e73746f70222c226d6573736167655f6964223a2230313932386633612d376232632d373030352d383030302d303030303030303030303035222c2270726f746f636f6c223a22312e30222c227375626a656374223a2275612e76312e7465616d5f6578616d706c652e6c6561642d686f73742d312e776f726b2e636f6e74726f6c2e726573656172636865722d32227d",
+      "body_digest": "LFkJOWJ3Ued7kT_sr2_SrGwSWw5QdHXfx2lTVr9O5Z8",
+      "signature": "ZGvvEcgg_Eqv6S_uM0JxtsLshlpYG60E-rshTF4fGj7uMSSDgmbY1waMoRqJkjqEw5bhM5cW4GKq6a8NsxASBg"
+    },
+    {
+      "name": "reply",
+      "key_id": "test-worker-key-1",
+      "seed": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "public_key": "5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA",
+      "frame": {
+        "protocol": "1.0",
+        "kind": "agent.pause.reply",
+        "message_id": "01928f3a-7b2c-7003-8000-000000000003",
+        "idempotency_key": "agent.pause.reply:DOZmRcKfrzRlKR5yG5I2F4BYJ-ormJ4NnoynueCXJJI",
+        "issuer": {
+          "installation": "install_example",
+          "team": "team_example",
+          "runtime": "worker-host-1",
+          "agent": "researcher-2",
+          "session": "s-researcher-2-1",
+          "membership_epoch": 3,
+          "revocation_epoch": 1,
+          "key_id": "test-worker-key-1"
+        },
+        "audience": {
+          "installation": "install_example",
+          "team": "team_example",
+          "target": "agent",
+          "id": "lead",
+          "runtime": "lead-host-1"
+        },
+        "subject": "_INBOX.lead-host-1.pause_1",
+        "issued_at": "2026-10-22T04:30:00.000Z",
+        "expires_at": "2026-10-22T04:30:30.000Z",
+        "algorithm": "ed25519",
+        "body": {
+          "outcome": "ok",
+          "state": "paused"
+        },
+        "causation_id": "01928f3a-7b2c-7002-8000-000000000002",
+        "body_digest": "cDA0KmsbnQZWBb290esk-O08S0ZXDJsIwSCUFoB7djE",
+        "signature": "V5rWXtGk4zxc2yqOckUeYvqZSCcX97RhoKsLdwY9BZ11JRhKQEndxk62Ib9Ey2S9u6y6K2BWdTmSIq2cIWBpDA"
+      },
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f6d6573736167652d6672616d652f76310a7b22616c676f726974686d223a2265643235353139222c2261756469656e6365223a7b226964223a226c656164222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c2272756e74696d65223a226c6561642d686f73742d31222c22746172676574223a226167656e74222c227465616d223a227465616d5f6578616d706c65227d2c22626f6479223a7b226f7574636f6d65223a226f6b222c227374617465223a22706175736564227d2c22626f64795f646967657374223a22634441304b6d73626e515a57426232393065736b2d4f303853305a58444a734977534355466f4237646a45222c22636175736174696f6e5f6964223a2230313932386633612d376232632d373030322d383030302d303030303030303030303032222c22657870697265735f6174223a22323032362d31302d32325430343a33303a33302e3030305a222c226964656d706f74656e63795f6b6579223a226167656e742e70617573652e7265706c793a444f5a6d52634b66727a526c4b52357947354932463442594a2d6f726d4a344e6e6f796e756543584a4a49222c226973737565645f6174223a22323032362d31302d32325430343a33303a30302e3030305a222c22697373756572223a7b226167656e74223a22726573656172636865722d32222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d776f726b65722d6b65792d31222c226d656d626572736869705f65706f6368223a332c227265766f636174696f6e5f65706f6368223a312c2272756e74696d65223a22776f726b65722d686f73742d31222c2273657373696f6e223a22732d726573656172636865722d322d31222c227465616d223a227465616d5f6578616d706c65227d2c226b696e64223a226167656e742e70617573652e7265706c79222c226d6573736167655f6964223a2230313932386633612d376232632d373030332d383030302d303030303030303030303033222c2270726f746f636f6c223a22312e30222c227375626a656374223a225f494e424f582e6c6561642d686f73742d312e70617573655f31227d",
+      "body_digest": "cDA0KmsbnQZWBb290esk-O08S0ZXDJsIwSCUFoB7djE",
+      "signature": "V5rWXtGk4zxc2yqOckUeYvqZSCcX97RhoKsLdwY9BZ11JRhKQEndxk62Ib9Ey2S9u6y6K2BWdTmSIq2cIWBpDA"
+    }
+  ],
+  "canonical": [
+    {
+      "name": "sorted-keys",
+      "input": "{\"b\":1,\"a\":{\"d\":true,\"c\":null}}",
+      "canonical": "{\"a\":{\"c\":null,\"d\":true},\"b\":1}"
+    },
+    {
+      "name": "utf16-key-order",
+      "input": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2,\"a\":3}",
+      "canonical": "{\"a\":3,\"😀\":2,\"\":1}"
+    },
+    {
+      "name": "escapes",
+      "input": "{\"text\":\"tab\\t newline\\n quote\\\" slash/ control\\u0001 \\u00e9\"}",
+      "canonical": "{\"text\":\"tab\\t newline\\n quote\\\" slash/ control\\u0001 é\"}"
+    },
+    {
+      "name": "integers",
+      "input": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"zero\":0}",
+      "canonical": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"zero\":0}"
+    },
+    {
+      "name": "nested-arrays",
+      "input": "{\"list\":[3,[2,[1]],{\"z\":0,\"y\":[]}]}",
+      "canonical": "{\"list\":[3,[2,[1]],{\"y\":[],\"z\":0}]}"
+    }
+  ],
+  "canonical_refused": [
+    {
+      "name": "repeated-key",
+      "input": "{\"a\":1,\"a\":2}"
+    },
+    {
+      "name": "float",
+      "input": "{\"a\":1.5}"
+    },
+    {
+      "name": "exponent",
+      "input": "{\"a\":1e3}"
+    },
+    {
+      "name": "too-large-integer",
+      "input": "{\"a\":9007199254740992}"
+    },
+    {
+      "name": "not-an-object",
+      "input": "[1,2]"
+    }
+  ],
+  "authority_tokens": [
+    {
+      "name": "gateway-root-task-token",
+      "key_id": "test-gateway-key-1",
+      "token": {
+        "token_id": "01928f3a-7b2c-7010-8000-000000000010",
+        "issuer": {
+          "installation": "install_example",
+          "runtime": "gateway-1",
+          "membership_epoch": 1,
+          "key_id": "test-gateway-key-1"
+        },
+        "audience": {
+          "installation": "install_example",
+          "team": "team_example"
+        },
+        "person": "person_7c1",
+        "bound_to": {
+          "type": "root_task",
+          "id": "task_root_7f",
+          "request_id": "task_context_7f3a9c1e5b2d"
+        },
+        "issued_at": "2026-10-22T04:29:00.000Z",
+        "expires_at": "2026-10-23T04:29:00.000Z",
+        "algorithm": "ed25519",
+        "signature": "FgNjUAhT6Z-oClHgHglnOEEivq0xl6-dgvNrIussVaVN1KiYt3M9dKiJ5AHxh1jV6-PxijAIdMVFcFmkyPNVAw"
+      },
+      "public_key": "rcFAEfgtHFbZVqpPnXPYhYNhpgYEhSXg0Ixjjcdd2Mc",
+      "seed": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f617574686f726974792d746f6b656e2f76310a7b22616c676f726974686d223a2265643235353139222c2261756469656e6365223a7b22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c227465616d223a227465616d5f6578616d706c65227d2c22626f756e645f746f223a7b226964223a227461736b5f726f6f745f3766222c22726571756573745f6964223a227461736b5f636f6e746578745f376633613963316535623264222c2274797065223a22726f6f745f7461736b227d2c22657870697265735f6174223a22323032362d31302d32335430343a32393a30302e3030305a222c226973737565645f6174223a22323032362d31302d32325430343a32393a30302e3030305a222c22697373756572223a7b22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d676174657761792d6b65792d31222c226d656d626572736869705f65706f6368223a312c2272756e74696d65223a22676174657761792d31227d2c22706572736f6e223a22706572736f6e5f376331222c22746f6b656e5f6964223a2230313932386633612d376232632d373031302d383030302d303030303030303030303130227d",
+      "signature": "FgNjUAhT6Z-oClHgHglnOEEivq0xl6-dgvNrIussVaVN1KiYt3M9dKiJ5AHxh1jV6-PxijAIdMVFcFmkyPNVAw"
+    },
+    {
+      "name": "gateway-command-token",
+      "key_id": "test-gateway-key-1",
+      "token": {
+        "token_id": "01928f3a-7b2c-7011-8000-000000000011",
+        "issuer": {
+          "installation": "install_example",
+          "runtime": "gateway-1",
+          "membership_epoch": 1,
+          "key_id": "test-gateway-key-1"
+        },
+        "audience": {
+          "installation": "install_example",
+          "team": "team_example"
+        },
+        "person": "person_7c1",
+        "bound_to": {
+          "type": "command",
+          "id": "cmd_memory_delete_1"
+        },
+        "issued_at": "2026-10-22T04:29:00.000Z",
+        "expires_at": "2026-10-23T04:29:00.000Z",
+        "algorithm": "ed25519",
+        "signature": "YNkADb1T3NZTZ3m7qOJkx-f2E3dID8Jn6dqg7VsiFiJygBeu4aHczDDBdG-R7VryWuNGmoMyKXtMbh4tO4H2AQ"
+      },
+      "public_key": "rcFAEfgtHFbZVqpPnXPYhYNhpgYEhSXg0Ixjjcdd2Mc",
+      "seed": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f617574686f726974792d746f6b656e2f76310a7b22616c676f726974686d223a2265643235353139222c2261756469656e6365223a7b22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c227465616d223a227465616d5f6578616d706c65227d2c22626f756e645f746f223a7b226964223a22636d645f6d656d6f72795f64656c6574655f31222c2274797065223a22636f6d6d616e64227d2c22657870697265735f6174223a22323032362d31302d32335430343a32393a30302e3030305a222c226973737565645f6174223a22323032362d31302d32325430343a32393a30302e3030305a222c22697373756572223a7b22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d676174657761792d6b65792d31222c226d656d626572736869705f65706f6368223a312c2272756e74696d65223a22676174657761792d31227d2c22706572736f6e223a22706572736f6e5f376331222c22746f6b656e5f6964223a2230313932386633612d376232632d373031312d383030302d303030303030303030303131227d",
+      "signature": "YNkADb1T3NZTZ3m7qOJkx-f2E3dID8Jn6dqg7VsiFiJygBeu4aHczDDBdG-R7VryWuNGmoMyKXtMbh4tO4H2AQ"
+    }
+  ],
+  "states": [
+    {
+      "name": "host-certificate",
+      "key_id": "test-authority-key-1",
+      "state": {
+        "record": "certificate",
+        "protocol": "1.0",
+        "key": "host.install_example.lead-host-1.3",
+        "writer": {
+          "type": "authority",
+          "installation": "install_example",
+          "key_id": "test-authority-key-1"
+        },
+        "sequence": 1,
+        "issued_at": "2026-10-22T00:00:00.000Z",
+        "expires_at": "2026-11-21T00:00:00.000Z",
+        "body": {
+          "certificate_id": "cert_lead_host_1",
+          "installation": "install_example",
+          "runtime": "lead-host-1",
+          "teams": [
+            "team_example"
+          ],
+          "roles": [
+            "lead_host"
+          ],
+          "membership_epoch": 3,
+          "revocation_epoch": 1,
+          "application_key": {
+            "key_id": "test-lead-key-1",
+            "public_key": "ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ"
+          },
+          "nats_public_key": "ULLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+          "agent_types": [
+            "team_lead"
+          ],
+          "session_limit": 4,
+          "connection_class": "connected",
+          "protocol": "1.0",
+          "deployment": "local",
+          "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
+          "software": {
+            "name": "universal-agents",
+            "version": "0.10.0"
+          },
+          "issued_at": "2026-10-22T00:00:00.000Z",
+          "expires_at": "2026-11-21T00:00:00.000Z"
+        },
+        "algorithm": "ed25519",
+        "body_digest": "5pP2kez6yHbK7XHRYvsw3vqoRMXc8EBYLq01NCZCYxU",
+        "signature": "2MuFHkoSpQkEyCBwX3if9RYs8GDZUtzAwknbEF7FiUgyA_KoG7xiuO3McwDn0BKB7IWVfAVdCxKIfeWK0lPjCQ"
+      },
+      "public_key": "AgvUJ0RrcjQk2A0srTUro982SdDvj6rgyn6yVEOUGyk",
+      "seed": "gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A",
+      "signing_bytes_hex": "756e6976657273616c2d6167656e74732f73746174652d7265636f72642f76310a7b22616c676f726974686d223a2265643235353139222c22626f6479223a7b226167656e745f7479706573223a5b227465616d5f6c656164225d2c226170706c69636174696f6e5f6b6579223a7b226b65795f6964223a22746573742d6c6561642d6b65792d31222c227075626c69635f6b6579223a22656256574c6f5f6d56506c41654c4553364b6d4c703541666854726d6c623758344f4f52433630456c6d51227d2c2263657274696669636174655f6964223a22636572745f6c6561645f686f73745f31222c22636f6e6e656374696f6e5f636c617373223a22636f6e6e6563746564222c226465706c6f796d656e74223a226c6f63616c222c22657870697265735f6174223a22323032362d31312d32315430303a30303a30302e3030305a222c22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226973737565645f6174223a22323032362d31302d32325430303a30303a30302e3030305a222c226d656d626572736869705f65706f6368223a332c226e6174735f7075626c69635f6b6579223a22554c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c222c2270726f66696c655f736861323536223a2243676f4b43676f4b43676f4b43676f4b43676f4b43676f4b43676f4b43676f4b43676f4b43676f4b43676f222c2270726f746f636f6c223a22312e30222c227265766f636174696f6e5f65706f6368223a312c22726f6c6573223a5b226c6561645f686f7374225d2c2272756e74696d65223a226c6561642d686f73742d31222c2273657373696f6e5f6c696d6974223a342c22736f667477617265223a7b226e616d65223a22756e6976657273616c2d6167656e7473222c2276657273696f6e223a22302e31302e30227d2c227465616d73223a5b227465616d5f6578616d706c65225d7d2c22626f64795f646967657374223a22357050326b657a367948624b37584852597673773376716f524d5863384542594c7130314e435a43597855222c22657870697265735f6174223a22323032362d31312d32315430303a30303a30302e3030305a222c226973737565645f6174223a22323032362d31302d32325430303a30303a30302e3030305a222c226b6579223a22686f73742e696e7374616c6c5f6578616d706c652e6c6561642d686f73742d312e33222c2270726f746f636f6c223a22312e30222c227265636f7264223a226365727469666963617465222c2273657175656e6365223a312c22777269746572223a7b22696e7374616c6c6174696f6e223a22696e7374616c6c5f6578616d706c65222c226b65795f6964223a22746573742d617574686f726974792d6b65792d31222c2274797065223a22617574686f72697479227d7d",
+      "body_digest": "5pP2kez6yHbK7XHRYvsw3vqoRMXc8EBYLq01NCZCYxU",
+      "signature": "2MuFHkoSpQkEyCBwX3if9RYs8GDZUtzAwknbEF7FiUgyA_KoG7xiuO3McwDn0BKB7IWVfAVdCxKIfeWK0lPjCQ"
+    }
+  ],
+  "base64url_refused": [
+    {
+      "name": "unused-bits-set",
+      "text": "AB",
+      "why": "the low four bits of B are not zero; only AA spells that byte"
+    },
+    {
+      "name": "padding",
+      "text": "AA==",
+      "why": "unpadded only"
+    },
+    {
+      "name": "standard-alphabet",
+      "text": "A+/A",
+      "why": "+ and / belong to standard base64"
+    },
+    {
+      "name": "impossible-length",
+      "text": "AAAAA",
+      "why": "five characters cannot spell whole bytes"
+    }
+  ],
+  "public_key_refused": [
+    {
+      "name": "identity",
+      "text": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "why": "the identity point, of order 1: a forged signature verifies for every message"
+    },
+    {
+      "name": "order-2",
+      "text": "7P_______________________________________38",
+      "why": "a point of order 2"
+    },
+    {
+      "name": "order-4",
+      "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "why": "a point of order 4"
+    },
+    {
+      "name": "order-4-negated",
+      "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA",
+      "why": "the other point of order 4"
+    },
+    {
+      "name": "order-8",
+      "text": "JuiVj8KyJ7BFw_SJ8u-Y8NXfrAXTxjM5sTgCiG1T_AU",
+      "why": "a point of order 8"
+    },
+    {
+      "name": "order-8-negated",
+      "text": "JuiVj8KyJ7BFw_SJ8u-Y8NXfrAXTxjM5sTgCiG1T_IU",
+      "why": "a point of order 8"
+    },
+    {
+      "name": "order-8-other",
+      "text": "xxdqcD1N2E-6PAt2DRBnDyogU_osOczGTsf9d5KsA3o",
+      "why": "a point of order 8"
+    },
+    {
+      "name": "order-8-other-negated",
+      "text": "xxdqcD1N2E-6PAt2DRBnDyogU_osOczGTsf9d5KsA_o",
+      "why": "a point of order 8"
+    },
+    {
+      "name": "identity-non-canonical",
+      "text": "7v_______________________________________38",
+      "why": "the identity with y spelled as p + 1"
+    },
+    {
+      "name": "identity-negative-zero",
+      "text": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA",
+      "why": "the identity with the sign bit of x = 0 set"
+    },
+    {
+      "name": "mixed-order",
+      "text": "2pnii6Upzd41ol-6kFnnjsruI5-ZdVubGqT2XfAIA-I",
+      "why": "the base point plus a point of order 8: outside the prime-order subgroup"
+    },
+    {
+      "name": "not-on-the-curve",
+      "text": "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "why": "no point has y = 2"
+    },
+    {
+      "name": "short",
+      "text": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "why": "31 bytes"
+    }
+  ],
+  "domain_prefixes": {
+    "frame": "universal-agents/message-frame/v1\n",
+    "state": "universal-agents/state-record/v1\n",
+    "authority_token": "universal-agents/authority-token/v1\n"
+  }
+}

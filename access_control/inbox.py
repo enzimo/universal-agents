@@ -5,8 +5,10 @@ from the access store, and the gateway announces each one once
 (``AccessRepository.claim_unannounced``). Notices are stored for the people
 they are meant for and are silent (decision D3): the Inbox shows them, and
 nothing is pushed to a chat. When a request is decided, ``on_finished`` tells
-the waiting agent (the gateway publishes ``AccessRequestResolvedV1``); a
-request withdrawn by the runtime needs no message, because its task ended.
+the waiting agent (the gateway sends a signed protocol 1 ``access.resolved``
+frame to ``team_services``, which delivers ``access.decision`` to the waiting
+agent); a request withdrawn by the runtime needs no message, because its task
+ended.
 """
 
 from __future__ import annotations

@@ -21,6 +21,7 @@ from access_control.people import (
     is_owner,
     parse_person_role,
     person_standing,
+    team_administrator,
     team_model_keys_refusal,
     team_work_owner,
 )
@@ -52,9 +53,10 @@ _ADMIN_ONLY_INVITE = "Only an admin can create Web Chat invitations."
 # Appended to a reply when the access store's copy could not be written
 # (assistant_gateway.people_directory_sync); the change itself stands.
 SCHEDULER_NOT_TOLD = (
-    "Note: the scheduler's copy of this person could not be updated (see the "
-    "gateway log), so their scheduled runs use the previous copy until the "
-    "gateway restarts."
+    "Note: the team's copy of this person could not be updated (see the gateway "
+    "log). Their scheduled runs use the previous copy until it is written again: "
+    "the gateway tries again before their next command to the team services, and "
+    "when it restarts. Their commands are not sent until it succeeds."
 )
 # /user list [filter]: where the person stands in this team.
 _LIST_FILTERS = {
@@ -1040,6 +1042,24 @@ class GatewayIdentityService:
             )
             return preferred
         return owner
+
+    def team_administrator(self, preferred: str | None = None) -> str | None:
+        """An active administrator for administrator-only team work (``access_control.people.team_administrator``).
+
+        Keeps ``preferred`` only while they are active and still an administrator;
+        otherwise selects an active owner or administrator, or ``None`` when nobody qualifies.
+        """
+
+        people = (
+            (
+                row.canonical_user_id,
+                person_standing(membership_status=row.membership_status, person_status=row.person_status)
+                is PersonStanding.ACTIVE,
+                (row.role,),
+            )
+            for row in self._repository.list_team_people(self._settings.team_id)
+        )
+        return team_administrator(people, preferred=preferred)
 
     def _store_removal(
         self,

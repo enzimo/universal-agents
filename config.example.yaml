@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 10                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 15                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -95,18 +95,28 @@ transport:
   nats_url: "nats://127.0.0.1:4222"             # Single-server URL.
   nats_servers: ["nats://127.0.0.1:4222"]       # NATS server URLs.
   nats_name: null                               # Optional NATS connection name.
-  jetstream_enabled: true                       # Use JetStream for durable work/reply/presence messages.
-  subject_prefix: ""                            # Team subject prefix. Empty uses team_id, e.g. team_303. Use per-team values for external NATS ACLs.
-  storage: "file"                               # JetStream storage: "file" or "memory".
-  replicas: 1                                   # JetStream stream replica count.
+  jetstream_enabled: true                       # Use JetStream for durable work and reply messages.
+  subject_prefix: ""                            # Legacy 0.9 subject prefix (empty defaults to team_id). Protocol 1 uses team_id directly under operator-mode per-process JWTs.
+  storage: "file"                               # JetStream storage: "file" or "memory". "memory" loses queued work when the NATS server restarts or the machine loses power (a warning is logged); for tests only.
+  replicas: 1                                   # JetStream stream replica count (1 to 5).
   ack_wait_seconds: 3600.0                      # Delivery ack wait for long-running agent work.
   max_deliver: 5                                # Maximum redelivery attempts before termination.
   duplicate_window_seconds: 600.0               # JetStream duplicate message-id window.
   work_max_age_seconds: 604800.0                # Durable work/reply retention age.
-  presence_max_age_seconds: 600.0               # Replayable presence retention age.
-  process_consumer_inactive_threshold_seconds: 300.0  # Delete unbound process-scoped JetStream consumers after this delay.
-  nats_user: null                               # NATS username. For the managed local server, leave NATS_USER/NATS_PASSWORD unset to use generated credentials stored under the NATS service root; prefer NATS_USER or NATS_USER_FILE when setting your own.
-  credentials_file: null                        # Optional NATS user credentials file.
+  process_consumer_inactive_threshold_seconds: 300.0  # Legacy 0.9 process-scoped consumer expiry (unused on authority-owned protocol 1 consumers).
+  nats:                                         # NATS operator-mode account and user credential settings.
+    credential_lifetime_seconds: 900            # Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.
+  queues:                                       # Every team's protocol 1 work and dead-letter streams plus the installation-wide blob store stream. NATS sets each stream's whole byte limit aside when it creates the stream: a team reserves partitions x partition plus the other four team limits (2.125 GiB at these defaults), plus max_bytes.blobs (512 MiB) once for the installation.
+    max_bytes:                                  # Byte limit of each stream, by kind (1 MiB = 1,048,576 bytes; at least 1 MiB). Lowering one drops nothing: a stream above it refuses new messages until it drains.
+      partition: 16777216                       # 16 MiB. Each of a team's partition streams: the inboxes and control queues of the partition's agents. Must be at least 5 x max_messages_per_subject x (263,168 bytes + 128 bytes storage overhead) (10,531,840 at a cap of 8), so lower the cap with it.
+      pool: 134217728                           # 128 MiB. A team's worker pool stream.
+      edge: 134217728                           # 128 MiB. A team's edge stream: work for people's chat routes and outside agents.
+      team_services: 268435456                  # 256 MiB. A team's team-services stream: the copies of every task, result and handback the team services record.
+      dead_letter: 134217728                    # 128 MiB. A team's dead-letter stream: set-aside copies and notices.
+      blobs: 536870912                          # 512 MiB. Installation-wide protocol 1 blob store stream (OBJ_UA1_BLOBS): files and long text across every team.
+    warn_at_percent: 80                         # Administrators get an Inbox notice and the Status page shows a problem when a stream holds this percent of its limit (10 to 99).
+    partitions: 96                              # Partition streams per team (1 to 128). Fixed when the instance is created: the instance refuses to start with another count.
+    max_messages_per_subject: 8                 # Most messages one sender may have waiting in one agent's inbox or control queue; more are refused, so one busy agent leaves room for the others. max_bytes.partition must be at least 5 x this x (263,168 bytes + 128 bytes storage overhead), so raise it with the cap.
 
 # Gateway-owned user identity and Web Chat onboarding settings. Onboarding
 # copies these values into each generated instance_config.yaml.
@@ -121,6 +131,7 @@ gateway:
     removed_data_retention_days: 7              # Days a removed person's folder, personal memory and conversations are held for /user restore; then a maintenance run deletes them.
   storage_warnings:                         # When people hear that the data the team stores for them has grown, and when administrators hear that storage is filling up. Administrators can also change these in Settings > Team.
     person_step_gb: 5                           # One Inbox notice to a person each time their stored data (chats, completed tasks, their files and folder) passes another multiple of this many GB (1 GB = 1,000,000,000 bytes); 0 turns these notices off.
+    team_step_gb: 5                             # One silent Inbox notice to administrators each time team-owned data (team knowledge pages and revisions, memory graph, workspaces/team, workspaces/agents) passes another multiple of this many GB; 0 turns these notices off.
     nearing_limit_percent: 80                   # The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage is this full.
     nearly_full_percent: 95                     # At this percent full the Status page reports a problem and administrators get another notice; above nearing_limit_percent.
 
@@ -240,11 +251,11 @@ agent:
     max_launch_attempts_per_occurrence: 2        # Operator ceiling for retries of the same occurrence.
     max_idle_ttl_seconds: 86400                  # Operator ceiling for an explicit automatic-worker TTL.
     lease_seconds: 120                          # Launch-custody lease; independent of claim wait.
-    lease_loss_wait_timeout_seconds: 1800       # After losing its lease, a worker hands back unstarted and running tasks and keeps tasks waiting on a person, a subtask or a timed wait that ends within this many seconds; a timed wait that ends later fails at once. Tasks still waiting when the time is up fail, and the worker exits once it holds none.
+    lease_loss_wait_timeout_seconds: 1800       # After losing its lease (or draining for another message contract), a worker hands back unstarted and running tasks and keeps tasks waiting on a person, a subtask or a timed wait that ends within this many seconds; a timed wait that ends later fails at once. Tasks still waiting when the time is up fail, and the worker exits once it holds none.
     max_consecutive_interruptions: 3            # Lost-lease interruptions in a row (per task, or per schedule) before the task is cancelled and the TeamLead investigates.
     review_interval_seconds: 3600               # How long a schedule may stay stuck before its owner (and administrators, when only they can fix it) are told in the Inbox and in chat.
     missed_one_time_after_seconds: 3600         # A schedule's last run this late (a one-time reminder, or the last of a counted series) is turned off and its owner told, so it never arrives late.
-    retention_days: 30                          # Terminal launch evidence retention; active custody is never pruned.
+    retention_days: 14                          # Days finished schedule run receipts (live and deleted schedules) and ended worker launch records are kept before hourly pruning; 0 keeps them forever. Unfinished receipts, current next_fire_at replay receipts, and each live schedule's newest finished receipt are always kept.
     defaults:
       claim_wait_seconds: 30                    # Zero permits startup as soon as the occurrence is due.
       startup_timeout_seconds: 120              # Thread startup is not readiness.
@@ -329,11 +340,13 @@ agent:
     defer_task_responses_during_active_batch: true  # Defer task responses while an action batch owns the task tree.
     defer_recovery_events_during_active_batch: true  # Defer recovery events while an action batch owns the task tree.
 
-  # Mid-turn steering for active tasks.
+  # Strands mid-turn steering for active tasks.
   mid_turn_steering:
     enabled: true                               # Master switch for runtime steering.
     proactive_guidance_ttl_seconds: 1800.0      # Suggested expiry for proactive guidance.
-    apply_proactive_guidance_before_tools: true # Cancel the next tool call when fresh guidance arrives.
+    interrupt_response_timeout_seconds: 86400.0 # Suggested expiry for interrupt responses.
+    allow_restart_fallback: true                # Record durable recovery guidance if the live Strands session is gone.
+    apply_proactive_guidance_before_tools: true # Cancel the next new tool call when fresh guidance arrives (never one resuming after its pause).
     apply_proactive_guidance_after_model: true  # Retry a model call when guidance arrives at a safe checkpoint.
 
   # Active Strands transcript management before model calls.
@@ -481,10 +494,20 @@ agent:
   restart_executing_task_grace_seconds: 900     # Restart grace for interrupted executing snapshots before failing fast.
   same_role_runtime_takeover_enabled: true      # Same-role replacement agents may claim stale runtime snapshots.
   request_conflict_checks: true                 # Refuse a request's change to a record (a personal knowledge page) another of the person's requests changed while it ran, and any change from a stopped or ended request; false keeps only "changed since you read it" checks. Agents cannot change it.
+  blob_retention_days: 7                        # Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it.
+  allowed_topologies:                           # Team communication topologies allowed for new requests (mirrored to UA1_TEAM_VIEW_<team>; hub_and_spoke is the active default; worker-originated task.request delegations are refused under every topology on 0.10, so peer topologies apply only to questions, reports, and replies). Agents cannot change it.
+    - hub_and_spoke
+  steering_account_wait_seconds: 15             # Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120, strictly less than steering_hold_seconds). Agents cannot change it.
+  steering_hold_seconds: 300                    # Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (2 to 3600). Agents cannot change it.
+  steering_hold_margin_seconds: 30              # Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline (1 to 600). Agents cannot change it.
+  unreachable_overdue_seconds: 86400            # Seconds to wait for unreachable delegated work with no task deadline before marking it overdue (5 to 604800; 7-day cap per Decision 45). Agents cannot change it.
+  checkpoint_interval_seconds: 300              # Maximum seconds between periodic task.progress checkpoints sent by holders (5 to 300; <= 5 minutes per Decision 63). Agents cannot change it.
+  cutoff_deadline_action: partial_result        # Default rule a cut-off holder follows at a task deadline ('partial_result', 'continue', or 'stop'). Agents cannot change it.
   deferred_message_warning_threshold: 10        # Warn when deferred inbound delivery backlog reaches this count.
   max_deferred_messages: 100                    # Bound durable deferred admission; excess work remains with NATS for redelivery.
   tool_allowlist: null                          # Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.
   tool_blocklist: []                            # Optional exact tool-name blocklist applied after allowlist filtering. A name that is no tool function is refused.
+  tool_presentation: index_and_scripts         # How tools are shown to the model: index_and_scripts (default: small core + one-line index + read-only tool scripts), index (core + index without scripts), or full_definitions (every held tool).
   external_mcp_servers:                         # Servers for every agent type (with authorization on, an agent uses one only with access to its mcp:<name> tool); omission configures none.
     - name: "crawl4ai"
       transport: "sse"
@@ -568,6 +591,8 @@ agent:
       claim_ttl_seconds: 300                    # Review-job claim TTL used by MemReview workers.
       memreview_agent_count: 2                  # Default managed MemReview worker count.
       review_task_ttl_seconds: 14400            # MemReview task NATS TTL in seconds (4 hours).
+      fact_summary_min_chars: 400               # Facts longer than this many characters are summarized in the background for compact context (minimum 50).
+      fact_summary_max_chars: 240               # Maximum length in characters of a stored fact summary (minimum 20, maximum 4000, strictly less than fact_summary_min_chars).
     notifications:
       quiet_hours_aware: true                   # Route memory/topic notices through quiet-hours-aware gateway delivery.
       active_engagement_grace_seconds: 300      # Grace window for treating a source conversation as actively engaged.
@@ -583,14 +608,14 @@ agent:
       window_minutes: 30                        # Window for the per-page edit limit and the edit-war check.
       page_edits_per_agent: 5                   # Edits one agent may make to the same page within the window.
       writes_per_agent_per_hour: 30             # All knowledge writes one agent may make per hour.
-      new_pages_per_work: 10                    # New pages one person's request may create (all its agents together).
+      new_pages_per_work: 20                    # New pages one person's request may create (all its agents together).
       archives_per_agent_per_hour: 5            # Applied or proposed page archives one agent may make per hour.
       recent_revisions_compared: 5              # An edit repeating the current text or one of this many earlier revisions is refused.
       edit_war_edits: 8                         # More edits than this within the window from 2+ agents freezes the page for agents.
       edit_war_freeze_minutes: 60               # How long a frozen page refuses agent edits (agents add notes instead).
       max_title_chars: 120
       max_summary_chars: 300
-      max_body_chars: 24000                     # Longer pages should be split into linked pages.
+      max_body_chars: 24000                     # Longest page text in characters (up to 500000); longer pages should be split into linked pages.
       max_note_chars: 2000
       max_tags: 10
     sensitive_content:
@@ -618,7 +643,7 @@ agent:
       waiting_on_person_after_seconds: 86400    # Waiting this long on an access decision or the person's answer (a reminder; such waits may last two days).
       no_progress_after_seconds: 7200           # In progress with no new history entry this long, or not running with nothing left that could continue it.
       handback_unclaimed_after_seconds: 1800    # Handed back by a worker that lost its lease, sent out again, and not picked up.
-    internal_improvement_review_interval_seconds: 21600  # Manager-owned InternalImprovement review cadence (6 hours); each worker startup ensures one shared team schedule. Set <= 0 to disable installation and the stale-schedule check.
+    internal_improvement_review_interval_seconds: 21600  # Manager-owned InternalImprovement review cadence (6 hours); TeamArchitect bootstrap ensures one shared team schedule in-process. Set <= 0 to disable installation and the stale-schedule check.
 
   # Conversation compaction policy for durable conversation history.
   conversation_compactor:
@@ -643,7 +668,7 @@ storage:
 
   # SQLite backend settings.
   sqlite:
-    path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; runtime connections use WAL, synchronous=NORMAL, busy_timeout=2500ms.
+    path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; connections use WAL, synchronous=FULL (an agent's own records flush before it sends), busy_timeout=2500ms.
     vector:
       enabled: true                             # Enable sqlite-vec indexes in the manager/task-history store for memory graph vector search.
       provider: "sqlite_vec"                    # SQLite vector provider; only the non-alpha sqlite-vec package is supported.
@@ -669,6 +694,12 @@ tool_policy:                                    # Tool settings that are not acc
   scratch_retention_days: 21                    # Days a file stays in a scratch/ folder (each person's scratch/, which also holds the copies of files sent to them, and agents/scratch/) before the maintenance run deletes it; 0 keeps them. Administrators can also change it in Settings > Team; it applies after a restart.
   output_retention_days: 90                     # Days saved tool outputs are kept after they were written (oversized tool results, long tool output offloaded from conversations, research results, execution run folders) before the maintenance run deletes them; conversations and their summaries stay. 0 keeps them; at most 3650. Administrators can also change it in Settings > Team; it applies after a restart.
 
+retention:                                      # Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent admin Inbox notice. Administrators can also change these in Settings > Team > File Retention; changes apply after a restart.
+  quiet_scheduled_runs_days: 14                 # Quiet scheduled runs (timer runs that did not notify anyone) and their matching task records; human chats and delivered runs are always kept.
+  audit_history_days: 90                        # Access refusals, grant history, decided access requests, after-action report reviews, and gateway identity audit events; active/pending records and lasting grants stay.
+  activity_events_days: 45                      # Curated activity dashboard events in the activity collector database.
+  execution_records_days: 60                    # Finished execution run attempts and unreferenced execution artifacts (state/execution_artifacts).
+
 # Credential-owning secure tool broker / OpenShell integration. The broker always runs:
 # every credentialed tool call (web research, GitHub, Google, Hugging Face, X, MCP servers) goes through it.
 security_layer:
@@ -679,6 +710,7 @@ security_layer:
   broker_bind_port: 18600                       # Broker listener port.
   broker_credentials_dir: "broker_credentials"  # Broker-owned credential-state directory. Relative paths resolve under instance_root.
   tool_setup_recheck_days: 30                   # Days after which the broker re-checks a person's tool that is set up (signed in or linked) but was not used since, and tells the person in the Inbox when it needs setting up again; 0 turns it off.
+  api_request_user_agent: ""                    # Default User-Agent header sent on brokered web API requests (credential.api_request) when the request sets none. Empty uses the built-in Helium-on-Linux / Chrome reduced default (Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36). A User-Agent header set on the request keeps winning.
   credential_state_backend:                     # Where broker auth payloads are persisted. credential_source is default; files remains available for explicit local-only deployments.
     mode: "credential_source"                   # "files" or "credential_source".
     source: sealbox                             # Credential source when mode is credential_source, e.g. "sealbox", "vault", or "bitwarden".
@@ -687,11 +719,12 @@ security_layer:
   credential_catalog:                           # Broker-owned catalog of credentials, one set per person and one for the team.
     enabled: true                               # Enable secure credential collection, signup fallback, and OpenShell credential leases.
     database_path: "credential_catalog.db"      # Owner-scoped SQLite credential catalog under instance_root.
-    template_overrides_path: credential_template_overrides.yaml # Approved agent-augmented credential templates. Relative paths resolve under instance_root.
+    template_overrides_path: credential_template_overrides.yaml # Operator-managed credential template override variants (non-built-in IDs only; never written by agents). Relative paths resolve under instance_root.
     default_write_source: sealbox                 # Default store for new secrets. Unsupported write targets fail closed.
     openshell_binding_ttl_seconds: 900            # Lifetime of a lease that exposes a linked account to the OpenShell sandbox.
     collection_session_ttl_seconds: 900           # Secure broker form session lifetime.
     secret_cache_ttl_seconds: 300                 # In-memory broker cache TTL for resolved catalog secrets; 0 disables.
+    notify_on_agent_capture: true                 # Send the person one Inbox notice for routine credential.capture_file writes; captures affecting active personal account links always notify (retried by the janitor on failure).
   sealbox:                                  # Independent encrypted service used through its public API/CLI contract.
     enabled: true                                 # Configure Sealbox as a broker credential source.
     manage_service: true                          # Start sealbox-server during headless launch.
@@ -778,7 +811,7 @@ assistant:
 # Immutable deterministic execution keeps source/build artifacts, exact activations,
 # schedule attempts, and managed-service desired state outside the agent process.
 execution_control:
-  enabled: true                                 # Master switch for immutable execution jobs and managed services.
+  enabled: true                                 # Master switch for immutable execution jobs, managed services, and brokered SSH.
   runner:
     enabled: true                               # Start the fenced execution controller in headless launch.
     tick_interval_seconds: 2                    # Schedule materialization and finite-run polling interval.
@@ -829,10 +862,15 @@ execution_control:
     kubectl_executable: "kubectl"               # Used only by profiles whose backend is kubernetes.
     network_policy_enforced: false              # Set true only when namespace policies enforce universal-agents.io/network labels.
   ssh:
-    enabled: false                              # Enable the brokered OpenSSH PTY surface.
+    enabled: false                              # Master kill-switch for brokered SSH sessions and host bootstrapping.
     ssh_executable: "ssh"                       # OpenSSH client; host keys and identity files remain broker-owned.
     lease_ttl_seconds: 300                      # Renewed on each PTY read, write, or resize.
     transcript_limit_bytes: 4194304             # Maximum captured remote-output transcript artifact.
+    allowed_cidrs: []                           # Optional CIDR allowlist; setting any entry in allowed_cidrs or allowed_domains switches SSH to allowlist-only mode (opening a special/local address needs both removal from denied_cidrs and an entry here).
+    allowed_domains: []                         # Optional domain allowlist (exact host or subdomain); when non-empty, hostnames must match before DNS lookup (without needing allowed_cidrs), and IP literals use allowed_cidrs.
+    denied_cidrs: ["127.0.0.0/8", "::1/128", "0.0.0.0/8", "::/128", "169.254.0.0/16", "fe80::/10", "fd00:ec2::254/128", "::ffff:127.0.0.0/104", "::ffff:0.0.0.0/104", "::ffff:169.254.0.0/112"]  # Denied CIDRs (replacing this list replaces the defaults; special/metadata/local-machine ranges stay blocked in code unless in allowed_cidrs; container installs should add their host gateway IP here).
+    max_delegation_ttl_seconds: 7200            # Maximum lifetime in seconds for an administrator-approved SSH session delegation.
+    allow_password_bootstrap: false             # Operator gate for one-time admin-approved password login to install an SSH key on a fresh target.
     targets: []                                 # Pinned hosts and identity paths; keep key files outside the agent workspace. Optional remote_persistent_session_name enables tmux reattachment.
 
 # Preferred user communication target and proactive delivery settings used for
@@ -919,10 +957,6 @@ interactive_apps:
           - document
           - audio
           - video
-          nats_object_bucket: "ua_attachments"  # NATS Object Store bucket for team-lead-coordinated remote copies.
-          nats_object_ttl_seconds: 86400        # Retention seconds for NATS Object Store attachment copies.
-          nats_object_max_bytes: null           # Optional max bytes for the attachment Object Store bucket.
-          remote_copy_enabled: true             # Allow gateway-owned on-demand mirroring to NATS Object Store.
     builtin.discord:                        # Discord settings.
       execution: "in_process"                   # Use "adapter_host" to run this channel adapter in the external host.
       adapter_instance_id: null                 # Stable adapter instance id; null derives one from instance and plugin ids.

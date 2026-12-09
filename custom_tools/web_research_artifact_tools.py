@@ -42,13 +42,19 @@ from custom_tools.broker_web_requests import (
     is_missing_key,
     send_web_request,
 )
+from custom_tools.call_arg_rules import (
+    BRAVE_CONTEXT_THRESHOLD_MODES,
+    BRAVE_LLM_CONTEXT_PATH,
+    BRAVE_SAFESEARCH_VALUES,
+    BRAVE_SEARCH_BASE_URL,
+    BRAVE_WEB_SEARCH_PATH,
+)
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.research_identity import ResearchIdentity, research_identity, result_folder_name
 from custom_tools.runtime_context import get_agent_ref
 
 # Requests go through the secure tool broker, which adds the Brave key of the
 # account linked to http:brave-search (custom_tools.broker_web_requests).
-BRAVE_SEARCH_BASE_URL = "https://api.search.brave.com/res/v1"
 BRAVE_TOOL_ID = "http:brave-search"
 
 SEARCH_DEFAULT_MAX_RESULTS = 8
@@ -464,7 +470,7 @@ def brave_web_search_artifact(
             mitigation_hints=["provide a non-empty search query"],
             manifest=manifest,
         )
-    if safesearch not in {"off", "moderate", "strict"}:
+    if safesearch not in BRAVE_SAFESEARCH_VALUES:
         return _brave_failure(
             artifact_id=artifact_id,
             artifact_dir=artifact_dir,
@@ -497,7 +503,7 @@ def brave_web_search_artifact(
         params["goggles"] = goggles
 
     data, failed = _brave_fetch(
-        "/web/search",
+        BRAVE_WEB_SEARCH_PATH,
         params,
         timeout=30,
         stage="search_request",
@@ -641,7 +647,7 @@ def brave_llm_context_artifact(
             mitigation_hints=["provide a non-empty search query"],
             manifest=manifest,
         )
-    if context_threshold_mode not in {"disabled", "strict", "balanced", "lenient"}:
+    if context_threshold_mode not in BRAVE_CONTEXT_THRESHOLD_MODES:
         return _brave_failure(
             artifact_id=artifact_id,
             artifact_dir=artifact_dir,
@@ -670,7 +676,7 @@ def brave_llm_context_artifact(
         params["goggles"] = goggles
 
     data, failed = _brave_fetch(
-        "/llm/context",
+        BRAVE_LLM_CONTEXT_PATH,
         params,
         timeout=45,
         stage="context_request",

@@ -17,7 +17,8 @@ operation this version does not have at all is imported for attention: it
 blocks the whole tool here (``access_control.stale_blocks``) until an
 administrator replaces it.
 
-What stays behind: task and one-time grants (they end with their task),
+What stays behind: task and one-time grants and the records of which tool
+call took each one-time use (``access_grant_uses``; they end with their task),
 including an agent's restrictions, which are bound to their request,
 revoked, denied and pending grants, grants that carry the approval id of a
 request that was not granted (an older version could leave one when it
@@ -25,7 +26,9 @@ stopped between a decision's grants and its outcome; logged, see
 ``AccessRepository.grants_without_granted_outcome``), access requests and the
 claims of decisions running on them (``AccessRepository.claim_decision``,
 transient), decision recovery records (export waits for the gateway to
-reconcile them), change plans, notices and the audit log (history), and the
+reconcile them), change plans, notices and the audit log (history), local protocol 1 dead-letter
+reporting receipts and scan cursors (``protocol1_dlq_reported_notices``,
+``protocol1_dlq_reported_originals``, and ``protocol1_dlq_scan_cursors``), and the
 gateway's copy of the people (rebuilt at gateway start). Standard role access is not stored as
 grants; it comes from the release (``access_control.standard_grants``).
 
@@ -33,6 +36,18 @@ One account link per tool and owner is active (a unique index in the access
 store). A file from a store that held two (two link forms finished at once
 before the index existed) has its older link refused with the newer one
 named; the newer one is the one that was in use.
+
+When the import gives the team a new team id (owner's decision 103,
+``team_transfer.team_ids``), every record follows it as it is read: the
+``team_id`` of each record, the owner of a team account link, and each subject
+that names the team (a team subject is the id itself; role, agent type and
+schedule subjects are ``<team>/<name>``) in ``subject``, ``delegate_to``,
+``granted_by``, ``revoked_by``, ``registered_by``, ``removed_by`` and
+``created_by``. A schedule subject of the team's maintenance schedule also
+gets that schedule's new id, which is built from the team id
+(``team_transfer.schedule_team_ids``). Agent and person subjects and every
+record id hold no team id and stay. A record or subject of another team keeps
+its id.
 
 Each record travels as its own versioned contract (``GrantV1``,
 ``DataFolderRecordV1``, ``AccountLinkV1``, ``PersonSettingsV1``) with its id,
@@ -60,12 +75,13 @@ from typing import Any, Callable, ClassVar
 import yaml
 from pydantic import BaseModel, Field, JsonValue
 
-from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkPurpose
+from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkOwnerKind, LinkPurpose, SubjectKind
 from secure_tools.chat_commands import ACCOUNTS_SHARE, accounts_command
-from transfer_codec.format import TransferModel
-from transfer_codec.errors import TransferError
+from team_transfer.format import TransferModel
+from team_transfer.errors import TransferError
 from team_transfer.sections import (
     SECTION_UPGRADES,
+    TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
     PlannedRecord,
@@ -74,6 +90,7 @@ from team_transfer.sections import (
     SectionFiles,
     SectionRecords,
 )
+from team_transfer.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +197,8 @@ class AccessSection:
     # 3: blocks name the operations as this version calls them (RENAMED_OPERATIONS).
     # 4: account links carry purpose (account or gate).
     # 5: GrantV1 carries optional for_agent_type for person one-time grants.
-    schema_version: ClassVar[int] = 5
+    # 6: GrantV1 carries optional action_digest and custody_token for one-time action binding (C02).
+    schema_version: ClassVar[int] = 6
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = AccessRecordV1
@@ -608,7 +626,7 @@ def _link_owner_key(document: dict[str, Any]) -> tuple[str, str, str, str, str]:
         text("tool_id"),
         text("owner_kind"),
         text("owner_id"),
-        text("purpose") or LinkPurpose.ACCOUNT.value,
+        text("purpose"),
     )
 
 
@@ -811,6 +829,64 @@ def _rename_operations(records: SectionRecords) -> SectionRecords:
     return converted
 
 
+# Subject kinds whose id names the team (``access_control.entities``): a team subject is the
+# team id itself; role, agent type and schedule subjects are ``<team>/<name>``. Agent and
+# person subjects name no team.
+_TEAM_SUBJECT_KINDS: frozenset[str] = frozenset(
+    kind.value for kind in (SubjectKind.TEAM, SubjectKind.ROLE, SubjectKind.AGENT_TYPE, SubjectKind.SCHEDULE)
+)
+# Fields holding one subject, and the field holding several (``GrantV1.delegate_to``).
+_SUBJECT_FIELDS: tuple[str, ...] = ("subject", "granted_by", "revoked_by", "registered_by", "removed_by", "created_by")
+_SUBJECT_LIST_FIELD = "delegate_to"
+# Between the team and the name in a subject id (``access_control.entities``).
+_SUBJECT_TEAM_SEPARATOR = "/"
+
+
+def _renamed_subject(subject: Any, team_ids: TeamIds) -> Any:
+    """A subject reference under the new team id; a subject of another team, or of no team, unchanged.
+
+    A schedule subject of the team names its schedule after the team (``<team>/<schedule id>``),
+    and the team's maintenance schedule's id is built from the team id, so that part follows too
+    (``team_transfer.schedule_team_ids``).
+    """
+
+    from team_transfer.schedule_team_ids import renamed_schedule_id
+
+    if not isinstance(subject, dict) or subject.get("kind") not in _TEAM_SUBJECT_KINDS:
+        return subject
+    subject_id = subject.get("id")
+    renamed = team_ids.rename(subject_id, _SUBJECT_TEAM_SEPARATOR)
+    if subject.get("kind") == SubjectKind.SCHEDULE.value and renamed != subject_id:
+        team, separator, schedule_id = renamed.partition(_SUBJECT_TEAM_SEPARATOR)
+        # A malformed subject holding only the team id has no schedule part to map.
+        if separator:
+            renamed = f"{team}{separator}{renamed_schedule_id(team_ids, schedule_id)}"
+    return {**subject, "id": renamed}
+
+
+def _renamed_access(records: SectionRecords, team_ids: TeamIds) -> SectionRecords:
+    """The access records under a new team id (the module docstring lists what follows it)."""
+
+    renamed = []
+    for raw in records:
+        document = raw.get("document")
+        if isinstance(document, dict):
+            changed = dict(team_ids.renamed_fields(document, ("team_id",)))
+            for name in _SUBJECT_FIELDS:
+                if name in changed:
+                    changed[name] = _renamed_subject(changed[name], team_ids)
+            if isinstance(changed.get(_SUBJECT_LIST_FIELD), list):
+                changed[_SUBJECT_LIST_FIELD] = [
+                    _renamed_subject(subject, team_ids) for subject in changed[_SUBJECT_LIST_FIELD]
+                ]
+            # A team account link belongs to its own team (AccountLinkV1); a person's names the person.
+            if raw.get("kind") == AccessKind.ACCOUNT_LINK.value and changed.get("owner_kind") == LinkOwnerKind.TEAM.value:
+                changed["owner_id"] = team_ids.rename(changed.get("owner_id"))
+            raw = {**raw, "document": changed}
+        renamed.append(raw)
+    return renamed
+
+
 def _upgrade_v3_to_v4(records: SectionRecords) -> SectionRecords:
     """Convert version 3 access records to version 4: stamp ``purpose="account"`` on earlier links and rename operations."""
 
@@ -835,5 +911,7 @@ def _upgrade_v4_to_v5(records: SectionRecords) -> SectionRecords:
 
 SECTION_UPGRADES[(AccessSection.name, 3, AccessSection.schema_version)] = _upgrade_v3_to_v4
 SECTION_UPGRADES[(AccessSection.name, 4, AccessSection.schema_version)] = _upgrade_v4_to_v5
+SECTION_UPGRADES[(AccessSection.name, 5, AccessSection.schema_version)] = _upgrade_v4_to_v5
+TEAM_ID_RENAMES[AccessSection.name] = _renamed_access
 
 __all__ = ["AccessKind", "AccessRecordV1", "AccessSection", "RENAMED_OPERATIONS", "known_agent_types"]

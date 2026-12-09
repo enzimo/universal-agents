@@ -40,6 +40,7 @@ from typing import Any, Iterable, Mapping
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
 
@@ -47,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 PERSON_STORAGE_USAGE_TABLE = "person_storage_usage"
 PERSON_STORAGE_USAGE_SCHEMA_VERSION = 1
+TEAM_STORAGE_USAGE_TABLE = "team_storage_usage"
+TEAM_STORAGE_USAGE_SCHEMA_VERSION = 1
 
 
 class StorageSide(StrEnum):
@@ -66,6 +69,13 @@ SIDE_KINDS: dict[StorageSide, tuple[str, ...]] = {
     StorageSide.GATEWAY: (CHATS, UPLOADS),
     StorageSide.MANAGER: (TASKS, CONVERSATION_FILES, FOLDER),
 }
+
+# Team-owned stored data categories, measured daily by the manager.
+TEAM_KNOWLEDGE = "team_knowledge"  # team knowledge pages and all their revisions
+MEMORY_GRAPH = "memory_graph"  # memory_* tables in the manager database
+TEAM_WORKSPACE = "team_workspace"  # workspaces/team
+AGENTS_WORKSPACE = "agents_workspace"  # workspaces/agents
+TEAM_KINDS: tuple[str, ...] = (TEAM_KNOWLEDGE, MEMORY_GRAPH, TEAM_WORKSPACE, AGENTS_WORKSPACE)
 
 
 @dataclass(frozen=True)
@@ -90,6 +100,20 @@ class Announcement:
     count: int = 0
 
 
+@dataclass(frozen=True)
+class TeamUsage:
+    """The manager's latest measurement of team-owned stored data, with the team's announcement watermark."""
+
+    team_id: str
+    bytes_by_kind: Mapping[str, int]
+    measured_at: datetime
+    announcement: Announcement = Announcement()
+
+    @property
+    def total(self) -> int:
+        return sum(self.bytes_by_kind.values())
+
+
 def _utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
@@ -103,6 +127,15 @@ def _checked(side: StorageSide, bytes_by_kind: Mapping[str, int]) -> dict[str, i
     return {kind: int(bytes_by_kind.get(kind, 0)) for kind in SIDE_KINDS[side]}
 
 
+def _checked_team(bytes_by_kind: Mapping[str, int]) -> dict[str, int]:
+    unknown = set(bytes_by_kind) - set(TEAM_KINDS)
+    if unknown:
+        raise ValueError(f"Team storage usage does not measure {sorted(unknown)}.")
+    if any(int(size) < 0 for size in bytes_by_kind.values()):
+        raise ValueError("A stored size cannot be negative.")
+    return {kind: int(bytes_by_kind.get(kind, 0)) for kind in TEAM_KINDS}
+
+
 class PersonStorageUsageRepository:
     """Per-person stored-data totals by side, and the steps announced (module docstring)."""
 
@@ -113,6 +146,7 @@ class PersonStorageUsageRepository:
             return
         ensure_storage_parent_dir(settings.sqlite_path)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             # BIGINT: sizes pass 2 GB, the limit of PostgreSQL's INTEGER.
             conn.execute(f"""CREATE TABLE IF NOT EXISTS {PERSON_STORAGE_USAGE_TABLE} (
                 schema_version INTEGER NOT NULL CHECK (schema_version = {PERSON_STORAGE_USAGE_SCHEMA_VERSION}),
@@ -126,12 +160,21 @@ class PersonStorageUsageRepository:
                 f"CREATE INDEX IF NOT EXISTS idx_{PERSON_STORAGE_USAGE_TABLE}_side "
                 f"ON {PERSON_STORAGE_USAGE_TABLE}(team_id, side, measured_at)"
             )
+            conn.execute(f"""CREATE TABLE IF NOT EXISTS {TEAM_STORAGE_USAGE_TABLE} (
+                schema_version INTEGER NOT NULL CHECK (schema_version = {TEAM_STORAGE_USAGE_SCHEMA_VERSION}),
+                team_id TEXT NOT NULL PRIMARY KEY,
+                bytes_json TEXT NOT NULL, total_bytes BIGINT NOT NULL, measured_at TEXT NOT NULL,
+                announced_step_bytes BIGINT NOT NULL DEFAULT 0, announcements INTEGER NOT NULL DEFAULT 0
+            )""")
             conn.commit()
 
     def _connect(self) -> Any:
         if self.settings.postgres_dsn:
             return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
+        # A usage counter written with each task; in an agent process it is
+        # flushed before the agent's next send (storage.sqlite_connection,
+        # "Flushing before sending").
+        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row, defer_flush=True)
 
     def record_side(
         self, team_id: str, side: StorageSide, usage: Mapping[str, Mapping[str, int]], *, measured_at: datetime,
@@ -221,18 +264,85 @@ class PersonStorageUsageRepository:
             conn.commit()
         return changed > 0
 
+    def record_team_usage(
+        self, team_id: str, bytes_by_kind: Mapping[str, int], *, measured_at: datetime
+    ) -> None:
+        """Record the manager's latest team-owned data measurement, preserving announcement progress."""
+
+        p = self.dialect.bind
+        sizes = _checked_team(bytes_by_kind)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""INSERT INTO {TEAM_STORAGE_USAGE_TABLE}
+                    (schema_version, team_id, bytes_json, total_bytes, measured_at)
+                    VALUES ({p}, {p}, {p}, {p}, {p})
+                    ON CONFLICT (team_id) DO UPDATE SET
+                    bytes_json = excluded.bytes_json, total_bytes = excluded.total_bytes,
+                    measured_at = excluded.measured_at""",
+                (
+                    TEAM_STORAGE_USAGE_SCHEMA_VERSION,
+                    team_id,
+                    json.dumps(sizes, sort_keys=True),
+                    sum(sizes.values()),
+                    _utc(measured_at),
+                ),
+            )
+            conn.commit()
+
+    def team_usage(self, team_id: str) -> TeamUsage | None:
+        """The latest team-owned stored-data measurement and announcement watermark, or None."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT bytes_json, measured_at, announced_step_bytes, announcements "
+                f"FROM {TEAM_STORAGE_USAGE_TABLE} WHERE team_id={p}",
+                (team_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return TeamUsage(
+            team_id=team_id,
+            bytes_by_kind={str(kind): int(size) for kind, size in json.loads(row[0]).items()},
+            measured_at=datetime.fromisoformat(str(row[1])),
+            announcement=Announcement(int(row[2]), int(row[3])),
+        )
+
+    def record_team_announcement(self, team_id: str, announcement: Announcement) -> bool:
+        """Update the team-owned announced step watermark; False when no team row exists."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"UPDATE {TEAM_STORAGE_USAGE_TABLE} SET announced_step_bytes={p}, announcements={p} "
+                f"WHERE team_id={p}",
+                (announcement.step_bytes, announcement.count, team_id),
+            )
+            changed = int(getattr(cursor, "rowcount", 0) or 0)
+            conn.commit()
+        return changed > 0
+
 
 __all__ = [
+    "AGENTS_WORKSPACE",
     "CHATS",
     "CONVERSATION_FILES",
     "FOLDER",
+    "MEMORY_GRAPH",
     "PERSON_STORAGE_USAGE_SCHEMA_VERSION",
     "PERSON_STORAGE_USAGE_TABLE",
     "SIDE_KINDS",
     "TASKS",
+    "TEAM_KINDS",
+    "TEAM_KNOWLEDGE",
+    "TEAM_STORAGE_USAGE_SCHEMA_VERSION",
+    "TEAM_STORAGE_USAGE_TABLE",
+    "TEAM_WORKSPACE",
     "UPLOADS",
     "Announcement",
     "PersonStorageUsageRepository",
     "SideUsage",
     "StorageSide",
+    "TeamUsage",
 ]

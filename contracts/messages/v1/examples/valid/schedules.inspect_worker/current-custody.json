@@ -1,0 +1,55 @@
+{
+  "protocol": "1.0",
+  "kind": "schedules.inspect_worker",
+  "message_id": "01928f3a-7b2c-7000-8000-00000000a026",
+  "idempotency_key": "schedules.inspect_worker:wf90jhpFQnB3kAiyVGYN6dSBWnCjHyuYxB02jtyyTqI",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "worker-host-1",
+    "agent": "researcher-2",
+    "session": "s-researcher-2-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-worker-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.worker-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7000-9000-00000000c200",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "scheduler-1",
+      "membership_epoch": 1,
+      "key_id": "test-scheduler-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "run_sched_1_0430",
+      "request_id": "schedule_run_72a752e52794"
+    },
+    "schedule_id": "sched_1",
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "EuDyi5F9NRU1x2l3tRsFQmvDv7VTZYzGtEK-NCMXMyP7CXzThbwUO7GaBrqJrjxhCpQ5vtV2qBbh9LIezwaICg"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "req_schedules_inspect_worker_current_custody"
+  },
+  "body_digest": "eLNcr0aqoP-8X_2sWR9qyxjHiT8fJfPSwyp-es37BVU",
+  "signature": "6caX5gwCpqJdb166gkJdd8ePSsdpYGGV7jfg_3HZkSvBczg0gVgj_qrhHWvLn7ZA1tG8tJWLx2pKcHqNCX_xDg"
+}

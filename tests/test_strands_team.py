@@ -44,6 +44,7 @@ def test_create_strands_agent_rejects_direct_mcp_without_instance_registry(
                 "authorization_config": {"enabled": True},
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 
@@ -92,6 +93,7 @@ def test_create_strands_agent_omits_optional_permission_surface_when_disabled(tm
                 "authorization_config": {"enabled": False},
                 "task_history_db_path": str(tmp_path / "task_history.db"),
                 "storage_sqlite_path": str(tmp_path / "task_history.db"),
+                "instance_root": str(tmp_path / "instance"),
             }
         )
 

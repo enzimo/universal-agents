@@ -180,6 +180,19 @@ storage:
     assert settings["storage_postgres_dsn"] == "postgresql://team:secret@db/team_agents"
 
 
+def test_load_config_refuses_removed_nats_user_file_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("schema_version: 1\ntransport: {}\nagent: {}\nworkspace: {}\n", encoding="utf-8")
+    user_secret_path = tmp_path / "nats.user"
+    user_secret_path.write_text("file-user\n", encoding="utf-8")
+
+    monkeypatch.delenv("NATS_USER", raising=False)
+    monkeypatch.setenv("NATS_USER_FILE", str(user_secret_path))
+
+    with pytest.raises(ValueError, match="NATS_USER_FILE.*removed in 0.10"):
+        load_config(str(config_path))
+
+
 def test_load_config_applies_postgres_dsn_file_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace_dir = tmp_path / "workspace"
     config_path = tmp_path / "config.yaml"

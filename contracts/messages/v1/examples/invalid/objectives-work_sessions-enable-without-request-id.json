@@ -1,0 +1,13 @@
+{
+  "description": "objectives.work_sessions.enable requires its request id.",
+  "refusal": "invalid_body",
+  "at": "/body/request_id",
+  "base": "objectives.work_sessions.enable/full.json",
+  "changes": [
+    {
+      "remove": "/body/request_id"
+    }
+  ],
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.0\", \"kind\": \"objectives.work_sessions.enable\", \"message_id\": \"15b21dbb-4a20-7d8a-86df-e9b5eae852ed\", \"idempotency_key\": \"objectives.work_sessions.enable:HY_GzrH5TGMm1tVIPSWPyy4XnphpMlskXRBcIhm_af0\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"lead-host-1\", \"agent\": \"lead\", \"session\": \"s-lead-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-lead-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"team_services\", \"id\": \"team_example\"}, \"subject\": \"ua.v1.team_example.lead-host-1.svc.team\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"authority\": {\"token_id\": \"01928f3a-7b2c-7154-9000-000000000154\", \"issuer\": {\"installation\": \"install_example\", \"runtime\": \"gateway-1\", \"membership_epoch\": 1, \"key_id\": \"test-gateway-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\"}, \"person\": \"person_7c1\", \"bound_to\": {\"type\": \"root_task\", \"id\": \"task_root_7f\", \"request_id\": \"task_context_7f3a9c1e5b2d\"}, \"issued_at\": \"2026-10-22T04:29:00.000Z\", \"expires_at\": \"2026-10-23T04:29:00.000Z\", \"algorithm\": \"ed25519\", \"signature\": \"d8kMThqfs-m6uNngZIXzKlXOG8bmAhejyxGbQMeTaOzzHOQE5flOb9RiyVQn2UefqdXerAIxFcA2tia-T6pxBw\"}, \"algorithm\": \"ed25519\", \"body\": {\"objective_id\": \"objective_dependency_watch\", \"task_id\": \"task_root_7f\", \"confirmation_summary\": {\"type\": \"inline\", \"text\": \"The person accepted a daily twenty-minute work session for this Objective.\"}, \"profile_name\": \"daily\", \"confirmed\": true}, \"body_digest\": \"J-x7yKmHz3TuQcwjhPjQ1TfV0iDFL0WWFpzo2T8YnF8\", \"signature\": \"Kx9XbsuuSZRuC6Use2LJFu1LETqmWcRK2Nhrl3Ta7KbwSnHUQl42GnH8FY84irELlistpfSSDuiexEdDUsXHAQ\"}"
+}

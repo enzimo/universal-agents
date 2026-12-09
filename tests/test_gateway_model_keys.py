@@ -142,6 +142,10 @@ def test_checked_endpoint_url_rejects_control_chars_whitespace_backslashes_and_b
         checked_endpoint_url(url)
 
 
+def test_checked_endpoint_url_trims_outer_spaces_and_trailing_slashes() -> None:
+    assert checked_endpoint_url("  https://example.com/v1/  ") == "https://example.com/v1"
+
+
 @pytest.mark.parametrize(
     "key",
     ["sk-proj-abcdefghijklmnop1234", "sk-ant-api03-abcdefghijklmnop", "sk-or-v1-abcdefghijklmnopqrst", "xai-abcdefghijklmnopqrst", "AIzaSyAbcdefghijklmnopqrstuvwxyz0123456"],

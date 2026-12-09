@@ -23,7 +23,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import re
 from typing import Any, Mapping
@@ -49,28 +48,34 @@ from mcp_control import sdk_compat
 from mcp_control.operation_levels import normalize_hints, record_discovered_hints
 from mcp_control.hosting import (
     MCPHostedServerStore,
+    hosted_server_id_of,
+    hosted_source_locator,
     resolve_hosted_broker_config,
     resolve_mcp_hosting_paths,
 )
 from mcp_control.registry import (
+    OPERATOR_CONFIGURED_MCP_SOURCES,
     operation_permitted_by_descriptor,
     MCPConnectionLifecycle,
     MCPConnectionRecordV1,
-    MCPConnectionSource,
     MCPConnectionStore,
     MCPConnectionTransport,
     MCPOperationDefinitionV1,
     resolve_mcp_connection_paths,
+    resolve_mcp_server_url,
     resolve_record_source_config,
+    validate_mcp_descriptor_endpoint,
     validate_mcp_network_target,
 )
 from access_catalog.catalog import mcp_tool_id
 from access_control.caller_tokens import BrokerCaller
 from custom_messages.contracts.access_v2 import AccountLinkV1, InjectionPlacement, injections_match
 from secure_tool_broker.access_gate import (
+    REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
     REASON_ACCOUNT_LINK_MISSING,
     REASON_ACCOUNT_LINK_OUTDATED,
     BrokerAccessGate,
+    expired_link_next_step,
     outdated_link_next_step,
 )
 from secure_tool_broker.mcp_client import BrokerMCPClient
@@ -145,6 +150,9 @@ def _missing_references_error(missing: list[str]) -> PermissionError:
     )
 
 
+_OPERATOR_ENV_EXPANDABLE_FIELDS = frozenset({"headers", "env", "args", "command", "cwd"})
+
+
 def _materialize_operator_environment_string(value: str) -> str:
     values = _operator_environment_values(value)
     expanded = _OPERATOR_ENV_REFERENCE.sub(
@@ -155,26 +163,39 @@ def _materialize_operator_environment_string(value: str) -> str:
     return expanded
 
 
-def _materialize_operator_environment(value: Any) -> Any:
-    """Resolve trusted config references inside the broker process.
-
-    Callers must pass only an exact, digest-verified operator configuration and
-    must run this before injecting broker-resolved credential values. This
-    preserves the secret-free registry while ensuring credentials never need
-    to be materialized in an agent process.
-    """
-
+def _materialize_operator_environment_value(value: Any) -> Any:
     if isinstance(value, str):
         return _materialize_operator_environment_string(value)
     if isinstance(value, list):
-        return [_materialize_operator_environment(item) for item in value]
+        return [_materialize_operator_environment_value(item) for item in value]
     if isinstance(value, tuple):
-        return tuple(_materialize_operator_environment(item) for item in value)
+        return tuple(_materialize_operator_environment_value(item) for item in value)
     if isinstance(value, Mapping):
         return {
-            key: _materialize_operator_environment(item) for key, item in value.items()
+            key: _materialize_operator_environment_value(item)
+            for key, item in value.items()
         }
     return value
+
+
+def _materialize_operator_environment(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve trusted operator env references for allowed MCP config fields only.
+
+    Callers must pass only an exact, digest-verified operator configuration and
+    must run this before injecting broker-resolved credential values. Only
+    ``headers``, ``env``, ``args``, ``command``, and ``cwd`` expand ``$NAME``
+    or ``${NAME}`` references; ``server_url``, ``server_url_env``, and metadata
+    stay strictly literal.
+    """
+
+    return {
+        key: (
+            _materialize_operator_environment_value(item)
+            if key in _OPERATOR_ENV_EXPANDABLE_FIELDS
+            else item
+        )
+        for key, item in config.items()
+    }
 
 
 class MCPAccessRefused(PermissionError):
@@ -212,12 +233,38 @@ class BrokerMCPRuntime:
         return record
 
     @staticmethod
-    def _expanded_endpoint(raw: Mapping[str, Any]) -> str | None:
-        endpoint = str(raw.get("server_url") or "").strip()
-        env_name = str(raw.get("server_url_env") or "").strip()
-        if not endpoint and env_name:
-            endpoint = str(os.getenv(env_name) or "").strip()
-        return os.path.expandvars(endpoint) if endpoint else None
+    def _validate_descriptor(record: MCPConnectionRecordV1) -> None:
+        try:
+            validate_mcp_descriptor_endpoint(record.descriptor)
+        except ValueError as exc:
+            LOGGER.warning(
+                "Broker refused an invalid MCP endpoint. "
+                "event=mcp_endpoint_rejected connection_id=%s source=%s error_type=%s",
+                record.connection_id,
+                record.descriptor.source.value,
+                type(exc).__name__,
+            )
+            raise PermissionError(str(exc)) from exc
+
+    @classmethod
+    def _resolve_endpoint(cls, record: MCPConnectionRecordV1, raw: Mapping[str, Any]) -> str:
+        cls._validate_descriptor(record)
+        try:
+            endpoint = resolve_mcp_server_url(raw, source=record.descriptor.source)
+        except ValueError as exc:
+            LOGGER.warning(
+                "Broker refused an invalid MCP endpoint. "
+                "event=mcp_endpoint_rejected connection_id=%s source=%s error_type=%s",
+                record.connection_id,
+                record.descriptor.source.value,
+                type(exc).__name__,
+            )
+            raise PermissionError(str(exc)) from exc
+        if not endpoint:
+            raise PermissionError(
+                "The broker could not resolve the approved MCP endpoint."
+            )
+        return endpoint
 
     def _validate_transport_policy(
         self,
@@ -233,11 +280,7 @@ class BrokerMCPRuntime:
             raise PermissionError("Legacy MCP SSE is disabled by operator policy.")
         if record.descriptor.transport == MCPConnectionTransport.STDIO:
             return ()
-        endpoint = self._expanded_endpoint(raw)
-        if not endpoint:
-            raise PermissionError(
-                "The broker could not resolve the approved MCP endpoint."
-            )
+        endpoint = self._resolve_endpoint(record, raw)
         return validate_mcp_network_target(
             endpoint,
             allow_loopback=(
@@ -265,13 +308,32 @@ class BrokerMCPRuntime:
         if not record.descriptor.credential_injections:
             return None
         tool_id = mcp_tool_id(record.descriptor.connection_name)
-        link = self._access_gate.account_link_for(tool_id, record.descriptor.owner_canonical_user_id)
+        link, expired_link = self._access_gate.resolve_account_link(
+            tool_id, record.descriptor.owner_canonical_user_id
+        )
+        tool = self._access_gate.catalog.tools.get(tool_id)
         if link is None:
+            if expired_link is not None:
+                next_step = (
+                    expired_link_next_step(tool, expired_link)
+                    if tool is not None
+                    else "Link a new credential for this MCP connection."
+                )
+                raise MCPAccessRefused(
+                    {
+                        "error": (
+                            f"The temporary credential linked to the MCP connection "
+                            f"{record.descriptor.connection_name} has expired."
+                        ),
+                        "reason_code": REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
+                        "tool_id": tool_id,
+                        "next_step": next_step,
+                    }
+                )
             raise PermissionError(
                 f"No account is linked for the MCP connection {record.descriptor.connection_name}. "
                 "Ask TeamLead to request an account link for it."
             )
-        tool = self._access_gate.catalog.tools.get(tool_id)
         if tool is not None and not injections_match(link.injections, tool.credential_injections):
             LOGGER.warning(
                 "MCP discovery refused because the active account link no longer matches the connection's "
@@ -292,6 +354,15 @@ class BrokerMCPRuntime:
 
         resolved = _resolve_injections(link, frozenset({InjectionPlacement.HEADER, InjectionPlacement.ENV}))
         if not isinstance(resolved, tuple):
+            error_code = str((resolved.content or {}).get("error_code") or "")
+            if error_code == REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED:
+                raise MCPAccessRefused(
+                    {
+                        "error": resolved.error or "The linked temporary credential has expired.",
+                        "reason_code": REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
+                        "tool_id": link.tool_id,
+                    }
+                )
             raise PermissionError(
                 f"The linked credential for this MCP connection could not be read: {resolved.error}"
             )
@@ -312,7 +383,7 @@ class BrokerMCPRuntime:
     ) -> dict[str, Any]:
         """Resolve trusted config, then insert the linked account's credential."""
         if record.descriptor.source.value == "hosted":
-            hosted_server_id = record.descriptor.source_locator.removeprefix("hosted:")
+            hosted_server_id = hosted_server_id_of(record.descriptor.source_locator)
             await self.hosting.ensure_running(hosted_server_id)
             source_config = resolve_hosted_broker_config(
                 self.config,
@@ -332,11 +403,7 @@ class BrokerMCPRuntime:
                 for name, value in dict(source_config.get("headers") or {}).items()
                 if name.lower() not in linked_headers
             }
-        if record.descriptor.source in {
-            MCPConnectionSource.STATIC_GLOBAL,
-            MCPConnectionSource.STATIC_AGENT_TYPE,
-            MCPConnectionSource.CONFIGURED_PROFILE,
-        }:
+        if record.descriptor.source in OPERATOR_CONFIGURED_MCP_SOURCES:
             # Static source configs are digest-verified immediately above.
             # Materialize their operator-owned references here, before
             # broker-resolved credentials are injected, so a credential
@@ -366,6 +433,10 @@ class BrokerMCPRuntime:
                 return existing
             try:
                 raw = await self._authenticated_config(record, link=link)
+                if record.descriptor.transport != MCPConnectionTransport.STDIO:
+                    raw = dict(raw)
+                    raw["server_url"] = self._resolve_endpoint(record, raw)
+                    raw.pop("server_url_env", None)
             except PermissionError:
                 await self._discard_client(cache_key)
                 raise
@@ -405,7 +476,7 @@ class BrokerMCPRuntime:
             record = self.store.get(key[0])
             if (
                 record is not None
-                and record.descriptor.source_locator == f"hosted:{hosted_server_id}"
+                and record.descriptor.source_locator == hosted_source_locator(hosted_server_id)
             ):
                 await client.close()
                 self._clients.pop(key, None)
@@ -445,6 +516,7 @@ class BrokerMCPRuntime:
         agent_type = payload.named_agent_type
         if not caller.runs_agents or caller.agent_type not in (None, agent_type):
             raise PermissionError(f"The {caller.label} process cannot list tools for {agent_type}.")
+        self._validate_descriptor(record)
         if record.operations:
             return self._discovery_payload(record)
         try:
@@ -539,7 +611,7 @@ class BrokerMCPRuntime:
         principal = payload.principal
         if principal.principal_type != PrincipalType.AGENT:
             raise PermissionError("Brokered MCP invocation requires an agent principal.")
-        gate = self._access_gate.check_mcp(
+        gate = await self._access_gate.check_mcp_async(
             caller,
             record.descriptor.connection_name,
             operation_name,
@@ -552,11 +624,16 @@ class BrokerMCPRuntime:
                 "team_id": principal.team_id,
                 "task_id": payload.task_id,
             },
+            arguments=payload.arguments if isinstance(payload.arguments, Mapping) else None,
         )
         if gate.allowed:
             return gate.account_link
-        if gate.reason_code in {REASON_ACCOUNT_LINK_MISSING, REASON_ACCOUNT_LINK_OUTDATED}:
-            # The account was unlinked or its injections changed: close connections that still hold it.
+        if gate.reason_code in {
+            REASON_ACCOUNT_LINK_MISSING,
+            REASON_ACCOUNT_LINK_OUTDATED,
+            REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
+        }:
+            # The account was unlinked, expired, or its injections changed: close connections that still hold it.
             await self._discard_connection_clients(record.connection_id)
         raise MCPAccessRefused(gate.as_error())
 

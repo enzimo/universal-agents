@@ -1,0 +1,60 @@
+{
+  "protocol": "1.0",
+  "kind": "steering.decide",
+  "message_id": "01928f3a-7b2c-7a0b-8000-000000000a0b",
+  "idempotency_key": "steering.decide:vfLJL2c14BQ9xhQMQL-zK6-NnQo3qAmc9cnvaHwbnrY",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7179-9000-000000000179",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-23T04:29:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "P3ZuxRMpsGWFK51ETG-812Cx_TXh7gBwhAYGXpcwN2vH_fMXsbdPbSdNZdc0KaImyEnyONuMcsmNzOXEX8AjCA"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "request_id_2",
+    "person_steering_id": "person_steering_id_1",
+    "root_task_id": "task_root_7f",
+    "decision": {
+      "type": "extend_hold",
+      "until": "2026-10-22T04:40:00.000Z"
+    }
+  },
+  "body_digest": "dS4Wor1nQK1WCSXhnmrBtCEwobUISWWSgq3eEsBTL3Y",
+  "signature": "lUEiOYNZhfcvOh40SSSbYsEAQxAsAKp2n63eBVorZ1HidQQ497NkNsMzi3NOxA2cIuVlGziJ_YTLKZr_SZL_Cw"
+}

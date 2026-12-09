@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+import re
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 from unittest.mock import MagicMock, patch
@@ -30,6 +33,7 @@ from assistant_gateway.runtime_config import load_runtime_config_file
 from config_loader import load_config
 from runtime_settings.projection import _project_transport
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_agents.delegated_work_runtime import record_publication
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
@@ -62,11 +66,10 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from storage import resolve_storage_settings
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter
-from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id, new_id_suffix
-from tests.broker_access_support import context_signer, forget_task_context_keys, use_scheduler_key
+from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_scheduler_key
+from tests.test_live_team_services import broker  # noqa: F401 - isolated NATS fixture
 
 
 pytestmark = [
@@ -193,7 +196,7 @@ def signed_person(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], G
     def for_team(team_id: str) -> GatewayContext:
         return GatewayContext(
             canonical_user_id=LIVE_AAR_PERSON,
-            task_context=context_signer().issue(team_id=team_id, person_id=LIVE_AAR_PERSON, person_roles=("member",)),
+            task_context=signed_task_token(LIVE_AAR_PERSON, team_id=team_id, roles=("member",)),
         )
 
     yield for_team
@@ -430,31 +433,405 @@ class LiveNatsQueue:
             return None
 
 
+_ACTIVE_P1_CHANNELS: dict[str, "LiveNatsChannel"] = {}
+
+
+def _decode_p1_reply_frame(frame: dict, blob_store: object | None = None) -> MessageEnvelope | None:
+    """Decode a signed protocol 1 reply frame (``task.result``, ``task.question``, ``person.notify``) into a ``MessageEnvelope``."""
+    from custom_messages.contracts.task_v1 import TaskQuery, TaskQueryChoiceOption
+
+    kind = str(frame.get("kind") or "")
+    body = frame.get("body") or {}
+    issuer = frame.get("issuer") or {}
+    sender_id = str(issuer.get("agent") or issuer.get("runtime") or "agent")
+    ts = str(frame.get("issued_at") or datetime.now(timezone.utc).isoformat())
+
+    if kind == "task.result":
+        task_id = str(body.get("task_id") or "")
+        outcome = body.get("outcome") or {}
+        status = str(outcome.get("state") or outcome.get("status") or "completed")
+        answer_text: str | None = None
+        errors: list[str] = []
+        ans_obj = outcome.get("answer")
+        if isinstance(ans_obj, dict):
+            if ans_obj.get("form") in {"text", "inline"}:
+                answer_text = str(ans_obj.get("text") or "")
+            elif ans_obj.get("form") == "file" and blob_store is not None:
+                ref = ans_obj.get("text_file") or ans_obj.get("blob") or {}
+                sha = str(ref.get("sha256") or "")
+                get_sync = getattr(blob_store, "_blobs", None)
+                if isinstance(get_sync, dict) and sha in get_sync:
+                    answer_text = get_sync[sha].decode("utf-8", errors="replace")
+        if status == "failed":
+            failure_obj = outcome.get("failure") if isinstance(outcome.get("failure"), dict) else {}
+            detail = str(
+                failure_obj.get("message")
+                or failure_obj.get("category")
+                or outcome.get("detail")
+                or outcome.get("category")
+                or "failed"
+            )
+            errors.append(detail)
+            if answer_text is None:
+                answer_text = detail
+            state = ProgressState.FAILED
+        elif status == "cancelled":
+            reason = str(outcome.get("reason") or "cancelled")
+            errors.append(reason)
+            state = ProgressState.CANCELLED
+        elif status == "paused":
+            state = ProgressState.WAITING
+        else:
+            missing = outcome.get("missing")
+            if isinstance(missing, str) and missing:
+                errors.append(missing)
+            state = ProgressState.COMPLETED
+        task = Task(
+            task_id=task_id,
+            task_type=MessageMetaType.RESPONSE,
+            answer=answer_text,
+            errors=errors,
+            task_state=[(state, ts)],
+        )
+        return MessageEnvelope(
+            msg_content=task,
+            msg_header=MessageHeader(from_agent_id=sender_id, to_routing_path="reply"),
+            msg_meta=MessageMeta(
+                from_agent_name=sender_id,
+                conversation_id=body.get("conversation_id"),
+            ),
+        )
+
+    if kind == "task.question":
+        q_obj = body.get("question")
+        q_text = str(body.get("text") or (q_obj.get("text") if isinstance(q_obj, dict) else "") or "")
+        purpose = body.get("purpose") or {}
+        choices = [
+            TaskQueryChoiceOption(
+                option_id=str(c.get("id") or c.get("choice_id") or ""),
+                label=str(c.get("label") or ""),
+                description=c.get("description"),
+                recommended=bool(c.get("recommended", False)),
+            )
+            for c in (purpose.get("choices") or [])
+            if isinstance(c, dict)
+        ]
+        query = TaskQuery(
+            task_query_id=str(body.get("question_id") or ""),
+            parent_task_id=str(body.get("task_id") or ""),
+            query_type=MessageMetaType.REQUEST,
+            message=q_text,
+            choice_mode=purpose.get("choice_mode"),
+            choices=choices,
+            allow_free_text=bool(purpose.get("allow_free_text", True)),
+        )
+        return MessageEnvelope(
+            msg_content=query,
+            msg_header=MessageHeader(from_agent_id=sender_id, to_routing_path="reply"),
+            msg_meta=MessageMeta(from_agent_name=sender_id),
+        )
+
+    if kind == "person.notify":
+        # Legacy test user queues only received Task / TaskQuery replies, not UserNotification banners.
+        return None
+    return None
+
+
 class LiveNatsChannel:
     def __init__(self, *, team_id: str) -> None:
         self.team_id = team_id
         config = nats_transport_config_from_env(name=f"live-boundary-{new_id_suffix()}")
-        self.mapper = NatsSubjectMapper(
-            team_id=team_id,
-            subject_prefix=config.subject_prefix,
-            named_agent_type_queue_map={
-                named_type: f"{team_id}_{named_type}"
-                for named_type in _LIVE_NAMED_TYPES
-            },
-        )
+        self.named_agent_type_queue_map = {
+            named_type: f"{team_id}_{named_type}"
+            for named_type in _LIVE_NAMED_TYPES
+        }
         self.adapter = NatsTransportAdapter(
             config=config,
-            mapper=self.mapper,
+            team_id=team_id,
             logger=logging.getLogger("LiveNatsChannel"),
         )
         self._connected = False
+        self._p1_stop = asyncio.Event()
+        self._p1_streams: set[str] = set()
+        self._p1_team_services: object | None = None
+        self._p1_storage_settings: object | None = None
+        self._p1_lead_storage_settings: object | None = None
+        self._p1_agents: dict[str, UniversalAgent] = {}
+        self._p1_agent_handles: dict[str, object] = {}
+        self._p1_reply_queues: dict[str, LiveNatsQueue] = {}
+        self._p1_default_reply_queue: LiveNatsQueue | None = None
+        self._p1_task_reply_queue: dict[str, LiveNatsQueue] = {}
+        self._p1_reply_subs: list[object] = []
+        self._p1_reply_tasks: list[asyncio.Task] = []
+        self._p1_edge_subscribed = False
+        self._p1_agent_reply_subscribed: set[str] = set()
+        self._p1_blob_store: object | None = None
+        self._p1_tmp_dir: tempfile.TemporaryDirectory | None = None
+        self._p1_prev_verifier: object | None = None
+        self._p1_installed_verifier = False
+
+    def _p1_enabled(self) -> bool:
+        from custom_agents.agent_host import AgentProcessHost
+        from custom_agents.agent_requests import process_host
+
+        if isinstance(process_host(), AgentProcessHost):
+            return False
+        return bool(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,23}", self.team_id))
 
     async def connect(self) -> None:
         if not self._connected:
-            await self.adapter.connect(reconcile_topology=True)
+            await self.adapter.connect()
             self._connected = True
+            _ACTIVE_P1_CHANNELS[self.team_id] = self
+            if self._p1_enabled():
+                from access_control.authority_verifier import (
+                    AuthorityTokenVerifier,
+                    get_process_verifier,
+                    set_process_verifier,
+                )
+                from tests.broker_access_support import broker_people_store, broker_trust_store
+                from tests.protocol1_work_support import InMemoryProtocol1BlobStore
+
+                if self._p1_blob_store is None:
+                    self._p1_blob_store = InMemoryProtocol1BlobStore(self.team_id)
+                if get_process_verifier() is None:
+                    self._p1_prev_verifier = None
+                    set_process_verifier(
+                        AuthorityTokenVerifier(broker_trust_store(), people=broker_people_store())
+                    )
+                    self._p1_installed_verifier = True
+
+    async def _ensure_p1_team_services(self) -> None:
+        if self._p1_team_services is not None or not self._p1_enabled():
+            return
+        from tests.live_protocol1_work_support import (
+            ensure_live_protocol1_streams,
+            start_live_team_services_custody,
+        )
+
+        storage = self._p1_lead_storage_settings or self._p1_storage_settings
+        if storage is None:
+            self._p1_tmp_dir = tempfile.TemporaryDirectory(prefix="ua_live_p1_ts_")
+            storage = resolve_storage_settings(
+                {"backend": "sqlite", "sqlite": {"path": str(Path(self._p1_tmp_dir.name) / "ts.db")}}
+            )
+        js = self.adapter._js
+        assert js is not None
+        created = await ensure_live_protocol1_streams(
+            js, self.team_id, create_team_view=True
+        )
+        self._p1_streams.update(created)
+        self._p1_team_services = await start_live_team_services_custody(
+            js,
+            team_id=self.team_id,
+            storage_settings=storage,
+            nc=self.adapter.nats_connection,
+        )
+
+    async def _start_p1_reply_consumer(self, *, sub: object, queue: LiveNatsQueue | None) -> None:
+        from nats.errors import TimeoutError as NatsTimeoutError
+
+        async def _loop() -> None:
+            while not self._p1_stop.is_set():
+                try:
+                    msgs = await sub.fetch(batch=8, timeout=0.25)  # type: ignore[attr-defined]
+                except (asyncio.TimeoutError, NatsTimeoutError):
+                    continue
+                except Exception:
+                    if self._p1_stop.is_set():
+                        break
+                    await asyncio.sleep(0.05)
+                    continue
+                for msg in msgs:
+                    with contextlib.suppress(Exception):
+                        frame = json.loads(msg.data.decode("utf-8"))
+                        env = _decode_p1_reply_frame(frame, self._p1_blob_store)
+                        if env is not None:
+                            tid = str((frame.get("body") or {}).get("task_id") or "")
+                            target_q = queue or self._p1_task_reply_queue.get(tid) or self._p1_default_reply_queue
+                            if target_q is not None:
+                                await target_q.push(env)
+                    with contextlib.suppress(Exception):
+                        await msg.ack()
+
+        self._p1_reply_subs.append(sub)
+        self._p1_reply_tasks.append(asyncio.create_task(_loop()))
+
+    async def _ensure_p1_edge_reply(self) -> None:
+        if self._p1_edge_subscribed or not self._p1_enabled():
+            return
+        from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+        from custom_messages.wire.queues import edge_consumer, edge_stream_name
+        from custom_transport.protocol1.contract_files import transport as contract_transport
+        from tests.live_protocol1_work_support import ensure_live_protocol1_streams
+
+        js = self.adapter._js
+        assert js is not None
+        created = await ensure_live_protocol1_streams(js, self.team_id)
+        self._p1_streams.update(created)
+        tr = contract_transport()
+        cons = edge_consumer(tr, self.team_id, "web")
+        sub = await js.pull_subscribe(
+            cons.config["filter_subject"],
+            durable=cons.config["durable_name"],
+            stream=edge_stream_name(tr, self.team_id),
+            config=ConsumerConfig(
+                durable_name=cons.config["durable_name"],
+                filter_subject=cons.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+        self._p1_edge_subscribed = True
+        await self._start_p1_reply_consumer(sub=sub, queue=None)
+
+    async def _ensure_p1_agent_reply(self, route_name: str, queue: LiveNatsQueue) -> None:
+        if route_name in self._p1_agent_reply_subscribed or not self._p1_enabled():
+            return
+        from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+
+        from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+        from custom_messages.wire.queues import agent_consumers
+        from custom_transport.protocol1.contract_files import transport as contract_transport
+        from tests.live_protocol1_work_support import ensure_live_protocol1_streams
+
+        js = self.adapter._js
+        assert js is not None
+        tr = contract_transport()
+        try:
+            inbox_cons = next(
+                c
+                for c in agent_consumers(tr, self.team_id, route_name, DEFAULT_PARTITION_COUNT)
+                if c.config["durable_name"].startswith("agent~")
+            )
+        except ValueError:
+            return
+        created = await ensure_live_protocol1_streams(js, self.team_id, agent_ids=(route_name,))
+        self._p1_streams.update(created)
+        sub = await js.pull_subscribe(
+            inbox_cons.config["filter_subject"],
+            durable=inbox_cons.config["durable_name"],
+            stream=inbox_cons.stream,
+            config=ConsumerConfig(
+                durable_name=inbox_cons.config["durable_name"],
+                filter_subject=inbox_cons.config["filter_subject"],
+                ack_policy=AckPolicy.EXPLICIT,
+                deliver_policy=DeliverPolicy.ALL,
+            ),
+        )
+        self._p1_agent_reply_subscribed.add(route_name)
+        await self._start_p1_reply_consumer(sub=sub, queue=queue)
+
+    async def attach_agent(self, agent: UniversalAgent) -> None:
+        if not self._p1_enabled():
+            return
+        self._p1_agents[str(agent.id)] = agent
+        # Mirror AgentProcessHost's live team directory so workers can resolve TeamArchitect -> lead agent_id.
+        from types import SimpleNamespace as _SimpleNamespace
+
+        for a_id, a_obj in list(self._p1_agents.items()):
+            known = getattr(a_obj, "known_agents", None)
+            agent_map = getattr(known, "agent_map", None)
+            if not isinstance(agent_map, dict):
+                continue
+            for other_id, other_obj in list(self._p1_agents.items()):
+                agent_map[other_id] = _SimpleNamespace(
+                    agent_id=other_id,
+                    name=getattr(other_obj, "name", other_id),
+                    named_agent_type=getattr(other_obj, "named_agent_type", None),
+                    is_team_lead=bool(getattr(other_obj, "is_team_lead", False)),
+                )
+        storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+        if storage is not None:
+            if getattr(agent, "is_team_lead", False):
+                self._p1_lead_storage_settings = storage
+            elif self._p1_storage_settings is None:
+                self._p1_storage_settings = storage
+        if getattr(agent, "_protocol1_work_bridge", None) is not None:
+            # Already attached (for example by protocol1_team / AgentProcessHost).
+            return
+        from tests.live_protocol1_work_support import (
+            ensure_live_protocol1_streams,
+            start_live_agent_protocol1_work,
+        )
+
+        js = agent._ensure_nats_transport_adapter()._js
+        assert js is not None
+        is_lead = bool(getattr(agent, "is_team_lead", False))
+        pool_types: tuple[str, ...] = ()
+        if not is_lead and getattr(agent, "named_agent_type", None):
+            pool_types = (str(agent.named_agent_type),)
+        else:
+            pool_types = tuple(getattr(agent, "named_agent_type_queue_map", {}).keys())
+        created = await ensure_live_protocol1_streams(
+            js,
+            self.team_id,
+            agent_ids=(str(agent.id),),
+            pool_types=pool_types,
+            create_team_view=True,
+        )
+        self._p1_streams.update(created)
+        handle = await start_live_agent_protocol1_work(
+            agent,
+            js=js,
+            default_edge="web",
+            blob_store=self._p1_blob_store,  # type: ignore[arg-type]
+            subscribe_inbox=True,
+            enable_custody=True,
+            subscribe_control=True,
+            subscribe_pool=not is_lead,
+        )
+        self._p1_agent_handles[str(agent.id)] = handle
+        agent._live_p1_handle = handle  # type: ignore[attr-defined]
+        original_exit = agent.exit_agent
+
+        async def _exit_with_p1_cleanup() -> None:
+            p1_handle = getattr(agent, "_live_p1_handle", None)
+            if p1_handle is not None:
+                agent._live_p1_handle = None  # type: ignore[attr-defined]
+                with contextlib.suppress(Exception):
+                    await p1_handle.stop()
+            await original_exit()
+
+        object.__setattr__(agent, "exit_agent", _exit_with_p1_cleanup)
+        if is_lead:
+            await self._ensure_p1_team_services()
 
     async def close(self) -> None:
+        _ACTIVE_P1_CHANNELS.pop(self.team_id, None)
+        self._p1_stop.set()
+        for task in list(self._p1_reply_tasks):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._p1_reply_tasks.clear()
+        for sub in list(self._p1_reply_subs):
+            with contextlib.suppress(Exception):
+                await sub.unsubscribe()  # type: ignore[attr-defined]
+        self._p1_reply_subs.clear()
+        for handle in list(self._p1_agent_handles.values()):
+            with contextlib.suppress(Exception):
+                await handle.stop()  # type: ignore[attr-defined]
+        self._p1_agent_handles.clear()
+        if self._p1_team_services is not None:
+            with contextlib.suppress(Exception):
+                await self._p1_team_services.stop()  # type: ignore[attr-defined]
+            self._p1_team_services = None
+        if self._p1_streams and self.adapter._js is not None:
+            from tests.live_protocol1_work_support import delete_live_protocol1_streams
+
+            await delete_live_protocol1_streams(self.adapter._js, list(self._p1_streams))
+            self._p1_streams.clear()
+        if self._p1_tmp_dir is not None:
+            with contextlib.suppress(Exception):
+                self._p1_tmp_dir.cleanup()
+            self._p1_tmp_dir = None
+        if self._p1_installed_verifier:
+            from access_control.authority_verifier import set_process_verifier
+
+            set_process_verifier(None)
+            self._p1_installed_verifier = False
         await self.adapter.close()
         self._connected = False
 
@@ -467,32 +844,319 @@ class LiveNatsChannel:
     ) -> LiveNatsQueue:
         await self.connect()
         queue = LiveNatsQueue(name)
+        self._p1_reply_queues[name] = queue
+        self._p1_default_reply_queue = queue
         should_subscribe = (
             durable
             or auto_delete
             or "gateway" in name
             or name.endswith("_user_interact_queue")
         )
-        if should_subscribe:
-
-            async def handler(delivery) -> None:
-                await queue.push(delivery.envelope)
-                await delivery.ack()
-
-            await self.adapter.subscribe_route(
-                name=f"live-boundary:{name}",
-                routing_key=name,
-                handler=handler,
-                durable_name=self.mapper.durable_name(new_id("live_boundary")),
-            )
+        if should_subscribe and self._p1_enabled():
+            await self._ensure_p1_edge_reply()
+            await self._ensure_p1_agent_reply(name, queue)
         return queue
 
     async def publish(self, routing_key: str, envelope: MessageEnvelope) -> None:
         await self.connect()
-        await self.adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=True),
+        content = envelope.msg_content
+        if self._p1_enabled() and isinstance(content, Task) and content.task_type == MessageMetaType.REQUEST:
+            from tests.live_protocol1_work_support import (
+                ensure_live_protocol1_streams,
+                live_agent_identity,
+                publish_live_protocol1_task_request,
+            )
+
+            await self._ensure_p1_team_services()
+            js = self.adapter._js
+            assert js is not None
+            meta = envelope.msg_meta or MessageMeta()
+            header = envelope.msg_header
+            gw_ctx = getattr(meta, "gateway_context", None)
+            person_id = str(getattr(gw_ctx, "canonical_user_id", None) or "usr_live_test_user")
+            delivery_ref = str(getattr(gw_ctx, "delivery_ref", None) or ("dr_" + "L" * 43))
+            reply_route = str(getattr(header, "response_routing_key", None) or "")
+            if reply_route and reply_route in self._p1_reply_queues:
+                self._p1_task_reply_queue[content.task_id] = self._p1_reply_queues[reply_route]
+
+            # Determine whether routing_key targets a worker pool or a specific agent.
+            pool_type: str | None = None
+            for ntype, qname in self.named_agent_type_queue_map.items():
+                if routing_key == qname:
+                    pool_type = ntype
+                    break
+            if pool_type is None and meta.to_named_agent_type and routing_key == f"{self.team_id}_{meta.to_named_agent_type}":
+                pool_type = str(meta.to_named_agent_type)
+
+            if pool_type is not None:
+                from tests.live_protocol1_work_support import broker_scheduler_identity
+
+                created = await ensure_live_protocol1_streams(js, self.team_id, pool_types=(pool_type,))
+                self._p1_streams.update(created)
+                is_timer = meta.requester_type == RequesterType.TIMER_REQUESTER
+                sched_id = (
+                    str(getattr(gw_ctx, "scheduled_job_id", None) or f"sched_{content.task_id}")
+                    if is_timer
+                    else None
+                )
+                raw_sender = str(getattr(header, "from_agent_id", None) or "requester_lead")
+                reply_id = reply_route or raw_sender
+                # SEC-2 requires issuer_agent == reply_to.id for agent-bound task.request copies;
+                # when a live test declares a synthetic reply queue, sign as that reply agent id.
+                sender_agent_id = (
+                    None
+                    if is_timer
+                    else (reply_id if reply_id in self._p1_reply_queues else raw_sender)
+                )
+                sender_identity = (
+                    broker_scheduler_identity(self.team_id)
+                    if is_timer
+                    else live_agent_identity(
+                        self.team_id, str(sender_agent_id), is_lead=True, agent_type="TeamArchitect"
+                    )
+                )
+                if reply_id in self._p1_reply_queues:
+                    await self._ensure_p1_agent_reply(reply_id, self._p1_reply_queues[reply_id])
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=self.team_id,
+                    manager_id=pool_type,
+                    task_id=content.task_id,
+                    instructions=str(content.problem_statement or ""),
+                    delivery_ref=delivery_ref,
+                    conversation_id=meta.conversation_id,
+                    person_id=person_id,
+                    copy_to_team=True,
+                    target_kind="pool",
+                    parent_task_id=content.parent_task_id,
+                    root_task_id=content.parent_task_id or content.task_id,
+                    origin="schedule_run" if is_timer else "delegation",
+                    time_zone=str(meta.request_timezone or "America/Chicago"),
+                    reply_target="agent",
+                    reply_id=reply_id,
+                    sender_identity=sender_identity,
+                    sender_agent=sender_agent_id,
+                    schedule_id=sched_id,
+                )
+                return
+
+            created = await ensure_live_protocol1_streams(js, self.team_id, agent_ids=(routing_key,))
+            self._p1_streams.update(created)
+            target_agent = self._p1_agents.get(routing_key)
+            target_is_worker = target_agent is not None and not bool(getattr(target_agent, "is_team_lead", True))
+            if target_is_worker or content.parent_task_id is not None:
+                from tests.live_protocol1_work_support import broker_scheduler_identity
+
+                is_timer = meta.requester_type == RequesterType.TIMER_REQUESTER
+                sched_id = (
+                    str(getattr(gw_ctx, "scheduled_job_id", None) or f"sched_{content.task_id}")
+                    if is_timer
+                    else None
+                )
+                raw_sender = str(getattr(header, "from_agent_id", None) or "requester_lead")
+                reply_id = reply_route or raw_sender
+                # SEC-2 requires issuer_agent == reply_to.id for agent-bound task.request copies;
+                # when a live test declares a synthetic reply queue, sign as that reply agent id.
+                sender_agent_id = (
+                    None
+                    if is_timer
+                    else (reply_id if reply_id in self._p1_reply_queues else raw_sender)
+                )
+                sender_identity = (
+                    broker_scheduler_identity(self.team_id)
+                    if is_timer
+                    else live_agent_identity(
+                        self.team_id, str(sender_agent_id), is_lead=True, agent_type="TeamArchitect"
+                    )
+                )
+                if reply_id in self._p1_reply_queues:
+                    await self._ensure_p1_agent_reply(reply_id, self._p1_reply_queues[reply_id])
+                await publish_live_protocol1_task_request(
+                    js=js,
+                    team_id=self.team_id,
+                    manager_id=routing_key,
+                    task_id=content.task_id,
+                    instructions=str(content.problem_statement or ""),
+                    delivery_ref=delivery_ref,
+                    conversation_id=meta.conversation_id,
+                    person_id=person_id,
+                    copy_to_team=True,
+                    target_kind="agent",
+                    parent_task_id=content.parent_task_id,
+                    root_task_id=content.parent_task_id or content.task_id,
+                    origin="schedule_run" if is_timer else "delegation",
+                    time_zone=str(meta.request_timezone or "America/Chicago"),
+                    reply_target="agent",
+                    reply_id=reply_id,
+                    sender_identity=sender_identity,
+                    sender_agent=sender_agent_id,
+                    schedule_id=sched_id,
+                )
+                return
+
+            await self._ensure_p1_edge_reply()
+            await publish_live_protocol1_task_request(
+                js=js,
+                team_id=self.team_id,
+                manager_id=routing_key,
+                task_id=content.task_id,
+                instructions=str(content.problem_statement or ""),
+                delivery_ref=delivery_ref,
+                conversation_id=meta.conversation_id,
+                person_id=person_id,
+                edge_id="web",
+                copy_to_team=True,
+                time_zone=str(meta.request_timezone or "America/Chicago"),
+                parallel_thread=bool(getattr(gw_ctx, "parallel_thread", False)),
+            )
+            return
+
+        if self._p1_enabled() and isinstance(content, TaskQuery) and content.query_type == MessageMetaType.RESPONSE:
+            from tests.live_protocol1_work_support import publish_live_protocol1_task_answer
+
+            js = self.adapter._js
+            assert js is not None
+            gw_ctx = getattr(envelope.msg_meta, "gateway_context", None)
+            person_id = str(getattr(gw_ctx, "canonical_user_id", None) or "usr_live_test_user")
+            parent_tid = str(content.parent_task_id or "")
+            root_tid = parent_tid
+            target_agent = self._p1_agents.get(routing_key)
+            if target_agent is not None and parent_tid:
+                info = target_agent.task_manager.get_task_info(parent_tid)
+                if info is not None:
+                    bound = getattr(
+                        getattr(getattr(info.meta, "gateway_context", None), "task_context", None),
+                        "bound_to",
+                        None,
+                    )
+                    if bound is not None and getattr(bound, "id", None):
+                        root_tid = str(bound.id)
+                    elif getattr(info, "root_task_id", None):
+                        root_tid = str(info.root_task_id)
+            await publish_live_protocol1_task_answer(
+                js=js,
+                team_id=self.team_id,
+                manager_id=routing_key,
+                task_id=parent_tid,
+                root_task_id=root_tid,
+                question_id=str(content.task_query_id or ""),
+                text=str(content.message or ""),
+                person_id=person_id,
+                selected_choice_ids=tuple(content.selected_choice_ids or ()),
+            )
+            return
+
+        if self._p1_enabled() and isinstance(content, Task) and content.task_type == MessageMetaType.RESPONSE:
+            from custom_agents.protocol1_work import build_task_result_body
+            from custom_transport.protocol1.durable_outbox import sign_durable_frame
+            from custom_transport.protocol1.live import utc_now
+            from tests.broker_access_support import TEST_INSTALLATION
+            from tests.live_protocol1_work_support import (
+                ensure_live_protocol1_streams,
+                live_agent_identity,
+            )
+
+            js = self.adapter._js
+            assert js is not None
+            await self._ensure_p1_team_services()
+            created = await ensure_live_protocol1_streams(js, self.team_id, agent_ids=(routing_key,))
+            self._p1_streams.update(created)
+            sender_id = str(getattr(envelope.msg_header, "from_agent_id", None) or "worker_sim")
+            sender_identity = live_agent_identity(
+                self.team_id, sender_id, is_lead=False, agent_type="WebResearchAgent"
+            )
+            body = build_task_result_body(
+                task=content,
+                delivery_ref=None,
+                conversation_id=getattr(envelope.msg_meta, "conversation_id", None),
+                custody_version=1,
+                require_delivery_ref=False,
+            )
+            now = utc_now()
+            signed = sign_durable_frame(
+                identity=sender_identity,
+                kind="task.result",
+                body=body,
+                audience={"installation": TEST_INSTALLATION, "team": self.team_id, "target": "agent", "id": routing_key},
+                team=self.team_id,
+                agent=sender_id,
+                issued_at=now,
+            )
+            await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
+            return
+
+        if self._p1_enabled() and isinstance(content, AfterActionReport):
+            from custom_agents.protocol1_delegation import build_lessons_report_body
+            from custom_transport.protocol1.durable_outbox import sign_durable_frame
+            from custom_transport.protocol1.live import utc_now
+            from tests.broker_access_support import TEST_INSTALLATION
+            from tests.live_protocol1_work_support import (
+                ensure_live_protocol1_streams,
+                live_agent_identity,
+            )
+
+            js = self.adapter._js
+            assert js is not None
+            await self._ensure_p1_team_services()
+            created = await ensure_live_protocol1_streams(js, self.team_id, agent_ids=(routing_key,))
+            self._p1_streams.update(created)
+            sender_id = str(getattr(envelope.msg_header, "from_agent_id", None) or "worker_aar")
+            sender_identity = live_agent_identity(
+                self.team_id, sender_id, is_lead=False, agent_type="WebResearchAgent"
+            )
+            # Ensure sender holds custody for source_task_id if not yet recorded in team_services_task_custody.
+            src_tid = str(content.source_task_id or content.parent_task_id or "")
+            if src_tid and self._p1_team_services is not None:
+                from custom_transport.protocol1.authority_tokens import root_task_token
+                from tests.broker_access_support import broker_gateway_identity, broker_person_ref
+                from tests.scheduled_run_support import seed_test_task_custody
+
+                repo = self._p1_team_services.custody_service._repository  # type: ignore[attr-defined]
+                if repo.get(self.team_id, src_tid) is None:
+                    gw_ctx = getattr(envelope.msg_meta, "gateway_context", None)
+                    person_id = str(getattr(gw_ctx, "canonical_user_id", None) or "")
+                    p_ref = broker_person_ref(person_id) if person_id else None
+                    resolved_root = str(content.parent_task_id or src_tid)
+                    auth_tok = None
+                    if p_ref is not None:
+                        auth_tok = root_task_token(
+                            broker_gateway_identity(self.team_id),
+                            team=self.team_id,
+                            root_task_id=resolved_root,
+                            request_id=f"req_{resolved_root}",
+                            person_ref=p_ref,
+                            issued=utc_now(),
+                        )
+                    seed_test_task_custody(
+                        repo,
+                        team_id=self.team_id,
+                        task_id=src_tid,
+                        holder_agent_id=sender_id,
+                        root_task_id=resolved_root,
+                        parent_task_id=content.parent_task_id,
+                        person_ref=p_ref,
+                        authority_token=auth_tok,
+                    )
+            body = build_lessons_report_body(content, task_id=src_tid or None)
+            now = utc_now()
+            raw_ts = getattr(envelope.msg_header, "timestamp", None)
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                with contextlib.suppress(ValueError):
+                    now = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            signed = sign_durable_frame(
+                identity=sender_identity,
+                kind="task.report",
+                body=body,
+                audience={"installation": TEST_INSTALLATION, "team": self.team_id, "target": "agent", "id": routing_key},
+                team=self.team_id,
+                agent=sender_id,
+                issued_at=now,
+            )
+            await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
+            return
+
+        raise AssertionError(
+            f"Unsupported non-protocol-1 envelope in LiveNatsChannel.publish: {type(content).__name__}"
         )
 
 
@@ -515,11 +1179,19 @@ async def _connect_nats(team_id: str) -> LiveNatsConnection:
 async def _start_agent(agent: UniversalAgent) -> asyncio.Task:
     task = asyncio.create_task(agent.connect())
     await asyncio.sleep(1.2)
+    channel = _ACTIVE_P1_CHANNELS.get(str(agent.team_id))
+    if channel is not None:
+        await channel.attach_agent(agent)
     return task
 
 
 async def _stop_agents(agent_tasks: list[tuple[UniversalAgent, asyncio.Task]]) -> None:
     for agent, _ in agent_tasks:
+        handle = getattr(agent, "_live_p1_handle", None)
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                await handle.stop()
+            agent._live_p1_handle = None  # type: ignore[attr-defined]
         with contextlib.suppress(Exception):
             await agent.exit_agent()
     for _, task in agent_tasks:
@@ -581,7 +1253,7 @@ def _archive_row(
 async def test_live_worker_manager_escalation_round_trips_through_team_architect(monkeypatch) -> (
     None
 ):
-    team_id = new_id("team_mgr_esc")
+    team_id = new_id("mgr_esc")
     manager_id = new_id("manager")
     worker_id = new_id("internal")
     worker_task_id = new_id("worker_schedule")
@@ -637,7 +1309,13 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
             ),
         )
 
+        from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+        from tests.broker_access_support import broker_people_store, broker_trust_store
+
         with (
+            use_process_verifier(
+                AuthorityTokenVerifier(broker_trust_store(), people=broker_people_store())
+            ),
             patch(
                 "custom_agents.strands_agent.Agent",
                 side_effect=[manager_llm, worker_llm],
@@ -671,13 +1349,13 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
                 {TEAM_ARCHITECT_AGENT_TYPE: manager_route}
             )
             manager_received_envelopes: list[MessageEnvelope] = []
-            original_manager_delivery = manager.on_nats_delivery
+            original_admit_replay = manager.deferred_inbox.admit_with_replay
 
-            async def recording_manager_delivery(delivery) -> None:
-                manager_received_envelopes.append(delivery.envelope)
-                await original_manager_delivery(delivery)
+            async def recording_admit_replay(envelope, *args, **kwargs):
+                manager_received_envelopes.append(envelope)
+                return await original_admit_replay(envelope, *args, **kwargs)
 
-            object.__setattr__(manager, "on_nats_delivery", recording_manager_delivery)
+            object.__setattr__(manager.deferred_inbox, "admit_with_replay", recording_admit_replay)
 
             agent_tasks: list[tuple[UniversalAgent, asyncio.Task]] = []
             connection = await _connect_nats(team_id)
@@ -768,7 +1446,7 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
                             selected_choice_ids=["approve_image_true"],
                         ),
                         msg_header=MessageHeader(from_agent_id="live-test-user", to_routing_path=manager.id, response_routing_key=user_queue.name),
-                        msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER, msg_correlation_id=question.msg_meta.msg_correlation_id, conversation_id=question.msg_meta.conversation_id),
+                        msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, msg_correlation_id=question.msg_meta.msg_correlation_id, conversation_id=question.msg_meta.conversation_id),
                     ),
                 )
                 final_envelope = await _wait_for_response(user_queue, timeout=30)
@@ -869,7 +1547,7 @@ def _register_manager_delegation(
     )
     parent_meta = MessageMeta(
         from_agent_name="live-test-user",
-        requester_type=RequesterType.USER_REQUESTER,
+        requester_type=RequesterType.AGENT_REQUESTER,
         is_response_requested=True,
         msg_correlation_id=f"corr_{parent_task_id}",
         conversation_id=f"conversation_{parent_task_id}",
@@ -917,6 +1595,14 @@ def _register_manager_delegation(
     manager.task_manager.update_main_task_state(
         parent_task_id, ProgressState.WAITING, now
     )
+    record_publication(
+        manager,
+        subtask_id=subtask_id,
+        parent_task_id=parent_task_id,
+        named_agent_type=specialist_type,
+        target_agent_name=None,
+        publish_sequence=None,
+    )
     outbound_subtask = manager._task_request_transport_copy(subtask)
     assert "plan_id" not in outbound_subtask.model_dump()
     assert outbound_subtask.execution_history == []
@@ -943,7 +1629,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
             return await publish(self, message, *args, **kwargs)
 
         monkeypatch.setattr(TeamComms, "send_message", publish_without_claim)
-    team_id = new_id("team_live_state")
+    team_id = new_id("st")
     parent_task_id = new_id("parent")
     research_task_id = new_id("research")
     code_task_id = new_id("code")
@@ -1177,7 +1863,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
 async def test_live_named_queue_task_survives_specialist_restart_gap_and_completes() -> (
     None
 ):
-    team_id = new_id("team_restart")
+    team_id = new_id("restart")
     direct_task_id = new_id("restart_task")
     manager_id = new_id("manager")
     web_id = new_id("web")
@@ -1274,7 +1960,7 @@ async def test_live_named_queue_task_survives_specialist_restart_gap_and_complet
                     msg_meta=MessageMeta(
                         from_agent_name="live-test-user",
                         to_named_agent_type="CodeWritingAgent",
-                        requester_type=RequesterType.USER_REQUESTER,
+                        requester_type=RequesterType.AGENT_REQUESTER,
                         is_response_requested=True,
                         msg_correlation_id=f"corr_{direct_task_id}",
                         conversation_id=f"conversation_{direct_task_id}",
@@ -1333,3 +2019,19 @@ async def test_live_named_queue_task_survives_specialist_restart_gap_and_complet
             finally:
                 await _stop_agents(agent_tasks)
                 await connection.close()
+
+
+def _launched_lead_lookup(team_id: str):
+    """What a launcher-started lead has for a by-name lookup: a message host whose read view has nobody by that name.
+
+    These tests' lead runs without a message host, and such a lead refuses a delegation by name
+    with its own reason before looking the worker up (``custom_agents.team_directory.
+    live_named_agent``; unit tests cover that). Here the subject is a worker that is not running.
+    """
+
+    from custom_transport.protocol1.team_agents import TeamAgents
+
+    view = TeamAgents(None, team_id)
+    view.ready.set()
+    return (patch("custom_agents.agent_requests.cannot_ask", return_value=None),
+            patch("custom_agents.agent_requests.team_view", return_value=view))

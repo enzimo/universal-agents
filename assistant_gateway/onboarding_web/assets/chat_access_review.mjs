@@ -24,9 +24,10 @@
  */
 
 import {
-  ACCESS_INBOX_API, ACCESS_REVIEW_MESSAGE_TYPE, activeFollowUpLinks, createFollowUpWatcher, decisionOutcome,
-  decisionPath, decisionRequestBody, followUpOutcomes, followUpSignature, followUpWatchTargets, hasPendingFollowUp,
-  isFollowUpSettling, renderDecidedCard, renderReviewCard, setCardMessage, storedDecisionOutcome,
+  ACCESS_INBOX_API, ACCESS_REVIEW_MESSAGE_TYPE, FOLLOW_UP_AFTER_REVIEW, FOLLOW_UP_PAGES_BELOW, activeFollowUpLinks,
+  createFollowUpWatcher, decisionOutcome, decisionPath, decisionRequestBody,
+  followUpCardParts, followUpOutcomes, followUpSignature, followUpWatchTargets, handOffFollowUpLinks,
+  hasPendingFollowUp, isFollowUpSettling, renderDecidedCard, renderReviewCard, setCardMessage, storedDecisionOutcome,
 } from "./access_inbox.mjs";
 
 export const REFRESH_WAITING_AFTER_MS = 15000;
@@ -71,14 +72,17 @@ function findReviewSlots(document, id) {
  * client). `beginAction(button, busyLabel, group)` is the shared busy-button
  * helper. `openInbox(requestId)` opens the Inbox at the request.
  * `onDecided(requestId)` runs after a saved decision.
+ * `onFollowUpPages(requestId, links, placement)` hands an approved proposal's
+ * credential forms to the conversation as broker cards and returns the links
+ * it took (``access_inbox.handOffFollowUpLinks``).
  */
 export function createChatAccessReviews({
-  get, post, beginAction, failureMessage, openInbox, onDecided,
+  get, post, beginAction, failureMessage, openInbox, onDecided, onFollowUpPages,
   browser = globalThis, formatTime, now = () => Date.now(),
 }) {
   const document = browser.document;
   const warn = (event, detail) => browser.console && browser.console.warn(event, detail);
-  // requestId -> { review, localOutcome, error, fetchedAt, pending, followUpStop, lastFollowUpSignature }
+  // requestId -> { review, localOutcome, error, fetchedAt, pending, followUpStop, lastFollowUpSignature, handedOffUrls }
   const entries = new Map();
   let generation = 0;
   let syncQueued = false;
@@ -100,7 +104,7 @@ export function createChatAccessReviews({
     if (!entries.has(id)) {
       entries.set(id, {
         review: null, localOutcome: null, error: "", fetchedAt: 0, pending: null,
-        followUpStop: false, lastFollowUpSignature: "",
+        followUpStop: false, lastFollowUpSignature: "", handedOffUrls: new Set(),
       });
     }
     return entries.get(id);
@@ -133,11 +137,19 @@ export function createChatAccessReviews({
         if (refreshFollowUp) {
           if (!nextReview) return;
           entry.review = nextReview;
-          if (followUpSignature(entry.review, now()) !== entry.lastFollowUpSignature) drawAll(id);
+          const handedOff = isDecided(entry) && handOffFollowUpLinks(
+            id, activeFollowUpLinks(entry.review, now()), onFollowUpPages, FOLLOW_UP_AFTER_REVIEW, entry.handedOffUrls,
+          );
+          if (handedOff || followUpSignature(entry.review, now()) !== entry.lastFollowUpSignature) drawAll(id);
           return;
         }
         entry.review = nextReview;
         entry.error = entry.review ? "" : READ_FAILED;
+        if (isDecided(entry) && entry.review) {
+          handOffFollowUpLinks(
+            id, activeFollowUpLinks(entry.review, now()), onFollowUpPages, FOLLOW_UP_AFTER_REVIEW, entry.handedOffUrls,
+          );
+        }
       }, error => {
         if (readGeneration !== generation) return;
         if (refreshFollowUp) {
@@ -165,11 +177,15 @@ export function createChatAccessReviews({
   function decidedCardProps(entry, id) {
     const outcome = entry.localOutcome || (entry.review && storedDecisionOutcome(entry.review, formatTime));
     if (!outcome) return null;
+    const { links, pages } = followUpCardParts(entry.review, entry.handedOffUrls, now(), {
+      note: FOLLOW_UP_PAGES_BELOW,
+    });
     return {
       id,
       title: summaryOf(entry, id),
       outcome,
-      links: activeFollowUpLinks(entry.review, now()),
+      links,
+      pages,
       outcomes: followUpOutcomes(entry.review),
       settling: isFollowUpSettling(entry.review),
       compact: true,
@@ -262,6 +278,9 @@ export function createChatAccessReviews({
         entry.fetchedAt = now();
         entry.followUpStop = false;
         entry.localOutcome = decisionOutcome(choice.choice, saved, kept);
+        handOffFollowUpLinks(
+          id, activeFollowUpLinks(saved, now()), onFollowUpPages, FOLLOW_UP_AFTER_REVIEW, entry.handedOffUrls,
+        );
         if (card.isConnected) card.replaceWith(cardFor(id));
         followUpWatcher.sync();
         if (typeof onDecided === "function") onDecided(id);
@@ -303,6 +322,13 @@ export function createChatAccessReviews({
     },
     /** Re-reads decided cards that still have open proposal follow-up links. */
     refreshFollowUps,
+    /** Whether this view is actively polling follow-up status for `id`. */
+    isWatchingFollowUp(id) {
+      const key = text(id);
+      const entry = entries.get(key);
+      return Boolean(entry && hasPendingFollowUps(entry) && followUpWatcher.isActive()
+        && findReviewSlots(document, key).length);
+    },
     /** Sign-out: forget every request and ignore replies to earlier reads. */
     clear() {
       generation += 1;

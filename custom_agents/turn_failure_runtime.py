@@ -10,12 +10,14 @@ turn; otherwise the task stays IN_PROGRESS with no turn running, and the
 queue never starts another task, silently.
 
 That happened on 2026-09-28: a turn resumed after a ``set_up_tools`` sign-in
-raised, the task kept the slot, and every later message was "added and queued"
-and never started until the person stopped the task by hand.
+(``task_steering_runtime.resume_interrupted_task_turn``) raised, the task kept
+the slot, and every later message was "added and queued" and never started
+until the person stopped the task by hand.
 
 - ``fail_task_after_turn_error`` is the one handling for a failed turn: log
   it, fail the task, close its conversation turn, and tell the requester. The
-  queue loop and the resume-with-directive paths all use it.
+  queue loop, the resumed-turn path and the resume-with-directive paths all
+  use it.
 - ``release_orphaned_execution_slot`` is the safety net for any path that
   still misses it. It runs where the next task is chosen, with the main lane
   freshly held, so no main-lane turn can be running in this process: an
@@ -44,6 +46,7 @@ from custom_agents.task_terminalization_runtime import (
     mark_requester_notified_best_effort,
     mark_turn_finalized_best_effort,
     run_fail_task,
+    valid_custody_token,
 )
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
@@ -68,14 +71,6 @@ MODEL_OUTPUT_LIMIT_MESSAGE = (
     "The model reached its output limit before completing this request. "
     "Please retry with a smaller request or split it into steps."
 )
-class UnexpectedStrandsInterruptError(RuntimeError):
-    """A model turn returned an unsupported Strands interrupt instead of a durable wait."""
-
-
-UNEXPECTED_STRANDS_INTERRUPT_MESSAGE = (
-    "This request stopped because of an internal fault while a tool was running. "
-    "Send it again if you still need it."
-)
 INTERNAL_FAULT_MESSAGE_WITH_TASK = (
     "This request stopped because of an internal fault ({error_type}, task {task_id}). "
     "Send it again if you still need it."
@@ -84,6 +79,8 @@ INTERNAL_FAULT_MESSAGE = (
     "This request stopped because of an internal fault ({error_type}). "
     "Send it again if you still need it."
 )
+class UnroutableTaskInterruptError(RuntimeError):
+    """Input cannot wake this task because there is no external requester route."""
 
 
 # A turn that raises one of these handed its task on (outbox recovery paused
@@ -134,8 +131,6 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         ),
     ):
         return str(error)
-    if isinstance(error, UnexpectedStrandsInterruptError):
-        return UNEXPECTED_STRANDS_INTERRUPT_MESSAGE
     if isinstance(error, MaxTokensReachedException):
         return f"Runtime error: {MODEL_OUTPUT_LIMIT_MESSAGE}"
     error_type = _reported_error_type(error)
@@ -174,8 +169,8 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
             "[%s] A refused action ended its task. event=turn_action_refused task_id=%s error_type=%s outcome=failed",
             agent.id, task_id, type(error).__name__,
         )
-    elif isinstance(error, UnexpectedStrandsInterruptError):
-        logger.error("event=unexpected_strands_interrupt task_id=%s outcome=failed message=%s", task_id, error)
+    elif isinstance(error, UnroutableTaskInterruptError):
+        logger.warning("event=task_input_unroutable task_id=%s outcome=failed message=%s", task_id, error)
     elif isinstance(error, ProviderTimeoutError):
         logger.warning(
             "[%s] event=model_provider_timeout task_id=%s outcome=failed message=%s",
@@ -218,6 +213,17 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     _log_turn_failure(agent, task_id, error)
     now_ts = datetime.now(timezone.utc).isoformat()
     runtime_error = task_runtime_error_message(error, task_id=task_id)
+    resolved_token = valid_custody_token(task_info)
+    if isinstance(error, ProviderLimitExhausted):
+        # Record the typed failure on the stored task before run_fail_task so the
+        # persisted snapshot, archive row, and any retried failure reply all carry it (F14).
+        def _record_provider_failure() -> None:
+            current = agent.task_manager.get_task_info(task_id)
+            if current is not None:
+                current.task = current.task.model_copy(update={"failure": error.failure})
+            task_info.task = task_info.task.model_copy(update={"failure": error.failure})
+
+        await agent.task_manager.operations_runtime.run(_record_provider_failure)
     with failure_reply_in_flight(agent, task_id):
         outcome = await run_fail_task(
             agent,
@@ -227,9 +233,9 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             post_write_event="turn_failure_post_write_error",
             custody_moved_event="turn_ended_after_custody_moved",
         )
-        if outcome.custody_lost:
-            # Recording the failure was the first save since another agent took the
-            # task over: that agent runs it and answers.
+        if outcome.custody_lost or not outcome.terminalized:
+            # Either another agent took the task over or it was already terminalized
+            # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
         await finalize_conversation_turn(
             conversation_store=agent._conversation_store,
@@ -253,10 +259,9 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             custody_moved_event="turn_ended_after_custody_moved",
         )
         failed_task = task_info.task
-        if isinstance(error, ProviderLimitExhausted):
-            # The typed reason travels with the failure, for the requester's trusted code.
-            failed_task = failed_task.model_copy(update={"failure": error.failure})
-        await agent._send_task_error_response(failed_task, task_info.header, task_info.meta, runtime_error)
+        await agent._send_task_error_response(
+            failed_task, task_info.header, task_info.meta, runtime_error, custody_token=resolved_token
+        )
         await mark_requester_notified_best_effort(
             agent,
             agent.task_manager,
@@ -383,7 +388,7 @@ __all__ = [
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
     "TaskWaitLimitReached",
-    "UnexpectedStrandsInterruptError",
+    "UnroutableTaskInterruptError",
     "fail_task_after_turn_error",
     "release_orphaned_execution_slot",
     "release_orphaned_parallel_tasks",

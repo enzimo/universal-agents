@@ -85,7 +85,6 @@ class World:
             settings=GatewayAccessInboxSettings(
                 team_id=TEAM,
                 instance_name="test",
-                response_route="gateway-route",
                 lead_agent_type=LEAD,
                 inbox_url=INBOX_URL,
                 instance_root=None,
@@ -94,7 +93,6 @@ class World:
                 authorization_enabled=True,
             ),
             memberships=MembershipRoles(Identity({"owner-1": "owner", "member-1": "member", "member-2": "member"})),
-            manager_client=SimpleNamespace(connected=False),
             session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
             proactive_session=lambda: None,
             emit_delivery_event=emit,
@@ -249,16 +247,14 @@ async def test_access_and_user_role_through_the_gateway_command_application(tmp_
     from assistant_gateway.application.interactive_commands import GatewayCommandRequest
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.store import GatewayStateStore
-    from tests.test_gateway_phase1 import _build_test_config, _CaptureGatewayManagerTransport
+    from tests.test_gateway_phase1 import _build_test_config
 
     config = _build_test_config(tmp_path)
     config.authorization.enabled = True
     config.authorization.cedar_binary_path = str(BINARY)
     config.authorization.starter_profile = "manual"
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    gateway = UserGateway(
-        config, output_sink=None, state_store=store, manager_transport=_CaptureGatewayManagerTransport()
-    )
+    gateway = UserGateway(config, output_sink=None, state_store=store)
     owner = config.user.canonical_user_id
     member = store.create_gateway_user(display_name="Mia Member", timezone="UTC")
     store.create_team_membership(canonical_user_id=member.canonical_user_id, team_id=config.gateway.team_id, role="member")

@@ -6,8 +6,9 @@ Transport envelopes and UI rendering have separate owners.
 
 from enum import StrEnum
 from typing import Annotated, Any, Dict, Literal, Optional, Self
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import ProgressState
@@ -27,12 +28,39 @@ class TaskSnapshotRecord(SnapshotRecord):
     # (``custom_agents.task_records.TaskInfo``); null for work for nobody.
     # Required so a restored task never re-derives it from ``meta``.
     owner_person_id: Optional[str]
+    # Protocol 1 team_services custody state (Step 7a). When protocol1_custody is True,
+    # host snapshot saves never write legacy runtime_task_custody rows for this task,
+    # and the task's first model turn waits while awaiting_custody is True until
+    # custody.confirmed arrives from team_services.
+    protocol1_custody: bool = False
+    protocol1_root_task_id: Optional[str] = None
+    protocol1_origin: Optional[str] = None
+    awaiting_custody: bool = False
+    awaiting_custody_since: Optional[str] = None
+    custody_token: Optional[int] = Field(default=None, ge=1)
+    custody_sequence: int = Field(default=0, ge=0)
+    custody_window: Optional[Dict[str, Any]] = None
+    # Former holder agent id when this task is an adopted gone-holder takeover awaiting custody.decide (C26).
+    takeover_from_agent_id: Optional[str] = None
+    # True when restart_executing_task_grace_seconds expired on recovery while awaiting custody confirmation (C28).
+    fail_stale_on_custody_confirmed: bool = False
+    # Exact attachments received with a top-level request before admit_request_files dropped
+    # unkept files, preserved only when files were dropped so handback redispatch re-sends
+    # the gateway-signed attachment list intact (C07).
+    received_request_attachments: Optional[list[UserTaskAttachment]] = None
 
     @model_validator(mode="after")
     def consistent_task_identity(self) -> Self:
         if self.task_id != self.task.task_id:
             raise ValueError("Snapshot task_id must match the embedded task identity")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_null_received_request_attachments(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("received_request_attachments") is None:
+            data.pop("received_request_attachments", None)
+        return data
 
 
 class RecoveryTaskLink(SnapshotRecord):
@@ -286,10 +314,16 @@ class TaskTerminalizationRecord(SnapshotRecord):
     timestamp: str = ""
     review_objective: bool = True
     objective_id: Optional[str] = None
+    # Exact completed_tasks.archive_id for this runtime lineage (e.g. "<owner>::<task_id>"),
+    # persisted before archive insertion so re-runs and takeovers skip duplicate inserts
+    # without suppressing another agent's own copy of a delegated task.
+    archive_id: Optional[str] = None
     completed_effects: list[TerminalEffect] = Field(default_factory=list)
     failed_attempts: NonnegativeCount = 0
     first_failed_at: Optional[str] = None
     last_spaced_attempt_at: Optional[str] = None
+    awaiting_custody_attempts: NonnegativeCount = 0
+    last_awaiting_custody_attempt_at: Optional[str] = None
     turn_finalized: bool = False
     requester_notified: bool = False
     last_error: Optional[str] = None

@@ -15,7 +15,11 @@ from custom_messages.enums import (
     ProgressState,
 )
 from custom_tools.providers.objective_work import _build_objective_work_schedule
-from tests.broker_access_support import forget_task_context_keys, use_scheduler_key
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    use_broker_authority_verifier,
+    use_scheduler_key,
+)
 from test_objective_work_sessions import _manager, _objective
 from test_turn_action_outbox import _make_agent
 
@@ -23,6 +27,7 @@ from test_turn_action_outbox import _make_agent
 @pytest.fixture(autouse=True)
 def _signed_task_contexts(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     use_scheduler_key(monkeypatch)
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
@@ -234,3 +239,69 @@ def test_a4_get_checkpoint_reads_by_primary_key_and_enforces_owner_scope(_object
             plan_rows = conn.execute(f"EXPLAIN {executed_sql}", executed_params).fetchall()
             plan_text = " ".join(str(row[0]) for row in plan_rows)
             assert "objective_work_checkpoints_pkey" in plan_text
+
+
+@pytest.mark.asyncio
+async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_objective_checkpoint(
+    tmp_path,
+) -> None:
+    """A4: completion finds the session's checkpoint past 500 newer rows and rejects mismatched objectives."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.objective_work_completion import (
+        ObjectiveWorkCompletionError,
+        prepare_objective_work_completion,
+    )
+
+    agent, info, session, checkpoint = _checkpointed_timer(tmp_path)
+    manager = agent.task_manager
+    repo = manager.objective_work_repository
+
+    # Save 505 newer checkpoints for the same objective so list_checkpoints(..., limit=500) omits `checkpoint`.
+    base_ts = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    for idx in range(505):
+        newer = checkpoint.model_copy(
+            update={
+                "checkpoint_id": f"ckpt-newer-{idx:04d}",
+                "session_id": f"sess-newer-{idx:04d}",
+                "created_at": (base_ts + timedelta(seconds=idx)).isoformat(),
+            }
+        )
+        repo.save_checkpoint(newer)
+
+    newest_500 = repo.list_checkpoints(
+        session.objective_id,
+        owner_agent_id=session.owner_agent_id,
+        limit=500,
+    )
+    assert len(newest_500) == 500
+    assert all(item.checkpoint_id != checkpoint.checkpoint_id for item in newest_500)
+    assert repo.get_checkpoint(checkpoint.checkpoint_id, owner_agent_id=session.owner_agent_id) == checkpoint
+
+    # Cross-objective checkpoint with matching session_id must still be rejected as checkpoint_mismatch.
+    other_obj_cp = checkpoint.model_copy(
+        update={
+            "checkpoint_id": "ckpt-wrong-objective",
+            "objective_id": "another-objective",
+        }
+    )
+    repo.save_checkpoint(other_obj_cp)
+    mismatched_session = session.model_copy(update={"checkpoint_id": "ckpt-wrong-objective"})
+    with pytest.raises(ObjectiveWorkCompletionError) as exc_info:
+        prepare_objective_work_completion(agent, info.task, info.meta, mismatched_session)
+    assert exc_info.value.reason == "checkpoint_mismatch"
+
+    # Real completion runs cleanly past 500 checkpoints.
+    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent._conversation_store = None
+    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
+    assert await task_message_runtime._check_and_process_next_task(agent)
+
+    saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
+    assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
+    assert (
+        agent._schedule_store.get_scheduled_message("objective-timer").schedule_memory.ledger.total_runs
+        == 1
+    )

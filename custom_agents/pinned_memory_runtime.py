@@ -12,30 +12,41 @@ only safe target. People's own commands name a fact by the number they see.
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
 import shlex
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import dateparser
 from default_values import AGENT_DEFAULTS
 
-from custom_agents.memory_plugins.config import bank_agent_write_tools_enabled, normalize_memory_config
+from custom_agents.memory_plugins.config import (
+    bank_agent_write_tools_enabled,
+    fact_summary_max_chars,
+    normalize_memory_config,
+)
 from custom_agents.pinned_memory_metadata import public_pinned_memory_metadata
 from custom_messages.contracts.control_v1 import (
+    PINNED_MEMORY_CLEAR_EXPIRY,
     PINNED_MEMORY_SORT_NEWEST,
-    PinnedMemoryCommandResultPayload,
     PinnedMemoryFactPayload,
 )
+from storage.change_ledger import ChangeWriter
+from storage.operation_outcomes import CommandOutcome
+from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (
     COREMEM_BANK,
     USERMEM_BANK,
     PinnedMemoryFactRow,
+    PinnedMemoryInputError,
+    PinnedMemoryNotFoundError,
     PinnedMemoryRepository,
+    fact_text_sha256,
     pinned_memory_record_digest,
     pinned_memory_record_digest_values,
 )
@@ -43,11 +54,13 @@ from time_presentation import format_user_timestamp
 
 
 PINNED_MEMORY_BANKS = {COREMEM_BANK, USERMEM_BANK}
+# The team's bank, for gateway code that must not import the store (assistant_gateway.pinned_memory_commands).
+PINNED_MEMORY_TEAM_BANK = COREMEM_BANK
 # The command origin of agents' memory tools: they need agent write access to
 # the bank, and their replace and delete must name the fact version they read.
 AGENT_TOOL_COMMAND_ORIGIN = "agent_tool"
 # The changes that must name a version when an agent tool sends them.
-_VERSIONED_ACTIONS = ("replace", "delete")
+_VERSIONED_ACTIONS = ("replace", "delete", "summarize")
 SORT_ALIASES = {
     PINNED_MEMORY_SORT_NEWEST: PINNED_MEMORY_SORT_NEWEST,
     "id": "memory_id",
@@ -87,6 +100,10 @@ class PinnedMemorySource:
 @dataclass(frozen=True)
 class PinnedMemoryRequestContext:
     team_id: Optional[str]
+    # Who changes facts, from verified identity only, for the change ledger:
+    # agent tools from the task (custom_agents.change_writers), people's
+    # commands from the person the gateway signed for, trusted code as system.
+    writer: ChangeWriter
     canonical_user_id: Optional[str] = None
     request_timezone: Optional[str] = None
     source: PinnedMemorySource = PinnedMemorySource()
@@ -110,6 +127,9 @@ class PinnedMemoryCommand:
     range_end: int = 50
     source_key: Optional[str] = None
     expected_record_digest: Optional[str] = None
+    summary_text: Optional[str] = None
+    allowed_summary_fact_text_hashes: Optional[tuple[str, ...]] = None
+    summary_review_job_id: Optional[str] = None
 
 
 class PinnedMemoryService:
@@ -145,57 +165,97 @@ class PinnedMemoryService:
             timezone_name=context.request_timezone,
         )
 
-    def execute(self, command: PinnedMemoryCommand, *, context: PinnedMemoryRequestContext) -> dict[str, Any]:
+    @staticmethod
+    def _require_memory_id(bank: str, action: str, memory_id: Optional[int]) -> int:
+        if memory_id is None:
+            raise PinnedMemoryInputError(f"{bank} {action} requires a memory id.")
+        return memory_id
+
+    def _execute_list(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, _outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.list(bank=bank, context=context, sort=command.sort, range_start=command.range_start, range_end=command.range_end)
+
+    def _execute_show(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, _outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.show(bank=bank, context=context, memory_id=self._require_memory_id(bank, "show", command.memory_id))
+
+    def _execute_create(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        if not command.fact_text:
+            raise PinnedMemoryInputError(f"{bank} create requires fact_text.")
+        return self.create(
+            bank=bank,
+            context=context,
+            fact_text=command.fact_text,
+            tags=command.tags,
+            metadata=command.metadata,
+            valid_from_utc=command.valid_from_utc,
+            invalid_after_utc=command.invalid_after_utc,
+            timezone_name=command.timezone_name,
+            source_key=command.source_key,
+            command_outcome=outcome,
+        )
+
+    def _execute_replace(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.replace(
+            bank=bank,
+            context=context,
+            memory_id=self._require_memory_id(bank, "replace", command.memory_id),
+            fact_text=command.fact_text,
+            tags=command.tags,
+            metadata=command.metadata,
+            valid_from_utc=command.valid_from_utc,
+            invalid_after_utc=command.invalid_after_utc,
+            timezone_name=command.timezone_name,
+            expected_record_digest=command.expected_record_digest,
+            command_outcome=outcome,
+        )
+
+    def _execute_delete(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.delete(
+            bank=bank,
+            context=context,
+            memory_id=self._require_memory_id(bank, "delete", command.memory_id),
+            expected_record_digest=command.expected_record_digest,
+            command_outcome=outcome,
+        )
+
+    def _execute_undo(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        if not command.event_id:
+            raise PinnedMemoryInputError(f"{bank} undo requires a memory event id.")
+        return self.undo(bank=bank, context=context, event_id=command.event_id, command_outcome=outcome)
+
+    def _execute_summarize(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, _outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.summarize(
+            bank=bank,
+            context=context,
+            memory_id=self._require_memory_id(bank, "summarize", command.memory_id),
+            summary_text=command.summary_text,
+            expected_record_digest=command.expected_record_digest,
+            allowed_fact_text_hashes=command.allowed_summary_fact_text_hashes or (),
+            review_job_id=command.summary_review_job_id,
+        )
+
+    def execute(
+        self,
+        command: PinnedMemoryCommand,
+        *,
+        context: PinnedMemoryRequestContext,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> dict[str, Any]:
+        """Run one parsed command; ``command_outcome`` stores a change's reply with it (team services)."""
+
         bank = _normalize_bank(command.bank)
-        if command.action == "list":
-            return self.list(bank=bank, context=context, sort=command.sort, range_start=command.range_start, range_end=command.range_end)
-        if command.action == "show":
-            if command.memory_id is None:
-                raise ValueError(f"{bank} show requires a memory id.")
-            return self.show(bank=bank, context=context, memory_id=command.memory_id)
-        if command.action == "create":
-            if not command.fact_text:
-                raise ValueError(f"{bank} create requires fact_text.")
-            return self.create(
-                bank=bank,
-                context=context,
-                fact_text=command.fact_text,
-                tags=command.tags,
-                metadata=command.metadata,
-                valid_from_utc=command.valid_from_utc,
-                invalid_after_utc=command.invalid_after_utc,
-                timezone_name=command.timezone_name,
-                source_key=command.source_key,
-            )
-        if command.action == "replace":
-            if command.memory_id is None:
-                raise ValueError(f"{bank} replace requires a memory id.")
-            return self.replace(
-                bank=bank,
-                context=context,
-                memory_id=command.memory_id,
-                fact_text=command.fact_text,
-                tags=command.tags,
-                metadata=command.metadata,
-                valid_from_utc=command.valid_from_utc,
-                invalid_after_utc=command.invalid_after_utc,
-                timezone_name=command.timezone_name,
-                expected_record_digest=command.expected_record_digest,
-            )
-        if command.action == "delete":
-            if command.memory_id is None:
-                raise ValueError(f"{bank} delete requires a memory id.")
-            return self.delete(
-                bank=bank,
-                context=context,
-                memory_id=command.memory_id,
-                expected_record_digest=command.expected_record_digest,
-            )
-        if command.action == "undo":
-            if not command.event_id:
-                raise ValueError(f"{bank} undo requires a memory event id.")
-            return self.undo(bank=bank, context=context, event_id=command.event_id)
-        raise ValueError(f"Unsupported {bank} action: {command.action}")
+        handlers = {
+            "list": self._execute_list,
+            "show": self._execute_show,
+            "create": self._execute_create,
+            "replace": self._execute_replace,
+            "delete": self._execute_delete,
+            "undo": self._execute_undo,
+            "summarize": self._execute_summarize,
+        }
+        handler = handlers.get(command.action)
+        if handler is None:
+            raise PinnedMemoryInputError(f"Unsupported {bank} action: {command.action}")
+        return handler(bank, command, context, command_outcome)
 
     def list(
         self,
@@ -236,7 +296,121 @@ class PinnedMemoryService:
                     "memory_id": int(memory_id),
                     "fact": public_pinned_memory_fact(row),
                 }
-        raise ValueError(f"{bank} #{memory_id} was not found.")
+        raise PinnedMemoryNotFoundError(f"{bank} #{memory_id} was not found.")
+
+    def read_facts(
+        self,
+        *,
+        bank: str,
+        context: PinnedMemoryRequestContext,
+        memory_ids: Iterable[int],
+    ) -> dict[str, Any]:
+        """Read full facts and current summaries for the requested ``memory_ids``, reporting unknown ids per id."""
+        normalized_bank = _normalize_bank(bank)
+        scope = self._resolve_scope(normalized_bank, context)
+        rows = self._list_rows(bank=normalized_bank, scope=scope, sort="memory_id")
+        by_id = {row.memory_id: row for row in rows}
+        facts: list[dict[str, Any]] = []
+        not_found: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for raw_id in memory_ids:
+            memory_id = int(raw_id)
+            if memory_id in seen:
+                continue
+            seen.add(memory_id)
+            row = by_id.get(memory_id)
+            if row is None:
+                not_found.append(
+                    {
+                        "memory_id": memory_id,
+                        "error_code": "not_found",
+                        "message": f"{normalized_bank} #{memory_id} was not found.",
+                    }
+                )
+                continue
+            fact = public_pinned_memory_fact(row)
+            fact["summary_text"] = row.current_summary_text
+            facts.append(fact)
+        return {
+            "ok": True,
+            "bank": normalized_bank,
+            "scope": scope,
+            "facts": facts,
+            "not_found": not_found,
+        }
+
+    def summarize(
+        self,
+        *,
+        bank: str,
+        context: PinnedMemoryRequestContext,
+        memory_id: int,
+        summary_text: Optional[str],
+        expected_record_digest: Optional[str],
+        allowed_fact_text_hashes: Collection[str],
+        review_job_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Store a concise summary bound to the fact version read, without altering fact text, digest, or ledger.
+
+        Callers must supply non-empty ``allowed_fact_text_hashes`` derived from
+        an active, in-scope ``fact_summary`` review job so summary writes cannot
+        bypass review-job scoping at the service boundary.
+        """
+        normalized_bank = _normalize_bank(bank)
+        self._ensure_write_allowed(bank=normalized_bank, action="summarize")
+        scope = self._resolve_scope(normalized_bank, context)
+        expected_version = str(expected_record_digest or "").strip()
+        if not expected_version:
+            raise PinnedMemoryInputError(
+                f"{normalized_bank} summarize needs the record_digest of the fact as you read it; list {normalized_bank} to get it."
+            )
+        normalized_allowed = tuple(
+            item for item in (str(raw or "").strip() for raw in (allowed_fact_text_hashes or ())) if item
+        )
+        if not normalized_allowed:
+            raise PinnedMemoryInputError(
+                f"{normalized_bank} summarize requires allowed_fact_text_hashes from an active fact_summary review job."
+            )
+        audit_context = {
+            "team_id": str(context.team_id or ""),
+            "agent_id": str(context.actor.id or ""),
+            "verified_person_id": str(context.canonical_user_id or ""),
+            "task_id": str(context.source.task_id or ""),
+            "review_job_id": str(review_job_id or ""),
+        }
+        max_chars = fact_summary_max_chars(self.config)
+        if normalized_bank == COREMEM_BANK:
+            row = self.repository.summarize_coremem(
+                team_id=scope["team_id"],
+                memory_id=int(memory_id),
+                summary_text=str(summary_text or ""),
+                expected_record_digest=expected_version,
+                max_summary_chars=max_chars,
+                allowed_fact_text_hashes=normalized_allowed,
+                audit_context=audit_context,
+            )
+        else:
+            row = self.repository.summarize_usermem(
+                canonical_user_id=scope["canonical_user_id"],
+                memory_id=int(memory_id),
+                summary_text=str(summary_text or ""),
+                expected_record_digest=expected_version,
+                max_summary_chars=max_chars,
+                allowed_fact_text_hashes=normalized_allowed,
+                audit_context=audit_context,
+            )
+        if row is None:
+            raise PinnedMemoryNotFoundError(f"{normalized_bank} #{memory_id} was not found.")
+        return {
+            "ok": True,
+            "bank": normalized_bank,
+            "action": "summarize",
+            "scope": scope,
+            "memory_id": row.memory_id,
+            "summary_text": row.current_summary_text,
+            "record_digest": pinned_memory_record_digest(row),
+            "message": f"{_bank_label(normalized_bank)} summary saved: {normalized_bank} #{row.memory_id}",
+        }
 
     def create(
         self,
@@ -250,6 +424,7 @@ class PinnedMemoryService:
         invalid_after_utc: Optional[str] = None,
         timezone_name: Optional[str] = None,
         source_key: Optional[str] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="create")
         scope = self._resolve_scope(bank, context)
@@ -269,7 +444,9 @@ class PinnedMemoryService:
                 metadata=self._normalize_metadata(bank, metadata),
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 source_key=source_key,
+                command_outcome=command_outcome,
             )
         else:
             write = self.repository.create_usermem(
@@ -282,7 +459,9 @@ class PinnedMemoryService:
                 metadata=self._normalize_metadata(bank, metadata),
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 source_key=source_key,
+                command_outcome=command_outcome,
             )
         return self._result_with_fact(bank=bank, action="create", scope=scope, row=write.fact, event_id=write.event_id)
 
@@ -299,6 +478,7 @@ class PinnedMemoryService:
         invalid_after_utc: Optional[str] = None,
         timezone_name: Optional[str] = None,
         expected_record_digest: Optional[str] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="replace")
         scope = self._resolve_scope(bank, context)
@@ -321,7 +501,9 @@ class PinnedMemoryService:
                 metadata=self._normalize_metadata(bank, metadata) if metadata is not None else None,
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                command_outcome=command_outcome,
             )
         else:
             write = self.repository.replace_usermem(
@@ -335,10 +517,12 @@ class PinnedMemoryService:
                 metadata=self._normalize_metadata(bank, metadata) if metadata is not None else None,
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                command_outcome=command_outcome,
             )
         if write is None:
-            raise ValueError(f"{bank} #{memory_id} was not found.")
+            raise PinnedMemoryNotFoundError(f"{bank} #{memory_id} was not found.")
         return self._result_with_fact(bank=bank, action="replace", scope=scope, row=write.fact, event_id=write.event_id)
 
     def delete(
@@ -348,6 +532,7 @@ class PinnedMemoryService:
         context: PinnedMemoryRequestContext,
         memory_id: int,
         expected_record_digest: Optional[str] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="delete")
         scope = self._resolve_scope(bank, context)
@@ -358,7 +543,9 @@ class PinnedMemoryService:
                 memory_id=memory_id,
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                command_outcome=command_outcome,
             )
         else:
             write = self.repository.delete_usermem(
@@ -366,10 +553,12 @@ class PinnedMemoryService:
                 memory_id=memory_id,
                 source=context.source.payload(),
                 actor=context.actor.payload(),
+                writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                command_outcome=command_outcome,
             )
         if write is None:
-            raise ValueError(f"{bank} #{memory_id} was not found.")
+            raise PinnedMemoryNotFoundError(f"{bank} #{memory_id} was not found.")
         return {
             "ok": True,
             "bank": bank,
@@ -381,22 +570,31 @@ class PinnedMemoryService:
             "message": f"{_bank_label(bank)} deleted: {bank} #{memory_id}",
         }
 
-    def undo(self, *, bank: str, context: PinnedMemoryRequestContext, event_id: str) -> dict[str, Any]:
+    def undo(
+        self,
+        *,
+        bank: str,
+        context: PinnedMemoryRequestContext,
+        event_id: str,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="undo")
         scope = self._resolve_scope(bank, context)
         event = self.repository.get_event(event_id)
         if event is None:
-            raise ValueError(f"{bank} event {event_id!r} was not found.")
+            raise PinnedMemoryNotFoundError(f"{bank} event {event_id!r} was not found.")
         if event.bank != bank:
-            raise ValueError(f"Event {event_id!r} belongs to {event.bank}, not {bank}.")
+            raise PinnedMemoryInputError(f"Event {event_id!r} belongs to {event.bank}, not {bank}.")
         if bank == COREMEM_BANK and event.team_id != scope["team_id"]:
-            raise ValueError(f"Event {event_id!r} does not belong to this team.")
+            raise PinnedMemoryInputError(f"Event {event_id!r} does not belong to this team.")
         if bank == USERMEM_BANK and event.canonical_user_id != scope["canonical_user_id"]:
-            raise ValueError(f"Event {event_id!r} does not belong to this user.")
+            raise PinnedMemoryInputError(f"Event {event_id!r} does not belong to this user.")
         result = self.repository.undo_memory_event(
             event_id,
             source=context.source.payload(),
             actor=context.actor.payload(),
+            writer=_memory_writer(context),
+            command_outcome=command_outcome,
         )
         fact_payload = result.get("fact")
         fact = public_pinned_memory_fact_from_dict(fact_payload) if isinstance(fact_payload, dict) else None
@@ -427,7 +625,7 @@ class PinnedMemoryService:
             return
         if bank_agent_write_tools_enabled(self.config, bank):
             return
-        raise ValueError(
+        raise PinnedMemoryInputError(
             f"{bank} {action} is disabled for agent tools by "
             f"agent.memory.{bank}.agent_write_tools_enabled=false. Use the /{bank} command instead."
         )
@@ -463,11 +661,11 @@ class PinnedMemoryService:
         if bank == COREMEM_BANK:
             team_id = str(context.team_id or "").strip()
             if not team_id:
-                raise ValueError("coremem requires a team_id.")
+                raise PinnedMemoryInputError("coremem requires a team_id.")
             return {"team_id": team_id}
         canonical_user_id = str(context.canonical_user_id or "").strip()
         if not canonical_user_id:
-            raise ValueError("usermem requires a registered canonical user id. Use /user first.")
+            raise PinnedMemoryInputError("usermem requires a registered canonical user id. Use /user first.")
         return {"canonical_user_id": canonical_user_id}
 
     def _list_rows(self, *, bank: str, scope: dict[str, str], sort: str) -> list[PinnedMemoryFactRow]:
@@ -485,11 +683,17 @@ class PinnedMemoryService:
 
         version = str(digest or "").strip() or None
         if version is None and self.command_origin == AGENT_TOOL_COMMAND_ORIGIN and action in _VERSIONED_ACTIONS:
-            raise ValueError(
+            raise PinnedMemoryInputError(
                 f"{bank} {action} needs the record_digest of the fact as you read it; list {bank} to get it."
             )
         return version
 
+
+
+def _memory_writer(context: PinnedMemoryRequestContext) -> MemoryWriter:
+    """The change ledger writer of a memory change: the context's verified writer, in its team's ledger."""
+
+    return MemoryWriter(team_id=str(context.team_id or ""), writer=context.writer)
 
 _CAPACITY_SETTING = {COREMEM_BANK: "max_facts_per_team", USERMEM_BANK: "max_facts_per_user"}
 
@@ -568,7 +772,7 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
                 ),
                 timezone_name=str(options.get("tz") or options.get("timezone") or "").strip() or None,
             )
-        raise ValueError(f"Unknown {bank} id-first action {id_first_action!r}. Use show, replace, or delete.")
+        raise PinnedMemoryInputError(f"Unknown {bank} id-first action {id_first_action!r}. Use show, replace, or delete.")
     action = {
         "add": "create",
         "create": "create",
@@ -587,7 +791,7 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
         "undo": "undo",
     }.get(raw_action)
     if action is None:
-        raise ValueError(f"Unknown {bank} action {raw_action!r}. Use list, add, replace, or delete.")
+        raise PinnedMemoryInputError(f"Unknown {bank} action {raw_action!r}. Use list, add, replace, or delete.")
     args = parts[1:]
     options = _parse_options(args)
     if action == "list":
@@ -601,21 +805,21 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
         )
     if action == "show":
         if not args or not str(args[0]).isdigit():
-            raise ValueError(f"Usage: /{bank} show <id>")
+            raise PinnedMemoryInputError(f"Usage: /{bank} show <id>")
         return PinnedMemoryCommand(bank=bank, action=action, memory_id=int(args[0]))
     if action == "delete":
         if not args or not str(args[0]).isdigit():
-            raise ValueError(f"Usage: /{bank} delete <id>")
+            raise PinnedMemoryInputError(f"Usage: /{bank} delete <id>")
         return PinnedMemoryCommand(bank=bank, action=action, memory_id=int(args[0]))
     if action == "undo":
         if not args:
-            raise ValueError(f"Usage: /{bank} undo <event_id>")
+            raise PinnedMemoryInputError(f"Usage: /{bank} undo <event_id>")
         return PinnedMemoryCommand(bank=bank, action=action, event_id=str(args[0]).strip())
     memory_id: Optional[int] = None
     fact_args = args
     if action == "replace":
         if not args or not str(args[0]).isdigit():
-            raise ValueError(f"Usage: /{bank} replace <id> \"fact\" [tags=a,b] [until=...]")
+            raise PinnedMemoryInputError(f"Usage: /{bank} replace <id> \"fact\" [tags=a,b] [until=...]")
         memory_id = int(args[0])
         fact_args = args[1:]
     fact_text = _collect_fact_text(fact_args)
@@ -647,7 +851,7 @@ def parse_memory_timestamp(raw_value: Optional[str], *, timezone_name: Optional[
     text = str(raw_value or "").strip()
     if not text:
         return None
-    if text.lower() == "never":
+    if text.lower() == PINNED_MEMORY_CLEAR_EXPIRY:
         return None
     tz_name = _resolve_timezone(timezone_name)
     tz = ZoneInfo(tz_name)
@@ -674,7 +878,7 @@ def parse_memory_timestamp(raw_value: Optional[str], *, timezone_name: Optional[
         },
     )
     if parsed is None:
-        raise ValueError(f"Could not parse timestamp {raw_value!r}. Include an ISO timestamp or tz=America/Chicago.")
+        raise PinnedMemoryInputError(f"Could not parse timestamp {raw_value!r}. Include an ISO timestamp or tz=America/Chicago.")
     return parsed.astimezone(timezone.utc).isoformat()
 
 
@@ -693,11 +897,11 @@ def normalize_tags(value: Optional[Any], *, max_tags: int = 20, max_tag_chars: i
         if not tag or tag in seen:
             continue
         if len(tag) > max_tag_chars:
-            raise ValueError(f"tag {tag!r} exceeds max length {max_tag_chars}.")
+            raise PinnedMemoryInputError(f"tag {tag!r} exceeds max length {max_tag_chars}.")
         tags.append(tag)
         seen.add(tag)
     if len(tags) > max_tags:
-        raise ValueError(f"too many tags: maximum is {max_tags}.")
+        raise PinnedMemoryInputError(f"too many tags: maximum is {max_tags}.")
     return sorted(tags)
 
 
@@ -705,10 +909,10 @@ def normalize_metadata(value: Optional[dict[str, Any]], *, max_chars: Optional[i
     if value is None:
         return {}
     if not isinstance(value, dict):
-        raise ValueError("metadata must be a JSON object.")
+        raise PinnedMemoryInputError("metadata must be a JSON object.")
     normalized = dict(value)
     if max_chars is not None and len(json.dumps(normalized, sort_keys=True)) > int(max_chars):
-        raise ValueError(f"metadata JSON exceeds max length {max_chars}.")
+        raise PinnedMemoryInputError(f"metadata JSON exceeds max length {max_chars}.")
     return normalized
 
 
@@ -719,7 +923,7 @@ def parse_json_option(value: Any) -> Optional[dict[str, Any]]:
         return value
     parsed = json.loads(str(value))
     if not isinstance(parsed, dict):
-        raise ValueError("meta must be a JSON object.")
+        raise PinnedMemoryInputError("meta must be a JSON object.")
     return parsed
 
 
@@ -733,8 +937,8 @@ def public_pinned_memory_fact(row: PinnedMemoryFactRow) -> dict[str, Any]:
     ``onboarding:user_context:v1``; ``manager_bootstrap_runtime`` finds its
     earlier imports by it), timestamps and the revision digest. Where the fact came from (source chat, session,
     conversation, task, creator) and its internal UUID stay in storage: a Signal
-    chat id is a phone number. Manager-control replies narrow it further
-    (``pinned_memory_reply``).
+    chat id is a phone number. The team services' ``memory.*`` replies narrow it
+    further (``team_services.memory``): no metadata and no import key.
     """
 
     return _public_fact(
@@ -743,6 +947,7 @@ def public_pinned_memory_fact(row: PinnedMemoryFactRow) -> dict[str, Any]:
         canonical_user_id=row.canonical_user_id,
         memory_id=row.memory_id,
         fact_text=row.fact_text,
+        summary_text=row.current_summary_text,
         valid_from_utc=row.valid_from_utc,
         invalid_after_utc=row.invalid_after_utc,
         tags=row.tags,
@@ -761,42 +966,14 @@ def _public_fact(*, metadata: dict[str, Any], source_key: Optional[str], **field
     return view
 
 
-def pinned_memory_reply(result: dict[str, Any]) -> PinnedMemoryCommandResultPayload:
-    """The manager-control reply for a service result, built from named fields.
-
-    The Settings memory controls show facts without metadata
-    (``PinnedMemoryFactPayload``), so each fact is narrowed to the reply
-    model's declared fields here rather than by Pydantic dropping the rest.
-    """
-
-    def reply_fact(fact: Any) -> PinnedMemoryFactPayload | None:
-        if not isinstance(fact, dict):
-            return None
-        return PinnedMemoryFactPayload(**{name: fact[name] for name in REPLY_FACT_FIELDS if name in fact})
-
-    return PinnedMemoryCommandResultPayload(
-        ok=bool(result.get("ok")),
-        bank=result["bank"],
-        action=result["action"],
-        scope=result.get("scope") or {},
-        memory_id=result.get("memory_id"),
-        event_id=result.get("event_id"),
-        fact_preview=result.get("fact_preview"),
-        fact=reply_fact(result.get("fact")),
-        facts=[fact for fact in (reply_fact(item) for item in result.get("facts") or []) if fact is not None],
-        range=list(result.get("range") or []),
-        sort=result.get("sort"),
-        total=result.get("total"),
-        returned=result.get("returned"),
-        deleted=bool(result.get("deleted")),
-        undone_event_id=result.get("undone_event_id"),
-        undone_event_type=result.get("undone_event_type"),
-        message=result.get("message"),
-    )
-
-
-# The fields a manager-control reply shows for each fact.
-REPLY_FACT_FIELDS = tuple(PinnedMemoryFactPayload.model_fields)
+def _current_summary_from_dict(row: dict[str, Any]) -> Optional[str]:
+    summary_text = row.get("summary_text")
+    source_sha = row.get("summary_source_sha256")
+    if not summary_text or not source_sha:
+        return None
+    if hmac.compare_digest(str(source_sha), fact_text_sha256(str(row.get("fact_text") or ""))):
+        return str(summary_text)
+    return None
 
 
 def public_pinned_memory_fact_from_dict(row: dict[str, Any]) -> dict[str, Any]:
@@ -808,6 +985,7 @@ def public_pinned_memory_fact_from_dict(row: dict[str, Any]) -> dict[str, Any]:
         canonical_user_id=row.get("canonical_user_id") or "",
         memory_id=row["memory_id"],
         fact_text=row["fact_text"],
+        summary_text=_current_summary_from_dict(row),
         valid_from_utc=row["valid_from_utc"],
         invalid_after_utc=row.get("invalid_after_utc"),
         tags=list(json.loads(str(row.get("tags_json") or "[]"))),
@@ -879,6 +1057,8 @@ def _render_fact_line(
             "valid_from="
             f"{format_user_timestamp(fact.get('valid_from_utc'), timezone_name=timezone_name)}"
         )
+    if fact.get("summary_text"):
+        bits.append(f"summary={fact.get('summary_text')}")
     return " | ".join(bits)
 
 
@@ -886,7 +1066,7 @@ def _split_command(command_text: str) -> list[str]:
     try:
         return shlex.split(str(command_text or ""))
     except ValueError as exc:
-        raise ValueError(f"Could not parse command: {exc}") from exc
+        raise PinnedMemoryInputError(f"Could not parse command: {exc}") from exc
 
 
 def _parse_options(args: list[str]) -> dict[str, Any]:
@@ -931,14 +1111,14 @@ def _parse_range_option(options: dict[str, Any]) -> tuple[int, int]:
         start = 1
         end = int(raw)
     if start < 1 or end < start:
-        raise ValueError("range must be positive and ascending, e.g. range=1-50.")
+        raise PinnedMemoryInputError("range must be positive and ascending, e.g. range=1-50.")
     return start, end
 
 
 def _normalize_bank(bank: str) -> str:
     normalized = str(bank or "").strip().lower()
     if normalized not in PINNED_MEMORY_BANKS:
-        raise ValueError(f"Unsupported pinned memory bank {bank!r}.")
+        raise PinnedMemoryInputError(f"Unsupported pinned memory bank {bank!r}.")
     return normalized
 
 
@@ -966,7 +1146,7 @@ def _resolve_timezone(timezone_name: Optional[str]) -> str:
     try:
         return ZoneInfo(candidate).key
     except ZoneInfoNotFoundError as exc:
-        raise ValueError(f"Unknown timezone {candidate!r}. Use an IANA timezone such as America/Chicago.") from exc
+        raise PinnedMemoryInputError(f"Unknown timezone {candidate!r}. Use an IANA timezone such as America/Chicago.") from exc
 
 
 def _bank_label(bank: str) -> str:

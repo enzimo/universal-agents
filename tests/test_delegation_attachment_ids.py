@@ -45,6 +45,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from pydantic import TypeAdapter
 
 from custom_agents.strands_agent import TurnActionRecoveryScheduled
 from custom_agents.structured_llm_messages import (
@@ -55,6 +56,7 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
     StructuredTaskPayload,
+    TurnAction,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
@@ -77,14 +79,12 @@ from tests.test_question_answer_files import (
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     TASK,
     _files_entries,
-    _gateway_meta,
     _messages,
     _no_background_work,
     _own,
     _send,
     _upload,
     _verify_keys,
-    statuses,
 )
 
 pytestmark = pytest.mark.integration
@@ -115,6 +115,19 @@ def _decision(decision_type: type, attachment_ids: Any = _UNSET, *, action_type:
     return decision_type.model_validate({"selected_message_type": "AgentTurnDecision", "actions": [action]})
 
 
+def test_a_saved_delegation_keeps_left_out_apart_from_an_empty_list() -> None:
+    # Ported from #137: the outbox saves actions with exclude_none and reads them
+    # back after a restart (release/0.10's commit point, plan decision D4); an
+    # action saved before the field existed reads as left out.
+    adapter = TypeAdapter(TurnAction)
+    task = StructuredTaskPayload(task_type=MessageMetaType.REQUEST, problem_statement="Help.")
+    for attachment_ids in (None, [], ["att_photo"]):
+        saved = DelegateTaskAction(task=task, attachment_ids=attachment_ids).model_dump(mode="json", exclude_none=True)
+        assert adapter.validate_python(saved).attachment_ids == attachment_ids
+    older = DelegateTaskAction(task=task).model_dump(mode="json", exclude_none=True)
+    assert "attachment_ids" not in older and adapter.validate_python(older).attachment_ids is None
+
+
 # --- The runtime --------------------------------------------------------------------------------------
 
 
@@ -131,7 +144,7 @@ class _Files:
 
 
 @pytest_asyncio.fixture
-async def lead(tmp_path: Path, layout: InstanceLayout, statuses: Any) -> tuple[Any, _Files]:  # noqa: F811
+async def lead(tmp_path: Path, layout: InstanceLayout) -> tuple[Any, _Files]:
     """Ann's lead: turn 1 sent a photo; the request (TASK) has a page, and a guidance brought page two."""
 
     agent = _lead(tmp_path, layout)
@@ -149,8 +162,16 @@ async def lead(tmp_path: Path, layout: InstanceLayout, statuses: Any) -> tuple[A
         idempotency_key="key_page_two",
         attachments=[page_two],
     )
-    await _send(agent, guidance, _gateway_meta(guidance, task_id=TASK))
-    return agent, _Files(photo, page, page_two)
+    assert await _send(agent, guidance) == "guidance_applied"
+    from custom_agents.conversation_attachments import TaskAttachments
+
+    kept_page_two = next(
+        att
+        for att in TaskAttachments.load(agent.task_manager.get_task_info(TASK), agent._conversation_store).own
+        if att.attachment_id == page_two.attachment_id
+    )
+    assert kept_page_two.blob_ref() == page_two.blob_ref()
+    return agent, _Files(photo, page, kept_page_two)
 
 
 def _delegation(attachment_ids: Any = _UNSET, **fields: Any) -> DelegateTaskAction:

@@ -78,14 +78,11 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     The request this agent's run waited on is withdrawn; access bound to the person's
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
+    from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 
     withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(
-        store=SimpleNamespace(
-            waiting_for_task=lambda team, task_id, *, agent_id=None, agent_type=None: (
-                [SimpleNamespace(request_id="req_1")] if agent_id == "worker_1" and task_id == "T" else []
-            )
-        ),
+        store=SimpleNamespace(waiting_for_task=lambda team, agent_id, task_id: [SimpleNamespace(request_id="req_1")]),
         end_task_grants=lambda ids: pytest.fail("a released task must not end the request's access"),
     )
     requests = SimpleNamespace(
@@ -97,13 +94,14 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     monkeypatch.setattr(access_runtime, "runtime_requests", lambda _agent: requests)
     released: list = []
     manager = SimpleNamespace(
-        add_task_terminal_callback=lambda _callback: None, add_task_release_callback=released.append,
+        add_task_terminal_callback=lambda _callback: None,
+        add_task_release_callback=released.append,
     )
     agent = SimpleNamespace(id="worker_1", team_id="team", is_team_lead=False, task_manager=manager)
 
     access_runtime.register_task_access_cleanup(agent)
     (callback,) = released
-    callback("T")
+    callback("T", CUSTODY_MOVED_REASSIGNED)
 
     assert [request_id for request_id, _why, _expected in withdrawn] == ["req_1"]
     assert "moved to another agent" in withdrawn[0][1]

@@ -2,8 +2,8 @@
 
 Keeping this contract in its own tiny module lets extensions such as
 ``team_transfer.onboarding_import`` import only the port types rather than
-``assistant_gateway.onboarding_web.server``, while ``assistant_gateway`` never
-imports ``team_transfer``.
+``assistant_gateway.onboarding_web.server``, while ``assistant_gateway.onboarding_web``
+never imports ``team_transfer``.
 """
 
 from __future__ import annotations

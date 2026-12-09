@@ -48,9 +48,10 @@
           </button>
         </div>
         <button id="new-thread-button" class="button primary new-chat-button" type="button">New Chat</button>
-        <section class="chat-thread-history" aria-labelledby="chat-thread-history-label">
-          <div id="chat-thread-history-label" class="chat-thread-search">Thread history</div>
-          <div id="thread-list" class="thread-list" aria-label="Thread history"></div>
+        <section class="chat-thread-history" aria-label="Chats">
+          <div id="thread-list-status" class="thread-list-status" role="status" aria-live="polite"></div>
+          <p id="thread-row-menu-hint" class="sr-only">Shift+F10 or the menu key opens this chat's menu: pin, snooze, dismiss, rename or delete.</p>
+          <div id="thread-list" class="thread-list"></div>
         </section>
         <div id="debug-context-controls" class="chat-debug-controls" hidden>
           <label class="chat-debug-toggle">
@@ -84,6 +85,7 @@
 
       <section class="chat-main" aria-label="Conversation">
         <div id="message-list" class="message-list"></div>
+        <p id="thread-coordination-status" class="composer-help thread-coordination-status" role="status" aria-live="polite" hidden></p>
         <form id="message-form" class="message-form">
           <label class="sr-only" for="message-input">Message</label>
           <input id="message-attachment-input" type="file" multiple hidden>
@@ -100,7 +102,7 @@
           <div class="composer-options">
             <div class="composer-separate-request">
               <span id="separate-request-label">Run concurrently</span>
-              <label class="toggle"><input id="separate-request-toggle" type="checkbox" role="switch" aria-labelledby="separate-request-label" aria-describedby="separate-request-message"><span></span></label>
+              <label class="toggle"><input id="separate-request-toggle" type="checkbox" role="switch" checked aria-labelledby="separate-request-label" aria-describedby="separate-request-message"><span></span></label>
             </div>
             <p id="separate-request-message" class="composer-switch-message" hidden></p>
           </div>
@@ -379,6 +381,7 @@
               </div>
               <div class="tasks-confirmation" role="region" aria-label="Confirm task removal" hidden></div>
               <div class="settings-content tasks-content"></div>
+              <section id="settings-execution-ssh" class="settings-execution-ssh" hidden></section>
             </section>
             <section id="settings-memories-panel" class="settings-panel" role="tabpanel" aria-labelledby="settings-memories-tab" hidden>
               <div class="settings-panel-heading">

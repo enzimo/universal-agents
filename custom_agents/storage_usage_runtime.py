@@ -41,23 +41,68 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from access_control import safe_open
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from knowledge_base.milestones import reconcile_revision_milestones
+from runtime_settings.instance_layout import (
+    AGENTS_DIRNAME,
+    TEAM_DIRNAME,
+    InstanceLayout,
+    person_folder_name,
+)
+from storage.access_repository import AccessRepository
+from storage.config import StorageSettings
+from storage.knowledge_repository import create_knowledge_repository
 from storage.person_storage_usage_repository import (
+    AGENTS_WORKSPACE,
     CONVERSATION_FILES,
     FOLDER,
+    MEMORY_GRAPH,
     TASKS,
+    TEAM_KNOWLEDGE,
+    TEAM_WORKSPACE,
     PersonStorageUsageRepository,
     StorageSide,
 )
+from storage.postgres_connection import connect_postgres
+from storage.read_only import read_only_repositories
+from storage.sql_dialect import POSTGRES, SQLITE
+from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
 USAGE_INTERVAL = timedelta(hours=24)
+# Read-only inspection timeout so daily measurement never stalls writers.
+_READ_ONLY_SQLITE_TIMEOUT_SECONDS = 5.0
+# Text/JSON columns of each memory_* table measured for team-owned memory_graph usage.
+_MEMORY_GRAPH_TEXT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "memory_episodes",
+        (
+            "request_text",
+            "clarification_summary_text",
+            "turn_summary_text",
+            "final_answer_text",
+            "execution_history_text",
+        ),
+    ),
+    (
+        "memory_entities",
+        ("canonical_name", "aliases_json", "summary_text", "embedding", "metadata_json"),
+    ),
+    (
+        "memory_claims",
+        ("predicate", "object_literal", "fact_text", "embedding", "metadata_json"),
+    ),
+    ("memory_claim_links", ("rationale_json",)),
+    ("memory_claim_evidence", ("evidence_text", "span_json")),
+    ("memory_embedding_profiles", ("model_id", "api_base", "metadata_json")),
+    ("memory_graph_vector_records", ("record_kind", "record_id", "subject_id")),
+)
 # The team lead's measuring task, by agent id (one per process).
 _LOOPS: dict[str, asyncio.Task[None]] = {}
 
@@ -138,17 +183,145 @@ def _person_folder_bytes(layout: InstanceLayout, person: str) -> int:
         return 0
 
 
+def _workspace_folder_bytes(workspaces_dir: Path, folder_name: str) -> int:
+    """Measure one shared workspace folder (team/ or agents/) without following symlinks."""
+
+    try:
+        return safe_open.folder_bytes(workspaces_dir, (folder_name,))
+    except safe_open.UnsafePath as exc:
+        if exc.reason not in {safe_open.REASON_LINK, safe_open.REASON_NOT_DIRECTORY}:
+            raise
+        logger.warning(
+            "A shared workspace folder could not be measured, so it counts nothing. "
+            "event=team_storage_usage_folder_unmeasured folder=%s reason=%s",
+            folder_name,
+            exc.reason,
+        )
+        return 0
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
+        return True
+    return getattr(exc, "sqlstate", None) == "42P01"
+
+
+def _team_knowledge_bytes(team_id: str, storage_settings: StorageSettings) -> int:
+    """Read team knowledge text bytes without initializing tables (C02)."""
+
+    if not storage_settings.postgres_dsn:
+        if not storage_settings.sqlite_path or not Path(storage_settings.sqlite_path).is_file():
+            return 0
+    with read_only_repositories():
+        repo = create_knowledge_repository(storage_settings)
+        return repo.team_knowledge_text_bytes(team_id=team_id)
+
+
+def _memory_graph_text_bytes(storage_settings: StorageSettings) -> int:
+    """Sum UTF-8 text bytes across existing memory_* tables using a read-only connection (C02)."""
+
+    dialect = POSTGRES if storage_settings.postgres_dsn else SQLITE
+    if storage_settings.postgres_dsn:
+        with read_only_repositories():
+            conn: Any = connect_postgres(storage_settings.postgres_dsn)
+    else:
+        if not storage_settings.sqlite_path:
+            return 0
+        db_file = Path(storage_settings.sqlite_path).expanduser()
+        if not db_file.is_file():
+            return 0
+        with read_only_repositories():
+            conn = connect_sqlite(str(db_file), busy_timeout_ms=int(_READ_ONLY_SQLITE_TIMEOUT_SECONDS * 1000))
+    total = 0
+    try:
+        for table, columns in _MEMORY_GRAPH_TEXT_COLUMNS:
+            expr = " + ".join(dialect.text_bytes(col) for col in columns)
+            try:
+                row = conn.execute(f"SELECT COALESCE(SUM({expr}), 0) FROM {table}").fetchone()
+            except Exception as exc:  # noqa: BLE001 - skip tables that have not been initialized
+                if _is_missing_table_error(exc):
+                    if storage_settings.postgres_dsn:
+                        conn.rollback()
+                    continue
+                raise
+            if row and row[0]:
+                total += int(row[0])
+    finally:
+        conn.close()
+    return total
+
+
+def measure_team_manager_side(
+    *,
+    team_id: str,
+    storage_settings: StorageSettings,
+    layout: InstanceLayout,
+) -> dict[str, int]:
+    """Measure all four team-owned data categories without following symlinks or creating tables."""
+
+    return {
+        TEAM_KNOWLEDGE: _team_knowledge_bytes(team_id, storage_settings),
+        MEMORY_GRAPH: _memory_graph_text_bytes(storage_settings),
+        TEAM_WORKSPACE: _workspace_folder_bytes(layout.workspaces_dir, TEAM_DIRNAME),
+        AGENTS_WORKSPACE: _workspace_folder_bytes(layout.workspaces_dir, AGENTS_DIRNAME),
+    }
+
+
 def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | None:
-    """Measure every active person's manager-side data and write it; how many people, None when nothing was written."""
+    """Measure every active person's and the team's manager-side data, and reconcile knowledge milestones."""
 
     from custom_agents.task_context_runtime import people_directory
     from custom_tools.workspace_scope import current_instance_layout
 
+    stamp = now or datetime.now(timezone.utc)
     layout = current_instance_layout(agent)
     conversations: ConversationRecords | None = getattr(agent, "_conversation_store", None)
     task_manager = getattr(agent, "task_manager", None)
     tasks: TaskRecords | None = getattr(task_manager, "task_archive_repository", None)
     storage_settings = getattr(task_manager, "storage_settings", None)
+    team_id = str(getattr(agent, "team_id", "") or "")
+
+    # Knowledge revision milestone reconciliation runs only when the knowledge base is enabled on this agent (C02).
+    knowledge_repo = getattr(agent, "_knowledge_repository", None)
+    if knowledge_repo is not None and storage_settings is not None and team_id:
+        try:
+            access_repo = AccessRepository(storage_settings)
+            reconcile_revision_milestones(
+                knowledge_repo,
+                team_id=team_id,
+                send_notice_once=access_repo.create_notice_if_absent,
+                now=stamp,
+            )
+        except Exception:  # noqa: BLE001 - logged; storage measurement still runs
+            logger.exception(
+                "Knowledge revision milestone reconciliation failed; it will retry on the next pass. "
+                "event=knowledge_revision_milestone_reconcile_failed agent_id=%s",
+                getattr(agent, "id", ""),
+            )
+
+    if layout is not None and storage_settings is not None and team_id:
+        try:
+            team_usage = measure_team_manager_side(
+                team_id=team_id,
+                storage_settings=storage_settings,
+                layout=layout,
+            )
+            PersonStorageUsageRepository(storage_settings).record_team_usage(
+                team_id, team_usage, measured_at=stamp
+            )
+            logger.info(
+                "Measured team-owned stored data in the manager. event=team_storage_usage_manager_measured "
+                "agent_id=%s total_bytes=%s",
+                getattr(agent, "id", ""),
+                sum(team_usage.values()),
+            )
+        except Exception:  # noqa: BLE001 - logged; per-person measurement still runs and previous team snapshot ages
+            logger.exception(
+                "Team-owned stored data could not be measured; previous totals are kept and will age. "
+                "event=team_storage_usage_failed agent_id=%s",
+                getattr(agent, "id", ""),
+            )
+
     if layout is None or conversations is None or tasks is None or storage_settings is None:
         missing = [
             name
@@ -167,7 +340,6 @@ def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | No
             ",".join(missing),
         )
         return None
-    team_id = str(getattr(agent, "team_id", "") or "")
     people = [person for person, now_known in people_directory(agent).people().items() if now_known.active]
     try:
         usage = measure_manager_side(people, conversations=conversations, tasks=tasks, layout=layout)
@@ -179,7 +351,7 @@ def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | No
         )
         return None
     PersonStorageUsageRepository(storage_settings).record_side(
-        team_id, StorageSide.MANAGER, usage, measured_at=now or datetime.now(timezone.utc)
+        team_id, StorageSide.MANAGER, usage, measured_at=stamp
     )
     logger.info(
         "Measured people's stored data in the manager. event=storage_usage_manager_measured agent_id=%s people=%s",
@@ -235,6 +407,7 @@ __all__ = [
     "USAGE_INTERVAL",
     "keep_storage_usage_measured",
     "measure_manager_side",
+    "measure_team_manager_side",
     "record_manager_usage",
     "storage_usage_loop",
 ]

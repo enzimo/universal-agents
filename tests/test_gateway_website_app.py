@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 
+
 import inspect
 import json
 import re
@@ -47,6 +48,7 @@ from assistant_gateway.inbound_attachments import (
     resolve_inbound_attachment_cache_dir,
 )
 from assistant_gateway.store import GatewayStateStore
+from mcp_control.hosting import HostedMCPStartError
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     SystemGatewayIdentitySecrets,
@@ -114,6 +116,7 @@ def _website_environment(
         config_path=config.config_path.resolve(),
         base_url=config.internal_website_base_url,
         public_origin=config.network.public_origin,
+        broker_public_base_url=config.secure_tool_broker_public_base_url,
         assistant_display_name=config.assistant.display_name,
         appearance=config.ui.onboarding.appearance.model_dump(mode="json"),
         activity_collector_base_url=(
@@ -175,7 +178,7 @@ class _FakeGateway:
         return SimpleNamespace(
             session_key=f"{channel_name}:{chat_id}:{user_id}:new",
             conversation_id="conv_new",
-            parallel_thread=False,
+            parallel_thread=True,
         )
 
     async def waiting_question_id_for_session(self, session_key: str):
@@ -214,7 +217,8 @@ class _FakeGateway:
     ):
         self.context_debug_controls.append({"enabled": enabled, "mode": mode, **kwargs})
         return SimpleNamespace(
-            text=f"Context debug dump settings applied: enabled={str(enabled).lower()} mode={mode}.",
+            text=f"Context debug dump is {str(enabled).lower()} (mode {mode}).",
+            live_applied=True,
             conversation_id=kwargs.get("conversation_id") or "conv_debug",
             correlation_id="corr_debug",
             task_id=None,
@@ -1385,6 +1389,52 @@ async def test_web_chat_mcp_decision_is_csrf_protected_and_digest_bound(
     ]
 
 
+class _HostedStartFailsGateway(_MCPFakeGateway):
+    """The broker could not start the hosted server's sidecar (custom_agents.providers.mcp_hosting)."""
+
+    reason = "The hosted MCP server echo cannot start: 127.0.0.1:41000 is already in use."
+
+    async def control_web_chat_mcp_lifecycle(self, **request):
+        self.mcp_control_calls.append(request)
+        raise HostedMCPStartError(self.reason)
+
+
+@pytest.mark.asyncio
+async def test_web_chat_shows_why_a_hosted_server_did_not_start(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _HostedStartFailsGateway(store)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    session_key = "website:web-chat:hosted-start"
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        auth_response = await client.post("/api/web-chat/auth", json={"token": "ua_user_token"})
+        auth_payload = await auth_response.json()
+        cookie = auth_response.cookies["ua_web_chat_session"].value
+        headers = {
+            "Cookie": f"ua_web_chat_session={cookie}",
+            "Origin": str(client.make_url("/")).rstrip("/"),
+            "Sec-Fetch-Site": "same-origin",
+            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
+        }
+        await client.post("/api/web-chat/session-context", headers=headers, json={"session_key": session_key})
+        response = await client.post(
+            "/api/web-chat/mcp/hosted_server/mcp_host_echo/control",
+            headers=headers,
+            json={
+                "session_key": session_key,
+                "action": "start",
+                "expected_digest": "e" * 64,
+                "expected_lifecycle": "stopped",
+            },
+        )
+        text = await response.text()
+
+    assert (response.status, text) == (409, _HostedStartFailsGateway.reason)
+    assert gateway.mcp_control_calls[-1]["action"] == "start"
+
+
 @pytest.mark.asyncio
 async def test_web_chat_shell_protects_permission_ui_from_framing_and_caching(
     tmp_path: Path,
@@ -1404,6 +1454,8 @@ async def test_web_chat_shell_protects_permission_ui_from_framing_and_caching(
     assert response.headers["X-Frame-Options"] == "DENY"
     assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
     assert "script-src 'self'" in response.headers["Content-Security-Policy"]
+    # The chat frames the broker's card views: its public origin, nothing broader (A8).
+    assert f"frame-src 'self' {config.secure_tool_broker_public_base_url}" in response.headers["Content-Security-Policy"]
     assert 'id="chat-settings-overlay"' in markup
     assert '<h2 id="settings-dialog-title">Settings</h2>' in markup
     assert 'id="settings-inbox-tab"' in markup
@@ -1476,7 +1528,17 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     )
     saved_settings = config.layout.instance_config_path
     wanted_values = {
-        "upload_days": 30, "scratch_days": 7, "output_days": 60, "person_step_gb": 10, "nearing_limit_percent": 75,
+        "upload_days": 30,
+        "scratch_days": 7,
+        "output_days": 60,
+        "quiet_scheduled_runs_days": 21,
+        "audit_history_days": 120,
+        "activity_events_days": 30,
+        "schedule_receipts_days": 0,
+        "execution_records_days": 90,
+        "person_step_gb": 10,
+        "team_step_gb": 15,
+        "nearing_limit_percent": 75,
         "nearly_full_percent": 90,
     }
 
@@ -1510,15 +1572,29 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
         )
         saved_payload = await saved.json()
         admin_view = await (await client.get("/api/web-chat/file-retention", headers=read_headers)).json()
-        # A page from before the saved-output setting sends only the other two numbers.
+        # A page from before the saved-output and row-retention settings sends only the original two numbers.
         without_outputs = await client.put(
             "/api/web-chat/file-retention", headers=write_headers, json={"upload_days": 30, "scratch_days": 7}
         )
         without_outputs_payload = await without_outputs.json()
 
     assert member_view == {
-        "status": "ok", "upload_days": 90, "scratch_days": 21, "output_days": 90, "max_days": 3650, "person_step_gb": 5,
-        "nearing_limit_percent": 80, "nearly_full_percent": 95, "max_step_gb": 10_000, "can_change": False,
+        "status": "ok",
+        "upload_days": 90,
+        "scratch_days": 21,
+        "output_days": 90,
+        "quiet_scheduled_runs_days": 14,
+        "audit_history_days": 90,
+        "activity_events_days": 45,
+        "schedule_receipts_days": 14,
+        "execution_records_days": 60,
+        "max_days": 3650,
+        "person_step_gb": 5,
+        "team_step_gb": 5,
+        "nearing_limit_percent": 80,
+        "nearly_full_percent": 95,
+        "max_step_gb": 10_000,
+        "can_change": False,
     }
     assert refused.status == 403
     assert refused_payload["error"] == "Only team administrators can change how long files are kept."
@@ -1527,17 +1603,38 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     assert invalid.status == 400
     assert saved.status == 200
     assert (saved_payload["upload_days"], saved_payload["scratch_days"], saved_payload["output_days"]) == (30, 7, 60)
+    assert (
+        saved_payload["quiet_scheduled_runs_days"],
+        saved_payload["audit_history_days"],
+        saved_payload["activity_events_days"],
+        saved_payload["schedule_receipts_days"],
+        saved_payload["execution_records_days"],
+    ) == (21, 120, 30, 0, 90)
     assert admin_view["can_change"] is True
     assert (admin_view["upload_days"], admin_view["scratch_days"], admin_view["output_days"]) == (30, 7, 60)
     reloaded = type(config).load_saved(config.config_path)
     assert reloaded.interactive_apps.internal_website.attachments.retention_days == 30
     assert reloaded.tool_policy.scratch_retention_days == 7
     assert reloaded.tool_policy.output_retention_days == 60
+    assert reloaded.retention.quiet_scheduled_runs_days == 21
+    assert reloaded.retention.audit_history_days == 120
+    assert reloaded.retention.activity_events_days == 30
+    assert reloaded.agent.schedule_workers.retention_days == 0
+    assert reloaded.retention.execution_records_days == 90
     assert without_outputs.status == 200 and without_outputs_payload["output_days"] == 60
+    assert without_outputs_payload["audit_history_days"] == 120
+    assert without_outputs_payload["schedule_receipts_days"] == 0
     assert uploads.retention_days == 30
-    assert (saved_payload["person_step_gb"], saved_payload["nearly_full_percent"]) == (10, 90)
-    assert (reloaded.gateway.storage_warnings.person_step_gb, reloaded.gateway.storage_warnings.nearing_limit_percent) == (10, 75)
-    assert usage.step_gb == 10 and capacity.nearing_limit_percent == 75
+    assert (saved_payload["person_step_gb"], saved_payload["team_step_gb"], saved_payload["nearly_full_percent"]) == (
+        10, 15, 90
+    )
+    assert without_outputs_payload["team_step_gb"] == 15
+    assert (
+        reloaded.gateway.storage_warnings.person_step_gb,
+        reloaded.gateway.storage_warnings.team_step_gb,
+        reloaded.gateway.storage_warnings.nearing_limit_percent,
+    ) == (10, 15, 75)
+    assert usage.step_gb == 10 and usage.team_step_gb == 15 and capacity.nearing_limit_percent == 75
 
 
 @pytest.mark.asyncio
@@ -2359,12 +2456,14 @@ async def test_internal_website_web_chat_multipart_upload_sends_task_attachments
     assert len(sent["attachments"]) == 1
     assert sent_attachment.filename == "notes.txt"
     assert sent_attachment.kind == "document"
-    assert sent_attachment.local_path()
-    # Chat uploads are kept in the instance's state/uploads folder, outside
+    assert not hasattr(sent_attachment, "local_path")
+    assert sent_attachment.blob_ref() is not None
+    # Chat uploads are kept in the instance's state/uploads folder on the gateway, outside
     # every folder agents can open directly.
-    assert config.layout.uploads_dir in Path(sent_attachment.local_path()).parents
-    assert Path(sent_attachment.local_path()).read_bytes() == b"hello attachment"
-    assert store.get_attachment(sent_attachment.attachment_id) is not None
+    stored_record = store.get_attachment(sent_attachment.attachment_id)
+    assert stored_record is not None
+    assert config.layout.uploads_dir in Path(stored_record.local_path).parents
+    assert Path(stored_record.local_path).read_bytes() == b"hello attachment"
     assert attachment_response.status == 200
     assert attachment_bytes == b"hello attachment"
     assert unauthenticated_response.status == 401
@@ -2975,3 +3074,278 @@ async def test_web_chat_procedure_routes_list_add_and_reject_as_the_signed_in_pe
     finally:
         await gateway.close()
         access_runtime._runtime_access.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_web_chat_attachment_route_sandboxes_and_enforces_inline_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from tests.staged_attachment_helpers import staged_attachment
+
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.web_chat_token_env_var = (
+        "WEB_CHAT_AUTH_TOKEN"
+    )
+    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    session_key = "website:web-chat:att_security"
+    owner = config.user.canonical_user_id
+    store.create_session(
+        session_key=session_key,
+        conversation_id="conv_att_security",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id=owner,
+        chat_id="web-chat",
+        owner_canonical_user_id=owner,
+    )
+    gateway = _StatefulFakeGateway(store)
+    app = InternalWebsiteInteractiveApp(
+        config, gateway=gateway, bridge=SimpleNamespace()
+    )
+
+    def _store_record(
+        *,
+        attachment_id: str,
+        filename: str,
+        data: bytes,
+        stored_content_type: str,
+        stored_kind: str,
+        use_staged_copy: bool = True,
+    ) -> None:
+        if use_staged_copy:
+            staged = staged_attachment(
+                config,
+                data=data,
+                filename=Path(filename).name or "payload.bin",
+                content_type="application/octet-stream",
+            )
+            local_path = staged.path
+            digest = staged.sha256 or hashlib.sha256(data).hexdigest()
+        else:
+            upload_dir = config.layout.uploads_dir / "att_security"
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            upload_file = upload_dir / f"{attachment_id}.bin"
+            upload_file.write_bytes(data)
+            local_path = str(upload_file)
+            digest = hashlib.sha256(data).hexdigest()
+        store.upsert_attachment(
+            attachment_id=attachment_id,
+            session_key=session_key,
+            conversation_id="conv_att_security",
+            correlation_id="corr_att_security",
+            filename=filename,
+            content_type=stored_content_type,
+            kind=stored_kind,
+            size_bytes=len(data),
+            sha256=digest,
+            local_path=local_path,
+            owner_canonical_user_id=owner,
+        )
+
+    cases = [
+        # (id, filename, body, stored_ct, stored_kind, expected_disp, expected_ct)
+        (
+            "att_svg",
+            "vector.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>",
+            "image/svg+xml",
+            "image",
+            "attachment",
+            "application/octet-stream",
+        ),
+        (
+            "att_html_forged",
+            "fake.png",
+            b"<html><script>alert(1)</script></html>",
+            "text/html; charset=utf-8",
+            "image",
+            "attachment",
+            "application/octet-stream",
+        ),
+        (
+            "att_js",
+            "script.js",
+            b"alert(1);\n",
+            "text/javascript",
+            "document",
+            "attachment",
+            "application/octet-stream",
+        ),
+        (
+            "att_xjs",
+            "legacy.js",
+            b"alert(2);\n",
+            "application/x-javascript",
+            "document",
+            "attachment",
+            "application/octet-stream",
+        ),
+        (
+            "att_css",
+            "style.css",
+            b"body { display: none; }\n",
+            "text/css",
+            "document",
+            "attachment",
+            "application/octet-stream",
+        ),
+        (
+            "att_png",
+            "photo.png",
+            b"\x89PNG\r\n\x1a\npng-bytes",
+            "image/png",
+            "document",
+            "inline",
+            "image/png",
+        ),
+        (
+            "att_jpg_alias",
+            "photo.jpg",
+            b"\xff\xd8\xff\xd9",
+            "IMAGE/JPG; quality=90",
+            "image",
+            "inline",
+            "image/jpeg",
+        ),
+        (
+            "att_audio",
+            "clip.mp3",
+            b"ID3-audio-bytes",
+            "audio/mpeg",
+            "audio",
+            "attachment",
+            "audio/mpeg",
+        ),
+        (
+            "att_video",
+            "clip.mp4",
+            b"ftypmp42-video-bytes",
+            "video/mp4",
+            "video",
+            "attachment",
+            "video/mp4",
+        ),
+        (
+            "att_malformed_and_hostile_name",
+            'evil\r\nX-Injected: 1\u202e"dir/a.png',
+            b"raw-bytes",
+            "not a media type",
+            "image",
+            "attachment",
+            "application/octet-stream",
+        ),
+    ]
+    for att_id, filename, body, stored_ct, stored_kind, _disp, _ct in cases:
+        _store_record(
+            attachment_id=att_id,
+            filename=filename,
+            data=body,
+            stored_content_type=stored_ct,
+            stored_kind=stored_kind,
+            use_staged_copy=(att_id != "att_malformed_and_hostile_name"),
+        )
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        auth_response = await client.post(
+            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
+        )
+        session_cookie = auth_response.cookies["ua_web_chat_session"].value
+        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
+
+        for att_id, _filename, expected_body, _stored_ct, _stored_kind, expected_disp, expected_ct in cases:
+            resp = await client.get(
+                f"/api/web-chat/attachments/{att_id}",
+                headers=headers,
+            )
+            body = await resp.read()
+            assert resp.status == 200, att_id
+            assert body == expected_body, att_id
+            assert resp.headers["Content-Security-Policy"] == "sandbox; default-src 'none'", att_id
+            assert resp.headers["X-Content-Type-Options"] == "nosniff", att_id
+            assert resp.headers["Cache-Control"] == "no-store", att_id
+            assert resp.headers["Cross-Origin-Resource-Policy"] == "same-origin", att_id
+            assert resp.headers["Referrer-Policy"] == "no-referrer", att_id
+            assert resp.headers["Content-Type"] == expected_ct, att_id
+            disposition_header = resp.headers["Content-Disposition"]
+            assert disposition_header.startswith(f"{expected_disp}; "), (att_id, disposition_header)
+            assert "filename*=UTF-8''" in disposition_header, (att_id, disposition_header)
+            assert "\r" not in disposition_header and "\n" not in disposition_header, att_id
+            if att_id == "att_malformed_and_hostile_name":
+                assert "\u202e" not in disposition_header
+                assert "%E2%80%AE" not in disposition_header
+                assert "X-Injected" not in resp.headers
+
+        # The page module is checked after the header loop, so this test still
+        # shows the header behaviour on a checkout that lacks the module.
+        asset_resp = await client.get("/chat_attachments.mjs")
+        assert asset_resp.status == 200
+        assert "INLINE_IMAGE_CONTENT_TYPES" in await asset_resp.text()
+
+
+@pytest.mark.asyncio
+async def test_web_chat_workspace_content_sandboxes_image_preview_but_keeps_pdf_unrestricted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.web_chat_token_env_var = (
+        "WEB_CHAT_AUTH_TOKEN"
+    )
+    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    workspace = config.workspace_path
+    workspace.mkdir(parents=True, exist_ok=True)
+    team_dir = workspace / "team"
+    team_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nworkspace-image"
+    pdf_bytes = b"%PDF-1.4\n%workspace-pdf\n"
+    (team_dir / "diagram.png").write_bytes(png_bytes)
+    (team_dir / "manual.pdf").write_bytes(pdf_bytes)
+
+    admin_id = config.user.canonical_user_id
+    gateway = _UserTokenFakeGateway()
+    gateway.access_inbox = SimpleNamespace(
+        person=lambda person_id: (
+            SimpleNamespace(roles=("owner",)) if person_id == admin_id else None
+        )
+    )
+    app = InternalWebsiteInteractiveApp(
+        config, gateway=gateway, bridge=SimpleNamespace()
+    )
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        auth_response = await client.post(
+            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
+        )
+        session_cookie = auth_response.cookies["ua_web_chat_session"].value
+        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
+
+        image_resp = await client.get(
+            "/api/web-chat/workspace/content?path=team%2Fdiagram.png",
+            headers=headers,
+        )
+        image_body = await image_resp.read()
+
+        pdf_resp = await client.get(
+            "/api/web-chat/workspace/content?path=team%2Fmanual.pdf",
+            headers=headers,
+        )
+        pdf_body = await pdf_resp.read()
+
+    assert image_resp.status == 200
+    assert image_body == png_bytes
+    assert image_resp.headers["Content-Type"] == "image/png"
+    assert image_resp.headers["Content-Disposition"] == "inline"
+    assert image_resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert image_resp.headers["Content-Security-Policy"] == "sandbox; default-src 'none'"
+
+    assert pdf_resp.status == 200
+    assert pdf_body == pdf_bytes
+    assert pdf_resp.headers["Content-Type"] == "application/pdf"
+    assert pdf_resp.headers["Content-Disposition"] == "inline"
+    assert pdf_resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert "Content-Security-Policy" not in pdf_resp.headers

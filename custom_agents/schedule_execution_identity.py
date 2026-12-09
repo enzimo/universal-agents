@@ -50,11 +50,7 @@ def execution_digest(schedule: Any, definition_digest: str = "") -> str:
         key: getattr(gateway, key, None)
         for key in (
             "gateway_instance_name",
-            "session_key",
-            "channel_name",
-            "user_id",
-            "chat_id",
-            "thread_id",
+            "delivery_ref",
             "delivery_mode",
         )
     }

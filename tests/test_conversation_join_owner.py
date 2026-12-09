@@ -23,6 +23,8 @@ and the context engine's thread renderer.
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import logging
 from unittest.mock import patch
@@ -32,14 +34,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from access_control.identity import ContextVerifier
+from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from access_control.ownership import conversation_continuation, request_context_id
 from assistant_gateway.gateway import _knowledge_curation_schedules
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
-from custom_agents.person_departure_runtime import _move_team_schedule, _ScheduleMoves
-from custom_agents.schedule_context_refresh import refresh_schedule_gateway_context
+from custom_agents.person_departure_runtime import (
+    DepartureDependencies,
+    _move_team_schedule_with_deps,
+    _ScheduleMoves,
+)
+from custom_agents.task_context_runtime import people_directory
+from custom_agents.schedule_management import (
+    ScheduleMutationAuthorityMode,
+    ScheduleMutationOperation,
+    build_schedule_mutation_permit,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import _enqueue_owner_run, _prepared_heartbeat_run
 from custom_agents.task_context_runtime import run_owner
@@ -52,8 +63,14 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass, SystemScheduleKind
 from custom_messages.system_schedules import COREMEM_AUDIT_SCHEDULE_NAME_PREFIX, MEMORY_REVIEW_DELIVERY_MODE
 from storage.access_repository import AccessRepository
+from storage.person_departure_repository import PersonDepartureRepository
 from tests import test_person_memory_review_schedules as _gateway_schedules
-from tests.broker_access_support import context_signer, forget_task_context_keys, use_scheduler_key
+from tests.broker_access_support import (
+    broker_person_ref,
+    forget_task_context_keys,
+    use_broker_authority_verifier,
+)
+from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_conversation_owner_verified_person import ANN, BOB, _admit, _lead
 from tests.test_knowledge_curation_schedules import TEAM_ID as CURATION_TEAM_ID
 from tests.test_knowledge_curation_schedules import _config
@@ -75,19 +92,25 @@ ADMISSION_TEAM = "test_team"  # the admission harness's team (tests.test_turn_ac
 
 @pytest.fixture
 def signing_keys(monkeypatch: pytest.MonkeyPatch):
-    """Trust the gateway's and the scheduler's test keys (the admission tests do not use ``world``)."""
+    """Trust the protocol 1 test authority (the admission tests do not use ``world``)."""
 
-    use_scheduler_key(monkeypatch)
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
 
-def _agent(tmp_path: Path, agent_type: str = "TeamArchitect") -> SimpleNamespace:
-    """An agent that fires schedules in a process holding the scheduler key (the world fixture sets it)."""
+def _agent(tmp_path: Path, agent_type: str = "TeamArchitect", monkeypatch: pytest.MonkeyPatch | None = None) -> SimpleNamespace:
+    """An agent that fires schedules using protocol 1 permits / ``svc.scheduler``."""
 
     db_path = str(tmp_path / "agent_tasks.db")
     tasks = TaskManager(db_path=db_path)
     tasks.set_owner_identity("agent_1", agent_type, TEAM, agent_type)
+    store = ScheduleStore(db_path=db_path, storage_settings=tasks.storage_settings)
+    sched = (
+        bind_test_scheduler(monkeypatch, store=store, team_id=TEAM, storage_settings=tasks.storage_settings)
+        if monkeypatch is not None
+        else None
+    )
     return SimpleNamespace(
         id="agent_1",
         name=agent_type,
@@ -95,7 +118,8 @@ def _agent(tmp_path: Path, agent_type: str = "TeamArchitect") -> SimpleNamespace
         is_team_lead=agent_type == "TeamArchitect",
         named_agent_type=agent_type,
         task_manager=tasks,
-        _schedule_store=ScheduleStore(db_path=db_path, storage_settings=tasks.storage_settings),
+        _schedule_store=store,
+        _test_scheduler=sched,
         _conversation_store=ConversationStore(db_path, artifacts_dir=tmp_path / "artifacts"),
         paused=False,
         is_executing=True,  # queue the run instead of starting a model turn
@@ -111,7 +135,7 @@ def _people(agent: SimpleNamespace, *people: tuple[str, PersonStanding, tuple[st
     AccessRepository(agent.task_manager.storage_settings).replace_people(
         TEAM,
         [
-            TeamPersonV1(team_id=TEAM, person_id=person, standing=standing, roles=roles, changed_at_utc=NOW)
+            TeamPersonV1(person_ref=broker_person_ref(person), team_id=TEAM, person_id=person, standing=standing, roles=roles, changed_at_utc=NOW)
             for person, standing, roles in people
         ],
         at=NOW,
@@ -200,6 +224,10 @@ def _store_schedule(agent: SimpleNamespace, schedule: ScheduledMessage) -> Sched
 def _fire(agent: SimpleNamespace, schedule: ScheduledMessage) -> tuple[bool, object]:
     """One fire of the schedule as the scheduler admits it; the queued run, if any."""
 
+    if agent._schedule_store.get_row(schedule.schedule_id) is None:
+        agent._schedule_store.add(schedule, claim_team_id=TEAM, claim_named_agent_type=agent.named_agent_type)
+    if agent._test_scheduler is not None:
+        agent._test_scheduler.scheduler.issue_permit_for_schedule(schedule.schedule_id)
     before = {info.task.task_id for info in agent.task_manager.list_task_infos()}
     # The queued run is inspected here, not started.
     with patch("custom_agents.scheduled_runtime.schedule_pending_work"):
@@ -218,8 +246,15 @@ def _fire(agent: SimpleNamespace, schedule: ScheduledMessage) -> tuple[bool, obj
     return accepted, (queued[0] if queued else None)
 
 
-def _signed(run) -> object:
-    return ContextVerifier.from_env().verify(run.meta.gateway_context.task_context, team_id=TEAM)
+def _signed(agent: SimpleNamespace, run) -> object:
+    gw = run.meta.gateway_context
+    return resolve_task_identity(
+        verifier=agent._test_scheduler.verifier,
+        team_id=TEAM,
+        task_context=gw.task_context,
+        schedule_run=gw.schedule_run,
+        schedule_runs=ScheduleRunLookup.from_storage(agent.task_manager.storage_settings),
+    )
 
 
 # -- the rule ------------------------------------------------------------------------------
@@ -243,23 +278,47 @@ def test_only_the_owner_continues_a_conversation(person, owner, allowed) -> None
 
 @pytest.mark.asyncio
 async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins(tmp_path, caplog, signing_keys) -> None:
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_scheduler_token,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     agent = _lead(tmp_path)
+    lead_p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     store = agent._conversation_store
+    delivery_ref = "dr_" + "A" * 43
+    from tests.test_conversation_owner_verified_person import _admitted_task
 
-    def signed_for(person_id: str | None, *, task_id: str, conversation_id: str):
-        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
-        return context_signer().issue(
-            team_id=ADMISSION_TEAM,
-            person_id=person_id,
-            person_roles=("member",) if person_id else (),
-            root_task_id=task.task_id,
-            conversation_id=conversation_id,
-            context_id=request_context_id(task),
-        )
-
+    for_ann = signed_task_token(
+        ANN,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
+    for_bob = signed_task_token(
+        BOB,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t2",
+        request_id=request_context_id(_admitted_task("t2"), conversation_id="c1"),
+    )
+    for_nobody = signed_scheduler_token(None, team_id=ADMISSION_TEAM, root_task_id="t3", schedule_id="sched_nobody")
+    for_ann_followup = signed_task_token(
+        ANN,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t4",
+        request_id=request_context_id(_admitted_task("t4"), conversation_id="c1"),
+    )
     await _admit(
         agent,
-        GatewayContext(canonical_user_id=ANN, task_context=signed_for(ANN, task_id="t1", conversation_id="c1")),
+        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann),
         task_id="t1",
         conversation_id="c1",
     )
@@ -267,13 +326,13 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
     with caplog.at_level(logging.WARNING, logger=RUNTIME_LOGGER):
         await _admit(
             agent,
-            GatewayContext(canonical_user_id=BOB, task_context=signed_for(BOB, task_id="t2", conversation_id="c1")),
+            GatewayContext(canonical_user_id=BOB, delivery_ref=delivery_ref, task_context=for_bob),
             task_id="t2",
             conversation_id="c1",
         )
         await _admit(
             agent,
-            GatewayContext(task_context=signed_for(None, task_id="t3", conversation_id="c1")),
+            GatewayContext(delivery_ref=delivery_ref, task_context=for_nobody),
             task_id="t3",
             conversation_id="c1",
         )
@@ -283,13 +342,17 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
     assert "event=conversation_owner_mismatch_refused conversation_id=c1 task_id=t2" in caplog.text
     assert f"conversation_owner={ANN} task_person={BOB}" in caplog.text
     assert f"task_id=t3 conversation_owner={ANN} task_person=-" in caplog.text
-    answers = [call.kwargs["message"].msg_content for call in agent.team_comms.send_message.await_args_list]
-    refusals = [content for content in answers if getattr(content, "task_id", None) in {"t2", "t3"}]
-    assert len(refusals) == 2 and all("cannot continue it" in content.answer for content in refusals)
+    refusals = [frame.body for frame in lead_p1.js.task_results() if frame.body.get("task_id") in {"t2", "t3"}]
+    assert {body["task_id"] for body in refusals} == {"t2", "t3"}
+    assert len(refusals) == 2 and all(
+        body["outcome"]["state"] == "failed"
+        and "cannot continue it" in (body["outcome"].get("failure") or {}).get("message", "")
+        for body in refusals
+    )
 
     await _admit(
         agent,
-        GatewayContext(canonical_user_id=ANN, task_context=signed_for(ANN, task_id="t4", conversation_id="c1")),
+        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann_followup),
         task_id="t4",
         conversation_id="c1",
     )
@@ -299,13 +362,13 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
 # -- runs for no person ----------------------------------------------------------------------
 
 
-def test_a_run_for_no_person_starts_its_own_conversation(world) -> None:
+def test_a_run_for_no_person_starts_its_own_conversation(world, monkeypatch) -> None:
     asyncio.run(_gateway(world, more_schedules=(_knowledge_curation_schedules(_config()),)).ensure_all())
     _deliver(world)
     team_run = _stored(world)[CURATION_TEAM_ID]
     proactive = team_run.payload_meta.conversation_id
     assert proactive and team_run.payload_meta.gateway_context.canonical_user_id == OLIVE
-    agent = _agent(world.tmp_path, "KnowledgeCuratorAgent")
+    agent = _agent(world.tmp_path, "KnowledgeCuratorAgent", monkeypatch)
     _people(agent, (OLIVE, PersonStanding.ACTIVE, ("owner",)))
     _say(agent._conversation_store, proactive, OLIVE, "olive_turn", SECRET)
 
@@ -316,7 +379,7 @@ def test_a_run_for_no_person_starts_its_own_conversation(world) -> None:
     assert run.meta.conversation_id not in (None, proactive)
     assert store.get_thread(run.meta.conversation_id)["owner_canonical_user_id"] is None
     assert SECRET not in _shown(store, run)
-    context = _signed(run)
+    context = _signed(agent, run)
     assert context.person_id is None and context.conversation_id == run.meta.conversation_id
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id=proactive, start_turn=1, limit=10)] == ["olive_turn"]
 
@@ -324,8 +387,33 @@ def test_a_run_for_no_person_starts_its_own_conversation(world) -> None:
 # -- schedules that change hands -------------------------------------------------------------
 
 
-def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(world, caplog) -> None:
-    agent = _agent(world.tmp_path)
+def _departure_deps(agent: Any, *, schedule_store: Any = None) -> DepartureDependencies:
+    storage = agent.task_manager.storage_settings
+
+    async def _noop_stop(_person_id: str, _reason: str, _run_id: str) -> tuple[int, list[str]]:
+        return 0, []
+
+    async def _noop_team_data(_person_id: str, _cmd_id: str | None) -> list[str]:
+        return []
+
+    return DepartureDependencies(
+        team_id=str(agent.team_id),
+        actor_principal_id=str(agent.id),
+        people=people_directory(agent),
+        departures=PersonDepartureRepository(storage),
+        schedule_store=schedule_store or agent._schedule_store,
+        heartbeat_store=HeartbeatStore(storage_settings=storage),
+        layout=None,
+        security_layer_mode="broker",
+        stop_person_tasks=_noop_stop,
+        stop_person_objectives=_noop_stop,
+        delete_person_team_data=_noop_team_data,
+        send_notice_once=lambda **_kwargs: True,
+    )
+
+
+def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(world, monkeypatch, caplog) -> None:
+    agent = _agent(world.tmp_path, monkeypatch=monkeypatch)
     _people(agent, (OLIVE, PersonStanding.DISABLED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
     store = agent._conversation_store
     _say(store, "conv_olive_proactive", OLIVE, "olive_turn", SECRET)
@@ -334,8 +422,8 @@ def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(
     stored = _store_schedule(agent, schedule)
     outcome = PersonWorkOutcomeV1()
 
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
+    _move_team_schedule_with_deps(
+        _departure_deps(agent), stored, OLIVE,
         _ScheduleMoves(new_owner=OTTO), outcome,
     )
 
@@ -355,7 +443,23 @@ def _refresh(agent: SimpleNamespace, owner: str, conversation_id: str | None) ->
     incoming = _team_schedule("sched_coremem", owner, conversation_id or "")
     incoming.payload_meta.conversation_id = conversation_id
     incoming.install_mode = "refresh"
-    assert refresh_schedule_gateway_context(agent, incoming)
+    agent._schedule_store.install(
+        incoming,
+        mode="refresh",
+        team_id=agent.team_id,
+        owner_id=owner,
+        owner_vouched=True,
+        allow_team_owner_change=True,
+        system_mutation_permit_fn=lambda current, candidate: build_schedule_mutation_permit(
+            schedule=current,
+            operation=ScheduleMutationOperation.UPDATE,
+            authority_mode=ScheduleMutationAuthorityMode.TRUSTED_RUNTIME,
+            actor_principal_id=owner,
+            owner_canonical_user_id=current.payload_meta.gateway_context.canonical_user_id or owner,
+            team_id=agent.team_id,
+            candidate=candidate,
+        ),
+    )
     return agent._schedule_store.get_scheduled_message("sched_coremem")
 
 

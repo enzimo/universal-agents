@@ -9,17 +9,15 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional
 from access_control.ownership import PRIVATE_UPDATE, objective_access
+from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.access_runtime import resolve_meta_identity, verified_meta_person_id
 from custom_agents.knowledge_curation_runtime import prepare_knowledge_curation_schedule
-from custom_agents.schedule_occurrences import occurrence_task_id
-from custom_agents.schedule_permits import maybe_renew_schedule_permits, sign_system_run
-from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run
+from custom_agents.scheduled_run_contexts import ScheduledRun, sign_scheduled_run, sign_system_run_async
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
 from custom_agents.task_context_runtime import inactive_owner, run_owner, scheduled_owner_roles
-from custom_agents.schedule_context_refresh import refresh_schedule_gateway_context
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
-from custom_agents.lease_loss_wind_down import start_lease_loss_wind_down
+from custom_agents.lease_loss_wind_down import is_winding_down, start_lease_loss_wind_down
 from custom_agents.worker_handback_runtime import process_pending_handbacks
 from custom_agents.task_queue_notifications import check_queue_pressure
 from custom_agents.conversation_runtime import (
@@ -27,6 +25,7 @@ from custom_agents.conversation_runtime import (
     record_task_conversation_history,
     start_new_conversation,
 )
+from custom_agents.history_cleanup import followup_conversation_deleted
 from custom_agents.heartbeat_store import (
     HeartbeatStore,
     is_heartbeat_launcher,
@@ -34,28 +33,34 @@ from custom_agents.heartbeat_store import (
 )
 from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
-    is_internal_improvement_schedule_name,
-    prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.memory_review_runtime import (
+    CONVERSATION_WINDOW_REVIEW_KIND,
     COREMEM_AUDIT_REVIEW_KIND,
+    FACT_SUMMARY_REVIEW_KIND,
+    MAX_MEMORY_REVIEW_JOB_PICKUPS,
     USERMEM_AUDIT_REVIEW_KIND,
     enqueue_pinned_memory_audit_job,
     enqueue_stale_conversation_review_jobs,
+    handle_failed_memory_review_job,
     memory_review_schedule_kind,
     memory_review_notification_instruction,
 )
-from custom_agents.schedule_installation import prepare_install
+from storage.memory_review_repository import REVIEW_JOB_PICKUP_CAP_ERROR
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.stuck_tasks import report_stuck_tasks
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, observe_liveness
-from custom_agents.dead_letter_watch import report_dead_letters
 from custom_agents.storage_usage_runtime import keep_storage_usage_measured
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.access_request_runtime import resume_decided_access_waits
+from custom_agents.change_review_runtime import resume_decided_change_reviews
 from custom_agents.task_terminalization_runtime import (
     finish_unarchived_terminal_tasks,
     seconds_until_next_terminalization_retry,
+)
+from custom_agents.shared_work_runtime import (
+    resume_due_shared_work_waits,
+    seconds_until_next_shared_work_fallback,
 )
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
 from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
@@ -65,21 +70,16 @@ from custom_agents.turn_failure_runtime import release_orphaned_slot_when_idle
 from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     AdvanceOutcome,
-    ScheduleClaimScope,
+    claimed_occurrence_changed,
     compute_next_fire_at,
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
-from custom_agents.schedule_management import (
-    ScheduleMutationAuthorityMode,
-    ScheduleMutationOperation,
-    build_schedule_mutation_permit,
-    is_system_managed_schedule,
-)
+from custom_agents.schedule_management import is_system_managed_schedule
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -311,6 +311,18 @@ async def _notify_user_of_coalesced_scheduled_fire(
     gateway_context = getattr(notification_meta, "gateway_context", None)
     if gateway_context is None:
         return
+    # Preserve schedule-run identity/authority from the active scheduled task when the fire
+    # notification metadata omitted it, so Layer 2/3 recognize this as direct schedule_run output (C30).
+    active_gw = getattr(getattr(active_task_info, "meta", None), "gateway_context", None)
+    gw_updates: dict[str, Any] = {}
+    if not getattr(gateway_context, "scheduled_job_id", None) and scheduled_job_id:
+        gw_updates["scheduled_job_id"] = scheduled_job_id
+    if getattr(gateway_context, "task_context", None) is None and getattr(active_gw, "task_context", None) is not None:
+        gw_updates["task_context"] = active_gw.task_context
+    if getattr(gateway_context, "schedule_run", None) is None and getattr(active_gw, "schedule_run", None) is not None:
+        gw_updates["schedule_run"] = active_gw.schedule_run
+    if gw_updates and hasattr(gateway_context, "model_copy"):
+        gateway_context = gateway_context.model_copy(update=gw_updates)
     routing_key = getattr(notification_header, "response_routing_key", None)
     if not routing_key:
         return
@@ -350,11 +362,13 @@ async def _notify_user_of_coalesced_scheduled_fire(
             agent_signature=getattr(notification_header, "agent_signature", None),
         ),
     )
-    team_comms = getattr(agent, "team_comms", None)
-    send_message = getattr(team_comms, "send_message", None)
-    if not callable(send_message):
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    if getattr(agent, "_protocol1_work_bridge", None) is None and not callable(
+        getattr(getattr(agent, "team_comms", None), "send_message", None)
+    ):
         return
-    await send_message(message=envelope, routing_key=routing_key)
+    await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     append_history = getattr(
         getattr(agent, "task_manager", None), "append_history_entry", None
     )
@@ -504,107 +518,6 @@ async def _coalesce_scheduled_fire_if_active(
     return True
 
 
-async def _store_ensure(agent: Any, schedule_msg: ScheduledMessage, claim_scope: ScheduleClaimScope) -> None:
-    """Insert the schedule only when absent; a stored one keeps all of its state."""
-
-    ensured = await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.add_if_absent,
-        schedule_msg,
-        **claim_scope,
-    )
-    if ensured is None:
-        return
-    if ensured:
-        agent._logger.info(
-            "[%s] ScheduledMessage %s installed once. Next fire at %s",
-            agent.id,
-            schedule_msg.schedule_id,
-            schedule_msg.next_fire_at,
-        )
-        return
-    persisted = await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.get_scheduled_message, schedule_msg.schedule_id
-    )
-    agent._logger.info(
-        "[%s] ScheduledMessage %s already exists; preserved persisted state and next fire at %s.",
-        agent.id,
-        schedule_msg.schedule_id,
-        getattr(persisted, "next_fire_at", None),
-    )
-
-
-async def _store_replace(agent: Any, schedule_msg: ScheduledMessage, claim_scope: ScheduleClaimScope) -> None:
-    """Replace the row; a stored system schedule needs the trusted-runtime permit for this exact change."""
-
-    existing = await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.get_scheduled_message, schedule_msg.schedule_id
-    )
-    runtime_permit = (
-        build_schedule_mutation_permit(
-            schedule=existing,
-            operation=ScheduleMutationOperation.UPDATE,
-            authority_mode=ScheduleMutationAuthorityMode.TRUSTED_RUNTIME,
-            actor_principal_id=str(getattr(agent, "id", "") or "runtime"),
-            owner_canonical_user_id=str(
-                owner_canonical_user_id_for_schedule(existing) or ""
-            ),
-            team_id=str(getattr(agent, "team_id", "") or ""),
-            candidate=schedule_msg,
-        )
-        if existing is not None and is_system_managed_schedule(existing)
-        else None
-    )
-    store_kwargs: dict[str, Any] = dict(claim_scope)
-    if runtime_permit is not None:
-        store_kwargs["system_mutation_permit"] = runtime_permit
-    await agent.task_manager.operations_runtime.run(
-        agent._schedule_store.add, schedule_msg, **store_kwargs
-    )
-    agent._logger.info(
-        "[%s] ScheduledMessage %s stored. Next fire at %s",
-        agent.id,
-        schedule_msg.schedule_id,
-        schedule_msg.next_fire_at,
-    )
-
-
-async def handle_scheduled_message(
-    agent: Any,
-    msg: ScheduledMessage,
-    *,
-    msg_header: Optional[MessageHeader] = None,
-    msg_meta: Optional[MessageMeta] = None,
-) -> None:
-    """Install a schedule another runtime process sent (the gateway, InternalImprovementAgent).
-
-    Its ``install_mode`` decides what happens to a stored schedule with the
-    same id. A model's ``schedule_message`` action never comes here; it only
-    creates (``schedule_installation.create_schedule_from_turn_action``).
-    """
-
-    if msg.install_mode == "refresh":
-        # Only the person and session of an existing runtime-managed schedule
-        # change; nothing is installed (custom_agents.schedule_context_refresh).
-        await agent.task_manager.operations_runtime.run(
-            partial(refresh_schedule_gateway_context, agent), msg.model_copy(deep=True)
-        )
-        return
-    if is_internal_improvement_schedule_name(msg.schedule_name):
-        # Only TeamArchitect installs this reserved schedule, exactly as
-        # InternalImprovementAgent asks for it (logged when refused).
-        reserved = prepare_internal_improvement_schedule_for_manager(agent, msg)
-        if reserved is None:
-            return
-        msg = reserved
-    schedule_msg, claim_scope = await prepare_install(agent, msg, msg_header, msg_meta)
-    if schedule_msg.install_mode == "ensure":
-        await _store_ensure(agent, schedule_msg, claim_scope)
-    else:
-        await _store_replace(agent, schedule_msg, claim_scope)
-    if agent._scheduler_wake:
-        agent._scheduler_wake.set()
-
-
 async def _heartbeat_item_objective_is_inactive(agent: Any, item: Any) -> bool:
     objective_id = str(getattr(item, "objective_id", "") or "").strip()
     if not objective_id:
@@ -659,7 +572,9 @@ async def _dispatch_heartbeat_item_to_worker(
             agent_signature=internal_header.agent_signature,
         ),
     )
-    await agent.team_comms.send_message(message=outbound, routing_key=routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=outbound, routing_key=routing_key)
     agent._logger.info(
         "[%s] Heartbeat item %s dispatched to %s with conversation_id=%s.",
         agent.id,
@@ -693,6 +608,9 @@ def _heartbeat_item_meta(agent: Any, scheduled_message: ScheduledMessage, item: 
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.conversation_id = item.conversation_id
     internal_meta.followup_to_task_id = None
@@ -756,19 +674,33 @@ async def _prepared_heartbeat_run(
         )
         return None
 
-    task_id = occurrence_task_id(scheduled_message, heartbeat_item_id=item.heartbeat_item_id)
-    assert task_id is not None
+    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
+    # Persisted launchers always have a due time. A directly constructed
+    # launcher has only its creation time, which still identifies that fire.
+    expected_task_id = expected_scheduled_run_task_id(
+        scheduled_message,
+        heartbeat_item_id=item.heartbeat_item_id,
+    )
+    if expected_task_id is None:
+        raise ValueError(
+            f"Could not derive heartbeat run task_id for schedule {scheduled_message.schedule_id!r} "
+            f"item {item.heartbeat_item_id!r}"
+        )
     task = Task(
-        task_id=task_id,
+        task_id=expected_task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=item.instruction,
     )
     internal_header = (
-        scheduled_message.payload_header.model_copy(deep=True)
+        scheduled_message.payload_header.model_copy(
+            deep=True, update={"verified_issuer_kind": "scheduler"}
+        )
         if scheduled_message.payload_header is not None
         else MessageHeader(
             from_agent_id=agent.id,
             to_routing_path=RoutingType.SELF_ROUTE.value,
+            verified_issuer_kind="scheduler",
         )
     )
     internal_meta = _heartbeat_item_meta(agent, scheduled_message, item)
@@ -776,9 +708,13 @@ async def _prepared_heartbeat_run(
     if inactive_owner(owner, schedule_id=item.heartbeat_item_id):
         return None
     if item.objective_id:
+        schedule_store = getattr(agent, "_schedule_store", None)
+        vouched = bool(schedule_store is not None and schedule_store.is_owner_vouched(scheduled_message.schedule_id))
         roles = scheduled_owner_roles(
-            internal_meta.gateway_context, owner, schedule_id=item.heartbeat_item_id,
+            owner,
+            schedule_id=item.heartbeat_item_id,
             system_managed=is_system_managed_schedule(scheduled_message),
+            owner_vouched=vouched,
         ) if owner is not None else ()
         if not await _heartbeat_objective_allowed(
             agent, scheduled_message, item, person_id=_person_id(owner), roles=roles,
@@ -825,8 +761,9 @@ async def _signed_heartbeat_runs(
             claim_token,
             item.heartbeat_item_id,
             run.owner,
-            run.task.task_id,
             heartbeat_item_id=item.heartbeat_item_id,
+            root_task_id=run.task.task_id,
+            require_wire_token=bool(item.target_agent_type),
         )
         if not await sign_scheduled_run(agent, run.meta, signing):
             return None
@@ -877,36 +814,85 @@ async def _start_heartbeat_run(
             named_agent_type=agent.named_agent_type, execution_digest=execution_digest(scheduled_message),
             agent_id=agent.id, claim_token=claim_token,
         )
-    await agent.task_manager.operations_runtime.run(
-        store.mark_item_run_started, item.heartbeat_item_id
-    )
-    worker_dispatched = await _dispatch_heartbeat_item_to_worker(
-        agent,
-        store=store,
-        item=item,
-        task=task,
-        internal_header=internal_header,
-        internal_meta=internal_meta,
-    )
-    if worker_dispatched is not None:
-        return worker_dispatched
-    if await _coalesce_scheduled_fire_if_active(
-        agent,
-        item.heartbeat_item_id,
-        schedule_id=scheduled_message.schedule_id,
-    ):
-        await agent.task_manager.operations_runtime.run(
-            store.mark_item_run_finished, item.heartbeat_item_id, success=False
+    if not item.target_agent_type:
+        # A crash-retry pass of the same launcher tick derives the exact same
+        # deterministic task_id. Return early before mutating item run state so an
+        # in-flight or already-archived first run is never marked failed or restarted.
+        existing_task = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
         )
-        return False
+        archived_task = (
+            None
+            if existing_task is not None
+            else await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_from_db, task.task_id
+            )
+        )
+        if existing_task is not None or archived_task is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s is already admitted or archived; skipping duplicate dispatch. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
+        if await _coalesce_scheduled_fire_if_active(
+            agent,
+            item.heartbeat_item_id,
+            schedule_id=scheduled_message.schedule_id,
+        ):
+            return False
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+    else:
+        await agent.task_manager.operations_runtime.run(
+            store.mark_item_run_started, item.heartbeat_item_id
+        )
+        worker_dispatched = await _dispatch_heartbeat_item_to_worker(
+            agent,
+            store=store,
+            item=item,
+            task=task,
+            internal_header=internal_header,
+            internal_meta=internal_meta,
+        )
+        if worker_dispatched is not None:
+            return worker_dispatched
     # The item's run is signed before it starts (_signed_heartbeat_runs), so
     # its meta proves whom the task works for.
+    from storage.task_custody_repository import TaskCustodyFinished
+
     owner_person_id = await asyncio.to_thread(verified_meta_person_id, agent, internal_meta)
-    if not await agent.task_manager.operations_runtime.run(
-        agent.task_manager.add_task, task, internal_header, internal_meta,
-        owner_person_id=owner_person_id,
-        **({"schedule_admission": admission} if admission is not None else {}),
-    ):
+    try:
+        admitted = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.add_task, task, internal_header, internal_meta,
+            owner_person_id=owner_person_id,
+            **({"schedule_admission": admission} if admission is not None else {}),
+        )
+    except TaskCustodyFinished:
+        agent._logger.info(
+            "[%s] Heartbeat item %s occurrence %s was already archived concurrently; skipping duplicate dispatch. "
+            "event=heartbeat_occurrence_already_archived",
+            agent.id,
+            item.heartbeat_item_id,
+            task.task_id,
+        )
+        return True
+    if not admitted:
+        existing_after = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task.task_id
+        )
+        if existing_after is not None:
+            agent._logger.info(
+                "[%s] Heartbeat item %s occurrence %s was already admitted concurrently; keeping active run. "
+                "event=heartbeat_occurrence_already_admitted",
+                agent.id,
+                item.heartbeat_item_id,
+                task.task_id,
+            )
+            return True
         agent._logger.warning(
             "[%s] Could not admit heartbeat item %s as task %s; leaving it "
             "for retry on next tick.",
@@ -1066,6 +1052,66 @@ async def enqueue_provider_overload_retry(
     return True
 
 
+def _collect_pending_memory_review_job_ids(
+    agent: Any,
+    *,
+    review_kind: str,
+    owner: str,
+    mem_review_agent_type: str,
+    initial_ids: set[str],
+) -> set[str]:
+    allowed_review_kinds = {review_kind}
+    if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        allowed_review_kinds.add(FACT_SUMMARY_REVIEW_KIND)
+    known_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    store = agent._memory_review_store
+    for job in store.list_review_jobs(
+        limit=1000,
+        owner_team_id=agent.team_id,
+        owner_named_agent_type=mem_review_agent_type,
+        pending_only=True,
+    ):
+        job_review_kind = job.source_payload.get("review_kind")
+        if not (
+            job.owner_team_id == agent.team_id
+            and job.owner_named_agent_type == mem_review_agent_type
+            and job.status in {"queued", "claimed"}
+            and job_review_kind in allowed_review_kinds
+            and (job_review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
+        ):
+            continue
+        seen_ids.add(job.review_job_id)
+        outcome, updated_job = store.record_review_job_pickup(
+            job.review_job_id,
+            owner_team_id=agent.team_id,
+            owner_named_agent_type=mem_review_agent_type,
+            max_pickups=MAX_MEMORY_REVIEW_JOB_PICKUPS,
+        )
+        if outcome in {"picked", "claimed_active"}:
+            known_ids.add(job.review_job_id)
+        elif outcome == "failed_at_cap":
+            agent._logger.warning(
+                "[%s] Failed unresolved memory review job %s after reaching pickup cap. "
+                "event=memory_review_job_pickup_cap_reached review_job_id=%s review_kind=%s max_pickups=%s",
+                agent.id,
+                job.review_job_id,
+                job.review_job_id,
+                job_review_kind,
+                MAX_MEMORY_REVIEW_JOB_PICKUPS,
+            )
+            handle_failed_memory_review_job(
+                updated_job or job,
+                conversation_store=getattr(agent, "_conversation_store", None),
+                pinned_memory_repository=getattr(agent, "_pinned_memory_repository", None),
+                reason=REVIEW_JOB_PICKUP_CAP_ERROR,
+                count_as_failure=True,
+                logger=getattr(agent, "_logger", None),
+            )
+    known_ids.update(initial_ids - seen_ids)
+    return known_ids
+
+
 def prepare_memory_review_schedule(
     agent: Any,
     schedule_id: str,
@@ -1136,16 +1182,15 @@ def prepare_memory_review_schedule(
 
     # A crash after creating review jobs but before admitting the occurrence
     # must reuse the saved jobs. Claimed jobs are retained for outcome review.
-    known_ids = {job.job_id for job in jobs}
-    for job in agent._memory_review_store.list_review_jobs(limit=1000, owner_team_id=agent.team_id, owner_named_agent_type=MEM_REVIEW_AGENT_TYPE, pending_only=True):
-        if (
-            job.owner_team_id == agent.team_id
-            and job.owner_named_agent_type == MEM_REVIEW_AGENT_TYPE
-            and job.status in {"queued", "claimed"}
-            and job.source_payload.get("review_kind") == review_kind
-            and (review_kind == COREMEM_AUDIT_REVIEW_KIND or job.source_payload.get("canonical_user_id") == owner)
-        ):
-            known_ids.add(job.review_job_id)
+    # The person's stale-conversation schedule also picks up pending fact-summary
+    # jobs made for that person whose post-turn dispatch was missed or unsigned.
+    known_ids = _collect_pending_memory_review_job_ids(
+        agent,
+        review_kind=review_kind,
+        owner=owner,
+        mem_review_agent_type=MEM_REVIEW_AGENT_TYPE,
+        initial_ids={job.job_id for job in jobs},
+    )
     prepared = scheduled_message.model_copy(deep=True)
     prepared.payload.problem_statement = (
         "Perform this scheduled memory review locally. Use get_memory_review_job "
@@ -1276,6 +1321,8 @@ async def _enqueue_runtime_schedule(
     agent: Any,
     schedule_id: str,
     scheduled_message: ScheduledMessage,
+    *,
+    claim_token: Optional[str] = None,
 ) -> Optional[bool]:
     """Fires of the runtime's own schedule kinds, which have their own paths; None for any other schedule.
 
@@ -1285,7 +1332,9 @@ async def _enqueue_runtime_schedule(
     spec = system_schedule_spec_for_name(scheduled_message.schedule_name)
     kind = spec.kind if spec is not None else None
     if kind is SystemScheduleKind.INTERNAL_IMPROVEMENT:
-        return await enqueue_internal_improvement_job(agent, schedule_id, scheduled_message)
+        return await enqueue_internal_improvement_job(
+            agent, schedule_id, scheduled_message, claim_token=claim_token
+        )
     if kind is SystemScheduleKind.ISOLATED_RECOVERY_CHECKPOINT:
         return await enqueue_isolated_recovery_checkpoint(agent, schedule_id, scheduled_message)
     if kind is SystemScheduleKind.PROVIDER_OVERLOAD_RETRY:
@@ -1305,11 +1354,15 @@ def _fired_task(
     )
     if schedule_admission is not None:
         task.task_id = schedule_admission.task_id
-    else:
-        deterministic_task_id = occurrence_task_id(scheduled_message)
-        task.task_id = (
-            deterministic_task_id if deterministic_task_id is not None else new_id("task_id")
-        )
+    elif is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
+        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
+        expected_task_id = expected_scheduled_run_task_id(scheduled_message)
+        if expected_task_id is None:
+            raise ValueError(
+                f"Could not derive scheduled run task_id for schedule {scheduled_message.schedule_id!r}"
+            )
+        task.task_id = expected_task_id
     return task
 
 
@@ -1317,11 +1370,14 @@ def _fired_header_and_meta(
     agent: Any, scheduled_message: ScheduledMessage, task: Task
 ) -> tuple[MessageHeader, MessageMeta]:
     internal_header = (
-        scheduled_message.payload_header.model_copy(deep=True)
+        scheduled_message.payload_header.model_copy(
+            deep=True, update={"verified_issuer_kind": "scheduler"}
+        )
         if scheduled_message.payload_header is not None
         else MessageHeader(
             from_agent_id=agent.id,
             to_routing_path=RoutingType.SELF_ROUTE.value,
+            verified_issuer_kind="scheduler",
         )
     )
     internal_meta = (
@@ -1333,6 +1389,9 @@ def _fired_header_and_meta(
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.objective_id = scheduled_message.objective_id or getattr(
         internal_meta, "objective_id", None
@@ -1381,6 +1440,7 @@ def _with_conversation(
             msg_meta=meta,
             owner_person_id=owner_person_id,
             owner_named_agent_type=getattr(agent, "named_agent_type", None),
+            deleted_by_cleanup=partial(followup_conversation_deleted, agent),
         )
     except ValueError as exc:
         agent._logger.warning(
@@ -1473,22 +1533,6 @@ def _runs_for_nobody(scheduled_message: ScheduledMessage) -> bool:
     return spec is not None and spec.system_work
 
 
-def _sign_for_nobody(agent: Any, meta: Any, schedule_id: str, *, root_task_id: str | None = None) -> bool:
-    """Sign a run as system work for no person; False (logged) when nothing could sign it."""
-
-    sign_system_run(agent, meta, schedule_id=schedule_id, root_task_id=root_task_id)
-    gateway_context = getattr(meta, "gateway_context", None)
-    if getattr(gateway_context, "task_context", None) or getattr(gateway_context, "schedule_run", None):
-        return True
-    agent._logger.warning(
-        "A scheduled run for no person could not be signed; it waits for the next try. "
-        "event=system_work_run_unsigned agent_id=%s schedule_id=%s",
-        getattr(agent, "id", None),
-        schedule_id,
-    )
-    return False
-
-
 async def _enqueue_owner_run(
     agent: Any,
     schedule_id: str,
@@ -1498,6 +1542,7 @@ async def _enqueue_owner_run(
     is_aar_review_schedule: bool,
     schedule_admission: ScheduleOccurrenceV1 | None,
     claim_token: Optional[str] = None,
+    from_runtime_mailbox: bool = False,
 ) -> bool:
     """A schedule's run as a task that works for its owner.
 
@@ -1530,45 +1575,42 @@ async def _enqueue_owner_run(
     gateway_context = getattr(internal_meta, "gateway_context", None)
     if getattr(gateway_context, "scheduled_job_id", None):
         scheduled_job_id = gateway_context.scheduled_job_id
-    # Each firing gets a fresh context signed by the scheduler for the owner,
-    # in this process or by the manager for a worker process without the key.
-    # A kind whose runs work for no person (system schedule table,
-    # ``system_work``) is signed as system work instead.
+    # Each firing gets its protocol 1 identity from the schedule's standing
+    # permit or from svc.scheduler (run_context.sign). TeamLead runs on protocol 1
+    # ask svc.scheduler first for a per-run root_task token bound to task.task_id
+    # so any delegated subtask carries a real root_task authority token (C30).
+    # A kind whose runs work for no person (system schedule table, ``system_work``)
+    # is signed as system work instead.
+    prefer_wire_token = bool(
+        getattr(agent, "is_team_lead", False)
+        and getattr(agent, "_protocol1_work_bridge", None) is not None
+        and claim_token
+        and not from_runtime_mailbox
+    )
     if for_nobody:
-        if not await asyncio.to_thread(
-            _sign_for_nobody, agent, internal_meta, scheduled_job_id, root_task_id=task.task_id
+        if not await sign_system_run_async(
+            agent,
+            internal_meta,
+            schedule_id=scheduled_job_id,
+            claim_token=claim_token,
+            root_task_id=task.task_id,
+            prefer_wire_token=prefer_wire_token,
         ):
             return False
     elif not await sign_scheduled_run(
         agent,
         internal_meta,
-        ScheduledRun(scheduled_message, claim_token, scheduled_job_id, owner, task.task_id),
+        ScheduledRun(
+            scheduled_message,
+            claim_token,
+            scheduled_job_id,
+            owner,
+            from_runtime_mailbox=from_runtime_mailbox,
+            root_task_id=task.task_id,
+            prefer_wire_token=prefer_wire_token,
+        ),
     ):
         return False
-    # Persist the newly signed gateway_context onto the turn that
-    # _with_conversation recorded before signing, so parented lookups from
-    # workers and after TeamLead completes the run see the real run context.
-    signed_gateway_context = getattr(internal_meta, "gateway_context", None)
-    conversation_store = getattr(agent, "_conversation_store", None)
-    if (
-        task.parent_task_id is None
-        and not is_aar_review_schedule
-        and conversation_store is not None
-        and signed_gateway_context is not None
-        and hasattr(conversation_store, "update_turn_gateway_context")
-    ):
-        payload = (
-            signed_gateway_context.model_dump(mode="json")
-            if hasattr(signed_gateway_context, "model_dump")
-            else dict(signed_gateway_context)
-        )
-        await agent.task_manager.operations_runtime.run(
-            partial(
-                conversation_store.update_turn_gateway_context,
-                task_id=task.task_id,
-                gateway_context=payload,
-            )
-        )
     if await _coalesce_scheduled_fire_if_active(
         agent,
         scheduled_job_id,
@@ -1601,8 +1643,9 @@ async def enqueue_fired_scheduled_task(
 ) -> bool:
     """Handle one fire: the runtime's own kinds by their paths, anything else as a run for its owner.
 
-    ``claim_token`` is this agent's claim on the schedule row; a worker
-    without the scheduler key shows it to the manager to get the run signed.
+    ``claim_token`` is this agent's claim on the schedule row; an agent host
+    without a standing permit shows it to ``team_services.scheduler``
+    (``run_context.sign`` on ``svc.scheduler``) to get the run signed.
     """
 
     if str(scheduled_message.schedule_name or "").startswith(OBSOLETE_DELEGATION_ASSURANCE_PREFIX):
@@ -1629,7 +1672,9 @@ async def enqueue_fired_scheduled_task(
         # occurrence is done without a run.
         return True
     scheduled_message = prepared
-    handled = await _enqueue_runtime_schedule(agent, schedule_id, scheduled_message)
+    handled = await _enqueue_runtime_schedule(
+        agent, schedule_id, scheduled_message, claim_token=claim_token
+    )
     if handled is not None:
         return handled
     is_aar_review_schedule = str(scheduled_message.schedule_name or "").startswith(
@@ -1662,6 +1707,7 @@ async def enqueue_fired_scheduled_task(
         is_aar_review_schedule=is_aar_review_schedule,
         schedule_admission=schedule_admission,
         claim_token=claim_token,
+        from_runtime_mailbox=from_runtime_mailbox,
     )
 
 
@@ -1845,7 +1891,9 @@ async def enqueue_isolated_recovery_checkpoint(
         ),
         msg_meta=outgoing_meta,
     )
-    await agent.team_comms.send_message(message=envelope, routing_key=routing_key)
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     return True
 
 
@@ -1941,6 +1989,34 @@ async def _wait_for_scheduler_wake(agent: Any, timeout_seconds: float) -> None:
         pass
 
 
+async def _resume_due_timed_waits_step(agent: Any) -> None:
+    """Resume any task whose timed wait (wait / long_wait) has reached its resume time.
+
+    Skipped while the agent winds down (``lease_loss_wind_down``): its wind-down
+    loop resumes due timed waits itself, between the checks of each poll. During
+    a contract drain this pass still runs, and a resume here could land between
+    a deadline poll's snapshot and the step that fails what remains, which would
+    then fail a resumed task with the message for a person's wait.
+    """
+
+    if is_winding_down(agent):
+        return
+    try:
+        await resume_due_timed_waits(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for due timed waits. event=timed_wait_check_failed agent_id=%s",
+            agent.id,
+        )
+    try:
+        await resume_due_shared_work_waits(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for due shared-work wait fallbacks. event=shared_work_wait_check_failed agent_id=%s",
+            agent.id,
+        )
+
+
 async def _scheduler_pass(
     agent: Any,
     claim_retry_deadlines: dict[str, datetime],
@@ -1948,12 +2024,24 @@ async def _scheduler_pass(
 ) -> float | None:
     """Run one pass; return the idle wait, or None to start the next pass now."""
     from custom_agents.agent_instantiation_service import renew_runtime_launch
+    from custom_agents.internal_improvement_runtime import (
+        retry_internal_improvement_schedule_ensure_if_pending,
+    )
 
     observe_liveness(agent)
+    retry_internal_improvement_schedule_ensure_if_pending(agent)
     await agent.task_manager.operations_runtime.run(partial(renew_runtime_launch, agent))
     await agent._refresh_self_agent_state()
     await check_queue_pressure(agent)
-    await agent._recover_stalled_subtasks()
+    # A failing watchdog step must not skip the steps below on every pass while its cause lasts.
+    try:
+        await agent._recover_stalled_subtasks()
+    except Exception:
+        agent._logger.exception(
+            "The delegated-task watchdog failed in this pass; the pass goes on. "
+            "event=subtask_watchdog_pass_failed agent_id=%s",
+            agent.id,
+        )
     # A task taken over after a restart may wait on a decision whose notice
     # went to its previous agent; find such decisions in the access store.
     try:
@@ -1961,6 +2049,13 @@ async def _scheduler_pass(
     except Exception:
         agent._logger.exception(
             "Could not check for decided access requests. event=access_decision_check_failed agent_id=%s",
+            agent.id,
+        )
+    try:
+        await resume_decided_change_reviews(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for decided change reviews. event=change_review_decision_check_failed agent_id=%s",
             agent.id,
         )
     # A task whose set_up_tools run ended without resuming it (a lost wake-up,
@@ -1973,14 +2068,7 @@ async def _scheduler_pass(
             "event=setup_run_recovery_failed agent_id=%s",
             agent.id,
         )
-    # Resume any task whose timed wait (wait / long_wait) has reached its resume time.
-    try:
-        await resume_due_timed_waits(agent)
-    except Exception:
-        agent._logger.exception(
-            "Could not check for due timed waits. event=timed_wait_check_failed agent_id=%s",
-            agent.id,
-        )
+    await _resume_due_timed_waits_step(agent)
     # Finish and archive any terminal tasks whose earlier pass hit a storage, reply, or effect error.
     try:
         await finish_unarchived_terminal_tasks(
@@ -2026,23 +2114,29 @@ async def _scheduler_pass(
             "Could not send progress notes on delegated work. event=delegation_progress_failed agent_id=%s",
             agent.id,
         )
+    # Periodic holder task.progress checkpoints (<=5m) and cut-off deadline execution (11A.10, C23).
+    try:
+        from custom_agents.pending_report_runtime import run_holder_cutoff_pass
+
+        await run_holder_cutoff_pass(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not run holder checkpoint and cut-off deadline pass. "
+            "event=holder_cutoff_pass_failed agent_id=%s",
+            agent.id,
+        )
     # Tell people about stuck schedules, failing scheduled jobs and stuck tasks,
     # and when they work again.
     await report_stuck_schedules(agent)
     await report_failing_scheduled_runs(agent)
     observe_liveness(agent)
     await report_stuck_tasks(agent)
-    # Tell administrators about messages set aside since the last pass.
-    await report_dead_letters(agent)
     # The team lead measures people's stored data in a task of its own, at start
     # and daily, whatever the maintenance schedules are set to.
     keep_storage_usage_measured(agent)
     # A task left holding the work slot with no turn must not block the queue
     # until new work happens to arrive.
     await release_orphaned_slot_when_idle(agent)
-    # The team lead in the manager process issues and renews schedules' run
-    # permits, so workers without the key need not ask it for each run.
-    await maybe_renew_schedule_permits(agent)
 
     can_claim_scheduled_work, parallel_only = await _schedule_claim_scope(agent)
     now = datetime.now(timezone.utc)
@@ -2078,9 +2172,15 @@ async def _schedule_claim_scope(agent: Any) -> tuple[bool, bool]:
     2026-10-29). At the limit of parallel lanes such a run waits in the queue
     like any other parallel request. Before, every claim waited for the main
     lane, so these runs started late whenever ordinary work was running.
+
+    An agent whose process runs another message contract claims none
+    (``custom_agents.contract_drain``): a fired run is admitted as this
+    agent's own task, which a draining agent must not take on. The schedule
+    stays due and unclaimed, so the next team lead, on the installation's
+    contract, fires it once at its first pass and moves it on from then.
     """
 
-    if getattr(agent, "paused", False):
+    if getattr(agent, "paused", False) or is_contract_draining(agent):
         return False, False
     task_manager = getattr(agent, "task_manager", None)
     main_lane_free = not getattr(agent, "main_lane_busy", False) and (
@@ -2175,12 +2275,7 @@ async def _fire_claimed_schedule(
 
 
 def _claimed_occurrence_changed(claimed: dict[str, Any], due_at: str, now: datetime) -> bool:
-    if due_at != claimed["next_fire_at"]:
-        return True
-    due = datetime.fromisoformat(due_at)
-    if due.tzinfo is None:
-        due = due.replace(tzinfo=timezone.utc)
-    return due > now
+    return claimed_occurrence_changed(claimed, due_at, now)
 
 
 async def _release_retimed_claim(agent: Any, claimed: dict[str, Any], next_fire_at: str) -> None:
@@ -2291,6 +2386,9 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     next_timed_wait = await seconds_until_next_resume(agent)
     if next_timed_wait is not None:
         sleep_seconds = min(sleep_seconds, next_timed_wait)
+    next_shared_work_wait = await seconds_until_next_shared_work_fallback(agent)
+    if next_shared_work_wait is not None:
+        sleep_seconds = min(sleep_seconds, next_shared_work_wait)
     next_terminalization = await seconds_until_next_terminalization_retry(agent)
     if next_terminalization is not None:
         sleep_seconds = min(sleep_seconds, next_terminalization)

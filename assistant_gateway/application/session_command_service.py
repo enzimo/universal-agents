@@ -25,7 +25,6 @@ from assistant_gateway.domain.sessions import (
     SessionRecord,
     SessionSearchRecord,
 )
-from assistant_gateway.application.session_service import with_parallel_mark_notice
 from assistant_gateway.ports.repositories import RequestRepository, SessionRepository
 from time_presentation import format_user_timestamp
 
@@ -356,11 +355,7 @@ class GatewaySessionCommandService:
             )
         return SessionCommandResult(
             request.current_session_key,
-            with_parallel_mark_notice(
-                f"Active conversation: {conversation.conversation_id}",
-                before=session,
-                after=selected,
-            ),
+            f"Active conversation: {conversation.conversation_id}",
         )
 
     def _rename_session(self, request: SessionCommandRequest) -> SessionCommandResult:

@@ -1,0 +1,64 @@
+{
+  "protocol": "1.0",
+  "kind": "tool.setup.request",
+  "message_id": "01928f3a-7b2c-711f-8000-00000000011f",
+  "idempotency_key": "tool.setup.request:AZ_z54toYcnKnhI5IATQeidPJyuBKG3h46lyFn4oBU0",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "edge",
+    "id": "web"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.work.edge.web",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-23T04:30:00.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7014-8000-000000000014",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-23T04:29:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "YI47WM0ykpmqSDOE5-zlFeKCiXJH2eYoTlqhsUCfLwvTkFX6OYE46T8CgZ0rpU1lakD_thYk055oIHA8zlyCBw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "setup_request_id": "setup_1",
+    "task_id": "task_root_1",
+    "root_task_id": "task_root_7f",
+    "delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0",
+    "tool_id": "mcp:example.calendar",
+    "reason": "Read your calendar to plan the meeting.",
+    "setup": {
+      "type": "external_step",
+      "owner": "person",
+      "step_id": "connect_calendar"
+    }
+  },
+  "body_digest": "EgUks9Mn-m_1O15Lt5zapkvOK2D_449gDunfcEU_Z2c",
+  "signature": "QOz0bs6GpnxJWoBA7SpdoyzLca-asSOPRDOmh5oD52ar5Ni678zRuux9Tuv44W6rus8aPSDdgAEgQ75Fp8g1Aw"
+}

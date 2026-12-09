@@ -176,6 +176,15 @@ operator).
   operator's `mcp.load_retry_window_minutes`) and then tell administrators in
   the Inbox; `find_tools` and `mcp_connections(action="list")` show the reason
   (`load_status`), so tell the person instead of asking for a restart.
+- **Team knowledge pages**: in work for a person, `team/` page changes wait
+  as proposals under **Knowledge → My proposals** unless the person approved
+  ahead of time with `fn:knowledge_publish`. Before writing several team pages
+  for one request, call `request_access` once for it (level write, lifetime
+  until_revoked, `hand_on=true` when workers write them) and name the pages;
+  the person approves for this request or keeps it, or has already turned on
+  **Let agents publish team pages without asking** on the Knowledge page.
+  Changes with flagged private details still wait for review, and one-time
+  requests for it are refused.
 - **Code**: shell commands and Python run in a sandbox that reaches the
   person's own folder and the shared `team/` and `agents/` folders, and the
   network through internet access. Running outside the sandbox
@@ -192,6 +201,33 @@ operator).
 - Folders outside the workspace reach agents only as **data folders** that an
   administrator registers (`/access folders`, the Access page's Files tab, or
   a proposal); agents still need access to each one when access control is on.
+- A block on a folder or file path stops file tools from opening it and keeps
+  the containing folder out of sandboxed code; sibling files stay readable and
+  the blocked file's name still appears in its parent folder's listing. Every
+  existing path component below a registered root must match its exact on-disk
+  spelling (letter case and Unicode form) across file tools, requests,
+  proposals, grants, blocks and shares: misspellings are refused with the
+  disk's exact spelling up to the first mismatched component, and stored
+  misspelled folder grants are skipped for code mounts. Paths that do not exist
+  yet are accepted as typed (so a block added for a future path will not cover
+  a file created later under a different spelling; gateway startup alerts
+  administrators in the Inbox about confirmed stored mismatches or legacy
+  file-path grants without deleting stored rows). A folder holding a path
+  TeamLead is blocked from is not passed on to workers; the worker asks with
+  `request_access` and a person decides.
+- Folder grants only open folders: `request_access`, `propose_access_change`,
+  `/access grant`, `assistant_cli access grant`, and approval apply steps
+  refuse a folder grant whose path names an existing file and tell you to grant
+  the containing folder instead (or `/share` for a person's own file). Blocks
+  and private person folders are refused before disk checks. `request_access`
+  and `propose_access_change` refuse a file path or misspelling at once only
+  when you can already read the folder holding the path; otherwise the request
+  goes to review unchanged and the same check runs when it is applied. A
+  request refused when applied comes back with status `refused` and a reason
+  (for example, that the path is a file): nothing was granted, so ask again
+  only with the corrected target the reason names; in an access workflow it
+  holds its step open until the corrected request succeeds. Blocks on file paths and
+  `/share` single-file shares remain allowed.
 
 ## Platform changes
 
@@ -244,7 +280,7 @@ operator).
   objectives, sessions, grants, personal account links and credentials are
   deleted at once, and their folder, personal memory, own knowledge pages and conversations are
   held for `gateway.users.removed_data_retention_days` (7 by default) before
-  a maintenance run deletes them. `/user restore <usr_...>` brings a removed
+  `team_services`'s periodic upkeep sweep deletes them. `/user restore <usr_...>` brings a removed
   person back with the held data while it is held. The team's own schedules
   they owned move to another administrator in new conversations, and heartbeat
   checks get new conversations before their launcher changes owner. If that

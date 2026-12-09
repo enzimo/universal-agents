@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Protocol
+from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
 from strands.agent.agent_result import AgentResult
 
@@ -14,7 +14,6 @@ from custom_agents.task_records import TaskInfo
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.tool_call_limits import ToolCallLimitExceeded
-from custom_tools.runtime_context import DurableWaitPaused, DurableWaitRequest
 from custom_tools.tool_stop import ToolStop
 from custom_messages.contracts.envelope_v1 import (
     CommsMessage,
@@ -26,6 +25,7 @@ from custom_messages.contracts.task_v1 import (
     Task,
     TaskHistoryEntry,
     TaskQuery,
+    TaskSteering,
 )
 from custom_messages.enums import (
     RecoverablePauseTrigger,
@@ -69,6 +69,7 @@ class TurnRuntimeSettings:
     # Waits one task may start before it is stopped (task_wait_limit.MAX_WAITS_PER_TASK);
     # None (test doubles) checks nothing.
     max_waits_per_task: Optional[int] = None
+    blob_store: Optional[Any] = None
 
 
 class ClearActiveExecutionContextOperation(Protocol):
@@ -288,8 +289,8 @@ class EmitActivityEventOperation(Protocol):
     ) -> None: ...
 
 
-class BindTurnStrandsAgentOperation(Protocol):
-    def __call__(self, *, task_id: Optional[str]) -> None: ...
+class EnsureFreshStrandsAgentForNewTurnOperation(Protocol):
+    def __call__(self, *, task_id: Optional[str]) -> bool: ...
 
 
 class GetTaskInfoOperation(Protocol):
@@ -328,19 +329,19 @@ class RequeueTaskAfterFailoverOperation(Protocol):
     ) -> bool: ...
 
 
-class PauseForDurableWaitOperation(Protocol):
+class SendInterruptRequestForResultOperation(Protocol):
     async def __call__(
         self,
         *,
-        wait_request: DurableWaitRequest,
+        result: Any,
         task: Task,
+        msg_header: MessageHeader,
         msg_meta: MessageMeta,
+        invoke_kwargs: Dict[str, Any],
+        callback_handler: Callable[..., None],
+        full_prompt: str,
         start_notes: Optional[TurnStartNotes] = ...,
-    ) -> DurableWaitPaused: ...
-
-
-class ReplaceCorruptedStrandsAgentOperation(Protocol):
-    def __call__(self) -> None: ...
+    ) -> TaskSteering: ...
 
 
 class ShouldNotifyUserOperation(Protocol):
@@ -357,6 +358,43 @@ class SummarizeTaskHistoryMarkdownOperation(Protocol):
         include_system: bool = ...,
         include_agent: bool = ...,
         include_execution_digest: bool = ...,
+    ) -> str: ...
+
+
+def _noop_steering_turn_mark(_task_id: Optional[str]) -> None:
+    return None
+
+
+def _noop_steering_hold_timed_out(_task_id: Optional[str]) -> bool:
+    return False
+
+
+async def _noop_async_optional_context(task_id: Optional[str]) -> Optional[str]:
+    _ = task_id
+    return None
+
+
+class BuildTurnContextOperation(Protocol):
+    async def __call__(self, task_id: Optional[str]) -> Optional[str]: ...
+
+
+async def _noop_wait_for_steering_hold(
+    task_id: Optional[str], *, poll_stop: Optional[Callable[[], bool]] = None
+) -> str:
+    _ = (task_id, poll_stop)
+    return "clear"
+
+
+async def _noop_refresh_shared_work_count(_meta: Any, _task_id: Optional[str] = None) -> Any:
+    return None
+
+
+class WaitForSteeringHoldBeforeCommitOperation(Protocol):
+    async def __call__(
+        self,
+        task_id: Optional[str],
+        *,
+        poll_stop: Optional[Callable[[], bool]] = ...,
     ) -> str: ...
 
 
@@ -389,16 +427,32 @@ class TurnRuntimeEffects:
         ConsumePendingProactiveGuidanceMessageOperation
     )
     emit_activity_event: EmitActivityEventOperation
-    bind_turn_strands_agent: BindTurnStrandsAgentOperation
+    ensure_fresh_strands_agent_for_new_turn: EnsureFreshStrandsAgentForNewTurnOperation
     handle_provider_failure: HandleProviderFailureOperation
     refresh_persistent_llm_override: RefreshPersistentLlmOverrideOperation
     refresh_runtime_llm_selection: RefreshRuntimeLlmSelectionOperation
     requeue_task_after_failover: RequeueTaskAfterFailoverOperation
+    send_interrupt_request_for_result: SendInterruptRequestForResultOperation
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
-    pause_for_durable_wait: PauseForDurableWaitOperation
-    replace_corrupted_strands_agent: ReplaceCorruptedStrandsAgentOperation
+    mark_steering_turn_active: Callable[[Optional[str]], None] = _noop_steering_turn_mark
+    mark_steering_turn_ended: Callable[[Optional[str]], None] = _noop_steering_turn_mark
+    is_steering_hold_timed_out_locally: Callable[[Optional[str]], bool] = (
+        _noop_steering_hold_timed_out
+    )
+    wait_for_steering_hold_before_commit: WaitForSteeringHoldBeforeCommitOperation = (
+        _noop_wait_for_steering_hold
+    )
+    build_lead_steering_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
+    )
+    build_worker_intent_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
+    )
+    refresh_shared_work_count: Callable[[Any, Optional[str]], Awaitable[Any]] = (
+        _noop_refresh_shared_work_count
+    )
 
 
 class PublishTurnMessage(Protocol):
@@ -423,4 +477,3 @@ class TurnTaskOperations:
     is_plan_step_task: IsPlanStepTaskOperation
     summarize_task_history_markdown: SummarizeTaskHistoryMarkdownOperation
     objective_work_coordinator: ObjectiveWorkSessionCoordinator | None
-    get_human_interaction_blocker: Callable[[str], Optional[Dict[str, Any]]]

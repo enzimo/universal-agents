@@ -11,12 +11,13 @@ from croniter import croniter
 
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from team_transfer.editable_yaml import load_editable_yaml
-from transfer_codec.errors import TransferError
+from team_transfer.errors import TransferError
 
 _BLOCK = re.compile(r"^```yaml\s*\n(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
 _EDITABLE = frozenset(
     {
         "schedule_name",
+        "fixed_message_text",
         "interval_ms",
         "cron_expression",
         "cron_timezone",

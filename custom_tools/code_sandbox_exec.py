@@ -15,21 +15,38 @@ why removing secrets from the child's environment is not the only safeguard.
 Usage: code_sandbox_exec.py <policy-json> <command> [args...]
 
 ``policy-json`` holds ``read`` (read and execute), ``write`` (full access),
-and ``device`` (read/write existing device files) path lists, and ``network``:
+and ``device`` (read/write existing device files) path lists, ``network``:
 when false, TCP connect and bind are denied (Landlock ABI 4 and later; the
-launcher refuses to start such a command on an older kernel). Missing paths
-are skipped. Any failure to apply the sandbox exits with status 126 before the
+launcher refuses to start such a command on an older kernel), and optional
+``block_sockets``: when true (used by ``run_tool_script``), also installs a
+Linux seccomp-bpf filter that denies ``socket``, ``socketpair``, and
+``io_uring_setup`` (blocking UDP, TCP, raw, and other sockets even through
+``ctypes``) as well as non-native syscall ABIs and, on x86_64, every x32-ABI
+call (x32 calls carry the native audit arch with bit ``0x40000000`` set in the
+call number, so they would otherwise slip past the per-call checks; libseccomp
+and Docker's default profile deny them the same way). Every rule path
+is walked from ``/`` one component at a time with ``O_PATH | O_CLOEXEC |
+O_NOFOLLOW`` and checked with ``fstat``: missing paths are skipped, and any
+symbolic link (final or intermediate) is refused with status 126 before the
+command runs so a post-planning link swap cannot widen the sandbox. Callers
+building a policy must therefore pass canonical, link-free system paths (for
+example ``/usr/bin`` where ``/bin`` is a symbolic link), as ``sandbox_policy``
+does. Any failure to apply the sandbox exits with status 126 before the
 command runs, so the command never executes unconfined.
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
+import platform
+import socket
+import stat
 import struct
 import sys
-from typing import NoReturn
+from typing import Any, NoReturn
 
 # Generic syscall numbers shared by x86_64 and aarch64 since Linux 5.13.
 _SYS_LANDLOCK_CREATE_RULESET = 444
@@ -37,7 +54,36 @@ _SYS_LANDLOCK_ADD_RULE = 445
 _SYS_LANDLOCK_RESTRICT_SELF = 446
 _LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 _LANDLOCK_RULE_PATH_BENEATH = 1
+_PR_SET_SECCOMP = 22
 _PR_SET_NO_NEW_PRIVS = 38
+_SECCOMP_MODE_FILTER = 2
+
+# Linux seccomp-bpf constants (identical on x86_64 and aarch64).
+_BPF_LD = 0x00
+_BPF_W = 0x00
+_BPF_ABS = 0x20
+_BPF_JMP = 0x05
+_BPF_JEQ = 0x10
+_BPF_JGE = 0x30
+_BPF_K = 0x00
+_BPF_RET = 0x06
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_ERRNO = 0x00050000
+# Offsets inside struct seccomp_data { int nr; __u32 arch; __u64 ip; __u64 args[6]; }.
+_SECCOMP_DATA_NR_OFFSET = 0
+_SECCOMP_DATA_ARCH_OFFSET = 4
+# x32-ABI calls on x86_64 share AUDIT_ARCH_X86_64 and set this bit in the call number.
+X32_SYSCALL_BIT = 0x40000000
+# (AUDIT_ARCH_*, (__NR_socket, __NR_socketpair, __NR_io_uring_setup), has an x32 ABI) per 64-bit Linux arch.
+_X86_64_SOCKET_BLOCK = (0xC000003E, (41, 53, 425), True)
+_AARCH64_SOCKET_BLOCK = (0xC00000B7, (198, 199, 425), False)
+_SOCKET_BLOCK_ARCH: dict[str, tuple[int, tuple[int, ...], bool]] = {
+    "x86_64": _X86_64_SOCKET_BLOCK,
+    "amd64": _X86_64_SOCKET_BLOCK,
+    "aarch64": _AARCH64_SOCKET_BLOCK,
+    "arm64": _AARCH64_SOCKET_BLOCK,
+}
+CHECK_SOCKET_BLOCK_ARG = "--check-socket-block"
 
 _EXECUTE = 1 << 0
 _WRITE_FILE = 1 << 1
@@ -63,10 +109,18 @@ NETWORK_ABI = 4
 _FILE_RIGHTS = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
 
 SANDBOX_FAILURE_EXIT_CODE = 126
+SANDBOX_LINK_REFUSAL_PREFIX = "code sandbox: refusing path with symbolic link: "
 
 
 def _fail(message: str) -> NoReturn:
     sys.stderr.write(f"code sandbox: {message}\n")
+    sys.stderr.flush()
+    os._exit(SANDBOX_FAILURE_EXIT_CODE)
+
+
+def _fail_link(path: str) -> NoReturn:
+    safe_path = path.replace("\r", "\\r").replace("\n", "\\n")
+    sys.stderr.write(f"{SANDBOX_LINK_REFUSAL_PREFIX}{safe_path}\n")
     sys.stderr.flush()
     os._exit(SANDBOX_FAILURE_EXIT_CODE)
 
@@ -127,7 +181,7 @@ def _create_ruleset(libc: ctypes.CDLL, *, network: bool) -> tuple[int, int]:
     return ruleset_fd, handled
 
 
-def _policy_grants(policy: dict, handled: int) -> list[tuple[str, int]]:
+def _policy_grants(policy: dict[str, Any], handled: int) -> list[tuple[str, int]]:
     read_rights = _EXECUTE | _READ_FILE | _READ_DIR
     device_rights = (_READ_FILE | _WRITE_FILE | _READ_DIR | _TRUNCATE | _IOCTL_DEV) & handled
     grants = [(path, read_rights) for path in policy.get("read", [])]
@@ -140,17 +194,80 @@ def _policy_grants(policy: dict, handled: int) -> list[tuple[str, int]]:
     return grants
 
 
-def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: str, rights: int) -> None:
-    """Grant ``rights`` below ``path``; missing paths are skipped."""
+def _open_component(parent_fd: int, part: str, path: str) -> int | None:
+    """Open one path component below ``parent_fd`` without following symbolic links."""
 
     try:
-        path_fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        return os.open(part, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent_fd)
     except FileNotFoundError:
-        return
+        return None
+    except NotADirectoryError:
+        _fail(f"sandbox path component is not a directory for {path!r}")
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            _fail_link(path)
         _fail(f"could not open sandbox path {path!r}: {exc}")
+
+
+def _rule_path_parts(path: str) -> list[str]:
+    """Validate an absolute sandbox rule path and return its path components."""
+
+    if not path or not path.startswith("/") or "\x00" in path:
+        _fail(f"invalid sandbox path {path!r}")
+    raw_parts = path.split("/")[1:]
+    if any(part in {".", ".."} for part in raw_parts):
+        _fail(f"invalid sandbox path {path!r}")
+    return [part for part in raw_parts if part]
+
+
+def _inspect_component(fd: int, path: str, *, require_dir: bool) -> bool:
+    """Verify an opened descriptor is not a link (and is a directory when required); return is_dir."""
+
     try:
-        allowed = rights if os.path.isdir(path) else rights & _FILE_RIGHTS
+        st = os.fstat(fd)
+    except OSError as exc:
+        _fail(f"could not inspect sandbox path {path!r}: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        _fail_link(path)
+    is_dir = stat.S_ISDIR(st.st_mode)
+    if require_dir and not is_dir:
+        _fail(f"sandbox path component is not a directory for {path!r}")
+    return is_dir
+
+
+def _open_rule_path(path: str) -> tuple[int, bool] | None:
+    """Walk ``path`` from ``/`` with ``O_NOFOLLOW``; return ``(fd, is_dir)`` or None if missing."""
+
+    parts = _rule_path_parts(path)
+    try:
+        current_fd = os.open("/", os.O_PATH | os.O_CLOEXEC | os.O_DIRECTORY)
+    except OSError as exc:
+        _fail(f"could not open root directory for {path!r}: {exc}")
+    is_dir = True
+    try:
+        for index, part in enumerate(parts):
+            next_fd = _open_component(current_fd, part, path)
+            if next_fd is None:
+                os.close(current_fd)
+                return None
+            os.close(current_fd)
+            current_fd = next_fd
+            is_dir = _inspect_component(current_fd, path, require_dir=index < len(parts) - 1)
+    except BaseException:
+        os.close(current_fd)
+        raise
+    return current_fd, is_dir
+
+
+def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: str, rights: int) -> None:
+    """Grant ``rights`` below ``path``; missing paths are skipped and symbolic links fail closed."""
+
+    opened = _open_rule_path(path)
+    if opened is None:
+        return
+    path_fd, is_dir = opened
+    try:
+        allowed = rights if is_dir else rights & _FILE_RIGHTS
         # struct landlock_path_beneath_attr is packed: __u64 then __s32.
         rule = ctypes.create_string_buffer(struct.pack("=Qi", allowed, path_fd), 12)
         result = libc.syscall(
@@ -166,6 +283,91 @@ def _add_rule(libc: ctypes.CDLL, ruleset_fd: int, path: str, rights: int) -> Non
         os.close(path_fd)
 
 
+def _bpf_stmt(code: int, k: int, jt: int = 0, jf: int = 0) -> bytes:
+    return struct.pack("<HBBI", code, jt, jf, k)
+
+
+def _socket_block_spec() -> tuple[int, tuple[int, ...], bool]:
+    arch = platform.machine().lower()
+    spec = _SOCKET_BLOCK_ARCH.get(arch)
+    if spec is None:
+        _fail(f"seccomp socket filter is unsupported on architecture {arch!r}")
+    return spec
+
+
+def _socket_block_bpf() -> bytes:
+    """Seccomp-BPF program returning EPERM for non-native ABIs, x32 calls, socket, socketpair, and io_uring_setup.
+
+    Layout: load arch; wrong arch -> deny; load nr; each check jumps to deny on
+    a match; otherwise allow. Jump offsets count from the next instruction, so
+    they are computed from the number of checks rather than written by hand.
+    """
+
+    audit_arch, denied_numbers, has_x32 = _socket_block_spec()
+    # (jump op, constant) pairs; any match denies.
+    checks = [(_BPF_JGE, X32_SYSCALL_BIT)] if has_x32 else []
+    checks += [(_BPF_JEQ, nr) for nr in denied_numbers]
+    count = len(checks)
+    deny = _SECCOMP_RET_ERRNO | errno.EPERM
+    return b"".join(
+        (
+            # Reject any non-native syscall ABI (e.g. 32-bit int 0x80 on x86_64).
+            _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_ARCH_OFFSET),
+            _bpf_stmt(_BPF_JMP | _BPF_JEQ | _BPF_K, audit_arch, 0, count + 2),
+            # Load the call number; deny x32 calls, socket creation and io_uring_setup.
+            _bpf_stmt(_BPF_LD | _BPF_W | _BPF_ABS, _SECCOMP_DATA_NR_OFFSET),
+            *(_bpf_stmt(_BPF_JMP | op | _BPF_K, k, count - index, 0) for index, (op, k) in enumerate(checks)),
+            _bpf_stmt(_BPF_RET | _BPF_K, _SECCOMP_RET_ALLOW),
+            _bpf_stmt(_BPF_RET | _BPF_K, deny),
+        )
+    )
+
+
+def _apply_socket_block(libc: ctypes.CDLL) -> None:
+    """Install the seccomp-bpf socket filter (fails closed with status 126 on any error)."""
+
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        _fail(f"could not set no_new_privs for socket filter (errno {ctypes.get_errno()})")
+    prog = _socket_block_bpf()
+    prog_buf = ctypes.create_string_buffer(prog, len(prog))
+    fprog = struct.pack("@HP", len(prog) // 8, ctypes.addressof(prog_buf))
+    fprog_buf = ctypes.create_string_buffer(fprog, len(fprog))
+    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, fprog_buf, 0, 0) != 0:
+        _fail(f"could not apply seccomp socket filter (errno {ctypes.get_errno()})")
+
+
+def _check_socket_block(libc: ctypes.CDLL) -> None:
+    """Self-test mode: install the seccomp socket filter and verify UDP sockets are refused.
+
+    A native ``socket`` call must fail with EPERM. On x86_64 the x32 form of the
+    same call must fail too: EPERM from the filter, or ENOSYS where the kernel
+    has x32 turned off (both mean no socket was made).
+    """
+
+    _, denied_numbers, has_x32 = _socket_block_spec()
+    _apply_socket_block(libc)
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        if exc.errno != errno.EPERM:
+            _fail(f"seccomp socket filter returned unexpected errno {exc.errno}")
+    else:
+        sock.close()
+        _fail("seccomp socket filter did not reject AF_INET UDP socket")
+    if has_x32:
+        _check_x32_socket_refused(libc, X32_SYSCALL_BIT | denied_numbers[0])
+
+
+def _check_x32_socket_refused(libc: ctypes.CDLL, x32_socket_nr: int) -> None:
+    fd = libc.syscall(ctypes.c_long(x32_socket_nr), socket.AF_INET, socket.SOCK_DGRAM, 0)
+    if fd >= 0:
+        os.close(fd)
+        _fail("seccomp socket filter did not reject the x32 AF_INET UDP socket call")
+    err = ctypes.get_errno()
+    if err not in (errno.EPERM, errno.ENOSYS):
+        _fail(f"seccomp socket filter returned unexpected errno {err} for the x32 socket call")
+
+
 def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         _fail(f"could not set no_new_privs (errno {ctypes.get_errno()})")
@@ -175,6 +377,9 @@ def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
 
 
 def _main(argv: list[str]) -> None:
+    if len(argv) == 2 and argv[1] == CHECK_SOCKET_BLOCK_ARG:
+        _check_socket_block(ctypes.CDLL(None, use_errno=True))
+        return
     if len(argv) < 3:
         _fail("usage: code_sandbox_exec.py <policy-json> <command> [args...]")
     try:
@@ -187,6 +392,8 @@ def _main(argv: list[str]) -> None:
     for path, rights in _policy_grants(policy, handled):
         _add_rule(libc, ruleset_fd, path, rights & handled)
     _restrict_self(libc, ruleset_fd)
+    if policy.get("block_sockets"):
+        _apply_socket_block(libc)
     try:
         os.execvp(command[0], command)
     except OSError as exc:

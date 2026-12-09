@@ -9,7 +9,8 @@
  * gateway's next cleanup, within six hours; the manager reads scratch and
  * saved tool output retention when it starts, so those numbers apply after
  * the next restart. Storage warnings apply from their next check: each
- * person's storage notice (`person_step_gb`, measured daily; 0 is off) and
+ * person's storage notice (`person_step_gb`, measured daily; 0 is off),
+ * team-owned storage notices (`team_step_gb`, measured daily; 0 is off), and
  * the Status page's warning and problem levels (`nearing_limit_percent`
  * below `nearly_full_percent`).
  *
@@ -26,12 +27,26 @@ export const FILE_RETENTION_INTRO = "How long the team keeps files people send i
   + "0 keeps them forever. Storage warnings tell people and administrators as stored data grows.";
 export const FILE_RETENTION_ADMIN_ONLY = "Only administrators change how long files are kept.";
 export const FILE_RETENTION_SAVED = "Saved. Chat uploads follow the new number at the next cleanup, "
-  + "within six hours. Scratch files and saved tool outputs follow it after the next restart. "
-  + "Storage warnings apply from their next check.";
+  + "within six hours, and schedule receipts apply at the next hourly check. Scratch files, saved tool "
+  + "outputs, and the other database record retention groups apply after the next restart. Storage "
+  + "warnings apply from their next check.";
 export const SAVED_OUTPUTS_HELP = "Large tool results, long tool output from conversations, research results "
   + "and run folders. Applies after the next restart. Lowering the number deletes the older outputs at the next "
   + "maintenance run; when it is first turned on, nothing is deleted for 7 days.";
+export const ROW_RETENTION_TITLE = "Database record retention";
+export const ROW_RETENTION_HELP = "Quiet scheduled runs, audit and access history, activity events, and "
+  + "execution records apply after the next restart, with a 3-day count-only dry run and one silent "
+  + "administrator Inbox notice when first turned on or re-enabled after 0. Schedule receipts apply at "
+  + "the next hourly check without a restart or 3-day dry run. Human chats, completed human tasks, unread "
+  + "notices, lasting grants, and knowledge revisions are always kept.";
 export const STORAGE_WARNINGS_TITLE = "Storage warnings";
+const DEFAULT_ROW_DAYS = {
+  quiet_scheduled_runs_days: 14,
+  audit_history_days: 90,
+  activity_events_days: 45,
+  schedule_receipts_days: 14,
+  execution_records_days: 60,
+};
 const LOAD_FAILED = "File retention could not be loaded because the gateway returned no explanation. "
   + "Select Refresh to try again.";
 const SAVE_FAILED = "File retention was not saved. Check the numbers and try again.";
@@ -72,7 +87,7 @@ export function parsedDays(value, max) {
 
 /** What is wrong with the storage warning numbers, or "" when they can be saved. */
 export function storageWarningsProblem(values, maxStep) {
-  if (values.person_step_gb === null) {
+  if (values.person_step_gb === null || values.team_step_gb === null) {
     return `Enter a whole number of GB from 0 (no notices) to ${maxStep}. Nothing was saved.`;
   }
   if (values.nearing_limit_percent === null || values.nearly_full_percent === null) {
@@ -141,8 +156,20 @@ export function createFileRetentionControls({ container, client, browser = globa
       element(document, "dt", "", "Chat uploads"), element(document, "dd", "", retentionText(payload.upload_days)),
       element(document, "dt", "", "Scratch files"), element(document, "dd", "", retentionText(payload.scratch_days)),
       element(document, "dt", "", "Saved tool outputs"), element(document, "dd", "", retentionText(payload.output_days)),
+      element(document, "dt", "", "Quiet scheduled runs"),
+      element(document, "dd", "", retentionText(payload.quiet_scheduled_runs_days ?? DEFAULT_ROW_DAYS.quiet_scheduled_runs_days)),
+      element(document, "dt", "", "Audit and access history"),
+      element(document, "dd", "", retentionText(payload.audit_history_days ?? DEFAULT_ROW_DAYS.audit_history_days)),
+      element(document, "dt", "", "Activity events"),
+      element(document, "dd", "", retentionText(payload.activity_events_days ?? DEFAULT_ROW_DAYS.activity_events_days)),
+      element(document, "dt", "", "Schedule receipts"),
+      element(document, "dd", "", retentionText(payload.schedule_receipts_days ?? DEFAULT_ROW_DAYS.schedule_receipts_days)),
+      element(document, "dt", "", "Execution records and artifacts"),
+      element(document, "dd", "", retentionText(payload.execution_records_days ?? DEFAULT_ROW_DAYS.execution_records_days)),
       element(document, "dt", "", "Storage notice to each person"),
       element(document, "dd", "", stepText(payload.person_step_gb)),
+      element(document, "dt", "", "Storage notice for team data"),
+      element(document, "dd", "", stepText(payload.team_step_gb ?? 5)),
       element(document, "dt", "", "Warn administrators"),
       element(document, "dd", "", `At ${Number(payload.nearing_limit_percent)}% full`),
       element(document, "dt", "", "Report a problem"),
@@ -159,7 +186,13 @@ export function createFileRetentionControls({ container, client, browser = globa
     const uploads = daysInput(document, payload.upload_days, max);
     const scratch = daysInput(document, payload.scratch_days, max);
     const outputs = daysInput(document, payload.output_days, max);
+    const quietRuns = daysInput(document, payload.quiet_scheduled_runs_days ?? DEFAULT_ROW_DAYS.quiet_scheduled_runs_days, max);
+    const auditHistory = daysInput(document, payload.audit_history_days ?? DEFAULT_ROW_DAYS.audit_history_days, max);
+    const activityEvents = daysInput(document, payload.activity_events_days ?? DEFAULT_ROW_DAYS.activity_events_days, max);
+    const scheduleReceipts = daysInput(document, payload.schedule_receipts_days ?? DEFAULT_ROW_DAYS.schedule_receipts_days, max);
+    const executionRecords = daysInput(document, payload.execution_records_days ?? DEFAULT_ROW_DAYS.execution_records_days, max);
     const step = warningInput(document, payload.person_step_gb, 0, maxStep);
+    const teamStep = warningInput(document, payload.team_step_gb ?? 5, 0, maxStep);
     const nearing = warningInput(document, payload.nearing_limit_percent, 1, 100);
     const full = warningInput(document, payload.nearly_full_percent, 1, 100);
     const group = element(document, "div", "permission-choice-row file-retention-actions");
@@ -170,9 +203,23 @@ export function createFileRetentionControls({ container, client, browser = globa
       labeledField(document, "Days to keep chat uploads", uploads, "Files people send in any chat app."),
       labeledField(document, "Days to keep scratch files", scratch, "Applies after the next restart."),
       labeledField(document, "Days to keep saved tool outputs", outputs, SAVED_OUTPUTS_HELP),
+      element(document, "p", "file-retention-group-title", ROW_RETENTION_TITLE),
+      element(document, "p", "settings-subsection-copy", ROW_RETENTION_HELP),
+      labeledField(document, "Days to keep quiet scheduled runs", quietRuns,
+        "Silent scheduled runs that did not notify anyone. Human chats and delivered runs are always kept."),
+      labeledField(document, "Days to keep audit and access history", auditHistory,
+        "Access refusals, grant history, decided requests, after-action report reviews, and identity events."),
+      labeledField(document, "Days to keep activity events", activityEvents,
+        "Curated activity dashboard events in the activity collector database."),
+      labeledField(document, "Days to keep schedule receipts", scheduleReceipts,
+        "Finished schedule run receipts and ended worker start records; applies at the next hourly check without a restart or 3-day dry run. Newest finished and replay receipts stay."),
+      labeledField(document, "Days to keep execution records and artifacts", executionRecords,
+        "Finished execution run attempts and unreferenced execution artifacts; referenced artifacts stay."),
       element(document, "p", "file-retention-group-title", STORAGE_WARNINGS_TITLE),
       labeledField(document, "Notice to each person every (GB)", step,
         "An Inbox notice each time the data stored for them passes another step. 0 turns it off."),
+      labeledField(document, "Notice to administrators for team data every (GB)", teamStep,
+        "A silent Inbox notice to administrators each time team-owned data (team knowledge, memory graph, team and agents workspaces) passes another step. 0 turns it off."),
       labeledField(document, "Warn administrators at (% full)", nearing,
         "Disks and message storage. Administrators get an Inbox notice."),
       labeledField(document, "Report a problem at (% full)", full, "Above the warning level."),
@@ -185,13 +232,27 @@ export function createFileRetentionControls({ container, client, browser = globa
         upload_days: parsedDays(uploads.value, max),
         scratch_days: parsedDays(scratch.value, max),
         output_days: parsedDays(outputs.value, max),
+        quiet_scheduled_runs_days: parsedDays(quietRuns.value, max),
+        audit_history_days: parsedDays(auditHistory.value, max),
+        activity_events_days: parsedDays(activityEvents.value, max),
+        schedule_receipts_days: parsedDays(scheduleReceipts.value, max),
+        execution_records_days: parsedDays(executionRecords.value, max),
         person_step_gb: parsedWhole(step.value, 0, maxStep),
+        team_step_gb: parsedWhole(teamStep.value, 0, maxStep),
         nearing_limit_percent: parsedWhole(nearing.value, 1, 100),
         nearly_full_percent: parsedWhole(full.value, 1, 100),
       };
-      const wrongDays = values.upload_days === null ? uploads
-        : values.scratch_days === null ? scratch
-          : values.output_days === null ? outputs : null;
+      const dayControls = [
+        [values.upload_days, uploads],
+        [values.scratch_days, scratch],
+        [values.output_days, outputs],
+        [values.quiet_scheduled_runs_days, quietRuns],
+        [values.audit_history_days, auditHistory],
+        [values.activity_events_days, activityEvents],
+        [values.schedule_receipts_days, scheduleReceipts],
+        [values.execution_records_days, executionRecords],
+      ];
+      const wrongDays = dayControls.find(([parsed]) => parsed === null)?.[1] || null;
       if (wrongDays) {
         setStatus(`Enter a whole number of days from 0 (keep forever) to ${max}. Nothing was saved.`, true);
         wrongDays.focus();
@@ -200,7 +261,9 @@ export function createFileRetentionControls({ container, client, browser = globa
       const problem = storageWarningsProblem(values, maxStep);
       if (problem) {
         setStatus(problem, true);
-        (values.person_step_gb === null ? step : values.nearing_limit_percent === null ? nearing : full).focus();
+        (values.person_step_gb === null ? step
+          : values.team_step_gb === null ? teamStep
+          : values.nearing_limit_percent === null ? nearing : full).focus();
         return;
       }
       save(values, submit, group);

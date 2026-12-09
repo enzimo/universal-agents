@@ -8,7 +8,7 @@ export class FakeElement extends EventTarget {
     super();
     Object.assign(this, { ownerDocument: document, tagName: tagName.toUpperCase(), children: [],
       parentNode: null, attributes: new Map(), className: "", ownText: "", hidden: false,
-      disabled: false, readOnly: false, value: "", tabIndex: 0, open: false, dataset: {} });
+      disabled: false, readOnly: false, value: "", tabIndex: 0, open: false, dataset: {}, style: {} });
   }
   get classList() {
     const names = () => this.className.split(/\s+/).filter(Boolean);
@@ -35,6 +35,7 @@ export class FakeElement extends EventTarget {
   }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
   removeAttribute(name) { this.attributes.delete(name); }
   append(...nodes) { nodes.forEach(node => this.appendChild(node)); }
   appendChild(node) {
@@ -80,6 +81,10 @@ export class FakeElement extends EventTarget {
     }
     if (/^\.[A-Za-z0-9_-]+$/.test(selector)) return this.classList.contains(selector.slice(1));
     if (/^#[A-Za-z0-9_-]+$/.test(selector)) return this.id === selector.slice(1);
+    if (/^\[[A-Za-z0-9_-]+\]$/.test(selector)) {
+      const attr = selector.slice(1, -1);
+      return attr === "hidden" ? Boolean(this.hidden) || this.hasAttribute(attr) : this.hasAttribute(attr);
+    }
     if (/^[A-Za-z][A-Za-z0-9-]*$/.test(selector)) return this.tagName === selector.toUpperCase();
     throw new Error(`Unsupported selector in fake_dom: ${selector}`);
   }
@@ -96,6 +101,8 @@ export class FakeElement extends EventTarget {
 export function fakeDocument() {
   const document = {};
   document.createElement = tagName => new FakeElement(document, tagName);
+  // SVG elements (the agent trail's triangles) are plain elements here.
+  document.createElementNS = (_namespace, tagName) => new FakeElement(document, tagName);
   document.body = new FakeElement(document, "body");
   document.activeElement = document.body;
   return document;

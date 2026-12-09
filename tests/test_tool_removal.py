@@ -448,20 +448,23 @@ def _build_real_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from access_control.data_folders import DataFolderRegistry
     from access_control.decisions import AccessService
     from access_control.entities import agent_role_resolver
-    from access_control.identity import ContextVerifier
     from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
     from access_control.requests import AccessRequests
     from custom_agents import access_runtime
     from secure_tool_broker.access_gate import BrokerAccessGate
-    from tests.broker_access_support import context_verify_keys
+    from tests.broker_access_support import (
+        broker_authority_verifier,
+        forget_task_context_keys,
+        use_broker_authority_verifier,
+    )
     from tests.task_work_support import set_agent_ref
     from tests.test_access_request_tools import BINARY, OWNER as REQ_OWNER, TEAM as REQ_TEAM, make_agent
 
     if not BINARY.is_file():
         pytest.skip("build ua-cedar-authorizer first (cargo build)")
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     instance = tmp_path / "instance"
     (instance / "control").mkdir(parents=True)
     lead = make_agent(None, tmp_path, agent_type="TeamArchitect", lead=True)
@@ -499,7 +502,7 @@ def _build_real_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=REQ_TEAM,
         access=service,
         links=service.store,
@@ -645,40 +648,20 @@ def _seed_http_tool_with_impacts(world: dict, tool_id: str = "http:portainer", h
     return path
 
 
-def _propose_removal(
-    world: dict[str, object], ctx: object, *, task_id: str | None = None, **kwargs: object
-) -> dict[str, object]:
-    import asyncio
-    import json
-
-    from custom_messages.contracts.routing_v1 import MessageHeader
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
-    from custom_tools.providers.access_proposals import propose_access_change
-    from custom_tools.runtime_context import task_work
-
-    lead = world["lead"]
-    target_task_id = task_id or lead.test_task_id
-    if lead.task_manager.get_task_info(target_task_id) is None:
-        base_info = lead.task_manager.get_task_info(lead.test_task_id)
-        lead.task_manager.add_task(
-            Task(task_id=target_task_id, task_type=MessageMetaType.REQUEST),
-            MessageHeader(),
-            base_info.meta,
-            owner_person_id=None,
-        )
-    with task_work(target_task_id, can_pause=True):
-        return json.loads(asyncio.run(propose_access_change(tool_context=ctx, **kwargs)))
-
-
 def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A3 + C02: second admin approves HTTP + CLI removal, revoking grants/blocks/links/setup while keeping CLI binary."""
 
+    import asyncio
+    import json
+
+    from strands.interrupt import InterruptException
+
     from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
     from access_control.decisions import HandDownRefused
     from custom_messages.contracts.access_v2 import AccessReviewChoice
+    from custom_tools.providers.access_proposals import propose_access_change
     from secure_tool_broker.access_gate import REASON_UNLISTED_HOST
     from tests.broker_access_support import agent_context
     from tests.test_access_request_tools import Context
@@ -719,17 +702,18 @@ def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
         access_runtime._runtime_access.cache_clear()
 
         ctx = Context("tooluse-remove-http-cli")
-        paused = _propose_removal(
-            world,
-            ctx,
-            title="Remove retired Portainer and Demo CLI",
-            reason="Both tools have been decommissioned.",
-            tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
-            # Also test C02 overlap: revoke_grant_ids naming a grant on a removed tool.
-            revoke_grant_ids=["grant_lead_portainer"],
-        )
-        assert paused["status"] == "waiting", paused
-        request_id = paused["request_id"]
+        with pytest.raises(InterruptException):
+            asyncio.run(
+                propose_access_change(
+                    title="Remove retired Portainer and Demo CLI",
+                    reason="Both tools have been decommissioned.",
+                    tool_context=ctx,
+                    tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
+                    # Also test C02 overlap: revoke_grant_ids naming a grant on a removed tool.
+                    revoke_grant_ids=["grant_lead_portainer"],
+                )
+            )
+        request_id = ctx.raised[0]["access_request_id"]
         waiting = service.store.get_request(request_id)
         assert waiting is not None and waiting.change is not None
         assert any(item.section == "tool_removal" and "http:portainer" in item.text for item in waiting.change.items)
@@ -787,12 +771,18 @@ def test_end_to_end_http_and_cli_tool_removal_through_propose_access_change(
         assert not cli_decision.allowed
         assert list(http_file.parent.glob(".removed-*.tmp")) == []
 
-        # On the resumed turn, reading the decided proposal status returns applied.
-        import json
-
-        from custom_tools.providers.access_proposals import get_proposal_status
-
-        resumed = json.loads(get_proposal_status(paused["proposal_id"]))
+        # Resuming the paused propose_access_change call returns applied.
+        resumed = json.loads(
+            asyncio.run(
+                propose_access_change(
+                    title="Remove retired Portainer and Demo CLI",
+                    reason="Both tools have been decommissioned.",
+                    tool_context=ctx,
+                    tool_removals=[{"tool_id": "http:portainer"}, {"tool_id": "cli:demo"}],
+                    revoke_grant_ids=["grant_lead_portainer"],
+                )
+            )
+        )
         assert resumed["status"] == "applied"
     finally:
         world["cleanup"]()
@@ -804,9 +794,14 @@ def test_tool_removal_crash_recovery_after_reopening_store(
 ) -> None:
     """A4: unconfirmed tool removal is reconciled after store reopen (restored if uncommitted, kept gone if committed)."""
 
+    import asyncio
+
+    from strands.interrupt import InterruptException
+
     from access_control.requests import DecisionOutcomeUnknown
     from custom_agents import access_runtime
     from custom_messages.contracts.access_v2 import AccessReviewChoice
+    from custom_tools.providers.access_proposals import propose_access_change
     from tests.access_decision_support import uncertain_store
     from tests.test_access_request_tools import Context
 
@@ -822,15 +817,16 @@ def test_tool_removal_crash_recovery_after_reopening_store(
         access_runtime._runtime_access.cache_clear()
 
         ctx = Context(f"tooluse-remove-crash-{committed}")
-        paused = _propose_removal(
-            world,
-            ctx,
-            title="Remove Portainer",
-            reason="Retired.",
-            tool_removals=[{"tool_id": "http:portainer"}],
-        )
-        assert paused["status"] == "waiting", paused
-        req_id = paused["request_id"]
+        with pytest.raises(InterruptException):
+            asyncio.run(
+                propose_access_change(
+                    title="Remove Portainer",
+                    reason="Retired.",
+                    tool_context=ctx,
+                    tool_removals=[{"tool_id": "http:portainer"}],
+                )
+            )
+        req_id = ctx.raised[0]["access_request_id"]
 
         with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
             with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):

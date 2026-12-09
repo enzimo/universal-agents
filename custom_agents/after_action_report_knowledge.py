@@ -19,10 +19,9 @@ for before writing, decides the write as the ``knowledge_write`` operation
 (the same access decision as the agent's own knowledge tool, so a block on the
 knowledge base also stops this; when invoked via ``resolve_after_action_report_review``
 the pre-tool hook has already bundled ``fn:conversations`` and ``fn:knowledge``
-in one all-or-nothing transaction and recorded any spent one-time grant ids on
-the active ``ToolCallScope``, so this nested ``decide_call`` evaluates Cedar
-fresh without consuming those grants a second time), and words the note recorded
-on the review.
+in one all-or-nothing transaction under the call's ``operation_id``, so this
+nested ``decide_call`` evaluates Cedar fresh without spending a second use),
+and words the note recorded on the review.
 The page and a review-bound receipt commit together before the review is
 resolved. A retry or restart reuses that receipt after checking the same
 identity, access and input digest, so an interrupted resolution saves no
@@ -39,7 +38,7 @@ from typing import Any
 
 from custom_agents.access_runtime import decide_call, refusal_text
 from custom_messages.records.reviews import AfterActionReportReviewRecord
-from custom_tools.call_arg_rules import KnowledgeLesson, lesson_problem
+from custom_tools.call_arg_rules import KnowledgeLesson, aar_review_matches_person, lesson_problem
 from custom_tools.providers.knowledge import knowledge_service, knowledge_actor, knowledge_write
 from knowledge_base.records import KnowledgeError, KnowledgeWriteKey, KnowledgeWriteReceipt
 from knowledge_base.service import DraftInput
@@ -63,7 +62,7 @@ def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson
     """Write the lesson for the review's person; the note to record on the review. Raises ``LessonRefused``."""
 
     actor = knowledge_actor(agent)
-    if actor.work_person_id != (review.person_id or ""):
+    if not aar_review_matches_person(review, actor.work_person_id):
         logger.warning(
             "Refused to save a review's lesson for another person's work. event=aar_knowledge_person_mismatch "
             "review_id=%s report_id=%s task_id=%s review_has_person=%s task_has_person=%s",

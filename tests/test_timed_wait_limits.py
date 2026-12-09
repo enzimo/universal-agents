@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.runtime_settings_service import operator_only_runtime_setting_reason
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
+from runtime_settings.timed_waits import WAIT_MINUTES_CEILING, TimedWaitLimits
 
 
 def _instance(tmp_path: Path) -> GatewayInstanceConfig:
@@ -28,7 +29,8 @@ def _instance(tmp_path: Path) -> GatewayInstanceConfig:
 @pytest.mark.parametrize(
     ("without", "with_", "message"),
     [
-        (20, 1441, "a task may wait at most 1440 minutes (24 hours) in total"),
+        (20, 1441, "less than or equal to 1440"),
+        (1441, 1440, "less than or equal to 1440"),
         (30, 25, "must be at least agent.max_wait_minutes_without_approval (30)"),
         (0, 1440, "greater than or equal to 1"),
     ],
@@ -42,6 +44,11 @@ def test_a_configuration_that_breaks_the_rules_refuses_to_load(tmp_path: Path, w
     data["agent"].update(max_wait_minutes_without_approval=without, max_wait_minutes_with_approval=with_)
     with pytest.raises(ValidationError):
         GatewayInstanceConfig.model_validate(data)
+
+
+def test_timed_wait_limits_enforces_the_24_hour_ceiling_directly() -> None:
+    with pytest.raises(ValidationError, match=r"a task may wait at most 1440 minutes \(24 hours\) in total"):
+        TimedWaitLimits(without_approval=20, with_approval=WAIT_MINUTES_CEILING + 1)
 
 
 @pytest.mark.parametrize("path", ["agent.max_wait_minutes_without_approval", "agent.max_wait_minutes_with_approval"])

@@ -10,14 +10,17 @@ giving access. So access for one holder and one tool is one entry:
   an agent type, a schedule, a person...), serving the same person's work, on
   the same tool (a tool together with its operations), tool set, folder or
   file (``entry_key``).
-- **Broader replaces narrower.** A new grant that covers an existing one
-  (``grant_covers``: same or wider target, same or higher level, lasts at
-  least as long, hands on at least as much) replaces it. What was handed on
-  from the replaced grant moves to the new one, because it still narrows it;
-  replacing never cuts off a worker. A tool set grant also replaces grants on
-  its own tools.
-- **Nothing new when already covered.** A new grant an existing one covers is
-  not stored; the existing one stands.
+- **Broader replaces narrower.** A new reusable grant that covers an existing
+  one (``grant_covers``: unlimited uses, same or wider target, same or higher
+  level, lasts at least as long, hands on at least as much) replaces it. What
+  was handed on from the replaced grant moves to the new one, because it still
+  narrows it; replacing never cuts off a worker. A tool set grant also replaces
+  grants on its own tools.
+- **Nothing new when already covered.** A new grant an existing reusable grant
+  covers is not stored; the existing one stands. A limited-use (``one_time``)
+  grant never covers or suppresses another grant, so each approved one-time
+  grant keeps its own use while a reusable grant still covers and replaces
+  narrower one-time grants.
 - **Side by side only when neither covers the other**, typically lasting
   access plus a higher level for one task (a temporary step-up that ends with
   its task, ``AccessService.end_task_grants``). The Access page shows them as
@@ -130,11 +133,18 @@ def hands_on_as_much(outer: GrantV1, inner: GrantV1) -> bool:
 
 
 def grant_covers(outer: GrantV1, inner: GrantV1, tools_in_set: ToolsInSet) -> bool:
-    """Whether ``outer`` gives everything ``inner`` gives, to the same holder for the same work."""
+    """Whether ``outer`` gives everything ``inner`` gives, to the same holder for the same work.
+
+    A limited-use grant (``outer.uses_remaining is not None``) never covers
+    another grant, because each approved one-time grant carries its own use;
+    reusable grants (``uses_remaining is None``) still cover and replace
+    narrower one-time grants.
+    """
 
     return (
         outer.kind is GrantKind.ACCESS
         and inner.kind is GrantKind.ACCESS
+        and outer.uses_remaining is None
         and outer.subject == inner.subject
         and outer.for_person_id == inner.for_person_id
         and (outer.for_agent_type is None or outer.for_agent_type == inner.for_agent_type)

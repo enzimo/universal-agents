@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from dataclasses import dataclass
-from typing import Any
+import secrets
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from assistant_gateway.application.ports import GatewayManagerEnvelopeHandler
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.enums import RoutingType
-from custom_transport.base import (
-    DeliveryHandler,
-    InboundDelivery,
-    SubscriptionDelivery,
-    TransportPublishOptions,
+from custom_transport.nats_adapter import (
+    JetStreamAccountUsage,
+    JetStreamStreamList,
+    NatsTransportAdapter,
+    NatsTransportConfig,
 )
-from custom_transport.nats_adapter import JetStreamAccountUsage, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseHandler
+
+if TYPE_CHECKING:
+    from assistant_gateway.message_host import GatewayMessageHost
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +48,8 @@ class NatsGatewayManagerRuntimeSettings:
     max_deliver: int
     duplicate_window_seconds: float
     work_max_age_seconds: float | None
-    presence_max_age_seconds: float | None
     process_consumer_inactive_threshold_seconds: float
-    user: str | None
-    password: str | None
-    credentials_file: str | None
+    layout_root: Path | None = None
 
     @classmethod
     def from_gateway_config(
@@ -76,53 +75,67 @@ class NatsGatewayManagerRuntimeSettings:
             max_deliver=transport.max_deliver,
             duplicate_window_seconds=transport.duplicate_window_seconds,
             work_max_age_seconds=transport.work_max_age_seconds,
-            presence_max_age_seconds=transport.presence_max_age_seconds,
             process_consumer_inactive_threshold_seconds=(
                 transport.process_consumer_inactive_threshold_seconds
             ),
-            user=transport.nats_user,
-            password=transport.nats_password,
-            credentials_file=transport.credentials_file,
+            layout_root=config.instance_root_path,
         )
 
 
 class NatsGatewayManagerRuntime:
-    """Own gateway NATS connection, subscriptions, publishing, and objects."""
+    """Own gateway NATS connection, protocol 1 host lifecycle, and JetStream inspection."""
 
     def __init__(
         self,
         *,
         settings: NatsGatewayManagerRuntimeSettings,
         adapter: NatsTransportAdapter | None = None,
+        message_host: "GatewayMessageHost | None" = None,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
     ) -> None:
         self.settings = settings
-        self._mapper = NatsSubjectMapper(
-            team_id=settings.team_id,
-            subject_prefix=settings.subject_prefix,
-            user_queue_name=settings.response_route,
-        )
-        self._adapter = adapter or NatsTransportAdapter(
-            config=NatsTransportConfig(
-                servers=list(settings.servers),
-                name=settings.name,
-                subject_prefix=settings.subject_prefix,
-                jetstream_enabled=settings.jetstream_enabled,
-                storage=settings.storage,
-                replicas=settings.replicas,
-                ack_wait_seconds=settings.ack_wait_seconds,
-                max_deliver=settings.max_deliver,
-                duplicate_window_seconds=settings.duplicate_window_seconds,
-                work_max_age_seconds=settings.work_max_age_seconds,
-                presence_max_age_seconds=settings.presence_max_age_seconds,
-                process_consumer_inactive_threshold_seconds=(
-                    settings.process_consumer_inactive_threshold_seconds
+        # The gateway service's protocol 1 host; None in every other process that opens a
+        # gateway (assistant_gateway.message_host).
+        self.message_host = message_host
+        if adapter is not None:
+            self._adapter = adapter
+            if on_unexpected_close is not None:
+                adapter.set_unexpected_close_handler(on_unexpected_close)
+        else:
+            self._adapter = NatsTransportAdapter(
+                config=NatsTransportConfig(
+                    servers=list(settings.servers),
+                    name=settings.name,
+                    subject_prefix=settings.subject_prefix,
+                    jetstream_enabled=settings.jetstream_enabled,
+                    storage=settings.storage,
+                    replicas=settings.replicas,
+                    ack_wait_seconds=settings.ack_wait_seconds,
+                    max_deliver=settings.max_deliver,
+                    duplicate_window_seconds=settings.duplicate_window_seconds,
+                    work_max_age_seconds=settings.work_max_age_seconds,
+                    process_consumer_inactive_threshold_seconds=(
+                        settings.process_consumer_inactive_threshold_seconds
+                    ),
+                    # The host's requests take their replies on its own inbox, which its
+                    # credential may be limited to (custom_transport.protocol1.live).
+                    reply_inbox_runtime=(
+                        message_host.runtime if message_host is not None else None
+                    ),
                 ),
-                user=settings.user,
-                password=settings.password,
-                credentials_file=settings.credentials_file,
-            ),
-            mapper=self._mapper,
-        )
+                team_id=settings.team_id,
+                on_unexpected_close=on_unexpected_close,
+            )
+        # One-shot CLI UserGateway runs (adapter is None and message_host is None) connect
+        # lazily only when NATS inspection is actually used, authenticating with an ephemeral
+        # operator-mode CLI JWT on _INBOX.cli-<id>.> so local storage commands never require
+        # NATS and never collide with the running gateway service's _INBOX.gateway.> (C04).
+        self._lazy_cli_connect = adapter is None and message_host is None
+        self._cli_connect_lock: asyncio.Lock | None = None
+        self._cli_connect_lock_loop: asyncio.AbstractEventLoop | None = None
+        # Lifecycle-started flag: True between connect() and close(). Kept distinct
+        # from live connectivity so a transient reconnect does not re-run connect()
+        # or make jetstream_usage()/team_streams() return None ("JetStream disabled").
         self._connected = False
 
     @classmethod
@@ -131,6 +144,8 @@ class NatsGatewayManagerRuntime:
         config: GatewayInstanceConfig,
         *,
         adapter: NatsTransportAdapter | None = None,
+        message_host: "GatewayMessageHost | None" = None,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
     ) -> "NatsGatewayManagerRuntime":
         """Build the runtime from the composition root's resolved config."""
 
@@ -139,79 +154,148 @@ class NatsGatewayManagerRuntime:
                 config
             ),
             adapter=adapter,
+            message_host=message_host,
+            on_unexpected_close=on_unexpected_close,
+        )
+
+    @classmethod
+    def for_gateway_service(
+        cls,
+        config: GatewayInstanceConfig,
+        *,
+        on_unexpected_close: UnexpectedCloseHandler | None = None,
+    ) -> "NatsGatewayManagerRuntime":
+        """The gateway service's runtime, the one process that runs the gateway's protocol 1 host.
+
+        Command-line runs build theirs with ``from_gateway_config`` and run no host
+        (assistant_gateway.message_host); nor do they load its code, imported here.
+        """
+
+        from assistant_gateway.message_host import prepared_gateway_host
+
+        return cls.from_gateway_config(
+            config,
+            message_host=prepared_gateway_host(config.layout, config.manager.team_id),
+            on_unexpected_close=on_unexpected_close,
         )
 
     @property
+    def is_closing(self) -> bool:
+        return self._adapter.is_closing
+
+    @property
     def connected(self) -> bool:
-        return self._connected
+        return bool(self._connected and self._adapter.connected)
 
-    async def prepare_topology(self) -> tuple[str, ...]:
-        """Create or update the team's streams with these settings, then disconnect.
+    def _get_cli_connect_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._cli_connect_lock is None or self._cli_connect_lock_loop is not loop:
+            self._cli_connect_lock = asyncio.Lock()
+            self._cli_connect_lock_loop = loop
+        return self._cli_connect_lock
 
-        The headless launcher runs this before it starts any service
-        (``docker.launch_headless.prepare_message_streams``): the manager and
-        the agents only check that the streams exist, once, when they
-        connect (``custom_transport.nats_topology``), so the streams must
-        exist before they start. ``connect`` repeats the same setup, which
-        then finds nothing to change. Returns the stream names, or an empty
-        tuple without connecting when JetStream is off (there are no streams).
-        """
+    async def _ensure_cli_adapter_connected(self) -> None:
+        """Lazily authenticate and connect a one-shot CLI adapter under an ephemeral inbox (C04)."""
 
-        if self._connected:
-            raise RuntimeError("The gateway's streams are set up before it connects.")
-        if not self.settings.jetstream_enabled:
-            return ()
-        await self._adapter.connect(reconcile_topology=True)
-        await self._adapter.close()
-        return self._adapter.stream_names()
+        if self._adapter.connected:
+            return
+        async with self._get_cli_connect_lock():
+            if self._adapter.connected:
+                return
+            if (
+                not self._adapter.has_credential_source
+                and self.settings.layout_root is not None
+            ):
+                # Lazy imports keep command-line gateway imports free of protocol 1 host/model code.
+                from custom_transport.nats_adapter import NatsJwtCredentialSource
+                from custom_transport.protocol1.nats_jwt import NatsSigningKey
+                from custom_transport.protocol1.nats_operator import (
+                    account_signing_keys_path,
+                    load_nats_account_signing_keys,
+                    sign_cli_inspector_jwt,
+                )
+                from runtime_settings.instance_layout import InstanceLayout
 
-    async def connect(
-        self,
-        *,
-        on_response: GatewayManagerEnvelopeHandler,
-        on_operational: GatewayManagerEnvelopeHandler,
-        on_presence: GatewayManagerEnvelopeHandler,
-    ) -> None:
+                layout = InstanceLayout.at(self.settings.layout_root)
+                if account_signing_keys_path(layout).exists():
+                    cli_runtime = f"cli-{secrets.token_hex(4)}"
+                    signing_keys = load_nats_account_signing_keys(layout)
+                    user_key = NatsSigningKey.generate("user")
+                    token, _exp = sign_cli_inspector_jwt(
+                        signing_keys,
+                        cli_runtime=cli_runtime,
+                        user_public_key=user_key.public_key,
+                        lifetime_seconds=300,
+                    )
+                    self._adapter.config = replace(
+                        self._adapter.config,
+                        reply_inbox_runtime=cli_runtime,
+                    )
+                    self._adapter.set_credential_source(
+                        NatsJwtCredentialSource(token, user_key)
+                    )
+                elif layout.trust_bootstrap_path.exists():
+                    raise RuntimeError(
+                        "NATS operator-mode account signing keys are missing "
+                        f"({account_signing_keys_path(layout)}); refusing unauthenticated CLI connection."
+                    )
+            await self._adapter.connect()
+
+    async def connect(self) -> None:
         if self._connected:
             return
-        await self._adapter.connect(reconcile_topology=True)
-        try:
-            response_route = self.settings.response_route
-            await self._adapter.subscribe_route(
-                name=f"{self.settings.instance_name}:gateway_response",
-                routing_key=response_route,
-                handler=self._delivery_handler(on_response),
-                durable_name=self._mapper.durable_name(
-                    f"gateway_{response_route}"
-                ),
-                consumer_role="gateway_response",
-            )
-            await self._adapter.subscribe_subject(
-                name=f"{self.settings.instance_name}:operational",
-                subject=self._mapper.operational_subject(),
-                handler=self._delivery_handler(on_operational),
-                logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-                delivery=SubscriptionDelivery.CORE,
-            )
-            await self._adapter.subscribe_subject(
-                name=f"{self.settings.instance_name}:presence",
-                subject=f"{self._mapper.prefix}.presence.*",
-                handler=self._delivery_handler(on_presence),
-                durable_name=self._mapper.durable_name(
-                    f"gateway_presence_{response_route}"
-                ),
-                logical_route=RoutingType.ALL_AGENTS_ROUTE.value,
-                consumer_role="gateway_presence",
-                deliver_last_per_subject=True,
-            )
-        except Exception:
-            await self._adapter.close()
-            raise
+        if self._lazy_cli_connect:
+            self._connected = True
+            return
+        if self.message_host is not None:
+            if getattr(
+                self.message_host, "has_operator_credentials", lambda: False
+            )():
+                # C03: connect the main adapter only after obtaining a scoped host JWT via bootstrap
+                # join (or reusing a valid persisted nats-credential.json).
+                self.message_host.start(None, adapter=self._adapter)
+                if not await self.message_host.wait_until_connected(timeout=10.0):
+                    await self.message_host.close()
+                    raise RuntimeError(
+                        "Gateway message host could not authenticate and connect to NATS in time."
+                    )
+                self._connected = True
+                return
+            host_layout = getattr(self.message_host, "layout", None)
+            if host_layout is not None and host_layout.trust_bootstrap_path.exists():
+                raise RuntimeError(
+                    "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
+                    f"are missing for gateway host {self.message_host.runtime!r}; refusing "
+                    "unauthenticated NATS connection."
+                )
+        await self._adapter.connect()
         self._connected = True
+        if self.message_host is not None:
+            # Joins in the background: the gateway's other work never waits for it.
+            self.message_host.start(self._adapter.nats_connection)
 
     async def close(self) -> None:
-        await self._adapter.close()
-        self._connected = False
+        try:
+            if self.message_host is not None:
+                # Before the connection it runs on; it writes its last host record.
+                await self.message_host.close()
+        finally:
+            await self._adapter.close()
+            self._connected = False
+
+    def record_stopped_receiver(
+        self,
+        subscription: str,
+        exc: BaseException | None,
+    ) -> None:
+        """Record a protocol 1 durable receiver loop that ended without being asked to."""
+
+        self._adapter.record_stopped_receiver(subscription, exc)
+
+    def clear_stopped_receiver(self, subscription: str) -> None:
+        """Clear a previously recorded stopped-receiver alert once its receiver restarts cleanly."""
+
+        self._adapter.clear_stopped_receiver(subscription)
 
     def stopped_receivers(self) -> tuple[Any, ...]:
         return self._adapter.stopped_receivers()
@@ -221,93 +305,39 @@ class NatsGatewayManagerRuntime:
 
         if not self._connected or not self.settings.jetstream_enabled:
             return None
+        if self._lazy_cli_connect and not self._adapter.connected:
+            await self._ensure_cli_adapter_connected()
         return await self._adapter.jetstream_account_usage()
 
-    @staticmethod
-    def _delivery_handler(
-        handler: GatewayManagerEnvelopeHandler,
-    ) -> DeliveryHandler:
-        async def _handle(delivery: InboundDelivery) -> None:
-            await handler(delivery.envelope)
-            await delivery.ack()
+    async def team_streams(self, team: str) -> JetStreamStreamList | None:
+        """The streams of ``team``'s protocol 1 subjects and the installation's blob store with their limits and sizes.
 
-        return _handle
-
-    async def publish_durable(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        """Publish to the work stream; a message NATS already holds under the same id is logged, not stored again.
-
-        The work stream drops a repeated message id within its duplicate
-        window, and the publish still succeeds. That is how a retry after a
-        lost acknowledgement stays single, but it also hides a message that
-        reused an id by mistake, so every such answer is logged.
+        Streams the server could not measure are named in the list's ``missing``. None while not
+        connected or without JetStream.
         """
 
-        idempotency_key = envelope.msg_header.idempotency_key or envelope.msg_header.message_id
-        ack = await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(durable=True, idempotency_key=idempotency_key),
-        )
-        if getattr(ack, "duplicate", False):
-            logger.warning(
-                "NATS already held a message with this id, so it did not store this one again. "
-                "event=gateway_durable_publish_duplicate routing_key=%s idempotency_key=%s message_class=%s",
-                routing_key,
-                idempotency_key,
-                type(envelope.msg_content).__name__,
-            )
+        if not self._connected or not self.settings.jetstream_enabled:
+            return None
+        if self._lazy_cli_connect and not self._adapter.connected:
+            await self._ensure_cli_adapter_connected()
+        # Imported here: the protocol 1 subject root comes from the contract's generated code,
+        # which command-line runs that import this module never need (about half a second).
+        from custom_messages.wire.frame import SUBJECT_ROOT
+        from custom_transport.protocol1.contract_files import transport as contract_transport
 
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        await self._adapter.publish(
-            envelope=envelope,
-            routing_key=routing_key,
-            options=TransportPublishOptions(
-                durable=False,
-                operational=True,
-                idempotency_key=(
-                    envelope.msg_header.idempotency_key
-                    or envelope.msg_header.message_id
-                ),
-            ),
-        )
-
-    async def manager_has_live_consumer(
-        self,
-        manager_id: str,
-    ) -> bool | None:
-        # The manager's direct mailbox is a pull consumer: missing means the
-        # manager is gone, an open request means it is listening, otherwise
-        # unknown (it may be handling a message) and presence decides.
-        return await self._adapter.consumer_is_listening(
-            stream_name=self._mapper.work_stream_name(),
-            durable_name=self._mapper.durable_name(f"agent_{manager_id}"),
-        )
-
-    async def put_object(
-        self,
-        *,
-        bucket: str,
-        object_name: str,
-        path: str,
-        ttl_seconds: float | None = None,
-        max_bytes: int | None = None,
-        headers: dict[str, str] | None = None,
-    ) -> object:
-        return await self._adapter.put_object(
-            bucket=bucket,
-            object_name=object_name,
-            path=path,
-            ttl_seconds=ttl_seconds,
-            max_bytes=max_bytes,
-            headers=headers,
-        )
+        filters = [f"{SUBJECT_ROOT}{team}.>"]
+        filters.extend(f"$O.{bucket}.>" for bucket in contract_transport()["object_store"])
+        streams_by_name: dict[str, Any] = {}
+        missing_names: list[str] = []
+        seen_missing: set[str] = set()
+        for subject_filter in filters:
+            listed = await self._adapter.jetstream_streams(subject=subject_filter)
+            if listed is None:
+                return None
+            for item in listed.streams:
+                streams_by_name.setdefault(item.name, item)
+            for name in listed.missing:
+                if name not in seen_missing:
+                    seen_missing.add(name)
+                    missing_names.append(name)
+        return JetStreamStreamList(streams=list(streams_by_name.values()), missing=tuple(missing_names))

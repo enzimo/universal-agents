@@ -1,3 +1,4 @@
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 import pytest
@@ -16,10 +17,12 @@ from custom_agents.strands_team import (
     XURL_SKILL_DIR,
     HF_CLI_SKILL_DIR,
     CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR,
+    PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
     SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
     LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+    build_agent_skill_directories,
     build_standard_skill_directories,
 )
 
@@ -49,11 +52,13 @@ def test_standard_skill_directories_include_secure_credential_workflows_when_ena
         str(RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR),
         str(SHELL_EXECUTION_WORKFLOWS_SKILL_DIR),
         str(CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR),
+        str(PUBLISHING_AND_USER_GUIDES_SKILL_DIR),
     ]
     assert (SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (SHELL_EXECUTION_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR / "SKILL.md").is_file()
+    assert (PUBLISHING_AND_USER_GUIDES_SKILL_DIR / "SKILL.md").is_file()
 
 
 @pytest.mark.asyncio
@@ -130,7 +135,46 @@ async def test_standard_runtime_skills_load_through_strands_deferred_filesystem_
         "secure-credential-workflows",
         "shell-execution-workflows",
         "convert-documents-to-markdown",
+        "publishing-and-user-guides",
     }
+
+
+@pytest.mark.asyncio
+async def test_a4_new_bundled_guidance_skills_activate_through_real_agent_skills_plugin() -> None:
+    directories = build_agent_skill_directories(
+        [],
+        skills_enabled=True,
+        named_agent_type="TeamArchitect",
+    )
+    plugin = PromptBoundedAgentSkills(skills=directories, strict=True)
+    agent = _LocalSkillAgent()
+    await plugin.init_agent(agent)  # type: ignore[arg-type]
+
+    expected = {
+        "publishing-and-user-guides": "## Generated Website Information Shapes",
+        "team-settings-and-channels": "## Channel Configuration Guidance",
+        "team-capabilities-and-integrations": "## External And Hosted MCP Servers",
+        "scheduled-specialist-coverage": "## Authorizing And Configuring Recurring Specialist Jobs",
+    }
+    available = {skill.name for skill in plugin.get_available_skills(agent)}
+    assert set(expected) <= available
+
+    for skill_name, expected_heading in expected.items():
+        context = ToolContext(
+            tool_use={
+                "toolUseId": f"skill-activate-{skill_name}",
+                "name": "skills",
+                "input": {"skill_name": skill_name},
+            },
+            agent=agent,  # type: ignore[arg-type]
+            invocation_state={},
+        )
+        activated = await plugin.skills._tool_func(  # type: ignore[attr-defined]
+            skill_name,
+            context,
+        )
+        assert expected_heading in activated
+        assert "Bundled instructions: complete" in activated
 
 
 @pytest.mark.asyncio
@@ -219,3 +263,58 @@ async def test_filesystem_skill_added_mid_invocation_is_immediately_activatable(
     assert "# Prototype workflow" in activated
     assert "Skill 'prototype' not found" not in activated
     assert {skill.name for skill in plugin.get_available_skills(agent)} == {"prototype"}
+
+
+@pytest.mark.asyncio
+async def test_managed_skill_mutation_eagerly_reloads_the_agents_skills(
+    tmp_path,
+) -> None:
+    for name in ("prototype", "runtime-operations"):
+        skill_dir = tmp_path / name
+        skill_dir.mkdir()
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} workflow.\n---\n\n# {name}\n",
+            encoding="utf-8",
+        )
+    plugin = build_skills_plugin(skills_dir=str(tmp_path), strict=True)
+    sdk_agent = _LocalSkillAgent()
+    await plugin.init_agent(sdk_agent)  # type: ignore[arg-type]
+
+    (tmp_path / "prototype" / "SKILL.md").unlink()
+    (tmp_path / "prototype").rmdir()
+    refresh_skills_plugin(plugin, skills_dir=str(tmp_path), force=True)
+    assert plugin.get_available_skills(sdk_agent) == []
+
+    refreshed_state: list[bool] = []
+
+    runtime = SimpleNamespace(
+        _strands_agent=sdk_agent,
+        plugins=[plugin],
+        _skills_fingerprint=None,
+        _refresh_self_agent_state=AsyncMock(
+            side_effect=lambda: refreshed_state.append(True)
+        ),
+        team_id="team_skills",
+        _runtime_loop=object(),
+        _logger=__import__("logging").getLogger(__name__),
+        id="agent_skills",
+    )
+    runtime._refresh_skills_plugins = lambda force=False: setattr(
+        runtime,
+        "_skills_fingerprint",
+        refresh_skills_plugin(
+            plugin,
+            skills_dir=str(tmp_path),
+            force=force,
+            previous_fingerprint=runtime._skills_fingerprint,
+        ),
+    )
+    from custom_agents.team_skill_changes import reload_agent_skills
+
+    await reload_agent_skills(runtime)
+
+    assert {skill.name for skill in plugin.get_available_skills(sdk_agent)} == {
+        "runtime-operations"
+    }
+    # The agent's own state is refreshed; the gateway reads the skills with agent.status.
+    assert refreshed_state == [True]

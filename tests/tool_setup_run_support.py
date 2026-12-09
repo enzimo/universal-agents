@@ -8,14 +8,15 @@
 - ``gateway_result`` and ``decide``: what the gateway sends back when a page
   ends and when a person decides an access request, delivered through the
   agent's real handlers.
-- ``pause_turn``: what the runtime does when a turn pauses durably
-  (``durable_wait_runtime.pause_for_durable_wait``).
+- ``pause_turn``: what the runtime does when a turn stops on an interrupt
+  (``task_steering_runtime.send_interrupt_request_for_result``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,10 +27,12 @@ import pytest
 from access_control.entities import PersonPrincipal
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from custom_agents import access_request_runtime, access_runtime, durable_wait_runtime, tool_setup_runtime
+from tests.task_work_support import bind_turn
+from custom_agents import access_request_runtime, access_runtime, task_steering_runtime, tool_setup_runtime
+from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_messages.contracts.access_v2 import AccessRequestResolvedV1, AccessReviewChoice
+from custom_messages.contracts.access_v2 import AccessReviewChoice
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -52,13 +55,15 @@ def lead_agent(
     manager.set_owner_identity("agent-TeamArchitect", "TeamArchitect", TEAM, "TeamArchitect")
     meta = MessageMeta(conversation_id="conv-1", msg_correlation_id="corr-1")
     meta.gateway_context = GatewayContext(
-        task_context=signed_context(person), session_key="s-1", canonical_user_id=person.person_id
+        task_context=signed_context(person), delivery_ref="dr_" + "S" * 43, canonical_user_id=person.person_id
     )
     manager.add_task(
         Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(from_agent_id=GATEWAY_ROUTE), meta,
         owner_person_id=None,
     )
-    return SimpleNamespace(
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent = SimpleNamespace(
         id="agent-TeamArchitect",
         name="TeamArchitect",
         named_agent_type="TeamArchitect",
@@ -70,6 +75,8 @@ def lead_agent(
         instance_root=str(instance_root) if instance_root else None,
         instance_config_path=None,
         test_task_id=task_id,
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
         _pending_work_task=None,
         _should_exit=asyncio.Event(),
         paused=False,
@@ -77,12 +84,15 @@ def lead_agent(
         main_lane_busy=False,
         _continue_pending_work=AsyncMock(),
         _access_workflow_limits_loaded=True,
+        # What the steering runtime needs to record an interrupt.
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         _logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+    return agent
 
 
 def broker_states(monkeypatch: pytest.MonkeyPatch, states: dict[str, dict[str, Any]]) -> None:
@@ -92,26 +102,34 @@ def broker_states(monkeypatch: pytest.MonkeyPatch, states: dict[str, dict[str, A
 
 
 def sent_pages(agent: Any) -> list[ToolSetupRequestV1]:
-    """Every setup page request sent to the gateway, in order."""
+    """Every setup page request sent to the gateway on protocol 1, in order."""
 
-    pages = []
-    for call in agent.team_comms.send_message.await_args_list:
-        message = call.kwargs["message"]
-        assert call.kwargs["routing_key"] == GATEWAY_ROUTE
-        if isinstance(message.msg_content, ToolSetupRequestV1):
-            pages.append(message.msg_content)
+    pages: list[ToolSetupRequestV1] = []
+    for captured in agent._p1_harness.js.tool_setup_requests():
+        body = captured.body
+        setup = body["setup"]
+        pages.append(
+            ToolSetupRequestV1(
+                setup_request_id=body["setup_request_id"],
+                parent_task_id=body["task_id"],
+                tool_id=body["tool_id"],
+                kind=setup["type"],
+                owner=setup["owner"],
+                step_id=setup.get("step_id"),
+                reason=body["reason"],
+            )
+        )
     return pages
 
 
-async def pause_turn(agent: Any, wait_request: Any, task_id: str = "task-lead") -> None:
-    """The runtime pauses the turn durably on the tool's wait request (and trusted code starts the run)."""
+async def pause_turn(agent: Any, interrupt: Any, task_id: str = "task-lead") -> None:
+    """The runtime pauses the turn on the tool's interrupt (and trusted code starts the run)."""
 
     info = agent.task_manager.get_task_info(task_id)
-    await durable_wait_runtime.pause_for_durable_wait(
-        agent,
-        wait_request=wait_request,
-        task=info.task,
-        msg_meta=info.meta,
+    bind_turn(info.task.task_id)
+    await task_steering_runtime.send_interrupt_request_for_result(
+        agent, result=SimpleNamespace(interrupts=[interrupt]), task=info.task, msg_header=info.header,
+        msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
     )
 
 
@@ -139,13 +157,28 @@ def people_side(agent: Any) -> AccessRequests:
 
 
 async def decide(agent: Any, request_id: str, choice: AccessReviewChoice, person: PersonPrincipal = OWNER) -> None:
-    """A person decides in the Inbox; the gateway tells the agent (ids only)."""
+    """A person decides in the Inbox; ``team_services`` delivers protocol 1 ``access.decision``."""
 
-    people_side(agent).decide(request_id, person, choice)
-    await access_request_runtime.handle_access_request_resolved(
-        agent,
-        message=AccessRequestResolvedV1(message_id=f"m-{request_id}", team_id=TEAM, request_id=request_id),
+    decided = people_side(agent).decide(request_id, person, choice)
+    state = decided.status.value
+    decision = DecodedAccessDecision(
+        request_id=request_id,
+        task_id=str(decided.task_id),
+        state=state,
+        level=decided.level.value if state == "granted" else None,
+        lifetime=decided.lifetime.value if state == "granted" else None,
+        expires_at=None,
+        note=(decided.decision_note or "").strip() or None if state == "denied" else None,
+        withdrawn_by="task_ended" if state == "withdrawn" else None,
+        refused_code="invalid_target" if state == "refused" else None,
+        refused_message=decided.apply_error if state == "refused" else None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
     )
+    await access_request_runtime.handle_access_decision(agent, decision=decision)
 
 
 def the_run(agent: Any, task_id: str = "task-lead") -> Any:

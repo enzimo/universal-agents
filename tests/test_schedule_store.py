@@ -97,7 +97,7 @@ class TestScheduleStoreBasics:
             payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Test"),
             payload_meta=MessageMeta(
                 gateway_context=GatewayContext(
-                    session_key="session_owner_repair",
+                    delivery_ref="dr_owner_repair",
                     canonical_user_id=embedded_owner,
                 )
             ),
@@ -118,8 +118,8 @@ class TestScheduleStoreBasics:
         assert restored.payload_meta is not None
         assert restored.payload_meta.gateway_context is not None
         assert restored.payload_meta.gateway_context.canonical_user_id == row_owner
-        assert restored.payload_meta.gateway_context.session_key == (
-            "session_owner_repair" if row_owner is not None else None
+        assert restored.payload_meta.gateway_context.delivery_ref == (
+            "dr_owner_repair" if row_owner is not None else None
         )
         assert "event=schedule_owner_context_reconciled" in caplog.text
 
@@ -154,6 +154,29 @@ class TestScheduleStoreBasics:
         assert row.next_fire_at == updated_next_fire_at
         assert row.schedule_memory is not None
         assert row.schedule_memory.ledger.total_runs == 1
+
+    def test_c50_replace_updates_delivery_ref_column_from_gateway_context(self, store):
+        first = ScheduledMessage(
+            schedule_id="sched_replace_delivery_ref",
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="First"),
+            payload_meta=MessageMeta(
+                gateway_context=GatewayContext(
+                    delivery_ref="dr_old_target",
+                    canonical_user_id="usr_alice",
+                )
+            ),
+            interval_ms=60_000,
+        )
+        store.add(first)
+        assert store.delivery_ref_of(first.schedule_id) == "dr_old_target"
+
+        updated = first.model_copy(deep=True)
+        updated.payload_meta.gateway_context.delivery_ref = "dr_new_target"
+        store.add(updated)
+        assert store.delivery_ref_of(first.schedule_id) == "dr_new_target"
+        restored = store.get_scheduled_message(first.schedule_id)
+        assert restored is not None
+        assert restored.payload_meta.gateway_context.delivery_ref == "dr_new_target"
 
 
 class TestScheduleStoreFireLogic:

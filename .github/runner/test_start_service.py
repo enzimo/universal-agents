@@ -32,22 +32,11 @@ class ServiceTests(unittest.TestCase):
         return subprocess.CompletedProcess([], code, stdout, stderr)
 
     def test_service_has_explicit_restart_stable_port_and_owned_label(self):
-        binary = self.root / "nats-server"
-
-        def fake_docker(*args):
-            if args[:2] == ("cp", "-L"):
-                Path(args[3]).write_bytes(b"#!/bin/sh\n")
-                return self.result()
-            return self.result(stdout="id")
-
-        with (
-            patch.object(start_service, "docker", side_effect=fake_docker) as docker,
-            patch.object(
-                start_service, "verify_binary", return_value="nats-server: v2.10.29"
-            ) as verify_binary,
-        ):
+        with patch.object(
+            start_service, "docker", return_value=self.result(stdout="id")
+        ) as docker:
             start_service.start("nats")
-        args = docker.call_args_list[0].args
+        args = docker.call_args.args
         binding = args[args.index("--publish") + 1]
         address, port, container_port = binding.split(":")
         self.assertEqual(address, "127.0.0.1")
@@ -55,47 +44,27 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(container_port, "4222")
         self.assertIn("com.universalagents.ci.job=" + "a" * 24, args)
         self.assertEqual(
-            docker.call_args_list[1].args,
-            ("cp", "-L", "owned-nats:/usr/local/bin/nats-server", str(binary)),
-        )
-        verify_binary.assert_called_once_with(binary)
-        self.assertTrue(os.access(binary, os.X_OK))
-        self.assertEqual(
             (self.root / "env").read_text(),
-            f"NATS_URL=nats://127.0.0.1:{port}\n"
-            f"NATS_SERVERS=nats://127.0.0.1:{port}\n"
-            f"LIVE_TEST_NATS_SERVER={binary}\n",
+            f"NATS_URL=nats://127.0.0.1:{port}\nNATS_SERVERS=nats://127.0.0.1:{port}\n"
         )
         self.assertTrue((self.root / "docker-used").exists())
 
-    def test_nats_binary_copy_failure_is_not_hidden(self):
-        replies = [
-            self.result(stdout="id"),
-            self.result(1, stderr="copy failed"),
-        ]
-        with (
-            patch.object(start_service, "docker", side_effect=replies),
-            self.assertRaisesRegex(RuntimeError, "copy failed"),
-        ):
-            start_service.start("nats")
-
-    def test_nats_binary_verification_failure_is_not_hidden(self):
-        def fake_docker(*args):
-            if args[:2] == ("cp", "-L"):
-                Path(args[3]).write_bytes(b"bad")
-                return self.result()
-            return self.result(stdout="id")
-
-        with (
-            patch.object(start_service, "docker", side_effect=fake_docker),
-            patch.object(
-                start_service,
-                "verify_binary",
-                side_effect=RuntimeError("exec format error"),
-            ),
-            self.assertRaisesRegex(RuntimeError, "exec format error"),
-        ):
-            start_service.start("nats")
+    def test_nats_starts_with_a_mounted_configuration_file(self):
+        config = self.root / "mappings.conf"
+        config.write_text("mappings {}\n")
+        with patch.object(
+            start_service, "docker", return_value=self.result(stdout="id")
+        ) as docker:
+            start_service.start("nats", str(config))
+        args = list(docker.call_args.args)
+        image = args.index("nats:2.15.1-alpine")
+        mount = f"{config.resolve()}:{start_service.NATS_CONFIG_IN_CONTAINER}:ro"
+        self.assertEqual(args[args.index("--volume") + 1], mount)
+        self.assertLess(args.index("--volume"), image)
+        self.assertEqual(
+            args[image + 1:],
+            ["-c", start_service.NATS_CONFIG_IN_CONTAINER, "--jetstream"],
+        )
 
     def test_port_race_retries_after_removing_only_owned_failed_container(self):
         replies = [

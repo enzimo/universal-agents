@@ -1,10 +1,11 @@
 """Which uploaded files a task may name, and where their bytes may be read from.
 
 A person's files reach the team through the gateway, which stores the bytes
-in this host's upload folders and puts a ``UserTaskAttachment`` record on the
+in this host's upload folder (``state/uploads``) and puts a ``UserTaskAttachment`` record on the
 task's messages: the request's own files on ``Task.attachments``, files sent
-while it runs on its guidance messages (``TaskSteering``), and
-files sent with an answer to one of its questions (``TaskQuery``). Trusted
+while it runs on its guidance and interrupt answers (protocol 1 ``tasks.steer`` /
+``task.steer``), and files sent with an answer to one of its questions
+(``TaskQuery``). Trusted
 runtime code keeps those records in two places: the task's own history (one
 ``TASK_FILES_EVENT`` entry per accepted guidance or answer with files, written
 by ``custom_agents.sent_files_runtime``) and the conversation turn the task
@@ -15,21 +16,23 @@ prompt's file list and delegation all ask it.
 
 Which files are kept at all, before anything is saved:
 
-- A top-level task keeps the files on its request, guidance and answers only
-  when the gateway vouches that it sent them with that message for this task,
-  in this conversation, for this person: the message's own signed context
-  names all three and has the id derived from the message
+- A top-level task keeps the files on its request and question answers only
+  when the gateway vouches that it sent exactly those files with that
+  message for this task, in this conversation, for this person: the
+  message's own signed context names all three and has the id derived from
+  the message's key and its file records
   (``access_control.ownership.sent_files_access``, checked by
   ``admit_request_files`` at admission and ``answer_files_check`` for answers
-  to questions; top-level guidance and its files are decided together by
-  ``access_control.ownership.task_guidance_access`` in
-  ``custom_agents.task_steering_runtime.task_guidance_check``). Other agent
-  processes also send tasks and steering messages, every worker of a request
-  holds a copy of its signed context, and every agent process receives each
-  guidance's context; the rule's docstring explains why none of them can vouch
-  for other messages or files. Refused files on requests and answers are
-  dropped from the message itself and logged one by one; refused top-level
-  guidance is rejected as a whole before files are considered.
+  to questions). Guidance and interrupt-answer files arrive only through
+  signed protocol 1 ``task.steer``: team services check each file's ownership
+  against the person (``team_services.tasks.TaskOperations._attachments_owned``
+  / ``team_services.blobs.BlobService.attachment_owned_by``) before signing
+  ``task.steer``, and the agent then verifies each ``UA1_BLOBS`` blob's
+  SHA-256 digest and byte size in
+  ``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``. Other agent processes also send tasks and steering
+  messages, and every worker of a request holds a copy of its signed context;
+  the rule's docstring explains why none of them can vouch for other files.
+  Refused files are dropped from the message itself and logged one by one.
 - A delegated task keeps no files from guidance, and questions an agent
   asks bring none; a delegated task's files are the ones its delegation
   named (``Task.attachments``). The lead sends guidance on to its workers
@@ -45,16 +48,15 @@ Which files are kept at all, before anything is saved:
   (another person's) keeps none, and no other delegated task keeps any. The
   lead's result for the escalation carries them, and only them
   (``answer_files``), to the worker, which keeps the ones in the upload
-  folders as its task's own (``ESCALATION_RESULT_MESSAGE_TYPE``), and on its
+  folder as its task's own (``ESCALATION_RESULT_MESSAGE_TYPE``), and on its
   conversation turn when that task is its own request (a job run), but only
   when that task works for a person
   (``access_control.ownership.escalation_result_files_access``): the lead
   answers a maintenance run's escalation for the schedule's administrator,
   and work for no person keeps none of that person's files.
-- Task history entries (including files entries) are written only by this
-  runtime, so any ``execution_history`` entries a task request arrives with
-  are dropped at admission (``task_message_runtime._handle_task_request``).
-- Records that point outside this host's upload folders are dropped too
+- Files history entries are written only by this runtime, so any a task
+  message arrives with are dropped (``without_incoming_files_entries``).
+- Records that point outside this host's upload folder are dropped too
   (``keep_upload_files``), before anything is saved.
 - A top-level request goes through one admission rule for both checks
   (``admit_request_files``), so the task's own files and its conversation
@@ -116,9 +118,8 @@ stored, so they leave this module only as descriptive summaries
 (``storage.turn_attachments.TURN_ATTACHMENT_SUMMARY_FIELDS``), never with
 storage references or paths.
 
-Where bytes are read from (``UploadFolders``, ``locate_upload``): only from
-inside this host's upload folders, ``state/uploads`` and the adapter host's
-upload folder. A record's path is not trusted by itself (a delegated task's
+Where bytes are read from (``UploadFolder``, ``locate_upload``): only from
+inside this host's upload folder, ``state/uploads``. A record's path is not trusted by itself (a delegated task's
 files are not vouched for by the gateway): it is resolved, following any
 links in it, and a record whose resolved path lies anywhere else is refused
 and logged. The bytes are then read from that folder one component of the
@@ -135,18 +136,20 @@ on its own message for the model's direct image input the same way
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import io
 import logging
-import os
-import stat
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Optional
 
 from pydantic import ValidationError
 
-from access_control import safe_open
+from access_control.authority_verifier import IdentityRejected
 from access_control.ownership import (
     OwnershipDecision,
     answer_context_id,
@@ -155,10 +158,20 @@ from access_control.ownership import (
     request_files_access,
     sent_files_access,
 )
-from custom_agents.task_context_runtime import verified_message_context
+from custom_agents.task_context_runtime import context_verifier
+from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, written_by_this_task
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, entry_written_by_this_task
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance
+from custom_transport.protocol1.blob_errors import (
+    MAX_TASK_ATTACHMENT_BYTES,
+    BlobCorrupted,
+    BlobError,
+    BlobTooLarge,
+    canonical_sha256_b64url,
+    sha256_unpadded,
+    validate_sha256,
+)
 from runtime_settings.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
@@ -203,8 +216,11 @@ TASK_FILES_KEY = "task_files"
 # must be sent again.
 REQUEST_FILES_NOT_KEPT_EVENT = "request_files_not_kept"
 REQUEST_FILES_NOT_KEPT_KEY = "not_kept_count"
+# The task-history events only this runtime writes; a message arriving with
+# any of them has them dropped (``without_incoming_files_entries``).
+_RUNTIME_FILE_EVENTS = frozenset({TASK_FILES_EVENT, REQUEST_FILES_NOT_KEPT_EVENT})
 # The ``message_type`` of a files entry for a person's answer to a question
-# (``TaskQuery``); guidance messages use their steering type.
+# (``TaskQuery``); guidance and interrupt answers use their steering type.
 QUESTION_ANSWER_MESSAGE_TYPE = "question_answer"
 # The ``message_type`` of a worker's files entry for the files the team lead's
 # result for its escalation brought (``sent_files_runtime.keep_escalation_result_files``).
@@ -230,13 +246,15 @@ _REFUSAL_TEXT = {
     TASK_NOT_FOUND_REASON: "the task it was sent to is not held here",
 }
 _NOT_VOUCHED_TEXT = "the gateway does not vouch that it sent it for this task"
-_SENT_FILES_CONTEXT_REJECTED_EVENT = "sent_files_context_rejected"
 # Why an upload cannot be read here (``locate_upload``).
 UPLOAD_NO_LOCAL_COPY = "no_local_copy"
 UPLOAD_NOT_ON_THIS_HOST = "not_on_this_host"
 UPLOAD_FILE_MISSING = "file_missing"
+# The plural stays: 0.9.12 shipped this reason code and its log event
+# (``event=attachment_outside_upload_folders``); since 0.10 uploads live in UA1_BLOBS.
 UPLOAD_OUTSIDE_FOLDERS = "outside_upload_folders"
 UPLOAD_UNREADABLE = "unreadable"
+UPLOAD_CORRUPTED = "corrupted"
 # What the model is told about an upload whose file was deleted, whether before
 # it was found (``locate_upload``) or while it was being read
 # (``custom_tools.task_uploads.read_failed``).
@@ -244,11 +262,14 @@ UPLOAD_GONE_MESSAGE = (
     "This file is no longer stored: uploads are deleted after the team's upload retention period "
     "or when their person leaves the team. Ask the person to send it again."
 )
-# What the model is told about an upload this host has but cannot read
-# (``UPLOAD_UNREADABLE``): a fixed text, since the error's own names the path.
+# What the model is told about an upload that could not be fetched from UA1_BLOBS.
 UPLOAD_UNREADABLE_MESSAGE = (
-    "This file is stored on this host but could not be read; the error was logged for the team's operators. "
+    "This file could not be read from the team blob store (UA1_BLOBS); the error was logged for the team's operators. "
     "If the request needs it, ask the person to send it again."
+)
+UPLOAD_CORRUPTED_MESSAGE = (
+    "This file failed SHA-256 integrity verification in UA1_BLOBS and was refused. "
+    "Ask the person to send it again."
 )
 
 
@@ -257,7 +278,7 @@ def task_files_details(
 ) -> dict[str, Any]:
     """History ``details`` that make ``attachments`` part of the task's own files.
 
-    For the files of one accepted guidance message or question
+    For the files of one accepted guidance, interrupt answer or question
     answer (``message_id``: its steering id or the question's
     ``task_query_id``), after ``keep_upload_files`` checked them. The records
     are full, because ``TaskAttachments`` reads where the bytes are from them;
@@ -292,7 +313,7 @@ def describe_file(summary: dict[str, Any]) -> str:
 def sent_file_lines(attachments: Sequence[UserTaskAttachment], *, subject: str) -> list[str]:
     """Lines naming the files sent with a guidance or an answer (``subject``), for the model.
 
-    Used for guidance messages (``task_steering_runtime``) and
+    Used for guidance and interrupt answers (``task_steering_runtime``) and
     for answers to questions (``TaskManager.render_task_query_history_markdown``).
 
     Empty without files. Names each file by id, name, type and size only.
@@ -685,7 +706,7 @@ def _own_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     collected = [item for item in list(task.attachments or []) if isinstance(item, UserTaskAttachment)]
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if written_by_this_task(entry, details, TASK_FILES_EVENT):
+        if _written_by_this_task(entry, details):
             collected.extend(_recorded_files(task.task_id, details.get(TASK_FILES_KEY)))
     return _unique(collected)
 
@@ -702,7 +723,7 @@ def _unique(attachments: Iterable[UserTaskAttachment]) -> tuple[UserTaskAttachme
 def kept_message_files(task: Any, message_id: str) -> tuple[UserTaskAttachment, ...]:
     """The files this task's own files entries record for one message (``message_id``), one per id.
 
-    For a guidance message the id is its ``steering_id``,
+    For a guidance or an interrupt answer the id is its ``steering_id``,
     which the gateway keeps across resends, so a resend can tell that an
     earlier delivery already kept its files
     (``custom_agents.task_steering_runtime``).
@@ -711,7 +732,7 @@ def kept_message_files(task: Any, message_id: str) -> tuple[UserTaskAttachment, 
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if written_by_this_task(entry, details, TASK_FILES_EVENT) and details.get("message_id") == message_id:
+        if _written_by_this_task(entry, details) and details.get("message_id") == message_id:
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
@@ -729,13 +750,20 @@ def answer_files(task: Any) -> tuple[UserTaskAttachment, ...]:
     unique: dict[str, UserTaskAttachment] = {}
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if (
-            written_by_this_task(entry, details, TASK_FILES_EVENT)
-            and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE
-        ):
+        if _written_by_this_task(entry, details) and details.get("message_type") == QUESTION_ANSWER_MESSAGE_TYPE:
             for attachment in _recorded_files(task.task_id, details.get(TASK_FILES_KEY)):
                 unique.setdefault(attachment.attachment_id, attachment)
     return tuple(unique.values())
+
+
+def _written_by_this_task(entry: Any, details: dict[str, Any], event: str = TASK_FILES_EVENT) -> bool:
+    """An ``event`` entry this task's runtime wrote (``task_files_details``, ``admit_request_files``).
+
+    Delegates to ``entry_written_by_this_task`` so bubbled subtask copies never
+    count as this task's own files or not-kept counts.
+    """
+
+    return entry_written_by_this_task(entry, details=details, events=event)
 
 
 def _request_files_not_kept(task: Any) -> int:
@@ -748,7 +776,7 @@ def _request_files_not_kept(task: Any) -> int:
     total = 0
     for entry in list(task.execution_history or []):
         details = getattr(entry, "details", None) or {}
-        if not written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
+        if not _written_by_this_task(entry, details, REQUEST_FILES_NOT_KEPT_EVENT):
             continue
         count = details.get(REQUEST_FILES_NOT_KEPT_KEY)
         if isinstance(count, int) and not isinstance(count, bool) and count > 0:
@@ -828,99 +856,207 @@ def _conversation_in_scope(task_info: Any, conversation_store: Any) -> Optional[
 
 
 @dataclass(frozen=True)
-class UploadFolders:
-    """This host's upload folders: the only places a file is read from by id.
+class UploadFolder:
+    """This host's upload folder, ``state/uploads``: the only place a file is read from by id.
 
-    ``state/uploads`` (``InstanceLayout.uploads_dir``) and the adapter host's
-    upload folder (``AdapterHostSettings.resolved_upload_dir``), resolved.
+    ``path`` is ``InstanceLayout.uploads_dir``, resolved. The gateway stores
+    every file a person sends there, also the files of chat apps an adapter
+    host runs (``assistant_gateway.inbound_attachments``). Up to 0.9.13 such
+    files stayed in the adapter host's transfer folder; the upgrade step
+    (``instance_upgrades.adapter_host_files``) moves them here, and
+    nothing here reads that folder. Records that still point into it (held
+    work from before the upgrade) are refused (``UPLOAD_OUTSIDE_FOLDERS``) and
+    the person is asked to send the file again (``custom_agents.stuck_tasks``).
     """
 
-    paths: tuple[Path, ...]
+    path: Path
 
     @classmethod
-    def for_instance(cls, instance_root: str | Path, adapter_host: Any = None) -> "UploadFolders":
-        """The folders of the instance at ``instance_root``; ``adapter_host`` is its adapter-host settings."""
+    def for_instance(cls, instance_root: str | Path) -> "UploadFolder":
+        """The upload folder of the instance at ``instance_root``."""
 
-        layout = InstanceLayout.at(instance_root)
-        folders = [layout.uploads_dir.resolve()]
-        if adapter_host is not None:
-            folders.append(adapter_host.resolved_upload_dir(layout.root))
-        return cls(tuple(dict.fromkeys(folders)))
+        return cls(InstanceLayout.at(instance_root).uploads_dir.resolve())
 
     @classmethod
-    def for_agent(cls, agent: Any) -> "UploadFolders":
-        """The folders of the instance ``agent`` runs in, read from its saved settings.
+    def for_agent(cls, agent: Any) -> "UploadFolder":
+        """The upload folder of the instance ``agent`` runs in.
 
         ``agent`` is a running agent or a turn's ``TurnRuntimeSettings``: both
         carry the ``instance_root``, ``instance_config_path`` and
-        ``workspace_dir`` this reads.
+        ``workspace_dir`` that ``infer_instance_root`` reads.
         """
 
         from custom_agents.runtime_paths import infer_instance_root
 
-        return cls.for_instance(infer_instance_root(agent), _adapter_host_settings(agent))
+        return cls.for_instance(infer_instance_root(agent))
 
-    def containing(self, path: Path) -> Optional[Path]:
-        """The folder that holds the resolved ``path``, or None."""
+    def contains(self, path: Path) -> bool:
+        """Whether the resolved ``path`` lies inside this folder."""
 
-        return next((folder for folder in self.paths if folder in path.parents), None)
+        return self.path in path.parents
 
 
-def _adapter_host_settings(agent: Any) -> Any:
-    """The agent's adapter-host settings, or None without an instance config.
+def _validated_blob_ref(attachment: UserTaskAttachment) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """Return ``(blob_ref, expected_b64_sha256)`` when ``attachment`` has a self-consistent ``UA1_BLOBS`` ref.
 
-    An unreadable config is logged; then only ``state/uploads`` is trusted, so
-    adapter-host files are refused rather than read from an unchecked place.
+    Returns ``(None, None)`` when no blob ref is present, or raises ``BlobCorrupted`` when the
+    blob ref's digest or size disagrees with ``attachment.sha256`` / ``attachment.size_bytes``.
     """
 
-    config_path = str(getattr(agent, "instance_config_path", "") or "").strip()
-    if not config_path:
-        return None
-    from assistant_gateway.config import GatewayInstanceConfig
+    blob_ref = attachment.blob_ref()
+    if blob_ref is None:
+        return None, None
+    try:
+        ref_sha = validate_sha256(str(blob_ref["sha256"]))
+        expected_sha = canonical_sha256_b64url(attachment.sha256)
+    except ValueError as exc:
+        raise BlobCorrupted(f"Attachment {attachment.attachment_id!r} has an invalid SHA-256 digest: {exc}") from exc
+    if not hmac.compare_digest(ref_sha, expected_sha):
+        raise BlobCorrupted(
+            f"Attachment {attachment.attachment_id!r} blob_ref sha256 does not match attachment.sha256."
+        )
+    ref_size = int(blob_ref["size"])
+    if ref_size < 0 or ref_size != int(attachment.size_bytes):
+        raise BlobCorrupted(
+            f"Attachment {attachment.attachment_id!r} blob_ref size {ref_size} does not match size_bytes {attachment.size_bytes}."
+        )
+    return dict(blob_ref), ref_sha
+
+
+def has_valid_blob_ref(attachment: UserTaskAttachment) -> bool:
+    """Whether ``attachment`` carries a valid, self-consistent protocol 1 ``UA1_BLOBS`` reference."""
 
     try:
-        return GatewayInstanceConfig.load_for_process(config_path).interactive_apps.adapter_host
-    except Exception:
-        logger.warning(
-            "The instance settings could not be read, so only state/uploads is used to open files by id. "
-            "event=upload_folders_settings_unreadable agent_id=%s instance_config_path=%s",
-            getattr(agent, "id", None),
-            config_path,
-            exc_info=True,
-        )
-        return None
+        ref, _sha = _validated_blob_ref(attachment)
+    except BlobCorrupted:
+        return False
+    return ref is not None
+
+
+def points_into_upload_folder(attachment: UserTaskAttachment, upload_folder: Optional[UploadFolder] = None) -> bool:
+    """Whether ``attachment`` carries a valid protocol 1 ``UA1_BLOBS`` reference (replacing disk upload paths)."""
+
+    del upload_folder
+    return has_valid_blob_ref(attachment)
+
+
+def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asyncio.AbstractEventLoop]]:
+    """Return ``(blob_store, running_loop)`` for an agent or ``TurnRuntimeSettings``."""
+
+    from custom_agents.agent_requests import agent_blob_store, process_host
+
+    store = (
+        getattr(agent, "blob_store", None)
+        or getattr(agent, "_blob_store", None)
+        or getattr(getattr(agent, "_protocol1_work_bridge", None), "_blob_store", None)
+    )
+    if store is None:
+        store = agent_blob_store(agent)
+    host = process_host()
+    candidates = (
+        getattr(host, "loop", None) if host is not None else None,
+        getattr(agent, "_runtime_loop", None),
+    )
+    running_loop: Optional[asyncio.AbstractEventLoop] = None
+    for candidate in candidates:
+        if isinstance(candidate, asyncio.AbstractEventLoop) and candidate.is_running() and not candidate.is_closed():
+            running_loop = candidate
+            break
+    return store, running_loop
+
+
+def _run_blob_coro_sync(
+    coro: Any,
+    *,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+    timeout: float = 30.0,
+) -> Any:
+    """Run an async ``UA1_BLOBS`` fetch from a synchronous tool worker thread or sync test."""
+
+    import concurrent.futures
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    try:
+        if loop is not None and loop.is_running() and not loop.is_closed() and current_loop is not loop:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            try:
+                return future.result(timeout=timeout)
+            except (TimeoutError, concurrent.futures.TimeoutError):
+                future.cancel()
+                raise
+        if current_loop is None:
+            return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(asyncio.run, asyncio.wait_for(coro, timeout=timeout))
+            return future.result(timeout=timeout)
+        except (TimeoutError, concurrent.futures.TimeoutError):
+            future.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    except (TimeoutError, concurrent.futures.TimeoutError) as exc:
+        raise BlobError(f"Timed out reading attachment from UA1_BLOBS after {timeout:g}s.") from exc
 
 
 @dataclass(frozen=True)
 class LocatedUpload:
-    """An upload's bytes on this host: a regular file inside an upload folder.
+    """An upload's verified reference in protocol 1 ``UA1_BLOBS``.
 
-    ``path`` is resolved and lies below ``folder``. Read it with
-    ``read_bytes`` or ``reader``, which open it from ``folder`` one component
-    at a time without following links (``access_control.safe_open``), so a
-    link swapped in after ``locate_upload`` checked the path is refused, not
-    followed.
+    ``path`` is a synthetic filename-only ``Path`` used solely for extension and
+    MIME detection (never a host filesystem path). ``read_bytes``,
+    ``read_bytes_async``, and ``reader`` download from ``UA1_BLOBS`` through
+    ``fetch_verified_blob`` and refuse any size or SHA-256 mismatch with
+    ``BlobCorrupted``.
     """
 
     path: Path
     size_bytes: int
-    folder: Path
+    blob_ref: Mapping[str, Any]
+    expected_sha256_b64: str
+    blob_store: Any
+    loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _parts(self) -> tuple[str, ...]:
-        return self.path.relative_to(self.folder).parts
+    async def read_bytes_async(self, *, max_bytes: int) -> bytes:
+        """Download and verify the blob bytes against ``max_bytes``, exact size, and SHA-256."""
+
+        if self.size_bytes > max_bytes:
+            raise BlobTooLarge(
+                f"Blob size {self.size_bytes:,} bytes exceeds the maximum allowed {max_bytes:,} bytes."
+            )
+        from custom_transport.protocol1.work_blobs import fetch_verified_blob
+
+        try:
+            data = await fetch_verified_blob(self.blob_store, self.blob_ref, max_bytes=max_bytes)
+        except (BlobError, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - wrap transient NATS/JetStream/host/timeout errors (C63)
+            raise BlobError(
+                f"Failed to read attachment from UA1_BLOBS ({type(exc).__name__}): {exc}"
+            ) from exc
+        actual_sha = sha256_unpadded(data)
+        if not hmac.compare_digest(actual_sha, self.expected_sha256_b64):
+            raise BlobCorrupted(
+                f"Downloaded attachment SHA-256 mismatch (expected {self.expected_sha256_b64}, got {actual_sha})."
+            )
+        return data
 
     def read_bytes(self, *, max_bytes: int) -> bytes:
-        """The file's bytes; ``safe_open.UnsafePath`` when it is larger than ``max_bytes`` or unsafe to open."""
+        """Synchronously download and verify the blob bytes from ``UA1_BLOBS``."""
 
-        return safe_open.read_bytes(self.folder, self._parts(), max_bytes=max_bytes)
+        return bytes(_run_blob_coro_sync(self.read_bytes_async(max_bytes=max_bytes), loop=self.loop))
 
     @contextmanager
-    def reader(self) -> Iterator[BinaryIO]:
-        """A binary reader of the file (``safe_open.UnsafePath`` when it is unsafe to open)."""
+    def reader(self, *, max_bytes: int = MAX_TASK_ATTACHMENT_BYTES) -> Iterator[BinaryIO]:
+        """A binary reader over the digest-verified ``UA1_BLOBS`` bytes."""
 
-        with safe_open.opened_file(self.folder, self._parts()) as (descriptor, _status):
-            with os.fdopen(os.dup(descriptor), "rb") as opened:
-                yield opened
+        data = self.read_bytes(max_bytes=max_bytes)
+        with io.BytesIO(data) as opened:
+            yield opened
 
 
 @dataclass(frozen=True)
@@ -933,61 +1069,53 @@ class UnavailableUpload:
 
 def locate_upload(
     attachment: UserTaskAttachment,
-    folders: UploadFolders,
+    upload_folder: Optional[UploadFolder] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
+    blob_store: Optional[Any] = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> LocatedUpload | UnavailableUpload:
-    """Where to read ``attachment``'s bytes on this host, or why they cannot be read.
+    """Validate ``attachment``'s ``UA1_BLOBS`` reference and prepare a digest-checked reader."""
 
-    The record's local path is resolved (links followed) and must lie inside
-    one of ``folders``; anything else is refused and logged with the ids.
-    Inside a folder that exists here, a missing file was deleted (upload
-    retention, or its person left the team); when the folder is not here, the
-    file is on another host. Any other error while checking the file (no
-    permission, a link loop, an I/O error) makes it unreadable here: logged
-    with the ids and the error number, and never shown to the model, because
-    its text names where the file is stored.
-    """
-
-    local_path = attachment.local_path()
-    if not local_path:
-        return UnavailableUpload(UPLOAD_NO_LOCAL_COPY, "This file has no copy stored on a host's disk.")
-    resolved = Path(local_path).expanduser().resolve()
-    folder = folders.containing(resolved)
-    if folder is None:
-        _log_outside(attachment, task_id, conversation_id, action="it was not opened")
-        return UnavailableUpload(
-            UPLOAD_OUTSIDE_FOLDERS,
-            "This file's record does not point into this host's upload folders, so it cannot be opened.",
-        )
+    del upload_folder
     try:
-        entry = resolved.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        entry = None
-    except OSError as exc:
+        blob_ref, expected_sha = _validated_blob_ref(attachment)
+    except BlobCorrupted as exc:
         logger.warning(
-            "An upload's file could not be checked, so it is not opened. "
-            "event=attachment_upload_unreadable attachment_id=%s task_id=%s conversation_id=%s error_type=%s errno=%s",
+            "An attachment failed SHA-256/size metadata verification and was refused. "
+            "event=attachment_blob_digest_refused attachment_id=%s task_id=%s conversation_id=%s error=%s",
             attachment.attachment_id,
             task_id,
             conversation_id or "-",
-            type(exc).__name__,
-            exc.errno,
+            exc,
+        )
+        return UnavailableUpload(UPLOAD_CORRUPTED, UPLOAD_CORRUPTED_MESSAGE)
+    if blob_ref is None or expected_sha is None:
+        return UnavailableUpload(
+            UPLOAD_NO_LOCAL_COPY,
+            "This file has no UA1_BLOBS reference and cannot be opened on protocol 1.",
+        )
+    if blob_store is None:
+        logger.warning(
+            "An upload could not be opened because UA1_BLOBS is not configured on this host. "
+            "event=attachment_blob_store_unavailable attachment_id=%s task_id=%s conversation_id=%s",
+            attachment.attachment_id,
+            task_id,
+            conversation_id or "-",
         )
         return UnavailableUpload(UPLOAD_UNREADABLE, UPLOAD_UNREADABLE_MESSAGE)
-    if entry is not None and stat.S_ISREG(entry.st_mode):
-        return LocatedUpload(resolved, entry.st_size, folder)
-    if folder.is_dir():
-        logger.info(
-            "An upload's file is gone from this host's upload folder. "
-            "event=attachment_upload_missing attachment_id=%s task_id=%s conversation_id=%s",
-            attachment.attachment_id,
-            task_id,
-            conversation_id or "-",
-        )
-        return UnavailableUpload(UPLOAD_FILE_MISSING, UPLOAD_GONE_MESSAGE)
-    return UnavailableUpload(UPLOAD_NOT_ON_THIS_HOST, "This file is stored on another host, not where this agent runs.")
+    safe_name = Path(str(attachment.filename or attachment.attachment_id or "attachment").replace("\\", "/")).name
+    if safe_name in {"", ".", ".."}:
+        safe_name = "attachment"
+    return LocatedUpload(
+        path=Path(safe_name),
+        size_bytes=int(blob_ref["size"]),
+        blob_ref=blob_ref,
+        expected_sha256_b64=expected_sha,
+        blob_store=blob_store,
+        loop=loop,
+    )
 
 
 @dataclass(frozen=True)
@@ -1012,25 +1140,35 @@ def admit_request_files(
     *,
     team_id: str,
     person_id: Optional[str],
-    folders: Callable[[], UploadFolders],
+    upload_folder: Optional[Callable[[], UploadFolder]] = None,
+    agent: Any = None,
+    valid_at: Optional[datetime] = None,
+    reached_at: Optional[datetime] = None,
 ) -> AdmittedRequestFiles:
     """The one admission rule for a top-level request's files (module docstring).
 
     ``meta`` is the request's message meta; ``person_id`` is whom the task
     verifiably works for. The files stay only when the gateway vouches for
-    them (``sent_files_access``) and each lies in this host's upload folders
-    (``keep_upload_files``; ``folders`` reads them, only when files are left
-    to check). Each dropped file is logged with why. The task's own files and
-    its turn then hold the same records. Blocking (it verifies the signed
-    context and reads settings): run it in a thread from async code.
+    them (``sent_files_access``) and each carries a self-consistent ``UA1_BLOBS``
+    reference (``keep_upload_files``). Each dropped file is logged with why.
     """
 
+    del upload_folder
     sent = list(task.attachments or [])
     if not sent:
         return AdmittedRequestFiles(task)
     conversation_id = _text(getattr(meta, "conversation_id", None))
-    vouched = _vouched_request_files(task, meta, team_id=team_id, person_id=person_id, conversation_id=conversation_id)
-    kept = keep_upload_files(vouched, folders() if vouched else None, task_id=task.task_id, conversation_id=conversation_id)
+    vouched = _vouched_request_files(
+        task,
+        meta,
+        team_id=team_id,
+        person_id=person_id,
+        conversation_id=conversation_id,
+        agent=agent,
+        valid_at=valid_at,
+        reached_at=reached_at,
+    )
+    kept = keep_upload_files(vouched, None, task_id=task.task_id, conversation_id=conversation_id)
     not_kept = len(sent) - len(kept)
     if not not_kept:
         return AdmittedRequestFiles(task)
@@ -1054,17 +1192,25 @@ def admit_request_files(
 
 
 def _vouched_request_files(
-    task: Task, meta: Any, *, team_id: str, person_id: Optional[str], conversation_id: Optional[str]
+    task: Task,
+    meta: Any,
+    *,
+    team_id: str,
+    person_id: Optional[str],
+    conversation_id: Optional[str],
+    agent: Any = None,
+    valid_at: Optional[datetime] = None,
+    reached_at: Optional[datetime] = None,
 ) -> list[UserTaskAttachment]:
     """The request's files when the gateway vouches it sent them for this request; none (logged) otherwise."""
 
     decision = sent_files_access(
-        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
+        sender=_verified_sender(meta, team_id, agent=agent, valid_at=valid_at, reached_at=reached_at),
         task_id=task.task_id,
         conversation_id=conversation_id,
         person_id=person_id,
-        message_context_id=request_context_id(task),
-        allow_no_conversation=True,
+        message_context_id=request_context_id(task, conversation_id=conversation_id),
+        message_conversation_id=conversation_id,
     )
     if decision.allowed:
         return list(task.attachments)
@@ -1074,32 +1220,56 @@ def _vouched_request_files(
     return []
 
 
-def answer_files_check(task_info: Any, answer: TaskQuery, meta: Any, *, team_id: str) -> OwnershipDecision:
+def answer_files_check(
+    task_info: Any,
+    answer: TaskQuery,
+    meta: Any,
+    *,
+    team_id: str,
+    agent: Any = None,
+    valid_at: Optional[datetime] = None,
+    reached_at: Optional[datetime] = None,
+) -> OwnershipDecision:
     """Whether the files on ``answer`` (a ``TaskQuery`` with message meta ``meta``) may become the task's.
 
     Only a person's answer to a question (a RESPONSE, which the gateway
     sends) brings files; a question an agent asks keeps none. The message
-    must carry a context the gateway signed for this answer and these files,
-    naming the task the question was asked in (``answer`` is the message as
-    it arrived). That task may be delegated: the team lead's record of a
-    worker's escalation, whose question it asked the person. Which delegated
-    tasks keep them is decided by ``sent_files_runtime.keep_sent_files``
-    (module docstring).
+    must carry a gateway-signed authority token bound to this answer and these
+    files, naming the task the question was asked in (``answer`` is the message
+    as it arrived).
     """
 
     if answer.query_type != MessageMetaType.RESPONSE:
         return OwnershipDecision(False, NOT_AN_ANSWER_REASON)
-    return _sent_to_task_check(task_info, meta, team_id, answer_context_id(answer))
+    return _sent_to_task_check(
+        task_info,
+        meta,
+        team_id,
+        answer_context_id(answer),
+        agent=agent,
+        valid_at=valid_at,
+        reached_at=reached_at,
+    )
 
 
-def _sent_to_task_check(task_info: Any, meta: Any, team_id: str, message_context_id: str) -> OwnershipDecision:
+def _sent_to_task_check(
+    task_info: Any,
+    meta: Any,
+    team_id: str,
+    message_context_id: str,
+    *,
+    agent: Any = None,
+    valid_at: Optional[datetime] = None,
+    reached_at: Optional[datetime] = None,
+) -> OwnershipDecision:
     task = task_info.task
     return sent_files_access(
-        sender=verified_message_context(meta, team_id=team_id, event=_SENT_FILES_CONTEXT_REJECTED_EVENT).context,
+        sender=_verified_sender(meta, team_id, agent=agent, valid_at=valid_at, reached_at=reached_at),
         task_id=task.task_id,
         conversation_id=_text(getattr(task_info.meta, "conversation_id", None)),
         person_id=getattr(task_info, "owner_person_id", None),
         message_context_id=message_context_id,
+        message_conversation_id=_text(getattr(meta, "conversation_id", None)),
     )
 
 
@@ -1125,31 +1295,88 @@ def log_refused_files(
         )
 
 
+def without_incoming_files_entries(task: Task) -> Task:
+    """``task`` without the files entries its message arrived with (module docstring).
+
+    Only this runtime writes them (``_RUNTIME_FILE_EVENTS``: files entries,
+    and the count of a request's files not kept at admission); requests and
+    delegated tasks arrive with none, so any found are dropped and logged.
+    """
+
+    history = list(task.execution_history or [])
+    kept = [
+        entry
+        for entry in history
+        if (getattr(entry, "details", None) or {}).get("event") not in _RUNTIME_FILE_EVENTS
+    ]
+    if len(kept) == len(history):
+        return task
+    logger.warning(
+        "A task arrived with files entries in its history; they were dropped. "
+        "event=incoming_task_files_entries_dropped task_id=%s count=%d",
+        task.task_id,
+        len(history) - len(kept),
+    )
+    return task.model_copy(update={"execution_history": kept})
+
+
+def _verified_sender(
+    meta: Any,
+    team_id: str,
+    *,
+    agent: Any = None,
+    valid_at: Optional[datetime] = None,
+    reached_at: Optional[datetime] = None,
+) -> Optional[TaskContextV1]:
+    """The message's own authority token, verified with this process's trust store; None when missing or invalid."""
+
+    from access_control.task_identity import verified_token_to_task_context
+
+    signed = getattr(getattr(meta, "gateway_context", None), "task_context", None)
+    if signed is None:
+        return None
+    try:
+        verified = context_verifier(agent).verify_root_task(
+            signed,
+            team_id=team_id,
+            valid_at=valid_at,
+            reached_at=reached_at,
+        )
+        return verified_token_to_task_context(verified)
+    except (IdentityRejected, ValueError) as exc:
+        logger.info("A message's authority token was not accepted. event=sent_files_context_rejected error=%s", exc)
+        return None
+
+
 def _text(value: Any) -> Optional[str]:
     return str(value or "").strip() or None
 
 
 def keep_upload_files(
     attachments: Iterable[UserTaskAttachment],
-    folders: Optional[UploadFolders],
+    upload_folder: Optional[UploadFolder] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
 ) -> list[UserTaskAttachment]:
-    """The records trusted code may save for a task: those it could later read by id.
+    """The records trusted code may save for a task: those backed by a valid ``UA1_BLOBS`` reference.
 
-    A record with no local copy is kept (it opens as ``no_local_copy``). A
-    record whose local path resolves outside ``folders`` (None: no folder is
-    trusted) is dropped and logged with the ids, so it is never saved in the
-    task's history or its conversation (module docstring). The file need not
-    exist: a deleted upload is reported when it is opened.
+    A record with no blob reference, or whose blob digest/size disagrees with the attachment's
+    declared digest/size, is dropped and logged with the ids so it is never saved in the task's
+    history or its conversation.
     """
 
+    del upload_folder
     kept: list[UserTaskAttachment] = []
     for attachment in attachments:
-        local_path = attachment.local_path()
-        if local_path and (folders is None or folders.containing(Path(local_path).expanduser().resolve()) is None):
-            _log_outside(attachment, task_id, conversation_id, action="it was not saved")
+        if not has_valid_blob_ref(attachment):
+            logger.warning(
+                "A file record lacks a valid UA1_BLOBS reference, so it was not saved. "
+                "event=attachment_missing_blob_ref attachment_id=%s task_id=%s conversation_id=%s",
+                attachment.attachment_id,
+                task_id,
+                conversation_id or "-",
+            )
             continue
         kept.append(attachment)
     return kept
@@ -1159,7 +1386,7 @@ def _log_outside(
     attachment: UserTaskAttachment, task_id: str, conversation_id: Optional[str], *, action: str
 ) -> None:
     logger.warning(
-        "A file record points outside this host's upload folders, so %s. "
+        "A file record points outside this host's upload folder (state/uploads), so %s. "
         "event=attachment_outside_upload_folders attachment_id=%s task_id=%s conversation_id=%s",
         action,
         attachment.attachment_id,
@@ -1185,6 +1412,8 @@ __all__ = [
     "TASK_FILES_EVENT",
     "TASK_FILES_KEY",
     "TASK_NOT_FOUND_REASON",
+    "UPLOAD_CORRUPTED",
+    "UPLOAD_CORRUPTED_MESSAGE",
     "UPLOAD_FILE_MISSING",
     "UPLOAD_GONE_MESSAGE",
     "UPLOAD_NOT_ON_THIS_HOST",
@@ -1198,20 +1427,24 @@ __all__ = [
     "RequestLink",
     "TaskAttachments",
     "UnavailableUpload",
-    "UploadFolders",
+    "UploadFolder",
     "admit_request_files",
     "answer_files",
     "answer_files_check",
     "delegated_files",
     "describe_file",
+    "has_valid_blob_ref",
     "inventory_text",
     "keep_upload_files",
     "kept_message_files",
     "linked_request",
     "locate_upload",
     "log_refused_files",
+    "points_into_upload_folder",
+    "resolve_agent_blob_store",
     "sent_file_lines",
     "step_request",
     "task_files_details",
     "team_lead_escalation",
+    "without_incoming_files_entries",
 ]

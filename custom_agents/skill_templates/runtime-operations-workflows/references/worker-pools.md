@@ -59,6 +59,12 @@ A specialist type you create is a worker type at once: it is listed in your
 routing context, its queue and pool work like any other, and no restart is
 needed.
 
+When the runtime reports that this process is draining for another message
+contract, it starts no workers and refuses new delegations. Finish work locally
+where possible, or tell the person it needs the restarted team. Do not retry
+delegation or raise pool limits to work around the drain. Already queued work
+needs a team lead running the installation's version.
+
 To send a task to one specific running worker (it needs context only that
 worker has, or only it is set up for the work), also set `target_agent_name` to
 its full name as `inspect_worker_pools` or `inspect_delegated_work` shows it.
@@ -97,7 +103,7 @@ The runtime gives you a `worker_pool_review_...` task when:
 |---|---|
 | `capacity` | A pool (or the team, scope `*`) reached about 95% of its limit while tasks waited. For small pools that is the limit itself. |
 | `provider_limited` | Tasks of a type keep hitting the model provider's limits (rate limit, quota, overload), or a worker waits one out while tasks wait. No workers are added meanwhile. |
-| `start_failed` | Two starts of a type in a row failed (crashed, timed out at startup, or were refused) while tasks waited; or the launcher refused two starts in a row before they were recorded (for example the type's definition cannot be read; tried again every pass), or NATS refused on two passes in a row to create the type's shared queue (`queue_unavailable`, for example NATS 10026 at the stream's consumer limit); or, at once, the hourly start limit refused a start. The review names the failure; the evidence has `start_refused_because` and `pool.last_start_failure`. One failure alone only delays the next start. |
+| `start_failed` | Two starts of a type in a row failed (crashed, timed out at startup, or were refused) while tasks waited; or the launcher refused two starts in a row before they were recorded (for example the type's definition cannot be read; tried again every pass), or the type's protocol 1 pool queue on `UA1_POOL_WORK_<team>` could not be inspected or stayed unprovisioned on consecutive passes (`queue_unavailable`, for example a NATS permission/limit refusal or missing consumer); or, at once, the hourly start limit refused a start. The review names the failure; the evidence has `start_refused_because` and `pool.last_start_failure`. One failure alone only delays the next start. |
 
 Each review works for the team's maintenance owner (an administrator), so
 `notify_user` reaches them. Check `inspect_worker_pools`, then choose:
@@ -153,7 +159,7 @@ Do not delegate the waiting tasks again; they are still queued.
 | `failed_starts_in_row` > 0 and `decision` says the next start waits | Workers of the type stop before they are ready. The runtime tries again after a growing wait; report `last_start_failure` to an administrator. |
 | `decision` says one more start is in progress | After failed starts the runtime tries one start at a time and waits for it to become ready or fail; a hung start (`starts_hung`) no longer holds the next one. |
 | `starts_hung` > 0 | Starts the runtime stopped, or cannot check, that have not ended for several minutes. They no longer hold the next start but still take a pool slot, so a larger pool does not help; tell an administrator to check the runtime log for those workers' threads. After an hour such a start shows only as `workers_unknown`. |
-| `queue_unavailable` on a type | NATS refuses to create the type's shared queue (the reason has the NATS code; 10026: the work stream has reached its consumer limit). No worker of the type can take tasks; tell an administrator. The runtime log line is `event=worker_pool_queue_create_failed`. |
+| `queue_unavailable` on a type | The controller cannot inspect the type's protocol 1 pool consumer (`pool~<team>~<type>` on `UA1_POOL_WORK_<team>`) because NATS refused `CONSUMER.INFO` or the installation authority did not provision the consumer on consecutive passes. No worker of the type can take tasks; tell an administrator. The runtime log lines are `event=worker_pool_queue_inspect_failed` and `event=worker_pool_queue_missing`. |
 | `starts_ended_not_counted` > 0 | Starts the runtime stopped (a restart), an edit ended, or a schedule's own startup timeout ended (`last_start_end_not_counted` `schedule_startup_timed_out`: the schedule's timeout is shorter than its type needs; tell the schedule's owner). They are not failures of the type and hold nothing back, but they count toward the hourly start limit. An older release's reason shows as no reason. |
 | Tasks wait, pool at its size, nobody free | Normal under load. Choose A, B or C. |
 | `workers_waiting_out_provider_limit` > 0 | The provider refuses calls; workers retry on their own after a growing wait. Choose C or D. |

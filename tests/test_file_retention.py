@@ -20,6 +20,7 @@ import pytest
 from assistant_gateway.application.file_retention_page import (
     FileRetention,
     FileRetentionConflict,
+    FileRetentionInvalid,
     FileRetentionRefused,
 )
 from assistant_gateway.config import GatewayInstanceConfig
@@ -160,8 +161,8 @@ def test_a_settings_change_made_meanwhile_is_never_overwritten(
     path = config.layout.instance_config_path
     real_load = GatewayInstanceConfig.load.__func__
 
-    def load_then_someone_else_saves(cls, load_path):
-        loaded = real_load(cls, load_path)
+    def load_then_someone_else_saves(cls, load_path, **kwargs):
+        loaded = real_load(cls, load_path, **kwargs)
         path.write_text(path.read_text(encoding="utf-8") + "\n# changed by another settings writer\n", encoding="utf-8")
         return loaded
 
@@ -259,3 +260,99 @@ def test_concurrent_retention_saves_keep_disk_and_live_values_in_the_same_order(
         first.result(timeout=10)
         second.result(timeout=10)
     assert service._uploads.retention_days == _saved(config).interactive_apps.internal_website.attachments.retention_days == 60
+
+
+def test_saving_database_row_retention_settings_persists_all_five_groups_and_preserves_older_pages(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from assistant_gateway.application.file_retention_page import KEEP_SAVED_DAYS
+    from pydantic import ValidationError
+    from runtime_settings.governance import RowRetentionSettings
+    from runtime_settings.schedule_workers import ScheduleWorkersConfig
+
+    service, config, _ = _service(tmp_path, allowed=True)
+    initial = service.page(person_id="usr_admin")
+    assert initial.retention == FileRetention(
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=14,
+        audit_history_days=90,
+        activity_events_days=45,
+        schedule_receipts_days=14,
+        execution_records_days=60,
+    )
+
+    caplog.set_level(logging.INFO)
+    saved = service.save(
+        person_id="usr_admin",
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=0,
+        audit_history_days=180,
+        activity_events_days=30,
+        schedule_receipts_days=0,
+        execution_records_days=120,
+        **DEFAULT_WARNINGS,
+    )
+    assert saved.retention == FileRetention(
+        upload_days=90,
+        scratch_days=21,
+        output_days=90,
+        quiet_scheduled_runs_days=0,
+        audit_history_days=180,
+        activity_events_days=30,
+        schedule_receipts_days=0,
+        execution_records_days=120,
+    )
+    after = _saved(config)
+    assert after.retention.quiet_scheduled_runs_days == 0
+    assert after.retention.audit_history_days == 180
+    assert after.retention.activity_events_days == 30
+    assert after.agent.schedule_workers.retention_days == 0
+    assert after.retention.execution_records_days == 120
+    assert (
+        "quiet_scheduled_runs_days=14->0 audit_history_days=90->180 activity_events_days=45->30 "
+        "schedule_receipts_days=14->0 execution_records_days=60->120"
+    ) in caplog.text
+
+    # A save from an older open page that omits the new DB retention fields keeps the saved values.
+    kept = service.save(
+        person_id="usr_admin",
+        upload_days=60,
+        scratch_days=14,
+        output_days=90,
+        quiet_scheduled_runs_days=KEEP_SAVED_DAYS,
+        audit_history_days=KEEP_SAVED_DAYS,
+        activity_events_days=KEEP_SAVED_DAYS,
+        schedule_receipts_days=KEEP_SAVED_DAYS,
+        execution_records_days=KEEP_SAVED_DAYS,
+        **DEFAULT_WARNINGS,
+    )
+    assert kept.retention.quiet_scheduled_runs_days == 0
+    assert kept.retention.audit_history_days == 180
+    assert kept.retention.activity_events_days == 30
+    assert kept.retention.schedule_receipts_days == 0
+    assert kept.retention.execution_records_days == 120
+
+    # Invalid DB retention numbers are refused before anything is written.
+    previous = config.layout.instance_config_path.read_bytes()
+    with pytest.raises(FileRetentionInvalid, match="whole number|from 0"):
+        service.save(
+            person_id="usr_admin",
+            upload_days=60,
+            scratch_days=14,
+            output_days=90,
+            audit_history_days=-1,
+            **DEFAULT_WARNINGS,
+        )
+    assert config.layout.instance_config_path.read_bytes() == previous
+
+    # Config models allow 0..3650 and refuse out-of-range values.
+    assert RowRetentionSettings(quiet_scheduled_runs_days=0, audit_history_days=3650).audit_history_days == 3650
+    assert ScheduleWorkersConfig(retention_days=0).retention_days == 0
+    with pytest.raises(ValidationError):
+        RowRetentionSettings(activity_events_days=3651)
+    with pytest.raises(ValidationError):
+        ScheduleWorkersConfig(retention_days=-1)

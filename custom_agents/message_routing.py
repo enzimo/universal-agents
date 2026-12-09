@@ -5,24 +5,19 @@ Helpers for synthesizing message metadata, headers, and routing keys.
 from __future__ import annotations
 
 import logging
-from typing import Any, Awaitable, Callable, Dict, Optional, Union
+from typing import Dict, Optional, Union
 
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
     ToolSetupRequestV1,
-    ToolSetupResultV1,
     SignupAutomationRequest,
-    SignupAutomationResult,
 )
 from custom_messages.contracts.envelope_v1 import CommsMessage, ContentType
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery
+from custom_messages.contracts.task_v1 import AfterActionReport, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType, RoutingType
 
 logger = logging.getLogger(__name__)
-
-RepairRecorder = Callable[..., Awaitable[None]]
 
 
 class OutgoingRoutingError(RuntimeError):
@@ -59,28 +54,6 @@ def _content_id(content: Optional[ContentType]) -> Optional[str]:
     return getattr(content, "task_id", None)
 
 
-def _related_task_id(content: Optional[ContentType]) -> Optional[str]:
-    if isinstance(content, Task):
-        return content.task_id
-    if isinstance(content, TaskQuery):
-        return content.parent_task_id
-    if isinstance(
-        content,
-        (
-            SecureCredentialCollectionRequest,
-            SecureCredentialCollectionResult,
-            ToolSetupRequestV1,
-            ToolSetupResultV1,
-        ),
-    ):
-        return content.parent_task_id
-    if isinstance(content, (SignupAutomationRequest, SignupAutomationResult)):
-        return content.parent_task_id
-    if isinstance(content, AfterActionReport):
-        return content.parent_task_id or content.source_task_id
-    return None
-
-
 def _is_requester_bound_request(content: ContentType) -> bool:
     if isinstance(content, TaskQuery):
         return content.query_type == MessageMetaType.REQUEST
@@ -111,9 +84,10 @@ def requester_bound_primary_route(
     person's chat: when TeamArchitect works on a specialist's escalation the
     immediate requester is that specialist, and only the gateway can show the
     person a form. Specialists have no credential-form or signup actions
-    (``structured_llm_messages.ModelWorkerTurnDecision``); a stray request of
-    theirs goes to the agent that delegated the task, which refuses it
-    (``task_message_runtime.refuse_credential_request_from_delegate``).
+    (``structured_llm_messages.ModelWorkerTurnDecision``); any stray request of
+    theirs goes over protocol 1 as ``task.question`` (``kind=setup``) to the
+    delegating requester, whose bridge refuses it with ``task.answer``
+    (``DELEGATE_CREDENTIAL_REQUEST_REFUSAL``).
     """
     if not _is_requester_bound_request(content):
         return None
@@ -122,7 +96,10 @@ def requester_bound_primary_route(
         and isinstance(content, (TaskQuery, SecureCredentialCollectionRequest, SignupAutomationRequest))
     ):
         return person_chat_route(
-            incoming_header, instance_config_path=instance_config_path, team_id=team_id, requester_type=requester_type
+            incoming_header,
+            instance_config_path=instance_config_path,
+            team_id=team_id,
+            requester_type=requester_type,
         )
     return incoming_header.response_routing_key or incoming_header.from_agent_id or None
 
@@ -136,13 +113,18 @@ def person_chat_route(
 ) -> str | None:
     """The gateway route that reaches the chat of the person a task works for.
 
-    Setup pages and the setup workflow's notice (``tool_setup_run_runtime``)
-    go here. The immediate requester can be a specialist that escalated a
-    missing sign-in or account to TeamArchitect; only the gateway can show the
-    person anything, so with an instance configuration the message goes
-    straight to its configured route.
+    Questions, credential forms, manual signups, setup pages, and setup workflow
+    notices (``tool_setup_run_runtime``) all travel on protocol 1 and go here.
+    An incoming ``edge:<edge_id>`` reply edge is always preserved (decision 102,
+    multi-edge / multi-gateway installations). When the immediate requester is a
+    specialist that escalated to TeamArchitect, the route falls back to the
+    team's configured gateway response route so protocol 1 dispatch maps it to
+    the team's default gateway edge.
     """
 
+    raw_reply = str(incoming_header.response_routing_key or "").strip()
+    if raw_reply.startswith("edge:") and len(raw_reply) > len("edge:"):
+        return raw_reply
     if instance_config_path:
         from assistant_gateway.config import GatewayInstanceConfig
 
@@ -191,36 +173,12 @@ def _require_response_route(
     )
 
 
-async def _record_repair(
-    repair_recorder: Optional[RepairRecorder],
-    event: str,
-    summary: str,
-    *,
-    related_task_id: Optional[str] = None,
-    details: Optional[Dict[str, Any]] = None,
-    severity: str = "warning",
-) -> None:
-    if repair_recorder is None:
-        return
-    try:
-        await repair_recorder(
-            event,
-            summary,
-            severity=severity,
-            related_task_id=related_task_id,
-            details=details or {},
-        )
-    except Exception:
-        logger.exception("Runtime repair anomaly recorder failed for event=%s.", event)
-
-
 async def build_outgoing_meta(
     *,
     llm_meta: Optional[MessageMeta],
     incoming_meta: Optional[MessageMeta],
     content: Optional[ContentType],
     from_agent_name: str,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> MessageMeta:
     """
     Build response metadata for an outgoing LLM-generated message.
@@ -252,6 +210,13 @@ async def build_outgoing_meta(
         outgoing_meta.msg_correlation_id = incoming_meta.msg_correlation_id
 
     if (
+        outgoing_meta.root_request_blob_ref is None
+        and incoming_meta is not None
+        and isinstance(incoming_meta.root_request_blob_ref, dict)
+    ):
+        outgoing_meta.root_request_blob_ref = dict(incoming_meta.root_request_blob_ref)
+
+    if (
         not outgoing_meta.conversation_id
         and incoming_meta
         and incoming_meta.conversation_id
@@ -270,35 +235,12 @@ async def build_outgoing_meta(
         and incoming_meta
         and incoming_meta.gateway_context is not None
     ):
-        log_message = (
+        logger.debug(
             "Outgoing response metadata omitted gateway_context; preserving inbound gateway_context "
-            "at runtime for correlation_id=%s conversation_id=%s."
-        )
-        log_args = (
+            "at runtime for correlation_id=%s conversation_id=%s.",
             getattr(incoming_meta, "msg_correlation_id", None),
             getattr(incoming_meta, "conversation_id", None),
         )
-        if llm_meta is None:
-            logger.debug(log_message, *log_args)
-        else:
-            logger.warning(log_message, *log_args)
-            await _record_repair(
-                repair_recorder,
-                "outgoing_meta_gateway_context_preserved",
-                "Outgoing metadata omitted gateway context; runtime preserved the inbound gateway context.",
-                related_task_id=_related_task_id(content),
-                details={
-                    "content_type": type(content).__name__
-                    if content is not None
-                    else None,
-                    "content_id": _content_id(content),
-                    "correlation_id": getattr(
-                        incoming_meta, "msg_correlation_id", None
-                    ),
-                    "conversation_id": getattr(incoming_meta, "conversation_id", None),
-                    "from_agent_name": from_agent_name,
-                },
-            )
         outgoing_meta.gateway_context = incoming_meta.gateway_context.model_copy(
             deep=True
         )
@@ -321,92 +263,19 @@ async def build_outgoing_meta(
 async def resolve_requester_routing_key(
     *,
     incoming_header: MessageHeader,
-    incoming_meta: Optional[MessageMeta],
-    agent_id_by_name: Dict[str, str],
-    named_agent_type_queue_map: Dict[str, str],
-    team_id: Optional[str],
-    logger: logging.Logger,
-    agent_id: str,
-    repair_recorder: Optional[RepairRecorder] = None,
-    related_task_id: Optional[str] = None,
 ) -> Optional[str]:
     """
-    Resolve the original requester's reply route.
+    Resolve the original requester's reply route strictly from verified header facts (C06, C26).
 
-    Prefer explicit response routing, then sender id. Some callers omit
-    `from_agent_id` and rely on `from_agent_name` matching a known route.
+    Never guesses a reply route from unverified ``incoming_meta.from_agent_name``, queue maps,
+    or team-scoped name heuristics; when headers carry neither ``response_routing_key`` nor
+    ``from_agent_id``, returns ``None`` so callers fail explicitly with ``OutgoingRoutingError``.
     """
     if incoming_header.response_routing_key:
         return incoming_header.response_routing_key
 
     if incoming_header.from_agent_id:
         return incoming_header.from_agent_id
-
-    requester_name = getattr(incoming_meta, "from_agent_name", None)
-    if not requester_name:
-        return None
-
-    routing_key = agent_id_by_name.get(requester_name)
-    if routing_key:
-        logger.info(
-            f"[{agent_id}] Resolved requester routing via from_agent_name "
-            f"'{requester_name}' -> '{routing_key}'."
-        )
-        await _record_repair(
-            repair_recorder,
-            "requester_route_resolved_from_agent_name",
-            "Requester reply route was missing from headers; runtime resolved it from msg_meta.from_agent_name.",
-            related_task_id=related_task_id,
-            details={
-                "requester_name": requester_name,
-                "resolved_route": routing_key,
-                "correlation_id": getattr(incoming_meta, "msg_correlation_id", None),
-                "conversation_id": getattr(incoming_meta, "conversation_id", None),
-            },
-        )
-        return routing_key
-
-    routing_key = named_agent_type_queue_map.get(requester_name)
-    if routing_key:
-        logger.info(
-            f"[{agent_id}] Resolved requester routing via queue map key "
-            f"'{requester_name}' -> '{routing_key}'."
-        )
-        await _record_repair(
-            repair_recorder,
-            "requester_route_resolved_from_queue_map",
-            "Requester reply route was missing from headers; runtime resolved it from the named agent route map.",
-            related_task_id=related_task_id,
-            details={
-                "requester_name": requester_name,
-                "resolved_route": routing_key,
-                "correlation_id": getattr(incoming_meta, "msg_correlation_id", None),
-                "conversation_id": getattr(incoming_meta, "conversation_id", None),
-            },
-        )
-        return routing_key
-
-    team_scoped_name = f"{team_id}_{requester_name}" if team_id else requester_name
-    routing_key = named_agent_type_queue_map.get(team_scoped_name)
-    if routing_key:
-        logger.info(
-            f"[{agent_id}] Resolved requester routing via team-scoped name "
-            f"'{team_scoped_name}' -> '{routing_key}'."
-        )
-        await _record_repair(
-            repair_recorder,
-            "requester_route_resolved_from_team_scoped_name",
-            "Requester reply route was missing from headers; runtime resolved it from a team-scoped named route.",
-            related_task_id=related_task_id,
-            details={
-                "requester_name": requester_name,
-                "team_scoped_name": team_scoped_name,
-                "resolved_route": routing_key,
-                "correlation_id": getattr(incoming_meta, "msg_correlation_id", None),
-                "conversation_id": getattr(incoming_meta, "conversation_id", None),
-            },
-        )
-        return routing_key
 
     return None
 
@@ -417,18 +286,15 @@ async def resolve_outgoing_routing(
     header: MessageHeader,
     incoming_header: MessageHeader,
     incoming_meta: Optional[MessageMeta],
-    agent_id_by_name: Dict[str, str],
-    named_agent_type_queue_map: Dict[str, str],
-    team_id: Optional[str],
     logger: logging.Logger,
     agent_id: str,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> str:
     """
     Resolve the routing key for an outgoing message.
 
-    For Task/TaskQuery responses, the original request header controls the
-    destination so replies reliably return to the requesting user/agent.
+    For Task/TaskQuery responses and requester-bound requests (questions, credential forms,
+    signup requests, tool setup), the verified incoming request header controls the destination
+    deterministically without recording repair anomalies.
     """
     if isinstance(header.to_routing_path, RoutingType):
         routing_key = header.to_routing_path.value
@@ -438,14 +304,6 @@ async def resolve_outgoing_routing(
     if is_response_content(content):
         requester_routing_key = await resolve_requester_routing_key(
             incoming_header=incoming_header,
-            incoming_meta=incoming_meta,
-            agent_id_by_name=agent_id_by_name,
-            named_agent_type_queue_map=named_agent_type_queue_map,
-            team_id=team_id,
-            logger=logger,
-            agent_id=agent_id,
-            repair_recorder=repair_recorder,
-            related_task_id=_related_task_id(content),
         )
         routing_key = _require_response_route(
             requester_routing_key,
@@ -461,40 +319,18 @@ async def resolve_outgoing_routing(
         _is_requester_bound_request(content)
         and routing_key == RoutingType.NULL_ROUTE.value
     ):
-        fallback_routing_key = await resolve_requester_routing_key(
+        requester_routing_key = await resolve_requester_routing_key(
+            incoming_header=incoming_header,
+        )
+        routing_key = _require_response_route(
+            requester_routing_key,
+            content=content,
             incoming_header=incoming_header,
             incoming_meta=incoming_meta,
-            agent_id_by_name=agent_id_by_name,
-            named_agent_type_queue_map=named_agent_type_queue_map,
-            team_id=team_id,
             logger=logger,
             agent_id=agent_id,
-            repair_recorder=repair_recorder,
-            related_task_id=_related_task_id(content),
         )
-        if fallback_routing_key:
-            content_id = content.get_id() if hasattr(content, "get_id") else "unknown"
-            logger.info(
-                f"[{agent_id}] Routing requester-bound {type(content).__name__} {content_id} "
-                f"back to the original requester via {fallback_routing_key}."
-            )
-            await _record_repair(
-                repair_recorder,
-                "requester_bound_request_route_repaired",
-                "Requester-bound request had no target route; runtime routed it back to the original requester.",
-                related_task_id=_related_task_id(content),
-                details={
-                    "content_type": type(content).__name__,
-                    "content_id": content_id,
-                    "fallback_route": fallback_routing_key,
-                    "correlation_id": getattr(
-                        incoming_meta, "msg_correlation_id", None
-                    ),
-                    "conversation_id": getattr(incoming_meta, "conversation_id", None),
-                },
-            )
-            routing_key = fallback_routing_key
-            header.to_routing_path = fallback_routing_key
+        header.to_routing_path = routing_key
     return routing_key
 
 
@@ -504,23 +340,25 @@ async def construct_header(
     explicit_to_path: Optional[Union[str, RoutingType]],
     route_response_to_self: bool,
     agent_id: str,
-    agent_name: str,
     team_id: Optional[str],
     named_agent_type_queue_map: Dict[str, str],
     agent_id_by_name: Dict[str, str],
     logger: logging.Logger,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> MessageHeader:
     """
     Construct a MessageHeader for an outgoing message.
 
     Routing priority:
     1. explicit routing path
-    2. `to_named_agent_type`
-    3. `to_agent_name`
-    4. `NULL_ROUTE`
+    2. `to_named_agent_type` (non-response requests only)
+    3. `to_agent_name` (non-response requests only; raises OutgoingRoutingError if unresolved)
+    4. Deferred to `resolve_outgoing_routing` for responses and requester-bound requests
     """
     target_routing_path: Optional[str] = None
+    content = comms_message.msg_content if comms_message is not None else None
+    requester_routed = is_response_content(content) or (
+        content is not None and _is_requester_bound_request(content)
+    )
 
     if explicit_to_path:
         if isinstance(explicit_to_path, RoutingType):
@@ -531,51 +369,19 @@ async def construct_header(
             elif explicit_to_path == RoutingType.NULL_ROUTE:
                 target_routing_path = RoutingType.NULL_ROUTE.value
             else:
-                logger.warning(
-                    f"[{agent_id}] Encountered an unhandled RoutingType '{explicit_to_path}' in explicit_to_path. "
-                    "Defaulting to NULL_ROUTE."
+                raise OutgoingRoutingError(
+                    f"Unhandled explicit RoutingType {explicit_to_path!r} for "
+                    f"{type(content).__name__}."
                 )
-                await _record_repair(
-                    repair_recorder,
-                    "explicit_routing_type_defaulted_to_null",
-                    "Unhandled explicit RoutingType was converted to NULL_ROUTE.",
-                    related_task_id=_related_task_id(comms_message.msg_content),
-                    details={
-                        "routing_type": str(explicit_to_path),
-                        "content_type": type(comms_message.msg_content).__name__,
-                        "content_id": _content_id(comms_message.msg_content),
-                    },
-                )
-                target_routing_path = RoutingType.NULL_ROUTE.value
         else:
             target_routing_path = explicit_to_path
 
-    elif comms_message.msg_meta:
+    elif comms_message.msg_meta and not requester_routed:
         llm_meta = comms_message.msg_meta
         if llm_meta.to_named_agent_type:
             target_routing_path = named_agent_type_queue_map.get(
                 llm_meta.to_named_agent_type
             )
-
-            if isinstance(comms_message.msg_content, Task):
-                if comms_message.msg_content.task_type == MessageMetaType.RESPONSE:
-                    logger.warning(
-                        f"[agent: {agent_name}] Detected a Task response but routing for "
-                        f"`to_named_agent_type`: ({llm_meta.to_named_agent_type}) was set!"
-                    )
-                    await _record_repair(
-                        repair_recorder,
-                        "response_target_named_agent_type_ignored",
-                        "Task response included a target named agent type; runtime ignored it so the reply route stays requester-owned.",
-                        related_task_id=_related_task_id(comms_message.msg_content),
-                        details={
-                            "content_type": type(comms_message.msg_content).__name__,
-                            "content_id": _content_id(comms_message.msg_content),
-                            "to_named_agent_type": llm_meta.to_named_agent_type,
-                        },
-                    )
-                    target_routing_path = None
-
             if not target_routing_path:
                 target_routing_path = f"{team_id}_{llm_meta.to_named_agent_type}"
                 logger.info(
@@ -589,31 +395,25 @@ async def construct_header(
                     llm_meta.to_agent_name
                 )
             if not target_routing_path:
-                logger.warning(
-                    f"[{agent_id}] Could not find agent ID for name '{llm_meta.to_agent_name}' from LLM meta. "
-                    "Routing will be NULL."
+                logger.error(
+                    "[%s] Cannot route %s: target agent name %r could not be resolved. "
+                    "event=outgoing_target_agent_unresolved",
+                    agent_id,
+                    type(content).__name__,
+                    llm_meta.to_agent_name,
                 )
-                await _record_repair(
-                    repair_recorder,
-                    "to_agent_name_unresolved",
-                    "Outgoing metadata named an agent that could not be resolved; runtime left the route as NULL.",
-                    related_task_id=_related_task_id(comms_message.msg_content),
-                    details={
-                        "content_type": type(comms_message.msg_content).__name__,
-                        "content_id": _content_id(comms_message.msg_content),
-                        "to_agent_name": llm_meta.to_agent_name,
-                    },
+                raise OutgoingRoutingError(
+                    f"Cannot route {type(content).__name__}: target agent "
+                    f"{llm_meta.to_agent_name!r} could not be resolved."
                 )
 
     if target_routing_path is None:
         content_type_name = (
-            type(comms_message.msg_content).__name__
-            if comms_message
-            else "Unknown (No CommsMessage)"
+            type(content).__name__ if content is not None else "Unknown (No CommsMessage)"
         )
-        if is_response_content(comms_message.msg_content):
+        if requester_routed:
             logger.debug(
-                f"[{agent_id}] Deferring routing-path resolution for outgoing response message type: {content_type_name}."
+                f"[{agent_id}] Deferring requester-owned routing-path resolution for {content_type_name}."
             )
         else:
             logger.info(

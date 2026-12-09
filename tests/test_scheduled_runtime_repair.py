@@ -105,3 +105,48 @@ class _FakeAgent:
 
     async def _record_runtime_repair_anomaly(self, event, summary, **kwargs):
         self.records.append((event, summary, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_prepare_install_records_payload_context_repairs():
+    """B13 / C12: prepare_install applies verified inbound routing by design with zero repair anomalies."""
+    from custom_agents.schedule_installation import prepare_install
+
+    agent = _FakeAgent()
+    schedule = ScheduledMessage(
+        schedule_id="sched_repair",
+        schedule_name="repair-test",
+        payload=Task(
+            task_id="task_scheduled",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="run later",
+        ),
+        payload_header=None,
+        payload_meta=None,
+        interval_ms=60_000,
+    )
+
+    prepared, claim_scope = await prepare_install(
+        agent,
+        schedule,
+        MessageHeader(
+            from_agent_id="manager",
+            to_routing_path="agent_1",
+            response_routing_key="gateway_response",
+        ),
+        MessageMeta(
+            msg_correlation_id="corr_schedule",
+            conversation_id="conversation_schedule",
+        ),
+    )
+
+    assert prepared.payload_header is not None
+    assert prepared.payload_header.response_routing_key == "gateway_response"
+    assert prepared.payload_meta is not None
+    assert prepared.payload_meta.msg_correlation_id == "corr_schedule"
+    assert claim_scope == {
+        "claim_team_id": "team_1",
+        "claim_named_agent_type": "TeamArchitect",
+        "claim_agent_id": None,
+    }
+    assert agent.records == []

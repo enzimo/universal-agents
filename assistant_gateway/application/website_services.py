@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, cast
 
-from assistant_gateway.application.objective_control_text import objective_control_text
+from typing_extensions import TypeIs
+
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewayDeliveryEvent,
@@ -23,9 +26,9 @@ from assistant_gateway.application.identity_service import GatewayIdentityServic
 from assistant_gateway.application.operational_control import (
     GatewayContextDebugControlRequest,
     GatewayOperationalControlApplication,
-    GatewayStopControlRequest,
 )
 from assistant_gateway.application.ports import (
+    GatewayClock,
     GatewayEventOutput,
     GatewayPrivateResourceAuthorizer,
 )
@@ -50,12 +53,18 @@ from assistant_gateway.application.session_service import (
 )
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
 from assistant_gateway.application.transcript_service import GatewayTranscriptService
-from assistant_gateway.domain.sessions import ParallelSettingOutcome
+from assistant_gateway.domain.sessions import ParallelSettingOutcome, ThreadHiddenAs
 from assistant_gateway.application.website_application import (
+    WEB_CHAT_THREAD_LIST_LIMIT,
     WebChatParallelSettingResult,
+    WebChatThreadAction,
+    WebChatThreadPlacementResult,
     ActivatedWebEnrollmentTokenV1,
     WEB_CHAT_CHAT_ID,
+    WebChatThreadCoordinationV1,
     WebChatThreadStatesV1,
+    WebChatThreadWorkingV1,
+    WebChatWorkingAgentV1,
     web_chat_threads_revision,
     GatewayAttachmentContent,
     GatewayGeneratedSiteSession,
@@ -85,6 +94,9 @@ from assistant_gateway.application.website_application import (
     WebObjectiveV1,
     WebScheduleControlRequestV1,
     WebScheduleControlResultV1,
+    WebScheduleKindDefaultControlRequestV1,
+    WebScheduleKindDefaultControlResultV1,
+    WebScheduleKindDefaultV1,
     WebScheduleListV1,
     WebScheduleV1,
     WebScheduleWorkerAssignmentV1,
@@ -101,27 +113,44 @@ from assistant_gateway.application.workspace_browser import (
     GatewayWorkspaceAccess,
     WebsiteWorkspaceBrowser,
 )
-from assistant_gateway.application.web_chat_threads import WebChatThread, web_chat_thread
+from assistant_gateway.application.request_agents_service import GatewayRequestAgents, agent_name
+from assistant_gateway.application.web_chat_threads import (
+    InvalidThreadPlacement,
+    ThreadListState,
+    WebChatThread,
+    snooze_wake_time,
+    thread_list_state,
+    web_chat_thread,
+)
 from assistant_gateway.domain.sessions import SessionListRecord, SessionRecord, WebChatThreadRecord
 from assistant_gateway.domain.transcript import (
     TRANSCRIPT_ROLE_USER,
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     TRANSCRIPT_SOURCE_CLIENT_REQUEST,
+    TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
     GatewayTranscriptMessage,
 )
 from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
-from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.schedule_v1 import schedule_listing_digest
-from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, ManagerRuntimeWorkCommand, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
+from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, PinnedMemoryCommandPayload, PinnedMemoryFactPayload
 from custom_messages.enums import ScheduleManagementClass
 from assistant_gateway.application.website_application import (
     WebTaskListRequestV1, WebTaskListV1, WebTaskControlRequestV1, WebTaskControlResultV1,
 )
-from assistant_gateway.application.website_tasks import list_tasks, control_tasks
+from assistant_gateway.application.team_commands import GatewayTeamCommandService
+from assistant_gateway.application.website_tasks import (
+    ThreadCoordinationCache,
+    control_tasks,
+    list_tasks,
+    web_task_claims,
+    web_task_waiting_for,
+)
 from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dark_keys
 
 LOGGER = logging.getLogger(__name__)
+# A failure to read who works on a person's threads is logged at most this often per person (``_with_agents``).
+AGENTS_FAILURE_LOG_SECONDS = 60.0
 
 
 class GatewayBootstrapTokenSource(Protocol):
@@ -338,6 +367,16 @@ class WebsiteIdentityApplication:
         return self._identity.is_web_chat_user_active(canonical_user_id)
 
 
+# The largest value both stores keep in an INTEGER column (64-bit signed).
+_STORE_INTEGER_MAX = 2**63 - 1
+
+
+def _valid_seen_sequence(value: object) -> TypeIs[int]:
+    """Whether a page's last shown message sequence is a whole number the store can keep."""
+
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _STORE_INTEGER_MAX
+
+
 class WebsiteSessionApplication:
     """Own browser session visibility, mutation, and attachment access."""
 
@@ -353,6 +392,9 @@ class WebsiteSessionApplication:
         team_id: str,
         awaiting_reply_session_keys: Callable[[], frozenset[str]],
         proactive_session_key: str,
+        clock: GatewayClock,
+        request_agents: GatewayRequestAgents | None = None,
+        thread_coordination: ThreadCoordinationCache | None = None,
     ) -> None:
         self._sessions = sessions
         self._session_repository = session_repository
@@ -362,11 +404,21 @@ class WebsiteSessionApplication:
         self._manager_agent_id = manager_agent_id
         self._team_id = team_id
         # Sessions with a request whose agent reply the gateway still awaits
-        # (in memory, so every open page sees the same busy dot the sender does).
+        # (in memory, so every open page sees the same work the sender does).
         self._awaiting_reply_session_keys = awaiting_reply_session_keys
         # The configured key of the team's proactive session (heartbeat.
         # session_key): its threads are listed as "Updates" (web_chat_threads).
         self._proactive_session_key = proactive_session_key
+        # When snoozes wake (web_chat_threads.thread_list_state) and whether a
+        # snooze time is in the future.
+        self._clock = clock
+        # Web Chat's agent trail: who works on each listed thread now, and the names the page shows
+        # (request_agents_service). None where the gateway has no team view: rows then show their stored trail.
+        self._request_agents = request_agents
+        # Live coordination (waiting_for & live claims from tasks.inventory) per person (§7.8).
+        self._thread_coordination = thread_coordination
+        # When a failure to read who works was last logged, per person (``_with_agents``).
+        self._agents_failure_logged: dict[str, float] = {}
 
     def _owner_allows(
         self,
@@ -389,33 +441,120 @@ class WebsiteSessionApplication:
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
-        limit: int = 50,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        include_last_message: bool = False,
     ) -> list[WebChatThread]:
-        """The person's Web Chat threads as the sidebar lists them (web_chat_threads)."""
+        """The person's Web Chat threads as the sidebar lists them (web_chat_threads).
+
+        Only the sessions route asks for each thread's latest message; the
+        live read every two seconds needs what the revision covers.
+        """
 
         threads: list[WebChatThread] = []
+        now = self._clock.now_utc()
         for record in self._session_repository.list_web_chat_threads(
             owner_canonical_user_id=owner_canonical_user_id,
             channel_name=DELIVERY_CHANNEL_WEBSITE,
             chat_id=WEB_CHAT_CHAT_ID,
             limit=limit,
+            include_last_message=include_last_message,
         ):
             if not self._owner_allows(record, owner_canonical_user_id):
                 continue
-            thread = web_chat_thread(record, proactive_session_key=self._proactive_session_key)
+            thread = web_chat_thread(record, proactive_session_key=self._proactive_session_key, now=now)
             if thread is not None:
                 threads.append(thread)
-        return threads
+        return self._with_agents(threads, owner_canonical_user_id)
 
-    def web_chat_thread_states(
+    def _with_agents(self, threads: list[WebChatThread], owner_canonical_user_id: str) -> list[WebChatThread]:
+        """Each thread with who works on its running request now and its trail's agent names (agent trail).
+
+        Only this reader's own listed threads are matched (``GatewayRequestAgents.working``), so the owner rule
+        of the list holds for the agents too. The trail only decorates the list (plan review C15): if reading
+        who works fails, the threads keep their stored trails with type names and nobody working, and the
+        failure is logged at most once a minute per person, so the list and the live read never fail for it.
+        """
+
+        agents = self._request_agents
+        try:
+            working = (
+                agents.working({thread.session_key: thread.running_task_id for thread in threads}) if agents else {}
+            )
+            catalog_names = agents.names if agents else None
+        except Exception:
+            self._log_agents_failure(owner_canonical_user_id)
+            working, catalog_names = {}, None
+        coord_by_session = (
+            self._thread_coordination.lookup(owner_canonical_user_id, threads)
+            if self._thread_coordination is not None
+            else {}
+        )
+        shown = []
+        for thread in threads:
+            named = {(agent.agent_type, agent.lead) for agent in thread.trail.agents}
+            named |= {(entry.agent.agent_type, entry.agent.lead) for entry in thread.trail.entries if entry.agent}
+            names = self._trail_names(sorted(named), catalog_names, owner_canonical_user_id)
+            shown.append(
+                replace(
+                    thread,
+                    working=working.get(thread.session_key, ()),
+                    agent_names=names,
+                    coordination=coord_by_session.get(thread.session_key),
+                )
+            )
+        return shown
+
+    def schedule_thread_coordination_refresh(
         self,
         *,
-        owner_canonical_user_id: str | None,
-    ) -> WebChatThreadStatesV1:
-        threads = self.list_web_chat_threads(
-            owner_canonical_user_id=owner_canonical_user_id,
+        owner_canonical_user_id: str,
+        has_active: bool,
+    ) -> None:
+        """Kick off a non-blocking background coordination refresh when stale and active (C60)."""
+
+        if self._thread_coordination is None or not has_active:
+            return
+        self._thread_coordination.schedule_refresh_if_stale(
+            owner_canonical_user_id,
+            has_active=has_active,
         )
+
+    def _trail_names(
+        self,
+        named: list[tuple[str, bool]],
+        catalog_names: Callable[[list[tuple[str, bool]]], dict[str, str]] | None,
+        owner_canonical_user_id: str,
+    ) -> dict[str, str]:
+        if catalog_names is not None:
+            try:
+                return catalog_names(named)
+            except Exception:
+                self._log_agents_failure(owner_canonical_user_id)
+        return {agent_type: agent_name(agent_type, lead, {}) for agent_type, lead in named}
+
+    def _log_agents_failure(self, owner_canonical_user_id: str) -> None:
+        now = time.monotonic()
+        last = self._agents_failure_logged.get(owner_canonical_user_id)
+        if last is not None and now - last < AGENTS_FAILURE_LOG_SECONDS:
+            return
+        self._agents_failure_logged[owner_canonical_user_id] = now
+        LOGGER.warning(
+            "Could not read who works on a person's Web Chat threads; the list shows the stored trails only. "
+            "event=web_chat_thread_agents_unreadable person_id=%s",
+            owner_canonical_user_id,
+            exc_info=True,
+        )
+
+    def build_thread_states(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        threads: list[WebChatThread],
+    ) -> WebChatThreadStatesV1:
+        """Build ``WebChatThreadStatesV1`` from already-listed threads using in-memory state only (C61)."""
+
+        del owner_canonical_user_id
         awaiting = self._awaiting_reply_session_keys()
         return WebChatThreadStatesV1(
             threads_revision=web_chat_threads_revision(threads),
@@ -427,6 +566,41 @@ class WebsiteSessionApplication:
             open_request_session_keys=tuple(
                 thread.session_key for thread in threads if thread.has_open_request
             ),
+            working=tuple(
+                WebChatThreadWorkingV1(
+                    session_key=thread.session_key,
+                    agents=tuple(
+                        WebChatWorkingAgentV1(agent_type=agent.agent_type, name=agent.name, lead=agent.lead)
+                        for agent in thread.working
+                    ),
+                )
+                for thread in threads
+                if thread.working
+            ),
+            coordination=tuple(
+                WebChatThreadCoordinationV1(
+                    session_key=thread.session_key,
+                    waiting_for=web_task_waiting_for(thread.coordination),
+                    claims=web_task_claims(thread.coordination),
+                    claims_total=thread.coordination.claims_total,
+                )
+                for thread in threads
+                if thread.coordination is not None
+                and (thread.coordination.waiting_for is not None or thread.coordination.claims)
+            ),
+        )
+
+    def web_chat_thread_states(
+        self,
+        *,
+        owner_canonical_user_id: str,
+    ) -> WebChatThreadStatesV1:
+        threads = self.list_web_chat_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+        )
+        return self.build_thread_states(
+            owner_canonical_user_id=owner_canonical_user_id,
+            threads=threads,
         )
 
     def can_access_web_chat_session(
@@ -506,6 +680,114 @@ class WebsiteSessionApplication:
             parallel_thread,
         )
         return WebChatParallelSettingResult(outcome.value)
+
+    def set_web_chat_thread_placement(
+        self,
+        *,
+        session_key: str,
+        action: WebChatThreadAction,
+        owner_canonical_user_id: str | None,
+        snooze_until: str | None = None,
+        seen_sequence: int | None = None,
+    ) -> WebChatThreadPlacementResult:
+        """Pin, unpin, snooze, dismiss, restore or clear the Woke mark of one of the person's threads.
+
+        Checked like rename and archive: a Web Chat thread on the website
+        channel that the person may update; someone else's or a missing thread
+        reads as not found. Snooze and dismiss take ``seen_sequence``, the last
+        message the page showed, so a message the person never saw brings the
+        thread back (``set_session_hidden``). The state is stored on the
+        thread, so every device the person uses shows the same list.
+        """
+
+        session: SessionRecord | None = None
+        try:
+            session = self._session_repository.resolve_session_reference(session_key)
+            if (
+                session is None
+                or session.channel_name != DELIVERY_CHANNEL_WEBSITE
+                or session.chat_id != WEB_CHAT_CHAT_ID
+                or not self._owner_allows(session, owner_canonical_user_id, action=PRIVATE_ACTION_UPDATE)
+            ):
+                result = WebChatThreadPlacementResult.NOT_FOUND
+            else:
+                result = self._place_thread(session.session_key, action, snooze_until, seen_sequence)
+        except InvalidThreadPlacement as refused:
+            LOGGER.info(
+                "Web Chat thread placement refused. event=web_chat_thread_placement outcome=refused "
+                "session_key=%s action=%s reason=%r",
+                session.session_key if session is not None else session_key,
+                action.value,
+                str(refused),
+            )
+            raise
+        except Exception:
+            # The route answers 500; this line names the thread (as the page
+            # sent it when the lookup itself failed) and the change.
+            LOGGER.exception(
+                "Web Chat thread placement failed. event=web_chat_thread_placement outcome=error "
+                "session_key=%s action=%s",
+                session.session_key if session is not None else session_key,
+                action.value,
+            )
+            raise
+        LOGGER.info(
+            "Web Chat thread placement change. event=web_chat_thread_placement outcome=%s "
+            "session_key=%s action=%s",
+            result.value,
+            session.session_key if session is not None else session_key,
+            action.value,
+        )
+        return result
+
+    def _place_thread(
+        self,
+        session_key: str,
+        action: WebChatThreadAction,
+        snooze_until: str | None,
+        seen_sequence: int | None,
+    ) -> WebChatThreadPlacementResult:
+        repository = self._session_repository
+        if action is WebChatThreadAction.CLEAR_WOKE:
+            return self._clear_woke(session_key)
+        if action is WebChatThreadAction.PIN or action is WebChatThreadAction.UNPIN:
+            saved = repository.set_session_pinned(session_key, pinned=action is WebChatThreadAction.PIN)
+        elif action is WebChatThreadAction.RESTORE:
+            saved = repository.clear_session_hidden(session_key)
+        else:
+            seen = seen_sequence if _valid_seen_sequence(seen_sequence) else None
+            if seen is None:
+                raise InvalidThreadPlacement("Reload the chat and try again.")
+            if action is WebChatThreadAction.SNOOZE:
+                wake = snooze_wake_time(snooze_until, now=self._clock.now_utc())
+                saved = repository.set_session_hidden(
+                    session_key, hidden_as=ThreadHiddenAs.SNOOZED, hidden_until=wake, seen_sequence=seen
+                )
+            else:
+                saved = repository.set_session_hidden(
+                    session_key, hidden_as=ThreadHiddenAs.DISMISSED, hidden_until=None, seen_sequence=seen
+                )
+        return WebChatThreadPlacementResult.SAVED if saved else WebChatThreadPlacementResult.NOT_FOUND
+
+    def _clear_woke(self, session_key: str) -> WebChatThreadPlacementResult:
+        """Clear a Woke mark only if the thread is woke by the gateway's own rule, as stored now.
+
+        The page asks when the person opens a thread its list showed as woke,
+        but its list may be older than a snooze or dismiss saved on another
+        device. The placement is read, judged by the list's own rule
+        (``thread_list_state``) and cleared only while it is unchanged, so
+        that newer choice is kept and the answer is ``UNCHANGED``.
+        """
+
+        repository = self._session_repository
+        placement = repository.get_session_placement(session_key)
+        if placement is None:
+            return WebChatThreadPlacementResult.NOT_FOUND
+        if thread_list_state(placement, now=self._clock.now_utc()) is not ThreadListState.WOKE:
+            return WebChatThreadPlacementResult.UNCHANGED
+        if repository.clear_session_hidden(session_key, only_if=placement):
+            return WebChatThreadPlacementResult.SAVED
+        return WebChatThreadPlacementResult.UNCHANGED
 
     def rename_web_chat_session(
         self,
@@ -751,6 +1033,14 @@ class WebsiteTranscriptApplication:
             has_more=page.has_more,
         )
 
+    def count_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int | None:
+        session = self._visible_session(session_key, owner_canonical_user_id)
+        if session is None:
+            return None
+        return self._transcript.count_turns(
+            owner_canonical_user_id=owner_canonical_user_id, session_key=session.session_key
+        )
+
     def list_events(
         self,
         *,
@@ -840,7 +1130,7 @@ class WebsiteTranscriptApplication:
             route=route,
             response=response,
             reply_to=user_message,
-            source_kind="gateway_local_response",
+            source_kind=TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
         )
         return self._message_view(reply) if reply is not None else None
 
@@ -953,6 +1243,7 @@ class WebsiteOperationsApplication:
         mcp: WebsiteMCPControls,
         event_output: GatewayEventOutput,
         operational_controls: GatewayOperationalControlApplication,
+        team_commands: GatewayTeamCommandService,
         schedules: GatewayScheduleApplication,
         memory_operations: WebsitePinnedMemoryOperations,
         workspace_browser: WebsiteWorkspaceBrowser,
@@ -961,6 +1252,8 @@ class WebsiteOperationsApplication:
         self._mcp = mcp
         self._event_output = event_output
         self._operational_controls = operational_controls
+        # The Tasks page's lists and removals go to the team services (website_tasks).
+        self._team_commands = team_commands
         self._schedules = schedules
         self._memory_operations = memory_operations
         self._workspace_browser = workspace_browser
@@ -1173,6 +1466,7 @@ class WebsiteOperationsApplication:
             scope=scope,
             memory_id=fact.memory_id,
             fact_text=fact.fact_text,
+            summary_text=fact.summary_text,
             tags=tuple(fact.tags),
             valid_from_utc=fact.valid_from_utc,
             invalid_after_utc=fact.invalid_after_utc,
@@ -1217,35 +1511,6 @@ class WebsiteOperationsApplication:
             canonical_user_id=context.canonical_user_id,
         )
 
-    async def _runtime_work_command(
-        self,
-        *,
-        context: GatewayRouteContextV1,
-        action: str,
-        objective_id: str | None = None,
-        expected_digest: str | None = None,
-    ) -> ManagerRuntimeWorkCommand:
-        response = await self._operational_controls.stop(
-            GatewayStopControlRequest(
-                session_key=context.session_key,
-                action=action,
-                scope="objective",
-                target_objective_id=objective_id,
-                expected_objective_digest=expected_digest,
-                command_text=(
-                    "/objectives"
-                    if action == "list_objectives"
-                    else f"/{action} objective {objective_id or ''}".strip()
-                ),
-                route=self._route(context),
-                reason="Authenticated Web Runtime Controls request.",
-            )
-        )
-        content = getattr(response.raw_envelope, "msg_content", None)
-        if not isinstance(content, ManagerRuntimeWorkCommand):
-            raise RuntimeError("Manager did not return Objective control state.")
-        return content
-
     def _require_task_agent(self, agent_id: str) -> None:
         # Browser input selects only an observed member of this gateway's team.
         if not any(member.agent_id == agent_id for member in
@@ -1254,26 +1519,66 @@ class WebsiteOperationsApplication:
 
     async def list_web_chat_tasks(self, request: WebTaskListRequestV1) -> WebTaskListV1:
         self._require_task_agent(request.agent_id)
-        return await list_tasks(self._operational_controls, request)
+        return await list_tasks(self._team_commands, request)
 
     async def control_web_chat_tasks(self, request: WebTaskControlRequestV1) -> WebTaskControlResultV1:
         self._require_task_agent(request.agent_id)
-        return await control_tasks(self._operational_controls, request)
+        return await control_tasks(self._team_commands, request)
 
     async def list_web_chat_objectives(
         self,
         context: GatewayRouteContextV1,
     ) -> WebObjectiveListV1:
-        response = await self._runtime_work_command(
-            context=context,
-            action="list_objectives",
+        objectives = await self._operational_controls.list_objectives(
+            session_key=context.session_key,
+            route=self._route(context),
         )
-        if not response.success:
-            raise RuntimeError(response.message or "Objective inventory failed.")
         return WebObjectiveListV1(
             objectives=tuple(
-                WebObjectiveV1.model_validate(item.model_dump(mode="json"))
-                for item in response.objectives
+                WebObjectiveV1.model_validate(
+                    {
+                        "objective_id": item.objective_id,
+                        "record_digest": item.record_digest,
+                        "title": item.title,
+                        "desired_outcome": item.desired_outcome,
+                        "status": item.status,
+                        "horizon": item.horizon,
+                        "priority": item.priority,
+                        "progress_summary": item.progress_summary,
+                        "current_focus": item.current_focus,
+                        "current_plan_id": item.current_plan_id,
+                        "plan_summary": item.plan_summary,
+                        "subgoals": [
+                            {
+                                "step_id": sg.step_id,
+                                "title": sg.title,
+                                "status": sg.status,
+                                "status_detail": sg.status_detail,
+                                "result_summary": sg.result_summary,
+                            }
+                            for sg in item.subgoals
+                        ],
+                        "success_criteria": [
+                            {
+                                "criterion_id": crit.criterion_id,
+                                "description": crit.description,
+                                "status": crit.status,
+                                "evidence_summary": crit.evidence_summary,
+                                "updated_at": crit.updated_at,
+                            }
+                            for crit in item.success_criteria
+                        ],
+                        "schedule_ids": list(item.schedule_ids),
+                        "heartbeat_item_ids": list(item.heartbeat_item_ids),
+                        "work_policy_status": item.work_policy_status,
+                        "updated_at": item.updated_at,
+                        "deletion_requested_at": item.deletion_requested_at,
+                        "deleted_at": item.deleted_at,
+                        "deletion_summary": item.deletion_summary,
+                        "available_actions": list(item.available_actions),
+                    }
+                )
+                for item in objectives
             )
         )
 
@@ -1281,31 +1586,23 @@ class WebsiteOperationsApplication:
         self,
         request: WebObjectiveControlRequestV1,
     ) -> WebObjectiveControlResultV1:
-        action = {
-            "pause": "pause_objective",
-            "resume": "resume_objective",
-            "stop": "stop_objective",
-            "abandon": "abandon_objective",
-            "delete": "delete_objective",
-        }[request.action]
-        response = await self._runtime_work_command(
-            context=request.context,
-            action=action,
+        result = await self._operational_controls.control_objective(
+            action=request.action,
             objective_id=request.objective_id,
             expected_digest=request.expected_record_digest,
+            session_key=request.context.session_key,
+            route=self._route(request.context),
+            reason="Authenticated Web Runtime Controls request.",
+            for_web=True,
         )
         return WebObjectiveControlResultV1(
-            objective_id=request.objective_id,
-            action=request.action,
-            status=(
-                response.objective_status.value
-                if response.objective_status is not None
-                else "unknown"
-            ),
-            success=bool(response.success),
-            message=objective_control_text(response, for_web=True) or response.message,
+            objective_id=result.objective_id,
+            action=result.action,
+            status=result.status,
+            success=result.success,
+            message=result.message,
             cancellation_receipts=tuple(
-                item.model_dump(mode="json") for item in response.cancellation_receipts
+                item.as_dict() for item in result.cancellation_receipts
             ),
         )
 
@@ -1325,35 +1622,77 @@ class WebsiteOperationsApplication:
         may_change_system = self._schedules.may_change_system_schedules(self._route(context))
         projected: list[WebScheduleV1] = []
         for schedule in response.schedules:
-            actions: tuple[Literal["pause", "resume", "disable", "remove"], ...] = (
+            actions: tuple[
+                Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"],
+                ...,
+            ] = (
                 ("resume", "remove")
-                if not schedule.enabled or schedule.paused_until
+                if not schedule.enabled or schedule.paused_until or "paused_until" in schedule.invalid_time_fields
                 else ("pause", "disable", "remove")
             )
-            if schedule.management_class == ScheduleManagementClass.SYSTEM and not may_change_system:
-                actions = ()
+            if schedule.management_class == ScheduleManagementClass.SYSTEM:
+                if not may_change_system:
+                    actions = ()
+            else:
+                toggle_action: Literal["switch_to_task", "switch_to_fixed_message"] = (
+                    "switch_to_task"
+                    if schedule.action_type == "fixed_message"
+                    else "switch_to_fixed_message"
+                )
+                actions = (*actions, toggle_action)
+            # The contract leaves out empty fields; the page names "no agent" as null.
+            worker = {"agent_type": None, "agent_id": None, **schedule.worker}
+            explanation = worker.get("not_running_explanation")
+            if isinstance(explanation, dict):
+                worker["not_running_explanation"] = explanation.get("text")
             projected.append(
                 WebScheduleV1(
                     schedule_id=schedule.schedule_id,
-                    record_digest=schedule_listing_digest(schedule),
+                    record_digest=schedule.seen_version,
                     schedule_name=schedule.schedule_name,
                     objective_id=schedule.objective_id,
                     management_class=schedule.management_class.value,
+                    action_type=schedule.action_type,
                     system_schedule_kind=(
-                        schedule.effective_system_schedule_kind.value
-                        if schedule.effective_system_schedule_kind is not None
+                        (schedule.system_schedule_kind or "unclassified")
+                        if schedule.management_class == ScheduleManagementClass.SYSTEM
                         else None
                     ),
                     enabled=schedule.enabled,
                     paused_until=schedule.paused_until,
                     next_fire_at=schedule.next_fire_at,
-                    worker_assignment=WebScheduleWorkerAssignmentV1.model_validate(
-                        response.worker_assignments[schedule.schedule_id].model_dump(mode="json")
-                    ),
+                    worker_assignment=WebScheduleWorkerAssignmentV1.model_validate(worker),
                     available_actions=actions,
                 )
             )
-        return WebScheduleListV1(schedules=tuple(projected))
+        list_defaults_fn = getattr(self._schedules, "list_kind_defaults", None)
+        if callable(list_defaults_fn):
+            can_manage_defaults, raw_defaults = await asyncio.to_thread(
+                list_defaults_fn, self._route(context)
+            )
+        else:
+            can_manage_defaults, raw_defaults = False, ()
+        available_types_fn = getattr(self._schedules, "available_kind_default_agent_types", None)
+        available_agent_types: tuple[str, ...] = (
+            tuple(await asyncio.to_thread(available_types_fn))
+            if can_manage_defaults and callable(available_types_fn)
+            else ()
+        )
+        kind_defaults = tuple(
+            WebScheduleKindDefaultV1(
+                schedule_kind=item.schedule_kind,
+                target_agent_type=item.target_agent_type,
+                set_by=item.set_by,
+                set_at_utc=item.set_at_utc,
+            )
+            for item in raw_defaults
+        )
+        return WebScheduleListV1(
+            schedules=tuple(projected),
+            kind_defaults=kind_defaults,
+            can_manage_kind_defaults=can_manage_defaults,
+            available_agent_types=available_agent_types,
+        )
 
     async def control_web_chat_schedule(
         self,
@@ -1363,8 +1702,9 @@ class WebsiteOperationsApplication:
         if request.action == "pause" and paused_until is None:
             raise ValueError("Schedule pause requires paused_until.")
         method = getattr(self._schedules, request.action)
-        kwargs = {
+        kwargs: dict[str, object] = {
             "session_key": request.context.session_key,
+            "route": self._route(request.context),
             "expected_record_digest": request.expected_record_digest,
         }
         if request.action == "pause":
@@ -1375,6 +1715,60 @@ class WebsiteOperationsApplication:
             schedule_id=request.schedule_id,
             action=request.action,
             success=bool(success),
+        )
+
+    async def control_web_chat_schedule_kind_default(
+        self,
+        request: WebScheduleKindDefaultControlRequestV1,
+    ) -> WebScheduleKindDefaultControlResultV1:
+        route = self._route(request.context)
+        if request.action == "set":
+            if not request.target_agent_type or not request.target_agent_type.strip():
+                raise ValueError("target_agent_type is required to set a schedule kind default.")
+            updated = await asyncio.to_thread(
+                self._schedules.set_kind_default,
+                schedule_kind=request.schedule_kind,
+                target_agent_type=request.target_agent_type.strip(),
+                route=route,
+            )
+            return WebScheduleKindDefaultControlResultV1(
+                action="set",
+                schedule_kind=request.schedule_kind.strip().lower(),
+                success=True,
+                message="Schedule kind default saved. Existing schedules were not moved.",
+                kind_defaults=tuple(
+                    WebScheduleKindDefaultV1(
+                        schedule_kind=item.schedule_kind,
+                        target_agent_type=item.target_agent_type,
+                        set_by=item.set_by,
+                        set_at_utc=item.set_at_utc,
+                    )
+                    for item in updated
+                ),
+            )
+        removed, updated = await asyncio.to_thread(
+            self._schedules.remove_kind_default,
+            schedule_kind=request.schedule_kind,
+            route=route,
+        )
+        return WebScheduleKindDefaultControlResultV1(
+            action="remove",
+            schedule_kind=request.schedule_kind.strip().lower(),
+            success=bool(removed),
+            message=(
+                "Schedule kind default removed. Existing schedules were not moved."
+                if removed
+                else "That schedule kind default was already removed."
+            ),
+            kind_defaults=tuple(
+                WebScheduleKindDefaultV1(
+                    schedule_kind=item.schedule_kind,
+                    target_agent_type=item.target_agent_type,
+                    set_by=item.set_by,
+                    set_at_utc=item.set_at_utc,
+                )
+                for item in updated
+            ),
         )
 
     async def emit_delivery_event(self, event: GatewayDeliveryEvent) -> bool:

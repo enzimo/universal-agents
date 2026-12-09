@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from tests.memory_support import SYSTEM_MEMORY_WRITER
 import json
 import logging
 from pathlib import Path
@@ -24,8 +25,12 @@ from custom_tools.providers.memory import resolve_memory_review_job
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import (
+    MEMORY_REVIEW_AGENT_TYPE,
     TURN_MEMORY_REVIEW_QUEUED,
+    TURN_MEMORY_REVIEW_UNREVIEWED,
+    SqliteConversationRepository,
 )
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from storage.pinned_memory_repository import SqlitePinnedMemoryRepository
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 
@@ -52,6 +57,41 @@ def _reviewer(memory_store: MemoryReviewStore, tmp_path: Path) -> SimpleNamespac
         _conversation_store=None,
         task_manager=SignedTaskManager(team_id="team_test", person_id=REVIEW_PERSON, storage_settings=storage),
         authorization_config={"enabled": False},
+    )
+
+
+def test_memory_review_eligibility_filters_by_trusted_fields_only() -> None:
+    captured: dict[str, object] = {}
+
+    class _Cursor:
+        def fetchall(self):
+            return []
+
+    class _Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return None
+
+        def execute(self, query, params):
+            captured["query"] = query
+            captured["params"] = tuple(params)
+            return _Cursor()
+
+    repository = object.__new__(SqliteConversationRepository)
+    repository._connect = _Connection
+
+    assert repository.list_conversation_memory_review_candidates(team_id="team_test") == []
+    query = str(captured["query"])
+    assert MEMORY_REVIEW_AGENT_TYPE in query
+    assert MEMORY_REVIEW_DELIVERY_MODE in query
+    assert "problem_text" not in query
+    assert "NOT LIKE" not in query
+    assert captured["params"] == (
+        TURN_MEMORY_REVIEW_UNREVIEWED,
+        "team_test",
+        50,
     )
 
 
@@ -303,8 +343,8 @@ def test_a_personal_facts_audit_holds_only_its_persons_facts(tmp_path: Path) -> 
     """The job is made for the review schedule's owner; there is no audit of everyone's facts."""
 
     _conversations, memory_store, pinned_repo = _stores(tmp_path)
-    pinned_repo.create_usermem(canonical_user_id="user_1", fact_text="User prefers concise replies.", capacity=10)
-    pinned_repo.create_usermem(canonical_user_id="other_user", fact_text="Private fact for another user.", capacity=10)
+    pinned_repo.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="user_1", fact_text="User prefers concise replies.", capacity=10)
+    pinned_repo.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="other_user", fact_text="Private fact for another user.", capacity=10)
 
     job = _personal_facts_audit(memory_store, pinned_repo, "user_1")
 

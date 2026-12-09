@@ -44,8 +44,14 @@ def retention_payload(page: FileRetentionPage) -> dict[str, Any]:
         "upload_days": page.retention.upload_days,
         "scratch_days": page.retention.scratch_days,
         "output_days": page.retention.output_days,
+        "quiet_scheduled_runs_days": page.retention.quiet_scheduled_runs_days,
+        "audit_history_days": page.retention.audit_history_days,
+        "activity_events_days": page.retention.activity_events_days,
+        "schedule_receipts_days": page.retention.schedule_receipts_days,
+        "execution_records_days": page.retention.execution_records_days,
         "max_days": MAX_RETENTION_DAYS,
         "person_step_gb": page.warnings.person_step_gb,
+        "team_step_gb": page.warnings.team_step_gb,
         "nearing_limit_percent": page.warnings.nearing_limit_percent,
         "nearly_full_percent": page.warnings.nearly_full_percent,
         "max_step_gb": MAX_STORAGE_WARNING_STEP_GB,
@@ -74,7 +80,25 @@ class WebsiteFileRetentionHandlers(SignedInAccessHandlers):
                 scratch_days=payload.get("scratch_days"),
                 # Missing (a page from before this setting): keep the saved number.
                 output_days=payload["output_days"] if "output_days" in payload else KEEP_SAVED_DAYS,
+                quiet_scheduled_runs_days=(
+                    payload["quiet_scheduled_runs_days"]
+                    if "quiet_scheduled_runs_days" in payload
+                    else KEEP_SAVED_DAYS
+                ),
+                audit_history_days=(
+                    payload["audit_history_days"] if "audit_history_days" in payload else KEEP_SAVED_DAYS
+                ),
+                activity_events_days=(
+                    payload["activity_events_days"] if "activity_events_days" in payload else KEEP_SAVED_DAYS
+                ),
+                schedule_receipts_days=(
+                    payload["schedule_receipts_days"] if "schedule_receipts_days" in payload else KEEP_SAVED_DAYS
+                ),
+                execution_records_days=(
+                    payload["execution_records_days"] if "execution_records_days" in payload else KEEP_SAVED_DAYS
+                ),
                 person_step_gb=payload.get("person_step_gb", KEEP_SAVED_WARNING),
+                team_step_gb=payload.get("team_step_gb", KEEP_SAVED_WARNING),
                 nearing_limit_percent=payload.get("nearing_limit_percent", KEEP_SAVED_WARNING),
                 nearly_full_percent=payload.get("nearly_full_percent", KEEP_SAVED_WARNING),
             )

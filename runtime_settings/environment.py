@@ -1,6 +1,7 @@
 """Environment configuration and contracts."""
 
 from __future__ import annotations
+import copy
 import json
 import os
 from typing import Any, Dict
@@ -11,6 +12,7 @@ from runtime_settings.code_sandbox_contract import (
 )
 from default_values import (
     EXECUTION_CONTROL_DEFAULTS,
+    RETENTION_DEFAULTS,
     TOOL_POLICY_DEFAULTS,
     TRANSPORT_DEFAULTS,
     WEB_SERVICES_DEFAULTS,
@@ -21,9 +23,11 @@ from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
     reject_removed_secure_cli_env_var,
+    reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import CRAWL4AI_BASE_URL_ENV, reject_removed_web_service_env_vars
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from runtime_settings.interactive_apps import (
     default_photon_app_config,
     default_signal_app_config,
@@ -67,8 +71,10 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     reject_removed_sealbox_env_vars()
     reject_removed_credential_catalog_env_vars()
     reject_removed_tool_credential_env_vars()
+    reject_removed_signing_key_env_vars()
     reject_removed_secure_cli_env_var()
     reject_removed_web_service_env_vars()
+    reject_removed_nats_auth_env_vars()
     # Ensure nested dicts exist
     if "transport" not in config:
         config["transport"] = {}
@@ -99,7 +105,7 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
             "artifact_store": dict(EXECUTION_CONTROL_DEFAULTS.artifact_store.value),
             "profiles": [],
             "kubernetes": dict(EXECUTION_CONTROL_DEFAULTS.kubernetes.value),
-            "ssh": dict(EXECUTION_CONTROL_DEFAULTS.ssh.value),
+            "ssh": copy.deepcopy(EXECUTION_CONTROL_DEFAULTS.ssh.value),
         },
         _mapping_or_empty(config.get("execution_control")),
     )
@@ -130,6 +136,15 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
             "output_retention_days": TOOL_POLICY_DEFAULTS.output_retention_days.value,
         },
         _mapping_or_empty(config.get("tool_policy")),
+    )
+    config["retention"] = deep_merge_dicts(
+        {
+            "quiet_scheduled_runs_days": RETENTION_DEFAULTS.quiet_scheduled_runs_days.value,
+            "audit_history_days": RETENTION_DEFAULTS.audit_history_days.value,
+            "activity_events_days": RETENTION_DEFAULTS.activity_events_days.value,
+            "execution_records_days": RETENTION_DEFAULTS.execution_records_days.value,
+        },
+        _mapping_or_empty(config.get("retention")),
     )
     config["authorization"] = deep_merge_dicts(
         DEFAULT_AUTHORIZATION_CONFIG,
@@ -183,14 +198,6 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["transport"]["process_consumer_inactive_threshold_seconds"] = float(
             env_value or "0"
         )
-    nats_user = get_env_with_file_fallback("NATS_USER")
-    if nats_user:
-        config["transport"]["nats_user"] = nats_user
-    nats_password = get_env_with_file_fallback("NATS_PASSWORD")
-    if nats_password:
-        config["transport"]["nats_password"] = nats_password
-    if env_value := os.getenv("NATS_CREDENTIALS_FILE"):
-        config["transport"]["credentials_file"] = env_value
 
     # LLM settings
     if env_value := os.getenv("LLM_PROVIDER"):
@@ -321,6 +328,8 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["security_layer"]["broker_bind_port"] = env_value
     if env_value := os.getenv("SECURE_TOOL_BROKER_CREDENTIALS_DIR"):
         config["security_layer"]["broker_credentials_dir"] = env_value
+    if env_value := os.getenv("SECURE_TOOL_BROKER_API_REQUEST_USER_AGENT"):
+        config["security_layer"]["api_request_user_agent"] = env_value
     credential_state_backend = dict(
         config["security_layer"].get("credential_state_backend") or {}
     )
@@ -349,6 +358,9 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         credential_catalog["collection_session_ttl_seconds"] = env_value
     if env_value := os.getenv("SECURE_TOOL_BROKER_SECRET_CACHE_TTL_SECONDS"):
         credential_catalog["secret_cache_ttl_seconds"] = env_value
+    if env_value := os.getenv("SECURE_TOOL_BROKER_NOTIFY_ON_AGENT_CAPTURE"):
+        if env_value.strip():
+            credential_catalog["notify_on_agent_capture"] = env_value
     if credential_catalog:
         config["security_layer"]["credential_catalog"] = credential_catalog
     sealbox = dict(config["security_layer"].get("sealbox") or {})

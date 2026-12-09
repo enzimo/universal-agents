@@ -231,9 +231,11 @@ async def linked_gateway(tmp_path: Path, fake_broker):
         config,
         output_sink=None,
         state_store=store,
-        manager_transport=transport,
         secure_broker=client,
     )
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    transport._p1_test_harness = attach_gateway_protocol1_work(gateway)
     # Poll the fake broker quickly instead of every two seconds.
     gateway._credential_workflow._settings = replace(
         gateway._credential_workflow._settings, poll_interval_seconds=0.01
@@ -472,7 +474,9 @@ async def test_gateway_opener_links_an_account_through_the_real_broker(
     finally:
         await server.close()
 
-    stored = store.active_link(TEST_TEAM, "http:portainer", LinkOwnerKind.PERSON, "user-1", purpose=LinkPurpose.ACCOUNT)
+    stored = store.active_link(
+        TEST_TEAM, "http:portainer", LinkOwnerKind.PERSON, "user-1", purpose=LinkPurpose.ACCOUNT
+    )
     assert stored is not None
     assert status["status"] == "account_link_created"
     assert status["result"]["link_id"] == stored.link_id
@@ -504,7 +508,6 @@ async def chat_gateway(tmp_path: Path, fake_broker):
         output_sink=None,
         event_sink=events.append,
         state_store=store,
-        manager_transport=transport,
         secure_broker=client,
     )
     gateway._credential_workflow.link_results._poll_interval_seconds = 0.01

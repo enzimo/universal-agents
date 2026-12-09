@@ -163,6 +163,7 @@ def build_runtime_config_from_instance_config(
             "ingest_token_env_var": instance_config.activity_collector.ingest_token_env_var,
         },
         "tool_policy": instance_config.tool_policy.model_dump(mode="json"),
+        "retention": instance_config.retention.model_dump(mode="json"),
         "authorization": instance_config.authorization.model_dump(mode="json"),
         "access_workflows": instance_config.access_workflows.model_dump(mode="json"),
         "execution_control": instance_config.execution_control.model_dump(mode="json"),
@@ -196,4 +197,25 @@ def build_collector_runtime_settings(config: GatewayInstanceConfig):
         activity_collector=config.activity_collector,
         storage=config.activity_collector_storage_settings,
         team_id=config.manager.team_id,
+        state_dir=config.layout.state_dir,
+        activity_events_days=config.retention.activity_events_days,
+        retention_record_path=config.layout.row_retention_record_path("activity_collector"),
+        retention_grace_state_path=config.layout.row_retention_record_path("manager"),
     )
+
+
+def lead_memory_config(config: GatewayInstanceConfig) -> dict[str, Any]:
+    """The team lead's memory settings: the team's, with its agent type's overrides applied.
+
+    The team lead's process owned the pinned memory store, so its settings
+    (``agent_types.<lead type>.agent.memory``) decide the store's limits wherever
+    the store is written for the team: the team services' memory commands and the
+    team transfer's memory import.
+    """
+
+    from config_loader import resolve_agent_type_settings
+    from custom_agents.memory_plugins.config import normalize_memory_config
+
+    runtime = resolve_agent_type_settings(build_runtime_config_from_instance_config(config),
+                                          config.gateway.named_agent_type)
+    return normalize_memory_config(runtime.get("memory_config"))

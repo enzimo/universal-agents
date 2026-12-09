@@ -125,6 +125,35 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
 
         return await self._change(request, "starter_profile", call)
 
+    async def set_history_cleanup(self, request: web.Request) -> web.Response:
+        """Whether TeamLead may clean up the signed-in person's own history without asking each time."""
+
+        async def call(person_id: str, payload: dict) -> dict:
+            on = payload.get("on")
+            if not isinstance(on, bool):
+                raise ValueError("Send on as true or false.")
+            return await self._map.set_history_cleanup(person_id, on)
+
+        return await self._change(request, "history_cleanup", call)
+
+    # -- the Knowledge page's advance-approval switch (fn:knowledge_publish) -------------
+
+    async def knowledge_advance_approval(self, request: web.Request) -> web.Response:
+        """Whether agents working for the signed-in person publish team pages without a proposal."""
+
+        person_id = self._person(request, write=False)
+        state = await self.application.access_inbox.knowledge_approval.state(person_id)
+        return self.operations._permission_json_response({"status": "ok", "advance_approval": state})
+
+    async def set_knowledge_advance_approval(self, request: web.Request) -> web.Response:
+        async def call(person_id: str, payload: dict) -> dict:
+            on = payload.get("on")
+            if not isinstance(on, bool):
+                raise ValueError("Send on as true or false.")
+            return await self.application.access_inbox.knowledge_approval.set(person_id, on)
+
+        return await self._change(request, "knowledge_advance_approval", call)
+
     async def stop_sharing(self, request: web.Request) -> web.Response:
         share_id = str(request.match_info.get("share_id") or "").strip()
         return await self._change(request, "stop_sharing", lambda person_id, _payload: self._map.stop_sharing(person_id, share_id))

@@ -6,13 +6,19 @@ from pydantic import BaseModel, Field
 
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
+from custom_agents.conversation_compaction.synopsis import (
+    MAX_SYNOPSIS_LIST_ENTRIES,
+    detect_rolling_trimmed_fields,
+    normalize_synopsis_lists,
+    render_synopsis_markdown,
+)
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
 from custom_agents.output_retention import with_deleted_outputs_marked
 from custom_agents.person_model_runtime import new_summary_agent
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
 
-LLM_COMPACTION_SYSTEM_PROMPT = """You compact durable task-oriented conversation history.
+LLM_COMPACTION_SYSTEM_PROMPT = f"""You compact durable task-oriented conversation history.
 
 Return only structured memory that preserves information needed to continue the
 conversation correctly.
@@ -20,10 +26,11 @@ conversation correctly.
 Rules:
 - Preserve user goals, decisions, constraints, important facts, tool results, artifact references, and open questions.
 - Preserve distilled reasoning state such as decision rationales, active assumptions, rejected approaches, open risks, and next-step intent.
+- Keep every list bounded to at most the newest {MAX_SYNOPSIS_LIST_ENTRIES} distinct entries, dropping the oldest items first when a list reaches the cap.
 - Remove filler, repetition, and conversational noise.
 - Keep the summary faithful to the source turns.
 - Prefer concrete facts over generic wording.
-- `summary_markdown` must be concise and operator-readable.
+- `summary_markdown` must be concise, operator-readable, and focused on the newest goals, decisions, and facts.
 """
 
 
@@ -112,42 +119,27 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         }
 
     def _build_markdown_from_output(self, synopsis: Dict[str, Any]) -> str:
-        sections = []
-        for title, key, limit in [
-            ("Goals", "goals", 8),
-            ("Decisions", "decisions", 8),
-            ("Decision Rationales", "rationales", 8),
-            ("Constraints", "constraints", 8),
-            ("Active Assumptions", "active_assumptions", 8),
-            ("Important Facts", "important_facts", 12),
-            ("Tool Results", "tool_results", 8),
-            ("Artifacts", "artifacts", 8),
-            ("Rejected Approaches", "rejected_approaches", 8),
-            ("Open Risks", "open_risks", 8),
-            ("Open Questions", "open_questions", 8),
-        ]:
-            items = [item for item in (synopsis.get(key) or []) if item]
-            if items:
-                sections.append(f"### {title}\n" + "\n".join([f"- {item}" for item in items[:limit]]))
-        current_state = (synopsis.get("current_state") or "").strip()
-        if current_state:
-            sections.append(f"### Current State\n- {current_state}")
-        next_step_intent = (synopsis.get("next_step_intent") or "").strip()
-        if next_step_intent:
-            sections.append(f"### Next Step Intent\n- {next_step_intent}")
-        return "\n\n".join(sections)
+        return render_synopsis_markdown(synopsis)
 
     def _generate_synopsis_with_llm(
         self,
         existing_synopsis: Dict[str, Any],
         turns: List[Dict[str, Any]],
-    ) -> Dict[str, Any]:
+    ) -> tuple[Dict[str, Any], set[str]]:
         if self._summarization_model is None:
             raise RuntimeError("LLM summarization model is not available.")
 
+        bounded_existing, existing_trimmed = normalize_synopsis_lists(
+            existing_synopsis or {},
+            max_entries=MAX_SYNOPSIS_LIST_ENTRIES,
+        )
+        if existing_trimmed:
+            bounded_existing["summary_markdown"] = self._build_markdown_from_output(
+                bounded_existing
+            )
         prompt = (
             "Update the durable conversation synopsis.\n\n"
-            f"Existing synopsis JSON:\n{json.dumps(existing_synopsis or {}, ensure_ascii=True, indent=2)}\n\n"
+            f"Existing synopsis JSON:\n{json.dumps(bounded_existing, ensure_ascii=True, indent=2)}\n\n"
             f"New turn block JSON:\n{json.dumps([self._turn_payload(turn) for turn in turns], ensure_ascii=True, indent=2)}"
         )
         summarizer = new_summary_agent(
@@ -157,12 +149,29 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         structured_output = result.structured_output
         if structured_output is None:
             raise RuntimeError("LLM compactor did not return structured output.")
-        synopsis = structured_output.model_dump()
-        if not synopsis.get("summary_markdown"):
-            synopsis["summary_markdown"] = self._build_markdown_from_output(synopsis)
-        return synopsis
+        raw_synopsis = structured_output.model_dump()
+        capped_synopsis, llm_trimmed = normalize_synopsis_lists(
+            raw_synopsis,
+            max_entries=MAX_SYNOPSIS_LIST_ENTRIES,
+        )
+        rolling_trimmed = detect_rolling_trimmed_fields(
+            bounded_existing,
+            capped_synopsis,
+            max_entries=MAX_SYNOPSIS_LIST_ENTRIES,
+        )
+        if (
+            not str(capped_synopsis.get("summary_markdown") or "").strip()
+            or llm_trimmed
+            or existing_trimmed
+        ):
+            capped_synopsis["summary_markdown"] = self._build_markdown_from_output(capped_synopsis)
+        return capped_synopsis, existing_trimmed | llm_trimmed | rolling_trimmed
 
-    def _merge_synopsis(self, existing: Dict[str, Any], turns: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _merge_synopsis_with_stats(
+        self,
+        existing: Dict[str, Any],
+        turns: List[Dict[str, Any]],
+    ) -> tuple[Dict[str, Any], set[str]]:
         try:
             return self._generate_synopsis_with_llm(existing, turns)
         except Exception as exc:
@@ -170,4 +179,4 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 "LLM-backed conversation compaction failed; falling back to heuristic synopsis merge: %s",
                 exc,
             )
-            return super()._merge_synopsis(existing, turns)
+            return super()._merge_synopsis_with_stats(existing, turns)

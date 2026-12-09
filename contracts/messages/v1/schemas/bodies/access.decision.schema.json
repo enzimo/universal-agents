@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/access.decision.schema.json",
+  "title": "access.decision body",
+  "description": "What became of an access request or a change review, sent to the waiting task.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "task_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "status": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "handed_down"
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "read",
+                "write",
+                "full"
+              ]
+            },
+            "lifetime": {
+              "type": "string",
+              "enum": [
+                "one_time",
+                "task",
+                "until",
+                "until_revoked"
+              ]
+            },
+            "access_list": {
+              "description": "The task's new access list, with a higher sequence; sent when the holder's host certificate names its tools (README, \"Access on remote hosts\").",
+              "$ref": "../common.schema.json#/$defs/task_access_list"
+            }
+          },
+          "required": [
+            "state",
+            "level",
+            "lifetime"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "waiting"
+            },
+            "decider": {
+              "type": "string",
+              "enum": [
+                "person",
+                "administrator"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "decider"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "granted"
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "read",
+                "write",
+                "full"
+              ]
+            },
+            "lifetime": {
+              "type": "string",
+              "enum": [
+                "one_time",
+                "task",
+                "until",
+                "until_revoked"
+              ]
+            },
+            "expires_at": {
+              "$ref": "../common.schema.json#/$defs/timestamp"
+            },
+            "access_list": {
+              "description": "The task's new access list, with a higher sequence; sent when the holder's host certificate names its tools (README, \"Access on remote hosts\").",
+              "$ref": "../common.schema.json#/$defs/task_access_list"
+            }
+          },
+          "required": [
+            "state",
+            "level",
+            "lifetime"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "denied"
+            },
+            "note": {
+              "$ref": "../common.schema.json#/$defs/note_text"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "withdrawn"
+            },
+            "by": {
+              "type": "string",
+              "enum": [
+                "lead",
+                "task_ended",
+                "person_message"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "by"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "already_held"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "refused"
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "blocked",
+                "invalid_target",
+                "not_allowed",
+                "not_own_case"
+              ],
+              "description": "blocked, invalid_target and not_allowed refuse access asks; not_own_case refuses a change review whose case the store opened for another request."
+            },
+            "message": {
+              "$ref": "../common.schema.json#/$defs/note_text"
+            }
+          },
+          "required": [
+            "state",
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "The person decided a change review; the task acts on the choice (README, \"Change reviews\").",
+          "properties": {
+            "state": {
+              "const": "change_decided"
+            },
+            "choice": {
+              "type": "string",
+              "enum": [
+                "keep_current",
+                "use_change",
+                "stop_request"
+              ]
+            },
+            "note": {
+              "$ref": "../common.schema.json#/$defs/note_text"
+            },
+            "seen_version": {
+              "description": "The record's version that the brief showed. On use_change the task sends its change again as a new command with this seen_version; absent when the operation takes no version.",
+              "$ref": "../common.schema.json#/$defs/record_version"
+            }
+          },
+          "required": [
+            "state",
+            "choice"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Nobody decided the change review by its deadline; the change was not made.",
+          "properties": {
+            "state": {
+              "const": "change_not_decided"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": [
+    "request_id",
+    "task_id",
+    "status"
+  ],
+  "additionalProperties": false
+}

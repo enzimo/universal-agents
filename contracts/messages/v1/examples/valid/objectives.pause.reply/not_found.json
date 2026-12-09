@@ -1,0 +1,32 @@
+{
+  "protocol": "1.0",
+  "kind": "objectives.pause.reply",
+  "message_id": "0f5c04a4-5862-77e4-9e63-2dd10e4a0f12",
+  "idempotency_key": "objectives.pause.reply:mg4fomCTHM0mMSAWNEpgd6XWoV4eHFNK8NG-di1Vc3Q",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.c2a41103-1a61-757e-96db-e1bf4eadee55",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "not_found",
+    "message": "The record is missing or unavailable to this task."
+  },
+  "causation_id": "c2a41103-1a61-757e-96db-e1bf4eadee55",
+  "body_digest": "Vz5UXJDMhmJC_Td-LvIlWsFnFbXaqD3HJ1YHlHtzwcs",
+  "signature": "gowh0JX9jHBA5Bsc2JwSjzwrFzdz0ayei81xOlezxEXuyJv-FbDaIeCPF5UTiy8PXKzMXLIysCacy0l70AgKCw"
+}

@@ -14,7 +14,7 @@ paths = [
     "secure_tool_broker",
     "storage",
     "team_transfer",
-    "transfer_codec",
+    "team_services",
     "assistant_cli.py",
     "config_backup_retention.py",
     "config_loader.py",

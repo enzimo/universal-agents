@@ -32,6 +32,22 @@ Rules, all checked inside one write transaction:
   another, latest first); after a delete or expiry, the fact is still gone,
   its number is free and nothing happened to it since. Otherwise undo is
   refused, so it never restores an older copy over a later change.
+- **Separate requests are checked too.** Every create, replace, delete and
+  undo names its writer (``MemoryWriter``) and is checked and recorded in the
+  change ledger in the same transaction (``storage.change_ledger``, fields in
+  ``storage.pinned_memory_changes``). A person's request is refused once for
+  another writer's change it has not seen, with a brief; after that it may
+  change only the fields that change did not set. A refused change rolls back,
+  then what the request was shown is saved in a transaction of its own. The
+  version check runs first: a change based on an older read is
+  ``changed_since_read`` whoever made the newer change.
+- **Fact summaries are derived data bound to exact text.** Writing a summary
+  takes the store's write lock and checks ``expected_record_digest`` inside the
+  same transaction, but never changes ``updated_at_utc``, ``record_digest``,
+  ``pinned_memory_fact_events``, undo eligibility, or ``change_ledger``.
+  Summaries are cleared whenever a replace or undo changes ``fact_text`` (or
+  deletes the fact), and preserved when a tag, metadata, or validity-only edit
+  or undo leaves ``fact_text`` unchanged.
 """
 
 from __future__ import annotations
@@ -40,6 +56,7 @@ from storage.read_only import repositories_are_read_only
 
 from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
+import hashlib
 import hmac
 import json
 import logging
@@ -47,15 +64,32 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterator, Mapping, Optional, Protocol
+from typing import Any, Collection, Iterator, Mapping, Optional, Protocol
 
 from id_generation import new_id
-from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from .change_ledger import ChangeRefused, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
 from .config import StorageSettings
+from .operation_outcomes import (
+    CommandOutcome,
+    StoredOutcome,
+    ensure_outcome_table,
+    purge_expired,
+    save_refusal,
+    stored_outcome,
+)
+from .coordination_repository import on_record_removed, parse_utc
+from .pinned_memory_changes import (
+    MemoryWriter,
+    fact_coordination_key,
+    pinned_memory_record_digest_values,
+    planned_creation,
+    planned_removal,
+    planned_update,
+)
 from .postgres_connection import (
     PINNED_MEMORY_WRITE_LOCK_KEY,
     DatabaseRow,
@@ -65,7 +99,9 @@ from .postgres_connection import (
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 
 COREMEM_BANK = "coremem"
 USERMEM_BANK = "usermem"
@@ -78,6 +114,25 @@ class PinnedMemoryConflictError(ValueError):
     Agent tools report it with the shared reason ``changed_since_read``
     (``custom_messages.enums.ChangeRefusal``); the gateway reports it as a
     conflict. A ``ValueError`` like the repository's other refusals.
+    """
+
+
+class PinnedMemoryNotFoundError(ValueError):
+    """The fact or event a change names does not exist (in this bank and scope); nothing was changed.
+
+    A ``ValueError`` like the repository's other refusals; the team services answer
+    it as ``not_found`` rather than ``invalid_request``.
+    """
+
+
+class PinnedMemoryInputError(ValueError):
+    """The command itself is wrong (a missing field, bad tags, a time that cannot be read,
+    an event that cannot be undone); nothing was changed.
+
+    A ``ValueError`` like the repository's other refusals. The team services answer it as
+    ``invalid_request`` and store that answer; any other ``ValueError`` from the store is a
+    fault in stored data or in the code, answered ``runtime_error`` and logged
+    (``team_services.memory``).
     """
 
 
@@ -102,8 +157,30 @@ _FACT_CONTENT_COLUMNS = (
     "metadata_json",
     "source_key",
 )
+# Derived fact-summary columns added to pinned_memory_facts_active.
+# Stored beside the full fact text; cleared when fact_text changes or on undo.
+_SUMMARY_COLUMNS_DDL: tuple[tuple[str, str], ...] = (
+    ("summary_text", "TEXT"),
+    ("summary_source_sha256", "TEXT"),
+    ("summary_attempt_sha256", "TEXT"),
+    ("summary_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("summary_attempt_job_id", "TEXT"),
+    ("summary_declined_sha256", "TEXT"),
+)
+_SUMMARY_COLUMN_NAMES: frozenset[str] = frozenset(name for name, _ in _SUMMARY_COLUMNS_DDL)
+
+
+def _strip_summary_columns(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Omit derived summary and tracking columns from event archive snapshots."""
+    return {key: value for key, value in snapshot.items() if key not in _SUMMARY_COLUMN_NAMES}
 # Who removes expired facts, in their expiry events.
 _PRUNER_ACTOR = {"kind": "system", "id": "pinned_memory_pruner", "display_name": "Pinned Memory Pruner"}
+
+
+def fact_text_sha256(fact_text: str) -> str:
+    """Exact UTF-8 SHA-256 hex digest of a fact's stored text."""
+    return hashlib.sha256(str(fact_text).encode("utf-8")).hexdigest()
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -138,6 +215,12 @@ class PinnedMemoryFactRow:
     created_at_utc: str
     updated_at_utc: str
     source_key: Optional[str] = None
+    summary_text: Optional[str] = None
+    summary_source_sha256: Optional[str] = None
+    summary_attempt_sha256: Optional[str] = None
+    summary_attempt_count: int = 0
+    summary_attempt_job_id: Optional[str] = None
+    summary_declined_sha256: Optional[str] = None
 
     @property
     def tags(self) -> list[str]:
@@ -146,6 +229,19 @@ class PinnedMemoryFactRow:
     @property
     def metadata(self) -> dict[str, Any]:
         return dict(json.loads(self.metadata_json or "{}"))
+
+    def has_current_summary(self) -> bool:
+        """Whether ``summary_text`` summarizes this fact's exact current ``fact_text``."""
+        if not self.summary_text or not self.summary_text.strip():
+            return False
+        if not self.summary_source_sha256:
+            return False
+        return hmac.compare_digest(self.summary_source_sha256, fact_text_sha256(self.fact_text))
+
+    @property
+    def current_summary_text(self) -> Optional[str]:
+        """The stored summary when it matches the current ``fact_text``, else ``None``."""
+        return self.summary_text if self.has_current_summary() else None
 
 
 @dataclass(frozen=True)
@@ -196,21 +292,6 @@ def pinned_memory_record_digest(row: PinnedMemoryFactRow) -> str:
     return pinned_memory_record_digest_values(asdict(row))
 
 
-def pinned_memory_record_digest_values(row: Mapping[str, Any]) -> str:
-    """``pinned_memory_record_digest`` for a stored row or event snapshot given as a mapping."""
-
-    return contract_sha256(
-        {
-            "bank": row.get("bank"),
-            "team_id": row.get("team_id"),
-            "canonical_user_id": row.get("canonical_user_id"),
-            "memory_id": row.get("memory_id"),
-            "fact_uuid": row.get("fact_uuid"),
-            "updated_at_utc": row.get("updated_at_utc"),
-        }
-    )
-
-
 class PinnedMemoryRepository(Protocol):
     def list_coremem(self, *, team_id: str, now_utc: Optional[str] = None, sort: str = "memory_id") -> list[PinnedMemoryFactRow]: ...
 
@@ -230,6 +311,62 @@ class PinnedMemoryRepository(Protocol):
 
     def delete_usermem(self, *, canonical_user_id: str, memory_id: int, **kwargs: Any) -> Optional[PinnedMemoryWriteResult]: ...
 
+    def summarize_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        summary_text: str,
+        expected_record_digest: str,
+        max_summary_chars: int,
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
+    def summarize_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        summary_text: str,
+        expected_record_digest: str,
+        max_summary_chars: int,
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
+    def record_summary_attempts(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+    ) -> int: ...
+
+    def mark_summary_declined(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+    ) -> list[int]: ...
+
+    def record_summary_attempt_failure(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+        max_attempts: int,
+        count_as_failure: bool = True,
+    ) -> tuple[list[int], list[int]]: ...
+
     def prune_expired(self, *, now_utc: Optional[str] = None) -> int: ...
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]: ...
@@ -248,9 +385,17 @@ class PinnedMemoryRepository(Protocol):
         self,
         event_id: str,
         *,
+        writer: MemoryWriter,
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]: ...
+
+    def save_command_refusal(self, command_outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]: ...
+
+    def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]: ...
+
+    def purge_command_outcomes(self, now: datetime) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -263,6 +408,7 @@ class _Undo:
     now: str
     source: dict[str, Any]
     actor: dict[str, Any]
+    writer: MemoryWriter
 
 
 class _RelationalPinnedMemoryRepository:
@@ -281,11 +427,83 @@ class _RelationalPinnedMemoryRepository:
             yield conn
             conn.commit()
 
+    @contextmanager
+    def _checked_write(self, command_outcome: Optional[CommandOutcome] = None) -> Iterator[Any]:
+        """A write whose change is checked in the change ledger (module docstring).
+
+        A refused change raises ``ChangeRefused`` inside the transaction, which
+        then rolls back; what the request was shown is saved afterwards, and
+        the refusal goes on to the caller. With ``command_outcome`` (a person's
+        command from the team services), a command already answered raises
+        ``OutcomeAlreadyStored`` under the lock before anything changes
+        (``storage.operation_outcomes``).
+        """
+
+        try:
+            with self._write() as conn:
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
+                yield conn
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
+
+    def save_command_refusal(self, command_outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
+        """Store a refused command's reply in a transaction of its own (``storage.operation_outcomes``).
+
+        Returns what is stored under the command's key now (``save_refusal``); a failed write raises.
+        """
+
+        with self._write() as conn:
+            return save_refusal(conn, self._dialect, command_outcome, reply)
+
+    def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
+        """The reply already stored for this command's retry key, read without the write lock."""
+
+        with self._connect() as conn:
+            return stored_outcome(conn, self._dialect, command_outcome.team_id, command_outcome.retry_key)
+
+    def purge_command_outcomes(self, now: datetime) -> int:
+        """Delete stored replies past their retention (``storage.operation_outcomes``); how many were deleted."""
+
+        with self._write() as conn:
+            return purge_expired(conn, self._dialect, now)
+
+    def _save_review(self, refused: ChangeRefused) -> None:
+        if refused.review is None or repositories_are_read_only():
+            return
+        try:
+            with self._write() as conn:
+                save_review(conn, self._dialect, refused.review)
+        except Exception:
+            # The refusal still stands; without the saved review the request is shown the same change again.
+            self._logger.exception(
+                "Could not save what a refused request was shown. event=pinned_memory_ledger_review_failed "
+                "request_id=%s case_id=%s",
+                refused.review.request_id,
+                refused.review.case_id,
+            )
+
+    def _check_ledger(self, conn: Any, writer: MemoryWriter, planned: PlannedChange, *, now: str) -> None:
+        check_change(
+            conn, self._dialect, team_id=writer.team_id, writer=writer.writer, change=planned,
+            now=datetime.fromisoformat(now),
+        )
+
+    def _record_ledger(
+        self, conn: Any, writer: MemoryWriter, planned: PlannedChange, *, version: str, now: str
+    ) -> None:
+        record_change(
+            conn, self._dialect, team_id=writer.team_id, writer=writer.writer, change=planned, version=version,
+            now=datetime.fromisoformat(now),
+        )
+
     def _init_schema(self) -> None:
         if repositories_are_read_only():
             return
         ensure_storage_parent_dir(self._db_path)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pinned_memory_facts_active (
@@ -312,11 +530,19 @@ class _RelationalPinnedMemoryRepository:
                     created_at_utc TEXT NOT NULL,
                     updated_at_utc TEXT NOT NULL,
                     source_key TEXT,
+                    summary_text TEXT,
+                    summary_source_sha256 TEXT,
+                    summary_attempt_sha256 TEXT,
+                    summary_attempt_count INTEGER NOT NULL DEFAULT 0,
+                    summary_attempt_job_id TEXT,
+                    summary_declined_sha256 TEXT,
                     PRIMARY KEY (bank, team_id, canonical_user_id, memory_id)
                 )
                 """
             )
-            self._ensure_column(conn, "pinned_memory_facts_active", "source_key", "TEXT")
+            ensure_column(conn, "pinned_memory_facts_active", "source_key", "TEXT", logger=self._logger)
+            for column_name, column_type in _SUMMARY_COLUMNS_DDL:
+                ensure_column(conn, "pinned_memory_facts_active", column_name, column_type, logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_pinned_memory_active_scope
@@ -361,6 +587,10 @@ class _RelationalPinnedMemoryRepository:
                 ON pinned_memory_fact_events(bank, team_id, canonical_user_id, created_at_utc DESC)
                 """
             )
+            # Fact changes are checked and recorded in the change ledger, in the same transaction.
+            ensure_ledger_tables(conn, self._dialect)
+            # People's commands from the team services store their replies in the same transaction too.
+            ensure_outcome_table(conn)
             conn.commit()
 
 
@@ -411,6 +641,204 @@ class _RelationalPinnedMemoryRepository:
     def delete_usermem(self, *, canonical_user_id: str, memory_id: int, **kwargs: Any) -> Optional[PinnedMemoryWriteResult]:
         return self._delete(bank=USERMEM_BANK, team_id="", canonical_user_id=canonical_user_id, memory_id=memory_id, **kwargs)
 
+    def summarize_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        summary_text: str,
+        expected_record_digest: str,
+        max_summary_chars: int,
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._summarize(
+            bank=COREMEM_BANK,
+            team_id=team_id,
+            canonical_user_id="",
+            memory_id=memory_id,
+            summary_text=summary_text,
+            expected_record_digest=expected_record_digest,
+            max_summary_chars=max_summary_chars,
+            allowed_fact_text_hashes=allowed_fact_text_hashes,
+            audit_context=audit_context,
+        )
+
+    def summarize_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        summary_text: str,
+        expected_record_digest: str,
+        max_summary_chars: int,
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._summarize(
+            bank=USERMEM_BANK,
+            team_id="",
+            canonical_user_id=canonical_user_id,
+            memory_id=memory_id,
+            summary_text=summary_text,
+            expected_record_digest=expected_record_digest,
+            max_summary_chars=max_summary_chars,
+            allowed_fact_text_hashes=allowed_fact_text_hashes,
+            audit_context=audit_context,
+        )
+
+    def record_summary_attempts(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+    ) -> int:
+        """Bind each active unchanged fact to a queued summary job without counting it as a failed attempt.
+
+        ``summary_attempt_count`` tracks ended unsuccessful attempts only
+        (incremented by ``record_summary_attempt_failure``), so queued work
+        never exhausts the retry cap on its own.
+        """
+        if not expected_hashes:
+            return 0
+        b = self._dialect.bind
+        updated = 0
+        with self._write() as conn:
+            for memory_id, expected_hash in expected_hashes.items():
+                row = self._get_row(
+                    conn,
+                    bank=bank,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    memory_id=int(memory_id),
+                )
+                if row is None or not hmac.compare_digest(fact_text_sha256(str(row["fact_text"])), expected_hash):
+                    continue
+                prior_hash = row["summary_attempt_sha256"]
+                prior_count = int(row["summary_attempt_count"] or 0)
+                kept_count = prior_count if prior_hash and hmac.compare_digest(str(prior_hash), expected_hash) else 0
+                conn.execute(
+                    f"""
+                    UPDATE pinned_memory_facts_active
+                    SET summary_attempt_sha256 = {b},
+                        summary_attempt_count = {b},
+                        summary_attempt_job_id = {b}
+                    WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                    """,
+                    (expected_hash, kept_count, review_job_id, bank, team_id, canonical_user_id, int(memory_id)),
+                )
+                updated += 1
+        return updated
+
+    def mark_summary_declined(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+    ) -> list[int]:
+        """Mark unchanged, unsummarized facts bound to ``review_job_id`` as declined; return their ids.
+
+        Checking ``summary_attempt_job_id == review_job_id`` ensures a job that
+        already summarized a fact (or was superseded by a newer job) cannot mark
+        that fact declined if its summary was cleared before resolution.
+        """
+        if not expected_hashes or not review_job_id:
+            return []
+        b = self._dialect.bind
+        declined_ids: list[int] = []
+        with self._write() as conn:
+            for memory_id, expected_hash in expected_hashes.items():
+                row = self._get_row(
+                    conn,
+                    bank=bank,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    memory_id=int(memory_id),
+                )
+                if row is None or not hmac.compare_digest(fact_text_sha256(str(row["fact_text"])), expected_hash):
+                    continue
+                if str(row["summary_attempt_job_id"] or "") != review_job_id:
+                    continue
+                if self._row_to_fact(row).has_current_summary():
+                    continue
+                conn.execute(
+                    f"""
+                    UPDATE pinned_memory_facts_active
+                    SET summary_declined_sha256 = {b},
+                        summary_attempt_job_id = NULL
+                    WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                    """,
+                    (expected_hash, bank, team_id, canonical_user_id, int(memory_id)),
+                )
+                declined_ids.append(int(memory_id))
+        return declined_ids
+
+    def record_summary_attempt_failure(
+        self,
+        *,
+        bank: str,
+        team_id: str = "",
+        canonical_user_id: str = "",
+        expected_hashes: Mapping[int, str],
+        review_job_id: str,
+        max_attempts: int,
+        count_as_failure: bool = True,
+    ) -> tuple[list[int], list[int]]:
+        """Record an ended unsuccessful summary job once per fact, returning ``(recorded_ids, capped_ids)``.
+
+        Checking ``summary_attempt_job_id == review_job_id`` under the write lock
+        ensures each ended job is counted at most once even under concurrent
+        callers, and clears ``summary_attempt_job_id`` so eligible facts can be
+        re-queued (or capped facts emit one cap-reached warning).
+        """
+        if not expected_hashes or not review_job_id:
+            return [], []
+        b = self._dialect.bind
+        recorded_ids: list[int] = []
+        capped_ids: list[int] = []
+        cap = max(1, int(max_attempts))
+        with self._write() as conn:
+            for memory_id, expected_hash in expected_hashes.items():
+                row = self._get_row(
+                    conn,
+                    bank=bank,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                    memory_id=int(memory_id),
+                )
+                if row is None or not hmac.compare_digest(fact_text_sha256(str(row["fact_text"])), expected_hash):
+                    continue
+                if self._row_to_fact(row).has_current_summary():
+                    continue
+                attempt_hash = row["summary_attempt_sha256"]
+                if (
+                    not attempt_hash
+                    or not hmac.compare_digest(str(attempt_hash), expected_hash)
+                    or str(row["summary_attempt_job_id"] or "") != review_job_id
+                ):
+                    continue
+                prior_count = int(row["summary_attempt_count"] or 0)
+                next_count = prior_count + 1 if count_as_failure else prior_count
+                conn.execute(
+                    f"""
+                    UPDATE pinned_memory_facts_active
+                    SET summary_attempt_count = {b},
+                        summary_attempt_job_id = NULL
+                    WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                    """,
+                    (next_count, bank, team_id, canonical_user_id, int(memory_id)),
+                )
+                recorded_ids.append(int(memory_id))
+                if count_as_failure and next_count >= cap:
+                    capped_ids.append(int(memory_id))
+        return recorded_ids, capped_ids
+
     def prune_expired(self, *, now_utc: Optional[str] = None) -> int:
         """Remove every fact that expired by ``now_utc``, recording an expiry event for each.
 
@@ -425,7 +853,7 @@ class _RelationalPinnedMemoryRepository:
                 return 0
         with self._write() as conn:
             rows = self._expired_rows(conn, now_utc=now)
-            changed_at = utc_now_iso()
+            changed_at = now_utc or utc_now_iso()
             for row in rows:
                 self._expire(conn, row, changed_at=changed_at)
         return len(rows)
@@ -464,9 +892,16 @@ class _RelationalPinnedMemoryRepository:
             actor=dict(_PRUNER_ACTOR),
             created_at=changed_at,
         )
-        self._delete_active(conn, snapshot)
+        self._delete_active(conn, snapshot, changed_at=changed_at)
 
-    def _delete_active(self, conn: Any, row: Mapping[str, Any]) -> None:
+    def _delete_active(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        *,
+        changed_at: str,
+        team_id: str = "",
+    ) -> None:
         b = self._dialect.bind
         conn.execute(
             f"""
@@ -474,6 +909,15 @@ class _RelationalPinnedMemoryRepository:
             WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
+        )
+        res_key, person_scope = fact_coordination_key(row)
+        on_record_removed(
+            conn,
+            self._dialect,
+            team_id=str(row["team_id"] or team_id or ""),
+            resource_key=res_key,
+            person_scope=person_scope,
+            now=parse_utc(changed_at),
         )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:
@@ -521,21 +965,25 @@ class _RelationalPinnedMemoryRepository:
         self,
         event_id: str,
         *,
+        writer: MemoryWriter,
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         """Reverse one event, only while the fact is still as that event left it (module docstring).
 
         Raises ``PinnedMemoryConflictError`` when the fact changed after the
-        event, and ``ValueError`` for an unknown event or an undo event.
+        event, ``ChangeRefused`` when the change ledger refuses the writer's
+        change, ``PinnedMemoryNotFoundError`` for an unknown event and
+        ``ValueError`` for an undo event.
         """
 
-        with self._write() as conn:
+        with self._checked_write(command_outcome) as conn:
             event = self._event(conn, event_id)
             if event is None:
-                raise ValueError(f"Memory event {event_id!r} was not found.")
+                raise PinnedMemoryNotFoundError(f"Memory event {event_id!r} was not found.")
             if event.event_type == "undo":
-                raise ValueError("Cannot undo an undo event.")
+                raise PinnedMemoryInputError("Cannot undo an undo event.")
             handler = _UNDO_HANDLERS.get(event.event_type)
             if handler is None:
                 raise ValueError(f"Unsupported memory event type for undo: {event.event_type}")
@@ -556,18 +1004,23 @@ class _RelationalPinnedMemoryRepository:
                 now=now,
                 source=source or {},
                 actor=actor or {},
+                writer=writer,
             )
-            outcome = handler(self, undo)
-        return {
-            "undone_event_id": event_id,
-            "event_type": event.event_type,
-            "bank": event.bank,
-            "memory_id": event.memory_id,
-            **outcome,
-        }
+            result = {
+                "undone_event_id": event_id,
+                "event_type": event.event_type,
+                "bank": event.bank,
+                "memory_id": event.memory_id,
+                **handler(self, undo),
+            }
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, result)
+        return result
 
     def _undo_create(self, undo: "_Undo") -> dict[str, Any]:
         snapshot = dict(self._require_event_result_current(undo))
+        planned = planned_removal(snapshot)
+        self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         undo_event_id = self._insert_event(
             undo.conn,
             event_type="undo",
@@ -578,21 +1031,35 @@ class _RelationalPinnedMemoryRepository:
             actor=undo.actor,
             created_at=undo.now,
         )
-        self._delete_active(undo.conn, snapshot)
+        self._delete_active(undo.conn, snapshot, changed_at=undo.now, team_id=undo.writer.team_id)
+        self._record_ledger(undo.conn, undo.writer, planned, version="", now=undo.now)
         return {"event_id": undo_event_id, "deleted": True}
 
     def _undo_replace(self, undo: "_Undo") -> dict[str, Any]:
         current = self._require_event_result_current(undo)
         restored = dict(json.loads(undo.event.before_json or "{}"))
         restored["updated_at_utc"] = undo.now
-        self._update_active(undo.conn, restored)
-        return self._record_undo(undo, operation="undo_replace", before=dict(current))
+        planned = planned_update(dict(current), restored)
+        self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
+        text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
+        self._update_active(undo.conn, restored, clear_summary=text_changed)
+        outcome = self._record_undo(undo, operation="undo_replace", before=dict(current))
+        self._record_ledger(
+            undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now
+        )
+        return outcome
 
     def _undo_removal(self, undo: "_Undo") -> dict[str, Any]:
         restored = self._require_removal_current(undo)
         restored["updated_at_utc"] = undo.now
+        planned = planned_creation(restored)
+        self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         self._insert_active(undo.conn, restored)
-        return self._record_undo(undo, operation="undo_removal", before={})
+        outcome = self._record_undo(undo, operation="undo_removal", before={})
+        self._record_ledger(
+            undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now
+        )
+        return outcome
 
     def _record_undo(self, undo: "_Undo", *, operation: str, before: dict[str, Any]) -> dict[str, Any]:
         event = undo.event
@@ -655,7 +1122,7 @@ class _RelationalPinnedMemoryRepository:
             raise self._stale_undo(event, f"{label} was restored and changed after it. Undo its latest change instead.")
         before = dict(json.loads(event.before_json or "{}"))
         if not before:
-            raise ValueError("Cannot undo removal because the event has no prior fact snapshot.")
+            raise PinnedMemoryInputError("Cannot undo removal because the event has no prior fact snapshot.")
         return before
 
     def _has_later_event(self, conn: Any, event: PinnedMemoryEventRow) -> bool:
@@ -784,16 +1251,18 @@ class _RelationalPinnedMemoryRepository:
         source_key: Optional[str] = None,
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
+        writer: MemoryWriter,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> PinnedMemoryWriteResult:
         fact = str(fact_text or "").strip()
         if not fact:
-            raise ValueError("fact_text must be non-empty.")
+            raise PinnedMemoryInputError("fact_text must be non-empty.")
         normalized_source_key = str(source_key or "").strip() or None
         if normalized_source_key is not None and len(normalized_source_key) > 240:
-            raise ValueError("source_key must contain at most 240 characters.")
+            raise PinnedMemoryInputError("source_key must contain at most 240 characters.")
         # The free number is read under the write lock, so a create at the
         # same moment waits and then sees this one's number as taken.
-        with self._write() as conn:
+        with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
             self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
             if normalized_source_key is not None:
@@ -806,7 +1275,10 @@ class _RelationalPinnedMemoryRepository:
                     (bank, team_id, canonical_user_id, normalized_source_key),
                 ).fetchone()
                 if existing is not None:
-                    return PinnedMemoryWriteResult(self._row_to_fact(existing), event_id=None)
+                    found = PinnedMemoryWriteResult(self._row_to_fact(existing), event_id=None)
+                    if command_outcome is not None:
+                        command_outcome.save(conn, self._dialect, found)
+                    return found
             rows = conn.execute(
                 f"""
                 SELECT memory_id
@@ -848,6 +1320,8 @@ class _RelationalPinnedMemoryRepository:
                 "updated_at_utc": now,
                 "source_key": normalized_source_key,
             }
+            planned = planned_creation(row_payload)
+            self._check_ledger(conn, writer, planned, now=now)
             self._insert_active(conn, row_payload)
             event_id = self._insert_event(
                 conn,
@@ -859,7 +1333,11 @@ class _RelationalPinnedMemoryRepository:
                 actor=actor_payload,
                 created_at=now,
             )
-        return PinnedMemoryWriteResult(PinnedMemoryFactRow(**row_payload), event_id)
+            self._record_ledger(conn, writer, planned, version=pinned_memory_record_digest_values(row_payload), now=now)
+            created = PinnedMemoryWriteResult(PinnedMemoryFactRow(**row_payload), event_id)
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, created)
+        return created
 
     def _replace(
         self,
@@ -877,10 +1355,12 @@ class _RelationalPinnedMemoryRepository:
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
+        writer: MemoryWriter,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> Optional[PinnedMemoryWriteResult]:
         """Change fact ``memory_id``; with ``expected_record_digest``, only while it is that version."""
 
-        with self._write() as conn:
+        with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
             self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
             row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
@@ -890,13 +1370,35 @@ class _RelationalPinnedMemoryRepository:
             before = dict(row)
             next_fact = str(fact_text if fact_text is not None else row["fact_text"]).strip()
             if not next_fact:
-                raise ValueError("fact_text must be non-empty.")
+                raise PinnedMemoryInputError("fact_text must be non-empty.")
             next_tags = _json_dumps(tags if tags is not None else json.loads(row["tags_json"] or "[]"), default=[])
             next_metadata = _json_dumps(metadata if metadata is not None else json.loads(row["metadata_json"] or "{}"), default={})
             next_invalid_after_utc = (
                 None
                 if clear_invalid_after_utc
                 else invalid_after_utc if invalid_after_utc is not None else row["invalid_after_utc"]
+            )
+            planned = planned_update(
+                before,
+                {
+                    "fact_text": next_fact,
+                    "valid_from_utc": valid_from_utc or row["valid_from_utc"],
+                    "invalid_after_utc": next_invalid_after_utc,
+                    "tags_json": next_tags,
+                    "metadata_json": next_metadata,
+                },
+            )
+            self._check_ledger(conn, writer, planned, now=now)
+            clear_summary_sql = (
+                ",\n"
+                "                    summary_text = NULL,\n"
+                "                    summary_source_sha256 = NULL,\n"
+                "                    summary_attempt_sha256 = NULL,\n"
+                "                    summary_attempt_count = 0,\n"
+                "                    summary_attempt_job_id = NULL,\n"
+                "                    summary_declined_sha256 = NULL"
+                if next_fact != row["fact_text"]
+                else ""
             )
             conn.execute(
                 f"""
@@ -906,7 +1408,7 @@ class _RelationalPinnedMemoryRepository:
                     invalid_after_utc = {self._dialect.bind},
                     tags_json = {self._dialect.bind},
                     metadata_json = {self._dialect.bind},
-                    updated_at_utc = {self._dialect.bind}
+                    updated_at_utc = {self._dialect.bind}{clear_summary_sql}
                 WHERE bank = {self._dialect.bind} AND team_id = {self._dialect.bind} AND canonical_user_id = {self._dialect.bind} AND memory_id = {self._dialect.bind}
                 """,
                 (
@@ -941,7 +1443,13 @@ class _RelationalPinnedMemoryRepository:
                 actor=actor or {},
                 created_at=now,
             )
-        return PinnedMemoryWriteResult(self._row_to_fact(after_row), event_id)
+            self._record_ledger(
+                conn, writer, planned, version=pinned_memory_record_digest_values(dict(after_row)), now=now
+            )
+            replaced = PinnedMemoryWriteResult(self._row_to_fact(after_row), event_id)
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, replaced)
+        return replaced
 
     def _delete(
         self,
@@ -953,10 +1461,12 @@ class _RelationalPinnedMemoryRepository:
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
+        writer: MemoryWriter,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> Optional[PinnedMemoryWriteResult]:
         """Delete fact ``memory_id``; with ``expected_record_digest``, only while it is that version."""
 
-        with self._write() as conn:
+        with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
             self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
             row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
@@ -964,7 +1474,9 @@ class _RelationalPinnedMemoryRepository:
                 return None
             self._require_version(row, expected_record_digest, operation="delete")
             snapshot = dict(row)
-            self._delete_active(conn, snapshot)
+            planned = planned_removal(snapshot)
+            self._check_ledger(conn, writer, planned, now=now)
+            self._delete_active(conn, snapshot, changed_at=now, team_id=writer.team_id)
             event_id = self._insert_event(
                 conn,
                 event_type="delete",
@@ -975,7 +1487,171 @@ class _RelationalPinnedMemoryRepository:
                 actor=actor or {},
                 created_at=now,
             )
-        return PinnedMemoryWriteResult(self._row_to_fact(row), event_id)
+            self._record_ledger(conn, writer, planned, version="", now=now)
+            deleted = PinnedMemoryWriteResult(self._row_to_fact(row), event_id)
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, deleted)
+        return deleted
+
+    def _refuse_summary(
+        self,
+        *,
+        reason: str,
+        message: str,
+        bank: str,
+        memory_id: int,
+        summary_length: int,
+        audit: Mapping[str, Any],
+        team_id: str = "",
+        canonical_user_id: str = "",
+    ) -> PinnedMemoryInputError:
+        self._logger.info(
+            "Refused fact summary write. event=pinned_memory_summary_refused reason=%s "
+            "team_id=%s canonical_user_id=%s agent_id=%s verified_person_id=%s task_id=%s "
+            "review_job_id=%s bank=%s memory_id=%s summary_length=%s",
+            reason,
+            team_id or audit.get("team_id", ""),
+            canonical_user_id or audit.get("verified_person_id", ""),
+            audit.get("agent_id", ""),
+            audit.get("verified_person_id", ""),
+            audit.get("task_id", ""),
+            audit.get("review_job_id", ""),
+            bank,
+            memory_id,
+            summary_length,
+        )
+        return PinnedMemoryInputError(message)
+
+    def _summarize(
+        self,
+        *,
+        bank: str,
+        team_id: str,
+        canonical_user_id: str,
+        memory_id: int,
+        summary_text: str,
+        expected_record_digest: str,
+        max_summary_chars: int,
+        allowed_fact_text_hashes: Optional[Collection[str]] = None,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        """Store a summary bound to the fact version read, without altering fact content, digest, undo, or ledger."""
+        audit = dict(audit_context or {})
+        cleaned = " ".join(str(summary_text or "").split())
+        expected = str(expected_record_digest or "").strip()
+        if not expected:
+            raise self._refuse_summary(
+                reason="missing_record_digest",
+                message=f"{bank} summarize requires record_digest.",
+                bank=bank,
+                memory_id=memory_id,
+                summary_length=len(cleaned),
+                audit=audit,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        if not cleaned:
+            raise self._refuse_summary(
+                reason="empty_summary",
+                message="summary_text must be non-empty.",
+                bank=bank,
+                memory_id=memory_id,
+                summary_length=0,
+                audit=audit,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        limit = int(max_summary_chars)
+        if len(cleaned) > limit:
+            raise self._refuse_summary(
+                reason="summary_too_long",
+                message=f"summary_text exceeds the configured maximum length of {limit} characters (got {len(cleaned)}).",
+                bank=bank,
+                memory_id=memory_id,
+                summary_length=len(cleaned),
+                audit=audit,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        b = self._dialect.bind
+        with self._write() as conn:
+            now = utc_now_iso()
+            self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
+            row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
+            if row is None:
+                return None
+            self._require_version(row, expected, operation="summarize")
+            fact_text = str(row["fact_text"])
+            text_hash = fact_text_sha256(fact_text)
+            if allowed_fact_text_hashes is not None and not any(
+                hmac.compare_digest(text_hash, str(candidate)) for candidate in allowed_fact_text_hashes
+            ):
+                raise self._refuse_summary(
+                    reason="fact_summary_job_text_mismatch",
+                    message=(
+                        f"{bank} #{memory_id} text does not match any active fact_summary review job "
+                        "for this task."
+                    ),
+                    bank=bank,
+                    memory_id=memory_id,
+                    summary_length=len(cleaned),
+                    audit=audit,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                )
+            if len(cleaned) >= len(fact_text):
+                raise self._refuse_summary(
+                    reason="summary_not_shorter",
+                    message=(
+                        f"summary_text ({len(cleaned)} chars) must be shorter than "
+                        f"the fact text ({len(fact_text)} chars)."
+                    ),
+                    bank=bank,
+                    memory_id=memory_id,
+                    summary_length=len(cleaned),
+                    audit=audit,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                )
+            conn.execute(
+                f"""
+                UPDATE pinned_memory_facts_active
+                SET summary_text = {b},
+                    summary_source_sha256 = {b},
+                    summary_declined_sha256 = NULL,
+                    summary_attempt_job_id = NULL
+                WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                """,
+                (cleaned, text_hash, bank, team_id, canonical_user_id, memory_id),
+            )
+            after_row = self._require_row_after_mutation(
+                self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id),
+                operation="summarize",
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                memory_id=memory_id,
+            )
+        result_fact = self._row_to_fact(after_row)
+        self._logger.info(
+            "Saved fact summary. event=pinned_memory_summary_saved team_id=%s "
+            "canonical_user_id=%s verified_person_id=%s agent_id=%s task_id=%s "
+            "review_job_id=%s bank=%s memory_id=%s fact_uuid=%s record_digest=%s "
+            "fact_text_sha256=%s summary_length=%s",
+            team_id or audit.get("team_id", ""),
+            canonical_user_id or audit.get("verified_person_id", ""),
+            audit.get("verified_person_id", ""),
+            audit.get("agent_id", ""),
+            audit.get("task_id", ""),
+            audit.get("review_job_id", ""),
+            bank,
+            memory_id,
+            result_fact.fact_uuid,
+            pinned_memory_record_digest(result_fact),
+            text_hash,
+            len(cleaned),
+        )
+        return result_fact
 
     def _prune_scope(self, conn: Any, *, bank: str, team_id: str, canonical_user_id: str, now_utc: str) -> None:
         """Expire one scope's expired facts inside a write that already holds the lock."""
@@ -1015,7 +1691,18 @@ class _RelationalPinnedMemoryRepository:
             tuple(row.get(key) for key in keys),
         )
 
-    def _update_active(self, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    def _update_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, clear_summary: bool = True) -> None:
+        summary_reset = (
+            """,
+                summary_text = NULL,
+                summary_source_sha256 = NULL,
+                summary_attempt_sha256 = NULL,
+                summary_attempt_count = 0,
+                summary_attempt_job_id = NULL,
+                summary_declined_sha256 = NULL"""
+            if clear_summary
+            else ""
+        )
         conn.execute(
             f"""
             UPDATE pinned_memory_facts_active
@@ -1037,7 +1724,7 @@ class _RelationalPinnedMemoryRepository:
                 created_by_display_name = {self._dialect.bind},
                 created_at_utc = {self._dialect.bind},
                 updated_at_utc = {self._dialect.bind},
-                source_key = {self._dialect.bind}
+                source_key = {self._dialect.bind}{summary_reset}
             WHERE bank = {self._dialect.bind} AND team_id = {self._dialect.bind} AND canonical_user_id = {self._dialect.bind} AND memory_id = {self._dialect.bind}
             """,
             (
@@ -1097,8 +1784,8 @@ class _RelationalPinnedMemoryRepository:
                 row.get("canonical_user_id", ""),
                 row.get("memory_id", 0),
                 row.get("fact_uuid"),
-                _json_dumps(before, default={}),
-                _json_dumps(after, default={}),
+                _json_dumps(_strip_summary_columns(before), default={}),
+                _json_dumps(_strip_summary_columns(after), default={}),
                 source.get("conversation_id"),
                 source.get("task_id"),
                 source.get("gateway_session_key"),
@@ -1153,7 +1840,10 @@ class _RelationalPinnedMemoryRepository:
 
     @staticmethod
     def _row_to_fact(row: PinnedMemoryDatabaseRow) -> PinnedMemoryFactRow:
-        return PinnedMemoryFactRow(**dict(row))
+        data = dict(row)
+        if "summary_attempt_count" in data:
+            data["summary_attempt_count"] = int(data["summary_attempt_count"] or 0)
+        return PinnedMemoryFactRow(**data)
 
 
 # How each kind of event is undone (``undo_memory_event``).
@@ -1180,10 +1870,6 @@ class SqlitePinnedMemoryRepository(_RelationalPinnedMemoryRepository):
         return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
 
 
-    def _ensure_column(self, conn: Any, table_name: str, column_name: str, column_type: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, column_type, logger=self._logger)
-
-
 class PostgresPinnedMemoryRepository(_RelationalPinnedMemoryRepository):
     _dialect = POSTGRES
 
@@ -1197,11 +1883,6 @@ class PostgresPinnedMemoryRepository(_RelationalPinnedMemoryRepository):
     def _connect(self) -> PostgresConnection:
         # ``begin_write`` takes this store's advisory lock; reads take none.
         return connect_postgres(self._dsn, write_lock_key=PINNED_MEMORY_WRITE_LOCK_KEY)
-
-
-    def _ensure_column(self, conn: Any, table_name: str, column_name: str, column_type: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}')
-        return
 
 
 def create_pinned_memory_repository(

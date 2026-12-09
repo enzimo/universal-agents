@@ -41,6 +41,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from access_control.changes import ChangeApproval
 from custom_agents.access_runtime import acting_agent, runtime_access, verified_person_id
+from custom_agents.change_writers import agent_change_writer
+from storage.schedule_changes import ScheduleWriter
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
@@ -154,8 +156,10 @@ def change_schedule(
     if not person_id:
         return _no_person()
     flag = RESULT_FLAGS[request.action]
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    writer = ScheduleWriter(team_id=team_id, writer=agent_change_writer(agent)) if team_id else None
     try:
-        prepared = prepare_schedule_change(_store(agent), request, person_id=person_id)
+        prepared = prepare_schedule_change(_store(agent), request, person_id=person_id, change_writer=writer)
     except ScheduleNotFound:
         return {"schedule_id": request.schedule_id, flag: False, "error": SCHEDULE_NOT_FOUND}
     except NoScheduleChange:

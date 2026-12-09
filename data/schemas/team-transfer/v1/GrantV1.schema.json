@@ -119,6 +119,19 @@
   "additionalProperties": false,
   "description": "One grant, block, or credential-use permission.\n\nGrants are immutable except for status, use count and revocation fields:\na change means revoke and reissue. A grant is valid only while every grant\nup its parent chain is valid, so revoking a parent ends its children.",
   "properties": {
+    "action_digest": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Action Digest"
+    },
     "approval_id": {
       "anyOf": [
         {
@@ -136,6 +149,19 @@
       "format": "date-time",
       "title": "Created At Utc",
       "type": "string"
+    },
+    "custody_token": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Custody Token"
     },
     "delegate_to": {
       "default": [],

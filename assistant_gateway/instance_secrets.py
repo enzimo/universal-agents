@@ -21,7 +21,6 @@ import shlex
 from typing import Iterable, Mapping
 from urllib.parse import urlparse
 
-from access_control.identity import ENV_GATEWAY_SIGNING_KEY, ENV_SCHEDULER_SIGNING_KEY, ENV_VERIFY_KEYS
 from assistant_gateway.config import GatewayInstanceConfig
 from env_secrets import get_env_with_file_fallback, materialize_secret_file_envs
 from internal_credentials import (
@@ -32,35 +31,31 @@ from internal_credentials import (
     merge_env_file,
     parse_env_file,
 )
+from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
+from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 
 GENERATE_CREDENTIALS_MODULE = "scripts.generate_internal_credentials"
-# Where the docs explain supplying secrets from the environment, including
-# one-line commands for the two signing keys.
+# Where the docs explain supplying secrets from the environment.
 ENVIRONMENT_SECRETS_DOCS = "/docs/docker/#secrets-from-the-environment"
 
 # Model keys are not environment secrets: they are saved per endpoint with
 # /auth model (onboarding hands the tested key to the credential store), and
 # the Status page lists a configured endpoint that has none.
 
-# Generated names the environment does not have to hold: the supervisor derives
-# the verification keys from the signing keys; the local message broker makes
-# and stores its own user and password on first start when none are set
-# (docker.nats_service.ensure_local_nats_credentials); and only Google
-# Workspace sign-in needs the keyring password (the broker says so when it is
-# missing).
-_NOT_REQUIRED_INTERNAL_NAMES = frozenset(
-    {ENV_VERIFY_KEYS, "NATS_USER", "NATS_PASSWORD", "GOG_KEYRING_PASSWORD"}
-)
+# The environment variables that determine whether an instance points at a local
+# or external NATS server: NATS_SERVERS, then NATS_URL, ahead of the saved addresses.
+ENV_NATS_SERVERS = "NATS_SERVERS"
+ENV_NATS_URL = "NATS_URL"
+NATS_DECISION_ENV_NAMES = (ENV_NATS_SERVERS, ENV_NATS_URL)
+
+# Generated names the environment does not have to hold: only Google Workspace sign-in
+# needs the keyring password (the broker says so when it is missing).
+_NOT_REQUIRED_INTERNAL_NAMES = frozenset({"GOG_KEYRING_PASSWORD"})
 # Secrets a channel names but does not need to start: the Photon sidecar token
 # is made fresh at each start when unset.
 _OPTIONAL_CHANNEL_SECRETS = frozenset({"PHOTON_SIDECAR_TOKEN"})
 
 _INTERNAL_PURPOSES: dict[str, str] = {
-    ENV_GATEWAY_SIGNING_KEY: "The gateway signs whom each task works for with it.",
-    ENV_SCHEDULER_SIGNING_KEY: (
-        "The manager runtime uses it to sign scheduled runs, schedule permits, "
-        "and the team lead's guidance status replies under separate domains."
-    ),
     "ACTIVITY_COLLECTOR_USER_TOKEN": "Opens the activity collector's user pages.",
     "ACTIVITY_COLLECTOR_ADMIN_TOKEN": "Opens the activity collector's admin pages.",
     "ACTIVITY_COLLECTOR_INGEST_TOKEN": "Lets agents send activity events to the collector.",
@@ -82,13 +77,11 @@ class SecretRequirement:
         return {"name": self.name, "purpose": self.purpose, "how_to_create": self.how_to_create}
 
 
-def should_generate_internal_nats_credentials(config: GatewayInstanceConfig, env: Mapping[str, str]) -> bool:
-    """Local NATS needs a generated user and password; an external one brings its own."""
+def uses_local_nats_endpoint(config: GatewayInstanceConfig, env: Mapping[str, str]) -> bool:
+    """Whether ``config`` overlaid with ``NATS_DECISION_ENV_NAMES`` from ``env`` targets a local NATS server."""
 
-    if env.get("NATS_CREDENTIALS_FILE"):
-        return False
-    explicit_servers = _split_nats_servers(env.get("NATS_SERVERS"))
-    explicit_url = _split_nats_servers(env.get("NATS_URL"))
+    explicit_servers = _split_nats_servers(env.get(ENV_NATS_SERVERS))
+    explicit_url = _split_nats_servers(env.get(ENV_NATS_URL))
     if explicit_servers or explicit_url:
         endpoints = explicit_servers or explicit_url
     else:
@@ -113,7 +106,7 @@ def _is_local_nats_endpoint(endpoint: str) -> bool:
 def internal_credential_request(
     config: GatewayInstanceConfig,
     *,
-    env: Mapping[str, str],
+    env: Mapping[str, str] | None = None,
     existing_postgres_dsn: str | None = None,
     rotate: bool = False,
 ) -> InternalCredentialRequest:
@@ -123,11 +116,11 @@ def internal_credential_request(
     always included, because the launcher always starts the broker.
     """
 
+    del env  # NATS operator-mode keys live in trust/authority/, not team.env.
     return InternalCredentialRequest(
         instance_name=config.instance_name,
         storage_backend=config.state.storage.backend,
         existing_postgres_dsn=existing_postgres_dsn,
-        include_nats_credentials=should_generate_internal_nats_credentials(config, env),
         rotate=rotate,
     )
 
@@ -209,11 +202,6 @@ def generate_credentials_command(request: InternalCredentialRequest) -> str:
     parts = ["python3", "-m", GENERATE_CREDENTIALS_MODULE, "--instance-name", request.instance_name]
     if str(request.storage_backend or "").strip().lower() in {"postgres", "postgresql"}:
         parts += ["--storage-backend", "postgres"]
-    for flag, enabled in (
-        ("--include-nats-credentials", request.include_nats_credentials),
-    ):
-        if enabled:
-            parts.append(flag)
     parts.append("--print")
     return shlex.join(parts)
 
@@ -222,13 +210,11 @@ def _internal_requirements(config: GatewayInstanceConfig, env: Mapping[str, str]
     request = internal_credential_request(config, env=env)
     command = generate_credentials_command(request)
     how = f"Create it with `{command}` and store the printed value as a Docker secret."
-    signing_how = f"{how} The docs ({ENVIRONMENT_SECRETS_DOCS}) also show a one-line command for each signing key."
-    signing_keys = {ENV_GATEWAY_SIGNING_KEY, ENV_SCHEDULER_SIGNING_KEY}
     return [
         SecretRequirement(
             name=name,
             purpose=_INTERNAL_PURPOSES.get(name, "An internal service credential."),
-            how_to_create=signing_how if name in signing_keys else how,
+            how_to_create=how,
         )
         for name in internal_credential_names(request)
         if name not in _NOT_REQUIRED_INTERNAL_NAMES
@@ -292,10 +278,9 @@ def ensure_internal_credential_env_file(
         rotate=rotate,
     )
     generated = generate_internal_credentials(request, existing=existing)
-    remove_keys = set(INTERNAL_ENV_KEYS - {"NATS_USER", "NATS_PASSWORD"}) - set(generated)
-    for key in ("NATS_USER", "NATS_PASSWORD"):
-        if existing.get(f"{key}_FILE") or existing.get("NATS_CREDENTIALS_FILE"):
-            remove_keys.add(key)
+    remove_keys = (
+        set(INTERNAL_ENV_KEYS) | set(REMOVED_SIGNING_KEY_ENV_VARS) | set(REMOVED_NATS_AUTH_ENV_VARS)
+    ) - set(generated)
     merge_env_file(env_path, generated, rotate=rotate, remove_keys=remove_keys - set(preserve_env_keys))
     return env_path
 
@@ -314,6 +299,9 @@ def ensure_instance_sealbox_material(config: GatewayInstanceConfig, *, rotate_to
 
 __all__ = [
     "ENVIRONMENT_SECRETS_DOCS",
+    "ENV_NATS_SERVERS",
+    "ENV_NATS_URL",
+    "NATS_DECISION_ENV_NAMES",
     "SecretRequirement",
     "ensure_instance_sealbox_material",
     "ensure_internal_credential_env_file",
@@ -324,5 +312,5 @@ __all__ = [
     "missing_secrets_text",
     "required_secrets",
     "secret_present",
-    "should_generate_internal_nats_credentials",
+    "uses_local_nats_endpoint",
 ]

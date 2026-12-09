@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
 import logging
@@ -19,7 +20,7 @@ from assistant_gateway.adapter_host.domain import (
     AdapterStreamRecord,
     AdapterUploadRecord,
 )
-from assistant_gateway.adapter_host.repository import AdapterHostRepository
+from assistant_gateway.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (
@@ -34,22 +35,6 @@ from storage.sqlite_connection import connect_sqlite
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-class AdapterHostRepositoryConflict(RuntimeError):
-    """Stable storage-level conflict that the application maps to protocol errors."""
-
-    def __init__(
-        self,
-        error_code: str,
-        detail: str,
-        *,
-        expected_stream_position: int | None = None,
-    ) -> None:
-        super().__init__(detail)
-        self.error_code = error_code
-        self.detail = detail
-        self.expected_stream_position = expected_stream_position
 
 
 _RecordT = TypeVar("_RecordT")
@@ -79,6 +64,7 @@ class _RelationalAdapterHostRepository(AdapterHostRepository):
     def _init_schema(self) -> None:
         ensure_storage_parent_dir(self._db_path)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gateway_adapter_registrations (
@@ -416,16 +402,22 @@ class _RelationalAdapterHostRepository(AdapterHostRepository):
                 raise KeyError(f"Unknown adapter inbox request {request_id!r}.")
             conn.commit()
 
-    def list_inbox_for_recovery(self, *, limit: int = 100) -> list[AdapterInboxRecord]:
+    def list_inbox_for_recovery(
+        self, *, limit: int = 100, after: tuple[str, str] | None = None
+    ) -> list[AdapterInboxRecord]:
+        # ``after`` is the (created_at_utc, request_id) of the last row of the
+        # previous page, so a reader can go through every accepted row.
+        bind = self._dialect.bind
+        page = "" if after is None else f"AND (created_at_utc, request_id) > ({bind}, {bind})"
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM gateway_adapter_inbox
-                WHERE status = 'accepted'
+                WHERE status = 'accepted' {page}
                 ORDER BY created_at_utc, request_id
-                LIMIT {self._dialect.bind}
+                LIMIT {bind}
                 """,
-                (limit,),
+                (*(after or ()), limit),
             ).fetchall()
         return [_required_record(AdapterInboxRecord, row) for row in rows]
 
@@ -1066,7 +1058,6 @@ def create_adapter_host_repository(
 
 
 __all__ = [
-    "AdapterHostRepositoryConflict",
     "PostgresAdapterHostRepository",
     "SqliteAdapterHostRepository",
     "create_adapter_host_repository",

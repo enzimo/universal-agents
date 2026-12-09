@@ -3,11 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import {
-  ACCESS_REMOVED_LABEL, FOLLOW_UP_EXPIRY_GRACE_MS, FOLLOW_UP_SETTLING_TEXT, LACKS_ACCESS_NOTE, NEEDS_DECISION,
-  WAITING_FOR_APPROVER, INBOX_COUNTS_PATH, NOTICES_READ_PATH, activeFollowUpLinks, createAccessInbox,
-  createFollowUpWatcher, createInboxCounts, decidableReviewCount, decisionOutcome, emptyNoticesText, followUpLinks,
-  followUpOutcomes, inboxBadgeLabel, inboxBadgeText, inboxCounts, inboxPath, localTimeFormatter, markedText,
-  parseAccessRequestLink, renderDecidedCard, renderNoticeRow, renderReviewCard, reviewCardModel, unreadNoticeCount,
+  ACCESS_REMOVED_LABEL, FOLLOW_UP_AFTER_LATEST, FOLLOW_UP_AFTER_REVIEW, FOLLOW_UP_EXPIRY_GRACE_MS,
+  FOLLOW_UP_PAGES_BELOW, FOLLOW_UP_PAGES_IN_CONVERSATION, FOLLOW_UP_SETTLING_TEXT, LACKS_ACCESS_NOTE,
+  NEEDS_DECISION, REFUSED_WHEN_APPLIED_LABEL, SHOW_CONVERSATION_LABEL, WAITING_FOR_APPROVER, INBOX_COUNTS_PATH, NOTICES_READ_PATH,
+  activeFollowUpLinks, createAccessInbox, createFollowUpPageWatcher, createFollowUpWatcher, createInboxCounts,
+  decidableReviewCount, decisionOutcome, decisionRequestBody, emptyNoticesText, followUpCardParts, followUpLinks, followUpOutcomes,
+  handOffFollowUpLinks,
+  inboxBadgeLabel, inboxBadgeText, inboxCounts, inboxPath, localTimeFormatter, markedText, parseAccessRequestLink,
+  renderDecidedCard, renderNoticeRow, renderReviewCard, reviewCardModel, storedDecisionOutcome, unreadNoticeCount,
 } from "../assistant_gateway/onboarding_web/assets/access_inbox.mjs";
 
 // A small DOM stand-in. innerHTML throws, so any HTML parsing path fails the tests.
@@ -254,10 +257,26 @@ test("decision outcomes follow the saved status and the chosen approval", () => 
   assert.equal(decisionOutcome("deny", { status: "denied" }).label, "Denied");
   assert.equal(decisionOutcome("approve", { status: "withdrawn" }).label, "Withdrawn");
   assert.match(decisionOutcome("approve", { status: "withdrawn" }).explanation, /ended first/);
-  const moved = decisionOutcome("approve", { status: "withdrawn", withdrawal_reason: "task_moved" });
-  assert.equal(moved.label, "Withdrawn");
-  assert.match(moved.explanation, /moved to another agent/);
+  const movedOutcome = decisionOutcome("approve", { status: "withdrawn", withdrawal_reason: "task_moved" });
+  assert.equal(movedOutcome.label, "Withdrawn");
+  assert.equal(movedOutcome.tone, "waiting");
+  assert.match(movedOutcome.explanation, /moved to another agent/);
+  const storedEnded = storedDecisionOutcome({ status: "withdrawn" });
+  assert.equal(storedEnded.label, "Withdrawn");
+  assert.match(storedEnded.explanation, /ended first/);
+  const storedMoved = storedDecisionOutcome({ status: "withdrawn", withdrawal_reason: "task_moved" });
+  assert.equal(storedMoved.label, "Withdrawn");
+  assert.equal(storedMoved.tone, "waiting");
+  assert.match(storedMoved.explanation, /moved to another agent/);
   assert.equal(decisionOutcome("approve", undefined).label, "Decision saved");
+  // Approved, then refused when applied: the server's reason is shown, and nothing was given.
+  const refused = decisionOutcome("approve", {
+    status: "refused", apply_error: "Folder grants only open folders: 'data/reports/q1.csv' is a file.",
+  });
+  assert.equal(refused.label, REFUSED_WHEN_APPLIED_LABEL);
+  assert.equal(refused.tone, "denied");
+  assert.match(refused.explanation, /no access was given\. Folder grants only open folders: 'data\/reports\/q1\.csv' is a file\. The agent/);
+  assert.doesNotMatch(decisionOutcome("approve", { status: "refused" }).explanation, /\.\./);
 });
 
 test("notice rows show unread state in words, a readable time, and the right actions", () => {
@@ -289,7 +308,7 @@ test("unread notice counts prefer the server total", () => {
   assert.equal(unreadNoticeCount(undefined), 0);
 });
 
-function controllerFixture() {
+function controllerFixture(extra = {}) {
   const document = fakeDocument();
   const container = document.createElement("div");
   document.body.append(container);
@@ -314,6 +333,7 @@ function controllerFixture() {
     failureMessage: (error, fallback) => (error && error.message) || fallback,
     onCounts: value => counts.push(value),
     paginate: options => { pages.push(options); return document.createElement("nav"); },
+    ...extra,
   });
   const [status, requestsSection, noticesSection] = container.children;
   const requestList = requestsSection.lastChild;
@@ -712,12 +732,290 @@ test("ticking Keep sends keep true, and a proposal sends the rows it keeps", asy
   assert.deepEqual(f.posts[0].body, { choice: "approve", kept_item_ids: ["grant-2"] });
 });
 
-test("after approving a proposal, the credential forms it opened are offered as links", () => {
+test("after approving a proposal, the credential forms it opened keep their card view; only http(s) links count", () => {
   const links = followUpLinks({ follow_up_links: [
-    { label: "Choose the credential for Portainer", url: "https://broker.example/form/1" },
+    { label: "Choose the credential for Portainer", url: "https://broker.example/form/1",
+      frame_url: "https://broker.example/form/1?view=card", expires_at_utc: "2026-11-20T10:15:00Z" },
+    // The default deployment serves the broker on http (review finding F2, critique C03).
+    { label: "Choose the credential for Gitea", url: "http://127.0.0.1:18600/form/2" },
     { label: "Not safe", url: "javascript:alert(1)" },
+    { label: "Not safe either", url: "data:text/html,hi" },
   ] });
-  assert.deepEqual(links, [{ label: "Choose the credential for Portainer", url: "https://broker.example/form/1" }]);
+  assert.deepEqual(links, [
+    { label: "Choose the credential for Portainer", url: "https://broker.example/form/1",
+      frameUrl: "https://broker.example/form/1?view=card", expiresAtUtc: "2026-11-20T10:15:00Z" },
+    { label: "Choose the credential for Gitea", url: "http://127.0.0.1:18600/form/2", frameUrl: "", expiresAtUtc: "" },
+  ]);
+});
+
+test("handOffFollowUpLinks hands framed forms once per URL and followUpCardParts clears pages when finished or expired", () => {
+  const nowMs = Date.parse("2026-11-20T10:00:00Z");
+  const sample = {
+    follow_up_links: [
+      { label: "Choose the credential for Portainer", url: "http://b.example/a",
+        frame_url: "http://b.example/a?view=card", expires_at_utc: "2026-11-20T10:15:00Z" },
+      { label: "Choose the credential for Gitea", url: "http://b.example/b", expires_at_utc: "2026-11-20T10:15:00Z" },
+    ],
+  };
+  const active = activeFollowUpLinks(sample, nowMs);
+  const handedOff = new Set();
+  const calls = [];
+  const addedFirst = handOffFollowUpLinks("req-9", active, (id, given, placement) => {
+    calls.push([id, given.map(link => link.url), placement]);
+    return given;
+  }, FOLLOW_UP_AFTER_REVIEW, handedOff);
+
+  assert.equal(addedFirst, true);
+  assert.deepEqual(calls, [["req-9", ["http://b.example/a"], FOLLOW_UP_AFTER_REVIEW]],
+    "only framed links not yet handed off are sent to onFollowUpPages");
+  assert.deepEqual([...handedOff], ["http://b.example/a"]);
+
+  // A second call with the same active links does not invoke the hook again.
+  assert.equal(handOffFollowUpLinks("req-9", active, () => { throw new Error("should not re-call"); },
+    FOLLOW_UP_AFTER_REVIEW, handedOff), false);
+  // Without a hook, nothing is handed off and every active link stays a button.
+  assert.equal(handOffFollowUpLinks("req-9", active, undefined, FOLLOW_UP_AFTER_REVIEW, new Set()), false);
+  assert.deepEqual(followUpCardParts(sample, new Set(), nowMs, { note: FOLLOW_UP_PAGES_BELOW }), {
+    links: active, pages: null,
+  });
+
+  // Handed-off form gets the pages prompt; the plain link stays a button.
+  const whileBothOpen = followUpCardParts(sample, handedOff, nowMs, { note: FOLLOW_UP_PAGES_BELOW });
+  assert.deepEqual(whileBothOpen.links.map(link => link.label), ["Choose the credential for Gitea"]);
+  assert.equal(whileBothOpen.pages.note, FOLLOW_UP_PAGES_BELOW);
+
+  // Once the handed-off form finishes on the server, pages clears while the plain link remains a button.
+  const afterFramedFinished = followUpCardParts(
+    { follow_up_links: [sample.follow_up_links[1]] }, handedOff, nowMs, { note: FOLLOW_UP_PAGES_BELOW },
+  );
+  assert.deepEqual(afterFramedFinished.links.map(link => link.label), ["Choose the credential for Gitea"]);
+  assert.equal(afterFramedFinished.pages, null);
+
+  // Expiry clears both pages and fallback buttons client-side.
+  const afterExpiry = followUpCardParts(sample, handedOff, Date.parse("2026-11-20T10:15:01Z"), { note: FOLLOW_UP_PAGES_BELOW });
+  assert.deepEqual(afterExpiry, { links: [], pages: null });
+
+  const document = fakeDocument();
+  let shown = 0;
+  const card = renderDecidedCard(document, {
+    id: "req-9", title: "Proposal", outcome: { tone: "approved", label: "Approved", explanation: "Approved." },
+    links: whileBothOpen.links,
+    pages: { note: FOLLOW_UP_PAGES_IN_CONVERSATION, actionLabel: SHOW_CONVERSATION_LABEL, onAction: () => { shown += 1; } },
+  });
+  assert.equal(byClass(card, "access-review-follow-up-note")[0].textContent, FOLLOW_UP_PAGES_IN_CONVERSATION);
+  byTag(card, "button").find(button => button.textContent === SHOW_CONVERSATION_LABEL).click();
+  assert.equal(shown, 1);
+  assert.deepEqual(byTag(card, "a").map(anchor => anchor.textContent), ["Choose the credential for Gitea"]);
+});
+
+test("createFollowUpPageWatcher watches open inline proposal cards by document visibility, skips settling, closes ended URLs, and stops on 403 or clear", async () => {
+  const document = fakeDocument();
+  document.hidden = false;
+  const docListeners = new Map();
+  document.addEventListener = (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  };
+  const winListeners = new Map();
+  const intervals = new Map();
+  let nextTimerId = 0;
+  let clock = Date.parse("2026-11-21T12:00:00Z");
+  const warnings = [];
+  const browser = {
+    document,
+    console: { warn(event, detail) { warnings.push({ event, detail }); } },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    setInterval(cb, delay) {
+      nextTimerId += 1;
+      intervals.set(nextTimerId, { cb, delay });
+      return nextTimerId;
+    },
+    clearInterval(id) { intervals.delete(id); },
+  };
+  assert.throws(
+    () => createFollowUpPageWatcher({ getOpenPages: () => [], get: () => {}, onClosePages: () => {}, browser }),
+    TypeError,
+    "requires currentReadSequence so callers cannot silently disable the read-order guard",
+  );
+  const expires = "2026-11-21T12:15:00+00:00";
+  const formA = { label: "Choose Portainer", url: "http://b.example/a", expires_at_utc: expires };
+  const formB = { label: "Choose Gitea", url: "http://b.example/b", expires_at_utc: expires };
+  let openPages = [
+    { requestId: "req-9", url: formA.url, expiresAtUtc: expires },
+    { requestId: "req-9", url: formB.url, expiresAtUtc: expires },
+  ];
+  let readSequence = 0;
+  const gets = [];
+  const closed = [];
+  const watchedElsewhere = new Set();
+  const watcher = createFollowUpPageWatcher({
+    getOpenPages: () => openPages,
+    get: path => {
+      const readSeq = ++readSequence;
+      return new Promise((resolve, reject) => gets.push({
+        path,
+        resolve: payload => resolve({ review: payload && payload.review, readSeq }),
+        reject,
+      }));
+    },
+    currentReadSequence: () => readSequence,
+    onClosePages: (requestId, urls) => {
+      closed.push({ requestId, urls });
+      openPages = openPages.filter(page => !(page.requestId === requestId && urls.includes(page.url)));
+    },
+    isRequestWatched: id => watchedElsewhere.has(id),
+    browser,
+    now: () => clock,
+  });
+
+  watcher.sync();
+  assert.equal(intervals.size, 1, "starts polling while open proposal cards exist");
+
+  // While both remain pending on the server: nothing closes.
+  [...intervals.values()][0].cb();
+  await settle();
+  assert.equal(gets.length, 1);
+  assert.equal(gets[0].path, "/api/web-chat/access-inbox/requests/req-9");
+  gets[0].resolve({ status: "ok", review: { follow_up_links: [formA, formB], follow_up_settling: false } });
+  await settle();
+  assert.equal(closed.length, 0);
+
+  // Form A ends while Form B stays pending: only Form A closes.
+  [...intervals.values()][0].cb();
+  await settle();
+  gets[1].resolve({ status: "ok", review: { follow_up_links: [formB], follow_up_settling: false } });
+  await settle();
+  assert.deepEqual(closed, [{ requestId: "req-9", urls: [formA.url] }]);
+  assert.equal(intervals.size, 1, "keeps polling while Form B remains open");
+
+  // Form B crosses expiry into settling: does not close yet and keeps polling until settling ends.
+  clock = Date.parse("2026-11-21T12:15:05Z");
+  [...intervals.values()][0].cb();
+  await settle();
+  gets[2].resolve({
+    status: "ok",
+    review: {
+      follow_up_links: [],
+      follow_up_settling: true,
+      follow_up_settling_until_utc: "2026-11-21T12:16:00+00:00",
+    },
+  });
+  await settle();
+  assert.equal(closed.length, 1, "skips closing while settling");
+  assert.equal(intervals.size, 1, "keeps polling while settling");
+
+  // Settling ends: Form B closes and watcher stops immediately.
+  clock = Date.parse("2026-11-21T12:16:05Z");
+  [...intervals.values()][0].cb();
+  await settle();
+  gets[3].resolve({ status: "ok", review: { follow_up_links: [], follow_up_settling: false } });
+  await settle();
+  assert.deepEqual(closed, [
+    { requestId: "req-9", urls: [formA.url] },
+    { requestId: "req-9", urls: [formB.url] },
+  ]);
+  assert.equal(intervals.size, 0, "stops once no open cards remain");
+
+  // 403 stops polling that request without throwing.
+  openPages = [{ requestId: "req-403", url: "http://b.example/c", expiresAtUtc: "2099-01-01T00:00:00Z" }];
+  watcher.sync();
+  assert.equal(intervals.size, 1);
+  [...intervals.values()][0].cb();
+  await settle();
+  gets[4].reject(Object.assign(new Error("Forbidden"), { status: 403 }));
+  await settle();
+  assert.equal(intervals.size, 0, "403 stops polling that request");
+
+  // clear() stops polling and ignores in-flight responses from before sign-out.
+  openPages = [{ requestId: "req-10", url: "http://b.example/d", expiresAtUtc: "2099-01-01T00:00:00Z" }];
+  watcher.sync();
+  assert.equal(intervals.size, 1);
+  watcher.refresh();
+  await settle();
+  watcher.clear();
+  assert.equal(intervals.size, 0);
+  gets[5].resolve({ status: "ok", review: { follow_up_links: [], follow_up_settling: false } });
+  await settle();
+  assert.equal(closed.length, 2, "stale response after clear() does not close anything");
+
+  // While another watcher owns a request, polling skips it, and noteReview closes ended cards immediately (C16, C19).
+  openPages = [{ requestId: "req-11", url: "http://b.example/e", expiresAtUtc: "2099-01-01T00:00:00Z" }];
+  watchedElsewhere.add("req-11");
+  watcher.sync();
+  assert.equal(intervals.size, 1);
+  const getsBeforeSkip = gets.length;
+  [...intervals.values()][0].cb();
+  await settle();
+  assert.equal(gets.length, getsBeforeSkip, "skips polling while another watcher owns the request");
+  const warningsBeforeMissingSeq = warnings.length;
+  watcher.noteReview("req-11", { follow_up_links: [], follow_up_settling: false });
+  assert.deepEqual(
+    warnings.slice(warningsBeforeMissingSeq),
+    [{ event: "follow_up_page_note_without_read_sequence", detail: { request_id: "req-11" } }],
+    "warns and closes nothing when readSeq is omitted",
+  );
+  assert.equal(openPages.length, 1);
+  watcher.noteReview("req-11", { follow_up_links: [], follow_up_settling: false }, readSequence);
+  assert.equal(openPages.length, 1, "ignores noteReview whose readSeq is not newer than firstSeenSeq");
+  watcher.noteReview("req-11", { follow_up_links: [], follow_up_settling: false }, ++readSequence);
+  assert.deepEqual(closed.at(-1), { requestId: "req-11", urls: ["http://b.example/e"] });
+  assert.equal(intervals.size, 0, "stops immediately once noteReview closes the last open card");
+
+  // Stale reads started at or before a page was first seen open never close that page (C18).
+  watchedElsewhere.clear();
+  openPages = [{ requestId: "req-12", url: "http://b.example/f", expiresAtUtc: "2099-01-01T00:00:00Z" }];
+  watcher.sync();
+  [...intervals.values()][0].cb();
+  await settle();
+  // A second page opens while the poll for req-12 is in flight.
+  openPages.push({ requestId: "req-12", url: "http://b.example/g", expiresAtUtc: "2099-01-01T00:00:00Z" });
+  watcher.sync();
+  gets.at(-1).resolve({ status: "ok", review: { follow_up_links: [], follow_up_settling: false } });
+  await settle();
+  assert.deepEqual(
+    closed.at(-1),
+    { requestId: "req-12", urls: ["http://b.example/f"] },
+    "in-flight poll closes only the page seen before the read started, not the newly opened one",
+  );
+  assert.equal(openPages.length, 1);
+  // The next poll started after the second page opened does close it.
+  [...intervals.values()][0].cb();
+  await settle();
+  gets.at(-1).resolve({ status: "ok", review: { follow_up_links: [], follow_up_settling: false } });
+  await settle();
+  assert.deepEqual(closed.at(-1), { requestId: "req-12", urls: ["http://b.example/g"] });
+  assert.equal(intervals.size, 0);
+});
+
+test("approving a proposal in the Inbox panel shows its forms in the conversation, not in a new tab", async () => {
+  const handed = [];
+  const shown = [];
+  const f = controllerFixture({
+    now: () => Date.parse("2026-11-20T10:00:00Z"),
+    onFollowUpPages: (id, links, placement) => { handed.push({ id, links, placement }); return links; },
+    showConversation: id => { shown.push(id); },
+  });
+  await loaded(f, { reviews: [review()], notices: [] });
+  byTag(f.requestList.children[0], "button")[0].click();
+  await settle();
+  f.posts[0].resolve({ status: "ok", review: { ...review(), status: "granted", can_decide: false, choices: [],
+    follow_up_links: [{ label: "Choose the credential for Portainer", url: "http://b.example/a",
+      frame_url: "http://b.example/a?view=card", expires_at_utc: "2026-11-20T10:15:00Z" }] } });
+  await settle();
+
+  const decided = f.requestList.children[0];
+  assert.equal(handed.length, 1);
+  assert.equal(handed[0].id, "req-1");
+  assert.equal(handed[0].links[0].frameUrl, "http://b.example/a?view=card");
+  // Below the open conversation's latest message, where the person is (critique C14).
+  assert.equal(handed[0].placement, FOLLOW_UP_AFTER_LATEST);
+  assert.equal(byTag(decided, "a").length, 0, "no link opens the form in a new tab");
+  assert.equal(byClass(decided, "access-review-follow-up-note")[0].textContent, FOLLOW_UP_PAGES_IN_CONVERSATION);
+  byTag(decided, "button").find(button => button.textContent === SHOW_CONVERSATION_LABEL).click();
+  assert.deepEqual(shown, ["req-1"], "Show in the conversation names the request whose cards to show");
 });
 
 test("kept access can be limited in time, and TeamLead's own request can be handed on", async () => {
@@ -797,7 +1095,7 @@ test("follow-up helpers preserve expiry, filter expired links client-side, and r
   };
   assert.equal(followUpLinks(sample).length, 2);
   assert.deepEqual(activeFollowUpLinks(sample, nowMs), [
-    { label: "Open Portainer", url: "https://broker.example/1", expires_at_utc: "2026-11-21T12:15:00Z" },
+    { label: "Open Portainer", url: "https://broker.example/1", frameUrl: "", expiresAtUtc: "2026-11-21T12:15:00Z" },
   ]);
   assert.deepEqual(followUpOutcomes(sample), ["The account link for Gitea is done."]);
 
@@ -1033,7 +1331,7 @@ test("createFollowUpWatcher caps only the timer, keeps focus/visibilitychange re
   let timerId = 0;
   let clock = Date.parse("2026-11-21T12:00:00Z");
   let refreshes = 0;
-  let links = [{ label: "Link 1", url: "https://broker.example/1", expires_at_utc: "2026-11-21T13:00:00+00:00" }];
+  let links = [{ label: "Link 1", url: "https://broker.example/1", expiresAtUtc: "2026-11-21T13:00:00+00:00" }];
   const browser = {
     document,
     addEventListener(type, fn) {
@@ -1069,7 +1367,7 @@ test("createFollowUpWatcher caps only the timer, keeps focus/visibilitychange re
   // Adding a second pending link resets the poll allowance and restarts the timer.
   links = [
     ...links,
-    { label: "Link 2", url: "https://broker.example/2", expires_at_utc: "2026-11-21T13:30:00+00:00" },
+    { label: "Link 2", url: "https://broker.example/2", expiresAtUtc: "2026-11-21T13:30:00+00:00" },
   ];
   watcher.sync();
   assert.equal(intervals.size, 1, "new pending link gets a fresh poll allowance");
@@ -1185,6 +1483,114 @@ test("Settings Inbox keeps polling while a kept decided card is settling and sho
   assert.equal(intervals.size, 0, "Inbox stops polling once final outcome arrives");
 });
 
+test("Settings Inbox clears handed-off pages prompt when framed form finishes while keeping non-handed-off button, and redraws on refresh hand-off", async () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  document.body.append(container);
+  const window = {};
+  vm.runInNewContext(
+    readFileSync(new URL("../assistant_gateway/onboarding_web/assets/action_feedback.js", import.meta.url), "utf8"),
+    { window },
+  );
+  const gets = [], posts = [], intervals = new Map(), handed = [];
+  let timerId = 0;
+  let allowHandOff = false;
+  let clock = Date.parse("2026-11-21T12:00:00Z");
+  const browser = {
+    document,
+    console: { warn() {} },
+    requestAnimationFrame: cb => cb(),
+    setTimeout: () => 0,
+    setInterval(cb, delay) { timerId += 1; intervals.set(timerId, { cb, delay }); return timerId; },
+    clearInterval(id) { intervals.delete(id); },
+  };
+  const inbox = createAccessInbox({
+    container, browser, formatTime,
+    now: () => clock,
+    isVisible: () => true,
+    onFollowUpPages: (id, links, placement) => {
+      handed.push({ id, urls: links.map(l => l.url), placement });
+      return allowHandOff ? links : [];
+    },
+    get: path => new Promise((resolve, reject) => gets.push({ path, resolve, reject })),
+    post: (path, body) => new Promise((resolve, reject) => posts.push({ path, body, resolve, reject })),
+    beginAction: (button, busyLabel, group) => window.UAActionFeedback.begin(button, { busyLabel, group }),
+    failureMessage: (error, fallback) => (error && error.message) || fallback,
+  });
+  const requestList = container.children[1].lastChild;
+  const loadPromise = inbox.load();
+  await settle();
+  gets.at(-1).resolve({ status: "ok", reviews: [review()], notices: [] });
+  await loadPromise;
+  await settle();
+
+  const framedLink = {
+    label: "Choose the credential for Portainer", url: "https://broker.example/link/1",
+    frame_url: "https://broker.example/link/1?view=card", expires_at_utc: "2026-11-21T12:15:00+00:00",
+  };
+  const plainLink = {
+    label: "Choose the credential for Gitea", url: "https://broker.example/link/2",
+    expires_at_utc: "2026-11-21T12:15:00+00:00",
+  };
+
+  // On initial decide, allowHandOff is false: both stay fallback buttons.
+  byTag(requestList.children[0], "button")[0].click();
+  await settle();
+  posts[0].resolve({
+    status: "ok",
+    review: { ...review(), status: "granted", can_decide: false, choices: [], follow_up_links: [framedLink, plainLink], follow_up_outcomes: [] },
+  });
+  await settle();
+  gets.at(-1).resolve({ status: "ok", reviews: [], notices: [] });
+  await settle();
+  assert.equal(byTag(requestList.children[0], "a").length, 2);
+  assert.equal(byClass(requestList.children[0], "access-review-follow-up-note").length, 0);
+
+  // Next poll returns the exact same review (same followUpSignature), but now hand-off succeeds: card must redraw.
+  allowHandOff = true;
+  [...intervals.values()][0].cb();
+  await settle();
+  gets.at(-1).resolve({
+    status: "ok",
+    review: { ...review(), status: "granted", can_decide: false, choices: [], follow_up_links: [framedLink, plainLink], follow_up_outcomes: [] },
+  });
+  await settle();
+  assert.equal(byClass(requestList.children[0], "access-review-follow-up-note")[0].textContent, FOLLOW_UP_PAGES_IN_CONVERSATION);
+  assert.deepEqual(byTag(requestList.children[0], "a").map(a => a.textContent), ["Choose the credential for Gitea"]);
+
+  // Framed form finishes on the server: pages prompt clears while plain link remains a button.
+  [...intervals.values()][0].cb();
+  await settle();
+  gets.at(-1).resolve({
+    status: "ok",
+    review: {
+      ...review(), status: "granted", can_decide: false, choices: [],
+      follow_up_links: [plainLink], follow_up_outcomes: ["The account link for Portainer is done."],
+    },
+  });
+  await settle();
+  assert.equal(byClass(requestList.children[0], "access-review-follow-up-note").length, 0,
+    "pages prompt clears as soon as handed-off form finishes");
+  assert.deepEqual(byTag(requestList.children[0], "a").map(a => a.textContent), ["Choose the credential for Gitea"]);
+  assert.match(requestList.children[0].textContent, /The account link for Portainer is done\./);
+
+  // Plain form finishes too: button clears, both outcomes remain, and poll stops.
+  [...intervals.values()][0].cb();
+  await settle();
+  gets.at(-1).resolve({
+    status: "ok",
+    review: {
+      ...review(), status: "granted", can_decide: false, choices: [],
+      follow_up_links: [],
+      follow_up_outcomes: ["The account link for Portainer is done.", "The account link for Gitea is done."],
+    },
+  });
+  await settle();
+  assert.equal(byTag(requestList.children[0], "a").length, 0);
+  assert.equal(byClass(requestList.children[0], "access-review-follow-up-note").length, 0);
+  assert.equal(intervals.size, 0);
+});
+
 test("tool-change rows render under Tool changes (not New tools) with widened-block and credential-host flags", () => {
   const document = fakeDocument();
   const proposal = review({
@@ -1225,7 +1631,7 @@ test("tool-removal rows render under Tool removals (not New tools or Tool change
       { item_id: "remove-0", section: "tool_removal", text: "Remove web API tool Gitea (http:gitea); hosts: gitea.example.com. Revokes 1 active grant, 1 active block, and 1 active credential link.", flags: [] },
       { item_id: "remove-0-grant-0", section: "tool_removal", text: "Revoke active grant g_1: TeamArchitect loses read-and-change access to Gitea (http:gitea) (until removed, for owner-1's work).", flags: [] },
       { item_id: "remove-0-block-0", section: "tool_removal", text: "Revoke active operation block b_1: Worker on Gitea (http:gitea, operation route:delete) (until removed).", flags: [] },
-      { item_id: "remove-0-link-0", section: "tool_removal", text: "Revoke active team gate credential link l_1: on Gitea (http:gitea).", flags: [] },
+      { item_id: "remove-0-link-0", section: "tool_removal", text: "Revoke active team gate credential link l_1 on Gitea (http:gitea).", flags: [] },
     ],
     choices: [{ choice: "approve", label: "Approve" }, { choice: "deny", label: "Deny" }],
   });
@@ -1239,9 +1645,101 @@ test("tool-removal rows render under Tool removals (not New tools or Tool change
   assert.match(texts[0], /Remove web API tool Gitea \(http:gitea\)/);
   assert.match(texts[1], /Revoke active grant g_1/);
   assert.match(texts[2], /Revoke active operation block b_1/);
-  assert.match(texts[3], /Revoke active team gate credential link l_1:/);
+  assert.match(texts[3], /Revoke active team gate credential link l_1/);
 
   const compact = renderReviewCard(document, proposal, { formatTime, compact: true });
   const compactSections = byClass(compact, "access-review-row-section").map(node => node.textContent);
   assert.deepEqual(compactSections, ["Tool removals"]);
+});
+
+test("change_review card renders question, effects, 3 choices without Keep boxes, and sends only choice+note", () => {
+  const document = fakeDocument();
+  const cr = review({
+    request_id: "cr_req_1",
+    case_id: "cc_1",
+    kind: "change_review",
+    change_kind: "file",
+    title: "Review change to report.md",
+    summary: "report.md changed outside this request. Keep earlier content or use the new content?",
+    effect: [
+      "What changed: File changed outside this request.",
+      "Item: report.md (users/alice/report.md)",
+      "Version: v1 -> v2",
+    ],
+    rows: [],
+    agent_type: "TeamLead",
+    for_whose_work: "your request",
+    working_for_you: true,
+    reason: "File changed outside this request.",
+    expires_at_utc: "2026-12-09T12:00:00+00:00",
+    choices: [
+      { choice: "keep_current", label: "Keep current" },
+      { choice: "use_change", label: "Use this change" },
+      { choice: "stop_request", label: "Stop request" },
+    ],
+  });
+
+  const model = reviewCardModel(cr, formatTime);
+  assert.equal(model.isChangeReview, true);
+  assert.equal(model.reasonLabel, "Question (from TeamLead)");
+  assert.equal(model.choices.map(c => c.choice).join(","), "keep_current,use_change,stop_request");
+
+  let chosenPayload = null;
+  const card = renderReviewCard(document, cr, {
+    formatTime,
+    onChoose: chosen => {
+      chosen.note.value = "Use the updated numbers.";
+      chosenPayload = decisionRequestBody(chosen);
+    },
+  });
+  assert.equal(byClass(card, "access-review-keep-box").length, 0);
+  const buttons = byClass(card, "permission-choice-button");
+  assert.deepEqual(
+    buttons.map(btn => [btn.getAttribute("data-choice"), btn.textContent]),
+    [
+      ["keep_current", "Keep current"],
+      ["use_change", "Use this change"],
+      ["stop_request", "Stop request"],
+    ],
+  );
+  buttons[1].dispatchEvent(new Event("click"));
+  assert.deepEqual(chosenPayload, {
+    body: { choice: "use_change", note: "Use the updated numbers." },
+    kept: undefined,
+  });
+
+  const compact = renderReviewCard(document, cr, { formatTime, compact: true });
+  const compactChoices = byClass(compact, "permission-choice-button").map(b => b.getAttribute("data-choice"));
+  assert.deepEqual(compactChoices, ["keep_current", "use_change", "stop_request"]);
+});
+
+test("change_review outcomes render kept, used, stopped, expired, and withdrawn (person_message & task_ended)", () => {
+  const base = { kind: "change_review", decided_by_name: "Alice", decided_at_utc: "2026-12-07T15:00:00+00:00" };
+  assert.equal(decisionOutcome("keep_current", { ...base, status: "kept" }).label, "Kept current record");
+  assert.equal(decisionOutcome("use_change", { ...base, status: "used" }).label, "Approved planned change");
+  assert.equal(storedDecisionOutcome({ ...base, status: "kept" }, formatTime).label, "Kept current record");
+  assert.equal(storedDecisionOutcome({ ...base, status: "used" }, formatTime).label, "Approved planned change");
+  assert.equal(decisionOutcome("stop_request", { ...base, status: "stopped" }).label, "Stopped request");
+  assert.equal(decisionOutcome("keep_current", { ...base, status: "expired" }).label, "Expired");
+
+  const byMessage = storedDecisionOutcome({ ...base, status: "withdrawn", withdrawal_reason: "person_message" }, formatTime);
+  assert.equal(byMessage.label, "Withdrawn");
+  assert.match(byMessage.explanation, /reply in the thread/i);
+
+  const byTaskEnded = storedDecisionOutcome({ ...base, status: "withdrawn", withdrawal_reason: "task_ended" }, formatTime);
+  assert.equal(byTaskEnded.label, "Withdrawn");
+  assert.match(byTaskEnded.explanation, /request ended before a decision/i);
+
+  const storedStopped = storedDecisionOutcome({ ...base, status: "stopped" }, formatTime);
+  assert.equal(storedStopped.label, "Stopped request");
+  assert.equal(storedStopped.tone, "denied");
+
+  const storedExpired = storedDecisionOutcome({ ...base, status: "expired" }, formatTime);
+  assert.equal(storedExpired.label, "Expired");
+
+  const queuedOutcome = decisionOutcome("use_change", { ...base, status: "sending" });
+  assert.equal(queuedOutcome.label, "Sending decision…");
+  assert.match(queuedOutcome.explanation, /queued/i);
+  const storedQueued = storedDecisionOutcome({ ...base, status: "sending" }, formatTime);
+  assert.equal(storedQueued.label, "Sending decision…");
 });

@@ -18,6 +18,7 @@ class DeclaredProvider:
     name: str
     actions: Mapping[str, ActionSpec]
     action_aliases: Mapping[str, str] = {}
+    secure_cli_callable: bool = True
 
     def _valid_action_names(self) -> str:
         return ", ".join(sorted(self.actions))
@@ -251,7 +252,39 @@ class CredentialCatalogProvider(DeclaredProvider):
     actions = {
         "credential.collect": ActionSpec(
             "credential.collect",
-            "Broker-owned create/update in the current user's catalog after values arrive from a secure broker form or store generation; does not create a user-facing form. Owner selection comes from trusted context. Defaults to write_source=sealbox, stores username/password pairs with sealbox-cli credential set, stores custom secret fields with sealbox-cli secret set, and records only catalog metadata/source refs.",
+            "Broker-owned create/update in the current user's catalog for store-generated secrets and non-secret "
+            "metadata; does not create a user-facing form and refuses agent-submitted secret values, agent-chosen "
+            "record names (item_id/item_name/sealbox_key), records already referenced by another catalog key, keys "
+            "bound by an active account link (credential_linked_key_form_only), person-approved credentials "
+            "(credential_replacement_form_only), and keys stored by credential.capture_file (capture a new file "
+            "instead). Updating an existing agent-created key must keep its exact field names, secret/non-secret "
+            "status, and stored record references: omit existing secret fields to leave them untouched while "
+            "updating existing non-secret metadata, or pass value_source='store_generated_secret' to rotate a "
+            "secret field the broker stored (never one registered from an existing source; include the username "
+            "field when rotating a username-and-password record); editing or replacing person-approved or linked "
+            "credentials, or adding, removing, or reclassifying fields, requires the person's secure broker form. "
+            "Owner selection comes from trusted context. Defaults to write_source=sealbox, stores "
+            "username/password pairs with sealbox-cli credential set, stores custom secret fields with "
+            "sealbox-cli secret set, and records only catalog metadata/source refs.",
+        ),
+        "credential.capture_file": ActionSpec(
+            "credential.capture_file",
+            "Capture a secret from a task file into the current verified person's Sealbox-backed temporary "
+            "credential catalog without passing the secret in parameters or returning it. Requires path, "
+            "credential_key, display_name, purpose, and expires_at (UTC, 5 minutes to 90 days ahead); optional "
+            "field_name (default secret; must cover every injection field read by any active personal account "
+            "link using credential_key, or the capture is refused pre-write with capture_linked_field_mismatch). "
+            "Never replaces a person-entered, external-source, or team credential, "
+            "respects folder access, deletes the source file after commit (reporting source_file_deleted, "
+            "source_file_status, source_file_changed_after_read, and source_file_already_gone), reports replaced "
+            "(bool) and linked_tools (sorted tool ids whose active personal account links now use this value; "
+            "when non-empty, tell the person which tools now use the new value), and reports notice_status "
+            "('sent', 'off', or 'failed') beside notice_sent (captures affecting active personal account links "
+            "always send an Inbox notice even when routine capture notices are off, and failed linked notices "
+            "are retried by the maintenance janitor). Error capture_access_gate_required is a broker fault to "
+            "stop and report; capture_folder_check_unavailable is a transient check error worth one retry; "
+            "capture_links_check_unavailable may be either a transient access-store error or a missing broker "
+            "access store — retry at most once, and if it fails again stop and report it as a broker fault.",
         ),
         "credential.get_metadata": ActionSpec(
             "credential.get_metadata",
@@ -259,7 +292,14 @@ class CredentialCatalogProvider(DeclaredProvider):
         ),
         "credential.register_existing_source": ActionSpec(
             "credential.register_existing_source",
-            "Register an existing broker-local env or *_FILE credential source without returning the secret value.",
+            "Register a credential key against an existing password-manager item (Bitwarden, 1Password, KeePass or "
+            "Vault) without returning the secret value; refuses environment variables and team.env, every Sealbox "
+            "source (the broker writes Sealbox records itself), sealbox_key, keys bound by an active account link "
+            "(credential_linked_key_form_only), person-approved credentials (credential_replacement_form_only), and "
+            "password-manager items another catalog key uses. Over an existing agent-registered key, only existing "
+            "non-secret metadata may change (omit existing secret fields to keep them untouched, or pass their exact "
+            "existing password-manager references); editing or replacing person-approved or linked credentials, or "
+            "layout or source changes, require the person's secure broker form.",
         ),
         "credential.bind_for_openshell": ActionSpec(
             "credential.bind_for_openshell",
@@ -289,10 +329,6 @@ class CredentialCatalogProvider(DeclaredProvider):
             "template.render_request",
             "Render a credential template into a SecureCredentialCollectionRequest for gateway form creation.",
         ),
-        "template.save_approved_variant": ActionSpec(
-            "template.save_approved_variant",
-            "Persist a user-approved non-secret credential template variant for reuse.",
-        ),
         "signup.prepare": ActionSpec(
             "signup.prepare",
             "Validate a signup proposal without generating secrets or creating a user-facing form.",
@@ -301,14 +337,12 @@ class CredentialCatalogProvider(DeclaredProvider):
             "signup.execute_approved",
             "Run or classify a user-approved signup attempt; manual boundaries return manual_signup_required.",
         ),
-        "signup.manual_fallback_session": ActionSpec(
-            "signup.manual_fallback_session",
-            "Create a secure broker web form session for user-completed signup credential submission.",
-        ),
     }
     action_aliases = {
         "credential_collect": "credential.collect",
         "collect": "credential.collect",
+        "credential_capture_file": "credential.capture_file",
+        "capture_file": "credential.capture_file",
         "credential_metadata": "credential.get_metadata",
         "credential_get_metadata": "credential.get_metadata",
         "register_existing_source": "credential.register_existing_source",
@@ -324,12 +358,8 @@ class CredentialCatalogProvider(DeclaredProvider):
         "template_get": "template.get",
         "template_render_request": "template.render_request",
         "render_template_request": "template.render_request",
-        "template_save_approved_variant": "template.save_approved_variant",
-        "save_approved_template_variant": "template.save_approved_variant",
         "signup_prepare": "signup.prepare",
         "signup_execute_approved": "signup.execute_approved",
-        "manual_fallback_session": "signup.manual_fallback_session",
-        "signup_manual_fallback_session": "signup.manual_fallback_session",
     }
 
 
@@ -379,6 +409,66 @@ class ToolSetupProvider(DeclaredProvider):
     }
 
 
+class ExecutionSSHProvider(DeclaredProvider):
+    """Broker-owned SSH operations (``secure_tool_broker.execution_ssh``).
+
+    Agents reach these actions only through the ``fn:execution_control`` SSH
+    function tools, never through ``secure_cli``. Every action is decided by
+    ``secure_tool_broker.access_gate`` under ``fn:execution_control`` and
+    checked against ``ExecutionAccessGuard`` using verified signed context.
+    Raw Sealbox credentials remain strictly inside the broker process.
+    """
+
+    name = "execution_ssh"
+    secure_cli_callable = False
+    actions: Mapping[str, ActionSpec] = {
+        "probe_execution_ssh_host_key": ActionSpec(
+            "probe_execution_ssh_host_key",
+            "Probe a remote SSH host's ed25519 host key from the broker without authenticating.",
+        ),
+        "open_execution_ssh_session": ActionSpec(
+            "open_execution_ssh_session",
+            "Open a live SSH PTY session inside the broker using broker-held credentials.",
+        ),
+        "read_execution_ssh_session": ActionSpec(
+            "read_execution_ssh_session",
+            "Read bounded, secret-scrubbed output from a live broker SSH PTY.",
+        ),
+        "write_execution_ssh_session": ActionSpec(
+            "write_execution_ssh_session",
+            "Write UTF-8 input to a live broker SSH PTY under approved allow_typing.",
+        ),
+        "resize_execution_ssh_session": ActionSpec(
+            "resize_execution_ssh_session",
+            "Resize a live broker SSH PTY and renew its lease.",
+        ),
+        "close_execution_ssh_session": ActionSpec(
+            "close_execution_ssh_session",
+            "Close a live broker SSH PTY, stop its commands, and persist its redacted transcript.",
+        ),
+        "run_execution_ssh_command": ActionSpec(
+            "run_execution_ssh_command",
+            "Run a non-interactive remote command under approved allow_commands.",
+        ),
+        "get_execution_ssh_command": ActionSpec(
+            "get_execution_ssh_command",
+            "Poll status and scrubbed output of a broker-tracked remote SSH command.",
+        ),
+        "enroll_execution_ssh_key": ActionSpec(
+            "enroll_execution_ssh_key",
+            "One-time broker password bootstrap to install ssh_public_key and latch password bootstrap off.",
+        ),
+        "run_execution_ssh_sudo": ActionSpec(
+            "run_execution_ssh_sudo",
+            "Run a broker-assisted sudo command or admin-approved secret recipe.",
+        ),
+        "upload_execution_ssh_bundle": ActionSpec(
+            "upload_execution_ssh_bundle",
+            "Upload non-sensitive workspace bundle bytes over SSH under approved allow_workspace_transfer.",
+        ),
+    }
+
+
 def register_builtin_providers() -> None:
     for provider in hub_cli_providers():
         register_provider(provider)
@@ -392,6 +482,7 @@ def register_builtin_providers() -> None:
     register_provider(CredentialCatalogProvider())
     register_provider(SecureRequestsProvider())
     register_provider(ToolSetupProvider())
+    register_provider(ExecutionSSHProvider())
 
 
 register_builtin_providers()

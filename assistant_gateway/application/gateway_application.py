@@ -40,7 +40,7 @@ class GatewaySession:
     latest_request_text: str | None = None
     updated_at: str | None = None
     # The thread's Run concurrently setting (SessionRecord.parallel_thread).
-    parallel_thread: bool = False
+    parallel_thread: bool = True
 
 
 @dataclass(frozen=True)
@@ -211,7 +211,7 @@ class GatewayApplication(Protocol):
         thread_id: str | None = None,
         canonical_user_id: str | None = None,
     ) -> GatewaySession:
-        """Create and activate a fresh gateway session, with Run concurrently off."""
+        """Create and activate a fresh gateway session, with Run concurrently on."""
 
     async def reply_to_pending_query(
         self,
@@ -269,33 +269,26 @@ class GatewayApplication(Protocol):
         schedule_id: str,
         *,
         paused_until: str,
-        session_key: str | None = None,
     ) -> bool:
-        """Pause one manager-owned scheduled job."""
+        """Pause one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def resume_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Resume one manager-owned scheduled job."""
+        """Resume one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def disable_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Disable one manager-owned scheduled job."""
+        """Disable one scheduled job as the instance's own person (for the operator's command line)."""
 
     async def remove_scheduled_job(
         self,
         schedule_id: str,
-        *,
-        session_key: str | None = None,
     ) -> bool:
-        """Remove one manager-owned scheduled job."""
+        """Remove one scheduled job as the instance's own person (for the operator's command line)."""
 
     def resolve_session(
         self,
@@ -318,6 +311,7 @@ class GatewayApplication(Protocol):
         correlation_id: str | None = None,
         expires_at: str | None = None,
         owner_canonical_user_id: str | None = None,
+        local_path: str | None = None,
     ) -> None:
         """Register validated attachment metadata with gateway-owned state."""
 

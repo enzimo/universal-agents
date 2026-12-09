@@ -10,6 +10,7 @@ from pydantic import ValidationInfo, BaseModel, Field, field_validator, model_va
 from runtime_settings.code_sandbox_contract import CODE_SANDBOX_MODES, CODE_SANDBOX_REQUIRED
 from default_values import SECURITY_LAYER_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.values import parse_bool_env_value
 
 
 class CodeExecutionSecuritySettings(BaseModel):
@@ -213,6 +214,9 @@ class CredentialCatalogSettings(BaseModel):
     secret_cache_ttl_seconds: int = (
         SECURITY_LAYER_DEFAULTS.credential_catalog_secret_cache_ttl_seconds.value
     )
+    notify_on_agent_capture: bool = (
+        SECURITY_LAYER_DEFAULTS.credential_catalog_notify_on_agent_capture.value
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -286,6 +290,23 @@ class CredentialCatalogSettings(BaseModel):
                 "credential catalog secret cache TTL must be non-negative."
             )
         return parsed
+
+    @field_validator("notify_on_agent_capture", mode="before")
+    @classmethod
+    def _validate_notify_on_agent_capture(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            try:
+                return parse_bool_env_value(
+                    "security_layer.credential_catalog.notify_on_agent_capture",
+                    value,
+                )
+            except ValueError:
+                pass
+        raise ValueError(
+            "security_layer.credential_catalog.notify_on_agent_capture must be a boolean."
+        )
 
 
 # Settings of the single-tenant Sealbox setup and of the one-time takeover of
@@ -375,6 +396,49 @@ def reject_removed_tool_credential_env_vars(env: Mapping[str, str] | None = None
     problems = removed_tool_credential_env_problems(env)
     if problems:
         raise ValueError("Removed tool credential variable(s) are set. " + " ".join(problems))
+
+
+# Task-context signing keys that used to live in team.env or Docker secrets.
+# From 0.10, only host certificates issued by the installation authority sign
+# protocol 1 authority tokens (gateway for people's requests, team services as
+# scheduler for scheduled runs and permits), and verifiers read host
+# certificates and revocations from UA1_CERTS.
+REMOVED_SIGNING_KEY_ENV_VARS: tuple[str, ...] = (
+    "ACCESS_GATEWAY_SIGNING_KEY",
+    "ACCESS_SCHEDULER_SIGNING_KEY",
+    "ACCESS_CONTEXT_VERIFY_KEYS",
+)
+
+
+def present_removed_signing_key_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
+    """Names of removed task-context signing-key variables (including _FILE forms) set in ``env``."""
+
+    source = os.environ if env is None else env
+    present: list[str] = []
+    for name in REMOVED_SIGNING_KEY_ENV_VARS:
+        for key in (name, f"{name}_FILE"):
+            if str(source.get(key) or "").strip():
+                present.append(key)
+    return present
+
+
+def removed_signing_key_env_problems(env: Mapping[str, str] | None = None) -> list[str]:
+    """One plain message per removed signing-key variable (or its _FILE form) that is set."""
+
+    return [
+        f"{key} is set, but task-context signing keys were removed in 0.10: host certificates issued by "
+        f"the installation authority now sign and verify protocol 1 authority tokens. Remove {key} from "
+        f"team.env or Docker secrets and unset it."
+        for key in present_removed_signing_key_env_vars(env)
+    ]
+
+
+def reject_removed_signing_key_env_vars(env: Mapping[str, str] | None = None) -> None:
+    """Refuse to start while a removed task-context signing-key variable (or its _FILE form) is set."""
+
+    problems = removed_signing_key_env_problems(env)
+    if problems:
+        raise ValueError("Removed task-context signing key variable(s) are set. " + " ".join(problems))
 
 
 class SealboxSecuritySettings(BaseModel):
@@ -548,6 +612,30 @@ def reject_removed_secure_cli_env_var(env: Mapping[str, str] | None = None) -> N
         )
 
 
+MAX_API_REQUEST_USER_AGENT_LENGTH = 512
+
+
+def normalize_api_request_user_agent(value: Any) -> str:
+    """Default User-Agent for credential.api_request; empty uses the default, only printable ASCII is allowed."""
+
+    if value is None:
+        return SECURITY_LAYER_DEFAULTS.api_request_user_agent.value
+    if not isinstance(value, str):
+        raise ValueError("security_layer.api_request_user_agent must be a string.")
+    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in value):
+        raise ValueError(
+            "security_layer.api_request_user_agent must contain only printable ASCII characters (0x20-0x7E)."
+        )
+    normalized = value.strip()
+    if not normalized:
+        return SECURITY_LAYER_DEFAULTS.api_request_user_agent.value
+    if len(normalized) > MAX_API_REQUEST_USER_AGENT_LENGTH:
+        raise ValueError(
+            f"security_layer.api_request_user_agent must be at most {MAX_API_REQUEST_USER_AGENT_LENGTH} characters."
+        )
+    return normalized
+
+
 class SecurityLayerSettings(BaseModel):
     mode: str = SECURITY_LAYER_DEFAULTS.mode.value
     broker_internal_base_url: Optional[str] = (
@@ -580,6 +668,7 @@ class SecurityLayerSettings(BaseModel):
     tool_setup_recheck_days: int = Field(
         default=SECURITY_LAYER_DEFAULTS.tool_setup_recheck_days.value, ge=0
     )
+    api_request_user_agent: str = SECURITY_LAYER_DEFAULTS.api_request_user_agent.value
 
     @model_validator(mode="before")
     @classmethod
@@ -652,6 +741,11 @@ class SecurityLayerSettings(BaseModel):
     @classmethod
     def _normalize_broker_credentials_dir(cls, value: Any) -> Optional[str]:
         return _normalized_optional_string(value)
+
+    @field_validator("api_request_user_agent", mode="before")
+    @classmethod
+    def _normalize_api_request_user_agent(cls, value: Any) -> str:
+        return normalize_api_request_user_agent(value)
 
     @field_validator("bitwarden_server_url", mode="before")
     @classmethod

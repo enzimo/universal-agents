@@ -51,7 +51,7 @@ from strands import tool
 
 from access_control.safe_open import UnsafePath
 from custom_tools import file_access
-from custom_tools.call_arg_rules import is_report_site_kind
+from custom_tools.call_arg_rules import is_report_site_kind, normalize_site_kind
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats
@@ -165,7 +165,7 @@ def _validate_site_id(site_id: str) -> str:
 
 
 def _normalize_site_kind(value: Any) -> str:
-    normalized = _text(value).lower().replace("-", "_").replace(" ", "_") or "article"
+    normalized = normalize_site_kind(value)
     if normalized not in _SITE_KINDS:
         choices = ", ".join(_SITE_KINDS)
         raise ValueError(f"site_kind must be one of: {choices}.")
@@ -309,28 +309,14 @@ def _current_task_context() -> dict[str, Any]:
     agent = get_agent_ref()
     task_id = "no_active_task"
     conversation_id = None
-    session_key = None
-    channel_name = None
-    chat_id = None
-    thread_id = None
-    gateway_context: Any = None
     if agent is not None and getattr(agent, "task_manager", None) is not None:
         task_id = bound_task_id() or task_id
         task_info = agent.task_manager.get_task_info(task_id) if task_id != "no_active_task" else None
         meta = getattr(task_info, "meta", None)
         conversation_id = getattr(meta, "conversation_id", None)
-        gateway_context = getattr(meta, "gateway_context", None)
-        session_key = getattr(gateway_context, "session_key", None) if gateway_context else None
-        channel_name = getattr(gateway_context, "channel_name", None) if gateway_context else None
-        chat_id = getattr(gateway_context, "chat_id", None) if gateway_context else None
-        thread_id = getattr(gateway_context, "thread_id", None) if gateway_context else None
     return {
         "task_id": task_id,
         "conversation_id": conversation_id,
-        "session_key": session_key,
-        "channel_name": channel_name,
-        "chat_id": chat_id,
-        "thread_id": thread_id,
         "team_id": getattr(agent, "team_id", None),
         "agent_id": getattr(agent, "id", None),
         "named_agent_type": getattr(agent, "named_agent_type", None),
@@ -388,7 +374,7 @@ def _tracking_slug(spec: dict[str, Any], context: dict[str, Any]) -> str:
     explicit = _text(spec.get("url_tracking_id") or spec.get("tracking_id"))
     if explicit:
         return _safe_slug(explicit, fallback="track", max_len=_TRACKING_SLUG_MAX)
-    thread_id = _text(spec.get("thread_id") or context.get("thread_id"))
+    thread_id = _text(spec.get("thread_id"))
     if thread_id:
         return "thread-" + _safe_slug(thread_id, fallback="thread", max_len=_TRACKING_SLUG_MAX - 7)
     conversation_id = _text(spec.get("conversation_id") or context.get("conversation_id"))
@@ -903,7 +889,7 @@ def _render_html(
         "siteKind": site_kind,
         "apiPath": f"/api/sites/{site_id}/chat",
         "signInUrl": SITE_CHAT_SIGN_IN_PATH,
-        "sessionKey": spec.get("session_key") or context.get("session_key"),
+        "sessionKey": spec.get("session_key"),
         "conversationId": spec.get("conversation_id") or context.get("conversation_id"),
         "mirrorToOrigin": bool(spec.get("mirror_to_origin", True)),
     }
@@ -1950,10 +1936,10 @@ def _publish(spec: dict[str, Any], *, site_slug: str, site_kind: str, update_sit
             update_count=previous.update_count + 1 if previous else 0,
             files=digests,
             conversation_id=_optional_text(spec.get("conversation_id") or context.get("conversation_id")),
-            session_key=_optional_text(spec.get("session_key") or context.get("session_key")),
-            channel_name=_optional_text(context.get("channel_name")),
-            chat_id=_optional_text(context.get("chat_id")),
-            thread_id=_optional_text(spec.get("thread_id") or context.get("thread_id")),
+            session_key=_optional_text(spec.get("session_key")),
+            channel_name=None,
+            chat_id=None,
+            thread_id=_optional_text(spec.get("thread_id")),
             task_id=_optional_text(context.get("task_id")),
             team_id=_optional_text(context.get("team_id")),
             agent_id=_optional_text(context.get("agent_id")),

@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from assistant_gateway.adapter_host.channels import (
+    validate_hosted_adapter_channel_name,
+)
 from assistant_gateway.adapter_host.client_state import AdapterHostClientStateStore
 from assistant_gateway.adapter_host.replied_messages import replied_message_to_wire
 from assistant_gateway.adapter_host.runtime import (
@@ -81,23 +84,85 @@ class RemoteChannelBridge:
         *,
         plugin_id: str,
         adapter_instance_id: str,
+        inbound_files_dir: Path,
+        staged_local_paths: dict[str, Path] | None = None,
     ) -> None:
         self._runtime_supplier = runtime_supplier
         self._plugin_id = plugin_id
         self._adapter_instance_id = adapter_instance_id
+        # Where the plugin's own attachment store saves each file a person
+        # sends (``runtime.attachments``), before this bridge uploads it.
+        self._inbound_files_dir = Path(os.path.realpath(inbound_files_dir))
+        self._staged_local_paths: dict[str, Path] = (
+            staged_local_paths if staged_local_paths is not None else {}
+        )
+
+    def _resolve_local_path(self, attachment: UserTaskAttachment) -> Path | None:
+        staged = self._staged_local_paths.get(attachment.attachment_id)
+        if staged is not None:
+            return staged
+        if not self._inbound_files_dir.is_dir():
+            return None
+        for session_dir in self._inbound_files_dir.iterdir():
+            if not session_dir.is_dir():
+                continue
+            for candidate in session_dir.iterdir():
+                if candidate.stem == attachment.attachment_id and candidate.is_file():
+                    return candidate
+        return None
 
     async def handle_inbound(
         self, inbound: ChannelInboundMessage
     ) -> list[ChannelOutboundMessage]:
+        try:
+            return await self._submit(inbound)
+        finally:
+            # The gateway keeps the file (state/uploads) under its retention,
+            # history clean-up and person departure; no plugin reads its own
+            # copy again, and a message is never submitted twice.
+            for attachment in inbound.attachments:
+                self._remove_inbound_copy(attachment)
+
+    def _remove_inbound_copy(self, attachment: UserTaskAttachment) -> None:
+        """Remove the file the plugin's attachment store saved for one attachment of a message.
+
+        Only that store's own file is removed,
+        ``<inbound_files_dir>/<session folder>/<attachment_id><suffix>``
+        (``inbound_attachments.store_inbound_attachment_bytes_with_policy``),
+        never a file the channel itself keeps elsewhere, such as signal-cli's.
+        """
+
+        path = self._staged_local_paths.pop(attachment.attachment_id, None) or self._resolve_local_path(
+            attachment
+        )
+        if path is None:
+            return
+        if (
+            Path(os.path.realpath(path.parent)).parent != self._inbound_files_dir
+            or path.stem != attachment.attachment_id
+        ):
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            LOGGER.warning(
+                "A file a person sent was passed to the gateway, but the adapter host's own copy could not be "
+                "removed. event=adapter_host_inbound_copy_not_removed plugin_id=%s attachment_id=%s error=%s",
+                self._plugin_id,
+                attachment.attachment_id,
+                type(exc).__name__,
+            )
+
+    async def _submit(self, inbound: ChannelInboundMessage) -> list[ChannelOutboundMessage]:
         runtime = self._runtime_supplier()
         attachments = []
         for attachment in inbound.attachments:
-            local_path = attachment.local_path()
-            if not local_path:
+            path = self._resolve_local_path(attachment)
+            if path is None:
                 raise ValueError(
                     "Hosted adapter attachments require a host-local validated file."
                 )
-            payload = Path(local_path).read_bytes()
+            payload = path.read_bytes()
             attachments.append(
                 await runtime.upload_attachment(
                     plugin_id=self._plugin_id,
@@ -236,8 +301,9 @@ class RemoteGatewayApplication:
         conversation_id: str | None,
         correlation_id: str | None = None,
         expires_at: str | None = None,
+        local_path: str | None = None,
     ) -> None:
-        del attachment, session_key, conversation_id, correlation_id, expires_at
+        del attachment, session_key, conversation_id, correlation_id, expires_at, local_path
         # RemoteChannelBridge uploads and registers opaque references at admission.
         return None
 
@@ -392,6 +458,7 @@ def build_python_adapter_host_runtime(
             raise RuntimeError(
                 "The internal Website is gateway-owned and cannot use execution=adapter_host."
             )
+        validate_hosted_adapter_channel_name(descriptor.channel_name)
         configuration = descriptor.validate_configuration(configured.settings)
         dependency_report = descriptor.dependency_probe(configuration)
         if not dependency_report.available:
@@ -411,10 +478,13 @@ def build_python_adapter_host_runtime(
             channel_name=descriptor.channel_name,
             default_session_key=config.user.default_session_key,
         )
+        staged_local_paths: dict[str, Path] = {}
         bridge = RemoteChannelBridge(
             runtime_supplier,
             plugin_id=descriptor.plugin_id,
             adapter_instance_id=adapter_instance_id,
+            inbound_files_dir=local_attachment_dir,
+            staged_local_paths=staged_local_paths,
         )
         runtime_context = InteractiveAppRuntimeContext(
             request_timeout_seconds=config.manager.request_timeout_seconds,
@@ -429,6 +499,7 @@ def build_python_adapter_host_runtime(
                 ),
                 application,
                 register_with_application=False,
+                staged_local_paths=staged_local_paths,
             ),
             outgoing_attachments=outgoing_attachments,
         )

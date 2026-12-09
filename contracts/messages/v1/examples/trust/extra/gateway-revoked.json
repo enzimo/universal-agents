@@ -1,0 +1,40 @@
+{
+  "record": "revocations",
+  "protocol": "1.0",
+  "key": "revocations.install_example",
+  "writer": {
+    "type": "authority",
+    "installation": "install_example",
+    "key_id": "test-authority-key-1"
+  },
+  "sequence": 2,
+  "issued_at": "2026-10-22T04:20:00.000Z",
+  "body": {
+    "installation": "install_example",
+    "revocation_epoch": 2,
+    "entries": [
+      {
+        "certificate_id": "cert_old_host",
+        "runtime": "old-host-1",
+        "key_id": "test-old-host-key-1",
+        "key_expires_at": "2026-11-20T12:00:00.000Z",
+        "membership_epoch": 1,
+        "revoked_at": "2026-10-21T12:00:00.000Z",
+        "reason": "decommissioned"
+      },
+      {
+        "certificate_id": "cert_gateway_1",
+        "runtime": "gateway-1",
+        "key_id": "test-gateway-key-1",
+        "key_expires_at": "2026-11-21T00:00:00.000Z",
+        "membership_epoch": 1,
+        "revoked_at": "2026-10-22T04:20:00.000Z",
+        "reason": "quarantined"
+      }
+    ],
+    "expires_at": "2026-10-23T04:20:00.000Z"
+  },
+  "algorithm": "ed25519",
+  "body_digest": "IW0VXufySh41P7-8L6496ZBmn05Suykc7F7MZRZG3qI",
+  "signature": "hT81r3AHO3B7TIHHL7DgpdS0sg_Dgz7e5uK4mdBIg_ltVw7BS2zyucyPknkNY-u1BcACQicZNGi-5COqidNNAQ"
+}

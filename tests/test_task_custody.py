@@ -1,4 +1,21 @@
-"""One team-wide holder per task (storage.task_custody_repository, custom_agents.task_custody).
+"""Team-wide task custody reads and recovery/archive guards (Step 7b A4).
+
+Authoritative task custody lives in ``team_services_task_custody`` managed by
+``team_services`` (``storage.team_custody_repository``); the legacy host-side
+``runtime_task_custody`` table was retired and dropped in Step 7b (A4).
+
+These tests cover the host-side invariants that remain in
+``storage.runtime_state_repository``, ``custom_agents.task_custody``, and
+``custom_agents.runtime_recovery``:
+- ``save_task_runtime`` never creates ``runtime_task_custody`` and refuses
+  re-saving tasks already archived in ``completed_tasks``;
+- ``commit_task_runtime_recovery`` refuses adopting tasks archived in
+  ``completed_tasks`` or held/closed by another agent in ``team_services_task_custody``;
+- ``restore_runtime_state_for_owner_ids`` leaves out finished or held-elsewhere
+  tasks (and delegations of left-out parents) and stops left-out delegations;
+- startup recovery retries once on conflict and stops/skips appropriately;
+- ``task_custody.decide_admission`` reads ``team_services_task_custody``;
+- missing ``completed_tasks`` archive table is logged once.
 
 Real SQLite and, with LIVE_TEST_POSTGRES_DSN, real PostgreSQL for the storage
 rules; a real TaskManager for saves, removals, clearing and recovery.
@@ -8,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -21,15 +39,13 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.records.task_results import TaskResultUpdate
 from custom_messages.enums import MessageMetaType, ProgressState
 from storage.config import resolve_storage_settings
-from storage.runtime_snapshot_layout import canonical_json
 from storage.runtime_custody import RuntimeRecoveryConflict
+from storage.runtime_snapshot_layout import canonical_json
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.task_custody_repository import (
-    TaskCustodyConflict, TaskCustodyFinished, TaskCustodyTakenOver, TaskCustodyTakeover,
-)
+from storage.task_custody_repository import TaskCustodyFinished
+from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 
 
 def _iso() -> str:
@@ -53,6 +69,54 @@ def _snapshot(*task_ids: str, delegated: dict[str, str] | None = None) -> str:
     return canonical_json(snapshot.model_dump(mode="json"))
 
 
+def _seed_team_custody(
+    storage_settings,
+    *,
+    team_id: str,
+    task_id: str,
+    holder_agent_id: str,
+    holder_agent_type: str = "Worker",
+) -> None:
+    """Seed an authoritative claimed row in ``team_services_task_custody``."""
+
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(storage_settings)
+    repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=team_id,
+            task_id=task_id,
+            root_task_id=task_id,
+            parent_task_id=None,
+            request_id=f"req_{task_id}",
+            task_number=1,
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id=holder_agent_id,
+            dispatch_message_id=f"msg_{task_id}",
+            authority_token=None,
+            person_ref=None,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=None,
+            now=now,
+        )
+    )
+    repo.process_claim(
+        team_id=team_id,
+        task_id=task_id,
+        claimant_agent_id=holder_agent_id,
+        claimant_runtime_id=f"host-{holder_agent_id}",
+        claimant_agent_type=holder_agent_type,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({holder_agent_type}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+
+
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres])])
 def store(request, tmp_path):
     if request.param == "postgres":
@@ -64,6 +128,7 @@ def store(request, tmp_path):
         config = {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "state.db")}}
     settings = resolve_storage_settings(config)
     repo = create_runtime_state_repository(settings)
+    TeamCustodyRepository(settings)
     run = uuid4().hex[:8]
     world = SimpleNamespace(
         repo=repo, settings=settings, team=f"team_{run}", owners=[f"agent_{run}_{n}" for n in range(3)],
@@ -74,10 +139,10 @@ def store(request, tmp_path):
         repo.clear_task_runtime(owner)
 
 
-def _save(world, owner, snapshot, *, takeover=None):
+def _save(world, owner, snapshot):
     world.repo.save_task_runtime(
         owner_agent_id=owner, owner_agent_name=owner, team_id=world.team,
-        owner_named_agent_type="Worker", runtime_state_json=snapshot, custody_takeover=takeover,
+        owner_named_agent_type="Worker", runtime_state_json=snapshot,
         expect_existing=False,
     )
 
@@ -85,53 +150,6 @@ def _save(world, owner, snapshot, *, takeover=None):
 def _holder(world, task_id):
     row = world.repo.get_task_custody(world.team, [task_id]).get(task_id)
     return row.holder_agent_id if row else None
-
-
-def test_a_save_claims_executed_tasks_and_releases_them_when_they_leave(store):
-    a, _b, _c = store.owners
-    work, child = store.task("work"), store.task("child")
-    _save(store, a, _snapshot(work, child, delegated={child: work}))
-    assert _holder(store, work) == a
-    assert _holder(store, child) is None  # a task it delegated is the worker's to hold
-    _save(store, a, _snapshot(store.task("other")))
-    assert _holder(store, work) is None
-    store.repo.clear_task_runtime(a)
-    assert _holder(store, store.task("other")) is None
-
-
-def test_a_second_holder_is_refused_unless_it_names_the_holder_it_replaces(store):
-    a, b, _c = store.owners
-    work = store.task("work")
-    _save(store, a, _snapshot(work))
-    with pytest.raises(TaskCustodyConflict) as refused:
-        _save(store, b, _snapshot(work))
-    assert refused.value.holder_agent_id == a
-    assert store.repo.load_task_runtime_by_owner(b) == []  # the refused save wrote nothing
-    with pytest.raises(TaskCustodyConflict):
-        _save(store, b, _snapshot(work), takeover=TaskCustodyTakeover(work, "someone_else"))
-    _save(store, b, _snapshot(work), takeover=TaskCustodyTakeover(work, a))
-    assert _holder(store, work) == b
-    # Removing the task from the old holder's saved work releases only rows it still holds.
-    _save(store, a, _snapshot(store.task("next")))
-    assert _holder(store, work) == b
-
-
-def test_a_save_that_still_lists_a_task_another_agent_took_over_is_refused(store):
-    """Regression (2026-10-17 review round 2): an admission takeover moves only the
-    custody row. A holder wrongly judged gone kept saving and running the task, so it
-    ran twice. Its save is refused before anything is written, naming the new holder."""
-    a, b, _c = store.owners
-    work, other = store.task("work"), store.task("other")
-    _save(store, a, _snapshot(work, other))
-    _save(store, b, _snapshot(work), takeover=TaskCustodyTakeover(work, a))
-    before = store.repo.load_task_runtime_by_owner(a)[0].runtime_state_json
-    with pytest.raises(TaskCustodyTakenOver) as refused:
-        _save(store, a, _snapshot(work, other, store.task("new")))
-    assert refused.value.holders == {work: b}
-    assert store.repo.load_task_runtime_by_owner(a)[0].runtime_state_json == before
-    assert _holder(store, store.task("new")) is None  # the refused save claimed nothing
-    _save(store, a, _snapshot(other, store.task("new")))  # without the taken task it saves
-    assert (_holder(store, work), _holder(store, other)) == (b, a)
 
 
 def _archive(store, task_id, finished_by):
@@ -145,14 +163,27 @@ def _archive(store, task_id, finished_by):
     )
 
 
+def test_save_task_runtime_never_creates_legacy_runtime_task_custody(tmp_path):
+    """Step 7b A4: host snapshot saves never create or write runtime_task_custody."""
+    db_path = tmp_path / "state.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    repo = create_runtime_state_repository(settings)
+    repo.save_task_runtime(
+        owner_agent_id="worker_a", owner_agent_name="worker_a", team_id="team_1",
+        owner_named_agent_type="Worker", runtime_state_json=_snapshot("t1"), expect_existing=False,
+    )
+    with sqlite3.connect(db_path) as conn:
+        found = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='runtime_task_custody'"
+        ).fetchone()
+    assert found is None
+
+
 def test_a_fresh_claim_never_claims_a_task_the_team_already_finished(store):
-    """Regression (2026-10-18 owner review F1): a worker passed the admission reads,
-    then another worker finished and released the task; the fresh claim inserted a
-    new row and the finished task was queued again. The claim now reads the archive
-    in its own transaction."""
+    """Archive guard inside save_task_runtime refuses re-saving a task already in completed_tasks."""
     a, b, _c = store.owners
     work = store.task("work")
-    _archive(store, work, a)  # a finished it and its save released the row
+    _archive(store, work, a)
     with pytest.raises(TaskCustodyFinished) as refused:
         _save(store, b, _snapshot(work))
     assert (refused.value.task_id, refused.value.finished_by) == (work, a)
@@ -160,19 +191,22 @@ def test_a_fresh_claim_never_claims_a_task_the_team_already_finished(store):
     assert store.repo.load_task_runtime_by_owner(b) == []
 
 
-def test_recovery_moves_custody_and_refuses_a_task_another_agent_took(store):
+def test_recovery_refuses_a_task_another_agent_holds_in_team_services(store):
+    """Read-only team_services_task_custody guard in commit_task_runtime_recovery refuses tasks held elsewhere."""
     a, b, c = store.owners
     work, held = store.task("work"), store.task("held")
     _save(store, a, _snapshot(work))
+    _seed_team_custody(store.settings, team_id=store.team, task_id=work, holder_agent_id=a)
     sources = store.repo.load_task_runtime_by_owner(a)
+    # Adopting work from a into c succeeds at snapshot layer (custody moves via team_services custody.decide).
     store.repo.commit_task_runtime_recovery(sources=sources, replacement=replace(sources[0], owner_agent_id=c))
-    assert _holder(store, work) == c
+    assert store.repo.load_task_runtime_by_owner(c) != []
 
-    _save(store, b, _snapshot(held))
+    # A replacement snapshot that includes a task held by b in team_services_task_custody is refused.
+    _seed_team_custody(store.settings, team_id=store.team, task_id=held, holder_agent_id=b)
     _save(store, a, _snapshot(store.task("mine")))
     raced = store.repo.load_task_runtime_by_owner(a)
     with pytest.raises(RuntimeRecoveryConflict):
-        # A replacement that still includes a task b holds must not commit.
         store.repo.commit_task_runtime_recovery(
             sources=raced, replacement=replace(raced[0], owner_agent_id=c, runtime_state_json=_snapshot(held))
         )
@@ -188,59 +222,11 @@ def _manager(tmp_path, owner: str) -> TaskManager:
     return manager
 
 
-def _admit(manager: TaskManager, task_id: str, *, takeover_from: str | None = None) -> bool:
+def _admit(manager: TaskManager, task_id: str) -> bool:
     return manager.add_task(
         Task(task_id=task_id, parent_task_id="parent", task_type=MessageMetaType.REQUEST, problem_statement="w"),
         MessageHeader(from_agent_id="requester"), MessageMeta(), owner_person_id=None,
-        custody_takeover_from=takeover_from,
     )
-
-
-@pytest.mark.parametrize("taker_finished", [False, True])
-@pytest.mark.parametrize("operation", ["transition", "fail", "complete", "cancel", "history", "result"])
-def test_a_released_task_cannot_commit_a_mutation_or_terminal_effect(tmp_path, operation, taker_finished):
-    """Every task write detects transfer and tells its caller the write did not commit."""
-    original, taker = _manager(tmp_path, "original"), _manager(tmp_path, "taker")
-    _admit(original, "taken")
-    _admit(original, "kept")
-    _admit(taker, "taken", takeover_from="original")
-    if taker_finished:
-        taker.complete_task("taken", _iso())
-    ended, released = [], []
-    original.add_task_terminal_callback(lambda *args: ended.append(args))
-    original.set_custody_lost_listener(released.append)
-    operations = {
-        "transition": lambda: original.try_transition_task_state(
-            "taken", allowed_from={ProgressState.ACCEPTED}, to_state=ProgressState.WAITING,
-            timestamp=_iso(), reason="Wait for work",
-        ),
-        "fail": lambda: original.fail_task("taken", "Late failure", _iso()),
-        "complete": lambda: original.complete_task("taken", _iso()),
-        "cancel": lambda: original.cancel_task("taken", "Late cancellation", _iso()),
-        "history": lambda: original.append_history_entry("taken", "Late history"),
-        "result": lambda: original.update_task_result("taken", TaskResultUpdate(answer="Late answer")),
-    }
-    outcome = operations[operation]()
-    assert outcome == ([] if operation == "complete" else None if operation in {"history", "result"} else False)
-    assert released == [("taken",)] and ended == []
-    assert original.get_task_info("taken") is None and original.get_task_info("kept") is not None
-    saved = RuntimeSnapshotV3.model_validate_json(
-        original.runtime_state_store.load_task_runtime_by_owner("original")[0].runtime_state_json,
-    )
-    assert all(record.task_id != "taken" for record in saved.task_state_projection_records.values())
-    archived = original.get_task_from_db("taken", include_all_agents=True)
-    assert (archived["owner_agent_id"] if archived else None) == ("taker" if taker_finished else None)
-
-
-def test_handing_a_task_back_releases_its_custody(tmp_path):
-    worker = _manager(tmp_path, "worker_a")
-    _admit(worker, "t1")
-    _admit(worker, "t2")
-    worker.remove_task("t1")  # lease-loss wind-down's _release_task
-    holders = worker.runtime_state_store.get_task_custody("team", ["t1", "t2"])
-    assert set(holders) == {"t2"}
-    worker.complete_task("t2", _iso())  # the last task: the snapshot is cleared
-    assert worker.runtime_state_store.get_task_custody("team", ["t2"]) == {}
 
 
 def _delegate_child(manager: TaskManager, parent: str, child: str) -> None:
@@ -272,6 +258,7 @@ def _starting_agent(manager: TaskManager) -> SimpleNamespace:
 def _agent(tmp_path, agent_id="worker_b", holder="worker_a", holder_gone=False, monkeypatch=None):
     manager = _manager(tmp_path, holder)
     _admit(manager, "t1")
+    _seed_team_custody(manager.storage_settings, team_id="team", task_id="t1", holder_agent_id=holder)
     agent = SimpleNamespace(
         id=agent_id, team_id="team", task_manager=_manager(tmp_path, agent_id),
         _logger=logging.getLogger("custody-test"),
@@ -281,7 +268,6 @@ def _agent(tmp_path, agent_id="worker_b", holder="worker_a", holder_gone=False, 
 
 
 def _liveness(monkeypatch, gone: bool) -> list:
-    """The team's owner-liveness rule (agent_liveness, tested there) decides; custody asks it."""
     asked: list = []
 
     def decide(_agent, holder, *, purpose, now=None, **_kwargs):

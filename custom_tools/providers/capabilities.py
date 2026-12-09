@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import ValidationError
 from strands import tool
+from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from custom_agents.generated_agent_provisioning import GeneratedAgentProvisioningService
@@ -183,15 +184,17 @@ async def mcp_connections(
       authorization off, explain the server, get the person's agreement, and call again with
       confirmed=true.
 
-    Agents cannot propose stdio commands, headers, environment values or credential material. Each
-    credential injection names only a slot ({"target_kind": "header", "target_name": "Authorization",
-    "field_name": "api_token", "template": "Bearer {value}"}); the broker fills it from the account
-    linked to the server's tool, and the approver is asked to link one.
+    Agents cannot propose stdio commands, headers, environment values, `server_url_env`, or
+    credential material; `endpoint` must be a literal HTTP(S) or WS(S) URL with no `$` or
+    environment variable references. Each credential injection names only a slot
+    ({"target_kind": "header", "target_name": "Authorization", "field_name": "api_token",
+    "template": "Bearer {value}"}); the broker fills it from the account linked to the
+    server's tool, and the approver is asked to link one.
 
     Args:
         action: What to do; see Actions.
         connection_name: The name to install the server under.
-        endpoint: The server's URL.
+        endpoint: The server's literal HTTP(S) or WS(S) URL (no `$` or env references).
         reason: Why the person's work needs it.
         transport: streamable_http (the default) or sse where the operator allows it.
         tool_name_prefix: A prefix for the server's tool names.
@@ -237,6 +240,8 @@ async def mcp_connections(
     )
     try:
         outcome = await asyncio.to_thread(_propose_connection, agent, fields, reason or "", tool_context, confirmed)
+    except InterruptException:
+        raise
     except ValidationError as exc:
         return json.dumps({"status": "refused", "reason": f"The proposal is not valid: {exc.errors(include_url=False)}"})
     except (AuthorizationOff, PermissionError, *PROPOSAL_REFUSALS) as exc:
@@ -278,9 +283,11 @@ def _propose_hosted(agent: Any, server_name: str, purpose: str, tools: List[Dict
 
 
 def _list_hosted(agent: Any) -> Dict[str, Any]:
-    from custom_agents.providers.mcp_hosting import MCPHostingAdministration
+    from custom_agents.providers.mcp_hosting import MCPHostingAdministration, hosted_status
 
-    return {"hosted_servers": MCPHostingAdministration(_hosting_config(agent)).list_public()}
+    servers = MCPHostingAdministration(_hosting_config(agent)).list_public()
+    # Each status comes from its own row, read once with the rest of it.
+    return {"hosted_servers": [{**server, "status": hosted_status(server)} for server in servers]}
 
 
 def _plan_hosted_change(agent: Any, hosted_server_id: str, operation: str, reason: str) -> Dict[str, Any]:

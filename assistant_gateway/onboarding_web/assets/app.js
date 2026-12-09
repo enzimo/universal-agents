@@ -6,6 +6,9 @@ import { createFinalization } from "./app_finalization.mjs";
 import { createModelSetup } from "./app_model_setup.mjs";
 import { createPageLifecycle, createRequestClient } from "./browser_lifecycle.mjs";
 
+// Protocol 1 carries the team id in message addresses, at most 24 characters (custom_messages.wire.ids).
+const TEAM_ID_MAX_LENGTH = 24;
+
 function mountPage() {
 "use strict";
 const lifecycle = createPageLifecycle(window);
@@ -532,7 +535,7 @@ sharedState.state = {
     beginImportMessage: "",
     beginImportSkipped: [],
     // Let's Begin > Import a team export (app_team_import.mjs).
-    teamImport: { loaded: false, loading: false, exports: [], importDir: "", problem: "", selected: "", message: "", failed: false, opening: false },
+    teamImport: { loaded: false, loading: false, exports: [], importDir: "", problem: "", selected: "", message: "", failed: false, opening: false, question: null, newTeamId: "", teamIdError: "", choosing: false },
     secretsFromEnvironment: window.localStorage.getItem(sharedState.SECRETS_FROM_ENVIRONMENT_STORAGE_KEY) === "true",
     sourceEnvFilename: "",
     sourceEnvContent: "",
@@ -613,6 +616,7 @@ sharedState.state = {
     credentialCatalogDefaultWriteSource: window.localStorage.getItem("ua.preview.security.credential_catalog.default_write_source") || "sealbox",
     credentialCatalogCollectionSessionTtlSeconds: appearance.loadNumberSetting("ua.preview.security.credential_catalog.collection_session_ttl_seconds", 900, 1, 86400),
     credentialCatalogSecretCacheTtlSeconds: appearance.loadNumberSetting("ua.preview.security.credential_catalog.secret_cache_ttl_seconds", 300, 0, 86400),
+    credentialCatalogNotifyOnAgentCapture: window.localStorage.getItem("ua.preview.security.credential_catalog.notify_on_agent_capture") !== "false",
     bitwardenServerUrl: window.localStorage.getItem("ua.preview.security.bitwarden_server_url") || "",
     sealboxEnabled: window.localStorage.getItem("ua.preview.security.sealbox.enabled") !== "false",
     sealboxManageService: window.localStorage.getItem("ua.preview.security.sealbox.manage_service") !== "false",
@@ -1489,7 +1493,8 @@ function composedInstanceName() {
   }
 
 function composedTeamId() {
-    return "team_" + slugFromAssistantName();
+    // At most 24 characters, the cap protocol 1 gives team ids (onboarding_engine.team_id_answer).
+    return ("team_" + slugFromAssistantName()).slice(0, TEAM_ID_MAX_LENGTH).replace(/_+$/, "");
   }
 
 function validateTeamSkillReposBeforeNext() {
@@ -2323,6 +2328,7 @@ function renderSafetyAdvanced() {
         ], "ua.preview.security.credential_catalog.default_write_source", "credentialCatalogDefaultWriteSource"));
         catalogGrid.appendChild(advancedInput("Collection session TTL seconds", "number", sharedState.state.credentialCatalogCollectionSessionTtlSeconds, "ua.preview.security.credential_catalog.collection_session_ttl_seconds", "credentialCatalogCollectionSessionTtlSeconds", { min: 1 }));
         catalogGrid.appendChild(advancedInput("Secret cache TTL seconds", "number", sharedState.state.credentialCatalogSecretCacheTtlSeconds, "ua.preview.security.credential_catalog.secret_cache_ttl_seconds", "credentialCatalogSecretCacheTtlSeconds", { min: 0 }));
+        catalogGrid.appendChild(advancedToggle("Notify on agent credential capture", sharedState.state.credentialCatalogNotifyOnAgentCapture, "ua.preview.security.credential_catalog.notify_on_agent_capture", "credentialCatalogNotifyOnAgentCapture"));
         body.appendChild(catalogGrid);
 
         var bitwardenGrid = renderAdvancedGrid();

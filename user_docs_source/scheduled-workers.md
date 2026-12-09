@@ -72,6 +72,19 @@ every poll. A full TeamLead queue can still prevent review admission. Use
 **Settings → Tasks** to inspect and remove stale queued work; preserve valid work
 and repair the schedule blocker. Increasing the task limit does not fix that blocker.
 
+## Fixed-message reminders and schedule-kind defaults
+
+Not every scheduled job needs a model turn. When a schedule only needs to send
+set reminder text on a cadence (for example, a weekly standup prompt or daily
+check-in), ask your agent to create a fixed reminder (or use **Switch to fixed
+reminder** on an existing schedule in the chat's runtime controls → **Schedules**
+view). Team services deliver the reminder directly without waking any agent
+model or consuming token budget.
+
+For recurring work that does run a specialist, administrators can configure
+team-wide **schedule-kind defaults** mapping each recurring work category to its
+default specialist type so new schedules pick the right worker consistently.
+
 ## Give a scheduled worker its access
 
 A scheduled job a worker runs for a person holds its own access ("access
@@ -112,20 +125,41 @@ With authorization off every tool is available, so there is nothing to give.
 ## Who signs a scheduled run
 
 Every scheduled run must show whom it works for, or the access checks refuse
-every tool call ("Nobody verifiably asked for this task"). Only the TeamLead
-process holds the scheduler's signing key.
+every tool call ("Nobody verifiably asked for this task"). No process that runs
+a model (neither TeamLead nor any worker) holds a signing key. Instead, the
+team services process (`team-services`) holds the `scheduler` role in its host
+certificate and signs every scheduled run's authority token and schedule permit.
 
-TeamLead signs one permit per schedule. It says the schedule's runs work for
-its owner, and it lasts 30 days; TeamLead renews it a week before it runs out
-and checks it again whenever the schedule gets a new owner. A worker listed
-under `startup_agents` runs as its own process: when it takes a due schedule,
-it attaches that permit to the run and starts it without contacting TeamLead.
-Workers that TeamLead starts itself sign their runs directly.
+Team services signs one standing permit per active schedule. It says the
+schedule's runs work for its owner (or as system work for no person on built-in
+system-work schedules), and it lasts at most 7 days; team services renews it
+when fewer than 2 days remain and re-checks it whenever the schedule's owner
+changes. When a worker or TeamLead claims a due schedule, it attaches that
+standing permit to the run and starts without asking team services for a fresh
+signature. A permit-backed run lasts up to 7 days from when it started: if the
+standing permit captured at run start expires while the run is waiting (for
+example on an access approval), the verifier checks the schedule's current
+renewed permit for the same schedule, owner, and vouching state, and stops the
+run if renewal was refused or the schedule changed. If a schedule has no usable
+permit yet (for example right after creation, or a heartbeat item), the claiming
+agent asks team services over NATS (`run_context.sign` on `svc.scheduler`),
+which checks the live claim against the asking agent's session and signs a
+per-run authority token.
 
-The permit does not record the owner's roles. Each time a run's tool call is
-checked, the owner's current roles and standing are read (at most 30 seconds
-old), so a role change, a disabled or removed owner, or a deleted or turned-off
-schedule takes effect on the run within 30 seconds.
+Neither the permit nor a run token records the owner's roles. Each time a run's
+tool call is checked, the owner's current roles and standing are read live from
+the team's people records (cached at most 30 seconds for permits), so a role
+change, a disabled or removed owner, or a deleted or turned-off schedule takes
+effect on the run within 30 seconds.
+
+A person's schedule gets full owner roles only when the owner vouched for it
+(created or replaced directly from that person's own request, imported as
+vouched, converted from a vouched 0.9 schedule, or managed by Universal Agents
+itself). A schedule created from inside another scheduled run is stored
+unvouched (`owner_vouched = 0`): it still runs, using a signed unvouched marker
+that gives the run no owner roles (`person_roles = ()`), so reminders can still
+reach the owner while most tool calls are refused until the owner replaces or
+recreates the schedule directly.
 
 A one-time reminder and the last run of a repeating job keep their schedule
 and job access until that run finishes, even when a new worker takes the run
@@ -136,24 +170,19 @@ move a job's end date later while its last run is still working, the job
 continues; if you make a running one-time reminder repeat, it keeps its new
 runs.
 
-TeamLead gives a person's schedule a permit only when the person is active and
-the schedule was saved from that person's own request (or is managed by
-Universal Agents itself). A schedule without a permit still runs: the worker
-then asks TeamLead to sign that one run, as for a schedule TeamLead has not
-looked at yet (it looks at new schedules within about a minute). TeamLead
-signs only a run the worker has actually taken, for the schedule's owner. If
-TeamLead is stopped, refuses, or does not answer within 20 seconds, the worker
-does not start the run. The schedule stays due and is tried again after the
-retry wait (`agent.schedule_workers.defaults.retry_backoff_seconds`, 30 seconds
-by default), so a run can start late while TeamLead restarts, but it never runs
-without its signature.
+If team services is stopped, refuses, or does not answer within 20 seconds when
+a claiming agent needs a per-run signature, the worker does not start the run.
+The schedule stays due and is tried again after the retry wait
+(`agent.schedule_workers.defaults.retry_backoff_seconds`, 30 seconds by
+default), so a run can start late while team services restarts, but it never
+runs without a verified signature.
 
 To follow this in the logs, look for `schedule_permit_issued`,
-`schedule_permit_renewed` and `schedule_permit_refused` (TeamLead, with the
+`schedule_permit_renewed` and `schedule_permit_refused` (team services, with the
 reason), `scheduled_run_permit_attached` (the worker used the permit),
-`scheduled_run_context_signed` and `scheduled_run_context_refused` (TeamLead
-signed or refused one run), and `scheduled_run_not_started_unsigned` (the
-worker, with the reason).
+`scheduler_run_context_signed`, `scheduler_run_context_signed_unvouched` and
+`scheduler_run_context_refused` (team services signed or refused one run), and
+`scheduled_run_not_started_unsigned` (the worker, with the reason).
 
 ## Upgrade and existing work
 
@@ -452,12 +481,16 @@ saved tool outputs past their retention periods
 and gives the run the counts to record. Then it checks every schedule
 (settings under `agent.schedule_maintenance.stale_schedules`):
 
-- It ends the work of anyone an administrator disabled or removed
-  (`/user disable`, `/user remove`), in case that did not finish when it
-  happened: their schedules are deleted, and the team's own schedules they
-  owned move to another active administrator, who is told in the Inbox. It
-  also deletes the held folder, memory, own knowledge pages and conversations of removed people
-  once `gateway.users.removed_data_retention_days` has passed.
+- Departed-person cleanup and expired-hold purges are owned by `team_services`
+  at startup and on its periodic upkeep sweeps: it ends any remaining work of
+  anyone an administrator disabled or removed (`/user disable`, `/user remove`),
+  deletes their schedules, moves the team's own schedules they owned to another
+  active administrator (who is told in the Inbox), and deletes the held folder,
+  memory, own knowledge pages and conversations of removed people once
+  `gateway.users.removed_data_retention_days` has passed. Before each
+  maintenance run, the stale-schedule check reads `team_services`'s latest
+  sweep summary and reports any remaining departed-owner schedules to
+  administrators.
 - Owners get one Inbox notice listing their schedules that look unused: turned
   off for at least 30 days, paused more than 90 days ahead, set up for an agent
   type that no longer exists, or tied to a closed objective. Nothing changes
@@ -660,7 +693,9 @@ While a task is in a timed wait:
   stop them) clears the wait record cleanly, and nothing resumes when the timer
   would have expired.
 - **Worker wind-down stops waits that outlast the shutdown deadline.** When a
-  worker loses its launch lease and winds down, any waiting timed wait whose
+  worker winds down (it lost its launch lease, or it is a pool worker that
+  stops taking work after an upgrade, see
+  [Operator controls and diagnosis](#operator-controls-and-diagnosis)), any waiting timed wait whose
   scheduled resume time is already after the worker's shutdown deadline
   (`agent.schedule_workers.lease_loss_wait_timeout_seconds`, default 30
   minutes) and that does not already have an answer ready stops immediately
@@ -828,11 +863,27 @@ system timers. Their timing and targets are protected:
 
 ## Operator controls and diagnosis
 
+Schedule lists and pause, resume, disable and remove commands are answered by the
+team services. They show only schedules you own in the current team. If the service
+or its storage cannot answer, the command explains the failure instead of showing an
+empty list. Refresh a stale list before trying a refused change again.
+
+`/pause schedule <id> <until_iso>` accepts an ISO date and time. A time without an
+offset uses your time zone; include an offset for a time skipped or repeated by a
+daylight saving change. For example, `2030-01-01T09:30:00+01:00` is unambiguous.
+If an older schedule contains an invalid pause time, its card explains the problem
+and remains available to resume or remove.
+
 Both `config.yaml` and `instance_config.yaml` use `agent.schedule_workers` for
 lead-managed eligibility and timing defaults, plus the operator-owned
 `default_startup_policy_enabled` switch (true by default), kill switch, explicit
 denies, capacity/rate limits, timing ceilings,
-review interval, and evidence retention. Type overrides live under
+review interval, and evidence retention (`agent.schedule_workers.retention_days`,
+14 days by default: hourly batched pruning removes finished run receipts for
+both live and deleted schedules and ended launch records older than this while
+keeping unfinished runs, each live schedule's current `next_fire_at` replay
+receipt, and each live schedule's newest finished receipt, and closes stuck
+unfinished receipts older than 7 days as `expired`). Type overrides live under
 `agent_types.<Type>.agent.schedule_worker_rules`. The lead cannot change the
 operator controls. These settings are read from the saved
 `<instance_root>/instance_config.yaml` on every check, so a saved change applies
@@ -854,9 +905,9 @@ under their own rules.
 
 Schedules continue to use the shared database claim path. The startup service
 counts only workers registered in the local process; a remote NATS listener cannot
-suppress a needed local start. NATS carries worker
-presence, notices that an access request was decided, and the chat messages about
-stuck schedules. The scheduler does
+suppress a needed local start. NATS carries each worker's signed record of
+whether it is live and busy, notices that an access request was decided, and the
+chat messages about stuck schedules. The scheduler does
 not publish a second copy of the scheduled payload to a worker queue.
 
 A worker renews its launch lease on every scheduler pass. If it cannot renew for
@@ -866,13 +917,27 @@ worker then winds down instead of continuing without custody:
 
 - It stops taking new work and returns tasks it has not started, and the task it
   was running, to the TeamLead.
-- Tasks that were waiting for an answer from a person or a delegated subtask may
-  still finish on that worker for up to `lease_loss_wait_timeout_seconds`
-  (30 minutes by default). After that, the requester receives a failed result
-  explaining that no reply arrived in time. A timed wait due before that
-  deadline is also kept and resumed on that worker, while a timed wait that ends
-  after the deadline fails immediately with a message to the requester.
+- Tasks that were waiting for an answer from a person, a delegated subtask, or
+  a timed wait due before the deadline may still finish on that worker for up
+  to `lease_loss_wait_timeout_seconds` (30 minutes by default). After that, the
+  requester receives a failed result explaining that the reply or wait did not
+  finish in time. A timed wait that ends after the deadline fails immediately
+  with a message to the requester.
 - The worker exits once it holds no unfinished task.
+
+Both pool workers and startup workers wind down the same way, without any fault,
+when an upgrade leaves their process on a different message format (message
+contract) than the rest of the installation, or when their partition is handed
+over to another host: they stop taking new work, finish the turns they are
+running, hand back unstarted and queued tasks via protocol 1 `task.handback`,
+and apply `agent.schedule_workers.lease_loss_wait_timeout_seconds` (30 minutes
+by default) to already-started tasks waiting on a reply or timed wait. Tasks
+returned for another message contract or a partition handover do not count as
+interruptions. Pool workers exit once they hold no unfinished tasks; startup
+workers stay attached until the host flushes outboxes and closes their session.
+Only the TeamLead does not hand back person requests during a drain: it finishes
+already-admitted person requests, including a timed wait of up to 24 hours,
+before the old process is replaced.
 
 The TeamLead sends returned tasks to another worker of the same type, starting
 one when none is available, and the result still goes to whoever asked. A task

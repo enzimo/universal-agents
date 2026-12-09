@@ -16,14 +16,17 @@ must use the explicit build-only mode when dispatching the container workflow.
 
 GitHub Actions artifacts and logs use seven-day retention across the organization.
 The skill-installation canary and fast tests must pass, but archiving their evidence
-runs afterward and reports upload failures as warnings. Documentation pull requests
-test and build the site without uploading it. Main pushes, stable release tags and
+runs afterward and reports upload failures as warnings. Stable release tags and
 manual runs on main or stable tags upload the Pages site, and that upload must
-succeed before deployment. Container builds
+succeed before deployment; manual runs on other refs test and build the site
+without uploading it. Container builds
 and image publication do not require these stored artifacts.
 
-The fast job allows 75 minutes for setup, the complete hermetic suite, and
-mandatory runner cleanup. A successful suite took 50 minutes on the shared
+The fast job's matrix runs the normal and previous-minor upgrade profiles as
+separate jobs. Each allows 75 minutes for setup, one complete hermetic suite,
+and mandatory runner cleanup. Checks that do not depend on the database
+(access-policy validation, SkillSpector, the GitHub skill-installation canary
+and its evidence, runner tests) run only in the normal profile's job. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
 previous one-hour deadline. It stops at the first failure so its traceback is
 reported before a later deadline can hide it, and reports the slowest tests
@@ -56,12 +59,34 @@ administration permission. A maintainer can receive it through a delegated
 runner administration role while their base organization membership remains
 `member`.
 
+## When CI runs
+
+The test, security, dependency-audit and personal-details workflows run only when
+a release-candidate tag (`vX.Y.Z-rc.N`) is pushed, or when someone starts them by
+hand (`workflow_dispatch`). Pull requests, branch pushes, beta and stable tags
+start none of them, and nothing runs on a schedule except the nightly check of
+`main`. The runner is shared and the full set takes over an hour, so it is spent
+on candidates that are published.
+
+The real-browser probes (`tests/test_*_browser.py`, such as
+`tests/test_broker_card_browser.py` for the broker cards in Web Chat) are
+opt-in and run in no workflow, because they need Node Playwright with Chromium
+on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` before tagging a
+release that touches Web Chat or the broker's pages.
+
+Before pushing, run the tests the change affects and the static checks locally,
+as `AGENTS.md` asks; the git hooks in `.githooks` run the personal-details check
+before every commit and push. A release candidate's run compares it with `main`:
+the personal-details scan reads the commits it adds, and the complexity report
+covers the functions it changes. The documentation workflow runs only for
+stable release tags and when started by hand (see the next section).
+
 ## Public documentation publishing
 
 `publish-docs.yml` uses GitHub-hosted `ubuntu-24.04` runners for both build and
-deployment. Documentation PRs use disposable hosted machines, including fork
-PRs. The managed local runners accept explicitly approved repositories and
-same-repository work under the installed public-job policy described below.
+deployment, so documentation never runs on the shared hosts. The managed local
+runners accept explicitly approved repositories and same-repository work under
+the installed public-job policy described below.
 
 The documentation job installs RTK 0.51.0 from its upstream Linux release with a
 pinned SHA-256 through a JavaScript action before running any shell steps. The
@@ -75,11 +100,10 @@ In the repository's **Settings > Pages > Build and deployment**, set **Source** 
 **GitHub Actions**. The existing workflow builds the MkDocs sources under
 `user_docs_source/`; no suggested Jekyll or static HTML template is needed.
 
-Pushes to `main` and stable `vX.Y.Z` tags publish after all documentation checks and
-the strict build pass. To publish the current main manually, open **Actions >
-Publish Documentation > Run workflow**, select `main`, and run it. Pull requests
-validate with read-only repository access and never upload or deploy. The build
-job has `pages: read` to read the site's base URL; only deployment has
+Stable `vX.Y.Z` tags publish after all documentation checks and the strict build
+pass. Pull requests and branch pushes start no run ("When CI runs" above). To
+publish the current main, open **Actions > Publish Documentation > Run workflow**,
+select `main`, and run it. The build job has `pages: read` to read the site's base URL; only deployment has
 `pages: write` and `id-token: write`. Manual runs on feature branches or
 pre-release tags cannot deploy. The `github-pages`
 environment must allow `main` and stable release tags if deployment protection
@@ -383,12 +407,10 @@ track a known release run. Keep this process outside the runner work directory;
 job cleanup removes that directory. Review failures or the final summary instead
 of repeatedly fetching logs. Remove downloaded evidence when it is no longer needed.
 
-Documentation-only commits skip runtime test profiles and native desktop builds;
-the documentation workflows still validate the guides. Runtime documentation CI
-also exercises the served pages, onboarding links, channel references, and guide
-routes before uploading the site, so stale documentation assertions fail in the
-small documentation job rather than waiting for the full runtime profile. Dependency audits run for
-dependency changes and weekly. Native AMD64/ARM64 runtime images build in parallel
+Runtime documentation CI exercises the served pages, onboarding links, channel
+references, and guide routes before uploading the site, so stale documentation
+assertions fail in the small documentation job rather than waiting for the full
+runtime profile. Native AMD64/ARM64 runtime images build in parallel
 on WSL 2 and the Mac. Desktop release tags promote five installers from successful
 main-branch builds of the exact commit, verifying GitHub artifact digests. Tag only
 after those builds succeed and before their seven-day artifact retention expires;
@@ -482,7 +504,7 @@ workflow. Its `--kind` option prints `stable`, `beta`, `rc` or `nightly`.
 | Tag | Made by | GitHub release | Image tags | Docs site |
 |-----|---------|----------------|------------|-----------|
 | `vX.Y.Z` | a person, per the release process | release, may become Latest | `X.Y.Z`, `X.Y`, `X`, `latest` | published |
-| `vX.Y.Z-beta.N`, `vX.Y.Z-rc.N` | a person (signed tag on `main`) | pre-release, never Latest | `X.Y.Z-beta.N` only | not built |
+| `vX.Y.Z-beta.N`, `vX.Y.Z-rc.N` | a person (signed tag on `main`, or on the development branch `release/X.Y` while one is open) | pre-release, never Latest | `X.Y.Z-beta.N` only | not built |
 | `vX.Y.Z-nightly.YYYYMMDDHHMM` | `nightly.yml` | pre-release, never Latest | `X.Y.Z-nightly.…` only | not built |
 
 `N` starts at 1 and has no leading zeros. Generated release notes always start
@@ -494,6 +516,8 @@ but no setup-guide attachment: the tracked guide installs the last stable
 version. Existing pre-releases are marked as pre-releases and removed from
 Latest on a rerun, which also removes any stale setup-guide attachments.
 
+While a development branch is open, `main` stays at the last release, so nightlies stop until
+it is merged; a testing candidate of the branch is a beta or release-candidate tag on it.
 `nightly.yml` runs daily at 03:17 UTC and can be started by hand from `main`.
 When `main` has changed since the newest nightly, it creates the pre-release
 `v{next patch}-nightly.{UTC minute}` on that commit (notes: "Nightly build of main

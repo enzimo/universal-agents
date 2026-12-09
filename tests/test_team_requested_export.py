@@ -7,8 +7,11 @@ submitted as the browser does; the export process
 the operator, writes the archive into ``exports/`` and reports the result,
 which the page and its status route show. Also covered: a person who is no
 longer an owner when the export runs gets a refusal on the page and no file;
-the file is given to the data folder's owner when the export runs as root; and
-the request and result helpers (``transfer_codec.export_requests``).
+the file is given to the data folder's owner when the export runs as root; an
+instance on an external NATS server gets the export's ``NATS:`` line on the
+result, the page, the chat message and in the log (also when the archive's
+parts could not be read afterwards), and notices past the result's bound stay
+in the log; and the request and result helpers (``team_transfer.export_requests``).
 """
 
 from __future__ import annotations
@@ -23,22 +26,24 @@ import pytest
 from aiohttp.test_utils import TestServer
 
 from access_control.caller_tokens import CALLER_GATEWAY, derive_caller_token
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository
 from storage.gateway_state_repository import create_gateway_state_repository
-from transfer_codec import crypto
-from team_transfer import requested_export
+from team_transfer import crypto, requested_export
 from team_transfer.broker_credentials import BrokerCredentialsSection
-from transfer_codec.container import TransferReader
-from transfer_codec.export_requests import (
+from team_transfer.container import TransferReader
+from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     TeamExportRequestV1,
+    TeamExportResultV1,
     take_export_request,
 )
 from team_transfer.people import PeopleSection
+from team_transfer.sections import RecordOutcome
+from team_transfer.service import import_team
 from team_transfer.settings import SettingsSection
 from tests.broker_access_support import open_gate
 from tests.pinned_memory_support import new_instance
@@ -63,8 +68,8 @@ def _instance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     AccessRepository(config.manager_storage_settings).replace_people(
         TEAM,
         [
-            TeamPersonV1(team_id=TEAM, person_id="usr_owner", standing=PersonStanding.ACTIVE, roles=("owner", "admin"), changed_at_utc=now),
-            TeamPersonV1(team_id=TEAM, person_id="usr_member", standing=PersonStanding.ACTIVE, roles=("member",), changed_at_utc=now),
+            TeamPersonV1(person_ref=new_person_ref(), team_id=TEAM, person_id="usr_owner", standing=PersonStanding.ACTIVE, roles=("owner", "admin"), changed_at_utc=now),
+            TeamPersonV1(person_ref=new_person_ref(), team_id=TEAM, person_id="usr_member", standing=PersonStanding.ACTIVE, roles=("member",), changed_at_utc=now),
         ],
         at=now,
     )
@@ -154,6 +159,20 @@ async def test_an_owners_export_collects_the_passphrase_writes_the_archive_and_e
         if path.is_file() and path.suffix != ".uatransfer":
             data = path.read_bytes()
             assert PASSPHRASE.encode() not in data and GITHUB_TOKEN.encode() not in data, path
+
+    # Round trip: the archive /upgrade wrote imports into a fresh instance of this version.
+    # (Its stored sign-in goes through the running broker; tests/test_team_transfer_broker_credentials.py.)
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    target = tmp_path / "fresh"
+    with TransferReader.open(archive, PASSPHRASE) as reader:
+        plan = import_team(reader, target, dry_run=False, sections=(SettingsSection(), PeopleSection()))
+    assert plan.by_outcome(RecordOutcome.REFUSED) == []
+    imported = create_gateway_state_repository(
+        GatewayInstanceConfig.load(target / "instance_config.yaml").state_storage_settings
+    )
+    assert [(m.team_id, m.role, m.status) for m in imported.list_team_memberships("usr_owner")] == [(TEAM, "owner", "active")]
+    assert imported.get_gateway_user("usr_member").display_name == "Ben Ode"
 
 
 @pytest.mark.asyncio
@@ -275,3 +294,131 @@ async def test_the_supervisor_reports_a_killed_export_and_removes_its_half_writt
 
 
 # -- second review (2026-11-14) ------------------------------------------------------
+
+
+# --- The export's notices (an external NATS server) -----------------------------------------------
+
+EXTERNAL_NATS = "nats://nats.example.invalid:4222"
+NATS_PASSWORD_VALUE = "external-nats-password-value"
+
+
+def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
+
+    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    import team_transfer.registry as registry
+    from team_transfer.operator_secrets import OperatorSecretsSection
+
+    config_path = _instance(tmp_path, monkeypatch)
+    # The shell running the tests may set any of these (tests/test_team_transfer_operator_secrets.py).
+    for name in (*NATS_DECISION_ENV_NAMES, *REMOVED_NATS_AUTH_ENV_VARS, "TEAM_LOCAL_NATS_ENABLED"):
+        for form in (name, f"{name}_FILE"):
+            monkeypatch.delenv(form, raising=False)
+    team_env = config_path.parent / "team.env"
+    team_env.write_text(
+        team_env.read_text() + f"NATS_URL={EXTERNAL_NATS}\nNATS_USER=nats-user\nNATS_PASSWORD={NATS_PASSWORD_VALUE}\n"
+    )
+    monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (*registry.TRANSFER_SECTIONS, OperatorSecretsSection()))
+    return config_path
+
+
+def _cannot_describe(_manifest):
+    raise RuntimeError("cannot describe")
+
+
+COMPOSE_NATS = "nats://compose.example.invalid:4222"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_incomplete", [False, True], ids=["described", "report_incomplete"])
+@pytest.mark.parametrize("compose_address", [False, True], ids=["team_env_address", "compose_address"])
+async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    report_incomplete: bool,
+    compose_address: bool,
+) -> None:
+    """F3 (GEN-1): the NATS lines ``team export`` prints reach /upgrade's result, page and chat message, and the log.
+
+    Without them an owner moving a team on an external NATS server starts the new instance with its own
+    server, cutting off remote workers. A result whose parts could not be read afterwards keeps them too.
+    With ``compose_address`` the instance's container sets another NATS_URL than team.env (the supervisor
+    starts the export with that environment), so the first line comes too, worded for /upgrade (C14).
+    """
+
+    from assistant_gateway.application.broker_session_watch import WATCH_FINISHED, BrokerSessionOutcome
+    from assistant_gateway.application.team_exports import team_export_result_text
+    from secure_tool_broker import team_export_page
+    from team_transfer.export_requests import NOTICES_HEADING
+
+    config_path = _export_with_external_nats(tmp_path, monkeypatch)
+    if compose_address:
+        monkeypatch.setenv("NATS_URL", COMPOSE_NATS)
+    layout = InstanceLayout.at(config_path.parent)
+    if report_incomplete:
+        monkeypatch.setattr(requested_export, "export_sections", _cannot_describe)
+    server = await _serving_broker(monkeypatch)
+    try:
+        page = await _submitted_page(server, "usr_owner")
+        request = take_export_request(layout.team_export_requests_dir)
+        assert request is not None
+        with caplog.at_level("INFO", logger=requested_export.__name__):
+            result = await asyncio.to_thread(
+                requested_export.run_requested_export, config_path, export_id=request.export_id, owner_person_id="usr_owner"
+            )
+        status = await _page_status(server, page)
+        async with aiohttp.ClientSession() as client:
+            shown = await (await client.get(server.make_url(page))).text()
+    finally:
+        await server.close()
+
+    assert result.ok and (result.note == requested_export.REPORT_INCOMPLETE_NOTE) is report_incomplete
+    *unused, notice = result.notices
+    assert notice.startswith("NATS: the server is external (operator mode).")
+    assert "assistant_cli nats external-account-setup" in notice
+    assert "do not travel: TEAM_LOCAL_NATS_ENABLED=false, NATS_URL." in notice
+    if compose_address:
+        # The line reads right where the owner sees it: the export ran in the instance's own environment.
+        (first,) = unused
+        assert first.startswith(
+            "NATS: with the environment this export ran in (the instance's own, under /upgrade) laid over team.env, "
+            "the instance would use NATS_URL, which this export did not use."
+        )
+        assert "this command" not in first
+    else:
+        assert unused == []
+    notices = list(result.notices)
+    for each in notices:
+        assert EXTERNAL_NATS not in each and COMPOSE_NATS not in each and NATS_PASSWORD_VALUE not in each, "names only"
+    assert status["status"] == "success" and status["result"]["notices"] == notices
+    listed = "".join(f"<li>{team_export_page._e(each)}</li>" for each in notices)
+    assert f"<h2>{NOTICES_HEADING}</h2><ul>{listed}</ul><h2>Next steps</h2>" in shown
+    chat = team_export_result_text(BrokerSessionOutcome(WATCH_FINISHED, status))
+    bullets = "".join(f"\n- {each}" for each in notices)
+    assert f"\n\n{NOTICES_HEADING}:{bullets}\n\nNext steps:\n1. " in chat
+    logged = [record.getMessage() for record in caplog.records if "event=team_export_notice " in record.getMessage()]
+    assert logged == [f"Team export notice. event=team_export_notice export_id={request.export_id} notice={each}" for each in notices]
+
+
+def test_notices_past_the_results_bound_stay_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    """A published archive's result must always validate, so notices beyond the bound are logged, not dropped silently."""
+
+    from team_transfer.export_requests import EXPORT_NOTICES_MAX
+
+    many = [f"Notice {number}." for number in range(EXPORT_NOTICES_MAX + 2)]
+
+    with caplog.at_level("INFO", logger=requested_export.__name__):
+        kept = requested_export._result_notices([*many, "", "  "], "exp_aaaaaaaaaaaaaaaaaaaaaa")
+
+    assert kept == tuple(many[:EXPORT_NOTICES_MAX])
+    TeamExportResultV1(
+        export_id="exp_aaaaaaaaaaaaaaaaaaaaaa", team_id=TEAM, owner_person_id="usr_owner", ok=True, notices=kept
+    )
+    assert caplog.text.count("event=team_export_notice ") == EXPORT_NOTICES_MAX + 2
+    assert f"event=team_export_notices_cut export_id=exp_aaaaaaaaaaaaaaaaaaaaaa shown={EXPORT_NOTICES_MAX} " in caplog.text
+    with pytest.raises(ValueError):
+        TeamExportResultV1(
+            export_id="exp_aaaaaaaaaaaaaaaaaaaaaa", team_id=TEAM, owner_person_id="usr_owner", ok=True, notices=tuple(many)
+        )

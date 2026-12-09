@@ -38,7 +38,7 @@ from storage.agent_launch_repository import AgentLaunchRepository
 from storage.agent_launch_repository import LaunchCapacity
 from tests.test_schedule_worker_service import lead  # noqa: F401
 from tests.test_schedule_worker_transactions import make_launch
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
 
 DEAD = "agent_dead_worker"
 TEST = LivenessPurpose.STARTUP_TAKEOVER
@@ -57,6 +57,8 @@ def held_work(
     lead, owner: str = DEAD, state: ProgressState = ProgressState.WAITING, *, signed=False, task_id: str = "work-1"
 ):
     # One agent holds a task at a time (runtime_task_custody), so two holders need two task ids.
+    if signed:
+        use_broker_authority_verifier()
     task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Fetch candles")
     snapshot = RuntimeSnapshotV3(
         schema_version=3,
@@ -66,7 +68,7 @@ def held_work(
                 header=MessageHeader(response_routing_key="gateway"),
                 meta=MessageMeta(gateway_context=GatewayContext(
                     canonical_user_id="owner",
-                    task_context=context_signer().issue(team_id="team", person_id="owner") if signed else None,
+                    task_context=signed_task_token("owner", team_id="team", root_task_id=task_id) if signed else None,
                 )),
                 owner_person_id="owner" if signed else None,
             )
@@ -162,7 +164,7 @@ def _heartbeat(lead, agent_id: str, when: datetime) -> None:
 
     from custom_messages.contracts.control_v1 import AgentStatus, ControlType, MessageMetaType as MetaType
 
-    AgentStateStore(storage_settings=lead.task_manager.storage_settings).upsert_if_newer(
+    AgentStateStore(storage_settings=lead.task_manager.storage_settings).upsert(
         AgentStatus(
             status_type=MetaType.RESPONSE, info_type=ControlType.STATUS_REQUEST_BASIC,
             named_agent_type="Worker", self_id=agent_id, is_paused=False, name=agent_id,

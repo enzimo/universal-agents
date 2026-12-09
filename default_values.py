@@ -8,6 +8,12 @@ from typing import Any, Generic, Optional, TypeVar
 from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
 )
+from runtime_settings.memory import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    FACT_SUMMARY_MAX_CHARS_KEY,
+    FACT_SUMMARY_MIN_CHARS_KEY,
+)
 from runtime_settings.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE
 from storage.backends import STORAGE_BACKEND_SQLITE
@@ -16,6 +22,7 @@ from custom_messages.contracts.runtime_v1 import (
     TRANSPORT_NATS,
 )
 from secure_tool_broker.defaults import (
+    DEFAULT_API_REQUEST_USER_AGENT,
     DEFAULT_BIND_HOST,
     DEFAULT_BIND_PORT,
     DEFAULT_CREDENTIALS_DIR_NAME,
@@ -24,6 +31,7 @@ from secure_tool_broker.defaults import (
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,
     DEFAULT_CREDENTIAL_STATE_SOURCE,
     DEFAULT_INTERNAL_BASE_URL,
+    DEFAULT_NOTIFY_ON_AGENT_CAPTURE,
     DEFAULT_SEALBOX_API_VERSION,
     DEFAULT_SEALBOX_AUTO_INITIALIZE,
     DEFAULT_SEALBOX_BIND_HOST,
@@ -43,6 +51,63 @@ BUILTIN_OBJECTIVE_EXECUTION_POLICY_URI = "builtin://objective-execution/default"
 # The largest step for people's storage notices (gateway.storage_warnings.person_step_gb):
 # ten terabytes; a larger step is almost certainly a typing mistake.
 MAX_STORAGE_WARNING_STEP_GB = 10_000
+# One mebibyte, the unit of the protocol 1 streams' byte limits (transport.queues.max_bytes).
+MIB = 1024 * 1024
+# The contract's largest partition count and the least a queue byte limit may be: one NATS
+# message at the server's largest payload, so a full-size frame always fits an empty stream.
+# Kept here rather than imported from the generated contract (custom_messages.wire.kinds),
+# which is too large to load with every configuration; tests/test_queue_settings.py checks
+# them against the contract.
+MAX_QUEUE_PARTITIONS = 128
+MIN_QUEUE_BYTES = MIB
+# The largest message a protocol 1 work stream stores: a full-size frame with its headers
+# (every stream's max_message_bytes in the contract; checked by the same test).
+MAX_QUEUE_MESSAGE_BYTES = 263_168
+# Extra JetStream per-message storage overhead (subject, metadata, record framing) counted
+# against a stream's max_bytes limit on nats-server 2.15 (~84 bytes measured; 128 bytes gives
+# margin so the partition floor holds five full senders' worth of full-size messages, EA-1).
+QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES = 128
+# How many senders at the per-subject cap (transport.queues.max_messages_per_subject) a
+# partition stream keeps room beside. The stored subject names the sender, so each running
+# host that may send to an agent's queues is a sender of its own: every gateway, worker host
+# and edge adapter, the lead host, the team services and the scheduler (six roles in the
+# generated permissions), and their number grows with the team's hosts. A partition stream
+# must hold this many senders' backlog for one agent at the cap with full-size messages plus
+# one more sender's, which is room for that agent's and its neighbours' control messages.
+# It guarantees that room only while at most this many senders are at the cap with
+# messages of the largest size; with more, the stream relies on smaller real messages and
+# on the size warning (contract README, "Stream sizes";
+# runtime_settings.transport.least_partition_bytes).
+QUEUE_SENDERS_AT_CAP = 4
+
+
+# Bounds for transport.nats.credential_lifetime_seconds (contracts/messages/v1/README.md,
+# "NATS users and the account"; owner decision 100). Measured on nats-server 2.15.1:
+# 500 host renewals complete in 0.189 s (2,645/s), so the 900-second (15-minute) default
+# produces <1 renewal/s at 500 hosts while giving remote bootstrap bundles 15 minutes to
+# join and bounding external-server handover waits when operator revocation is unavailable.
+MIN_NATS_CREDENTIAL_LIFETIME_SECONDS = 60
+MAX_NATS_CREDENTIAL_LIFETIME_SECONDS = 86_400
+
+# Bounds for agent.blob_retention_days: whole days team services keep each owner's claim
+# on a protocol 1 blob in OBJ_UA1_BLOBS before deleting unowned blobs (1 day to 10 years).
+MIN_BLOB_RETENTION_DAYS = 1
+MAX_BLOB_RETENTION_DAYS = 3650
+
+# Bounds for team-wide steering hold timers (Phase 4 Section 11A.4).
+MIN_STEERING_ACCOUNT_WAIT_SECONDS = 1
+MAX_STEERING_ACCOUNT_WAIT_SECONDS = 120
+MIN_STEERING_HOLD_SECONDS = 2
+MAX_STEERING_HOLD_SECONDS = 3600
+MIN_STEERING_HOLD_MARGIN_SECONDS = 1
+MAX_STEERING_HOLD_MARGIN_SECONDS = 600
+
+# Bounds for team-wide cut-off waiting rules (Phase 4 Section 11A.10, Decisions 45 and 63).
+MIN_UNREACHABLE_OVERDUE_SECONDS = 5
+MAX_UNREACHABLE_OVERDUE_SECONDS = 604_800  # 7 days (Decision 45 hard cap)
+MIN_CHECKPOINT_INTERVAL_SECONDS = 5
+MAX_CHECKPOINT_INTERVAL_SECONDS = 300  # <= 5 minutes (Decision 63)
+VALID_CUTOFF_DEADLINE_ACTIONS: tuple[str, ...] = ("partial_result", "continue", "stop")
 
 
 @dataclass(frozen=True)
@@ -126,29 +191,78 @@ class TransportDefaultValues:
         "Maximum age for durable work/reply messages in JetStream.",
         onboarding_overridable=False,
     )
-    presence_max_age_seconds: DefaultValue[Optional[float]] = default_value(
-        600.0,
-        "Maximum age for replayable presence messages in JetStream.",
-        onboarding_overridable=False,
-    )
     process_consumer_inactive_threshold_seconds: DefaultValue[float] = default_value(
         300.0,
         "Seconds an unbound process-scoped JetStream consumer remains before NATS deletes it.",
         onboarding_overridable=False,
     )
-    nats_user: DefaultValue[Optional[str]] = default_value(
-        None,
-        "Optional NATS username for non-token auth.",
+    # transport.queues: the protocol 1 work and dead-letter streams of every team
+    # (contracts/messages/v1/README.md, "Stream sizes" and "Partitions"). NATS sets each
+    # stream's whole byte limit aside when it creates the stream, so a team reserves
+    # partitions x partition + pool + edge + team_services + dead_letter (2.125 GiB at
+    # these defaults). The byte limits and the per-subject cap are measured on
+    # nats-server 2.15.1 (the contract README gives the numbers).
+    queues_max_bytes_partition: DefaultValue[int] = default_value(
+        16 * MIB,
+        "Byte limit of each of a team's partition streams (UA1_PART_<team>~<partition>), which hold "
+        "the inboxes and control queues of the partition's agents. It must hold QUEUE_SENDERS_AT_CAP + 1 "
+        "senders' waiting messages for one agent at queues_max_messages_per_subject, each of "
+        "MAX_QUEUE_MESSAGE_BYTES, so lower the cap together with it.",
         onboarding_overridable=False,
     )
-    nats_password: DefaultValue[Optional[str]] = default_value(
-        None,
-        "Optional NATS password or secret-file resolved password for non-token auth.",
+    queues_max_bytes_pool: DefaultValue[int] = default_value(
+        128 * MIB,
+        "Byte limit of a team's worker pool stream (UA1_POOL_WORK_<team>).",
         onboarding_overridable=False,
     )
-    credentials_file: DefaultValue[Optional[str]] = default_value(
-        None,
-        "Optional NATS user credentials file path.",
+    queues_max_bytes_edge: DefaultValue[int] = default_value(
+        128 * MIB,
+        "Byte limit of a team's edge stream (UA1_EDGE_WORK_<team>), which holds work for people's "
+        "chat routes and outside agents.",
+        onboarding_overridable=False,
+    )
+    queues_max_bytes_team_services: DefaultValue[int] = default_value(
+        256 * MIB,
+        "Byte limit of a team's team-services stream (UA1_TEAM_WORK_<team>), which holds the copies "
+        "of every task, result and handback the team services record.",
+        onboarding_overridable=False,
+    )
+    queues_max_bytes_dead_letter: DefaultValue[int] = default_value(
+        128 * MIB,
+        "Byte limit of a team's dead-letter stream (UA1_DLQ_<team>), which holds set-aside copies "
+        "and notices.",
+        onboarding_overridable=False,
+    )
+    queues_max_bytes_blobs: DefaultValue[int] = default_value(
+        512 * MIB,
+        "Byte limit of the installation-wide protocol 1 object store stream (OBJ_UA1_BLOBS), which "
+        "holds files and long text across every team.",
+        onboarding_overridable=False,
+    )
+    queues_warn_at_percent: DefaultValue[int] = default_value(
+        80,
+        "Administrators get an Inbox notice and the Status page shows a problem when a team's work "
+        "or dead-letter stream, or the installation's blob store stream, holds this percent of its byte limit.",
+        onboarding_overridable=False,
+    )
+    queues_partitions: DefaultValue[int] = default_value(
+        96,
+        "How many partition streams each team has; every agent belongs to one. Fixed when the "
+        "installation is created: another count would put queued work in other streams.",
+        onboarding_overridable=False,
+    )
+    queues_max_messages_per_subject: DefaultValue[int] = default_value(
+        8,
+        "Most messages one sender may have waiting in one agent's inbox or control queue. A sender "
+        "over it is refused, so one busy queue leaves room in its partition stream for the others. "
+        "Raise queues_max_bytes_partition together with it (see that setting).",
+        onboarding_overridable=False,
+    )
+    nats_credential_lifetime_seconds: DefaultValue[int] = default_value(
+        900,
+        "Lifetime in seconds of every issued NATS operator-mode user JWT, including bootstrap "
+        "users (60 to 86400). Hosts renew before expiry; on external servers without operator "
+        "revocation, a removed host or handed-over partition waits for this lifetime plus clock skew.",
         onboarding_overridable=False,
     )
 
@@ -458,21 +572,6 @@ class AgentDefaultValues:
         "Name suffix used for user-facing queue identity.",
         onboarding_overridable=False,
     )
-    broadcast_history_length: DefaultValue[int] = default_value(
-        30,
-        "Number of recent presence broadcasts retained in memory.",
-        onboarding_overridable=False,
-    )
-    max_broadcast_age_ms: DefaultValue[int] = default_value(
-        100,
-        "Maximum accepted age in milliseconds for received presence broadcasts.",
-        onboarding_overridable=False,
-    )
-    delete_fanout_on_exit: DefaultValue[bool] = default_value(
-        False,
-        "Whether a team lead deletes the fanout exchange on exit.",
-        onboarding_overridable=False,
-    )
     paused: DefaultValue[bool] = default_value(
         False,
         "Initial paused state for a newly constructed agent.",
@@ -565,6 +664,8 @@ class AgentDefaultValues:
                 "claim_ttl_seconds": 300,
                 "memreview_agent_count": 2,
                 "review_task_ttl_seconds": 14400,
+                FACT_SUMMARY_MIN_CHARS_KEY: DEFAULT_FACT_SUMMARY_MIN_CHARS,
+                FACT_SUMMARY_MAX_CHARS_KEY: DEFAULT_FACT_SUMMARY_MAX_CHARS,
             },
             "notifications": {
                 "quiet_hours_aware": True,
@@ -598,7 +699,7 @@ class AgentDefaultValues:
             "max_consecutive_interruptions": 3,
             "review_interval_seconds": 3600.0,
             "missed_one_time_after_seconds": 3600.0,
-            "retention_days": 30,
+            "retention_days": 14,
             "defaults": {
                 "claim_wait_seconds": 30.0,
                 "startup_timeout_seconds": 120.0,
@@ -710,6 +811,47 @@ class AgentDefaultValues:
         "Whether a person's request is refused a change to a record another of their requests changed while it ran.",
         onboarding_overridable=False,
     )
+    blob_retention_days: DefaultValue[int] = default_value(
+        7,
+        "Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services "
+        "delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650).",
+        onboarding_overridable=False,
+    )
+    allowed_topologies: DefaultValue[tuple[str, ...]] = default_value(
+        ("hub_and_spoke",),
+        "Team communication topologies allowed for new requests (hub_and_spoke is the active default).",
+        onboarding_overridable=False,
+    )
+    steering_account_wait_seconds: DefaultValue[int] = default_value(
+        15,
+        f"Seconds team services wait for held workers' task.account reports before starting the lead steering turn ({MIN_STEERING_ACCOUNT_WAIT_SECONDS} to {MAX_STEERING_ACCOUNT_WAIT_SECONDS}, strictly less than steering_hold_seconds).",
+        onboarding_overridable=False,
+    )
+    steering_hold_seconds: DefaultValue[int] = default_value(
+        300,
+        f"Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout ({MIN_STEERING_HOLD_SECONDS} to {MAX_STEERING_HOLD_SECONDS}, strictly greater than steering_account_wait_seconds).",
+        onboarding_overridable=False,
+    )
+    steering_hold_margin_seconds: DefaultValue[int] = default_value(
+        30,
+        f"Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline ({MIN_STEERING_HOLD_MARGIN_SECONDS} to {MAX_STEERING_HOLD_MARGIN_SECONDS}).",
+        onboarding_overridable=False,
+    )
+    unreachable_overdue_seconds: DefaultValue[int] = default_value(
+        86_400,
+        f"Seconds to wait for unreachable delegated work with no task deadline before marking it overdue ({MIN_UNREACHABLE_OVERDUE_SECONDS} to {MAX_UNREACHABLE_OVERDUE_SECONDS}; 7-day cap per Decision 45).",
+        onboarding_overridable=False,
+    )
+    checkpoint_interval_seconds: DefaultValue[int] = default_value(
+        300,
+        f"Maximum seconds between periodic task.progress checkpoints sent by holders ({MIN_CHECKPOINT_INTERVAL_SECONDS} to {MAX_CHECKPOINT_INTERVAL_SECONDS}; <= 5 minutes per Decision 63).",
+        onboarding_overridable=False,
+    )
+    cutoff_deadline_action: DefaultValue[str] = default_value(
+        "partial_result",
+        "Default rule a cut-off holder follows when a task deadline expires ('partial_result', 'continue', or 'stop').",
+        onboarding_overridable=False,
+    )
     max_tool_calls_per_task: DefaultValue[Optional[int]] = default_value(
         150,
         "Cumulative tool calls allowed across one ordinary local task-processing invocation.",
@@ -781,10 +923,12 @@ class AgentDefaultValues:
         {
             "enabled": True,
             "proactive_guidance_ttl_seconds": 1800.0,
+            "interrupt_response_timeout_seconds": 86400.0,
+            "allow_restart_fallback": True,
             "apply_proactive_guidance_before_tools": True,
             "apply_proactive_guidance_after_model": True,
         },
-        "Runtime policy for proactive requester steering.",
+        "Runtime policy for Strands mid-turn interrupts and proactive requester steering.",
         onboarding_overridable=False,
     )
     inner_loop_context: DefaultValue[dict[str, Any]] = default_value(
@@ -1074,6 +1218,11 @@ class GatewayDefaultValues:
         "Each person gets one Inbox notice when the data the team stores for them (chats, completed tasks, their files and folder) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
         onboarding_overridable=False,
     )
+    storage_warnings_team_step_gb: DefaultValue[int] = default_value(
+        5,
+        "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, the memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many gigabytes (1 GB = 1,000,000,000 bytes): 5, 10, 15 and so on. 0 turns these notices off.",
+        onboarding_overridable=False,
+    )
     storage_warnings_nearing_limit_percent: DefaultValue[int] = default_value(
         80,
         "The Status page warns, and administrators get an Inbox notice, when a disk the instance uses or the message server's storage is this full (percent of its limit).",
@@ -1242,30 +1391,6 @@ class InteractiveAppDefaultValues:
             "Attachment kinds accepted by built-in Web Chat.",
             onboarding_overridable=False,
         )
-    )
-    internal_website_attachment_nats_object_bucket: DefaultValue[str] = default_value(
-        "ua_attachments",
-        "NATS Object Store bucket for on-demand remote attachment copies.",
-        onboarding_overridable=False,
-    )
-    internal_website_attachment_nats_object_ttl_seconds: DefaultValue[int] = (
-        default_value(
-            86400,
-            "NATS Object Store retention for on-demand attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_nats_object_max_bytes: DefaultValue[Optional[int]] = (
-        default_value(
-            None,
-            "Optional maximum NATS Object Store bytes for remote attachment copies.",
-            onboarding_overridable=False,
-        )
-    )
-    internal_website_attachment_remote_copy_enabled: DefaultValue[bool] = default_value(
-        True,
-        "Whether the gateway can mirror Web Chat attachments to NATS Object Store on request.",
-        onboarding_overridable=False,
     )
     group_policy: DefaultValue[str] = default_value(
         "mention",
@@ -1470,6 +1595,36 @@ class ToolPolicyDefaultValues:
         "Days saved tool outputs are kept (oversized tool results, long tool output offloaded from "
         "conversations, research results and execution run folders) before maintenance deletes them; "
         "0 keeps them.",
+        onboarding_overridable=False,
+    )
+
+
+@dataclass(frozen=True)
+class RowRetentionDefaultValues:
+    """Defaults for grouped database row retention periods (0 keeps forever)."""
+
+    quiet_scheduled_runs_days: DefaultValue[int] = default_value(
+        14,
+        "Days quiet scheduled runs (timer runs that did not notify anyone) and their matching task "
+        "records are kept before maintenance prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    audit_history_days: DefaultValue[int] = default_value(
+        90,
+        "Days access refusals, grant history, decided access requests, after-action report reviews, "
+        "and gateway identity audit events are kept before retention prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    activity_events_days: DefaultValue[int] = default_value(
+        45,
+        "Days curated activity dashboard events are kept in the activity collector database before "
+        "retention prunes them; 0 keeps them forever.",
+        onboarding_overridable=False,
+    )
+    execution_records_days: DefaultValue[int] = default_value(
+        60,
+        "Days finished execution run attempts and unreferenced execution artifacts are kept before "
+        "maintenance prunes them; 0 keeps them forever.",
         onboarding_overridable=False,
     )
 
@@ -1687,6 +1842,12 @@ class SecurityLayerDefaultValues:
         "was not used or checked since; 0 turns the re-check off.",
         onboarding_overridable=False,
     )
+    api_request_user_agent: DefaultValue[str] = default_value(
+        DEFAULT_API_REQUEST_USER_AGENT,
+        "Default User-Agent header sent on brokered web API requests (credential.api_request) when "
+        "the request sets none.",
+        onboarding_overridable=False,
+    )
     mode: DefaultValue[str] = default_value(
         "broker",
         "Security mode: broker, or openshell to also run agent commands in an OpenShell sandbox. The secure tool broker always runs.",
@@ -1824,6 +1985,11 @@ class SecurityLayerDefaultValues:
         "In-memory broker cache TTL for resolved catalog secrets used in consecutive broker actions.",
         onboarding_overridable=False,
     )
+    credential_catalog_notify_on_agent_capture: DefaultValue[bool] = default_value(
+        DEFAULT_NOTIFY_ON_AGENT_CAPTURE,
+        "Whether the broker sends the person an Inbox notice for routine credential.capture_file writes. Captures onto a key used by any of the person's active account links always send a notice even when false (retried by the janitor if delivery fails).",
+        onboarding_overridable=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -1909,6 +2075,20 @@ class UIDefaultValues:
     )
 
 
+DEFAULT_SSH_DENIED_CIDRS: tuple[str, ...] = (
+    "127.0.0.0/8",
+    "::1/128",
+    "0.0.0.0/8",
+    "::/128",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fd00:ec2::254/128",
+    "::ffff:127.0.0.0/104",
+    "::ffff:0.0.0.0/104",
+    "::ffff:169.254.0.0/112",
+)
+
+
 @dataclass(frozen=True)
 class ExecutionControlDefaultValues:
     enabled: DefaultValue[bool] = default_value(
@@ -1948,8 +2128,13 @@ class ExecutionControlDefaultValues:
             "ssh_executable": "ssh",
             "lease_ttl_seconds": 300,
             "transcript_limit_bytes": 4194304,
+            "allowed_cidrs": [],
+            "allowed_domains": [],
+            "denied_cidrs": list(DEFAULT_SSH_DENIED_CIDRS),
+            "max_delegation_ttl_seconds": 7200,
+            "allow_password_bootstrap": False,
         },
-        "Interactive SSH PTY broker settings.",
+        "Brokered SSH session, network guardrail, and host-bootstrap settings.",
         onboarding_overridable=False,
     )
 
@@ -2015,6 +2200,7 @@ class ProjectDefaultValues:
     heartbeat: HeartbeatDefaultValues = HeartbeatDefaultValues()
     interactive_apps: InteractiveAppDefaultValues = InteractiveAppDefaultValues()
     tool_policy: ToolPolicyDefaultValues = ToolPolicyDefaultValues()
+    retention: RowRetentionDefaultValues = RowRetentionDefaultValues()
     voice: VoiceDefaultValues = VoiceDefaultValues()
     activity_collector: ActivityCollectorDefaultValues = (
         ActivityCollectorDefaultValues()
@@ -2044,6 +2230,7 @@ DELIVERY_DEFAULTS = DEFAULT_VALUES.delivery
 HEARTBEAT_DEFAULTS = DEFAULT_VALUES.heartbeat
 INTERACTIVE_APP_DEFAULTS = DEFAULT_VALUES.interactive_apps
 TOOL_POLICY_DEFAULTS = DEFAULT_VALUES.tool_policy
+RETENTION_DEFAULTS = DEFAULT_VALUES.retention
 VOICE_DEFAULTS = DEFAULT_VALUES.voice
 ACTIVITY_COLLECTOR_DEFAULTS = DEFAULT_VALUES.activity_collector
 OTEL_DEFAULTS = DEFAULT_VALUES.otel

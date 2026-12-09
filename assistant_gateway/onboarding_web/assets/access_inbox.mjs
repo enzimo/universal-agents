@@ -90,6 +90,9 @@ const CHOICE_PRESENTATION = Object.freeze({
   approve_task: { style: "secondary", busyLabel: "Approving…", outcome: "Approved for this task" },
   approve_all: { style: "primary", busyLabel: "Approving…", outcome: "Approved as proposed" },
   deny: { style: "danger", busyLabel: "Denying…", outcome: "Denied" },
+  keep_current: { style: "secondary", busyLabel: "Saving…", outcome: "Kept current record" },
+  use_change: { style: "primary", busyLabel: "Saving…", outcome: "Approved planned change" },
+  stop_request: { style: "danger", busyLabel: "Stopping…", outcome: "Stopped request" },
 });
 
 const TIME_FORMAT = Object.freeze({
@@ -243,30 +246,40 @@ export function reviewCardModel(review, formatTime = localTime) {
   // A staged change (kind "change") shows exactly what it changes instead of an access level.
   const effect = Array.isArray(review.effect) ? review.effect.map(line => text(line)).filter(Boolean) : [];
   const isChange = text(review.kind) === "change";
-  const title = text(review.title) || (isChange ? "Change request" : "Access request");
+  const isChangeReview = text(review.kind) === "change_review";
+  const title = text(review.title) || (isChangeReview ? "Change review" : isChange ? "Change request" : "Access request");
   return {
     id: text(review.request_id),
+    isChangeReview,
     title,
     // One line written by the gateway (a change's trusted summary); the chat card leads with it.
     summary: text(review.summary) || title,
     effect,
-    details: (isChange
+    details: (isChangeReview
       ? [
         { label: "For whose work", value: text(review.for_whose_work) },
         { label: "Asked", value: formatTime(review.created_at_utc) },
+        { label: "Expires", value: expires },
       ]
-      : [
-        { label: "Access", value: text(review.level_words) || text(review.level) },
-        { label: "For whose work", value: text(review.for_whose_work) },
-        { label: "How long", value: expires ? `${lifetime || "until a set time"} (ends ${expires})` : lifetime },
-        { label: "Asked", value: formatTime(review.created_at_utc) },
-      ]).filter(row => row.value),
+      : isChange
+        ? [
+          { label: "For whose work", value: text(review.for_whose_work) },
+          { label: "Asked", value: formatTime(review.created_at_utc) },
+        ]
+        : [
+          { label: "Access", value: text(review.level_words) || text(review.level) },
+          { label: "For whose work", value: text(review.for_whose_work) },
+          { label: "How long", value: expires ? `${lifetime || "until a set time"} (ends ${expires})` : lifetime },
+          { label: "Asked", value: formatTime(review.created_at_utc) },
+        ]).filter(row => row.value),
     rows: reviewRows(review),
     keepHelp: keepHelpText(review),
     choiceEffects: review.choice_effects && typeof review.choice_effects === "object" ? review.choice_effects : {},
     effectsKeptByDefault: text(review.choice_effects_default) === "kept",
-    reasonLabel: `Why (from ${agent})`,
-    reason: text(review.reason) || "No reason was given.",
+    reasonLabel: isChangeReview ? `Question (from ${agent})` : `Why (from ${agent})`,
+    reason: isChangeReview
+      ? (text(review.summary) || text(review.reason) || "An item changed while this request was running.")
+      : (text(review.reason) || "No reason was given."),
     lacksAccessNote: review.person_lacks_access !== true ? ""
       : review.working_for_you === true ? LACKS_ACCESS_YOU_NOTE
         : text(review.working_for_name)
@@ -280,18 +293,25 @@ export function reviewCardModel(review, formatTime = localTime) {
   };
 }
 
-const TASK_MOVED_WITHDRAWAL_EXPLANATION =
-  "The task moved to another agent, which asks again if it still needs this. Nothing was approved.";
+// Approved, then refused when trusted code applied it (for example the folder
+// named is a file): nothing was given, and the reason comes from the server.
+export const REFUSED_WHEN_APPLIED_LABEL = "Approved, not applied";
 
-function withdrawnExplanation(review, fallback) {
-  return text(review && review.withdrawal_reason) === "task_moved"
-    ? TASK_MOVED_WITHDRAWAL_EXPLANATION
-    : fallback;
+function refusedReason(review) {
+  const reason = text(review && review.apply_error).replace(/\.+$/, "");
+  return reason ? ` ${reason}.` : "";
 }
 
 /** What a saved decision did, from the review the server returned. `kept` is the Keep box. */
 export function decisionOutcome(choice, review, kept) {
   const status = text(review && review.status);
+  if (status === "refused") {
+    return {
+      label: REFUSED_WHEN_APPLIED_LABEL,
+      tone: "denied",
+      explanation: `Your approval was saved, but it could not be applied, so no access was given.${refusedReason(review)} The agent will be told.`,
+    };
+  }
   if (status === "denied") {
     return { label: "Denied", tone: "denied", explanation: "Your decision was saved. No access was given, and the agent will be told." };
   }
@@ -302,12 +322,65 @@ export function decisionOutcome(choice, review, kept) {
     else if (kept === true && choice === "approve") approved = "Approved and kept";
     return { label: approved, tone: "granted", explanation: "Your decision was saved, and the agent will be told." };
   }
-  if (status === "withdrawn") {
+  if (status === "sending") {
     return {
-      label: "Withdrawn",
+      label: "Sending decision…",
       tone: "waiting",
-      explanation: withdrawnExplanation(review, "The task that asked for this access ended first, so no access was given."),
+      explanation: "Your decision is queued and will be delivered as soon as the team service reconnects.",
     };
+  }
+  if (status === "kept") {
+    return {
+      label: "Kept current record",
+      tone: "granted",
+      explanation: "Your decision was saved. The agent will leave the current record as it is.",
+    };
+  }
+  if (status === "used") {
+    return {
+      label: "Approved planned change",
+      tone: "granted",
+      explanation: "Your decision was saved. The agent will apply its planned change.",
+    };
+  }
+  if (status === "stopped") {
+    return {
+      label: "Stopped request",
+      tone: "denied",
+      explanation: "Your decision was saved. This request is being stopped.",
+    };
+  }
+  if (status === "expired") {
+    return {
+      label: "Expired",
+      tone: "waiting",
+      explanation: "This change review expired without a decision, and the agent will be told.",
+    };
+  }
+  if (status === "withdrawn") {
+    const why = text(review && review.withdrawal_reason);
+    if (why === "person_message") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "Your reply in the thread answered this question, so this review card closed.",
+      };
+    }
+    if (why === "task_moved") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The task moved to another agent, so no access was given. The new agent asks again if it needs to.",
+      };
+    }
+    if (text(review && review.kind) === "change_review") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The request ended before a decision was made, so this review card closed.",
+      };
+    }
+    return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this access ended first, so no access was given." };
   }
   return { label: "Decision saved", tone: "waiting", explanation: "Refresh the Inbox to see the current state of this request." };
 }
@@ -335,12 +408,54 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
     return { label, tone: "granted", explanation: decided };
   }
   if (status === "denied") return { label: "Denied", tone: "denied", explanation: `${decided} No access was given.` };
-  if (status === "withdrawn") {
+  if (status === "refused") {
     return {
-      label: "Withdrawn",
-      tone: "waiting",
-      explanation: withdrawnExplanation(review, "The task that asked for this ended first, so nothing was given."),
+      label: REFUSED_WHEN_APPLIED_LABEL,
+      tone: "denied",
+      explanation: `${decided} It could not be applied, so no access was given.${refusedReason(review)}`,
     };
+  }
+  if (status === "sending") {
+    return {
+      label: "Sending decision…",
+      tone: "waiting",
+      explanation: "Your decision is queued and will be delivered as soon as the team service reconnects.",
+    };
+  }
+  if (status === "kept") return { label: "Kept current record", tone: "granted", explanation: decided };
+  if (status === "used") return { label: "Approved planned change", tone: "granted", explanation: decided };
+  if (status === "stopped") return { label: "Stopped request", tone: "denied", explanation: `${decided} The request was stopped.` };
+  if (status === "expired") {
+    return {
+      label: "Expired",
+      tone: "waiting",
+      explanation: "This change review expired without a decision.",
+    };
+  }
+  if (status === "withdrawn") {
+    const why = text(review && review.withdrawal_reason);
+    if (why === "person_message") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "Your reply in the thread answered this question, so this review card closed.",
+      };
+    }
+    if (why === "task_moved") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The task moved to another agent, so nothing was given. The new agent asks again if it needs to.",
+      };
+    }
+    if (text(review && review.kind) === "change_review") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The request ended before a decision was made, so this review card closed.",
+      };
+    }
+    return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this ended first, so nothing was given." };
   }
   return { label: "Decided", tone: "waiting", explanation: decided };
 }
@@ -439,7 +554,7 @@ function effectSection(document, model) {
   const changes = element(document, "section", "access-review-effect");
   const list = element(document, "ul", "access-review-effect-list");
   model.effect.forEach(line => list.append(element(document, "li", "", line)));
-  changes.append(element(document, "h6", "permission-section-title", "What this changes"), list);
+  changes.append(element(document, "h6", "permission-section-title", model.isChangeReview ? "What changed" : "What this changes"), list);
   return changes;
 }
 
@@ -664,23 +779,259 @@ export function renderReviewRows(document, model, { canDecide, keepBoxes, handOn
   return section;
 }
 
-/** Credential forms an approved proposal opened: only https links from the server are shown. */
+/**
+ * Hand an approved proposal's framed credential forms to the conversation as
+ * broker cards, at most once per form URL.
+ *
+ * ``onFollowUpPages(requestId, links, placement)`` is called only for active
+ * links carrying a ``frameUrl`` whose ``url`` is not yet in ``handedOffUrls``.
+ * Each returned link's ``url`` is added to ``handedOffUrls``. Returns true
+ * when at least one new URL was recorded so callers whose redraw depends on
+ * ``followUpSignature`` know to redraw the card. ``placement`` is
+ * FOLLOW_UP_AFTER_REVIEW for a card in the conversation (the forms go right
+ * below it) and FOLLOW_UP_AFTER_LATEST for one in the Inbox panel (below the
+ * open conversation's latest message, where the person is). Never call this
+ * from a render function.
+ */
+export function handOffFollowUpLinks(requestId, links, onFollowUpPages, placement, handedOffUrls) {
+  if (typeof onFollowUpPages !== "function") return false;
+  const candidates = (Array.isArray(links) ? links : [])
+    .filter(link => link && link.url && link.frameUrl && !handedOffUrls.has(link.url));
+  if (!candidates.length) return false;
+  const shown = onFollowUpPages(requestId, candidates, placement) || [];
+  let added = false;
+  shown.forEach(link => {
+    if (link && link.url && !handedOffUrls.has(link.url)) {
+      handedOffUrls.add(link.url);
+      added = true;
+    }
+  });
+  return added;
+}
+
+function canonicalFollowUpUrl(raw) {
+  const value = text(raw);
+  if (!value) return "";
+  try {
+    return new URL(value).href;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Watches open inline proposal follow-up cards across the chat page so a card
+ * whose form ended outside its iframe (for example via "Open in its own tab"
+ * or on another device) closes promptly even when Settings is closed, the
+ * Inbox reloads, or no review card is on screen.
+ *
+ * Gated only on document visibility (through `createFollowUpWatcher`), never on
+ * Settings panel or review-slot visibility. `getOpenPages()` returns the
+ * currently non-terminal proposal follow-up cards (`{ requestId, url,
+ * expiresAtUtc }`). While any are open, reads
+ * `/api/web-chat/access-inbox/requests/<id>` and calls
+ * `onClosePages(requestId, urls)` for URLs that left `follow_up_links`,
+ * skipping while `isFollowUpSettling(review)` is true.
+ *
+ * `currentReadSequence()` is required and returns the monotonic sequence number
+ * of the most recently started review read; `get()` returns `{ review, readSeq }`
+ * and `noteReview(requestId, review, readSeq)` skips any page first seen open
+ * at or after `readSeq` (and warns without closing anything if `readSeq` is
+ * missing). Comparing read order rather than review status is required because
+ * the server commits a decision before opening forms and registering their
+ * links, so a read started before the hand-off can return either a pre-decision
+ * `waiting` review or a `granted` review with empty `follow_up_links`.
+ */
+export function createFollowUpPageWatcher({
+  getOpenPages, get, onClosePages, isRequestWatched, currentReadSequence,
+  browser = globalThis, now = () => Date.now(),
+  pollMs = FOLLOW_UP_POLL_MS, graceMs = FOLLOW_UP_EXPIRY_GRACE_MS, maxPolls = FOLLOW_UP_MAX_POLLS,
+}) {
+  if (typeof currentReadSequence !== "function") {
+    throw new TypeError("createFollowUpPageWatcher requires currentReadSequence");
+  }
+  const warn = (event, detail) => browser && browser.console && browser.console.warn(event, detail);
+  let generation = 0;
+  const inflight = new Map();
+  const stopped = new Set();
+  const settlingUntil = new Map();
+  const firstSeenSeq = new Map();
+
+  function openByRequest() {
+    const grouped = new Map();
+    const activeKeys = new Set();
+    const currentSeq = currentReadSequence();
+    const pages = typeof getOpenPages === "function" ? getOpenPages() : [];
+    (Array.isArray(pages) ? pages : []).forEach(page => {
+      const requestId = text(page && page.requestId);
+      const url = text(page && page.url);
+      if (!requestId || !url || stopped.has(requestId)) return;
+      const pageKey = `${requestId}|${canonicalFollowUpUrl(url)}`;
+      activeKeys.add(pageKey);
+      if (!firstSeenSeq.has(pageKey)) firstSeenSeq.set(pageKey, currentSeq);
+      if (!grouped.has(requestId)) grouped.set(requestId, []);
+      grouped.get(requestId).push({ requestId, url, pageKey, expiresAtUtc: text(page && page.expiresAtUtc) });
+    });
+    for (const key of [...firstSeenSeq.keys()]) {
+      if (!activeKeys.has(key)) firstSeenSeq.delete(key);
+    }
+    for (const id of [...settlingUntil.keys()]) {
+      if (!grouped.has(id)) settlingUntil.delete(id);
+    }
+    return grouped;
+  }
+
+  function getPendingLinks() {
+    const targets = [];
+    openByRequest().forEach((pages, requestId) => {
+      pages.forEach(page => {
+        targets.push({ key: `${requestId}|${page.url}`, url: page.url, expiresAtUtc: page.expiresAtUtc });
+      });
+      if (settlingUntil.has(requestId)) {
+        const until = settlingUntil.get(requestId);
+        targets.push(until ? { key: `settling:${requestId}`, expiresAtUtc: until } : { key: `settling:${requestId}` });
+      }
+    });
+    return targets;
+  }
+
+  /**
+   * Applies a freshly read review so inline cards close on the same read as
+   * chat or Inbox cards. Pages first seen open at or after `readSeq` are
+   * skipped so a pre-hand-off read (whether pre-decision `waiting` or
+   * decided-but-not-yet-registered `granted` with no links) cannot close a
+   * newly opened card; calls without a finite `readSeq` warn and close nothing.
+   */
+  function noteReview(requestId, review, readSeq) {
+    const id = text(requestId);
+    if (!id || !review || typeof onClosePages !== "function") return;
+    if (!Number.isFinite(readSeq)) {
+      warn("follow_up_page_note_without_read_sequence", { request_id: id });
+      return;
+    }
+    const current = openByRequest().get(id) || [];
+    if (!current.length) {
+      settlingUntil.delete(id);
+      return;
+    }
+    const eligible = current.filter(page => readSeq > firstSeenSeq.get(page.pageKey));
+    if (!eligible.length) return;
+    if (isFollowUpSettling(review)) {
+      settlingUntil.set(id, text(review.follow_up_settling_until_utc));
+      watcher.sync();
+      return;
+    }
+    settlingUntil.delete(id);
+    const pendingUrls = new Set(followUpLinks(review).map(link => canonicalFollowUpUrl(link.url)));
+    const ended = [];
+    eligible.forEach(page => {
+      if (!pendingUrls.has(canonicalFollowUpUrl(page.url)) && !ended.includes(page.url)) {
+        ended.push(page.url);
+      }
+    });
+    if (ended.length) onClosePages(id, ended);
+    watcher.sync();
+  }
+
+  function refresh() {
+    if (typeof get !== "function" || typeof onClosePages !== "function") return Promise.resolve([]);
+    const readGeneration = generation;
+    const reads = [];
+    openByRequest().forEach((_pages, requestId) => {
+      if (inflight.has(requestId) || (typeof isRequestWatched === "function" && isRequestWatched(requestId))) return;
+      const pending = Promise.resolve()
+        .then(() => get(`${ACCESS_INBOX_API}/requests/${encodeURIComponent(requestId)}`))
+        .then(payload => {
+          if (readGeneration !== generation) return;
+          const review = (payload && payload.review) || null;
+          const readSeq = payload ? payload.readSeq : undefined;
+          if (review) noteReview(requestId, review, readSeq);
+        }, error => {
+          if (readGeneration !== generation) return;
+          if (error && (error.status === 403 || error.status === 404)) stopped.add(requestId);
+          warn("follow_up_page_read_failed", { request_id: requestId, status: error && error.status });
+        })
+        .finally(() => {
+          if (inflight.get(requestId) === pending) inflight.delete(requestId);
+          if (readGeneration === generation) watcher.sync();
+        });
+      inflight.set(requestId, pending);
+      reads.push(pending);
+    });
+    return Promise.all(reads);
+  }
+
+  const watcher = createFollowUpWatcher({
+    getPendingLinks,
+    onRefresh: refresh,
+    browser,
+    now,
+    pollMs,
+    graceMs,
+    maxPolls,
+  });
+
+  return {
+    sync: watcher.sync,
+    refresh,
+    noteReview,
+    clear() {
+      generation += 1;
+      inflight.clear();
+      stopped.clear();
+      settlingUntil.clear();
+      firstSeenSeq.clear();
+      watcher.stop();
+    },
+  };
+}
+
+/**
+ * Splits a decided review's active follow-up links into fallback new-tab
+ * buttons (``links``) and the inline broker-card prompt (``pages``), clearing
+ * ``pages`` once every handed-off link has finished or expired.
+ */
+export function followUpCardParts(review, handedOffUrls, nowMs, pages) {
+  const active = activeFollowUpLinks(review, nowMs);
+  const links = active.filter(link => !handedOffUrls.has(link.url));
+  const hasActivePages = active.some(link => handedOffUrls.has(link.url));
+  return {
+    links,
+    pages: hasActivePages ? pages : null,
+  };
+}
+
+/**
+ * Credential forms an approved proposal opened (broker account link pages).
+ *
+ * Only http(s) addresses are kept, so a server value can never become a
+ * javascript: or data: link; the default deployment serves the broker on http.
+ * ``frameUrl`` (the page's card view) and ``expiresAtUtc`` let Web Chat show
+ * the form as a broker card (``onFollowUpPages``); the chat checks the frame
+ * address again (chat_delivery.js normalizeTransientItem).
+ */
 export function followUpLinks(review) {
   const links = Array.isArray(review && review.follow_up_links) ? review.follow_up_links : [];
   return links.flatMap(link => {
     const label = text(link && link.label);
     const url = text(link && link.url);
-    if (!label || !/^https:\/\//i.test(url)) return [];
-    const expiresAtUtc = text(link && link.expires_at_utc);
-    return [expiresAtUtc ? { label, url, expires_at_utc: expiresAtUtc } : { label, url }];
+    if (!label || !/^https?:\/\//i.test(url)) return [];
+    return [{ label, url, frameUrl: text(link.frame_url), expiresAtUtc: text(link.expires_at_utc) }];
   });
 }
+
+// Said on a decided card when its credential forms were handed to the conversation as broker cards.
+export const FOLLOW_UP_PAGES_BELOW = "Choose the credentials in the secure pages below.";
+export const FOLLOW_UP_PAGES_IN_CONVERSATION = "The secure pages to choose the credentials are in the conversation.";
+export const SHOW_CONVERSATION_LABEL = "Show in the conversation";
+export const FOLLOW_UP_AFTER_REVIEW = "after_review";
+export const FOLLOW_UP_AFTER_LATEST = "after_latest";
 
 /** Pending follow-up links whose expiry has not yet elapsed (client-side hide at expiry). */
 export function activeFollowUpLinks(review, nowMs = Date.now()) {
   return followUpLinks(review).filter(link => {
-    if (!link.expires_at_utc) return true;
-    const expiresAt = Date.parse(link.expires_at_utc);
+    if (!link.expiresAtUtc) return true;
+    const expiresAt = Date.parse(link.expiresAtUtc);
     return Number.isNaN(expiresAt) || expiresAt > nowMs;
   });
 }
@@ -706,7 +1057,7 @@ export function followUpWatchTargets(review, id = "") {
   const targets = followUpLinks(review);
   if (isFollowUpSettling(review)) {
     const until = text(review && review.follow_up_settling_until_utc);
-    targets.push(until ? { key: `settling:${text(id)}`, expires_at_utc: until } : { key: `settling:${text(id)}` });
+    targets.push(until ? { key: `settling:${text(id)}`, expiresAtUtc: until } : { key: `settling:${text(id)}` });
   }
   return targets;
 }
@@ -719,11 +1070,11 @@ export function followUpSignature(review, nowMs = Date.now()) {
   return `${links}::${outcomes}::${settling}`;
 }
 
-/** Latest valid `expires_at_utc` timestamp (epoch ms) across `links`, or null when none have one. */
+/** Latest valid `expiresAtUtc` timestamp (epoch ms) across `links`, or null when none have one. */
 export function latestFollowUpExpiryMs(links) {
   let latest = null;
   (Array.isArray(links) ? links : []).forEach(link => {
-    const raw = text(link && link.expires_at_utc);
+    const raw = text(link && link.expiresAtUtc);
     if (!raw) return;
     const parsed = Date.parse(raw);
     if (!Number.isNaN(parsed) && (latest === null || parsed > latest)) latest = parsed;
@@ -737,7 +1088,7 @@ export function latestFollowUpExpiryMs(links) {
  * Used by both Web Chat access review cards and the Settings Access Inbox:
  * - refreshes when the tab becomes visible or regains focus;
  * - polls every `pollMs` while visible and any link is pending, up to the
- *   latest link's `expires_at_utc` + `graceMs` (capped at `maxPolls`);
+ *   latest link's `expiresAtUtc` + `graceMs` (capped at `maxPolls`);
  * - calls `onExpire()` on ticks/focus so expired link buttons disappear
  *   client-side immediately even before the final server poll arrives;
  * - stops immediately when no pending links remain, while hidden, or on `stop()`.
@@ -755,7 +1106,7 @@ export function createFollowUpWatcher({
   const visible = () => (!document || !document.hidden) && (typeof isVisible !== "function" || isVisible());
 
   function pendingLinkSetKey(links) {
-    return links.map(link => `${link.key || link.url || ""}|${link.expires_at_utc || ""}`).sort().join("\n");
+    return links.map(link => `${link.key || link.url || ""}|${link.expiresAtUtc || ""}`).sort().join("\n");
   }
 
   function updateLinkSet(links) {
@@ -835,6 +1186,7 @@ export function createFollowUpWatcher({
 
   return {
     sync,
+    isActive: () => Boolean(timer),
     stop() {
       stopTimer();
       polls = 0;
@@ -843,15 +1195,33 @@ export function createFollowUpWatcher({
   };
 }
 
-/** The card that replaces a request after a decision was saved in this page or loaded from storage. */
+/**
+ * The card that replaces a request after a decision was saved in this page or loaded from storage.
+ *
+ * ``links`` are drawn as buttons that open the page in a new tab (a form the
+ * chat could not show as a card). ``pages`` (``{ note, actionLabel, onAction }``)
+ * says the forms are broker cards in the conversation instead, with an optional
+ * button that shows them.
+ */
 export function renderDecidedCard(document, {
-  id, title, outcome, links = [], outcomes = [], settling = false, compact = false,
+  id, title, outcome, links = [], pages = null, outcomes = [], settling = false, compact = false,
 }) {
   const card = element(document, "article",
     `permission-request-card access-review-card is-decided is-${outcome.tone}${compact ? " is-compact" : ""}`);
   card.setAttribute("data-request-id", id);
   cardHeading(document, card, title, statusBadge(document, outcome.label, outcome.tone));
   card.append(element(document, "p", "permission-effect-summary", outcome.explanation));
+  if (pages && pages.note) {
+    const row = element(document, "div", "permission-choice-row access-review-follow-up");
+    row.append(element(document, "p", "access-review-follow-up-note", pages.note));
+    if (pages.actionLabel && typeof pages.onAction === "function") {
+      const show = element(document, "button", "button secondary permission-choice-button", pages.actionLabel);
+      show.type = "button";
+      show.addEventListener("click", () => pages.onAction());
+      row.append(show);
+    }
+    card.append(row);
+  }
   if (links.length) {
     const group = element(document, "div", "permission-choice-row access-review-follow-up");
     links.forEach(link => {
@@ -953,6 +1323,9 @@ export function decisionRequestBody({ review, choice, note, keepBoxes = [], hand
   const body = { choice: choice.choice };
   const noteText = text(note && note.value);
   if (noteText) body.note = noteText;
+  if (text(review && review.kind) === "change_review") {
+    return { body, kept: undefined };
+  }
   let kept;
   if (keepBoxes.length && text(review.kind) === "change") {
     body.kept_item_ids = keepBoxes.filter(box => box.checked).map(box => box.getAttribute("data-item-id"));
@@ -1018,8 +1391,8 @@ export function createInboxCounts({ get, onChange, browser = globalThis, pollMs 
  * with only the parts that read knows (`decidableRequests`, `unreadNotices`).
  */
 export function createAccessInbox({
-  container, get, post, beginAction, failureMessage, onCounts, paginate,
-  browser = globalThis, formatTime = localTime, now = () => Date.now(), isVisible,
+  container, get, post, beginAction, failureMessage, onCounts, paginate, onFollowUpPages,
+  showConversation, browser = globalThis, formatTime = localTime, now = () => Date.now(), isVisible,
 }) {
   const document = browser.document;
   const warn = (event, detail) => browser.console && browser.console.warn(event, detail);
@@ -1033,11 +1406,17 @@ export function createAccessInbox({
   const followUpReads = new Map();
 
   function outcomeProps(entry) {
+    const { links, pages } = followUpCardParts(entry.review, entry.handedOffUrls, now(), {
+      note: FOLLOW_UP_PAGES_IN_CONVERSATION,
+      actionLabel: SHOW_CONVERSATION_LABEL,
+      onAction: () => { if (typeof showConversation === "function") showConversation(entry.id); },
+    });
     return {
       id: entry.id,
       title: entry.title,
       outcome: entry.outcome,
-      links: activeFollowUpLinks(entry.review, now()),
+      links,
+      pages,
       outcomes: followUpOutcomes(entry.review),
       settling: isFollowUpSettling(entry.review),
     };
@@ -1073,7 +1452,10 @@ export function createAccessInbox({
           if (version !== state.version || state.outcomes.get(id) !== entry) return;
           if (!payload || !payload.review) return;
           entry.review = payload.review;
-          if (followUpSignature(entry.review, now()) !== entry.lastRenderedSignature) {
+          const handedOff = handOffFollowUpLinks(
+            id, activeFollowUpLinks(entry.review, now()), onFollowUpPages, FOLLOW_UP_AFTER_LATEST, entry.handedOffUrls,
+          );
+          if (handedOff || followUpSignature(entry.review, now()) !== entry.lastRenderedSignature) {
             redrawOutcomeCard(id, entry);
           }
         }, error => {
@@ -1091,6 +1473,7 @@ export function createAccessInbox({
     return Promise.all(reads);
   }
 
+  const panelVisible = typeof isVisible === "function" ? isVisible : () => !container.hidden;
   const followUpWatcher = createFollowUpWatcher({
     getPendingLinks: pendingOutcomeLinks,
     onRefresh: refreshFollowUps,
@@ -1101,7 +1484,7 @@ export function createAccessInbox({
         }
       });
     },
-    isVisible: typeof isVisible === "function" ? isVisible : () => !container.hidden,
+    isVisible: panelVisible,
     browser,
     now,
   });
@@ -1370,11 +1753,16 @@ export function createAccessInbox({
       .then(payload => {
         saved = true;
         const savedReview = (payload && payload.review) || null;
+        const handedOffUrls = new Set();
+        handOffFollowUpLinks(
+          id, activeFollowUpLinks(savedReview, now()), onFollowUpPages, FOLLOW_UP_AFTER_LATEST, handedOffUrls,
+        );
         const entry = {
           id,
           title: text(review.title) || "Access request",
           outcome: decisionOutcome(choice.choice, savedReview, kept),
           review: savedReview,
+          handedOffUrls,
           followUpStop: false,
           lastRenderedSignature: followUpSignature(savedReview, now()),
         };
@@ -1527,6 +1915,11 @@ export function createAccessInbox({
     load,
     refreshFollowUps,
     syncFollowUps: followUpWatcher.sync,
+    isWatchingFollowUp(id) {
+      const entry = state.outcomes.get(text(id));
+      return Boolean(entry && !entry.followUpStop && hasPendingFollowUp(entry.review)
+        && followUpWatcher.isActive() && panelVisible());
+    },
     /** Highlight and focus this request after the next successful load (Inbox links). */
     focusRequest(id) { state.focusId = text(id); },
     setVisible(visible) {

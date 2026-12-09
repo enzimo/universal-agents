@@ -151,9 +151,9 @@ class GatewayAccessWorkflowPage:
         if link is None or link.kind != "external_step" or link.status != "waiting":
             raise WorkflowPageRefused("This step is not waiting to be marked done. Refresh the page.")
         setups = self.access_inbox.tool_setups
-        # The title is the stored one on the row the person clicked, never from the browser.
+        # The title and step_id are the stored ones on the row the person clicked, never from the browser.
         if setups is None or not await setups.external_step_done(
-            setup_request_id, person_id=owner_id, step_title=link.step_title
+            setup_request_id, person_id=owner_id, step_title=link.step_title, step_id=link.step_id
         ):
             raise WorkflowPageRefused("This step was already marked done or no longer waits. Refresh the page.")
         logger.info(
@@ -197,7 +197,7 @@ class GatewayAccessWorkflowPage:
             ):
                 continue
             can_decide = requests.may_decide(person, request)
-            view = self.access_inbox.review_view(requests, request, can_decide=can_decide, viewer_id=owner_id)
+            view = self.access_inbox.review_view(requests, request, can_decide=can_decide)
             reviews.append({**view, "step_id": step_id, "review_url": self.access_inbox.review_url(request_id)})
         return reviews
 

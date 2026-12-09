@@ -177,7 +177,20 @@ def test_publishing_writes_a_fixed_history_entry_and_names_new_pages_from_the_re
     assert only_new.value.code == CODE_INVALID
 
 
-@pytest.mark.parametrize("page,tags", [("team/123-45-6789", []), ("safe", ["password: hunter22"]), ("safe", ["123///45///6789"])])
+def test_the_person_publishes_a_new_page_under_the_proposed_name_so_links_between_proposals_work(svc):
+    alice = agent("w1", person="alice")
+    index = svc.write(alice, "team/useful-tools", draft("See [[team/tool-dnd-kit]].", title="Useful tools")).contribution
+    tool = svc.write(alice, "team/tool-dnd-kit", draft("Drag and drop.", title="dnd-kit")).contribution
+    assert svc.publish_contribution(person("alice"), tool.contribution_id).page.reference() == "team/tool-dnd-kit"
+    # An edited title does not rename the page; an explicit name still does.
+    published = svc.publish_contribution(person("alice"), index.contribution_id, draft=DraftInput(title="Tools we use"))
+    assert published.page.reference() == "team/useful-tools"
+    assert svc.page_links(published.page, published.page.body)[0].exists
+    renamed = svc.write(alice, "team/x", draft("Rotate weekly.", title="On-call")).contribution
+    assert svc.publish_contribution(person("alice"), renamed.contribution_id, page="on-call-rota").page.reference() == "team/on-call-rota"
+
+
+@pytest.mark.parametrize("page,tags", [("team/123-45-6789", []),("safe", ["password: hunter22"]), ("safe", ["123///45///6789"])])
 def test_publishing_rechecks_reviewed_metadata_and_keeps_a_refused_contribution_pending(svc, page, tags):
     alice = agent("writer", person="alice")
     pending = svc.write(alice, "team/proposal", DraftInput(title="Safe title", body="Safe text.")).contribution

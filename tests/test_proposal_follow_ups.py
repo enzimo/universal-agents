@@ -27,6 +27,7 @@ def _link(
     tool_id: str = "http:portainer",
     tool_name: str = "Portainer",
     url: str = "https://broker.example/account-link/s1",
+    frame_url: str = "",
     expires_at_utc: datetime | None = None,
 ) -> PendingFollowUpLink:
     return PendingFollowUpLink(
@@ -35,8 +36,49 @@ def _link(
         tool_name=tool_name,
         label=f"Choose the credential for {tool_name}",
         url=url,
+        frame_url=frame_url,
         expires_at_utc=expires_at_utc,
     )
+
+
+def test_pending_follow_up_link_preserves_frame_url_when_present_and_omits_when_empty() -> None:
+    tracker = ProposalFollowUpTracker()
+    expires = _ts(15)
+    tracker.register(
+        "req-frame",
+        approver_person_id="admin-1",
+        links=[
+            _link(
+                "session:s1",
+                url="http://127.0.0.1:18600/account-link/s1",
+                frame_url="http://127.0.0.1:18600/account-link/s1?view=card",
+                expires_at_utc=expires,
+            ),
+            _link(
+                "session:s2",
+                tool_id="http:gitea",
+                tool_name="Gitea",
+                url="http://127.0.0.1:18600/account-link/s2",
+                frame_url="",
+            ),
+        ],
+        now=_ts(0),
+    )
+
+    snap = tracker.snapshot("req-frame", viewer_id="admin-1", now=_ts(1))
+    assert snap.links == [
+        {
+            "label": "Choose the credential for Portainer",
+            "url": "http://127.0.0.1:18600/account-link/s1",
+            "frame_url": "http://127.0.0.1:18600/account-link/s1?view=card",
+            "expires_at_utc": expires.isoformat(),
+        },
+        {
+            "label": "Choose the credential for Gitea",
+            "url": "http://127.0.0.1:18600/account-link/s2",
+        },
+    ]
+    assert tracker.snapshot("req-frame", viewer_id="admin-2", now=_ts(1)) == FollowUpSnapshot()
 
 
 def test_snapshot_is_scoped_strictly_to_the_approving_person() -> None:

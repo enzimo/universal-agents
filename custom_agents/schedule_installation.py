@@ -1,24 +1,20 @@
-"""Prepare and install a schedule that arrives as a ``ScheduledMessage``.
+"""Prepare and install a schedule represented as a ``ScheduledMessage``.
 
-Two paths install such schedules, and both prepare them here first
-(``prepare_install``):
-
-- ``scheduled_runtime.handle_scheduled_message``: a schedule another runtime
-  process sent (the gateway's schedule creation and maintenance installs,
-  InternalImprovementAgent's own timer). Its ``install_mode`` decides what
-  happens to a stored schedule with the same id.
-- ``create_schedule_from_turn_action``: a model's ``schedule_message`` turn
-  action, run by the turn-action outbox. It only ever creates a schedule.
+``create_schedule_from_turn_action`` prepares a model's ``schedule_message``
+turn action (run by the turn-action outbox) via ``prepare_install`` and
+installs it via ``schedules.install`` on ``team_services``. It only ever
+creates a schedule.
 
 Kept apart from ``scheduled_runtime`` so the outbox can use it without
-importing the scheduler loop, which depends on the outbox. For the same reason
-the reserved internal improvement schedule is checked in
-``handle_scheduled_message``, the only path that can carry its name.
+importing the scheduler loop, which depends on the outbox. The reserved
+internal improvement schedule is installed in-process by TeamArchitect
+bootstrap (``internal_improvement_runtime.ensure_internal_improvement_schedule_for_manager``).
 """
 
 from __future__ import annotations
 
-from functools import partial
+import hashlib
+import re
 from typing import Any, Optional
 
 from custom_agents.schedule_conversation_context import ensure_dedicated_schedule_conversation
@@ -29,62 +25,85 @@ from custom_agents.schedule_store import (
     prepare_schedule_for_add,
     schedule_claim_scope_for_agent,
 )
+from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import RequesterType
 
 
-async def _preserve_inbound_routing(
+_CONTRACT_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+
+
+def turn_action_install_request_id(action_id: str) -> str:
+    """Stable contract-valid ``schedules.install`` request id tied to one durable turn-action record (C51)."""
+
+    candidate = f"sched_install_{action_id}"
+    if _CONTRACT_RECORD_ID_RE.fullmatch(candidate):
+        return candidate
+    digest = hashlib.sha256(action_id.encode("utf-8")).hexdigest()[:24]
+    return f"sched_install_{digest}"
+
+
+class ScheduleActionInstallRefused(TurnActionRefused):
+    """The team services refused a model's ``schedule_message`` action for good (FA-3)."""
+
+    def __init__(self, outcome: str, schedule_id: str, message: str) -> None:
+        super().__init__(
+            f"The requested schedule ({schedule_id}) could not be created ({outcome}): {message}"
+        )
+        self.outcome = outcome
+        self.schedule_id = schedule_id
+
+
+async def _apply_inbound_routing(
     agent: Any,
     schedule_msg: ScheduledMessage,
     msg_header: Optional[MessageHeader],
     msg_meta: Optional[MessageMeta],
 ) -> None:
-    """Keep the inbound header and metadata when the schedule omitted its own (recorded as a repair)."""
+    """Apply the verified inbound turn's routing to a new schedule by design (B13, C12).
 
-    repair_recorder = getattr(agent, "_record_runtime_repair_anomaly", None)
-    related_task_id = getattr(schedule_msg.payload, "task_id", None) or getattr(
-        schedule_msg.payload, "parent_task_id", None
-    )
-    if schedule_msg.payload_header is None and msg_header is not None:
-        agent._logger.warning(
-            f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_header; "
-            "preserving the inbound header at runtime."
-        )
-        if repair_recorder is not None:
-            await repair_recorder(
-                "scheduled_message_payload_header_preserved",
-                "ScheduledMessage omitted payload_header; runtime preserved the inbound header.",
-                related_task_id=related_task_id,
-                details={
-                    "schedule_id": schedule_msg.schedule_id,
-                    "schedule_name": schedule_msg.schedule_name,
-                    "payload_type": type(schedule_msg.payload).__name__,
-                    "from_agent_id": msg_header.from_agent_id,
-                    "response_routing_key": msg_header.response_routing_key,
-                },
+    Trusted code always owns ``payload_header`` and ``payload_meta`` for model-created
+    schedules (both ``task`` and ``fixed_message``). Any unexpected model-supplied
+    routing fields are logged and ignored; only ``decisions_ahead`` (validated later
+    by ``team_services``) is preserved from ``schedule_msg.payload_meta``.
+    """
+
+    if msg_header is not None:
+        if schedule_msg.payload_header is not None:
+            agent._logger.warning(
+                "[%s] Ignoring model-supplied payload_header on schedule %s; applying verified inbound header. "
+                "event=schedule_model_routing_ignored schedule_id=%s field=payload_header",
+                agent.id,
+                schedule_msg.schedule_id,
+                schedule_msg.schedule_id,
             )
-        schedule_msg.payload_header = msg_header.model_copy(deep=True)
-    if schedule_msg.payload_meta is None and msg_meta is not None:
-        agent._logger.warning(
-            f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_meta; "
-            "preserving the inbound metadata at runtime."
+        schedule_msg.payload_header = msg_header.model_copy(
+            deep=True, update={"verified_issuer_kind": None}
         )
-        if repair_recorder is not None:
-            await repair_recorder(
-                "scheduled_message_payload_meta_preserved",
-                "ScheduledMessage omitted payload_meta; runtime preserved the inbound metadata.",
-                related_task_id=related_task_id,
-                details={
-                    "schedule_id": schedule_msg.schedule_id,
-                    "schedule_name": schedule_msg.schedule_name,
-                    "payload_type": type(schedule_msg.payload).__name__,
-                    "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
-                    "conversation_id": getattr(msg_meta, "conversation_id", None),
-                },
+    if msg_meta is not None:
+        existing_meta = schedule_msg.payload_meta
+        existing_decisions = (
+            list(existing_meta.decisions_ahead)
+            if existing_meta is not None and existing_meta.decisions_ahead
+            else None
+        )
+        if existing_meta is not None and (
+            existing_meta.gateway_context is not None
+            or existing_meta.conversation_id is not None
+            or existing_meta.msg_correlation_id is not None
+        ):
+            agent._logger.warning(
+                "[%s] Ignoring model-supplied payload_meta routing on schedule %s; applying verified inbound metadata. "
+                "event=schedule_model_routing_ignored schedule_id=%s field=payload_meta",
+                agent.id,
+                schedule_msg.schedule_id,
+                schedule_msg.schedule_id,
             )
         normalized_meta = msg_meta.model_copy(deep=True)
         normalized_meta.requester_type = RequesterType.TIMER_REQUESTER
+        if existing_decisions:
+            normalized_meta.decisions_ahead = existing_decisions
         schedule_msg.payload_meta = normalized_meta
 
 
@@ -96,13 +115,13 @@ async def prepare_install(
 ) -> tuple[ScheduledMessage, ScheduleClaimScope]:
     """A copy of the schedule as it will be stored, and who may claim it.
 
-    Fills what trusted code owns: the inbound routing a schedule omitted, a
+    Fills what trusted code owns: the verified inbound routing (B13), a
     recurring schedule's own conversation, the claim scope and the store's
     defaults.
     """
 
     schedule_msg = msg.model_copy(deep=True)
-    await _preserve_inbound_routing(agent, schedule_msg, msg_header, msg_meta)
+    await _apply_inbound_routing(agent, schedule_msg, msg_header, msg_meta)
     schedule_msg, schedule_conversation = ensure_dedicated_schedule_conversation(
         agent,
         schedule_msg,
@@ -128,6 +147,7 @@ async def create_schedule_from_turn_action(
     *,
     msg_header: Optional[MessageHeader] = None,
     msg_meta: Optional[MessageMeta] = None,
+    request_id: Optional[str] = None,
 ) -> None:
     """Create the schedule a model's ``schedule_message`` action describes; never change a stored one.
 
@@ -144,15 +164,47 @@ async def create_schedule_from_turn_action(
     this action; it is kept too and the anomaly is logged.
 
     The action's payload has no schedule name, so it never names the reserved
-    internal improvement schedule that ``handle_scheduled_message`` checks.
+    internal improvement schedule managed by ``internal_improvement_runtime``.
     """
 
     schedule_msg, claim_scope = await prepare_install(agent, msg, msg_header, msg_meta)
+    schedule_msg.claim_team_id = claim_scope.get("claim_team_id") or schedule_msg.claim_team_id
+    schedule_msg.claim_named_agent_type = claim_scope.get("claim_named_agent_type")
+    schedule_msg.claim_agent_id = claim_scope.get("claim_agent_id")
     store = agent._schedule_store
-    outcome = await agent.task_manager.operations_runtime.run(
-        partial(store.add, schedule_msg, create_only=True, **claim_scope)
+    from custom_agents.schedule_install_client import (
+        ScheduleInstallError,
+        extract_task_authority_token,
+        extract_task_delivery_ref,
+        install_schedule_via_team_services,
     )
-    if outcome == SCHEDULE_KEPT:
+
+    source_meta = msg_meta or schedule_msg.payload_meta
+    authority_token = extract_task_authority_token(source_meta)
+    delivery_ref = extract_task_delivery_ref(source_meta) or extract_task_delivery_ref(schedule_msg.payload_meta)
+    try:
+        reply = await install_schedule_via_team_services(
+            agent,
+            schedule_msg,
+            mode="ensure",
+            authority_token=authority_token,
+            request_id=request_id,
+            delivery_ref=delivery_ref,
+        )
+    except ScheduleInstallError as exc:
+        if exc.outcome == "id_in_use":
+            await _log_kept_schedule(agent, store, schedule_msg)
+            return
+        agent._logger.warning(
+            "[%s] Schedule turn action was refused by team services; nothing was created. "
+            "event=schedule_action_install_refused schedule_id=%s outcome=%s message=%s",
+            agent.id,
+            schedule_msg.schedule_id,
+            exc.outcome,
+            str(exc),
+        )
+        raise ScheduleActionInstallRefused(exc.outcome, schedule_msg.schedule_id, str(exc)) from exc
+    if reply.get("state") == SCHEDULE_KEPT:
         await _log_kept_schedule(agent, store, schedule_msg)
     if agent._scheduler_wake:
         agent._scheduler_wake.set()

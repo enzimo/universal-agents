@@ -11,6 +11,7 @@ from custom_agents.task_runtime_state import cache_plan_objective, cache_task_ob
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
+from storage.objective_changes import ObjectiveWriter
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
 from custom_agents.task_manager_plans import PlanCoordinator
@@ -145,7 +146,9 @@ class ObjectiveCoordinator:
         )
         return ObjectiveSaveFailed(objective_id)
 
-    def _insert_objective(self, objective: ObjectiveRecord) -> None:
+    def _insert_objective(
+        self, objective: ObjectiveRecord, *, writer: Optional[ObjectiveWriter] = None
+    ) -> None:
         """Store a new Objective, or raise ``ObjectiveSaveFailed``."""
         if not self.operations.objectives_enabled():
             self._logger.error(
@@ -157,7 +160,9 @@ class ObjectiveCoordinator:
         objective.owner_agent_id = self.operations.durable_manager_scope_id()
         self._stamp(objective)
         try:
-            self.objective_repository.insert_objective(objective)
+            self.objective_repository.insert_objective(objective, writer=writer)
+        except ChangeRefused:
+            raise
         except Exception as exc:
             raise self._save_failed(objective.objective_id, exc) from exc
         self._remember_links(objective)
@@ -168,6 +173,7 @@ class ObjectiveCoordinator:
         change: ObjectiveChange,
         *,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Apply ``change`` to the stored Objective in one store transaction.
 
@@ -198,6 +204,7 @@ class ObjectiveCoordinator:
                 owner_agent_id=scope,
                 change=stamped,
                 expected_version=expected_version,
+                writer=writer,
             )
         except ChangeRefused:
             raise
@@ -214,6 +221,7 @@ class ObjectiveCoordinator:
         *,
         step: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Change the stored Objective in one store transaction; the way to change one from outside this class.
 
@@ -237,9 +245,9 @@ class ObjectiveCoordinator:
         Bookkeeping passes no ``expected_version``, so it is never refused.
         """
         if step is None:
-            return self._commit_change(objective_id, change, expected_version=expected_version)
+            return self._commit_change(objective_id, change, expected_version=expected_version, writer=writer)
         try:
-            return self._commit_change(objective_id, change, expected_version=expected_version)
+            return self._commit_change(objective_id, change, expected_version=expected_version, writer=writer)
         except ObjectiveSaveFailed:
             self._log_skipped(objective_id, step)
             return None
@@ -844,6 +852,7 @@ class ObjectiveCoordinator:
         progress_summary: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         if not self.operations.objectives_enabled():
             self._logger.info("Ignoring objective creation because objectives are manager-only.")
@@ -972,7 +981,7 @@ class ObjectiveCoordinator:
         self.objective_state.task_to_objective_id[objective_task_id] = objective.objective_id
         self.objective_state.plan_to_objective_id[plan_id] = objective.objective_id
 
-        self._insert_objective(objective)
+        self._insert_objective(objective, writer=writer)
         plan: Optional[PlanRecord] = self.operations.get_plan(plan_id)
         if plan is not None:
             plan.objective_id = objective.objective_id
@@ -1218,6 +1227,7 @@ class ObjectiveCoordinator:
         plan_id: Optional[str] = None,
         user_visible: bool = True,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Record progress and criterion updates on the stored Objective.
 
@@ -1249,7 +1259,9 @@ class ObjectiveCoordinator:
             outcome["changed"] = True
             return True
 
-        objective = self._commit_change(objective_id, progress, expected_version=expected_version)
+        objective = self._commit_change(
+            objective_id, progress, expected_version=expected_version, writer=writer
+        )
         if objective is None:
             return None
         if outcome["closed"]:
@@ -1359,6 +1371,7 @@ class ObjectiveCoordinator:
         user_visible: bool = True,
         deletion_operation_id: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Set an Objective's lifecycle status on its stored record, in one store transaction.
 
@@ -1419,7 +1432,9 @@ class ObjectiveCoordinator:
             return True
 
         # Saved before its Plan closes, so a failed save leaves both unchanged.
-        objective = self._commit_change(objective_id, set_status, expected_version=expected_version)
+        objective = self._commit_change(
+            objective_id, set_status, expected_version=expected_version, writer=writer
+        )
         if objective is None:
             return None
         if outcome["refusal"]:
@@ -1500,7 +1515,8 @@ class ObjectiveCoordinator:
             objective.satisfied_by_task_id = satisfied_by_task_id or task_id or objective.satisfied_by_task_id
             objective.satisfied_at = objective.satisfied_at or timestamp
         if target_status == ObjectiveStatus.DELETING:
-            objective.deletion_operation_id = objective.deletion_operation_id or deletion_operation_id
+            if deletion_operation_id:
+                objective.deletion_operation_id = deletion_operation_id
             objective.deletion_requested_at = objective.deletion_requested_at or timestamp
         if target_status == ObjectiveStatus.DELETED:
             # Commit the completed tombstone in one write. Once DELETED is

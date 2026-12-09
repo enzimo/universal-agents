@@ -10,15 +10,17 @@ from assistant_gateway.application.delivery_service import GatewayDeliveryServic
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayEventOutput
+from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.delivery import summarize_delivery_batch
 from assistant_gateway.delivery_receipts import (
-    build_delivery_receipt_envelope,
+    build_protocol1_delivery_receipt_dispatch,
     is_receiptable_delivery,
 )
 from assistant_gateway.domain.delivery import DeliveryRecord
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class GatewayDeferredDeliveryApplication:
         manager: GatewayManagerClient,
         event_output: GatewayEventOutput,
         clock: GatewayClock,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -50,6 +53,7 @@ class GatewayDeferredDeliveryApplication:
         self._manager = manager
         self._event_output = event_output
         self._clock = clock
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def release_due(self) -> list[str]:
@@ -70,12 +74,16 @@ class GatewayDeferredDeliveryApplication:
             session = await asyncio.to_thread(self._sessions.get_session, session_key)
             await self._event_output.emit(self._delivery_event(session_key, digest, session))
             delivered_at = self._clock.now_utc().isoformat()
+            # Mark every emitted item delivered before sending best-effort receipts so
+            # shutdown during a receipt send never leaves later items unmarked and
+            # re-emitted after restart.
             for item in items:
                 await asyncio.to_thread(
                     self._delivery.mark_deferred_delivery_delivered,
                     delivery_id=item.delivery_id,
                     correlation_id=item.correlation_id,
                 )
+            for item in items:
                 envelope = self._restore_envelope(item)
                 if envelope is not None:
                     await self.send_receipt(
@@ -94,27 +102,65 @@ class GatewayDeferredDeliveryApplication:
         delivery_via: str,
         delivered_at: str,
     ) -> None:
-        """Queue the receipt for the lead, including while discovery is pending."""
+        """Persist and publish a protocol 1 ``delivery.receipt`` to ``work.team`` (parity row 12, B2).
 
+        Always hands the deterministic receipt dispatch to the durable protocol 1 work bridge even
+        while NATS is temporarily disconnected so the signed frame is persisted in the gateway's
+        durable outbox and delivered idempotently on reconnect. If a bridge without a durable
+        outbox still raises ``GatewayMessageServerReconnecting``, log and return without stalling
+        other sessions' deliveries or re-emitting a message the person already received.
+        """
+
+        del delivered_at
         if not is_receiptable_delivery(envelope):
             return
-        # The team route survives lead replacement and needs no live presence.
-        # JetStream retains the receipt until a lead can consume it.
-        manager_id = self._manager.settings.team_id
-        receipt_envelope = build_delivery_receipt_envelope(
+        dispatch = build_protocol1_delivery_receipt_dispatch(
             envelope=envelope,
-            instance_name=self._settings.instance_name,
-            response_queue_name=self._settings.response_route,
-            manager_agent_id=manager_id,
             delivery_state=delivery_state,
             delivery_via=delivery_via,
-            delivered_at=delivered_at,
         )
-        if receipt_envelope is not None:
-            await self._manager.publish_durable(
-                receipt_envelope,
-                routing_key=manager_id,
+        if dispatch is None:
+            return
+        if self._protocol1_work is None:
+            raise RuntimeError(
+                f"Gateway protocol 1 work bridge is required to send delivery.receipt "
+                f"(receipt_id={dispatch.receipt_id}, task_id={dispatch.task_id})."
             )
+        try:
+            result = await self._protocol1_work.send_delivery_receipt(dispatch)
+        except GatewayMessageServerReconnecting:
+            self._log_dropped_receipt(envelope, delivery_state=delivery_state, delivery_via=delivery_via)
+            return
+        if result is not None and getattr(result, "published", True) is False:
+            self._logger.info(
+                "A delivery receipt was queued in the durable outbox for retry after reconnect. "
+                "event=gateway_delivery_receipt_queued_for_retry receipt_id=%s task_id=%s "
+                "conversation_id=%s delivery_state=%s delivery_via=%s reason=%s",
+                dispatch.receipt_id,
+                dispatch.task_id,
+                dispatch.conversation_id,
+                delivery_state,
+                delivery_via,
+                getattr(result, "reason", None) or "-",
+            )
+
+    def _log_dropped_receipt(
+        self,
+        envelope: MessageEnvelope,
+        *,
+        delivery_state: str,
+        delivery_via: str,
+    ) -> None:
+        meta = envelope.msg_meta
+        self._logger.warning(
+            "A delivery receipt was not sent because the message server is reconnecting; it is dropped. "
+            "event=gateway_delivery_receipt_not_sent correlation_id=%s conversation_id=%s "
+            "delivery_state=%s delivery_via=%s",
+            getattr(meta, "msg_correlation_id", None) or "-",
+            getattr(meta, "conversation_id", None) or "-",
+            delivery_state,
+            delivery_via,
+        )
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Poll deferred state until the gateway lifecycle requests shutdown."""

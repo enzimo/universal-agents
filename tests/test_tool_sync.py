@@ -18,6 +18,7 @@ from strands.tools.registry import ToolRegistry
 
 from access_catalog.catalog import load_catalog
 from access_control.entities import PersonPrincipal
+from custom_agents import access_runtime
 from custom_agents.tool_loading import shown_names
 from custom_agents.tool_sync import GrantToolSync, MCPServerSync, standard_functions, startup_tools
 from custom_messages.contracts.access_v2 import (
@@ -35,7 +36,7 @@ from custom_messages.enums import MessageMetaType
 from custom_tools.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from tests.task_work_support import bind_task, install_test_tool_sync, set_agent_ref
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
 
@@ -54,7 +55,7 @@ def lead(storage, tmp_path: Path):
     agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
     agent.instance_root = str(tmp_path / "instance")
     agent.tools = list(ALL_PROVIDER_TOOLS)  # what its definition used to give it
-    agent.tool_filter = {}
+    agent.tool_filter = {"tool_presentation": "full_definitions"}
     set_agent_ref(agent)
     service = owner_service(storage)
     yield agent, service
@@ -121,10 +122,16 @@ def test_the_same_agent_shows_each_person_what_they_authorized(lead, storage, tm
     give(service, OWNER, SCHEDULES)
     assert "create_scheduled_job" in next_model_call(hook, registry)
 
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
     # The lead now works on a task for another person, who authorized nothing.
-    meta = MessageMeta(conversation_id="conv-2")
-    meta.gateway_context = SimpleNamespace(
-        task_context=context_signer().issue(team_id=TEAM, person_id=MEMBER.person_id, person_roles=("member",))
+    meta = MessageMeta(
+        conversation_id="conv-2",
+        gateway_context=GatewayContext(
+            task_context=signed_task_token(
+                MEMBER.person_id, team_id=TEAM, roles=("member",), root_task_id="task-member"
+            )
+        ),
     )
     agent.task_manager.add_task(Task(task_id="task-member", task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id=None)
     bind_task("task-member")
@@ -136,7 +143,7 @@ def test_the_same_agent_shows_each_person_what_they_authorized(lead, storage, tm
 
 def test_blocks_on_a_whole_tool_remove_it_and_the_operators_block_list_applies(lead) -> None:
     agent, service = lead
-    agent.tool_filter = {"tool_blocklist": ["update_scheduled_job"]}
+    agent.tool_filter = {"tool_presentation": "full_definitions", "tool_blocklist": ["update_scheduled_job"]}
     registry, hook = model_view(agent)
     give(service, OWNER, SCHEDULES)
     seen = next_model_call(hook, registry)
@@ -165,3 +172,32 @@ def test_a_block_on_one_operation_leaves_the_tool_unless_an_update_removed_that_
     assert "create_scheduled_job" in next_model_call(hook, registry), "its other operations still work"
     stored_block("grant_block_renamed", "delete_scheduled_job")
     assert "create_scheduled_job" not in next_model_call(hook, registry), "the decision refuses the whole tool"
+
+
+def test_default_index_and_scripts_syncs_held_functions_while_keeping_core_and_always_shown_in_registry(
+    storage, tmp_path: Path
+) -> None:
+    agent = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
+    agent.instance_root = str(tmp_path / "instance")
+    agent.tools = list(ALL_PROVIDER_TOOLS)
+    agent.tool_filter = {}
+    set_agent_ref(agent)
+    service = owner_service(storage)
+    try:
+        registry, hook = model_view(agent)
+        shown = next_model_call(hook, registry)
+        assert {"call_tool", "run_tool_script", "memory", "get_known_agents", "get_available_agent_types"} <= shown
+        assert "exa_search" not in shown and "create_scheduled_job" not in shown
+        assert hook.held_functions is not None and "exa_search" in hook.held_functions
+        assert "create_scheduled_job" not in hook.held_functions
+
+        grant = give(service, OWNER, SCHEDULES)
+        assert "create_scheduled_job" not in next_model_call(hook, registry), "indexed, not loaded into registry"
+        assert hook.held_functions is not None and "create_scheduled_job" in hook.held_functions
+
+        service.revoke(grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id))
+        next_model_call(hook, registry)
+        assert hook.held_functions is not None and "create_scheduled_job" not in hook.held_functions
+    finally:
+        service.cedar.close()
+        access_runtime._runtime_access.cache_clear()

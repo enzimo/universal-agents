@@ -21,7 +21,9 @@ from .postgres_connection import (
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,11 @@ class TaskArchiveRepository(Protocol):
         owner_agent_id: Optional[str],
         include_all_agents: bool,
         owner_canonical_user_id: Optional[str] = None,
+    ) -> Optional[ArchivedTaskRecord]: ...
+
+    def get_archived_task_by_archive_id(
+        self,
+        archive_id: str,
     ) -> Optional[ArchivedTaskRecord]: ...
 
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]: ...
@@ -141,6 +148,7 @@ class _RelationalTaskArchiveRepository:
         try:
             ensure_storage_parent_dir(self._db_path)
             with self._connect() as conn:
+                begin_schema_setup(conn, __name__)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS completed_tasks (
@@ -156,8 +164,8 @@ class _RelationalTaskArchiveRepository:
                     )
                     """
                 )
-                self._ensure_column(conn, "completed_tasks", "team_id", "TEXT")
-                self._ensure_column(conn, "completed_tasks", "owner_canonical_user_id", "TEXT")
+                ensure_column(conn, "completed_tasks", "team_id", "TEXT", logger=self._logger)
+                ensure_column(conn, "completed_tasks", "owner_canonical_user_id", "TEXT", logger=self._logger)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_tasks_task_id ON completed_tasks(task_id)")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_completed_tasks_owner_agent ON completed_tasks(owner_agent_id, timestamp DESC)"
@@ -202,6 +210,42 @@ class _RelationalTaskArchiveRepository:
                 params.append(owner_canonical_user_id)
             select_sql += " ORDER BY timestamp DESC LIMIT 1"
             row = conn.execute(select_sql, params).fetchone()
+        if not row:
+            return None
+        return ArchivedTaskRecord(
+            task_json=row[0],
+            status=row[1],
+            timestamp=row[2],
+            owner_agent_id=row[3],
+            owner_agent_name=row[4],
+            team_id=row[5],
+            owner_canonical_user_id=row[6],
+        )
+
+    def get_archived_task_by_archive_id(
+        self,
+        archive_id: str,
+    ) -> Optional[ArchivedTaskRecord]:
+        """Look up one exact ``completed_tasks`` row by its primary key ``archive_id``.
+
+        Used by task terminalization to check whether this runtime lineage's own
+        archive row already exists (including after takeover under a new owner)
+        without matching another agent's copy of the same ``task_id``.
+        """
+        if not archive_id:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT task_data, status, timestamp, owner_agent_id, owner_agent_name, team_id,
+                       owner_canonical_user_id
+                FROM completed_tasks
+                WHERE archive_id = {bind}
+                LIMIT 1
+                """,
+                (archive_id,),
+            ).fetchone()
         if not row:
             return None
         return ArchivedTaskRecord(
@@ -357,15 +401,6 @@ class SqliteTaskArchiveRepository(_RelationalTaskArchiveRepository):
                 )
             )
         return archived_tasks
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, column_type, logger=self._logger)
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'PRAGMA table_info({table_name})').fetchall()
-        return {str(row[1]) for row in rows}
 
 
 class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
@@ -532,16 +567,6 @@ class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
                 )
             )
         return archived_tasks
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}')
-        return
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'\n                SELECT column_name\n                FROM information_schema.columns\n                WHERE table_name = {self._dialect.bind}\n                ', (table_name,)).fetchall()
-        return {str(row[0]) for row in rows}
 
 
 def create_task_archive_repository(

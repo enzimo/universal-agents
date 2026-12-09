@@ -1,8 +1,8 @@
 """task v1 contracts, independent of runtime hosts and SDKs."""
 
-from custom_messages.contracts.access_v2 import SignedGuidanceStatusProofV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delegated_work_v1 import TaskFailureV1
+from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.enums import ExecutionPlanItemStatus
 from custom_messages.enums import ExecutionUnknownStatus
@@ -45,32 +45,51 @@ class TaskAnswer(BaseModel):
     tools_used: List[str] = Field(
         default_factory=list, description="List of tools used to produce the answer."
     )
+    attachments: List[UserNotificationAttachment] = Field(
+        default_factory=list,
+        description="Staged file artifacts delivered alongside this answer.",
+    )
+    forwarded_from_task_id: Optional[str] = Field(
+        default=None,
+        description="Subtask id whose result is passed on verbatim by code (0 rewrite turns).",
+    )
+    forward_note: Optional[str] = Field(
+        default=None,
+        description="Optional short lead note (<=1000 chars) delivered alongside a forwarded subtask answer.",
+    )
+    forwarded_text_file: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified blob_ref of a file-form subtask answer forwarded without downloading or rewriting.",
+    )
+    forwarded_artifacts: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Verified wire artifact attachment dicts copied verbatim from the forwarded subtask.",
+    )
 
 
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``
 # on copies of a child task's entries bubbled into its parent's history.
 # Readers that count a task's own events (turn notes, kept files, wait budgets,
-# proactive guidance, queue safety, provider cooldowns, outside-result waits)
-# skip entries carrying this key or marked SUBTASK_EVENT.
+# proactive guidance, queue safety, provider cooldowns, outside-result waits,
+# plan/recovery merges, terminalization idempotency) skip entries carrying this
+# key or marked SUBTASK_EVENT.
 BUBBLED_ENTRY_ID_KEY = "bubbled_entry_id"
 
 
-def written_by_this_task(
+def entry_written_by_this_task(
     entry: Any,
     details: Optional[Mapping[str, Any]] = None,
     events: Optional[Union[str, Collection[str]]] = None,
 ) -> bool:
     """Whether ``entry`` was written by this task's own runtime rather than bubbled from a subtask.
 
-    Task admission drops any ``execution_history`` entries arriving on an
-    incoming request (``custom_agents.task_message_runtime._handle_task_request``),
-    and ``TaskManager._bubble_subtask_entries`` keeps child entry ``details``
-    unchanged while marking each bubbled copy with ``TaskHistoryType.SUBTASK_EVENT``
-    and ``BUBBLED_ENTRY_ID_KEY``. Readers that reconstruct a task's own state
+    ``TaskManager._bubble_subtask_entries`` keeps child entry ``details`` unchanged
+    while marking each bubbled copy with ``TaskHistoryType.SUBTASK_EVENT`` and
+    ``BUBBLED_ENTRY_ID_KEY``. Readers that reconstruct a task's own state
     (kept files, proactive guidance, turn notes, wait budgets, queue safety,
-    provider cooldowns, outside-result waits) reject those copies so neither an
-    incoming request nor a worker's returned history can forge parent-task events
-    or echo forwarded guidance back into its lead.
+    provider cooldowns, outside-result waits, plan/recovery merges, and
+    terminalization idempotency) reject those copies so a worker's returned
+    history cannot forge parent-task events.
 
     When ``events`` is given (one event name or a collection of event names),
     ``details["event"]`` must also match.
@@ -488,6 +507,22 @@ class TaskQuery(BaseModel):
     selected_choice_ids: List[str] = Field(
         default_factory=list, description="Selected option ids for TaskQuery responses."
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) to relay verbatim to the person in one turn.",
+    )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) being answered or wait-linked.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: completed subtask label (e.g. S1) whose result answers a worker coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: running subtask label (e.g. S2) to link a durable coordination dependency wait.",
+    )
 
     def get_id(self) -> str:
         return self.task_query_id
@@ -565,52 +600,6 @@ class TaskStatus(BaseModel):
         return self.task_status_id
 
 
-class TaskProgressChild(BaseModel):
-    """User-safe status for one delegated or manager-local child task."""
-
-    task_id: str
-    named_agent_type: Optional[str] = None
-    state: ProgressState
-    # Where a delegated task is: "queued" (waiting for a free worker),
-    # "running", "finished", "failed" or "cancelled".
-    queue_status: Optional[str] = None
-    worker_name: Optional[str] = None
-    last_updated_at: Optional[str] = None
-
-
-class TaskProgressStatus(BaseModel):
-    """Owner-scoped out-of-band progress request or response."""
-
-    message_class: Literal["TaskProgressStatus"] = Field(
-        default="TaskProgressStatus",
-        description="Task Progress Status",
-    )
-    progress_status_id: str = Field(
-        default_factory=lambda: new_id("task_prog_stat"),
-        description="Correlation identifier for this progress request.",
-    )
-    status_type: MessageMetaType
-    target_agent_id: Optional[str] = None
-    target_named_agent_type: Optional[str] = None
-    canonical_user_id: str
-    session_key: str
-    conversation_id: str
-    status: Literal["active", "idle", "unavailable", "unauthorized"] = "unavailable"
-    root_task_id: Optional[str] = None
-    root_state: Optional[ProgressState] = None
-    plan_phase: Optional[str] = None
-    plan_status: Optional[str] = None
-    children: List[TaskProgressChild] = Field(default_factory=list)
-    last_activity_at: Optional[str] = None
-    last_activity: Optional[str] = None
-    blocker: Optional[str] = None
-    responder_agent_id: Optional[str] = None
-    responder_agent_name: Optional[str] = None
-
-    def get_id(self) -> str:
-        return self.progress_status_id
-
-
 # A task paused by request_access waits in its own process for the decision,
 # which people make in the Inbox; the interrupt is never sent to the requester.
 ACCESS_REQUEST_INTERRUPT_KIND = "access_request"
@@ -631,14 +620,58 @@ def access_interrupt_request_ids(reason: object) -> list[str]:
     return listed or ([single] if single else [])
 
 
+# A task paused by ask_about_change waits in its own process for the person's
+# decision on a change review (Phase 4 Step 7 R2); never sent as a task.question.
+CHANGE_REVIEW_INTERRUPT_KIND = "change_review"
+CHANGE_REVIEW_REQUEST_ID_KEY = "change_review_request_id"
+CHANGE_REVIEW_CASE_ID_KEY = "change_review_case_id"
+
+
+def change_review_interrupt_request_id(reason: object) -> str:
+    """The change-review wire request id a change-review interrupt reason (or task blocker) waits on."""
+
+    if not isinstance(reason, dict):
+        return ""
+    if str(reason.get("kind") or "") != CHANGE_REVIEW_INTERRUPT_KIND:
+        return ""
+    return str(reason.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "").strip()
+
+
+class TaskSteeringInterruptRecord(BaseModel):
+    """One pending Strands interrupt that requires requester input."""
+
+    interrupt_id: str = Field(description="Strands interrupt identifier to resume.")
+    name: Optional[str] = Field(
+        default=None, description="Hook/tool-defined interrupt name."
+    )
+    reason: Optional[Any] = Field(
+        default=None, description="JSON-serializable reason supplied by Strands."
+    )
+    source: Optional[str] = Field(
+        default=None,
+        description="Source of the interrupt, such as hook, tool, or runtime_policy.",
+    )
+    tool_name: Optional[str] = Field(
+        default=None, description="Tool associated with the interrupt, when known."
+    )
+    response_schema: Optional[Dict[str, Any]] = Field(
+        default=None, description="Optional response schema or UI hint."
+    )
+    created_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    expires_at: Optional[str] = Field(
+        default=None, description="Optional expiration timestamp for this interrupt."
+    )
+
+
 class TaskSteering(BaseModel):
     """
     Runtime-control message for steering an already active task.
 
     TaskSteering is intentionally distinct from TaskQuery. TaskQuery is
     semantic agent-to-requester conversation content, while TaskSteering is a
-    runtime control message for delivering proactive requester guidance and
-    steering status updates to an active task.
+    runtime input/control surface for an in-flight Strands turn.
     """
 
     message_class: Literal["TaskSteering"] = Field(
@@ -651,6 +684,9 @@ class TaskSteering(BaseModel):
     steering_type: TaskSteeringType = Field(description="Kind of steering event.")
     target_task_id: Optional[str] = Field(
         default=None, description="Task that should receive this steering event."
+    )
+    requesting_task_id: Optional[str] = Field(
+        default=None, description="Immediate sender's delegated task when relaying a descendant interruption."
     )
     target_correlation_id: Optional[str] = Field(
         default=None, description="Request-local correlation id for the target task."
@@ -675,24 +711,30 @@ class TaskSteering(BaseModel):
         default=None,
         description="The earlier chat message the person replied to with this guidance (custom_messages.contracts.replied_message_v1). Background; text from the assistant or another member is never the person's instructions.",
     )
+    interrupts: List[TaskSteeringInterruptRecord] = Field(default_factory=list)
+    interrupt_responses: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="List of {'interrupt_id': ..., 'response': ...} records.",
+    )
     status: TaskSteeringStatus = Field(default=TaskSteeringStatus.PENDING)
     status_code: Optional[TaskSteeringStatusCode] = Field(
         default=None,
         description="Machine-readable reason for a stale or rejected status.",
     )
     status_reason: Optional[str] = Field(default=None)
-    status_proof: Optional[SignedGuidanceStatusProofV1] = Field(
-        default=None,
-        description=(
-            "Signed proof from the team lead's manager runtime authenticating a "
-            "STATUS reply for one guidance message (custom_messages.contracts.access_v2.SignedGuidanceStatusProofV1)."
-        ),
-    )
     created_at: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     expires_at: Optional[str] = Field(default=None)
     idempotency_key: Optional[str] = Field(default=None)
+    person_steering_id: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 person_steering_id linking this steering item to a team_services steering session (Phase 4 Step 5).",
+    )
+    guidance_source: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.steer guidance source ('lead', 'person_as_is', or 'person_after_timeout').",
+    )
 
     def get_id(self) -> str:
         return self.steering_id

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from custom_agents.access_runtime import decide_call
+from custom_agents.access_runtime import decide_call, verified_context_id
 from custom_agents.execution_control_service import ExecutionControlService
 from custom_messages.contracts.access_v2 import AccessLevel, ChangeApprovalMode, GrantLifetime
 from tests.task_work_support import set_agent_ref
@@ -28,7 +28,7 @@ from runtime_hosting.execution_contracts import (
     OwnerScopeKind,
     OwnerScopeV1,
 )
-from tests.change_approval_support import TASK_ID, needs_cedar, use_signed_contexts
+from tests.change_approval_support import needs_cedar, use_signed_contexts
 from tests.execution_access_support import (
     LOCAL_PROFILE_ID,
     PERSON,
@@ -89,12 +89,14 @@ def test_the_hook_decides_job_creation_and_the_activation_records_who_held_acces
     assert activation is not None
     assert activation.kind is ExecutionActivationKind.RUN
     assert activation.operation == "fn:execution_control#create_execution_job"
+    context_id = verified_context_id(agent)
+    assert context_id is not None
     assert activation.holder == AccessHolderV1(
         agent_id="agent_team_lead",
         agent_type="TeamArchitect",
         person_id=PERSON,
         person_roles=("owner",),
-        task_id=TASK_ID,
+        task_id=context_id,
     )
     assert (activation.approval.mode, activation.approval.approved_by) == (
         ChangeApprovalMode.HELD_ACCESS,
@@ -108,8 +110,6 @@ def test_the_hook_decides_job_creation_and_the_activation_records_who_held_acces
 def test_a_job_needs_access_that_lasts_beyond_the_task(tmp_path: Path) -> None:
     agent = execution_lead(execution_instance(tmp_path, authorization_enabled=True))
     # Access for one task is bound to the request the task works on (its signed context).
-    from custom_agents.access_runtime import verified_context_id
-
     grant_execution(agent, lifetime=GrantLifetime.TASK, task_id=verified_context_id(agent))
     decision = decide_call(agent, "create_execution_job", {})
     assert decision is not None and decision.allowed, "the call itself is allowed in this task"

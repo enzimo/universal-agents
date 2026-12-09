@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from typing import Any, Protocol
+from urllib.parse import quote
 
 import aiohttp
 
@@ -13,6 +14,8 @@ from assistant_gateway.application.ports import GatewaySecureBrokerRefusal
 from assistant_gateway.config import GatewayInstanceConfig
 from runtime_settings.network import compose_secure_tool_broker_public_base_url, rewrite_url_to_public_base
 from secure_tool_broker.defaults import (
+    EXECUTION_SSH_REVOKE_SESSION_ROUTE,
+    EXECUTION_SSH_REVOKE_TARGET_ROUTE,
     MODEL_KEY_STATUS_ROUTE,
     ONBOARDING_ACCOUNT_KEYS_ROUTE,
     PERSON_CREDENTIAL_DELETION_ROUTE,
@@ -290,32 +293,39 @@ class HttpGatewaySecureBroker:
             timeout_seconds=60,
         )
 
-    async def execute_approved_signup(
-        self,
-        *,
-        request: dict[str, Any],
-        context: dict[str, Any],
-    ) -> dict[str, Any] | None:
-        if not self.available:
-            return None
+    async def revoke_execution_ssh_session(
+        self, *, session_id: str, revoked_by: str
+    ) -> dict[str, Any]:
+        """Ask the broker to immediately terminate one live SSH session and its commands."""
+
         base_url, token = self._require_connection()
-        payload = await self._request_json(
-            "POST",
-            f"{base_url}/v1/tools/credential_catalog",
-            token=token,
-            payload={
-                "provider": "credential_catalog",
-                "action": "signup.execute_approved",
-                "params": request,
-                "reason": (
-                    "Attempt approved signup or classify manual fallback boundary."
-                ),
-                "context": context,
-            },
-            timeout_seconds=30,
-            raise_for_status=False,
+        route = EXECUTION_SSH_REVOKE_SESSION_ROUTE.format(
+            session_id=quote(str(session_id), safe="")
         )
-        return payload if isinstance(payload, dict) else None
+        return await self._request_json(
+            "POST",
+            f"{base_url}{route}",
+            token=token,
+            payload={"revoked_by": str(revoked_by)},
+            timeout_seconds=15,
+        )
+
+    async def revoke_execution_ssh_target(
+        self, *, target_id: str, revoked_by: str
+    ) -> dict[str, Any]:
+        """Ask the broker to immediately terminate all live SSH work using an enrolled target."""
+
+        base_url, token = self._require_connection()
+        route = EXECUTION_SSH_REVOKE_TARGET_ROUTE.format(
+            target_id=quote(str(target_id), safe="")
+        )
+        return await self._request_json(
+            "POST",
+            f"{base_url}{route}",
+            token=token,
+            payload={"revoked_by": str(revoked_by)},
+            timeout_seconds=15,
+        )
 
     async def get_collection_status(
         self,

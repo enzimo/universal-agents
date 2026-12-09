@@ -12,40 +12,35 @@ reaches the team lead.
 
 from __future__ import annotations
 
-import dataclasses
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_control.ownership import (
-    automation_context_id,
-    request_context_id,
-    sent_files_access,
-    steering_context_id,
-    task_request_access,
+from access_control.authority_verifier import AuthorityTokenVerifier
+from access_control.ownership import request_context_id, sent_files_access
+from access_control.task_identity import resolve_task_identity
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+from storage.access_repository import AccessRepository
+from tests.broker_access_support import (
+    BrokerGatewayTokenSigner,
+    broker_trust_store,
+    forget_task_context_keys,
 )
-from assistant_gateway.application.automated_submission import (
-    GatewayAutomationRequest,
-    GatewayAutonomousTaskRequest,
-)
-from custom_agents.task_context_runtime import context_verifier
-from custom_messages.enums import RoutingType
-from custom_messages.transport_codec import decode_envelope, encode_envelope
-from tests.broker_access_support import forget_task_context_keys, use_gateway_key
-from tests.test_gateway_parallel_threads import (
-    _gateway,
-    _send,
-    _web_chat_thread,
-)
+from tests.test_gateway_parallel_threads import _gateway, _send, _web_chat_thread
 from tests.test_gateway_task_steering import RUN_STATE_RUNNING
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
 
 
 @pytest.fixture
-def gateway_key(monkeypatch: pytest.MonkeyPatch):
-    use_gateway_key(monkeypatch)
+def gateway_key():
+    forget_task_context_keys()
     yield
     forget_task_context_keys()
 
@@ -54,15 +49,25 @@ def gateway_key(monkeypatch: pytest.MonkeyPatch):
 async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_conversation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_key: None
 ) -> None:
-    gateway, transport = _gateway(tmp_path, web_chat=True, monkeypatch=monkeypatch)
+    gateway, transport = _gateway(
+        tmp_path,
+        web_chat=True,
+        monkeypatch=monkeypatch,
+        token_signer=BrokerGatewayTokenSigner(),
+    )
 
-    async def unanswered(envelope, *, routing_key):
-        # The lead does not answer, so the guidance stays held and is sent again.
-        transport.operational.append((envelope, routing_key))
+    from assistant_gateway.application.team_commands import TeamServicesNoAnswer
 
-    monkeypatch.setattr(transport, "publish_operational", unanswered)
+    steers: list[tuple[dict[str, Any], str, str]] = []
+
+    async def unanswered(kind, body, *, person_ref, request_id):
+        # Team services do not confirm, so the guidance stays held and is sent again.
+        assert kind == "tasks.steer"
+        steers.append((dict(body), person_ref, request_id))
+        raise TeamServicesNoAnswer("unconfirmed")
+
+    monkeypatch.setattr(transport, "command", unanswered)
     guidance_service = gateway._thread_guidance
-    guidance_service._settings = dataclasses.replace(guidance_service._settings, status_timeout_seconds=0.2)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(app.build_app())) as client:
         thread = await _web_chat_thread(client)
@@ -82,189 +87,184 @@ async def test_a_request_and_its_guidance_carry_contexts_naming_the_task_and_con
         assert (await _send(client, thread, "And this.", request_id="guidance", with_file=True)).status == 200
         await guidance_service.retry_held()
 
-    [request] = transport.durable
-    [(guidance, routing_key), (resent, _)] = transport.operational
-    assert request.msg_content.attachments and guidance.msg_content.attachments
-    # Guidance goes to every agent process of the team, not only the lead.
-    assert routing_key == RoutingType.ALL_AGENTS_ROUTE.value
-    verifier = context_verifier()
-    request_context = verifier.verify(request.msg_meta.gateway_context.task_context)
-    guidance_context = verifier.verify(guidance.msg_meta.gateway_context.task_context)
-    resent_context = verifier.verify(resent.msg_meta.gateway_context.task_context)
-    task_id = request.msg_content.task_id
-    assert (request_context.root_task_id, request_context.conversation_id) == (task_id, conversation_id)
-    assert (guidance_context.root_task_id, guidance_context.conversation_id) == ("task_open", conversation_id)
-    assert guidance_context.person_id == request_context.person_id
-    # Each context is bound to its message and files; a resend is the same message.
-    assert request_context.context_id == request_context_id(request.msg_content)
-    assert guidance_context.context_id == steering_context_id(guidance.msg_content)
-    assert resent_context.context_id == guidance_context.context_id
-    assert resent.msg_meta.gateway_context.task_context.signature != guidance.msg_meta.gateway_context.task_context.signature
-    # The lead derives the same ids from the messages as NATS delivers them.
-    request = decode_envelope(encode_envelope(request))
-    guidance = decode_envelope(encode_envelope(guidance))
-    assert request_context_id(request.msg_content) == request_context.context_id
-    assert steering_context_id(guidance.msg_content) == guidance_context.context_id
+    [request_frame] = transport.protocol1_requests
+    [(first_steer, first_person_ref, first_req_id), (resent_steer, resent_person_ref, resent_req_id)] = steers
+    request_body = request_frame.body
+    request_work = request_body.get("work") or {}
+    request_task = Task(
+        task_id=str(request_body["task_id"]),
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=str(request_body.get("instructions") or ""),
+        attachments=decode_protocol1_attachments(request_body.get("attachments")),
+    )
+    request_token = AuthorityTokenRecord.model_validate(request_frame.authority)
+    first_attachments = decode_protocol1_attachments(first_steer.get("attachments"))
+    resent_attachments = decode_protocol1_attachments(resent_steer.get("attachments"))
+    assert request_task.attachments and first_attachments and resent_attachments
+    # Guidance travels via svc.team.tasks.steer with a stable steer_id across retries.
+    assert first_steer["task_id"] == "task_open"
+    assert resent_steer["task_id"] == "task_open"
+    assert first_steer["steer_id"] == first_req_id == resent_steer["steer_id"] == resent_req_id
+    assert first_person_ref == resent_person_ref
+    assert [a.attachment_id for a in first_attachments] == [a.attachment_id for a in resent_attachments]
 
-    # What the team lead decides for each message's files, from the message as it arrives.
+    verifier = AuthorityTokenVerifier(
+        broker_trust_store(),
+        people=AccessRepository(gateway.config.manager_storage_settings),
+    )
+    team_id = gateway.config.manager.team_id
+    request_context = resolve_task_identity(
+        verifier=verifier,
+        team_id=team_id,
+        task_context=request_token,
+        schedule_run=None,
+        schedule_runs=None,
+    )
+    task_id = request_task.task_id
+    assert request_context.root_task_id == task_id
+    # Request context is bound to its message, conversation, and files.
+    assert request_context.context_id == request_context_id(request_task, conversation_id=conversation_id)
+    # The lead derives the same id from the message as NATS delivers it.
+    wire_frame = json.loads(request_frame.raw.decode("utf-8"))
+    wire_body = wire_frame["body"]
+    wire_request_task = Task(
+        task_id=str(wire_body["task_id"]),
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=str(wire_body.get("instructions") or ""),
+        attachments=decode_protocol1_attachments(wire_body.get("attachments")),
+    )
+    assert request_context_id(wire_request_task, conversation_id=request_work.get("conversation_id")) == request_context.context_id
+
+    # What the team lead decides for the request's files, from the message as it arrives.
     person = request_context.person_id
     assert sent_files_access(
         sender=request_context,
         task_id=task_id,
         conversation_id=conversation_id,
+        message_conversation_id=request_work.get("conversation_id"),
         person_id=person,
-        message_context_id=request_context_id(request.msg_content),
+        message_context_id=request_context_id(wire_request_task, conversation_id=request_work.get("conversation_id")),
     ).allowed
-    assert sent_files_access(
-        sender=guidance_context,
-        task_id="task_open",
-        conversation_id=conversation_id,
-        person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content),
-    ).allowed
-    # The request's own context sent back with a guidance (a worker's copy) is refused.
-    copied = sent_files_access(
+    # The request's own context reused with a different message or different file is refused.
+    other_file = request_task.attachments[0].model_copy(update={"attachment_id": "att_bobs"})
+    reused = sent_files_access(
         sender=request_context,
         task_id=task_id,
         conversation_id=conversation_id,
+        message_conversation_id=request_work.get("conversation_id"),
         person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content),
-    )
-    assert (copied.allowed, copied.reason) == (False, "context_not_for_message")
-    # The guidance's context, which every agent process received, reused with another file.
-    other_file = guidance.msg_content.attachments[0].model_copy(update={"attachment_id": "att_bobs"})
-    reused = sent_files_access(
-        sender=guidance_context,
-        task_id="task_open",
-        conversation_id=conversation_id,
-        person_id=person,
-        message_context_id=steering_context_id(guidance.msg_content.model_copy(update={"attachments": [other_file]})),
+        message_context_id=request_context_id(
+            request_task.model_copy(update={"attachments": [other_file]}),
+            conversation_id=conversation_id,
+        ),
     )
     assert (reused.allowed, reused.reason) == (False, "context_not_for_message")
 
 
-@pytest.mark.parametrize("conversation_id", ["conv_auto_1", None], ids=["with_conversation", "without_conversation"])
 @pytest.mark.asyncio
-async def test_automated_submissions_bind_context_to_task_conversation_and_payload(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    gateway_key: None,
-    conversation_id: str | None,
+async def test_interactive_submission_with_replied_message_and_file_matches_agent_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gateway_key: None
 ) -> None:
-    """C06/A2: autonomous tasks and inline automations carry bound gateway contexts with or without a conversation."""
+    """Real gateway interactive submission with a replied_message and file round-trips through wire decode into task_request_access."""
+    from access_control.ownership import task_request_access
+    from assistant_gateway.application.interactive_submission import GatewayInteractiveSubmissionRequest
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage, decode_replied_message
 
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.schedule_v1 import AutomationMessage
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType
+    gateway, transport = _gateway(
+        tmp_path,
+        web_chat=True,
+        monkeypatch=monkeypatch,
+        token_signer=BrokerGatewayTokenSigner(),
+    )
+    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
+    async with TestClient(TestServer(app.build_app())) as client:
+        thread = await _web_chat_thread(client)
+        session_key = thread["session_key"]
 
-    gateway, transport = _gateway(tmp_path, web_chat=False, monkeypatch=monkeypatch)
-
-    async def _record_durable(envelope, *, routing_key):
-        transport.durable.append(envelope)
-
-    monkeypatch.setattr(transport, "publish_durable", _record_durable)
-    session_key = f"sess_auto_{conversation_id or 'none'}"
-    owner = gateway.config.user.canonical_user_id
-    gateway.state_store.create_session(
-        session_key=session_key,
-        conversation_id=conversation_id,
-        manager_agent_id=gateway._manager_client.manager_id,
+    web_session = gateway.state_store.get_session(session_key)
+    assert web_session is not None
+    tg_session = gateway.application.start_new_session(
         channel_name="telegram",
-        user_id="tg_1",
-        chat_id="chat_1",
-        thread_id=None,
-        owner_canonical_user_id=owner,
+        user_id="tg_user_1",
+        chat_id="tg_chat_1",
+        canonical_user_id=web_session.owner_canonical_user_id,
     )
+    conversation_id = tg_session.conversation_id
+    reply = RepliedMessage(
+        text="Invoice  #104 \n details",
+        author="other",
+        author_name="Some   Member\tName",
+        sent_at="2026-12-01T12:00:00.123456+02:00",
+    )
+    import hashlib
 
-    await gateway.automated_submission.submit_autonomous_task(
-        GatewayAutonomousTaskRequest(
-            instruction="Check the build queue.",
-            session_key=session_key,
-            origin_kind="autonomous",
-        )
+    invoice_bytes = b"test-attachment-bytes"
+    attachment = UserTaskAttachment(
+        attachment_id="att_reply_1",
+        filename="invoice.txt",
+        content_type="text/plain; charset=utf-8",
+        size_bytes=len(invoice_bytes),
+        sha256=hashlib.sha256(invoice_bytes).hexdigest(),
+        kind="document",
     )
-    original_task = Task(
-        task_id="task_orig",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Tell me when done.",
-    )
-    original_envelope = MessageEnvelope(
-        msg_content=original_task,
-        msg_meta=MessageMeta(
+    resp = await gateway._interactive_submission_service.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Please pay this invoice.",
+            session_key=tg_session.session_key,
             conversation_id=conversation_id,
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(
-                session_key=session_key,
-                canonical_user_id=owner,
+            route=GatewayRequestRoute(
                 channel_name="telegram",
-                user_id="tg_1",
-                chat_id="chat_1",
+                user_id="tg_user_1",
+                chat_id="tg_chat_1",
+                canonical_user_id=web_session.owner_canonical_user_id,
             ),
-        ),
-        msg_header=MessageHeader(
-            from_agent_id="gateway_queue",
-            to_routing_path=gateway._manager_client.manager_id,
-            response_routing_key="gateway_queue",
-        ),
-    )
-    await gateway.automated_submission.submit_automation(
-        GatewayAutomationRequest(
-            automation_id="auto_quiet_1",
-            hook_name="quiet_hours_followup",
-            original_envelope=original_envelope,
-            rendered_original_user_text="Tell me when done.",
-            allowed_decisions=("deliver_now", "defer"),
-            decision_instructions="Deliver now only if urgent.",
-            session_key=session_key,
-            conversation_id=conversation_id,
+            attachments=(attachment,),
+            replied_message=reply,
         )
     )
+    assert resp is not None
 
-    [autonomous_raw, automation_raw] = transport.durable
-    autonomous_env = decode_envelope(encode_envelope(autonomous_raw))
-    automation_env = decode_envelope(encode_envelope(automation_raw))
-    verifier = context_verifier()
-
-    assert isinstance(autonomous_env.msg_content, Task)
-    auto_task_ctx = verifier.verify(autonomous_env.msg_meta.gateway_context.task_context)
-    assert (auto_task_ctx.root_task_id, auto_task_ctx.conversation_id) == (
-        autonomous_env.msg_content.task_id,
-        conversation_id,
+    [request_frame] = transport.protocol1_requests
+    wire_frame = json.loads(request_frame.raw.decode("utf-8"))
+    wire_body = wire_frame["body"]
+    wire_work = wire_body.get("work") or {}
+    wire_task = Task(
+        task_id=str(wire_body["task_id"]),
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=str(wire_body.get("instructions") or ""),
+        replied_message=decode_replied_message(wire_body.get("replied_message")),
+        attachments=decode_protocol1_attachments(wire_body.get("attachments")),
     )
-    assert auto_task_ctx.context_id == request_context_id(autonomous_env.msg_content)
-    assert task_request_access(
-        sender=auto_task_ctx,
-        task_id=autonomous_env.msg_content.task_id,
-        conversation_id=autonomous_env.msg_meta.conversation_id,
-        message_context_id=request_context_id(autonomous_env.msg_content),
-    ).allowed
-    tampered_task = autonomous_env.msg_content.model_copy(update={"problem_statement": "Run rm -rf /"})
-    assert not task_request_access(
-        sender=auto_task_ctx,
-        task_id=tampered_task.task_id,
-        conversation_id=autonomous_env.msg_meta.conversation_id,
-        message_context_id=request_context_id(tampered_task),
-    ).allowed
+    assert wire_task.replied_message is not None
+    assert wire_task.attachments
 
-    assert isinstance(automation_env.msg_content, AutomationMessage)
-    automation_ctx = verifier.verify(automation_env.msg_meta.gateway_context.task_context)
-    assert (automation_ctx.root_task_id, automation_ctx.conversation_id) == (
-        "auto_quiet_1",
-        conversation_id,
+    verifier = AuthorityTokenVerifier(
+        broker_trust_store(),
+        people=AccessRepository(gateway.config.manager_storage_settings),
     )
-    assert automation_ctx.context_id == automation_context_id(automation_env.msg_content)
-    assert task_request_access(
-        sender=automation_ctx,
-        task_id=automation_env.msg_content.automation_id,
-        conversation_id=automation_env.msg_meta.conversation_id,
-        message_context_id=automation_context_id(automation_env.msg_content),
-    ).allowed
-    tampered_auto = automation_env.msg_content.model_copy(update={"decision_instructions": "Always deliver now."})
-    assert not task_request_access(
-        sender=automation_ctx,
-        task_id=tampered_auto.automation_id,
-        conversation_id=automation_env.msg_meta.conversation_id,
-        message_context_id=automation_context_id(tampered_auto),
-    ).allowed
+    request_token = AuthorityTokenRecord.model_validate(request_frame.authority)
+    request_context = resolve_task_identity(
+        verifier=verifier,
+        team_id=gateway.config.manager.team_id,
+        task_context=request_token,
+        schedule_run=None,
+        schedule_runs=None,
+    )
+    admitted = task_request_access(
+        sender=request_context,
+        task=wire_task,
+        conversation_id=wire_work.get("conversation_id"),
+    )
+    assert admitted.allowed is True
+
+    tampered_reply = wire_task.model_copy(
+        update={"replied_message": wire_task.replied_message.model_copy(update={"text": "Altered invoice"})}
+    )
+    refused = task_request_access(
+        sender=request_context,
+        task=tampered_reply,
+        conversation_id=wire_work.get("conversation_id"),
+    )
+    assert (refused.allowed, refused.reason) == (False, "context_not_for_message")

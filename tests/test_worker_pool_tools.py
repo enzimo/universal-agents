@@ -34,7 +34,8 @@ def lead(tmp_path, monkeypatch):
         name="lead",
         team_id="team",
         task_manager=manager,
-        team_comms=SimpleNamespace(send_message=AsyncMock(), delete_work_message=AsyncMock(return_value=True)),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
         _local_team_runtime=SimpleNamespace(agent_types=lambda: ("TeamArchitect", "WebResearchAgent")),
         _worker_pool_snapshot=None,
@@ -126,7 +127,10 @@ async def test_pool_size_changes_outside_the_rules_are_refused(lead, agent_type,
 async def test_cancelling_a_waiting_task_withdraws_it_from_its_queue(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="root_child", reason="no longer needed"))
     assert result == {"task_id": "root_child", "status": "cancelled", "worker_told": True}
-    lead.team_comms.delete_work_message.assert_awaited_once_with(17)
+    lead._protocol1_work_bridge.send_task_stop.assert_awaited_once()
+    stop_kwargs = lead._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    assert stop_kwargs["task_id"] == "root_child"
+    assert stop_kwargs["holder_agent_id"] is None
     assert lead.task_manager.is_execution_cancelled("root_child")
 
 
@@ -134,4 +138,4 @@ async def test_cancelling_a_waiting_task_withdraws_it_from_its_queue(lead):
 async def test_a_task_of_another_request_cannot_be_cancelled(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="other_root_child", reason="x"))
     assert "not a delegated task of the current request" in result["error"]
-    lead.team_comms.delete_work_message.assert_not_awaited()
+    lead._protocol1_work_bridge.send_task_stop.assert_not_awaited()

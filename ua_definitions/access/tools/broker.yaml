@@ -89,6 +89,7 @@ tools:
   - tool_id: cli:bitwarden
     broker_provider: bitwarden
     display_name: Bitwarden
+    description: Search and use passwords and secrets stored in Bitwarden.
     actions: &credential_source_actions
       credential.search: read
       credential.get_metadata: read
@@ -97,30 +98,37 @@ tools:
   - tool_id: cli:onepassword
     broker_provider: onepassword
     display_name: 1Password
+    description: Search and use passwords and secrets stored in 1Password (one password).
     actions: *credential_source_actions
 
   - tool_id: cli:keepass
     broker_provider: keepass
     display_name: KeePass
+    description: Search and use passwords and secrets stored in KeePass.
     actions: *credential_source_actions
 
   - tool_id: cli:vault
     broker_provider: vault
     display_name: HashiCorp Vault
+    description: Search and use passwords and secrets stored in HashiCorp Vault.
     actions: *credential_source_actions
 
   - tool_id: cli:sealbox
     broker_provider: sealbox
     display_name: Sealbox
+    description: Search and use passwords and secrets stored in Sealbox.
     actions: *credential_source_actions
 
   - tool_id: procedure:credentials
     broker_provider: credential_catalog
     display_name: Saved credentials
-    description: Collect credentials through the secure form, and use the accounts linked to tools in web requests and OpenShell code.
+    description: Collect credentials through the secure form, capture temporary credentials from task files, and use the accounts linked to tools in web requests and OpenShell code.
     actions:
       credential.collect: write
+      credential.capture_file: write
       credential.get_metadata: read
+      # Registers a key against an existing password-manager item only (refuses env
+      # sources; over an existing key, only non-secret details may change).
       credential.register_existing_source: write
       # Hands code the linked credential of the tool named by params.tool_id,
       # so it needs full access to that tool, not to saved credentials.
@@ -130,10 +138,8 @@ tools:
       template.list: read
       template.get: read
       template.render_request: read
-      template.save_approved_variant: write
       signup.prepare: write
       signup.execute_approved: full
-      signup.manual_fallback_session: write
 
   # The broker's side of set_up_tools (fn:tool_setup): whether the person a
   # task works for signed in to, or linked an account for, the named tools, and

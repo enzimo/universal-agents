@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from contextlib import ExitStack
 from dataclasses import dataclass
-from enum import StrEnum
 import functools
 import json
 import logging
@@ -25,7 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -41,7 +39,7 @@ from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
 from runtime_settings.instance_layout import InstanceLayout
-from transfer_codec.export_requests import (
+from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     RepeatedProblemLog,
@@ -55,18 +53,8 @@ from access_control.caller_tokens import (
     agent_caller_label,
     derive_caller_token,
 )
-from access_control.identity import (
-    ENV_GATEWAY_SIGNING_KEY,
-    ENV_SCHEDULER_SIGNING_KEY,
-    ENV_VERIFY_KEYS,
-    ISSUER_GATEWAY,
-    ISSUER_SCHEDULER,
-    public_entry,
-    verify_keys_value,
-)
 from assistant_gateway.config import GatewayInstanceConfig, StartupAgentSettings
 from assistant_gateway.instance_secrets import (
-    ENVIRONMENT_SECRETS_DOCS,
     missing_secrets,
     missing_secrets_text,
 )
@@ -74,7 +62,11 @@ from runtime_settings.network import compose_public_base_url
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.approval_cutover import old_approval_message, old_approval_records
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
-from assistant_gateway.config import ensure_required_startup_agents
+from assistant_gateway.config import (
+    configured_startup_agent_labels,
+    resolve_team_composition_startup_agents as _resolve_team_composition_startup_agents,
+    startup_agent_type as startup_agent_type,
+)
 from assistant_gateway.config import (
     inspect_instance_config_version,
     migrate_instance_config_file,
@@ -82,16 +74,16 @@ from assistant_gateway.config import (
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import (
+    REMOVED_SIGNING_KEY_ENV_VARS,
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
     reject_removed_secure_cli_env_var,
+    reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-from custom_transport.nats_topology import NatsTopologyMismatch
-from nats.errors import Error as NatsError
 from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
@@ -109,23 +101,41 @@ from custom_agents.memory_graph_embedding_profile_runtime import (
     build_embedding_profile_spec,
     ensure_memory_graph_embedding_profile,
 )
+from docker.message_hosts import (
+    MessageServices,
+    build_installation_authority_command,
+    build_team_services_command,
+    expected_host,
+    refresh_host_bootstrap_credentials,
+)
 from env_secrets import (
     PROCESS_ACTIVITY_COLLECTOR,
     PROCESS_ADAPTER_HOST,
     PROCESS_AGENT,
-    PROCESS_CONSUMER_CHECK,
     PROCESS_EXECUTION_CONTROLLER,
     PROCESS_GATEWAY,
+    PROCESS_INSTALLATION_AUTHORITY,
     PROCESS_MANAGER,
     PROCESS_OPENSHELL_CLI,
     PROCESS_OPENSHELL_GATEWAY,
     PROCESS_SEALBOX,
     PROCESS_SECURE_BROKER,
+    PROCESS_TEAM_SERVICES,
     environment_for,
     materialize_secret_file_envs,
     withheld_names,
 )
 from runtime_settings.secret_names import configured_secret_names
+from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
+from custom_agents.agent_host import (
+    LEAD_HOST_RUNTIME,
+    agent_host_runtime,
+    lead_host_profile,
+    lead_session_limit,
+    startup_agent_host_profile,
+)
+from installation_authority.expected_hosts import ExpectedHost
 from secure_tool_broker.credential_state import resolve_broker_credentials_dir
 from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
 from secure_tool_broker.sealbox_runtime import (
@@ -135,10 +145,11 @@ from secure_tool_broker.sealbox_runtime import (
     resolve_sealbox_runtime_config,
     sealbox_server_env,
 )
+from storage.config import StorageSettings
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.sqlite_connection import prepare_sqlite_database
 from runtime_hosting.manifest_rendering import write_runtime_manifests
-from runtime_hosting.process_run import ProcessRunBusy, ProcessRunLock, acquire_process_run
+from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
 from custom_tools import openshell_sandboxes
 from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
@@ -148,6 +159,7 @@ from runtime_settings.code_sandbox_contract import (
 from docker.nats_service import (
     LOCAL_NATS_ENABLED_ENV,
     apply_local_nats_env,
+    drop_supplied_bundled_store_dir,
     local_nats_enabled_from_env,
     start_local_nats,
 )
@@ -228,6 +240,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-unverifiable-authority-tokens",
+        action="store_true",
+        help=(
+            "One-shot recovery option when 0.9 signing/verify keys were lost: proceed with the "
+            "authority-token upgrade, clearing unverifiable legacy contexts/permits and reporting "
+            "them to administrators."
+        ),
+    )
+    parser.add_argument(
         "gateway_args",
         nargs=argparse.REMAINDER,
         help="Additional arguments forwarded to assistant_cli.py run-gateway",
@@ -251,17 +272,87 @@ def _render_instance_config_migration_notice(
     )
 
 
+def protocol1_id_check_refusal(
+    config: GatewayInstanceConfig, find_store: Callable[[], StorageSettings | None]
+) -> str | None:
+    """The id check before anything changes (``instance_upgrades.protocol1_ids``): its refusal, or None.
+
+    ``config`` is the saved file read without upgrading it on disk
+    (``protocol1_ids.load_saved_for_check``); ``find_store`` gives the team's store and is
+    called only when the whole check runs. A catalog or store that cannot be read, or a
+    store that cannot be found, refuses the start as well.
+    """
+
+    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, Protocol1IdCheckFailed, check_ids_before_upgrade
+    from team_transfer.errors import TransferError
+    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
+
+    try:
+        return check_ids_before_upgrade(config, find_store)
+    except TransferError as exc:
+        return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
+    except (Protocol1IdCheckFailed, ValueError) as exc:
+        return (
+            "The check that every id fits protocol 1 could not finish, so nothing was changed "
+            f"(event={CHECK_FAILED_EVENT}): {exc}"
+        )
+
+
+def check_protocol1_ids(config_path: Path, explicit_env_path: str | None) -> str | None:
+    """The launcher's id check, first in ``main``: before the file's upgrade and any start; the refusal, or None.
+
+    The team's store is found only when the whole check runs, as the processes find it: with
+    the env file under the process environment (``build_process_env``'s order), since
+    ``POSTGRES_DSN`` may be in either. In the Docker bundle the check already ran
+    (``docker.run_bundle``), so its record exists and this returns at once.
+    """
+
+    from instance_upgrades.protocol1_ids import (
+        CHECK_FAILED_EVENT,
+        Protocol1IdCheckFailed,
+        check_due,
+        load_saved_for_check,
+    )
+    from team_transfer.errors import TransferError
+    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
+
+    try:
+        config = load_saved_for_check(config_path)
+        # A half-imported team is read by nothing, this check included (team_transfer.runtime_guard).
+        require_finished_import(config.layout)
+        if not check_due(config):
+            return None
+    except TransferError as exc:
+        return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
+    except ValueError as exc:
+        return (
+            f"The check that every id fits protocol 1 could not read the settings in {config_path}, so nothing "
+            f"was changed (event={CHECK_FAILED_EVENT}): {exc}"
+        )
+
+    def find_store() -> StorageSettings | None:
+        try:
+            env_path = resolve_env_file_path(config, explicit_env_path, report_ignored_env_file=False)
+            return config.resolve_manager_storage_settings(env={**load_env_file_values(env_path), **os.environ})
+        except ValueError as exc:
+            raise Protocol1IdCheckFailed(f"The team's store could not be found from the settings in {config_path}: "
+                                         f"{exc}") from exc
+
+    return protocol1_id_check_refusal(config, find_store)
+
+
 def ensure_instance_config_ready_for_headless_launch(config_path: Path) -> str | None:
     status = inspect_instance_config_version(config_path)
     if not status.needs_migration:
         return None
     result = migrate_instance_config_file(status.path)
     LOGGER.warning(
-        "Headless launch migrated stale instance config %s from schema_version %s to %s; backup=%s",
+        "Headless launch migrated stale instance config %s from schema_version %s to %s; backup=%s; steps=%s",
         result.path,
         result.original_version,
         result.migrated_version,
         result.backup_path or "-",
+        " | ".join(result.applied_steps) or "-",
     )
     return _render_instance_config_migration_notice(
         result.path,
@@ -344,19 +435,11 @@ def resolve_env_file_path(
 def warn_missing_environment_secrets(
     config: GatewayInstanceConfig, env: Mapping[str, str]
 ) -> None:
-    """With secrets from the environment, name required secrets it lacks (names only).
-
-    The signing keys refuse the launch on their own (task_context_keys_missing);
-    the rest would fail later in the service that needs them, so say it now.
-    """
+    """With secrets from the environment, name required secrets it lacks (names only)."""
 
     if not config.launch.secrets_from_environment:
         return
-    missing = [
-        item
-        for item in missing_secrets(config, env=env)
-        if item.name not in TASK_CONTEXT_SIGNING_KEYS
-    ]
+    missing = list(missing_secrets(config, env=env))
     if missing:
         LOGGER.warning(
             "Secrets this configuration needs are missing from the environment. "
@@ -387,6 +470,41 @@ def resolve_manager_db_path(config: GatewayInstanceConfig) -> Path:
     return Path(settings.sqlite_path).expanduser().resolve()
 
 
+def resolve_instance_sqlite_database_paths(config: GatewayInstanceConfig) -> tuple[Path, ...]:
+    """Return deduplicated SQLite database paths to prepare before services start.
+
+    The manager database is always prepared (even when brand new) because every
+    service opens it concurrently at first start. The single-owner gateway and
+    activity collector databases are included when their SQLite files already
+    exist on disk so pre-existing ``auto_vacuum=0`` databases migrate cleanly at
+    startup without creating unused files for services that have not run.
+    """
+
+    sqlite_backend = STORAGE_DEFAULTS.backend.value
+    candidates: list[Path] = []
+    if config.state.storage.backend == sqlite_backend:
+        candidates.append(resolve_manager_db_path(config))
+    if config.gateway.storage.backend == sqlite_backend:
+        gateway_settings = config.state_storage_settings
+        if gateway_settings.sqlite_path:
+            gateway_path = Path(gateway_settings.sqlite_path).expanduser().resolve()
+            if gateway_path.exists():
+                candidates.append(gateway_path)
+    if config.activity_collector.storage.backend == sqlite_backend:
+        collector_settings = config.activity_collector_storage_settings
+        if collector_settings.sqlite_path:
+            collector_path = Path(collector_settings.sqlite_path).expanduser().resolve()
+            if collector_path.exists():
+                candidates.append(collector_path)
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return tuple(unique)
+
+
 def prepare_manager_database(config: GatewayInstanceConfig) -> Path | None:
     """Prime the manager database before any service opens it on each launch.
 
@@ -407,51 +525,22 @@ def prepare_manager_database(config: GatewayInstanceConfig) -> Path | None:
     return path
 
 
-class MessageStreamConfigurationError(ValueError):
-    """The effective gateway configuration is invalid before connecting to NATS."""
+def prepare_instance_databases(config: GatewayInstanceConfig) -> tuple[Path, ...]:
+    """Prime all enabled/existing SQLite databases before any service starts."""
 
-
-# What setting up the message streams can fail with: NATS client and JetStream
-# errors, connection errors, invalid effective configuration, and settings the
-# broker did not take. Other failures propagate after managed services stop.
-MESSAGE_STREAM_PREPARE_ERRORS = (NatsError, OSError, MessageStreamConfigurationError, NatsTopologyMismatch)
-
-
-def prepare_message_streams(config_path: Path, gateway_env: Mapping[str, str]) -> tuple[str, ...]:
-    """Create or update the team's message streams before any service starts.
-
-    The gateway owns the team's JetStream streams and creates or updates them
-    when it connects. The manager, the startup agents and every worker only
-    check, once, that the streams exist with the expected settings
-    (``custom_transport.nats_topology``), and the launcher starts them all
-    at the same moment. Whenever the streams were missing or out of date (a
-    new team, an upgrade that adds or changes a stream, and with
-    ``transport.storage: memory`` every start of the container's own NATS
-    server), a manager whose check came before the gateway's setup stopped
-    with "Stream ... is missing" and every service stopped with it; slow
-    storage delays the gateway enough to make that order likely. So the
-    launcher runs the gateway's own setup, with the gateway's configuration
-    and environment, before it starts any service; the gateway repeats it
-    when it connects and finds nothing to change. Nothing waits or polls.
-    Returns the stream names, or an empty tuple when JetStream is off.
-    """
-
-    try:
-        gateway_config = GatewayInstanceConfig.load_for_process(config_path, env=gateway_env)
-    except ValueError as exc:
-        raise MessageStreamConfigurationError(str(exc)) from exc
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(gateway_config)
-    started = time.monotonic()
-    names = asyncio.run(runtime.prepare_topology())
-    if not names:
-        return names
-    LOGGER.info(
-        "Set up the team's message streams before starting the services. "
-        "event=nats_streams_prepared streams=%s seconds=%.2f",
-        ",".join(names),
-        time.monotonic() - started,
-    )
-    return names
+    paths = resolve_instance_sqlite_database_paths(config)
+    for path in paths:
+        try:
+            prepare_sqlite_database(str(path), logger=LOGGER)
+        except (sqlite3.Error, OSError) as exc:
+            LOGGER.error(
+                "Headless launch refused: a SQLite instance database could not be set up before the services start. "
+                "event=manager_database_prepare_failed database=%s error=%s",
+                path,
+                exc,
+            )
+            raise
+    return paths
 
 
 def build_instance_env_defaults(
@@ -486,9 +575,6 @@ def build_instance_env_defaults(
         "NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS": str(
             config.transport.process_consumer_inactive_threshold_seconds
         ),
-        "NATS_USER": config.transport.nats_user or "",
-        "NATS_PASSWORD": config.transport.nats_password or "",
-        "NATS_CREDENTIALS_FILE": config.transport.credentials_file or "",
         "DEFAULT_TEAM_ID": config.manager.team_id,
         "DEFAULT_REQUEST_TIMEZONE": config.user.timezone,
         # Local time for every process (log times, local clocks). An ambient
@@ -585,6 +671,11 @@ def build_instance_env_defaults(
         )
         env_defaults["SECURE_TOOL_BROKER_SECRET_CACHE_TTL_SECONDS"] = str(
             config.security_layer.credential_catalog.secret_cache_ttl_seconds
+        )
+        env_defaults["SECURE_TOOL_BROKER_NOTIFY_ON_AGENT_CAPTURE"] = (
+            "true"
+            if config.security_layer.credential_catalog.notify_on_agent_capture
+            else "false"
         )
     if config.llm.provider:
         env_defaults["LLM_PROVIDER"] = config.llm.provider
@@ -724,8 +815,12 @@ def build_process_env(
     *,
     env_path: Path | None,
     base_env: Mapping[str, str] | None = None,
+    allow_legacy_signing_keys: bool = False,
 ) -> dict[str, str]:
     env_file_values = load_env_file_values(env_path)
+    # team.env never carries the bundled server's store folder; the inherited environment
+    # may, from the bundle launcher's start of that server (docker.nats_service).
+    drop_supplied_bundled_store_dir(env_file_values, source=str(env_path), logger=LOGGER)
     ambient_env = os.environ if base_env is None else base_env
     runtime_env = dict(env_file_values)
     runtime_env.update(dict(ambient_env))
@@ -736,6 +831,9 @@ def build_process_env(
     reject_removed_tool_credential_env_vars(runtime_env)
     reject_removed_secure_cli_env_var(runtime_env)
     reject_removed_web_service_env_vars(runtime_env)
+    reject_removed_nats_auth_env_vars(runtime_env)
+    if not allow_legacy_signing_keys:
+        reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
     process_env = dict(build_instance_env_defaults(config, env=runtime_env))
     process_env.update(env_file_values)
@@ -780,119 +878,7 @@ def with_website_base_url(env: Mapping[str, str], *, serves_docs: bool) -> dict[
     return result
 
 
-CONSUMER_CHECK_TIMEOUT_SECONDS = 30
-
-
-class ConsumerCheckNotRunReason(StrEnum):
-    """Why the consumer check gave no result (``event=nats_consumer_preflight_not_run``)."""
-
-    PROGRAM_MISSING = "program_missing"
-    START_FAILED = "start_failed"
-    TIMED_OUT = "timed_out"
-    EXITED_WITH_ERROR = "exited_with_error"
-
-
-# Arguments that let the consumer check delete lasting agent leftovers; only
-# under a proven run lock (run_nats_consumer_preflight).
-REMOVE_LASTING_LEFTOVERS_ARGS = ("--remove-lasting-agent-leftovers", "--confirm-runtime-stopped")
-
-
-def run_nats_consumer_preflight(
-    *,
-    config_path: Path,
-    env: Mapping[str, str],
-    process_run: ProcessRunLock,
-) -> None:
-    """Run the consumer check before any agent creates a consumer.
-
-    The check (``scripts/reconcile_nats_consumers.py``) exits 0 whenever it
-    finishes its scan. What it finds, such as the work stream nearing its
-    consumer limit, it logs itself, and start-up continues. Any other result means the
-    check could not run: that is logged once at error level with its reason,
-    separately from the check's own findings. Start-up continues then too:
-    the check is not a gate.
-
-    It changes one thing (``--remove-lasting-agent-leftovers``): it deletes the
-    lasting mailbox and control consumers that releases before 2026-11-19 left
-    for every started worker, those of agents whose id is not configured, that
-    no process is asking and that are older than an hour. It takes the run lock
-    the launcher already holds (``process_run``) and has started no agent
-    process, so none of them can be in use; hence ``--confirm-runtime-stopped``.
-    Only a proven lock proves that: on a file system without locking
-    (``proven=False``) an earlier run may still be alive, so the check then only
-    reports and logs that once. The team lead's sweep removes the leftovers whose
-    owner it can judge as gone by the liveness rule; those of starts an earlier
-    run left active stay (their records are not cleared without a proven lock)
-    until the offline cleanup runs with the runtime stopped.
-    Doing it here, before the lead, the startup agents and the gateway start
-    together, means a stream those leftovers filled to NATS's consumer limit
-    cannot refuse a startup agent's first consumer (which would stop the whole
-    runtime) while the lead is still removing them. The lead removes younger
-    leftovers itself when it starts (``custom_agents.worker_consumer_cleanup``).
-    Everything else the check finds it only reports.
-
-    Images keep only compiled files, so the program is found through
-    ``resolve_python_entrypoint`` like every other program the launcher starts.
-    The check needs only the NATS and storage credentials
-    (docker/secret_env_vars.yaml, process ``consumer_check``).
-    """
-
-    if not process_run.proven:
-        LOGGER.warning(
-            "The run lock could not prove that no earlier run is alive, so the consumer check only reports; "
-            "the team lead removes the leftover consumers whose owner it can judge as gone, and the rest need "
-            "scripts/reconcile_nats_consumers.py run with the runtime stopped. "
-            "event=nats_consumer_preflight_report_only run_id=%s",
-            process_run.run_id,
-        )
-    try:
-        program = resolve_python_entrypoint(
-            REPO_ROOT / "scripts" / "reconcile_nats_consumers.py"
-        )
-    except FileNotFoundError as exc:
-        _log_consumer_check_not_run(ConsumerCheckNotRunReason.PROGRAM_MISSING, str(exc))
-        return
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(program),
-                "--config",
-                str(config_path),
-                *(REMOVE_LASTING_LEFTOVERS_ARGS if process_run.proven else ()),
-            ],
-            cwd=REPO_ROOT,
-            env=environment_for(PROCESS_CONSUMER_CHECK, env),
-            check=False,
-            timeout=CONSUMER_CHECK_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        _log_consumer_check_not_run(
-            ConsumerCheckNotRunReason.TIMED_OUT,
-            f"no result after {CONSUMER_CHECK_TIMEOUT_SECONDS} seconds",
-        )
-        return
-    except OSError as exc:
-        _log_consumer_check_not_run(ConsumerCheckNotRunReason.START_FAILED, str(exc))
-        return
-    if result.returncode != 0:
-        _log_consumer_check_not_run(
-            ConsumerCheckNotRunReason.EXITED_WITH_ERROR,
-            f"the check stopped with status {result.returncode}; its log above gives the cause",
-        )
-
-
-def _log_consumer_check_not_run(reason: ConsumerCheckNotRunReason, detail: str) -> None:
-    LOGGER.error(
-        "The JetStream consumer check could not run; agents start without it. "
-        "event=nats_consumer_preflight_not_run reason=%s detail=%s",
-        reason,
-        detail,
-    )
-
-
 BROKER_TOKEN_ENV = "SECURE_TOOL_BROKER_TOKEN"
-TASK_CONTEXT_SIGNING_KEYS = frozenset({ENV_GATEWAY_SIGNING_KEY, ENV_SCHEDULER_SIGNING_KEY})
 
 
 def scoped_environment(
@@ -922,80 +908,6 @@ def scoped_environment(
         ",".join(sorted(withheld)) or "-",
     )
     return scoped
-
-
-def missing_task_context_keys(env: Mapping[str, str]) -> list[str]:
-    """Private signing keys the env lacks (after Docker secret files are read).
-
-    The public verification list is derived from them (``with_verify_keys``),
-    so only the two private keys are required.
-    """
-
-    return [
-        name
-        for name in (ENV_GATEWAY_SIGNING_KEY, ENV_SCHEDULER_SIGNING_KEY)
-        if not str(env.get(name) or "").strip()
-    ]
-
-
-def with_verify_keys(env: Mapping[str, str]) -> dict[str, str]:
-    """The env with ACCESS_CONTEXT_VERIFY_KEYS derived from the private keys.
-
-    Verification keys are by definition the public halves of the two signing
-    keys (``internal_credentials`` writes them the same way), so the
-    supervisor derives them for every child. A different value in team.env or
-    a secret file is replaced and logged.
-    """
-
-    derived = verify_keys_value(
-        [
-            public_entry(ISSUER_GATEWAY, str(env[ENV_GATEWAY_SIGNING_KEY])),
-            public_entry(ISSUER_SCHEDULER, str(env[ENV_SCHEDULER_SIGNING_KEY])),
-        ]
-    )
-    configured = str(env.get(ENV_VERIFY_KEYS) or "").strip()
-    if configured and configured != derived:
-        LOGGER.warning(
-            "ACCESS_CONTEXT_VERIFY_KEYS does not match the signing keys; using the keys derived from them. "
-            "event=task_context_verify_keys_mismatch"
-        )
-    result = {key: value for key, value in env.items() if key != f"{ENV_VERIFY_KEYS}_FILE"}
-    result[ENV_VERIFY_KEYS] = derived
-    return result
-
-
-def task_context_keys_message(
-    config: GatewayInstanceConfig, env_path: Path | None, missing: list[str]
-) -> str:
-    """Without these keys no task says who it works for, so the broker would
-    refuse every agent tool call; starting would only hide that."""
-
-    reason = (
-        f"No {', '.join(missing)} is set (reason_code=task_context_keys_missing). The gateway "
-        "and the scheduler sign who each task works for with these keys, and the broker refuses "
-        "agent tool calls without them."
-    )
-    if config.launch.secrets_from_environment:
-        # No env file is read in this mode, so the fix is a Docker secret.
-        files = " and ".join(f"{name}_FILE" for name in missing)
-        return (
-            f"{reason} This instance's secrets come from the environment "
-            "(launch.secrets_source: environment). Add each missing key as a Docker secret and set "
-            f"{files} to the mounted file, then start again. Print new values with:\n"
-            f"python3 -m scripts.generate_internal_credentials --instance-name "
-            f"{shlex.quote(config.instance_name)} --print\n"
-            f"The docs ({ENVIRONMENT_SECRETS_DOCS}) also show a one-line command for each key."
-        )
-    env_file = shlex.quote(str(env_path)) if env_path else "<path to team.env>"
-    return (
-        f"{reason} Add the missing keys to team.env (existing values are "
-        "kept), then start again:\n"
-        f"python3 -m scripts.generate_internal_credentials --instance-name "
-        f"{shlex.quote(config.instance_name)} --env-file {env_file} --write\n"
-        "To use Docker secrets instead, set ACCESS_GATEWAY_SIGNING_KEY_FILE and "
-        "ACCESS_SCHEDULER_SIGNING_KEY_FILE to files holding the values that "
-        "`python3 -m scripts.generate_internal_credentials --instance-name <name> --print` shows."
-    )
 
 
 def broker_token_missing(env: Mapping[str, str]) -> bool:
@@ -1041,12 +953,163 @@ def missing_secret_refusal(
     instead of a service failing later.
     """
 
-    missing_keys = missing_task_context_keys(env)
-    if missing_keys:
-        return task_context_keys_message(config, env_path, missing_keys)
     if broker_token_missing(env):
         return broker_token_message(config, env_path)
     return None
+
+
+def _strip_removed_signing_keys(env: dict[str, str]) -> dict[str, str]:
+    """Remove legacy task-context signing keys (and _FILE variants) from ``env`` and return what was removed."""
+
+    extracted: dict[str, str] = {}
+    for name in REMOVED_SIGNING_KEY_ENV_VARS:
+        for key in (name, f"{name}_FILE"):
+            value = env.pop(key, None)
+            if value is not None:
+                extracted[key] = value
+    return extracted
+
+
+def prepare_authority_tokens_for_launch(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    inherited_env: dict[str, str],
+    *,
+    python_executable: str | None = None,
+    allow_unverifiable: bool = False,
+) -> Callable[[], None] | None:
+    """Enforce removal of old signing keys and, if 0.9 legacy rows exist, return the one-shot conversion hook.
+
+    - Marker already present for this team (and no pending conversion report): refuse any removed
+      signing-key variable immediately.
+    - Marker missing and no legacy rows exist (fresh 0.10 install, an upgraded 0.9 instance with
+      nothing to convert, or a pending conversion report whose rows are already converted): strip
+      removed signing-key variables from ``inherited_env`` so runtime services never see them,
+      finish any pending report, write the marker without touching NATS, and log a warning naming
+      any removed variables that must be deleted before the next restart.
+    - Marker missing and legacy rows exist (upgraded 0.9.x install): move the old signing/verify
+      variables out of ``inherited_env`` (so no runtime service ever receives them) into the
+      one-shot ``assistant_cli upgrade authority-tokens`` command that runs after
+      ``installation-authority`` is ready and before ``team-services`` starts.
+    """
+
+    from instance_upgrades.authority_tokens import (
+        authority_tokens_upgrade_done,
+        has_legacy_authority_records,
+        has_pending_authority_token_report,
+        upgrade_authority_tokens,
+    )
+
+    pending_report = has_pending_authority_token_report(config)
+    if authority_tokens_upgrade_done(config) and not pending_report:
+        reject_removed_signing_key_env_vars(inherited_env)
+        return None
+
+    if not has_legacy_authority_records(config, env=inherited_env):
+        legacy_keys = _strip_removed_signing_keys(inherited_env)
+        upgrade_authority_tokens(config, env={**inherited_env, **legacy_keys})
+        return None
+
+    legacy_keys = _strip_removed_signing_keys(inherited_env)
+    command = [
+        python_executable or sys.executable,
+        "-u",
+        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        "upgrade",
+        "authority-tokens",
+        "--config",
+        str(config_path),
+    ]
+    if allow_unverifiable:
+        command.append("--allow-unverifiable")
+
+    def _run_authority_token_upgrade() -> None:
+        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
+            return
+        # Pass the current inherited_env (which includes local NATS updates applied after
+        # build_process_env) plus the isolated legacy signing/verify keys only to this
+        # one-shot converter process.
+        conversion_env = {**inherited_env, **legacy_keys}
+        LOGGER.info(
+            "Running one-time authority-token conversion after installation authority is ready. "
+            "event=authority_token_upgrade_start"
+        )
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=conversion_env,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Authority-token first-start conversion exited with status {result.returncode}; "
+                "see the error above."
+            )
+
+    return _run_authority_token_upgrade
+
+
+def prepare_gateway_work_for_launch(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    inherited_env: dict[str, str],
+    *,
+    python_executable: str | None = None,
+) -> Callable[[], None] | None:
+    """Return the one-shot step 6a gateway-work upgrade hook to run after ``installation-authority`` is ready.
+
+    - Marker already present for this team (and no pending report): returns ``None`` so a second
+      start changes nothing and touches neither databases nor NATS.
+    - Otherwise: returns a hook that invokes ``assistant_cli.py upgrade gateway-work --config <path>``
+      after ``installation-authority`` (and ``authority-tokens``) is ready and before
+      ``team-services``, ``manager``, ``startup_agents``, and ``gateway`` start.
+    """
+
+    from instance_upgrades.gateway_work import (
+        gateway_work_upgrade_done,
+        has_existing_instance_state,
+        has_pending_gateway_work_report,
+        upgrade_gateway_work,
+    )
+
+    pending_report = has_pending_gateway_work_report(config)
+    if gateway_work_upgrade_done(config) and not pending_report:
+        return None
+
+    if not pending_report and not has_existing_instance_state(config, env=inherited_env):
+        upgrade_gateway_work(config, env=inherited_env, check_nats=False, mark_nats_clean=True)
+        return None
+
+    command = [
+        python_executable or sys.executable,
+        "-u",
+        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+        "upgrade",
+        "gateway-work",
+        "--config",
+        str(config_path),
+    ]
+
+    def _run_gateway_work_upgrade() -> None:
+        if gateway_work_upgrade_done(config) and not has_pending_gateway_work_report(config):
+            return
+        LOGGER.info(
+            "Running one-time gateway-work upgrade after installation authority is ready. "
+            "event=gateway_work_upgrade_start"
+        )
+        result = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            env=dict(inherited_env),
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Gateway-work first-start upgrade exited with status {result.returncode}; "
+                "see the error above."
+            )
+
+    return _run_gateway_work_upgrade
 
 
 def build_service_process_environments(
@@ -1635,6 +1698,7 @@ def build_agent_command(
     *,
     agent_type: str,
     is_lead: bool,
+    host_runtime: str | None = None,
     python_executable: str | None = None,
 ) -> list[str]:
     command = [
@@ -1650,6 +1714,9 @@ def build_agent_command(
     ]
     if is_lead:
         command.append("--is-lead")
+    if host_runtime:
+        # The process's protocol 1 host (custom_agents.agent_host), listed for the authority below.
+        command.extend(["--host-runtime", host_runtime])
     if config.state.storage.backend == STORAGE_DEFAULTS.backend.value:
         command.extend(
             [
@@ -1658,6 +1725,26 @@ def build_agent_command(
             ]
         )
     return command
+
+
+def agent_process_hosts(
+    config: GatewayInstanceConfig, startup_agent_commands: Iterable[tuple[str, list[str]]]
+) -> dict[str, ExpectedHost]:
+    """The agent processes as hosts the authority approves: the team lead's, which may run any type in
+    the instance's catalog (read by the authority at each join), and each startup agent's."""
+
+    team = config.manager.team_id
+    hosts = {
+        LEAD_HOST_RUNTIME: expected_host(
+            config.layout,
+            lead_host_profile(team, (), lead_session_limit(config.agent.worker_pools)),
+            agent_types_from_catalog=True,
+        )
+    }
+    for label, _command in startup_agent_commands:
+        profile = startup_agent_host_profile(team, agent_host_runtime(label), startup_agent_type(label))
+        hosts[profile.runtime] = expected_host(config.layout, profile)
+    return hosts
 
 
 def build_manager_command(
@@ -1669,6 +1756,7 @@ def build_manager_command(
         config,
         agent_type=config.manager.named_agent_type,
         is_lead=True,
+        host_runtime=LEAD_HOST_RUNTIME,
         python_executable=python_executable,
     )
 
@@ -1676,46 +1764,7 @@ def build_manager_command(
 def resolve_team_composition_startup_agents(
     config: GatewayInstanceConfig,
 ) -> list[StartupAgentSettings]:
-    base_agents = ensure_required_startup_agents(config.gateway.startup_agents)
-    try:
-        composition_path = config.layout.team_composition_path
-        composition = load_team_composition(composition_path)
-    except Exception as exc:
-        LOGGER.warning(
-            "Failed to load team composition file for startup overrides; using config.yaml startup_agents. "
-            "event=team_composition_startup_load_failed team_composition_path=%s error=%s",
-            config.layout.team_composition_path,
-            exc,
-        )
-        return base_agents
-
-    composition_agents = [
-        StartupAgentSettings(
-            named_agent_type=agent.named_agent_type,
-            count=agent.count,
-            enabled=agent.enabled,
-        )
-        for agent in composition.startup_agents.agents
-    ]
-    if not composition_agents:
-        return base_agents
-
-    if composition.startup_agents.mode == "replace":
-        return ensure_required_startup_agents(composition_agents)
-
-    merged: dict[str, StartupAgentSettings] = {}
-    for agent in composition_agents:
-        merged[agent.named_agent_type] = agent
-    for agent in base_agents:
-        if agent.named_agent_type not in merged:
-            merged[agent.named_agent_type] = agent
-    return ensure_required_startup_agents(list(merged.values()))
-
-
-def startup_agent_type(label: str) -> str:
-    """The agent type of a startup agent label (``Type`` or ``Type#<n>``)."""
-
-    return label.split("#", 1)[0]
+    return _resolve_team_composition_startup_agents(config, logger=LOGGER)
 
 
 def build_startup_agent_environments(
@@ -1754,29 +1803,19 @@ def build_startup_agent_commands(
     python_executable: str | None = None,
 ) -> list[tuple[str, list[str]]]:
     commands: list[tuple[str, list[str]]] = []
-    for startup_agent in resolve_team_composition_startup_agents(config):
-        if not startup_agent.enabled:
-            continue
-        agent_type = startup_agent.named_agent_type
-        if agent_type == config.manager.named_agent_type:
-            LOGGER.warning(
-                "Ignoring startup agent %s because it is the configured team lead.",
-                agent_type,
+    for label, agent_type in configured_startup_agent_labels(config, logger=LOGGER):
+        commands.append(
+            (
+                label,
+                build_agent_command(
+                    config,
+                    agent_type=agent_type,
+                    is_lead=False,
+                    host_runtime=agent_host_runtime(label),
+                    python_executable=python_executable,
+                ),
             )
-            continue
-        for index in range(1, int(startup_agent.count) + 1):
-            label = f"{agent_type}#{index}" if startup_agent.count > 1 else agent_type
-            commands.append(
-                (
-                    label,
-                    build_agent_command(
-                        config,
-                        agent_type=agent_type,
-                        is_lead=False,
-                        python_executable=python_executable,
-                    ),
-                )
-            )
+        )
     return commands
 
 
@@ -1909,6 +1948,61 @@ def build_finish_import_task(
     )
 
 
+def build_adapter_host_files_task(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    env: Mapping[str, str],
+    *,
+    python_executable: str | None = None,
+) -> tuple[str, list[str], Mapping[str, str]] | None:
+    """Move files of chat apps the adapter host ran (0.9.13 and earlier) into ``state/uploads``, once.
+
+    Only while ``InstanceLayout.adapter_host_files_upgrade_path`` is missing
+    (``instance_upgrades.adapter_host_files``). It runs after the
+    credential import and before the gateway, the adapter host and the agents
+    start, so nothing else on this host writes the files or their records
+    while they move. ``env`` is the gateway's, the process that owns
+    ``state/uploads`` and the attachment records.
+    """
+
+    if config.layout.adapter_host_files_upgrade_path.is_file():
+        return None
+    return (
+        "upgrade step for adapter-host files",
+        [
+            python_executable or sys.executable,
+            "-u",
+            str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
+            "upgrade",
+            "adapter-host-files",
+            "--config",
+            str(config_path),
+        ],
+        env,
+    )
+
+
+def build_first_start_tasks(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    *,
+    broker_env: Mapping[str, str],
+    gateway_env: Mapping[str, str],
+) -> tuple[tuple[str, list[str], Mapping[str, str]], ...]:
+    """The steps ``run_supervised`` finishes before the team starts, in order, leaving out those with nothing to do.
+
+    The credential import first (it reaches the running broker as the
+    ``operator`` caller, so it gets the broker's environment), then the move
+    of adapter-host files (with the gateway's).
+    """
+
+    steps = (
+        build_finish_import_task(config, config_path, broker_env),
+        build_adapter_host_files_task(config, config_path, gateway_env),
+    )
+    return tuple(step for step in steps if step is not None)
+
+
 def build_secure_tool_broker_command(
     config_path: Path,
     *,
@@ -2001,7 +2095,7 @@ def refresh_external_skills_before_launch(
 class TeamExportRunner:
     """Runs the exports owners ask for with ``/upgrade``, one at a time.
 
-    The broker's export page leaves a request (``transfer_codec.export_requests``,
+    The broker's export page leaves a request (``team_transfer.export_requests``,
     no secret in it); on each pass of the supervisor's loop this takes the
     oldest one and starts ``assistant_cli team export-requested`` with the
     supervisor's full environment, because the export carries every operator
@@ -2358,7 +2452,7 @@ def _run_first_start_tasks(
     current_processes: Callable[[], tuple[tuple[str, subprocess.Popen[bytes]], ...]],
     stop_requested: Callable[[], bool],
 ) -> int | None:
-    """Complete credential restoration before any model-dependent process starts.
+    """Run the first-start steps (credential import, adapter-host files) before the team starts.
 
     None permits startup. An exit code stops it, including a requested stop.
     The broker and external services remain supervised while each step waits.
@@ -2416,6 +2510,7 @@ def run_supervised(
     settings_environment: SettingsEnvironment | None = None,
     agent_pass_fds: tuple[int, ...] = (),
     first_start_tasks: tuple[tuple[str, list[str], Mapping[str, str]], ...] = (),
+    message_services: MessageServices | None = None,
     team_exports: TeamExportRunner | None = None,
 ) -> int:
     """Start and watch every runtime process; restarts reuse the environments given here.
@@ -2433,8 +2528,18 @@ def run_supervised(
 
     The broker starts first. ``first_start_tasks`` must then finish successfully
     before the manager, startup agents or gateway initialize, so their model
-    and embedding keys are already stored (``build_finish_import_task``).
-    Failure stops startup; the retained handover retries at the next start.
+    and embedding keys are already stored (``build_finish_import_task``) and
+    files of chat apps the adapter host ran are in ``state/uploads``
+    (``build_adapter_host_files_task``). Failure stops startup; the retained
+    handover or the missing marker retries at the next start.
+
+    ``message_services``, the installation authority and the team services, are already
+    running and ready (``docker.message_hosts``). The supervisor watches them with the
+    others and stops them after the others; a restart of everything stops the others, then
+    them, starts them again (the authority, then the team services, each once the one
+    before is ready) and only then the others. If they cannot start again, the runtime
+    stops.
+
     ``team_exports`` runs ``/upgrade``'s export requests while the team runs.
     """
     stop_requested = False
@@ -2494,13 +2599,45 @@ def run_supervised(
             items.append(("execution controller", execution_controller))
         if adapter_host is not None:
             items.append(("adapter host", adapter_host))
+        if message_services is not None:
+            items.extend(message_services.processes())
         items.extend(external_processes)
         return tuple((name, process) for name, process in items if process is not None)
+
+    def refresh_app_host_bootstrap_credentials() -> None:
+        """Re-mint bootstrap credentials for non-team-services hosts right before spawning them (C22).
+
+        After an unclean stop, ``start_team_services`` may wait out the dead instance's
+        ``UA1_LOCKS`` lease (~38s+) and ``first_start_tasks`` may run before manager,
+        startup agents, and gateway spawn. Refreshing here ensures short-lived (e.g. 60s)
+        bootstrap credentials are fresh when those processes start.
+        """
+        if message_services is None:
+            return
+        runtimes = tuple(
+            runtime
+            for runtime in message_services.started_host_runtimes
+            if runtime != TEAM_SERVICES_RUNTIME
+        )
+        if not runtimes:
+            return
+        refresh_host_bootstrap_credentials(
+            message_services.layout,
+            runtimes,
+            lifetime_seconds=message_services.started_credential_lifetime_seconds,
+        )
 
     def restart_manager() -> None:
         nonlocal manager
         if manager is not None:
             terminate_process(manager, "manager")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (LEAD_HOST_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
+            )
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2516,6 +2653,13 @@ def run_supervised(
         nonlocal gateway
         if gateway is not None:
             terminate_process(gateway, "gateway")
+        if message_services is not None:
+            refresh_host_bootstrap_credentials(
+                message_services.layout,
+                (GATEWAY_RUNTIME,),
+                lifetime_seconds=message_services.transport().nats.credential_lifetime_seconds,
+                force=True,
+            )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
             " ".join(gateway_command),
@@ -2523,6 +2667,25 @@ def run_supervised(
         gateway = subprocess.Popen(
             gateway_command, cwd=REPO_ROOT, env=restart_env(gateway_env, "gateway")
         )
+
+    def restart_message_services(services: MessageServices) -> bool:
+        """Stop the authority and the team services and start them again; ``False`` when the runtime stops instead."""
+
+        nonlocal stop_requested, exit_name, exit_code
+        services.stop(terminate_process)
+        LOGGER.info("Restarting the installation authority and the team services after runtime restart request.")
+        try:
+            if services.start(restart_env, lambda: stop_requested):
+                return True
+        except (OSError, RuntimeError, ValueError) as exc:
+            LOGGER.error(
+                "The runtime stops: after the restart request the installation authority or the team "
+                "services could not start again. event=runtime_restart_failed error=%s",
+                exc,
+            )
+            exit_name, exit_code = "message services", 1
+            stop_requested = True
+        return False
 
     def restart_core() -> None:
         nonlocal manager, activity_collector, gateway, execution_controller, adapter_host
@@ -2537,6 +2700,9 @@ def run_supervised(
         terminate_startup_agents()
         if manager is not None:
             terminate_process(manager, "manager")
+        if message_services is not None and not restart_message_services(message_services):
+            return
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info(
             "Restarting manager after runtime restart request: %s",
             " ".join(manager_command),
@@ -2627,6 +2793,7 @@ def run_supervised(
             return first_start_code
         if stop_requested:
             return 0
+        refresh_app_host_bootstrap_credentials()
         LOGGER.info("Starting manager: %s", " ".join(manager_command))
         manager = subprocess.Popen(
             manager_command, cwd=REPO_ROOT, env=dict(manager_env), pass_fds=agent_pass_fds
@@ -2660,6 +2827,8 @@ def run_supervised(
             if stop_requested:
                 break
             process_restart_request()
+            if stop_requested:  # a restart that could not finish, or a stop during it
+                break
             if team_exports is not None:
                 team_exports.poll()
             for name, process in current_processes():
@@ -2693,7 +2862,11 @@ def run_supervised(
         terminate_startup_agents()
         if manager is not None:
             terminate_process(manager, "manager")
-        stop_external_processes(external_processes, before_external_shutdown)
+        try:
+            if message_services is not None:
+                message_services.stop(terminate_process)
+        finally:
+            stop_external_processes(external_processes, before_external_shutdown)
 
     return exit_code if exit_name is not None else 0
 
@@ -2711,42 +2884,128 @@ def stop_external_processes(
             before_external_shutdown()
 
 
-def prepare_message_streams_before_services(
-    config_path: Path,
-    gateway_env: Mapping[str, str],
+MESSAGE_SERVICES_START_ERRORS = (OSError, RuntimeError, ValueError)
+
+
+def build_team_services_env(
+    config: GatewayInstanceConfig,
+    inherited_env: Mapping[str, str],
+    *,
+    renamed: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Environment for ``PROCESS_TEAM_SERVICES``: filtered secrets plus OpenShell sandbox config (C05)."""
+
+    env = environment_for(PROCESS_TEAM_SERVICES, inherited_env, renamed=renamed)
+    env["SECURITY_LAYER_MODE"] = config.security_layer.mode
+    if config.security_layer.mode == "openshell":
+        _ensure_instance_scoped_openshell_env(config, env)
+        sandbox_prefix = resolve_openshell_sandbox_name(config, inherited_env)
+        if sandbox_prefix:
+            env.setdefault(openshell_sandboxes.ENV_SANDBOX_NAME, sandbox_prefix)
+        gateway_name = resolve_openshell_gateway_name(config, inherited_env)
+        if gateway_name:
+            env.setdefault("OPENSHELL_GATEWAY", gateway_name)
+        gateway_endpoint = resolve_openshell_gateway_endpoint(config, inherited_env)
+        if gateway_endpoint:
+            env.setdefault("OPENSHELL_GATEWAY_ENDPOINT", gateway_endpoint)
+        env.setdefault(
+            openshell_sandboxes.ENV_WORKSPACE_MOUNT,
+            str(
+                inherited_env.get(openshell_sandboxes.ENV_WORKSPACE_MOUNT)
+                or config.security_layer.openshell.workspace_mount
+            ),
+        )
+        openshell_bin = str(inherited_env.get("OPENSHELL_BIN") or "").strip()
+        if openshell_bin:
+            env.setdefault("OPENSHELL_BIN", openshell_bin)
+    return env
+
+
+def start_message_services_before_services(
+    services: MessageServices,
     *,
     external_processes: tuple[tuple[str, subprocess.Popen[bytes]], ...],
     before_external_shutdown: Callable[[], None] | None,
-) -> bool:
-    """Own managed services until stream preparation hands them to the supervisor.
+) -> int | None:
+    """Start the installation authority and the team services; ``None`` when both serve, else the launch's exit code.
 
-    Loading the gateway's effective settings can fail before it reaches NATS.
-    Every failure, including interruption, must stop the services already
-    started. Only expected configuration and NATS errors become a refusal;
-    unexpected failures keep their original traceback after cleanup.
+    Waiting for them can take minutes (after an unclean stop the team services wait out
+    the stopped instance's lease), so a stop signal (``docker stop``, Ctrl+C) is honoured
+    during the wait: what started is stopped, the team services releasing their lock, and
+    the launch ends with code 0. Like the stream preparation before it, every failure,
+    interruption included, stops what already started: the message services
+    (``MessageServices.stop``; a process that was still starting is stopped by
+    ``docker.message_hosts``) and the managed services. Expected failures end the launch
+    with code 2; unexpected ones keep their traceback. Each process receives only the
+    environment variables listed for it (``env_secrets.PROCESS_INSTALLATION_AUTHORITY``
+    receives no listed environment secrets; ``PROCESS_TEAM_SERVICES`` receives only
+    ``POSTGRES_DSN`` when PostgreSQL is configured), while NATS authentication uses
+    operator-mode per-process JWTs under ``trust/``.
     """
 
+    signals: list[int] = []
+
+    def _stop_signal(signum: int, _frame: object) -> None:
+        signals.append(signum)
+        LOGGER.info("Received signal %s while the message services start; stopping. event=message_services_start_stopped",
+                    signum)
+
+    previous = {signum: signal.signal(signum, _stop_signal) for signum in (signal.SIGTERM, signal.SIGINT)}
+
+    def _stop_started(exc_type: str) -> None:
+        for cleanup, event in (
+            (lambda: services.stop(terminate_process), "message_services_start_stop_failed"),
+            (lambda: stop_external_processes(external_processes, before_external_shutdown),
+             "message_services_start_cleanup_failed"),
+        ):
+            try:
+                cleanup()
+            except BaseException:
+                LOGGER.exception(
+                    "Cleanup failed after the message services' start stopped. event=%s start_error_type=%s",
+                    event,
+                    exc_type,
+                )
+
     try:
-        prepare_message_streams(config_path, gateway_env)
+        if services.start(stop_requested=lambda: bool(signals)):
+            return None
+        _stop_started("stop_signal")
+        LOGGER.info("The launch stopped while the message services started. event=message_services_start_stopped")
+        return 0
     except BaseException as exc:
-        try:
-            stop_external_processes(external_processes, before_external_shutdown)
-        except BaseException:
-            LOGGER.exception(
-                "Managed service cleanup failed after message stream preparation stopped. "
-                "event=nats_streams_prepare_cleanup_failed preparation_error_type=%s",
-                type(exc).__name__,
-            )
-        if not isinstance(exc, MESSAGE_STREAM_PREPARE_ERRORS):
+        _stop_started(type(exc).__name__)
+        if not isinstance(exc, MESSAGE_SERVICES_START_ERRORS):
             raise
         LOGGER.error(
-            "Headless launch refused: the team's message streams could not be set up before the services start. "
-            "event=nats_streams_prepare_failed error_type=%s error=%s",
-            type(exc).__name__,
+            "Headless launch refused: the installation authority or the team services could not start. "
+            "event=message_services_start_failed error=%s",
             exc,
         )
-        return False
-    return True
+        return 2
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def message_hosts_to_approve(
+    config: GatewayInstanceConfig, startup_agent_commands: Iterable[tuple[str, list[str]]]
+) -> dict[str, ExpectedHost]:
+    """The hosts the launcher starts, which the authority approves without asking anyone.
+
+    Read from the saved configuration at launch and again at each restart of everything,
+    so a saved change to what a host may ask for, such as the team lead's session limit,
+    takes effect with that restart.
+    """
+
+    return agent_process_hosts(config, startup_agent_commands) | {
+        TEAM_SERVICES_RUNTIME: expected_host(config.layout, team_services_profile(config.manager.team_id)),
+        GATEWAY_RUNTIME: expected_host(
+            config.layout,
+            gateway_profile(config.manager.team_id),
+            edges={config.manager.team_id: (GATEWAY_RUNTIME,)},
+        ),
+    }
 
 
 def main() -> int:
@@ -2760,19 +3019,69 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
-    startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    # Validate removed NATS auth environment variables before mutating instance_config.yaml,
+    # protocol1-ids.json, or databases (F5-08/F-07).
+    try:
+        early_env: dict[str, str] = {}
+        early_env_path: Path | None = None
+        if args.env:
+            early_env_path = Path(args.env).expanduser().resolve()
+        else:
+            import yaml
+
+            raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            if isinstance(raw_saved, dict):
+                saved_root_raw = str(raw_saved.get("instance_root") or "").strip()
+                if saved_root_raw:
+                    root_candidate = Path(saved_root_raw).expanduser()
+                    if not root_candidate.is_absolute():
+                        root_candidate = config_path.parent / root_candidate
+                    saved_root = root_candidate.resolve()
+                else:
+                    saved_root = config_path.parent.resolve()
+                launch_raw = raw_saved.get("launch") if isinstance(raw_saved.get("launch"), dict) else {}
+                secrets_source = str(launch_raw.get("secrets_source") or "").strip().lower()
+                if secrets_source != "environment":
+                    saved_env_ref = str(launch_raw.get("env_file_path") or "").strip()
+                    if saved_env_ref:
+                        candidate = Path(saved_env_ref).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = saved_root / candidate
+                        early_env_path = candidate.resolve()
+                    else:
+                        default_env = (saved_root / "team.env").resolve()
+                        if default_env.is_file():
+                            early_env_path = default_env
+        if early_env_path is not None and early_env_path.is_file():
+            early_env.update(load_env_file_values(early_env_path))
+        early_env.update(os.environ)
+        reject_removed_nats_auth_env_vars(early_env)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+
+    # First, before the configuration file's upgrade or anything else changes.
+    refusal = check_protocol1_ids(config_path, args.env)
+    if refusal:
+        LOGGER.error("Headless launch refused. %s", refusal)
+        return 2
+    try:
+        startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
-    # A half-imported team must never run (transfer_codec.runtime_guard). Checked
+    # A half-imported team must never run (team_transfer.service). Checked
     # first, so the operator sees this cause rather than a missing folder.
-    from transfer_codec.errors import TransferError
-    from transfer_codec.runtime_guard import require_finished_import
+    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
+    from team_transfer.service import TransferError, require_finished_import
 
     try:
         config = GatewayInstanceConfig.load_for_process(config_path)
         require_finished_import(config.layout)
     except TransferError as exc:
-        LOGGER.error("Headless launch refused. event=team_import_unfinished %s", exc)
+        LOGGER.error("Headless launch refused. event=%s %s", IMPORT_UNFINISHED_EVENT, exc)
         return 2
     try:
         validate_runtime_layout(config)
@@ -2788,12 +3097,11 @@ def main() -> int:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2
     try:
-        prepare_manager_database(config)
+        prepare_instance_databases(config)
     except (sqlite3.Error, OSError) as exc:
         LOGGER.error(
-            "Headless launch refused: the manager database could not be set up before the services start. "
-            "event=manager_database_prepare_failed database=%s error=%s",
-            resolve_manager_db_path(config),
+            "Headless launch refused: an instance database could not be set up before the services start. "
+            "event=manager_database_prepare_failed error=%s",
             exc,
         )
         return 2
@@ -2814,14 +3122,40 @@ def main() -> int:
     if gateway_args and gateway_args[0] == "--":
         gateway_args = gateway_args[1:]
 
-    inherited_env = build_process_env(config, env_path=env_path)
+    from instance_upgrades.authority_tokens import (
+        authority_tokens_upgrade_done,
+        has_pending_authority_token_report,
+    )
+
+    try:
+        inherited_env = build_process_env(
+            config,
+            env_path=env_path,
+            allow_legacy_signing_keys=(
+                not authority_tokens_upgrade_done(config)
+                or has_pending_authority_token_report(config)
+            ),
+        )
+        authority_tokens_after_authority = prepare_authority_tokens_for_launch(
+            config,
+            config_path,
+            inherited_env,
+            allow_unverifiable=bool(args.allow_unverifiable_authority_tokens),
+        )
+        gateway_work_after_authority = prepare_gateway_work_for_launch(
+            config,
+            config_path,
+            inherited_env,
+        )
+    except (ValueError, RuntimeError) as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
     use_process_timezone(inherited_env)
     refusal = missing_secret_refusal(config, env_path, inherited_env)
     if refusal:
         LOGGER.error("Headless launch refused. %s", refusal)
         return 2
     warn_missing_environment_secrets(config, inherited_env)
-    inherited_env = with_verify_keys(inherited_env)
     try:
         refresh_external_skills_before_launch(
             config,
@@ -2839,7 +3173,9 @@ def main() -> int:
     if local_nats_enabled_from_env(inherited_env, default=True):
         apply_local_nats_env(inherited_env)
         local_nats_process = start_local_nats(
-            env=inherited_env, logger=LOGGER, cwd=REPO_ROOT
+            env=inherited_env, logger=LOGGER, cwd=REPO_ROOT,
+            partitions=config.transport.queues.partitions,
+            layout=config.layout,
         )
     else:
         # A configured choice, not a fault: the bundle launcher (docker/run_bundle.py)
@@ -2851,7 +3187,6 @@ def main() -> int:
             LOCAL_NATS_ENABLED_ENV,
             inherited_env.get("NATS_SERVERS") or inherited_env.get("NATS_URL"),
         )
-    run_nats_consumer_preflight(config_path=config_path, env=inherited_env, process_run=process_run)
     managed_sealbox_service: ManagedSealboxService | None = None
     managed_openshell_gateway: ManagedOpenShellGateway | None = None
     managed_openshell_sandbox: ManagedOpenShellSandbox | None = None
@@ -2969,15 +3304,56 @@ def main() -> int:
     def cleanup_managed_openshell() -> None:
         cleanup_openshell_sandbox(managed_openshell_sandbox, env=inherited_env)
 
-    finish_import = build_finish_import_task(config, config_path, inherited_env)
-    # Last step before any service starts, so every check finds the streams.
-    if not prepare_message_streams_before_services(
-        config_path,
-        gateway_env,
+    first_start_tasks = build_first_start_tasks(
+        config, config_path, broker_env=inherited_env, gateway_env=gateway_env
+    )
+    def _after_authority_ready() -> None:
+        if authority_tokens_after_authority is not None:
+            authority_tokens_after_authority()
+        if gateway_work_after_authority is not None:
+            gateway_work_after_authority()
+
+    after_authority_hook = (
+        _after_authority_ready
+        if (authority_tokens_after_authority is not None or gateway_work_after_authority is not None)
+        else None
+    )
+    # The message hosts' keys, the installation authority and the team services, each ready
+    # before any later host starts (docker.message_hosts); a restart of everything repeats this.
+    message_services = MessageServices(
+        config.layout,
+        lambda: message_hosts_to_approve(GatewayInstanceConfig.load_for_process(config_path), startup_agent_commands),
+        lambda: GatewayInstanceConfig.load_for_process(config_path).transport,
+        build_installation_authority_command(config_path, repo_root=REPO_ROOT),
+        environment_for(PROCESS_INSTALLATION_AUTHORITY, inherited_env, renamed=renamed_secrets),
+        build_team_services_command(config_path, repo_root=REPO_ROOT),
+        build_team_services_env(config, inherited_env, renamed=renamed_secrets),
+        cwd=REPO_ROOT,
+        after_authority_ready=after_authority_hook,
+    )
+    stopped_or_refused = start_message_services_before_services(
+        message_services,
         external_processes=external_processes,
         before_external_shutdown=cleanup_managed_openshell,
-    ):
-        return 2
+    )
+    if stopped_or_refused is not None:
+        return stopped_or_refused
+    if config.layout.trust_delivery_ref_key_path.exists():
+        from custom_transport.protocol1.delivery_refs import (
+            default_target_session_key,
+            write_owner_default_delivery_ref,
+        )
+
+        proactive_default_key = default_target_session_key(
+            proactive_base_session_key=config.heartbeat.session_key,
+            interactive_default_session_key=config.user.default_session_key,
+        )
+        write_owner_default_delivery_ref(
+            config.layout,
+            team_id=config.manager.team_id,
+            owner_canonical_user_id=config.user.canonical_user_id,
+            default_session_key=proactive_default_key,
+        )
 
     return run_supervised(
         manager_command=manager_command,
@@ -2999,7 +3375,8 @@ def main() -> int:
         startup_agent_envs=startup_agent_envs,
         settings_environment=settings_environment,
         agent_pass_fds=process_run.pass_fds(),
-        first_start_tasks=(finish_import,) if finish_import else (),
+        first_start_tasks=first_start_tasks,
+        message_services=message_services,
         team_exports=TeamExportRunner(layout=config.layout, config_path=config_path, env=inherited_env),
     )
 

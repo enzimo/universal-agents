@@ -1,42 +1,40 @@
-"""Release saved work that another agent took over, and keep this agent running.
+"""Release saved work that another agent took over or that moved via ``custody.moved``, and keep this agent running.
 
 Why: takeover moves an agent's saved work (``active_task_runtime`` and
-``agent_deferred_messages``) to a new owner only when the old one counts as
-gone (``custom_agents.agent_liveness``). If that decision is ever wrong, the old
-owner is still running the same tasks. Until 2026-10-17 its next save simply
-wrote its row again, so two agents held and ran the same task. Saves now expect
-the owner's own row (``storage.runtime_custody.RuntimeCustodyLost``),
-and this module handles the refusal. An admission takeover of a redelivered
-copy (``custom_agents.task_custody``) moves only that one task's custody row;
-a later save that still lists the task is refused for it
-(``storage.task_custody_repository.TaskCustodyTakenOver``), and the
-coordinator drops only those tasks and calls the same listener. Before each
-such task is dropped, the task-release callbacks stop the work it delegated
-(cancellation records under each child's own root, ``orphaned_subtasks``)
-and withdraw the access requests it waited on (``access_runtime``): the new
-holder starts the task again, delegates and asks for itself, and the task
-itself gets no cancellation record.
+``agent_deferred_messages``) to a new owner once the old one counts as gone
+(``custom_agents.agent_liveness``) and its protocol 1 custody window is closed
+(``custom_agents.runtime_recovery``). If a former holder is still running, either:
 
-How a refusal is handled:
+- its next snapshot save sees its ``active_task_runtime`` row is gone and raises
+  ``storage.runtime_custody.RuntimeCustodyLost``, or
+- ``team_services`` delivers ``custody.moved`` for an already-confirmed task
+  (``custom_agents.protocol1_custody_runtime``).
 
-1. The task snapshot coordinator (``task_manager_runtime_snapshots``) or the
-   deferred inbox (``deferred_message_runtime``) gets a save refused. In the same
-   step, under the task lane or the inbox lock, it drops the taken-over tasks or
-   messages from memory, so nothing in this agent can start or save them again,
-   and calls the listener installed here. A deferred request leaves its row
-   atomically with its own task's admission. Other messages remain until their
-   handling completes, with exact-message custody checked on each task save.
-2. The listener runs on the storage thread and moves to the agent's event loop.
-3. If a turn of released work is running, it is stopped. The stop is marked as
+In both cases this module stops any running turn for the released task ids and
+records them in ``CustodyRelease.released_task_ids`` so late turn failures send
+no failure reply: the new holder runs the task and answers. When ``custody.moved``
+names ``reassigned``, ``withdrawn``, or ``cancelled``, the task's release
+callbacks (``TaskManager.notify_task_released``) stop delegated subtasks and
+withdraw pending access requests before dropping it; when it names
+``adopted_elsewhere`` (or a full-row ``RuntimeCustodyLost``), the replacement
+took over those delegation records with the saved work, so subtasks are left
+alone.
+
+How a refusal or release is handled:
+
+1. The task snapshot coordinator (``task_manager_runtime_snapshots``), the
+   deferred inbox (``deferred_message_runtime``), or ``Protocol1CustodyCoordinator``
+   drops the released tasks/messages from memory so nothing in this agent can
+   start or save them again, and invokes ``release_tasks`` (moving to the
+   agent's event loop when notified from the storage thread).
+2. If a turn of released work is running, it is stopped. The stop is marked as
    a transfer (``control_runtime.consume_handback_interrupt``), so the task gets
    no cancellation record, and ``turn_failure_runtime`` sends no failure reply
-   for a released task: its new owner runs it and answers.
-4. The agent keeps running and takes new work; its next save makes a new row.
+   for a released task.
+3. The agent keeps running and takes new work; its next save makes a new row.
 
 Not done on purpose: no handback to the team lead (the work already has its new
-owner), no stop requests to subtasks when the whole saved row was taken over
-(the replacement adopted them with it; a per-task release stops them, see
-above), and no exit (a startup agent's exit stops the whole runtime).
+owner or was stopped), and no exit (a startup agent's exit stops the whole runtime).
 """
 
 from __future__ import annotations
@@ -77,7 +75,7 @@ def install_custody_listeners(agent: Any, *, interrupt_turn: InterruptTurn) -> N
     agent._custody_release = CustodyRelease(interrupt_turn=interrupt_turn)
 
     def tasks_lost(task_ids: tuple[str, ...]) -> None:
-        loop.call_soon_threadsafe(_release_tasks, agent, task_ids)
+        loop.call_soon_threadsafe(release_tasks, agent, task_ids)
 
     def messages_lost(count: int) -> None:
         loop.call_soon_threadsafe(_report_released_messages, agent, count)
@@ -86,7 +84,9 @@ def install_custody_listeners(agent: Any, *, interrupt_turn: InterruptTurn) -> N
     agent.deferred_inbox.on_custody_lost = messages_lost
 
 
-def _release_tasks(agent: Any, task_ids: tuple[str, ...]) -> None:
+def release_tasks(agent: Any, task_ids: tuple[str, ...]) -> None:
+    """Stop any active turn for released confirmed tasks and suppress late failure replies (C29)."""
+
     state: CustodyRelease = agent._custody_release
     state.released_task_ids.update(task_ids)
     # The running turns of released tasks; several turns may run at once.
@@ -153,6 +153,8 @@ def custody_moved(agent: Any, task_id: str, error: BaseException) -> bool:
     if state is not None and task_id in state.released_task_ids:
         return True
     return any(
-        isinstance(cause, RuntimeCustodyLost) and cause.store is CustodyStore.TASK_RUNTIME
+        isinstance(cause, RuntimeCustodyLost)
+        and cause.store is CustodyStore.TASK_RUNTIME
+        and (not cause.lost_task_ids or task_id in cause.lost_task_ids)
         for cause in iter_exception_chain(error)
     )

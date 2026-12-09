@@ -7,12 +7,11 @@ from typing import Any
 
 import pytest
 
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
-from transfer_codec.errors import TransferError
-from team_transfer.service import export_source, export_team, import_team
+from team_transfer.service import TransferError, export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
 

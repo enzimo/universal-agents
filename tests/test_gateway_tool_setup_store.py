@@ -78,19 +78,27 @@ def _execute(settings: StorageSettings, statement: str, params: tuple = ()) -> l
         return [tuple(row) for row in conn.execute(statement, params).fetchall()]
 
 
-def _page(setup_request_id: str, *, session_key: str = SESSION, person_id: str = "alice") -> ToolSetupRecord:
+def _page(
+    setup_request_id: str,
+    *,
+    session_key: str = SESSION,
+    person_id: str = "alice",
+    kind: str = "sign_in",
+    step_id: str | None = None,
+) -> ToolSetupRecord:
     return ToolSetupRecord(
         setup_request_id=setup_request_id,
         parent_task_id="task_alpha",
         person_id=person_id,
         tool_id="cli:github",
-        kind="sign_in",
+        kind=kind,
         owner_kind="person",
         session_key=session_key,
         correlation_id="corr_alpha",
         conversation_id="conv_alpha",
         status="waiting",
         created_at=f"2026-11-19T10:00:0{setup_request_id[-1]}+00:00",
+        step_id=step_id,
     )
 
 
@@ -156,3 +164,38 @@ def test_a_removed_persons_setup_pages_go_with_their_chat_sessions(settings) -> 
     assert repo.get_tool_setup("page_1") is None
     assert repo.list_unsent_tool_setup_results() == []
     assert repo.get_tool_setup("page_2") is not None
+
+
+def test_external_step_persists_step_id_and_upgrades_table_without_step_id(settings, caplog) -> None:
+    _execute(
+        settings,
+        """
+        CREATE TABLE gateway_tool_setups (
+            setup_request_id TEXT PRIMARY KEY,
+            parent_task_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            tool_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            owner_kind TEXT NOT NULL,
+            session_key TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            conversation_id TEXT,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            finished_at TEXT,
+            result_json TEXT,
+            result_state TEXT
+        )
+        """,
+    )
+    with caplog.at_level(logging.INFO):
+        repo = _open(settings)
+    added = [record.getMessage() for record in caplog.records if "event=storage_column_added" in record.getMessage()]
+    assert [line.rsplit(" table=", 1)[1] for line in added] == ["gateway_tool_setups column=step_id"]
+
+    repo.record_tool_setup(_page("page_1", kind="external_step", step_id="enable_webhook"))
+    repo.record_tool_setup(_page("page_2"))
+    assert repo.get_tool_setup("page_1").step_id == "enable_webhook"
+    assert repo.get_tool_setup("page_2").step_id is None
+    listed = {item.setup_request_id: item.step_id for item in repo.list_tool_setups(parent_task_id="task_alpha")}
+    assert listed == {"page_1": "enable_webhook", "page_2": None}

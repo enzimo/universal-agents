@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -15,6 +18,35 @@ from runtime_hosting.execution_contracts import (
     ArtifactReferenceV1,
     ArtifactStorageBackend,
 )
+
+# Advisory flock file at the artifact store root coordinating put_bytes (LOCK_SH)
+# with execution_artifacts_sweep unlink / empty-shard cleanup (LOCK_EX) (F7).
+ARTIFACT_SWEEP_LOCK_FILENAME = ".artifact_sweep.lock"
+
+
+@contextmanager
+def artifact_store_lock(root: Path, *, exclusive: bool) -> Iterator[None]:
+    """Coordinate content-addressed artifact writers (``LOCK_SH``) with sweep unlinks (``LOCK_EX``).
+
+    Opens ``<root>/.artifact_sweep.lock`` with ``O_NOFOLLOW`` and verifies it is a
+    regular file so symlinks cannot be abused for lock redirection.
+    """
+
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ARTIFACT_SWEEP_LOCK_FILENAME
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ArtifactIntegrityError("Artifact sweep lock path is not a regular file.")
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 class ArtifactIntegrityError(RuntimeError):
@@ -68,11 +100,26 @@ class FilesystemArtifactStore:
         digest = hashlib.sha256(content).hexdigest()
         storage_key = self._storage_key(kind=kind, digest=digest)
         destination = self._path_for_key(storage_key)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            self._verify_existing(destination, digest=digest, expected_size=len(content))
-        else:
-            self._write_atomic(destination, content)
+        # Hold shared flock (LOCK_SH) across lstat/utime/verify/write so an exclusive
+        # execution_artifacts_sweep (LOCK_EX) cannot unlink a reused blob mid-flight (F7).
+        with artifact_store_lock(self.root, exclusive=False):
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                existing_stat = destination.lstat()
+            except FileNotFoundError:
+                self._write_atomic(destination, content)
+            else:
+                # Reject symlinks and non-regular files BEFORE touching timestamps (F6).
+                if not stat.S_ISREG(existing_stat.st_mode):
+                    raise ArtifactIntegrityError("Existing content-addressed artifact has invalid metadata.")
+                try:
+                    # Refresh mtime without following symlinks (O_NOFOLLOW fd) BEFORE hashing
+                    # so any later sweep sees the refreshed timestamp (C01, C16, F6).
+                    self._touch_regular_file_nofollow(destination)
+                    self._verify_existing(destination, digest=digest, expected_size=len(content))
+                except FileNotFoundError:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    self._write_atomic(destination, content)
         return ArtifactReferenceV1(
             kind=kind,
             sha256=digest,
@@ -177,10 +224,19 @@ class FilesystemArtifactStore:
 
     @staticmethod
     def _write_atomic(destination: Path, payload: bytes, *, mode: int = 0o440) -> None:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.",
-            dir=destination.parent,
-        )
+        # Retry once if a concurrent empty-shard cleanup removed destination.parent
+        # between mkdir and mkstemp (C16).
+        try:
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                dir=destination.parent,
+            )
+        except FileNotFoundError:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{destination.name}.",
+                dir=destination.parent,
+            )
         temporary = Path(temporary_name)
         try:
             os.fchmod(descriptor, mode)
@@ -197,6 +253,23 @@ class FilesystemArtifactStore:
             temporary.unlink(missing_ok=True)
 
     @staticmethod
+    def _touch_regular_file_nofollow(path: Path) -> None:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno in {getattr(os, "ELOOP", 40)}:
+                raise ArtifactIntegrityError("Existing content-addressed artifact has invalid metadata.") from exc
+            raise
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ArtifactIntegrityError("Existing content-addressed artifact has invalid metadata.")
+            os.utime(fd, None)
+        finally:
+            os.close(fd)
+
+    @staticmethod
     def _verify_existing(path: Path, *, digest: str, expected_size: int) -> None:
         file_stat = path.lstat()
         if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size != expected_size:
@@ -207,7 +280,9 @@ class FilesystemArtifactStore:
 
 
 __all__ = [
+    "ARTIFACT_SWEEP_LOCK_FILENAME",
     "ArtifactIntegrityError",
     "ArtifactStore",
     "FilesystemArtifactStore",
+    "artifact_store_lock",
 ]

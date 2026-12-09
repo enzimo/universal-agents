@@ -1,0 +1,40 @@
+{
+  "protocol": "1.0",
+  "kind": "knowledge.add_note.reply",
+  "message_id": "01928f3a-7b2c-7000-8000-00000000500b",
+  "idempotency_key": "knowledge.add_note.reply:y0b3mr-Ht6xG3OmMB15O7jMe0JvPr_oSITAfwS921uU",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7470-8000-000000000470",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "record_busy",
+    "retry_at": "2026-10-22T04:30:10.000Z",
+    "claim": {
+      "claim_id": "claim_11",
+      "resource": "record:knowledge_page:team:deployment-guide",
+      "ends_at": "2026-10-22T04:30:10.000Z",
+      "whose": "another_member",
+      "notes_total": 1
+    },
+    "message": "Another request is changing this record. Retry after the stated time."
+  },
+  "causation_id": "01928f3a-7b2c-7470-8000-000000000470",
+  "body_digest": "pziT8w40TDCKujvhbCDv5LEZ0BgL_IDu5khlzA7YYoM",
+  "signature": "Yp5Bescq5ctCmJ7UREDRwqShNztY1fJJkmM1gecYvQk2KHgEnxDh7xUWB05hD5Jp4OgFGYmmmtV-OG0lpfL0Ag"
+}

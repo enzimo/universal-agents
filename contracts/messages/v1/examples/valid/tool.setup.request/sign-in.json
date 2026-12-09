@@ -1,0 +1,63 @@
+{
+  "protocol": "1.0",
+  "kind": "tool.setup.request",
+  "message_id": "01928f3a-7b2c-7339-8000-000000000339",
+  "idempotency_key": "tool.setup.request:__nS-o7yq-8JgpwI7x6_WN-bznjBa69mzmJlYat1HHc",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "edge",
+    "id": "web"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.work.edge.web",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-23T04:30:00.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7014-8000-000000000014",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-23T04:29:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "YI47WM0ykpmqSDOE5-zlFeKCiXJH2eYoTlqhsUCfLwvTkFX6OYE46T8CgZ0rpU1lakD_thYk055oIHA8zlyCBw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "setup_request_id": "setup_2",
+    "task_id": "task_root_1",
+    "root_task_id": "task_root_7f",
+    "delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0",
+    "tool_id": "mcp:example.calendar",
+    "reason": "Read your calendar to plan the meeting.",
+    "setup": {
+      "type": "sign_in",
+      "owner": "person"
+    }
+  },
+  "body_digest": "a0BiiQwyoSQNFP308WYPvEmsMLErsAfa9Ja1abthnsY",
+  "signature": "uQYm6wVZ8uMwdF8rBK823a270wN-kwWr8l56gyjo93xSX-Gxdyf_ySMjKNQG7-XqHIlaAJJtvklN7EWftLHMAA"
+}

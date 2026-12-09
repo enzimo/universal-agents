@@ -18,7 +18,10 @@ from custom_agents.delegated_work_runtime import (
     record_publish_sequence,
 )
 from custom_agents.pending_work_runtime import wake_pending_work_after
-from custom_agents.schedule_installation import create_schedule_from_turn_action
+from custom_agents.schedule_installation import (
+    create_schedule_from_turn_action,
+    turn_action_install_request_id,
+)
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.task_records import TaskInfo, task_answer_text
 from custom_agents.worker_result_reports import is_worker_result_report, prepare_worker_result_report
@@ -26,7 +29,8 @@ from custom_agents.conversation_delivery_states import (
     DELIVERY_STATE_NOTIFICATION_QUEUED,
     DELIVERY_STATE_SUPPRESSED,
 )
-from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE, TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -40,9 +44,7 @@ from custom_agents.structured_llm_messages import (
     NoOpAction,
     ScheduleMessageAction,
     SecureCredentialCollectionAction,
-    SendMessageAction,
     SignupAutomationAction,
-    StructuredLLMResponse,
     StructuredAgentTurnDecision,
     StructuredScheduledMessagePayload,
     StructuredTaskPayload,
@@ -156,8 +158,17 @@ async def _incoming_task_info(self: Any, incoming_content: ContentType) -> TaskI
 def _validate_manager_mediated_worker_delegation(self, action: TurnAction) -> None:
     if not isinstance(action, DelegateTaskAction):
         return
+    from custom_agents.contract_drain_state import is_contract_draining
+
+    if is_contract_draining(self):
+        raise RuntimeError("This process is finishing work on another message contract and cannot delegate new tasks. "
+                           "Finish locally or report that this work needs the restarted team.")
     if getattr(self, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
         return
+    if action.decisions_ahead:
+        raise RuntimeError(
+            "Only TeamArchitect (the team lead) may set decisions_ahead on delegated tasks."
+        )
     if (
         action.manager_escalation is not None
         and action.target_named_agent_type == TEAM_ARCHITECT_AGENT_TYPE
@@ -177,6 +188,7 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
             to_agent_name=action.target_agent_name,
             requester_type=action.requester_type,
             manager_escalation=action.manager_escalation,
+            decisions_ahead=action.decisions_ahead,
         )
         # A delegation is always a new task, so its id is generated, never taken
         # from the model: task ids are team-wide keys (one custody row per task,
@@ -205,37 +217,153 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
         return CommsMessage(msg_content=action.secure_credential_collection_request)
     if isinstance(action, SignupAutomationAction):
         return CommsMessage(msg_content=action.signup_automation_request)
-    if isinstance(action, SendMessageAction):
-        return action.message.to_comms_message()
     return None
 
 
-def _supply_reply_linkage(action: TurnAction, incoming: ContentType) -> None:
-    """Set omitted runtime ids before durable serialization and before dispatch.
+def _supply_task_query_reply_linkage(query: TaskQuery, incoming: ContentType) -> None:
+    if isinstance(incoming, Task) and query.parent_task_id is None:
+        query.parent_task_id = incoming.task_id
+        return
+    if not isinstance(incoming, TaskQuery):
+        return
+    if query.parent_task_id is None:
+        query.parent_task_id = incoming.parent_task_id
+    if (
+        query.query_type == MessageMetaType.RESPONSE
+        and "task_query_id" not in query.model_fields_set
+    ):
+        query.task_query_id = incoming.task_query_id
 
-    The outbox must retain known reply ids across restarts. Explicitly supplied
-    mismatches stay visible to the later correction and anomaly recorder.
+
+async def _record_parent_task_id_correction(
+    *,
+    event: str,
+    summary: str,
+    request_id_key: str,
+    request_id: str,
+    supplied_parent_task_id: str,
+    expected_parent_task_id: str,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    details = {
+        request_id_key: request_id,
+        "supplied_parent_task_id": supplied_parent_task_id,
+        "expected_parent_task_id": expected_parent_task_id,
+    }
+    if callable(repair_recorder):
+        await repair_recorder(
+            event,
+            summary,
+            related_task_id=expected_parent_task_id,
+            details=details,
+        )
+    elif logger is not None:
+        logger.warning(
+            "[%s] event=runtime_repair_anomaly repair_event=%s summary=%s details=%s",
+            agent_id or "unknown",
+            event,
+            summary,
+            _compact_debug_preview(details, max_chars=1200),
+        )
+
+
+async def _enforce_runtime_parent_task_id(
+    *,
+    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    source_task_id: Optional[str],
+    event: str,
+    summary: str,
+    request_id_key: str,
+    request_id: str,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    if not source_task_id:
+        return
+    raw_supplied = request.parent_task_id
+    supplied = raw_supplied.strip() if isinstance(raw_supplied, str) else ""
+    if supplied and supplied != source_task_id:
+        await _record_parent_task_id_correction(
+            event=event,
+            summary=summary,
+            request_id_key=request_id_key,
+            request_id=request_id,
+            supplied_parent_task_id=raw_supplied or "",
+            expected_parent_task_id=source_task_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
+    request.parent_task_id = source_task_id
+
+
+async def _supply_reply_linkage(
+    action: TurnAction,
+    incoming: ContentType,
+    *,
+    source_task_id: Optional[str] = None,
+    repair_recorder: Any = None,
+    logger: Any = None,
+    agent_id: Optional[str] = None,
+) -> None:
+    """Set runtime-owned reply linkage before durable serialization and dispatch.
+
+    For ``TaskResponseAction`` and ``TaskQueryAction``, omitted ids are filled
+    from the inbound message while explicitly supplied mismatches stay visible
+    to ``_apply_runtime_content_defaults``. For
+    ``SecureCredentialCollectionAction`` and ``SignupAutomationAction``,
+    ``parent_task_id`` is runtime-owned: empty or missing values are filled
+    from the batch's source task regardless of incoming message type, and any
+    non-empty supplied value that differs is overwritten with a repair anomaly.
     """
 
-    if isinstance(action, TaskResponseAction) and isinstance(incoming, Task):
+    if isinstance(action, TaskQueryAction):
+        _supply_task_query_reply_linkage(action.task_query, incoming)
+        return
+    if isinstance(action, TaskResponseAction):
+        if not isinstance(incoming, Task):
+            return
         if action.task.task_id is None:
             action.task.task_id = incoming.task_id
         if incoming.parent_task_id and action.task.parent_task_id is None:
             action.task.parent_task_id = incoming.parent_task_id
         return
-    if not isinstance(action, TaskQueryAction):
+    if isinstance(action, SecureCredentialCollectionAction):
+        cred_req = action.secure_credential_collection_request
+        await _enforce_runtime_parent_task_id(
+            request=cred_req,
+            source_task_id=source_task_id,
+            event="secure_credential_request_parent_task_id_corrected",
+            summary=(
+                "Secure credential collection request parent_task_id did not match "
+                "the source task; runtime replaced it."
+            ),
+            request_id_key="credential_request_id",
+            request_id=cred_req.credential_request_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
         return
-    query = action.task_query
-    if isinstance(incoming, Task) and query.parent_task_id is None:
-        query.parent_task_id = incoming.task_id
-    elif isinstance(incoming, TaskQuery):
-        if query.parent_task_id is None:
-            query.parent_task_id = incoming.parent_task_id
-        if (
-            query.query_type == MessageMetaType.RESPONSE
-            and "task_query_id" not in query.model_fields_set
-        ):
-            query.task_query_id = incoming.task_query_id
+    if isinstance(action, SignupAutomationAction):
+        signup_req = action.signup_automation_request
+        await _enforce_runtime_parent_task_id(
+            request=signup_req,
+            source_task_id=source_task_id,
+            event="signup_automation_request_parent_task_id_corrected",
+            summary=(
+                "Signup automation request parent_task_id did not match "
+                "the source task; runtime replaced it."
+            ),
+            request_id_key="signup_request_id",
+            request_id=signup_req.signup_request_id,
+            repair_recorder=repair_recorder,
+            logger=logger,
+            agent_id=agent_id,
+        )
 
 
 def _enum_value(value: Any) -> Any:
@@ -579,7 +707,9 @@ async def _notify_user_delegated_work_started(
         ),
     )
     try:
-        await self.team_comms.send_message(message=envelope, routing_key=routing_key)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(self, message=envelope, routing_key=routing_key)
     except Exception as exc:
         self._logger.warning(
             "[%s] event=delegation_wait_notification_failed parent_task_id=%s "
@@ -606,9 +736,6 @@ async def _notify_user_delegated_work_started(
             "correlation_id": correlation_id,
             "delegated_task_id": delegated_task_id,
             "target_named_agent_type": target_named_agent_type,
-            "channel_name": getattr(gateway_context, "channel_name", None),
-            "chat_id": getattr(gateway_context, "chat_id", None),
-            "thread_id": getattr(gateway_context, "thread_id", None),
         },
     )
     return True
@@ -634,21 +761,6 @@ async def _should_suppress_timer_response_after_notify_user(
     return await _timer_task_already_used_notify_user(self, incoming_content.task_id)
 
 
-def _is_no_reply_parented_task(meta: MessageMeta) -> bool:
-    """Parented runtime tasks whose sender never waits for a subtask reply.
-
-    Includes worker_result reports, manager_review investigations (such as
-    worker interruption reviews), and fire-and-forget memory review tasks.
-    """
-
-    if is_worker_result_report(meta):
-        return True
-    escalation = getattr(meta, "manager_escalation", None)
-    if getattr(escalation, "escalation_type", None) == "manager_review":
-        return True
-    return getattr(meta, "to_named_agent_type", None) == MEM_REVIEW_AGENT_TYPE
-
-
 def _should_suppress_unrequested_agent_response(
     *,
     incoming_content: ContentType,
@@ -657,9 +769,8 @@ def _should_suppress_unrequested_agent_response(
 ) -> bool:
     """Honor no-reply tasks while ordinary delegated work always answers.
 
-    Reports, manager reviews and memory review tasks keep source parentage for
-    identity and request lifecycle, without making their sender wait for an
-    acknowledgment.
+    Reports keep source parentage for identity and request lifecycle, without
+    making their sender wait for an acknowledgment.
     """
     if not (
         isinstance(incoming_content, Task)
@@ -667,15 +778,16 @@ def _should_suppress_unrequested_agent_response(
         and incoming_content.task_type == MessageMetaType.REQUEST
         and outgoing_content.task_type == MessageMetaType.RESPONSE
         and outgoing_content.task_id == incoming_content.task_id
-        and (
-            incoming_content.parent_task_id is None
-            or _is_no_reply_parented_task(incoming_meta)
-        )
+        and (incoming_content.parent_task_id is None or is_worker_result_report(incoming_meta))
     ):
         return False
+    if getattr(incoming_meta, "is_response_requested", None) is not False:
+        return False
+    requester_type = getattr(incoming_meta, "requester_type", None)
+    delivery_mode = getattr(getattr(incoming_meta, "gateway_context", None), "delivery_mode", None)
     return (
-        getattr(incoming_meta, "requester_type", None) == RequesterType.AGENT_REQUESTER
-        and getattr(incoming_meta, "is_response_requested", None) is False
+        requester_type == RequesterType.AGENT_REQUESTER
+        or delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
     )
 
 
@@ -748,37 +860,30 @@ def _turn_decision_from_comms_message(
                 )
             ]
         )
-    if payload.__class__.__name__ == "AgentCreationRequest":
-        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
-    payload_field_by_name = {
-        "AgentStatus": "agent_status",
-        "ControlInstruction": "control_instruction",
-        "NoOpMessage": "no_op_message",
-        "SecureCredentialCollectionRequest": "secure_credential_collection_request",
-        "SecureCredentialCollectionResult": "secure_credential_collection_result",
-        "SignupAutomationRequest": "signup_automation_request",
-        "SignupAutomationResult": "signup_automation_result",
-        "SystemStatusMessage": "system_status_message",
-    }
-    payload_name = payload.__class__.__name__
-    payload_field = payload_field_by_name.get(payload_name)
-    if payload_field is None:
+    if isinstance(payload, SecureCredentialCollectionRequest):
         return StructuredAgentTurnDecision(
             actions=[
-                NoOpAction(
-                    reason=(
-                        f"Unsupported runtime payload {payload_name} could not be converted "
-                        "into a turn action."
-                    )
+                SecureCredentialCollectionAction(
+                    secure_credential_collection_request=payload
                 )
             ]
         )
+    if isinstance(payload, SignupAutomationRequest):
+        return StructuredAgentTurnDecision(
+            actions=[SignupAutomationAction(signup_automation_request=payload)]
+        )
+    if payload.__class__.__name__ == "NoOpMessage":
+        reason = str(getattr(payload, "info_message", "") or "").strip() or "No runtime action requested."
+        return StructuredAgentTurnDecision(actions=[NoOpAction(reason=reason)])
+    if payload.__class__.__name__ == "AgentCreationRequest":
+        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
+    payload_name = payload.__class__.__name__
     return StructuredAgentTurnDecision(
         actions=[
-            SendMessageAction(
-                message=StructuredLLMResponse(
-                    selected_message_type=payload_name,
-                    **{payload_field: payload},
+            NoOpAction(
+                reason=(
+                    f"Unsupported runtime payload {payload_name} could not be converted "
+                    "into a turn action."
                 )
             )
         ]
@@ -933,11 +1038,23 @@ async def _schedule_turn_action_recovery(
         reason=f"Action {action_id} failed before later actions ran.",
     )
 
-    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal).
-    refused = isinstance(exc, TurnActionRefused)
+    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    # Short-label intent errors (C37) cannot succeed on blind automatic_retry either, so skip automatic_retry
+    # and go directly into model recovery with ``valid_labels`` attached to ``failure_report``.
+    from custom_agents.label_intent import LabelIntentError
+    from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+
+    is_label_intent_error = False
+    if isinstance(exc, LabelIntentError):
+        is_label_intent_error = True
+        failure_report["error_code"] = exc.code
+        failure_report["valid_labels"] = list(exc.valid_labels)
+
+    refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
         not refused
+        and not is_label_intent_error
         and record.recoverability == "automatic_retry"
         and record.phase in automatic_retry_phases
         and record.attempt_count < max_auto_attempts
@@ -1246,6 +1363,25 @@ async def _record_delegation_before_publish(
     )
 
 
+async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> None:
+    """Complete a lead's synthetic worker-escalation task through ``run_complete_task`` (C14, C20)."""
+
+    from custom_agents.task_terminalization_runtime import run_complete_task
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    outcome = await run_complete_task(
+        agent,
+        task_id,
+        timestamp,
+        post_write_event="mediation_escalation_complete_post_write_error",
+        custody_moved_event="mediation_escalation_complete_custody_moved",
+    )
+    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    if callable(schedule_aar):
+        for batch in outcome.aar_batches:
+            await schedule_aar(batch)
+
+
 async def _execute_turn_action_record(
     self,
     *,
@@ -1313,7 +1449,16 @@ async def _execute_turn_action_record(
         )
         return await _complete_published_delegation(self, record=record, action=action)
 
-    _supply_reply_linkage(action, incoming_content)
+    await _supply_reply_linkage(
+        action,
+        incoming_content,
+        source_task_id=(
+            record.source_task_id or self._history_task_id_for_content(incoming_content)
+        ),
+        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
+        logger=self._logger,
+        agent_id=self.id,
+    )
     _validate_manager_mediated_worker_delegation(self, action)
     comms_message = self._comms_message_from_turn_action(action)
     if comms_message is None:
@@ -1335,6 +1480,24 @@ async def _execute_turn_action_record(
         status="prepared",
         phase="validate",
     )
+    if isinstance(action, TaskResponseAction) and action.forward_subtask and action.forward_subtask.strip():
+        from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+        fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+            self,
+            subtask_label=action.forward_subtask.strip(),
+            current_task_id=getattr(incoming_content, "task_id", None),
+            note=action.note,
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prog_state = ProgressState.PARTIAL if fwd_state == "partial" else ProgressState.COMPLETED
+        content = content.model_copy(
+            update={
+                "answer": fwd_answer,
+                "task_state": [(prog_state, now_iso)],
+            }
+        )
+        comms_message.msg_content = content
     if isinstance(action, TaskResponseAction):
         await _repair_invalid_explicit_suppressed_task_response(
             self,
@@ -1360,12 +1523,10 @@ async def _execute_turn_action_record(
         ),
         route_response_to_self=False,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     parsed_comms_snapshot = self._parsed_comms_routing_snapshot(comms_message, header)
     if (
@@ -1384,7 +1545,6 @@ async def _execute_turn_action_record(
         incoming_meta=incoming_meta,
         content=content,
         from_agent_name=self.name,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     self._validate_outbound_request_routing(
         content=content,
@@ -1410,6 +1570,24 @@ async def _execute_turn_action_record(
     delegated_child_task_id: Optional[str] = None
     delegated_target_verified = False
     delegated_side_effects = dict(record.side_effects or {})
+    delegated_deadline_at: Optional[str] = (
+        str(delegated_side_effects["deadline_at"])
+        if isinstance(delegated_side_effects.get("deadline_at"), str)
+        and delegated_side_effects["deadline_at"].strip()
+        else None
+    )
+    delegated_deadline_rule: Optional[str] = (
+        str(delegated_side_effects["deadline_rule"])
+        if isinstance(delegated_side_effects.get("deadline_rule"), str)
+        and delegated_side_effects["deadline_rule"].strip()
+        else None
+    )
+    delegated_expected_offline_until: Optional[str] = (
+        str(delegated_side_effects["expected_offline_until"])
+        if isinstance(delegated_side_effects.get("expected_offline_until"), str)
+        and delegated_side_effects["expected_offline_until"].strip()
+        else None
+    )
 
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record, record_id, phase="local_commit"
@@ -1439,10 +1617,46 @@ async def _execute_turn_action_record(
                         f"{existing_delegated_task_id}, but the local task record is missing."
                     )
             else:
-                # The model names the subtask's files by id only (``delegated_files``).
+                # The model names the subtask's files by id or short A<n> label (``delegated_files``, C32).
+                # Preserve explicit empty lists ``[]`` (send no attachments) and resolve short
+                # labels / forbidden raw transport IDs through WorkLedger while letting raw
+                # attachment IDs pass through to ``_create_subtask_request`` / ``delegated_files``.
+                resolved_delegated_attachments: Optional[list[str]] = None
+                if isinstance(action, DelegateTaskAction) and action.attachment_ids is not None:
+                    from custom_agents.label_intent import (
+                        is_forbidden_raw_transport_id,
+                        resolve_target_reference,
+                    )
+                    from custom_agents.work_ledger import (
+                        LABEL_KIND_ATTACHMENT,
+                        parse_label_ref,
+                    )
+
+                    current_tid = (
+                        getattr(incoming_content, "task_id", None)
+                        or getattr(incoming_content, "parent_task_id", None)
+                    )
+                    resolved_delegated_attachments = []
+                    for att_ref in action.attachment_ids:
+                        cleaned_ref = str(att_ref or "").strip()
+                        if parse_label_ref(cleaned_ref) is not None or is_forbidden_raw_transport_id(
+                            cleaned_ref
+                        ):
+                            resolved_delegated_attachments.append(
+                                resolve_target_reference(
+                                    self,
+                                    cleaned_ref,
+                                    expected_kind=LABEL_KIND_ATTACHMENT,
+                                    current_task_id=current_tid,
+                                    require_open=False,
+                                    require_own_request=True,
+                                )
+                            )
+                        else:
+                            resolved_delegated_attachments.append(cleaned_ref)
                 task_info = await self._create_subtask_request(
                     comms_message,
-                    attachment_ids=action.attachment_ids if isinstance(action, DelegateTaskAction) else None,
+                    attachment_ids=resolved_delegated_attachments,
                 )
                 delegated_target_verified = task_info is not None
             if not task_info:
@@ -1456,16 +1670,82 @@ async def _execute_turn_action_record(
                 meta, "to_named_agent_type", None
             )
             delegated_child_task_id = content.task_id
+            # C03 / C11 / C17: Resolve work.deadline + expected_offline_until via single shared helper.
+            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+            from custom_agents.work_ledger import resolve_delegation_deadline, work_ledger_for_agent
+
+            if isinstance(action, DelegateTaskAction):
+                if delegated_deadline_at is None and action.deadline_at:
+                    delegated_deadline_at = action.deadline_at
+                if delegated_deadline_rule is None and action.deadline_rule:
+                    delegated_deadline_rule = action.deadline_rule
+                if delegated_expected_offline_until is None and action.expected_offline_until:
+                    delegated_expected_offline_until = action.expected_offline_until
+            _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(self)
+            delegated_deadline_at, delegated_deadline_rule, delegated_expected_offline_until = (
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        resolve_delegation_deadline,
+                        work_ledger_for_agent(self),
+                        parent_task_id=content.parent_task_id,
+                        subtask_id=content.task_id,
+                        deadline_at=delegated_deadline_at,
+                        deadline_rule=delegated_deadline_rule,
+                        expected_offline_until=delegated_expected_offline_until,
+                        default_deadline_rule=default_cutoff_rule,
+                        read_existing_standin=False,
+                        logger=self._logger,
+                    )
+                )
+            )
+
+            local_side_effects: Dict[str, Any] = {
+                "delegated_task_id": content.task_id,
+                "parent_task_id": content.parent_task_id,
+                "target_named_agent_type": delegated_target_type,
+                "target_route": header.to_routing_path,
+            }
+            if delegated_deadline_at is not None:
+                local_side_effects["deadline_at"] = delegated_deadline_at
+            if delegated_deadline_rule is not None:
+                local_side_effects["deadline_rule"] = delegated_deadline_rule
+            if delegated_expected_offline_until is not None:
+                local_side_effects["expected_offline_until"] = delegated_expected_offline_until
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,
-                side_effects={
-                    "delegated_task_id": content.task_id,
-                    "parent_task_id": content.parent_task_id,
-                    "target_named_agent_type": delegated_target_type,
-                    "target_route": header.to_routing_path,
-                },
+                side_effects=local_side_effects,
             )
+            if content.parent_task_id:
+                # C09: Commit-before-show idempotent S<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+                label_meta: Dict[str, Any] = {
+                    "target": delegated_target_type,
+                    "outbox_action_id": record_id,
+                }
+                if isinstance(action, DelegateTaskAction) and action.decisions_ahead:
+                    label_meta["decisions_ahead"] = list(action.decisions_ahead)
+                if delegated_deadline_at is not None:
+                    label_meta["deadline_at"] = delegated_deadline_at
+                if delegated_deadline_rule is not None:
+                    label_meta["deadline_rule"] = delegated_deadline_rule
+                if delegated_expected_offline_until is not None:
+                    label_meta["expected_offline_until"] = delegated_expected_offline_until
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=content.parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=content.task_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.problem_statement or "")[:200],
+                        metadata=label_meta,
+                        durable=True,
+                    )
+                )
         elif (
             isinstance(incoming_content, Task)
             and content.task_type == MessageMetaType.RESPONSE
@@ -1657,6 +1937,86 @@ async def _execute_turn_action_record(
                             f"Unable to finalize suppressed task response for task {incoming_content.task_id}."
                         )
     elif isinstance(content, TaskQuery):
+        if content.relay_question_label and content.relay_question_label.strip():
+            from custom_agents.worker_mediation import relay_worker_question_to_person
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            await relay_worker_question_to_person(
+                self,
+                relay_question_label=content.relay_question_label.strip(),
+                current_task_id=current_tid,
+                note=str(content.message or "").strip() or None,
+                lead_question_id=content.task_query_id,
+            )
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
+        if (content.answer_from_subtask and content.answer_from_subtask.strip()) or (
+            content.wait_for_subtask and content.wait_for_subtask.strip()
+        ):
+            from custom_agents.worker_mediation import (
+                answer_coordination_from_subtask,
+                link_coordination_wait_to_subtask,
+            )
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            question_ref = (
+                str(content.target_question_label or "").strip()
+                or str(getattr(esc_meta, "reply_question_id", "") or "").strip()
+                or str(content.task_query_id or "").strip()
+            )
+            note = str(content.message or "").strip() or None
+            if content.answer_from_subtask and content.answer_from_subtask.strip():
+                await answer_coordination_from_subtask(
+                    self,
+                    question_ref=question_ref,
+                    source_subtask_label=content.answer_from_subtask.strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            else:
+                await link_coordination_wait_to_subtask(
+                    self,
+                    question_ref=question_ref,
+                    dependency_subtask_label=str(content.wait_for_subtask or "").strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
         if content.query_type == MessageMetaType.REQUEST:
             parent_task_id = content.parent_task_id
             if parent_task_id:
@@ -1667,6 +2027,26 @@ async def _execute_turn_action_record(
                     agent_name=self.name,
                     agent_id=self.id,
                 )
+                # C09: Commit-before-show idempotent Q<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_QUESTION
+
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=content.task_query_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.message or "")[:200],
+                        metadata={
+                            "query_reason": getattr(content.query_reason, "value", None),
+                            "outbox_action_id": record_id,
+                        },
+                        durable=True,
+                    )
+                )
                 if self._conversation_store:
                     await self.task_manager.operations_runtime.run(
                         self._conversation_store.append_clarification,
@@ -1674,6 +2054,22 @@ async def _execute_turn_action_record(
                         message=f"{content.query_type.value} from {self.name}: {content.message}",
                     )
         else:
+            # C32: Resolve short Q<n> / T<m>.Q<n> question labels when a model answers by reference.
+            if content.task_query_id and content.task_query_id.strip():
+                from custom_agents.label_intent import resolve_target_reference
+                from custom_agents.work_ledger import LABEL_KIND_QUESTION
+
+                content.task_query_id = resolve_target_reference(
+                    self,
+                    content.task_query_id,
+                    expected_kind=LABEL_KIND_QUESTION,
+                    current_task_id=(
+                        content.parent_task_id
+                        or getattr(incoming_content, "parent_task_id", None)
+                        or getattr(incoming_content, "task_id", None)
+                    ),
+                    require_open=True,
+                )
             self.emit_activity_event(
                 activity_type=TaskActivityType.SYNTHESIZING,
                 stage=TaskActivityStage.SYNTHESIZING,
@@ -1723,13 +2119,21 @@ async def _execute_turn_action_record(
         # The model's schedule schema leaves routing to trusted runtime code.
         # Supplying it here is normal construction, not a malformed-message repair.
         if content.payload_header is None:
-            content.payload_header = incoming_header.model_copy(deep=True)
+            content.payload_header = incoming_header.model_copy(
+                deep=True, update={"verified_issuer_kind": None}
+            )
         if content.payload_meta is None:
             content.payload_meta = incoming_meta.model_copy(deep=True)
         # A model's action only creates a schedule; changes to existing ones go
-        # through the schedule tools (owner and version checks).
+        # through the schedule tools (owner and version checks). Tie the install
+        # request_id to this durable outbox record so retries across restarts hit
+        # its stored outcome without colliding with any other install (C51).
         await create_schedule_from_turn_action(
-            self, content, msg_header=incoming_header, msg_meta=incoming_meta
+            self,
+            content,
+            msg_header=incoming_header,
+            msg_meta=incoming_meta,
+            request_id=turn_action_install_request_id(record_id),
         )
         await self.task_manager.operations_runtime.run(
             self.task_manager.mark_turn_action_record,
@@ -1746,12 +2150,8 @@ async def _execute_turn_action_record(
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        agent_id_by_name=self._agent_id_by_name,
-        named_agent_type_queue_map=self.named_agent_type_queue_map,
-        team_id=self.team_id,
         logger=self._logger,
         agent_id=self.id,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,
@@ -1805,6 +2205,18 @@ async def _execute_turn_action_record(
             getattr(content, "task_id", None),
             record_id,
         )
+        if local_finalization_task_id is not None:
+            from custom_agents.protocol1_work import close_suppressed_protocol1_task_if_needed
+
+            await close_suppressed_protocol1_task_if_needed(
+                self,
+                incoming_content=incoming_content,
+                incoming_meta=incoming_meta,
+                response_task=content,
+                response_header=header,
+                response_meta=meta,
+                routing_key=routing_key,
+            )
     else:
         if (
             _is_waiting_delegation(content, meta)
@@ -1823,8 +2235,15 @@ async def _execute_turn_action_record(
                 )
         await _record_delegation_before_publish(self, content, meta, delegated_target_type)
         out_env = MessageEnvelope(msg_content=content, msg_meta=meta, msg_header=header)
-        publish_sequence = await self.team_comms.send_message(
-            message=out_env, routing_key=routing_key
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        publish_sequence = await send_agent_outbound(
+            self,
+            message=out_env,
+            routing_key=routing_key,
+            deadline_at=delegated_deadline_at,
+            deadline_rule=delegated_deadline_rule,
+            expected_offline_until=delegated_expected_offline_until,
         )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,
@@ -2189,9 +2608,13 @@ async def _current_exact_route(
     old mailbox would hold the task for nobody.
     """
 
-    from custom_agents.delegation_runtime import exact_delegation_route
+    from custom_agents.agent_requests import AgentUnreachable
+    from custom_agents.delegation_runtime import exact_delegation_route, requester_cannot_ask_detail
 
-    route = await exact_delegation_route(agent, named_agent_type, target_agent_name)
+    try:
+        route = await exact_delegation_route(agent, named_agent_type, target_agent_name)
+    except AgentUnreachable as error:  # this agent cannot ask yet; the worker was not checked
+        raise RuntimeError(f"Delegated task was not published. {requester_cannot_ask_detail(error)}") from error
     if route is None:
         raise RuntimeError(
             "Delegated task was not published because its exact target agent is not live."
@@ -2247,7 +2670,14 @@ async def _execute_turn_decision_outbox(
 
     action_payloads = []
     for action in decision.actions:
-        _supply_reply_linkage(action, incoming_content)
+        await _supply_reply_linkage(
+            action,
+            incoming_content,
+            source_task_id=source_task_id,
+            repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
+            logger=self._logger,
+            agent_id=self.id,
+        )
         action_payload = action.model_dump(mode="json", exclude_none=True)
         task_id = None
         if isinstance(action, (DelegateTaskAction, TaskResponseAction)):

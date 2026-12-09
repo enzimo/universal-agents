@@ -17,8 +17,9 @@ Docker). The root is split by who may touch each area:
     records of published pages (which folder, whose, and the SHA-256 of each
     file), model failover state, diagnostics, execution artifacts, and the
     folders of people removed from the team, held until they are restored or
-    purged (``held_people/``, ``access_control.held_person_folders``), and
-    when storage warning levels were entered (``storage_levels.json``).
+    purged (``held_people/``, ``access_control.held_person_folders``), when
+    storage warning levels were entered (``storage_levels.json``), and the
+    problems the Status page's previous check found (``status_problems.json``).
     Trusted maintenance deletes old offloaded tool results here, and old
     conversation artifacts in ``dbs/`` (``custom_agents.output_retention``).
 ``workspaces/``
@@ -54,6 +55,18 @@ agent can reach:
     state (``mcp-hosting/``), installed permission definitions
     (``installed-permissions/``) and reviewed skill installs
     (``skill-installation/``).
+``trust/``
+    The keys and trust records of the instance's message hosts
+    (``custom_transport.protocol1``): the installation authority's key
+    (``authority/``), each host's own keys (``hosts/<runtime>/keys.json``) and
+    the revocations records and block-list sequences it keeps across restarts
+    (``hosts/<runtime>/trust-state.json``), the bootstrap bundle every host
+    starts from (``bootstrap.json``) and the hosts the launcher started
+    (``expected-hosts.json``). Every folder and file is owner-only. Only the
+    launcher and the host processes touch them, and each process loads only
+    its own keys; all run as one operating-system user, so this keeps hosts
+    apart by path, not by permission. A team transfer never carries them: a new
+    instance makes its own.
 
 Tools the team adds (web API tools and installed command-line tools) are
 control files: ``control/access/tools``.
@@ -101,6 +114,16 @@ GENERATED_AGENT_BUNDLES_DIRNAME = "team_lead_generated"
 SKILLS_DIRNAME = "skills"
 OBJECTIVE_PROFILES_DIRNAME = "objective_execution_profiles"
 TASK_DATABASE_FILENAME = "task_history.db"
+TRUST_DIRNAME = "trust"
+TRUST_AUTHORITY_DIRNAME = "authority"
+TRUST_HOSTS_DIRNAME = "hosts"
+TRUST_READERS_DIRNAME = "readers"
+TRUST_BOOTSTRAP_FILENAME = "bootstrap.json"
+TRUST_EXPECTED_HOSTS_FILENAME = "expected-hosts.json"
+TRUST_DELIVERY_REF_KEY_FILENAME = "delivery-ref.key.json"
+TRUST_NATS_REVOCATIONS_FILENAME = "nats-revocations.json"
+# A host's runtime id names its key folder: one subject token, so it can never climb out.
+_RUNTIME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # Long tool output offloaded from conversation turns (not chat messages); each
 # file belongs to a row of the task database (its full path is stored there),
 # so it lives beside it in dbs/.
@@ -115,6 +138,9 @@ ENVIRONMENT_OVERRIDES_FILENAME = "environment_overrides.json"
 # Locked by the supervisor and every agent process of one runtime run
 # (runtime_hosting.process_run).
 PROCESS_RUN_LOCK_FILENAME = "process_run.lock"
+# Written by the team services once they serve; the launcher waits for it (team_services.serving).
+TEAM_SERVICES_SERVING_FILENAME = "team-services-serving.json"
+DEFAULT_DELIVERY_REF_FILENAME = "default-delivery-ref.json"
 INSTALLED_SKILLS_DIRNAME = "installed"
 # Team import (``team_transfer``): reports, and a marker that stays while an
 # import is unfinished so a half-imported team never starts.
@@ -125,8 +151,19 @@ TEAM_IMPORT_MARKER_FILENAME = "in-progress.json"
 IMPORT_DIRNAME = "import"
 TEAM_IMPORT_REVIEW_DIRNAME = "review"
 TEAM_IMPORT_CREDENTIALS_FILENAME = "team_import_credentials.json"
+# One-time upgrade steps record here that they finished (``state/upgrades``).
+UPGRADES_DIRNAME = "upgrades"
+ADAPTER_HOST_FILES_UPGRADE_FILENAME = "adapter-host-files.json"
+ADAPTER_HOST_FILES_UPGRADE_PROGRESS_FILENAME = "adapter-host-files.started"
+ADAPTER_HOST_FILES_UPGRADE_LOCK_FILENAME = "adapter-host-files.lock"
+ADAPTER_HOST_FILES_WITHOUT_RECORDS_FILENAME = "adapter-host-files.without-records.txt"
+PROTOCOL1_IDS_CHECK_FILENAME = "protocol1-ids.json"
+AUTHORITY_TOKENS_UPGRADE_FILENAME = "authority-tokens.json"
+AUTHORITY_TOKENS_PENDING_REPORT_FILENAME = "authority-tokens-pending-report.json"
+GATEWAY_WORK_UPGRADE_FILENAME = "gateway-work.json"
+GATEWAY_WORK_PENDING_REPORT_FILENAME = "gateway-work-pending-report.json"
 # /upgrade: team exports the supervisor wrote, and the requests it reads
-# (transfer_codec.export_requests).
+# (team_transfer.export_requests).
 EXPORTS_DIRNAME = "exports"
 TEAM_EXPORT_DIRNAME = "team-export"
 TEAM_EXPORT_REQUESTS_DIRNAME = "requests"
@@ -153,6 +190,18 @@ HELD_PEOPLE_DIRNAME = "held_people"
 ONBOARDING_ACCOUNT_KEYS_FILENAME = "onboarding_account_keys.json"
 # What the latest saved tool output cleanup did (custom_agents.output_retention).
 OUTPUT_RETENTION_RECORD_FILENAME = "output_retention.json"
+# Per-process database row retention run records (storage.retention_runner).
+ROW_RETENTION_RECORD_PREFIX = "retention_run_"
+_ROW_RETENTION_PROCESSES = frozenset({"manager", "gateway", "activity_collector"})
+
+
+def row_retention_record_filename(process: str) -> str:
+    """Return the canonical filename under ``state/`` for one process's row-retention record."""
+
+    normalized = str(process or "").strip().lower()
+    if normalized not in _ROW_RETENTION_PROCESSES:
+        raise ValueError(f"Unsupported row retention process name: {process!r}")
+    return f"{ROW_RETENTION_RECORD_PREFIX}{normalized}.json"
 
 PERSON_UPLOADS_DIRNAME = "uploads"
 PERSON_RESEARCH_DIRNAME = "research"
@@ -321,7 +370,7 @@ class InstanceLayout:
         """Team exports an owner asked for with ``/upgrade``.
 
         The supervisor's export process writes each archive here (0600, never
-        overwritten; ``transfer_codec.export_requests``), and the operator
+        overwritten; ``team_transfer.export_requests``), and the operator
         copies it into the new instance's ``import/``. Outside
         ``workspaces/``, so no agent can reach it."""
 
@@ -436,6 +485,61 @@ class InstanceLayout:
 
         return self.root / RUNTIME_DIRNAME
 
+    # Message hosts' keys and trust records (see module docstring)
+    @property
+    def trust_dir(self) -> Path:
+        return self.root / TRUST_DIRNAME
+
+    @property
+    def trust_authority_dir(self) -> Path:
+        """The installation authority's private key; only the authority process reads it."""
+
+        return self.trust_dir / TRUST_AUTHORITY_DIRNAME
+
+    @property
+    def trust_bootstrap_path(self) -> Path:
+        """The bootstrap bundle every host starts from: the installation's authority keys and records."""
+
+        return self.trust_dir / TRUST_BOOTSTRAP_FILENAME
+
+    @property
+    def trust_delivery_ref_key_path(self) -> Path:
+        """The key that turns a chat session into an opaque delivery reference (``custom_transport.protocol1.delivery_refs``)."""
+
+        return self.trust_dir / TRUST_DELIVERY_REF_KEY_FILENAME
+
+    @property
+    def trust_expected_hosts_path(self) -> Path:
+        """The hosts the launcher started and their public keys; the authority approves their joins."""
+
+        return self.trust_dir / TRUST_EXPECTED_HOSTS_FILENAME
+
+    @property
+    def trust_nats_revocations_path(self) -> Path:
+        """Authority-signed signal of confirmed NATS user key revocations (``custom_transport.protocol1.nats_revocations_signal``).
+
+        Written by the installation authority (0600) and verified by ``team_services.partitions``
+        so partition handovers can complete promptly on the bundled NATS server without an
+        in-process hook, while failing closed to the credential-lifetime wait on external servers
+        or when damaged.
+        """
+
+        return self.trust_dir / TRUST_NATS_REVOCATIONS_FILENAME
+
+    def host_trust_dir(self, runtime: str) -> Path:
+        """One host's keys and the trust records it keeps across restarts."""
+
+        if not _RUNTIME_ID.fullmatch(runtime) or runtime.startswith(("x-", "_")):
+            raise ValueError(f"Not a host runtime id: {runtime!r}")
+        return self.trust_dir / TRUST_HOSTS_DIRNAME / runtime
+
+    def reader_trust_dir(self, reader: str) -> Path:
+        """One read-only trust reader's persisted revocations state (no private key)."""
+
+        if not _RUNTIME_ID.fullmatch(reader) or reader.startswith(("x-", "_")):
+            raise ValueError(f"Not a trust reader id: {reader!r}")
+        return self.trust_dir / TRUST_READERS_DIRNAME / reader
+
     @property
     def environment_overrides_path(self) -> Path:
         """Names of the environment variables that override saved settings, written by the launcher.
@@ -453,6 +557,30 @@ class InstanceLayout:
         """
 
         return self.runtime_dir / PROCESS_RUN_LOCK_FILENAME
+
+    @property
+    def team_services_serving_path(self) -> Path:
+        """Names the team services process that last started serving (``team_services.serving``).
+
+        The launcher removes it before it starts the team services and waits until it names
+        the process it started.
+        """
+
+        return self.runtime_dir / TEAM_SERVICES_SERVING_FILENAME
+
+    @property
+    def default_delivery_ref_path(self) -> Path:
+        """Opaque delivery reference for the configured owner's default notification target.
+
+        Written by the launcher or gateway from the dedicated proactive default-target
+        session key (``default_target_session_key``) and the instance's delivery-reference
+        key (``custom_transport.protocol1.delivery_refs``). Holds only the opaque ``dr_``
+        reference, team id, and owner id — never the raw session key or key material — so
+        agent runtimes can address default-target notices on protocol 1 without seeing
+        chat details.
+        """
+
+        return self.runtime_dir / DEFAULT_DELIVERY_REF_FILENAME
 
     # Team import
     @property
@@ -497,7 +625,7 @@ class InstanceLayout:
     # Team export (/upgrade)
     @property
     def team_export_requests_dir(self) -> Path:
-        """Export requests waiting for the supervisor (``transfer_codec.export_requests``).
+        """Export requests waiting for the supervisor (``team_transfer.export_requests``).
 
         The broker's export page writes one when an owner submits a
         passphrase; the request holds no secret, only which page and owner it
@@ -566,7 +694,8 @@ class InstanceLayout:
     @property
     def mcp_hosting_state_dir(self) -> Path:
         """Running state of hosted MCP servers: removed definitions, access
-        tokens and logs (``mcp_control.hosting``), written by the broker."""
+        tokens, logs and the last start failure of a server set to run
+        (``mcp_control.hosting``), written by the broker."""
 
         return self.runtime_dir / MCP_HOSTING_DIRNAME / MCP_HOSTING_STATE_DIRNAME
 
@@ -618,6 +747,15 @@ class InstanceLayout:
 
         return self.state_dir / OUTPUT_RETENTION_RECORD_FILENAME
 
+    def row_retention_record_path(self, process: str) -> Path:
+        """One process's database row retention run record under ``state/``.
+
+        Each process (``manager``, ``gateway``, ``activity_collector``) writes
+        only its own file atomically so concurrent passes never race on one file.
+        """
+
+        return self.state_dir / row_retention_record_filename(process)
+
     @property
     def execution_artifacts_dir(self) -> Path:
         """Content-addressed execution artifacts; verified by hash on every read."""
@@ -646,6 +784,114 @@ class InstanceLayout:
         return self.state_dir / "uploads"
 
     @property
+    def adapter_host_files_upgrade_path(self) -> Path:
+        """The record that the upgrade step for adapter-host files finished.
+
+        Up to 0.9.13 a file sent through a chat app the adapter host runs
+        stayed in the adapter host's transfer folder; from 0.10 agents open
+        files only in ``uploads_dir``. The step that moves those files
+        (``instance_upgrades.adapter_host_files``) writes this file, with its
+        finish time, its counts, the id of the list its run wrote
+        (``adapter_host_files_without_records_path``), how many listed files
+        records name in another folder (``named_elsewhere``) and, when no
+        listed file was named there, how many other files records of
+        receiving name there (``recorded_elsewhere``), once every file was handled, and the
+        launcher runs the step only while it is missing.
+        Under ``state/``, so no agent tool or sandboxed code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_FILENAME
+
+    @property
+    def adapter_host_files_upgrade_progress_path(self) -> Path:
+        """The record that the upgrade step for adapter-host files started changing records.
+
+        Written before the step's first change, with the transfer folder's
+        device and inode, so a later run tells that folder from an empty mount
+        point or another folder without looking at files the earlier run
+        already moved. Kept after the step finished (it says nothing then)."""
+
+        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_PROGRESS_FILENAME
+
+    @property
+    def adapter_host_files_upgrade_lock_path(self) -> Path:
+        """The lock the upgrade step for adapter-host files holds for its whole run.
+
+        The launcher's first-start run and an operator's ``--files-gone`` run
+        (``docker exec``) can overlap; a run that finds the lock held waits
+        for the other, so two runs never move the same file. Empty; only its
+        ``flock`` matters."""
+
+        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_LOCK_FILENAME
+
+    @property
+    def adapter_host_files_without_records_path(self) -> Path:
+        """The names of the files the upgrade step for adapter-host files left that no record names.
+
+        One name per line, sorted: only names of the gateway's own form
+        (``adapter_upload_`` and 12 lowercase hex digits), never one a person
+        may have chosen. Written by the run that writes the step's marker, just
+        before it, so an administrator can delete exactly those files under the
+        conditions the step's warning gives. A list is valid only beside the
+        marker of the run that wrote it: every later run that does not find the
+        marker removes it, and because that removal can fail, the marker holds
+        the list's id and the warning's delete command deletes nothing unless
+        the marker holds it. Under ``state/``, so no agent tool or sandboxed
+        code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_WITHOUT_RECORDS_FILENAME
+
+    @property
+    def protocol1_ids_check_path(self) -> Path:
+        """The record that every id protocol 1 carries fitted its cap at the first start of 0.10.
+
+        The launchers' id check (``instance_upgrades.protocol1_ids``) writes it, with the
+        time and the version, only when the team id, the agent catalog's types and the
+        stored agent ids all fit, and runs only while it is missing. Under ``state/``, so
+        no agent tool or sandboxed code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / PROTOCOL1_IDS_CHECK_FILENAME
+
+    @property
+    def authority_tokens_upgrade_path(self) -> Path:
+        """The record that the one-time conversion of stored signed task contexts and
+        schedule permits to protocol 1 authority tokens finished at the first start of 0.10.
+
+        Written by ``instance_upgrades.authority_tokens`` once every store has been
+        scanned and converted (or immediately on a fresh 0.10 install with no legacy rows).
+        While this file exists, startup refuses the removed task-context signing-key
+        environment variables (``runtime_settings.security.REMOVED_SIGNING_KEY_ENV_VARS``).
+        Under ``state/``, so no agent tool or sandboxed code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_UPGRADE_FILENAME
+
+    @property
+    def authority_tokens_pending_report_path(self) -> Path:
+        """Durable list of unverifiable or expired 0.9 records cleared during conversion,
+        written atomically before committing any database transaction so a crash or notice
+        store failure cannot lose the administrator report (removed once the Access Inbox
+        notice is stored)."""
+
+        return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_PENDING_REPORT_FILENAME
+
+    @property
+    def gateway_work_upgrade_path(self) -> Path:
+        """The record that the one-time step 6a gateway-work upgrade finished at the first start.
+
+        Written by ``instance_upgrades.gateway_work`` once agent-side chat fields, legacy local
+        attachment rows, expected-host edges, and old queued gateway<->agent messages in
+        ``<prefix>_WORK`` have been handled (or immediately on a fresh install). Under ``state/``,
+        so no agent tool or sandboxed code can reach it."""
+
+        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_UPGRADE_FILENAME
+
+    @property
+    def gateway_work_pending_report_path(self) -> Path:
+        """Durable list of step 6a upgrade items requiring an administrator Access Inbox notice,
+        written atomically before committing so a crash or notice-store error never loses the report."""
+
+        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_PENDING_REPORT_FILENAME
+
+    @property
     def storage_levels_path(self) -> Path:
         """When each disk or message store entered a storage warning level on the Status page.
 
@@ -653,6 +899,15 @@ class InstanceLayout:
         restart neither repeats an administrators' notice nor forgets one."""
 
         return self.state_dir / "storage_levels.json"
+
+    @property
+    def status_problems_path(self) -> Path:
+        """The problems the Status page's previous check found, by finding id.
+
+        Written by the gateway (assistant_gateway.status_page), so administrators get a notice
+        only for a problem the previous check did not find, after a restart too."""
+
+        return self.state_dir / "status_problems.json"
 
     @property
     def attachment_copies_dir(self) -> Path:
@@ -691,6 +946,17 @@ class InstanceLayout:
         """Per-environment use/cleanup locks, outside agent-writable folders."""
 
         return self.runtime_dir / "python-env-locks"
+
+    @property
+    def ssh_ephemeral_dir(self) -> Path:
+        """Broker-private ephemeral SSH session artifacts (known_hosts, sockets, askpass).
+
+        Lives under ``runtime/``, outside ``workspaces/`` and ``/dev``, so Linux
+        Landlock (``custom_tools.code_sandbox``) never grants sandboxed agent
+        code access to list it, read files, or discover private ssh-agent sockets.
+        """
+
+        return self.runtime_dir / "ssh-ephemeral"
 
     # People
     def person_scratch_dir(self, canonical_user_id: str | None) -> Path:

@@ -1,7 +1,7 @@
 """Requests and replies of the broker's team transfer routes (operator caller only).
 
 The operator's command sends the transfer's encryption subkey (derived from
-the passphrase, ``transfer_codec.crypto``), never the passphrase itself. The
+the passphrase, ``team_transfer.crypto``), never the passphrase itself. The
 broker encrypts the records as a ``SectionDocumentV1`` of the
 ``broker_credentials`` section, so the transfer file stays uniform, and
 decrypts them again on import. Replies carry ciphertext, counts and record
@@ -17,19 +17,24 @@ from typing import Any
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field
 
-from secure_tool_broker.credential_transfer import CredentialOutcomeV1, credential_index, export_credentials, import_credentials
+from secure_tool_broker.credential_transfer import (
+    CredentialOutcomeV1,
+    credential_index,
+    export_credentials,
+    import_credentials,
+    renamed_credential_owners,
+    upgrade_v2_to_v3,
+)
 from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
-from transfer_codec.container import MAX_MEMBER_BYTES
-from transfer_codec.crypto import canonical_json, decrypt_with_key, encrypt_with_key
-from transfer_codec.format import SectionDocumentV1
-from transfer_codec.versioning import RecordUpgrade, upgrade_section_records
+from team_transfer.sections import SECTION_UPGRADES
 
 BROKER_CREDENTIALS_SECTION = "broker_credentials"
 # When this changes, register the conversion from the previous release's
-# version in BROKER_CREDENTIALS_UPGRADES below: the broker owns its own
-# credential schema upgrades and never imports team_transfer.
-BROKER_CREDENTIALS_SCHEMA_VERSION = 2
-BROKER_CREDENTIALS_UPGRADES: dict[tuple[int, int], RecordUpgrade] = {}
+# version (team_transfer.sections.SECTION_UPGRADES) in this module too: the
+# broker reads the records here (decrypt_records) and does not import
+# team_transfer.broker_credentials.
+BROKER_CREDENTIALS_SCHEMA_VERSION = 3
+SECTION_UPGRADES[(BROKER_CREDENTIALS_SECTION, 2, BROKER_CREDENTIALS_SCHEMA_VERSION)] = upgrade_v2_to_v3
 
 
 class _Model(BaseModel):
@@ -51,6 +56,9 @@ class CredentialExportResultV1(_Model):
 
 class CredentialImportRequestV1(_Model):
     team_id: str = Field(min_length=1, max_length=120)
+    # The export's team id when the import gave the team a new one (``team_transfer.team_ids``):
+    # the export's team-owned records are then stored under ``team_id``. None: the export's is ``team_id``.
+    source_team_id: str | None = Field(default=None, min_length=1, max_length=240)
     encryption_key_b64: str = Field(min_length=1, max_length=200, repr=False)
     ciphertext_b64: str = Field(repr=False)
     selected_keys: tuple[str, ...] | None = None
@@ -67,41 +75,47 @@ def _key(encoded: str) -> bytes:
 
 
 def encrypt_records(request: CredentialExportRequestV1, records: list[dict[str, Any]]) -> CredentialExportResultV1:
+    from team_transfer.crypto import canonical_json, encrypt_with_key
+    from team_transfer.format import SectionDocumentV1
+
     document = SectionDocumentV1(
         section=BROKER_CREDENTIALS_SECTION, schema_version=BROKER_CREDENTIALS_SCHEMA_VERSION, records=records
     )
     ciphertext = encrypt_with_key(canonical_json(document.model_dump(mode="json")), _key(request.encryption_key_b64))
+    from team_transfer.container import MAX_MEMBER_BYTES
+
     if len(ciphertext) > MAX_MEMBER_BYTES:
         raise ValueError("credential transfer exceeds the archive member limit")
     return CredentialExportResultV1(ciphertext_b64=base64.b64encode(ciphertext).decode("ascii"),
                                     record_count=len(records), index=credential_index(records))
 
 
-def upgrade_credential_records(
-    document: SectionDocumentV1, *, exported_by: str | None = None
-) -> list[dict[str, Any]]:
-    """Convert stored ``broker_credentials`` records to this broker's schema version."""
+def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
+    """The request's records at this version, the export's team owner filed under ``request.team_id``.
 
+    The same two steps as ``team_transfer.sections.read_section_records``: the version step, then
+    the team id the import gave the team (``renamed_credential_owners``).
+    """
+
+    from team_transfer.crypto import decrypt_with_key
+    from team_transfer.format import SectionDocumentV1
+    from team_transfer.sections import upgrade_records
+    from team_transfer.team_ids import TeamIds
+
+    plaintext = decrypt_with_key(base64.b64decode(request.ciphertext_b64, validate=True), _key(request.encryption_key_b64))
+    document = SectionDocumentV1.model_validate_json(plaintext)
     if document.section != BROKER_CREDENTIALS_SECTION:
         raise ValueError(
             f"This broker reads {BROKER_CREDENTIALS_SECTION} version {BROKER_CREDENTIALS_SCHEMA_VERSION}, "
             f"not {document.section} version {document.schema_version}."
         )
-    return upgrade_section_records(
-        document,
-        BROKER_CREDENTIALS_SCHEMA_VERSION,
-        BROKER_CREDENTIALS_UPGRADES,
-        exported_by=exported_by,
-    )
-
-
-def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
-    plaintext = decrypt_with_key(base64.b64decode(request.ciphertext_b64, validate=True), _key(request.encryption_key_b64))
-    document = SectionDocumentV1.model_validate_json(plaintext)
-    return upgrade_credential_records(document)
+    team_ids = TeamIds(request.source_team_id or request.team_id, request.team_id)
+    return renamed_credential_owners(upgrade_records(document, BROKER_CREDENTIALS_SCHEMA_VERSION), team_ids)
 
 
 async def _payload(request: web.Request) -> Any:
+    from team_transfer.container import MAX_MEMBER_BYTES
+
     try:
         # Only these operator routes accept a transfer-sized request. Ordinary
         # broker calls keep aiohttp's normal limit. Base64 adds one third.
@@ -110,7 +124,7 @@ async def _payload(request: web.Request) -> Any:
         raise web.HTTPBadRequest(text="The request body is not JSON.") from exc
 
 
-def add_transfer_routes(app: web.Application, *, team_id: str) -> None:
+def add_transfer_routes(app: web.Application, *, team_id: str, access_gate: Any = None) -> None:
     """The two operator-only routes; the broker's caller check admits only the operator to them.
 
     Kept outside ``SecureToolBrokerService`` so the transfer adds no weight to
@@ -148,7 +162,13 @@ def add_transfer_routes(app: web.Application, *, team_id: str) -> None:
                                            reason="review only; nothing stored")
                         for entry in credential_index(records)]
         else:
-            outcomes = await asyncio.to_thread(import_credentials, records, team_id=payload.team_id)
+            outcomes = await asyncio.to_thread(
+                import_credentials,
+                records,
+                team_id=payload.team_id,
+                source_team_id=payload.source_team_id,
+                access_gate=access_gate,
+            )
         return web.json_response(CredentialImportResultV1(outcomes=tuple(outcomes)).model_dump(mode="json"))
 
     app.router.add_post(CREDENTIAL_TRANSFER_EXPORT_ROUTE, export_handler)
@@ -157,14 +177,12 @@ def add_transfer_routes(app: web.Application, *, team_id: str) -> None:
 
 __all__ = [
     "BROKER_CREDENTIALS_SCHEMA_VERSION",
+    "add_transfer_routes",
     "BROKER_CREDENTIALS_SECTION",
-    "BROKER_CREDENTIALS_UPGRADES",
     "CredentialExportRequestV1",
     "CredentialExportResultV1",
     "CredentialImportRequestV1",
     "CredentialImportResultV1",
-    "add_transfer_routes",
     "decrypt_records",
     "encrypt_records",
-    "upgrade_credential_records",
 ]
