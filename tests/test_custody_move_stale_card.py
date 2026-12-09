@@ -266,6 +266,30 @@ def test_rebind_requests_moves_unapplied_skips_withdrawn_applied_and_wrong_task(
             team_id=TEAM,
             work_id="ctx-1",
         )
+        r_withdrawn = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="withdraw",
+            task_id="task-same",
+            tool_use_id="tu-withdrawn-1",
+        ).request
+        assert r_withdrawn is not None
+        requests.withdraw(r_withdrawn.request_id, why="The task ended (cancelled) first.")
+        r_denied = requests.submit(
+            requester=principal,
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="deny",
+            task_id="task-same",
+            tool_use_id="tu-denied-1",
+        ).request
+        assert r_denied is not None
+        requests.decide(r_denied.request_id, PERSON, AccessReviewChoice.DENY)
         r_wait = requests.submit(
             requester=principal,
             person=PERSON,
@@ -279,7 +303,7 @@ def test_rebind_requests_moves_unapplied_skips_withdrawn_applied_and_wrong_task(
         r_granted = requests.submit(
             requester=principal,
             person=PERSON,
-            target=TARGET,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
             level=AccessLevel.WRITE,
             lifetime=GrantLifetime.TASK,
             reason="grant",
@@ -289,32 +313,12 @@ def test_rebind_requests_moves_unapplied_skips_withdrawn_applied_and_wrong_task(
         r_applied = requests.submit(
             requester=principal,
             person=PERSON,
-            target=TARGET,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
             level=AccessLevel.WRITE,
             lifetime=GrantLifetime.TASK,
             reason="applied",
             task_id="task-same",
             tool_use_id="tu-applied-1",
-        ).request
-        r_denied = requests.submit(
-            requester=principal,
-            person=PERSON,
-            target=TARGET,
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.TASK,
-            reason="deny",
-            task_id="task-same",
-            tool_use_id="tu-denied-1",
-        ).request
-        r_withdrawn = requests.submit(
-            requester=principal,
-            person=PERSON,
-            target=TARGET,
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.TASK,
-            reason="withdraw",
-            task_id="task-same",
-            tool_use_id="tu-withdrawn-1",
         ).request
         r_other_task = requests.submit(
             requester=principal,
@@ -330,8 +334,6 @@ def test_rebind_requests_moves_unapplied_skips_withdrawn_applied_and_wrong_task(
         requests.decide(r_granted.request_id, PERSON, AccessReviewChoice.APPROVE)
         requests.decide(r_applied.request_id, PERSON, AccessReviewChoice.APPROVE)
         repo.claim_change(r_applied.request_id, at=NOW)
-        requests.decide(r_denied.request_id, PERSON, AccessReviewChoice.DENY)
-        requests.withdraw(r_withdrawn.request_id, why="The task ended (cancelled) first.")
 
         with caplog.at_level(logging.WARNING):
             moved = repo.rebind_requests(
@@ -2624,6 +2626,19 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
         r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
         assert r1_id is not None
 
+        # Give R1 a TASK lifetime so lead-2's UNTIL_REVOKED set_up_tools creates a distinct replacement R2
+        # (rather than crash-window reusing R1) and exercises F4's late task_moved step-completion retry.
+        store1 = access_runtime.runtime_access(lead1).service.store
+        r1_row = store1.get_request(r1_id)
+        assert r1_row is not None
+        r1_task = r1_row.model_copy(update={"lifetime": GrantLifetime.TASK})
+        with store1._connect() as conn:
+            conn.execute(
+                "UPDATE access_requests SET payload_json=? WHERE request_id=?",
+                (r1_task.model_dump_json(), r1_id),
+            )
+            conn.commit()
+
         # Before lead-1 processes custody.moved, lead-2 runs set_up_tools (R2) and person approves R2 first!
         broker_states(monkeypatch, {github: signed_in})
         lead2 = _make_lead(tmp_path, agent_id="lead-2-f4", task_id=task_id)
@@ -2636,7 +2651,7 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
             if r.run_id != run1.run_id
         )
         r2_id = next(p.request_id for p in run2.pieces if p.kind == PIECE_ACCESS)
-        assert r2_id is not None
+        assert r2_id is not None and r2_id != r1_id
 
         await decide(lead2, r2_id, AccessReviewChoice.APPROVE, person=OWNER)
         wf_svc = workflow_service_for(lead2)

@@ -64,6 +64,7 @@ from access_control.proposals import (
     ACCESS_PROPOSAL_KIND,
     ProposalCompiler,
     ProposalRefused,
+    find_waiting_proposal_request,
     load_changeable_tool_file,
     proposal_summary,
     with_mcp_defaults,
@@ -780,6 +781,17 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
             agent=principal, person=person, folder_id=folder_id, task_id=principal.work_id
         ),
     ).compile(proposal, person=person, task_id=principal.work_id)
+    existing = find_waiting_proposal_request(
+        requests,
+        requester=principal,
+        person=person,
+        proposal=compiled.proposal,
+        task_id=task_id,
+        compiled_items=compiled.rows,
+    )
+    if existing is not None:
+        requests.notify_stored(existing)
+        return existing
     change_id = new_id("proposal")
     service.store.save_plan(
         service.team_id,

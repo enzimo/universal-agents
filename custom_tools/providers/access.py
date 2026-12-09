@@ -505,18 +505,22 @@ def _request_access_over_wire(
         ),
         timeout=ACCESS_REQUEST_WIRE_WAIT_SECONDS + 10.0,
     )
+    effective_request_id = request_id
     if isinstance(wire_status, Mapping):
+        resolved_id = str(wire_status.get("request_id") or "").strip()
+        if resolved_id:
+            effective_request_id = resolved_id
         state = str(wire_status.get("state") or "").strip()
         if state != "waiting":
             return _format_wire_access_status(
-                request_id=request_id,
+                request_id=effective_request_id,
                 wire_status=wire_status,
                 requests=requests,
             )
     return _interrupt_for_wire_access(
         tool_context=tool_context,
         requests=requests,
-        request_id=request_id,
+        request_id=effective_request_id,
         level=level,
         target=target,
     )

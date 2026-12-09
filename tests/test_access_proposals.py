@@ -774,3 +774,112 @@ def test_get_proposal_status_skips_other_owners_rows_for_shared_change_id(world)
         ),
     )
     assert json.loads(get_proposal_status(shared_change_id))["status"] == "unknown"
+
+
+def test_proposal_crash_window_reuses_waiting_card_with_reworded_prose_and_notifies_watcher(
+    world, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #258 CP3a: crash retry reuses WAITING proposal with reworded prose, notifies watcher, and splits on structured changes."""
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+
+    # 1. Submit initial proposal (raises InterruptException with WAITING card).
+    ctx1 = Context("tooluse-prop-crash-1")
+    with pytest.raises(InterruptException):
+        propose(ctx1)
+    req1_id = ctx1.raised[0]["access_request_id"]
+    req1 = service.store.get_request(req1_id)
+    assert req1 is not None and req1.status is AccessRequestStatus.WAITING
+
+    # 2. Simulate crash + restart under a new agent id and reworded title/reason/tool prose.
+    lead.id = "agent-TeamArchitect-restarted"
+    notified: list[str] = []
+
+    class _Watcher:
+        def check(self, _req) -> None:
+            return None
+
+        def stored(self, req) -> None:
+            notified.append(req.request_id)
+
+        def clear_superseded(self, _key) -> None:
+            return None
+
+    real_runtime_requests = access_runtime.runtime_requests
+
+    def _requests_with_watcher(ag):
+        reqs = real_runtime_requests(ag)
+        reqs.watcher = _Watcher()
+        return reqs
+
+    monkeypatch.setattr(access_runtime, "runtime_requests", _requests_with_watcher)
+    reworded_portainer = {
+        **PORTAINER,
+        "display_name": "Portainer Stack Manager",
+        "description": "Different description text after restart.",
+    }
+    ctx2 = Context("tooluse-prop-crash-2")
+    with pytest.raises(InterruptException):
+        asyncio.run(
+            propose_access_change(
+                title="Reworded title after crash",
+                reason="Reworded explanation after crash.",
+                tool_context=ctx2,
+                tools=[reworded_portainer],
+                grants=[
+                    {
+                        "agent_type": "TeamArchitect",
+                        "target": {"kind": "tool", "id": "http:portainer"},
+                        "level": "write",
+                        "delegation_depth": 1,
+                        "reason": "Reworded grant reason",
+                    },
+                ],
+                account_links=[
+                    {"tool_id": "http:portainer", "owner": "team", "purpose": "Reworded link purpose"}
+                ],
+            )
+        )
+    assert ctx2.raised[0]["access_request_id"] == req1_id
+    assert notified == [req1_id]
+    rebound = service.store.get_request(req1_id)
+    assert rebound is not None and rebound.requester_agent_id == "agent-TeamArchitect-restarted"
+    assert len(service.store.list_requests(TEAM)) == 1
+
+    # 3. Changing a structured field (route name is an operation identifier for route:<name> blocks) opens a NEW card.
+    renamed_route_portainer = {
+        **PORTAINER,
+        "routes": [{"name": "stacks.reboot", "method": "POST", "path": "/api/stacks/{id}/restart", "level": "write"}],
+    }
+    ctx3 = Context("tooluse-prop-crash-3")
+    with pytest.raises(InterruptException):
+        asyncio.run(
+            propose_access_change(
+                title="Restart the Control Center stack from Portainer",
+                reason="BOA must restart the Control Center stack when its health check fails.",
+                tool_context=ctx3,
+                tools=[renamed_route_portainer],
+                grants=[
+                    {
+                        "agent_type": "TeamArchitect",
+                        "target": {"kind": "tool", "id": "http:portainer"},
+                        "level": "write",
+                        "delegation_depth": 1,
+                        "reason": "BOA restarts stacks",
+                    },
+                ],
+                account_links=[{"tool_id": "http:portainer", "owner": "team", "purpose": "Restart the stack"}],
+            )
+        )
+    req3_id = ctx3.raised[0]["access_request_id"]
+    assert req3_id != req1_id
+    assert len(service.store.list_requests(TEAM)) == 2
+
+    # 4. A decided (DENIED) proposal is never reused.
+    requests().decide(req1_id, OWNER, AccessReviewChoice.DENY)
+    ctx4 = Context("tooluse-prop-crash-4")
+    with pytest.raises(InterruptException):
+        propose(ctx4)
+    req4_id = ctx4.raised[0]["access_request_id"]
+    assert req4_id not in {req1_id, req3_id}

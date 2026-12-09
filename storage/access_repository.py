@@ -2489,26 +2489,62 @@ class AccessRepository:
             )
         return moved
 
-    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+    def _requests_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        status: AccessRequestStatus,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
-                (team_id, task_id, AccessRequestStatus.WAITING.value),
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p} "
+                "ORDER BY created_at, request_id",
+                (team_id, task_id, status.value),
             ).fetchall()
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
-        return [request for request in requests if request.requester_agent_id == agent_id]
+        return [
+            request
+            for request in requests
+            if (agent_id is None or request.requester_agent_id == agent_id)
+            and (agent_type is None or request.requester_agent_type == agent_type)
+        ]
 
-    def waiting_for_task_id(self, team_id: str, task_id: str) -> list[AccessRequestV1]:
-        """All waiting requests for one task across any requester agent."""
+    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WAITING, agent_id=agent_id
+        )
 
-        p = self.dialect.bind
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
-                (team_id, task_id, AccessRequestStatus.WAITING.value),
-            ).fetchall()
-        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
+    def waiting_for_task_id(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
+        """Waiting requests for one task, oldest first, optionally filtered by agent id or agent type."""
+
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WAITING, agent_id=agent_id, agent_type=agent_type
+        )
+
+    def withdrawn_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
+        """Withdrawn requests for one task, oldest first, optionally filtered by agent id or agent type."""
+
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WITHDRAWN, agent_id=agent_id, agent_type=agent_type
+        )
 
     def change_requests_for_task(
         self, *, team_id: str, agent_id: str, task_id: str, change_id: str

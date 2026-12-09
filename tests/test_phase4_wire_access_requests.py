@@ -2669,3 +2669,116 @@ def test_f11_action_digest_one_time_omits_approve_read_and_drops_digest_on_downg
     finally:
         cedar.close()
 
+
+@pytest.mark.asyncio
+async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_with_reused_id(
+    tmp_path: Path,
+) -> None:
+    """PR #258 CP3a on Protocol 1: reused WAITING card's request_id wakes unique task waiter and binds blocker to reused id."""
+
+    import asyncio
+    from types import SimpleNamespace
+    from strands.interrupt import InterruptException
+
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
+    from custom_tools.providers.access import _request_access_over_wire
+
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    result_box: list[dict[str, Any]] = []
+    bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
+    bridge._pending_access_request_events = {"req_retry_new": (loop, ev, result_box)}
+    bridge._pending_access_request_tasks = {"req_retry_new": "task_wire_reuse"}
+
+    # Unrelated terminal decisions for an earlier card on the SAME task must NEVER hijack an in-flight waiter.
+    for terminal_state in ("granted", "denied", "withdrawn"):
+        unrelated = DecodedAccessDecision(
+            request_id="req_earlier_card",
+            task_id="task_wire_reuse",
+            state=terminal_state,
+            level="write" if terminal_state == "granted" else None,
+            lifetime="task" if terminal_state == "granted" else None,
+            expires_at=None,
+            note=None,
+            withdrawn_by="lead" if terminal_state == "withdrawn" else None,
+            refused_code=None,
+            refused_message=None,
+            decider=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            expires_at_frame=datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc),
+        )
+        assert bridge._match_pending_access_request(unrelated) is None
+
+    decoded = DecodedAccessDecision(
+        request_id="req_original_waiting",
+        task_id="task_wire_reuse",
+        state="waiting",
+        level=None,
+        lifetime=None,
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider="person",
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc),
+    )
+    matched = bridge._match_pending_access_request(decoded)
+    assert matched == "req_retry_new"
+    assert bridge._notify_pending_access_request(
+        matched, {"state": "waiting", "decider": "person", "request_id": decoded.request_id}
+    )
+    assert ev.is_set()
+    assert result_box == [{"state": "waiting", "decider": "person", "request_id": "req_original_waiting"}]
+    assert "req_retry_new" not in bridge._pending_access_request_events
+    assert "req_retry_new" not in bridge._pending_access_request_tasks
+
+    # And _request_access_over_wire binds its interrupt blocker to the reused request_id returned by wire_sender.
+    raised_reasons: list[dict[str, Any]] = []
+
+    class _InterruptContext:
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> None:
+            raised_reasons.append(reason)
+            raise InterruptException(reason)
+
+    async def _fake_wire_sender(**_kwargs: Any) -> dict[str, Any]:
+        return {"state": "waiting", "decider": "person", "request_id": "req_original_waiting"}
+
+    fake_requests = SimpleNamespace(
+        service=SimpleNamespace(store=SimpleNamespace(get_request=lambda _rid: None)),
+        target_name=lambda target: target.id,
+    )
+    fake_agent = SimpleNamespace(
+        id="worker-2",
+        _runtime_loop=loop,
+        _should_exit=asyncio.Event(),
+        _owned_tasks=set(),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None)),
+    )
+    with pytest.raises(InterruptException):
+        await asyncio.to_thread(
+            _request_access_over_wire,
+            agent=fake_agent,
+            requests=fake_requests,  # type: ignore[arg-type]
+            wire_sender=_fake_wire_sender,
+            tool_context=_InterruptContext(),  # type: ignore[arg-type]
+            task_id="task_wire_reuse",
+            tool_use_id="tu_new_retry",
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            hours=None,
+            reason="retry after crash",
+            hand_on=False,
+            action_digest=None,
+        )
+    assert len(raised_reasons) == 1
+    assert raised_reasons[0]["access_request_id"] == "req_original_waiting"
+

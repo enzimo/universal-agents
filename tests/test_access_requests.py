@@ -925,3 +925,376 @@ def test_consume_and_claim_change_is_atomic_on_sqlite(requests: AccessRequests) 
     assert newly2 == ()
     assert kept2 == ("g_sqlite_held",)
     assert store.get("g_sqlite_held").uses_remaining == 1
+
+
+def test_crash_window_reuse_rebinds_and_respects_boundaries(requests: AccessRequests) -> None:
+    """PR #258 CP3a: crash-window retry reuses and rebinds WAITING cards while respecting all security boundaries."""
+
+    from datetime import datetime, timedelta, timezone
+
+    now = [datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)]
+    requests.service.clock = lambda: now[0]
+
+    # 1. Reuses WAITING card across process id restart (same task_id, agent_type, person, target, level, lifetime).
+    first = requests.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="first attempt",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert first.waiting and first.request is not None and not first.reused
+    restarted_worker = replace(WORKER, agent_id="agent-web-restarted")
+    reused = requests.submit(
+        requester=restarted_worker,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="reworded after crash",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert reused.reused and reused.request is not None
+    assert reused.request.request_id == first.request.request_id
+    assert reused.request.requester_agent_id == "agent-web-restarted"
+
+    # 2. Different UNTIL hours opens a new card; expired UNTIL card is never reused.
+    different_hours = requests.submit(
+        requester=restarted_worker,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="different duration",
+        lifetime=GrantLifetime.UNTIL,
+        hours=8,
+        task_id="task-reuse-1",
+    )
+    assert not different_hours.reused and different_hours.request is not None
+    assert different_hours.request.request_id != first.request.request_id
+
+    now[0] = now[0] + timedelta(hours=5)
+    after_expiry = requests.submit(
+        requester=restarted_worker,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="after 4h expired",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert not after_expiry.reused and after_expiry.request is not None
+    assert after_expiry.request.request_id != first.request.request_id
+
+    # 3. Different person, agent_type, lifetime, hand_on, system work, and one-time action_digest never cross.
+    other_person = requests.submit(
+        requester=restarted_worker,
+        person=MEMBER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="other person",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert not other_person.reused and other_person.request is not None
+    assert other_person.request.request_id != after_expiry.request.request_id
+
+    other_type = requests.submit(
+        requester=replace(restarted_worker, agent_type="CodeWritingAgent"),
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="other agent type",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert not other_type.reused
+
+    system_ask = requests.submit(
+        requester=restarted_worker,
+        person=None,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="system work",
+        lifetime=GrantLifetime.UNTIL,
+        hours=4,
+        task_id="task-reuse-1",
+    )
+    assert not system_ask.reused
+
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    ot_a = requests.submit(
+        requester=restarted_worker,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound action A",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-reuse-1",
+        action_digest=digest_a,
+    )
+    assert not ot_a.reused and ot_a.request is not None
+    ot_a_retry = requests.submit(
+        requester=replace(restarted_worker, agent_id="agent-web-3"),
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound action A retry",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-reuse-1",
+        action_digest=digest_a,
+    )
+    assert ot_a_retry.reused and ot_a_retry.request is not None
+    assert ot_a_retry.request.request_id == ot_a.request.request_id
+    ot_b = requests.submit(
+        requester=replace(restarted_worker, agent_id="agent-web-3"),
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound action B",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-reuse-1",
+        action_digest=digest_b,
+    )
+    assert not ot_b.reused and ot_b.request is not None
+    assert ot_b.request.request_id != ot_a.request.request_id
+
+
+@pytest.mark.parametrize("choice", [AccessReviewChoice.APPROVE, AccessReviewChoice.DENY])
+def test_decision_during_rebind_returns_decided_request_without_second_card(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch, choice: AccessReviewChoice
+) -> None:
+    """PR #258 CP3a: APPROVE or DENY landing during rebind returns the decided request without opening a 2nd card."""
+
+    first = requests.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="first",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-race-rebind",
+    )
+    assert first.waiting and first.request is not None
+    real_rebind = requests.service.store.rebind_requests
+    decided_once = [False]
+
+    def _race_rebind(team_id, request_ids, *, agent_type, to_agent_id, task_id):
+        if not decided_once[0]:
+            decided_once[0] = True
+            requests.decide(first.request.request_id, OWNER, choice)
+        return real_rebind(team_id, request_ids, agent_type=agent_type, to_agent_id=to_agent_id, task_id=task_id)
+
+    monkeypatch.setattr(requests.service.store, "rebind_requests", _race_rebind)
+    retry = requests.submit(
+        requester=replace(WORKER, agent_id="agent-web-new"),
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="retry after crash",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-race-rebind",
+    )
+    assert retry.reused and retry.request is not None
+    assert retry.request.request_id == first.request.request_id
+    if choice is AccessReviewChoice.APPROVE:
+        assert retry.already_held and retry.request.status is AccessRequestStatus.GRANTED
+    else:
+        assert not retry.already_held and retry.request.status is AccessRequestStatus.DENIED
+    assert len(requests.service.store.list_requests(TEAM)) == 1
+
+
+def test_superseding_stale_person_lacks_flips_both_directions_and_honors_concurrent_denial(
+    requests: AccessRequests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #258 CP3a: person_lacks flips in either direction withdraw the stale card; concurrent DENY is honored."""
+
+    from datetime import datetime, timezone
+    from access_control.requests import (
+        SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON,
+        SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON,
+        is_superseded_withdrawal,
+    )
+
+    now = datetime(2026, 12, 5, 13, 0, tzinfo=timezone.utc)
+    requests.service.clock = lambda: now
+
+    # 1. False -> True: person holds X_POSTS initially (person_lacks=False), then loses it -> retry withdraws R1 and opens admin card R2.
+    g_member = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="g_member_x",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            reason="member x access",
+            created_at_utc=now,
+        ),
+    )
+    r1 = requests.submit(
+        requester=WORKER,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="need x write",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-flip-1",
+    )
+    assert r1.waiting and r1.request is not None and r1.request.person_lacks_access is False
+    requests.service.store.revoke(
+        g_member.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=now
+    )
+    r2 = requests.submit(
+        requester=replace(WORKER, agent_id="agent-web-2"),
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="retry after member lost access",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-flip-1",
+    )
+    assert r2.waiting and r2.request is not None and not r2.reused
+    assert r2.request.request_id != r1.request.request_id
+    assert r2.request.person_lacks_access is True
+    r1_after = requests.service.store.get_request(r1.request.request_id)
+    assert is_superseded_withdrawal(r1_after)
+    assert r1_after is not None and r1_after.decision_note == SUPERSEDED_PERSON_LACKS_TO_ADMIN_REASON
+
+    # 2. True -> False: member regains X_POSTS -> retry withdraws admin card R2 and opens person card R3 (or hands down).
+    g_member_2 = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="g_member_x_2",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=X_POSTS,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            reason="member x restored",
+            created_at_utc=now,
+        ),
+    )
+    r3 = requests.submit(
+        requester=replace(WORKER, agent_id="agent-web-3"),
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="retry after member regained access",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-flip-1",
+    )
+    assert r3.waiting and r3.request is not None and not r3.reused
+    assert r3.request.person_lacks_access is False
+    r2_after = requests.service.store.get_request(r2.request.request_id)
+    assert is_superseded_withdrawal(r2_after)
+    assert r2_after is not None and r2_after.decision_note == SUPERSEDED_PERSON_LACKS_TO_PERSON_REASON
+
+    # 3. Concurrent DENY before superseding withdrawal commits is honored without opening a replacement card.
+    requests.service.store.revoke(
+        g_member_2.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=now
+    )
+    real_withdraw = requests.withdraw
+    denied_first = [False]
+
+    def _race_withdraw(req_id: str, *, why: str):
+        if not denied_first[0] and req_id == r3.request.request_id:
+            denied_first[0] = True
+            requests.decide(req_id, OWNER, AccessReviewChoice.DENY)
+        return real_withdraw(req_id, why=why)
+
+    monkeypatch.setattr(requests, "withdraw", _race_withdraw)
+    r4 = requests.submit(
+        requester=replace(WORKER, agent_id="agent-web-4"),
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.WRITE,
+        reason="retry raced with deny",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-flip-1",
+    )
+    assert r4.reused and r4.request is not None
+    assert r4.request.request_id == r3.request.request_id
+    assert r4.request.status is AccessRequestStatus.DENIED
+    assert len(requests.service.store.waiting_for_task_id(TEAM, "task-flip-1")) == 0
+
+
+def test_already_held_retry_withdraws_stale_waiting_card_and_swallows_watcher_error(
+    requests: AccessRequests, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PR #258 CP3a: early already_held retry withdraws stale WAITING card and logs clear_superseded failures."""
+
+    import logging
+    from datetime import datetime, timezone
+    from access_control.requests import SUPERSEDED_ALREADY_HELD_REASON, SupersededAccessKey, is_superseded_withdrawal
+
+    now = datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc)
+    requests.service.clock = lambda: now
+    seen_keys: list[SupersededAccessKey] = []
+
+    class _ExplodingWatcher:
+        def check(self, request: AccessRequestV1) -> None:
+            return None
+
+        def stored(self, request: AccessRequestV1) -> None:
+            return None
+
+        def clear_superseded(self, key: SupersededAccessKey) -> None:
+            seen_keys.append(key)
+            raise RuntimeError("workflow repo unavailable")
+
+    requests.watcher = _ExplodingWatcher()
+    r1 = requests.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=SCHEDULES,
+        level=AccessLevel.WRITE,
+        reason="waiting card",
+        lifetime=GrantLifetime.TASK,
+        task_id="task-held-withdraw",
+    )
+    assert r1.waiting and r1.request is not None
+
+    # Grant access out-of-band so retry hits already_held while r1 is still WAITING.
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="g_oob_sched",
+            team_id=TEAM,
+            subject=WORKER.type_subject(),
+            target=SCHEDULES,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=WORKER.work_id,
+            for_person_id=OWNER.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            reason="out of band grant",
+            created_at_utc=now,
+        ),
+    )
+    with caplog.at_level(logging.ERROR):
+        outcome = requests.submit(
+            requester=replace(WORKER, agent_id="agent-web-restarted"),
+            person=OWNER,
+            target=SCHEDULES,
+            level=AccessLevel.WRITE,
+            reason="retry when already held",
+            lifetime=GrantLifetime.TASK,
+            task_id="task-held-withdraw",
+        )
+    assert outcome.already_held and outcome.request is None
+    r1_after = requests.service.store.get_request(r1.request.request_id)
+    assert is_superseded_withdrawal(r1_after)
+    assert r1_after is not None and r1_after.decision_note == SUPERSEDED_ALREADY_HELD_REASON
+    assert len(seen_keys) == 1 and seen_keys[0].matches_withdrawn(r1_after)
+    assert "event=access_request_watch_clear_superseded_failed" in caplog.text

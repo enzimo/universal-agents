@@ -1923,6 +1923,7 @@ class AgentProtocol1WorkBridge:
             str,
             tuple[asyncio.AbstractEventLoop, asyncio.Event, list[dict[str, Any]]],
         ] = {}
+        self._pending_access_request_tasks: dict[str, str] = {}
         self._custody_row_lookup = custody_row_lookup
         self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
@@ -2656,7 +2657,8 @@ class AgentProtocol1WorkBridge:
             # the paused-turn resume handler. Because _notify_pending_access_request pops the waiter
             # atomically on the first verdict (waiting/handed_down), any fast subsequent terminal
             # access.decision (granted/denied/withdrawn) falls directly through to self._on_access_decision.
-            if decoded_decision.request_id in self._pending_access_request_events:
+            matched_request_id = self._match_pending_access_request(decoded_decision)
+            if matched_request_id is not None:
                 expected_agent_id = taken_over_from_agent_id or self.agent_id
                 verify_access_decision_sender_and_audience(
                     decoded_decision,
@@ -2665,7 +2667,10 @@ class AgentProtocol1WorkBridge:
                     team_id=self.team_id,
                     logger=self._logger,
                 )
-                if self._notify_pending_access_request(decoded_decision.request_id, status_payload):
+                wake_payload = dict(status_payload)
+                if decoded_decision.request_id != matched_request_id:
+                    wake_payload["request_id"] = decoded_decision.request_id
+                if self._notify_pending_access_request(matched_request_id, wake_payload):
                     return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
             if self._on_access_decision is not None:
                 decision_handler = self._on_access_decision
@@ -5493,11 +5498,30 @@ class AgentProtocol1WorkBridge:
         await pool_rx.stop()
         return True
 
+    def _match_pending_access_request(self, decoded_decision: DecodedAccessDecision) -> Optional[str]:
+        if decoded_decision.request_id in self._pending_access_request_events:
+            return decoded_decision.request_id
+        # Crash-window reuse on team_services may reply with the reused WAITING
+        # card's request_id for the same task_id; match a unique in-flight waiter
+        # for that task strictly on state=="waiting" (never on terminal admin
+        # decisions for an earlier card on the same task) so the caller binds its
+        # blocker to the reused card without hijacking unrelated decisions.
+        if decoded_decision.state == "waiting":
+            matches = [
+                req_id
+                for req_id, task_id in self._pending_access_request_tasks.items()
+                if task_id == decoded_decision.task_id and req_id in self._pending_access_request_events
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
     def _notify_pending_access_request(
         self,
         request_id: str,
         status_payload: dict[str, Any],
     ) -> bool:
+        self._pending_access_request_tasks.pop(request_id, None)
         waiter = self._pending_access_request_events.pop(request_id, None)
         if waiter is None:
             return False
@@ -5558,6 +5582,7 @@ class AgentProtocol1WorkBridge:
         event = asyncio.Event()
         result_box: list[dict[str, Any]] = []
         self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
+        self._pending_access_request_tasks[validated["request_id"]] = validated["task_id"]
         try:
             await self._enqueue_and_publish_checked(
                 kind="access.request",
@@ -5581,6 +5606,7 @@ class AgentProtocol1WorkBridge:
             return result_box[0] if result_box else None
         finally:
             self._pending_access_request_events.pop(validated["request_id"], None)
+            self._pending_access_request_tasks.pop(validated["request_id"], None)
 
     async def send_change_review_request(
         self,
@@ -5611,6 +5637,7 @@ class AgentProtocol1WorkBridge:
         event = asyncio.Event()
         result_box: list[dict[str, Any]] = []
         self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
+        self._pending_access_request_tasks[validated["request_id"]] = validated["task_id"]
         try:
             await self._enqueue_and_publish_checked(
                 kind="access.request",
@@ -5634,6 +5661,7 @@ class AgentProtocol1WorkBridge:
             return result_box[0] if result_box else None
         finally:
             self._pending_access_request_events.pop(validated["request_id"], None)
+            self._pending_access_request_tasks.pop(validated["request_id"], None)
 
     async def send_access_withdraw(
         self,
