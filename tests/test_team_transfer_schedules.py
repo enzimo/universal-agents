@@ -558,3 +558,40 @@ def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path)
     assert imported_sched.payload_meta.decisions_ahead is None
     assert imported_sched.payload_meta.root_request_blob_ref is None
     assert imported_sched.payload_meta.root_request_context_text is None
+
+
+def test_schedules_v10_export_upgrades_and_imports_to_current_v11(tmp_path: Path) -> None:
+    """A schedules v10 export (before schedule kind defaults existed) imports with no kind defaults."""
+    from dataclasses import replace as _replace_export
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_records import ScheduleRecordKind
+    from team_transfer.schedules import SchedulesSection
+
+    class SchedulesAsV10(SchedulesSection):
+        schema_version = 10
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            records = [rec for rec in exported.records if rec.get("kind") != ScheduleRecordKind.KIND_DEFAULT]
+            return _replace_export(exported, records=records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old_v10")
+    v10_archive = tmp_path / "v10_schedules.uatransfer"
+    export_team(
+        export_source(config_path),
+        v10_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=tuple(SchedulesAsV10() if s.name == "schedules" else s for s in SECTIONS),
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    with TransferReader.open(v10_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new_v11", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+    new_config = GatewayInstanceConfig.load(tmp_path / "new_v11" / "instance_config.yaml")
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    assert new_store.get_scheduled_message("sched_daily") is not None
+    assert list(new_store.list_kind_defaults(TEAM)) == []

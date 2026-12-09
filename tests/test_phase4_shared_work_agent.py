@@ -3430,3 +3430,38 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     assert ["file:team/", "file:data/denied/"] in calls_seen
     assert ["file:team/"] in calls_seen
 
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_unconfined_command_reads_the_authorization_switch_from_the_agent_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """An unconfined command's writable folders come from the agent's ``authorization_config``.
+
+    The switch was once read from the agent object itself, which raised a TypeError
+    for every unconfined shell or python_env command.
+    """
+
+    from custom_agents import record_busy_enrichment
+    from custom_agents.record_busy_enrichment import _writable_folder_keys_for_command
+
+    team, granted = tmp_path / "team", tmp_path / "granted"
+    monkeypatch.setattr(
+        record_busy_enrichment,
+        "file_path_to_resource_key",
+        lambda path, **_kw: f"file:{Path(path).name}/",
+    )
+    monkeypatch.setattr(
+        "custom_agents.code_access.code_access",
+        lambda *_a, **_kw: SimpleNamespace(read_write=[granted]),
+    )
+    agent = SimpleNamespace(authorization_config={"enabled": enabled})
+    keys = _writable_folder_keys_for_command(
+        agent,
+        SimpleNamespace(roots=(str(team),)),
+        tool_id="code:shell",
+        unconfined=True,
+        data_folders=(SimpleNamespace(path=str(tmp_path / "open"), writable=True),),
+    )
+    # On: the task's folders plus what code_access grants. Off: the task's folders plus every writable data folder.
+    assert keys == (["file:team/", "file:granted/"] if enabled else ["file:team/", "file:open/"])

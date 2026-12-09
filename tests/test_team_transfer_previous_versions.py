@@ -52,11 +52,11 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # source fixture; versions 4 and 5 were exported by stable releases
         # (v0.9.6, and v0.9.7 to v0.9.8).
         allowed = {fixtures[name]["schema_version"]}
-        # Schedules versions 4..9 have real export/import cases (v4/v5 from stable
-        # releases v0.9.6-v0.9.8, v6/v7/v9 in test_team_transfer_schedules, and
+        # Schedules versions 4..10 have real export/import cases (v4/v5 from stable
+        # releases v0.9.6-v0.9.8, v6/v7/v9/v10 in test_team_transfer_schedules, and
         # v3-v6 legacy context upgrades below).
         if name == "schedules":
-            allowed.update({4, 5, 6, 7, 8, 9})
+            allowed.update({4, 5, 6, 7, 8, 9, 10})
         # Settings versions 6 to 20 have real export/import cases in
         # test_team_transfer_settings, including keep-forever output retention, the
         # retired presence setting (8 and main's 9), version 8 keeping the skill
