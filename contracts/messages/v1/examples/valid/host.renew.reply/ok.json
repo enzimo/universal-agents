@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "host.renew.reply",
   "message_id": "01928f3a-7b2c-7705-8000-000000000705",
   "idempotency_key": "host.renew.reply:De22AeSdifYyv2EHZ3-YbVph8McuFScE0UGwYh9eEKs",
@@ -26,7 +26,7 @@
     "outcome": "ok",
     "certificate": {
       "record": "certificate",
-      "protocol": "1.0-pre",
+      "protocol": "1.0",
       "key": "host.install_example.lead-host-1.4",
       "writer": {
         "type": "authority",
@@ -58,7 +58,7 @@
         ],
         "session_limit": 4,
         "connection_class": "connected",
-        "protocol": "1.0-pre",
+        "protocol": "1.0",
         "deployment": "local",
         "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
         "software": {
@@ -70,8 +70,8 @@
         "replaces": "cert_lead_host_1"
       },
       "algorithm": "ed25519",
-      "body_digest": "XnITl3Vlg3uQfPdUsTIy42NbW8iIum9LCtTMluJCPVY",
-      "signature": "rgKwdA9iIghTuZ7Rq8H9qOFZb4aNu7KLXb_zFIPZSOXfSfC3oipQgONj7ySVSn8lyBAE-vQbhCeVMuZmf5YuCw"
+      "body_digest": "ZvzpeuOxhGtPeiP4MDmyFsz3z7idU2c2zReBO3R4PYQ",
+      "signature": "0QI2zUM_0yvymvXid0U8tvwSRpUjBGwZR12ckPXpTm8MxnTvTy5uK7P4uwofoYs53FApbS0rNf88U90I-ofVBg"
     },
     "connection": {
       "type": "nats_user_jwt",
@@ -80,6 +80,6 @@
     }
   },
   "causation_id": "01928f3a-7b2c-7708-8000-000000000708",
-  "body_digest": "C36pY2LOmocc3aovpNh1wlGm4wB7vK0zzfnFq45-Wa4",
-  "signature": "mngBPwqEfF-n895laUFGd7akaxVg2sMrmigGefyWORDE-SAqfG3ptx-gErOmPAHTzvR0RPsT4BHWJmJ6R69EDQ"
+  "body_digest": "5LXXWIlN-597fGJW3RfCv7v9_ij0X8Pt43TX1sRlTbQ",
+  "signature": "QH6GP33oh06lnaxdgycxw0s7TWIZMnnRYcvGAwM73XevTI3ehhoALAmxDJLBIW_-m9R0mz8pyTcY2JBBksBCCg"
 }

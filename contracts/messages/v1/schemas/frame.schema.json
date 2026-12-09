@@ -8,7 +8,7 @@
     "protocol": {
       "description": "The protocol label and minor version.",
       "type": "string",
-      "pattern": "^1\\.(0|[1-9][0-9]{0,3})-pre$"
+      "pattern": "^1\\.(0|[1-9][0-9]{0,3})$"
     },
     "kind": {
       "$ref": "common.schema.json#/$defs/kind"

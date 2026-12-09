@@ -253,7 +253,11 @@ request/reply delivery, including refused access to other consumers. The NATS CI
 job sets `LIVE_TEST_NATS_SERVER`, so a missing server fails there instead of
 skipping. Regenerate the contract sources with
 `python scripts/export_message_contract.py`, which also signs the examples, trust
-records and vectors, then run its `--check` mode. See
+records and vectors, then run its `--check` mode. Once a protocol label is
+released (no `-pre`), its digest is locked in
+`data/schemas/message-contract/released.json`, so further contract edits must
+bump the label (next minor for additive optional fields, or a new major) and
+record the new label's digest there. See
 `contracts/messages/v1/README.md` for the language-neutral validation and
 signing rules.
 

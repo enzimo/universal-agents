@@ -45,6 +45,7 @@ CONTRACT = REPO_ROOT / "contracts" / "messages" / "v1"
 SCHEMAS = CONTRACT / "schemas"
 GENERATED = CONTRACT / "generated"
 WIRE = REPO_ROOT / "custom_messages" / "wire"
+RELEASED_DIGESTS = REPO_ROOT / "data" / "schemas" / "message-contract" / "released.json"
 SCHEMA_BASE = "https://universal-agents.local/contracts/messages/v1/schemas/"
 
 CLASSES = {"durable", "request_reply", "event", "dead_letter"}
@@ -2716,18 +2717,71 @@ def contract_sha256(files: dict[Path, str], root: Path = CONTRACT) -> str:
 def compatibility(registry: dict[str, Any], digest: str) -> dict[str, Any]:
     label = registry["protocol"]
     major, rest = label.split(".", 1)
+    digest_rule = (
+        "the same, while the label ends in -pre"
+        if label.endswith("-pre")
+        else "informational (released label; identical required only while the label ends in -pre)"
+    )
     return {
         "protocol": label,
         "contract_sha256": digest,
         "accepts": {"major": int(major), "label": rest.split("-", 1)[1] if "-" in rest else None,
                     "minors": "any; a newer minor's unknown optional fields are ignored",
-                    "contract_sha256": "the same, while the label ends in -pre"},
+                    "contract_sha256": digest_rule},
         "signing_domain": registry["signing_domain"],
         "state_signing_domain": registry["state_signing_domain"],
         "authority_token_domain": registry["authority_token_domain"],
         "kinds": sorted(registry["kinds"]),
         "state_records": sorted(registry["state_records"]),
     }
+
+
+def check_released_digest(
+    label: str,
+    digest: str,
+    path: Path = RELEASED_DIGESTS,
+    *,
+    allow_unrecorded: bool = False,
+) -> None:
+    """Enforce that released protocol labels (no ``-pre``) never drift silently under the same label.
+
+    Once a protocol label is released, peers no longer reject on ``contract_sha256`` mismatch
+    (README, "Versions"), so any further edit under the same label would cause silent same-minor
+    incompatibility. Recorded released digests live outside ``contracts/messages/v1/`` so
+    updating the ledger does not change the contract digest itself.
+    """
+
+    if label.endswith("-pre"):
+        return
+    shown = path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path)
+    if not path.is_file():
+        if allow_unrecorded:
+            return
+        raise ContractError(
+            f"Released protocol label {label!r} requires {shown} recording its digest ({digest})."
+        )
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ContractError(f"{shown}: invalid JSON: {error}") from error
+    if not isinstance(recorded, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in recorded.items()
+    ):
+        raise ContractError(f"{shown}: must be a JSON object mapping protocol labels to hex SHA-256 digests.")
+    if label in recorded:
+        if recorded[label] != digest:
+            raise ContractError(
+                f"Contract sources changed under released protocol label {label!r} "
+                f"(recorded {recorded[label]}, computed {digest}). Bump protocol in "
+                "contracts/messages/v1/registry.yaml (next minor for additive optional fields, "
+                f"or a new major) and record the new label's digest in {shown}."
+            )
+        return
+    if not allow_unrecorded:
+        raise ContractError(
+            f"Released protocol label {label!r} is not recorded in {shown}; "
+            f"record its digest ({digest}) when cutting a released label."
+        )
 
 
 # -- generated Python ------------------------------------------------------------------------------
@@ -2974,9 +3028,9 @@ def render_python(registry: dict[str, Any], schemas: dict[str, dict[str, Any]], 
         "from custom_messages.wire import models\n"
         "from custom_messages.wire.spec import KindSpec, StateSpec, TokenBinding\n\n"
         f"PROTOCOL = {registry['protocol']!r}\n"
-        "# The digest of the contract these files were generated from, which a host compares with a\n"
-        "# peer's while the label is a pre-release (README, \"Versions\"). Generated files are not\n"
-        "# contract sources, so naming it here does not change it.\n"
+        "# The digest of the contract these files were generated from: informational for released\n"
+        "# labels, and compared with a peer's while the label ends in -pre (README, \"Versions\").\n"
+        "# Generated files are not contract sources, so naming it here does not change it.\n"
         f"CONTRACT_SHA256 = {digest!r}\n"
         f"SIGNING_DOMAIN = {registry['signing_domain']!r}\n"
         f"STATE_SIGNING_DOMAIN = {registry['state_signing_domain']!r}\n"
@@ -3077,6 +3131,16 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="fail instead of writing when generated files differ")
     args = parser.parse_args()
     files = render()
+    compat = json.loads(files[GENERATED / "compatibility.json"])
+    try:
+        check_released_digest(
+            compat["protocol"],
+            compat["contract_sha256"],
+            allow_unrecorded=not args.check,
+        )
+    except ContractError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     if args.check:
         problems = stale(files)
         if problems:

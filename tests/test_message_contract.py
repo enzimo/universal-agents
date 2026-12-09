@@ -219,7 +219,7 @@ def test_the_seven_day_cut_off_and_the_one_day_revocations_record_are_pinned() -
 
 
 def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
-    """README, "Versions": the SHA-256 of every source path and its bytes, in path order; peers compare it while -pre."""
+    """README, "Versions": the SHA-256 of every source path and its bytes, in path order; informational for 1.0."""
 
     digest = hashlib.sha256()
     sources = sorted((path for path in CONTRACT.rglob("*") if path.is_file() and "generated" not in path.relative_to(CONTRACT).parts),
@@ -230,7 +230,29 @@ def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
         digest.update(path.relative_to(CONTRACT).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode() + b"\0" + data)
     record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
     assert record["contract_sha256"] == digest.hexdigest()
-    assert record["protocol"].endswith("-pre") and "-pre" in record["accepts"]["contract_sha256"]
+    assert record["protocol"] == "1.0"
+    assert record["accepts"]["label"] is None
+    assert "informational" in record["accepts"]["contract_sha256"]
+    assert "-pre" in record["accepts"]["contract_sha256"]
+
+
+def test_released_digest_ledger_guards_released_labels(tmp_path: Path) -> None:
+    """C02: released labels lock their digest in data/schemas/message-contract/released.json."""
+
+    record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
+    EXPORT.check_released_digest(record["protocol"], record["contract_sha256"])
+
+    ledger = tmp_path / "released.json"
+    ledger.write_text(json.dumps({"1.0": "a" * 64}) + "\n", encoding="utf-8")
+    EXPORT.check_released_digest("1.0", "a" * 64, path=ledger)
+    EXPORT.check_released_digest("1.0-pre", "b" * 64, path=ledger)
+    with pytest.raises(EXPORT.ContractError, match="Bump protocol"):
+        EXPORT.check_released_digest("1.0", "b" * 64, path=ledger)
+    with pytest.raises(EXPORT.ContractError, match="Bump protocol"):
+        EXPORT.check_released_digest("1.0", "b" * 64, path=ledger, allow_unrecorded=True)
+    with pytest.raises(EXPORT.ContractError, match="not recorded"):
+        EXPORT.check_released_digest("1.1", "c" * 64, path=ledger)
+    EXPORT.check_released_digest("1.1", "c" * 64, path=ledger, allow_unrecorded=True)
 
 
 def test_export_refuses_a_retry_key_based_on_an_optional_field() -> None:
@@ -2579,7 +2601,7 @@ def host_record_of_another_contract() -> dict:
     return document
 
 
-def test_a_host_record_of_another_contract_is_accepted_without_its_body() -> None:
+def test_a_host_record_of_another_contract_is_accepted_without_its_body(prerelease_protocol) -> None:
     """README, "Versions": the digest is read before the body, so the reader can tell the host runs another contract.
 
     The record stays authentic, so the team services keep counting the host's custody windows
@@ -2592,7 +2614,7 @@ def test_a_host_record_of_another_contract_is_accepted_without_its_body() -> Non
     assert record.signer is not None and record.signer.runtime == "lead-host-1"
 
 
-def test_a_host_record_of_this_contract_is_still_read_strictly() -> None:
+def test_a_host_record_of_this_contract_is_still_read_strictly(prerelease_protocol) -> None:
     document = host_record_of_another_contract()
     document["body"]["contract_sha256"] = fixtures.EXAMPLE_CONTRACT_SHA256
     with pytest.raises(FrameRefused) as refused:
@@ -2600,7 +2622,7 @@ def test_a_host_record_of_this_contract_is_still_read_strictly() -> None:
     assert refused.value.code == "invalid_body"
 
 
-def test_a_host_record_of_another_contract_is_still_checked_for_its_signature() -> None:
+def test_a_host_record_of_another_contract_is_still_checked_for_its_signature(prerelease_protocol) -> None:
     document = host_record_of_another_contract()
     data = json.loads(signed_state(document))
     data["sequence"] += 1
@@ -2610,7 +2632,9 @@ def test_a_host_record_of_another_contract_is_still_checked_for_its_signature() 
 
 
 @pytest.mark.parametrize("field", ["key", "runtime"])
-def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(field: str) -> None:
+def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(
+    field: str, prerelease_protocol
+) -> None:
     """A host writes only its own liveness, also on another contract: otherwise any host could tell readers that
     another host, the team services included, runs another contract, and make them drain it."""
 
@@ -2624,13 +2648,37 @@ def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(f
     assert (refused.value.code, refused.value.at) == ("invalid_body", "/key" if field == "key" else "/body/runtime")
 
 
-def test_a_released_label_reads_every_host_record_strictly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A released label compares only the label and its minor, so the digest no longer decides how a record is read."""
+def test_a_released_label_reads_every_host_record_strictly() -> None:
+    """A released label (1.0) compares only the label and its minor, so the digest no longer decides how a record is read."""
 
-    monkeypatch.setattr(wire_trust, "PROTOCOL", "1.0")
+    assert wire_trust.PROTOCOL == "1.0"
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(host_record_of_another_contract()))
     assert refused.value.code == "invalid_body"
+
+
+def test_a_released_label_accepts_valid_host_record_with_another_contract_digest() -> None:
+    """Under Protocol 1.0, a valid host record carrying another contract_sha256 is accepted normally."""
+
+    assert wire_trust.PROTOCOL == "1.0"
+    document = state_example("host/lead-host.json")
+    document["body"]["contract_sha256"] = OTHER_CONTRACT
+    record = fixtures.verify_state(signed_state(document))
+    assert not record.other_contract and record.their_contract_sha256 is None
+    assert record.body is not None and record.body.contract_sha256 == OTHER_CONTRACT
+
+
+@pytest.mark.parametrize("label", ["1.0-pre", "1.1-pre"])
+def test_a_released_label_refuses_prerelease_state_records(label: str) -> None:
+    """Released Protocol 1.0 refuses pre-release state records (including newer minor with unknown fields) at /protocol."""
+
+    document = state_example("agent/lead-busy.json")
+    document["protocol"] = label
+    document["future_note"] = "unknown envelope field"
+    document["body"]["future_detail"] = "unknown body field"
+    with pytest.raises(FrameRefused) as refused:
+        fixtures.verify_state(signed_state(document))
+    assert (refused.value.code, refused.value.at) == ("malformed", "/protocol")
 
 
 def join_or_renewal_of_another_contract(kind: str) -> dict:
@@ -2646,7 +2694,9 @@ def join_or_renewal_of_another_contract(kind: str) -> dict:
 
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
-def test_a_join_or_renewal_of_another_contract_is_read_for_its_digest_before_its_body(kind: str) -> None:
+def test_a_join_or_renewal_of_another_contract_is_read_for_its_digest_before_its_body(
+    kind: str, prerelease_protocol
+) -> None:
     """README, "Versions": the authority reads the digest first, so a host of another revision learns
     ``protocol_mismatch`` rather than a refusal of a body shaped by another contract.
     """
@@ -2659,7 +2709,7 @@ def test_a_join_or_renewal_of_another_contract_is_read_for_its_digest_before_its
 
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
-def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str) -> None:
+def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str, prerelease_protocol) -> None:
     frame = join_or_renewal_of_another_contract(kind)
     frame["body"]["contract_sha256"] = fixtures.EXAMPLE_CONTRACT_SHA256
     refused = refusal(fixtures.resign(frame), frame)
@@ -2667,10 +2717,22 @@ def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str) ->
 
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
-def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(wire_trust, "PROTOCOL", "1.0")
+def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> None:
+    assert wire_trust.PROTOCOL == "1.0"
     frame = join_or_renewal_of_another_contract(kind)
     assert refusal(fixtures.resign(frame), frame).code == "wrong_issuer"
+
+
+@pytest.mark.parametrize("kind", ["host.join", "host.renew"])
+def test_a_released_label_accepts_valid_join_and_renewal_with_another_contract_digest(kind: str) -> None:
+    """Under Protocol 1.0, a valid join or renewal with another contract_sha256 is accepted normally."""
+
+    assert wire_trust.PROTOCOL == "1.0"
+    frame = fixtures.example_frame(kind, "full")
+    frame["body"]["contract_sha256"] = OTHER_CONTRACT
+    verified = fixtures.verify(fixtures.resign(frame), frame)
+    assert not verified.other_contract and verified.their_contract_sha256 is None
+    assert verified.body is not None and verified.body.contract_sha256 == OTHER_CONTRACT
 
 
 def join_and_renewal_cases() -> list[Path]:
@@ -2687,7 +2749,9 @@ def join_and_renewal_cases() -> list[Path]:
 
 
 @pytest.mark.parametrize("path", join_and_renewal_cases(), ids=lambda path: path.stem)
-def test_another_contracts_join_or_renewal_is_refused_only_for_what_precedes_its_body(path: Path) -> None:
+def test_another_contracts_join_or_renewal_is_refused_only_for_what_precedes_its_body(
+    path: Path, prerelease_protocol
+) -> None:
     """Everything a join or renewal of another contract is checked for comes before its body.
 
     Its signature (and a join's presented key, which that needs), issuer, audience, subject,
@@ -2708,7 +2772,7 @@ def test_another_contracts_join_or_renewal_is_refused_only_for_what_precedes_its
         assert (refused.code, refused.at) == (case["refusal"], case["at"]), refused
 
 
-def test_a_join_of_another_contract_is_still_checked_for_its_signature_time_and_replay() -> None:
+def test_a_join_of_another_contract_is_still_checked_for_its_signature_time_and_replay(prerelease_protocol) -> None:
     frame = join_or_renewal_of_another_contract("host.join")
     data = json.loads(fixtures.resign(frame))
     data["body"]["queue_depths"]["inbox"] = 4
@@ -2806,7 +2870,7 @@ def test_a_newer_minors_record_loses_unknown_optional_fields_and_the_same_minors
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(document))
     assert refused.value.code == "malformed"
-    document["protocol"] = "1.1-pre"
+    document["protocol"] = "1.1"
     verified = fixtures.verify_state(signed_state(document))
     assert not hasattr(verified.body, "future_detail") and verified.body.agent == "lead"
     del document["future_note"]
@@ -2856,7 +2920,7 @@ def test_a_notice_names_a_refusal_up_to_the_last_field_the_schema_knows() -> Non
     assert (refused.code, refused.known_at) == ("malformed", "")
     # A newer minor's reply whose certificate, labelled with this minor, holds a field it does not know.
     reply = fixtures.example_frame("host.join.reply", "ok")
-    reply["protocol"] = "1.1-pre"
+    reply["protocol"] = "1.1"
     reply["body"]["certificate"][name] = 1
     refused = refusal(fixtures.resign(reply), reply)
     assert (refused.code, refused.at, refused.known_at) == ("invalid_body", f"/body/certificate/{name}", "/body/certificate")
@@ -3004,7 +3068,7 @@ def test_renewal_rotation_signing_vector() -> None:
 
 def test_rotation_proof_covers_a_newer_minors_unknown_fields() -> None:
     document = fixtures.example_frame("host.renew", "rotate")
-    document["protocol"] = "1.1-pre"
+    document["protocol"] = "1.1"
     document["body"]["application_key_rotation"]["future_option"] = "original"
     document = sign_frame(wire_frame.sign_renew_key_proof(document, fixtures.private_key("test-lead-key-2")),
                           fixtures.private_key("test-lead-key-1"))

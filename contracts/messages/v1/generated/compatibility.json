@@ -1,12 +1,12 @@
 {
   "accepts": {
-    "contract_sha256": "the same, while the label ends in -pre",
-    "label": "pre",
+    "contract_sha256": "informational (released label; identical required only while the label ends in -pre)",
+    "label": null,
     "major": 1,
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "f8576d1ce66c8ea6ff792bfbc11b8d00e22b92e43dfc25a6cec4059c753ef6ce",
+  "contract_sha256": "f0d08810be1fe04ad6fefe33161985812fe0d874e0e16427808789b94db8de1e",
   "kinds": [
     "access.decision",
     "access.request",
@@ -142,7 +142,7 @@
     "topics.tag_thread",
     "wait.ended"
   ],
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "signing_domain": "universal-agents/message-frame/v1",
   "state_records": [
     "agent",

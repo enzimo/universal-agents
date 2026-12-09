@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "task.probe",
   "message_id": "01928f3a-7b2c-74da-8000-0000000004da",
   "idempotency_key": "task.probe:kGmzE47Ad27v5_v7kn9WxGzDJNqszHLph86cqXJzg44",
@@ -28,5 +28,5 @@
     "custody_token": 3
   },
   "body_digest": "LKCzUQctTh7pG5oUIepeRgp2sK7R1WirnyztjDcyjX4",
-  "signature": "F8xQtyeSLAk5AbSKxxh-jNNq1CEtdEtVBIzSWYXh1sUim7l8y14dyhol3Q43ztpkyy7CO-Mc_3QbvQyJAGznBA"
+  "signature": "d70DbeXeNWcsND2BSdwAJfdaAGumIOxUsJdm066OPUcJSag_xPS783kbjm_shzhMXntsfX9ofbftzV9mJ84eBA"
 }
