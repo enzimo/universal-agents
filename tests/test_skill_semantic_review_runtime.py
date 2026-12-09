@@ -41,8 +41,9 @@ from custom_agents.model_keys import ModelKeys, own_model_needed_message
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
+from custom_messages.endpoints import EndpointKind
 from custom_tools.runtime_context import current_task_work, set_agent_ref
-from model_providers.endpoints import EndpointKind, openai_compatible_endpoint
+from model_providers.endpoints import openai_compatible_endpoint
 from storage.access_repository import AccessRepository
 from tests.change_approval_support import TASK_ID, use_signed_contexts
 from tests.task_work_support import run_turn, strands_parts, with_turn_bookkeeping

@@ -28,9 +28,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from custom_messages.contracts.cli_tool_v1 import CLI_NAME_PATTERN, InstalledCliV1
-from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-from model_providers.endpoints import EndpointKind, endpoint_address
 from custom_messages.contracts.tool_setup_spec_v1 import ToolSetupSpecV1
+from custom_messages.endpoints import EndpointKind, endpoint_address
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 
 
 ACCESS_CONTRACT_SCHEMA_VERSION: Literal[2] = 2

@@ -1,7 +1,7 @@
 """Model provider keys between the agent runtime, the broker and the gateway.
 
 Keys live in the broker's credential store, one per endpoint address
-(``model_providers.endpoints``). Processes that make model calls ask the
+(``custom_messages.endpoints``). Processes that make model calls ask the
 broker for the key of the address they call (routes in
 ``secure_tool_broker.defaults``) (``ModelKeyLookupV1`` ->
 ``ModelKeyReplyV1``) and tell it which source they use and when a provider
@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from model_providers.endpoints import EndpointKind, endpoint_address
+from custom_messages.endpoints import EndpointKind, endpoint_address
 
 # The /auth provider and methods that open the model key page.
 MODEL_KEY_AUTH_PROVIDER = "model"

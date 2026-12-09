@@ -38,7 +38,7 @@ from secure_tool_broker.defaults import MODEL_KEY_LOOKUP_ROUTE, MODEL_KEY_REPORT
 from custom_messages.contracts.model_keys_v1 import (
     ModelKeyEndpointUseV1,
 )
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 from secure_tool_broker.auth_flows import BrokerAuthSession
 from secure_tool_broker.model_key_page import ModelKeyFlow, model_key_reports, team_model_key_store
 from secure_tool_broker.service import SecureToolBrokerService

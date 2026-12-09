@@ -67,7 +67,8 @@ from custom_messages.contracts.access_v2 import (
     ToolDefinitionV1,
 )
 from id_generation import new_id
-from model_providers.endpoints import PROVIDER_ENDPOINT_KINDS, WELL_KNOWN_PROVIDERS, EndpointKind
+from custom_messages.endpoints import EndpointKind
+from model_providers.endpoints import PROVIDER_ENDPOINT_KINDS, WELL_KNOWN_PROVIDERS
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tools.chat_commands import link_command
 

@@ -96,7 +96,7 @@ def _use_store(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _seed_old_store() -> None:
-    from model_providers.endpoints import EndpointKind
+    from custom_messages.endpoints import EndpointKind
     from secure_tool_broker.credential_catalog import CatalogCredential, CatalogCredentialField, CatalogSourceRef, _save_catalog_credential
     from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
     from secure_tool_broker.credential_state import credential_owner_context

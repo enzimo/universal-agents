@@ -319,7 +319,8 @@ def model_endpoints_context(agent: Any) -> dict[str, Any]:
     """
 
     from custom_agents.model_keys import BrokerNotConfigured, BrokerUnreachable, saved_team_endpoints
-    from model_providers.endpoints import display_host, endpoint_address
+    from custom_messages.endpoints import endpoint_address
+    from model_providers.endpoints import display_host
 
     current = str(_safe_agent_attr(agent, "litellm_api_base") or "")
     current_address = endpoint_address(current) if current else ""

@@ -123,9 +123,9 @@ def _coerce_string_list(
 
 
 def _coerce_endpoint_url(value: Any, _definition: RuntimeSettingValueSpec) -> str:
-    """A model endpoint address (``model_providers.endpoints.checked_endpoint_url``): http(s), a host, no credentials."""
+    """A model endpoint address (``custom_messages.endpoints.checked_endpoint_url``): http(s), a host, no credentials."""
 
-    from model_providers.endpoints import checked_endpoint_url
+    from custom_messages.endpoints import checked_endpoint_url
 
     return checked_endpoint_url(value)
 
