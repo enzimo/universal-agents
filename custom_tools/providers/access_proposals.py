@@ -722,15 +722,21 @@ def apply_by_agreement(
 
 
 def _existing_request(agent: Any, tool_context: ToolContext) -> AccessRequestV1 | None:
-    """The request this tool call already made (a resumed call finds it by its tool-use id)."""
+    """The request this tool call already made (a resumed call finds it by live interrupt or tool-use id)."""
 
     from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
+    from custom_tools.providers.access import interrupt_access_request_id
 
+    requests = runtime_requests(agent)
+    _person, task_id = task_person(agent, runtime_access(agent))
+    bound_request_id = interrupt_access_request_id(tool_context)
+    if bound_request_id is not None:
+        bound = requests.service.store.get_request(bound_request_id)
+        if bound is not None and bound.team_id == requests.service.team_id and (task_id is None or bound.task_id == task_id):
+            return bound
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
     if not tool_use_id:
         return None
-    requests = runtime_requests(agent)
-    _person, task_id = task_person(agent, runtime_access(agent))
     return requests.service.store.request_for_tool_use(
         team_id=requests.service.team_id,
         agent_id=agent_principal(agent).agent_id,

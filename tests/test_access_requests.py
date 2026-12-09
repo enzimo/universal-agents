@@ -1298,3 +1298,84 @@ def test_already_held_retry_withdraws_stale_waiting_card_and_swallows_watcher_er
     assert r1_after is not None and r1_after.decision_note == SUPERSEDED_ALREADY_HELD_REASON
     assert len(seen_keys) == 1 and seen_keys[0].matches_withdrawn(r1_after)
     assert "event=access_request_watch_clear_superseded_failed" in caplog.text
+
+
+def test_one_time_retry_under_new_custody_token_does_not_reuse_earlier_token_card(
+    requests: AccessRequests,
+) -> None:
+    """C16: ONE_TIME retries under a new custody_token must not reuse an earlier custody_token card."""
+
+    service = requests.service
+    digest = "c" * 64
+    first = requests.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound one-time write (token 3)",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-ot-custody",
+        action_digest=digest,
+        custody_token=3,
+    )
+    assert first.waiting and not first.reused and first.request is not None
+    assert first.request.custody_token == 3
+
+    # Same custody_token=3 DOES reuse the waiting card.
+    same_token = requests.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound one-time write retry (token 3)",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-ot-custody",
+        action_digest=digest,
+        custody_token=3,
+    )
+    assert same_token.reused and same_token.request is not None
+    assert same_token.request.request_id == first.request.request_id
+
+    # New custody_token=4 MUST NOT reuse the token-3 card (its grant would be refused by action_binding).
+    new_holder = replace(WORKER, agent_id="agent-web-new-holder")
+    second = requests.submit(
+        requester=new_holder,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        reason="bound one-time write retry (token 4)",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-ot-custody",
+        action_digest=digest,
+        custody_token=4,
+    )
+    assert second.waiting and not second.reused and second.request is not None
+    assert second.request.request_id != first.request.request_id
+    assert second.request.custody_token == 4
+    still_first = service.store.get_request(first.request.request_id)
+    assert still_first is not None and still_first.custody_token == 3 and still_first.requester_agent_id == WORKER.agent_id
+
+    # Read-only find_matching_request respects custody_token on ONE_TIME asks as well.
+    found_t3 = requests.find_matching_request(
+        requester=new_holder,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        task_id="task-ot-custody",
+        lifetime=GrantLifetime.ONE_TIME,
+        action_digest=digest,
+        custody_token=3,
+    )
+    found_t4 = requests.find_matching_request(
+        requester=new_holder,
+        person=OWNER,
+        target=PUBLISHING,
+        level=AccessLevel.WRITE,
+        task_id="task-ot-custody",
+        lifetime=GrantLifetime.ONE_TIME,
+        action_digest=digest,
+        custody_token=4,
+    )
+    assert found_t3 is not None and found_t3.request_id == first.request.request_id
+    assert found_t4 is not None and found_t4.request_id == second.request.request_id
+

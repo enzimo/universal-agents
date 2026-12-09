@@ -398,7 +398,7 @@ def request_access(
     def run() -> str:
         from custom_agents.access_runtime import latest_refused_action
 
-        agent, requests, _principal, _person, task_id = _context()
+        agent, requests, principal, person, task_id = _context()
         clean_reason = str(reason or "").strip()
         if not clean_reason:
             raise ValueError("Give the reason people will read.")
@@ -448,9 +448,51 @@ def request_access(
             reason=enriched_reason,
             hand_on=bool(hand_on),
             action_digest=trusted_digest,
+            requester=principal,
+            person=person,
         )
 
     return _guarded(run)
+
+
+def interrupt_access_request_id(
+    tool_context: Any,
+    name: str = ACCESS_REQUEST_INTERRUPT_NAME,
+) -> str | None:
+    """Return the ``access_request_id`` already bound on a live Strands interrupt for this tool call, if any."""
+
+    interrupt_id_fn = getattr(tool_context, "_interrupt_id", None)
+    if not callable(interrupt_id_fn):
+        return None
+    owner = getattr(tool_context, "agent", None) or getattr(tool_context, "source", None)
+    state = getattr(owner, "_interrupt_state", None) if owner is not None else None
+    interrupts = getattr(state, "interrupts", None)
+    if not isinstance(interrupts, Mapping):
+        return None
+    try:
+        interrupt_id = interrupt_id_fn(name)
+    except Exception:  # noqa: BLE001 - defensive fallback for non-standard tool contexts
+        return None
+    interrupt_obj = interrupts.get(interrupt_id)
+    reason = getattr(interrupt_obj, "reason", None) if interrupt_obj is not None else None
+    if not isinstance(reason, Mapping):
+        return None
+    raw_id = reason.get("access_request_id")
+    return str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else None
+
+
+def _live_custody_token(agent: Any, task_id: str | None) -> int | None:
+    if not task_id:
+        return None
+    manager = getattr(agent, "task_manager", None)
+    get_info = getattr(manager, "get_task_info", None)
+    if not callable(get_info):
+        return None
+    info = get_info(task_id)
+    raw = getattr(info, "custody_token", None) if info is not None else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
 
 
 def _request_access_over_wire(
@@ -468,11 +510,22 @@ def _request_access_over_wire(
     reason: str,
     hand_on: bool,
     action_digest: str | None,
+    requester: Any = None,
+    person: Any = None,
 ) -> str:
     if lifetime is GrantLifetime.UNTIL and not hours:
         raise ValueError("Give hours for an until access request.")
     if not task_id:
         raise ValueError("Cannot send wire access.request without an active task_id.")
+    bound_request_id = interrupt_access_request_id(tool_context)
+    if bound_request_id is not None:
+        return _interrupt_for_wire_access(
+            tool_context=tool_context,
+            requests=requests,
+            request_id=bound_request_id,
+            level=level,
+            target=target,
+        )
     request_id = _wire_request_id(task_id, tool_use_id)
     existing = requests.service.store.get_request(request_id) if tool_use_id else None
     if existing is not None:
@@ -517,6 +570,27 @@ def _request_access_over_wire(
                 wire_status=wire_status,
                 requests=requests,
             )
+    else:
+        stored_direct = requests.service.store.get_request(request_id)
+        if stored_direct is not None and stored_direct.status is not AccessRequestStatus.WAITING:
+            return _request_result(stored_direct, requests)
+        if stored_direct is None and requester is not None:
+            find_fn = getattr(requests, "find_matching_request", None)
+            if callable(find_fn):
+                matched = find_fn(
+                    requester=requester,
+                    person=person,
+                    target=target,
+                    level=level,
+                    task_id=task_id,
+                    hand_on=hand_on,
+                    lifetime=lifetime,
+                    hours=hours,
+                    action_digest=action_digest,
+                    custody_token=_live_custody_token(agent, task_id),
+                )
+                if matched is not None:
+                    effective_request_id = matched.request_id
     return _interrupt_for_wire_access(
         tool_context=tool_context,
         requests=requests,

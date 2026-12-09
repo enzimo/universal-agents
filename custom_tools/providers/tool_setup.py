@@ -708,8 +708,12 @@ class _Start:
             return self._record_stopped_replay_pieces(run, requests, principal.agent_id, entries)
         for piece, request, submit_kwargs in entries:
             if request is None:
-                request = requests.submit(**submit_kwargs, conversation_id=conversation_id).request
-            self._track_waiting(tracked, requests, principal.agent_id, request)
+                outcome = requests.submit(**submit_kwargs, conversation_id=conversation_id)
+                request = outcome.request
+                if not outcome.reused:
+                    self._track_waiting(tracked, requests, principal.agent_id, request)
+            else:
+                self._track_waiting(tracked, requests, principal.agent_id, request)
             run = run.with_piece(self._piece_after_access_request(piece, request))
         return run
 

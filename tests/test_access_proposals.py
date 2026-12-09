@@ -883,3 +883,88 @@ def test_proposal_crash_window_reuses_waiting_card_with_reworded_prose_and_notif
         propose(ctx4)
     req4_id = ctx4.raised[0]["access_request_id"]
     assert req4_id not in {req1_id, req3_id}
+
+
+@pytest.mark.parametrize("choice", [AccessReviewChoice.DENY, AccessReviewChoice.APPROVE])
+def test_proposal_live_resume_after_reuse_saves_no_second_plan_or_card(
+    world, choice: AccessReviewChoice
+) -> None:
+    """C15: resuming a proposal tool call that reused an earlier WAITING card saves no second plan or card."""
+
+    from types import SimpleNamespace
+    from typing import Any
+
+    from strands.interrupt import _InterruptState
+    from strands.types.tools import ToolContext
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+
+    def _strands_ctx(tool_use_id: str, strands_agent: Any) -> ToolContext:
+        return ToolContext(
+            tool_use={"toolUseId": tool_use_id, "name": "propose_access_change", "input": {}},
+            agent=strands_agent,
+            invocation_state={},
+        )
+
+    def _call(ctx: ToolContext) -> str:
+        return asyncio.run(
+            propose_access_change(
+                title="Add Portainer proposal",
+                reason="Restart stacks when health checks fail.",
+                tool_context=ctx,
+                tools=[PORTAINER],
+                grants=[
+                    {
+                        "agent_type": "TeamArchitect",
+                        "target": {"kind": "tool", "id": "http:portainer"},
+                        "level": "write",
+                        "delegation_depth": 1,
+                        "reason": "Restart stacks",
+                    }
+                ],
+                account_links=[{"tool_id": "http:portainer", "owner": "team", "purpose": "Restart stacks"}],
+            )
+        )
+
+    # 1. First tool call creates card req1 and saves 1 plan.
+    agent1 = SimpleNamespace(_interrupt_state=_InterruptState())
+    ctx1 = _strands_ctx("tu-prop-live-1", agent1)
+    with pytest.raises(InterruptException) as exc1:
+        _call(ctx1)
+    req1_id = exc1.value.interrupt.reason["access_request_id"]
+    assert len(service.store.list_requests(TEAM)) == 1
+    orig_req = service.store.get_request(req1_id)
+    assert orig_req is not None and orig_req.change is not None
+    orig_change_id = orig_req.change.change_id
+
+    # 2. Second tool call (different toolUseId after crash) reuses req1 and binds its live Strands interrupt to req1.
+    agent2 = SimpleNamespace(_interrupt_state=_InterruptState())
+    ctx2 = _strands_ctx("tu-prop-live-2", agent2)
+    with pytest.raises(InterruptException) as exc2:
+        _call(ctx2)
+    assert exc2.value.interrupt.reason["access_request_id"] == req1_id
+    assert len(service.store.list_requests(TEAM)) == 1
+
+    # 3. Admin decides req1, Strands records interrupt response on agent2, and live resume re-runs ctx2.
+    requests().decide(req1_id, OWNER, choice, note="Decision note")
+    stored_interrupt = agent2._interrupt_state.interrupts[exc2.value.interrupt.id]
+    stored_interrupt.response = {"status": "denied" if choice is AccessReviewChoice.DENY else "granted"}
+
+    # Spy on save_plan to prove zero new plans are saved on resume.
+    saved_plans: list[str] = []
+    real_save_plan = service.store.save_plan
+
+    def _spy_save_plan(*args: Any, **kwargs: Any) -> Any:
+        saved_plans.append(str(args[1] if len(args) > 1 else kwargs.get("change_id", "")))
+        return real_save_plan(*args, **kwargs)
+
+    service.store.save_plan = _spy_save_plan  # type: ignore[method-assign]
+    resumed = json.loads(_call(ctx2))
+
+    assert saved_plans == [], "live resume after proposal reuse must not save a second plan"
+    assert len(service.store.list_requests(TEAM)) == 1, "live resume after proposal reuse must not open a second card"
+    assert service.store.get_plan(orig_change_id) is not None
+    expected_status = "denied" if choice is AccessReviewChoice.DENY else "applied"
+    assert resumed["status"] == expected_status
+

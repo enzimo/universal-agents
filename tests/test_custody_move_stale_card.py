@@ -2618,7 +2618,14 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
         lead1 = _make_lead(tmp_path, agent_id="lead-1-f4", task_id=task_id)
         broker_states(monkeypatch, {github: signed_out})
         with pytest.raises(InterruptException) as raised1:
-            run_tool(lead1, set_up_tools, [github], ToolCall("tu-f4-1", "set_up_tools"), purpose="list repos")
+            run_tool(
+                lead1,
+                set_up_tools,
+                [github],
+                ToolCall("tu-f4-1", "set_up_tools"),
+                level="write",
+                purpose="list repos",
+            )
         await pause_turn(lead1, raised1.value.interrupt, task_id=task_id)
         run1 = the_run(lead1, task_id=task_id)
         wf_id = run1.workflow_id
@@ -2626,24 +2633,21 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
         r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
         assert r1_id is not None
 
-        # Give R1 a TASK lifetime so lead-2's UNTIL_REVOKED set_up_tools creates a distinct replacement R2
-        # (rather than crash-window reusing R1) and exercises F4's late task_moved step-completion retry.
-        store1 = access_runtime.runtime_access(lead1).service.store
-        r1_row = store1.get_request(r1_id)
-        assert r1_row is not None
-        r1_task = r1_row.model_copy(update={"lifetime": GrantLifetime.TASK})
-        with store1._connect() as conn:
-            conn.execute(
-                "UPDATE access_requests SET payload_json=? WHERE request_id=?",
-                (r1_task.model_dump_json(), r1_id),
-            )
-            conn.commit()
-
-        # Before lead-1 processes custody.moved, lead-2 runs set_up_tools (R2) and person approves R2 first!
+        # Before lead-1 processes custody.moved, lead-2 runs set_up_tools with worker="WebResearchAgent"
+        # (same target & write level so access_github covers it, distinct hand_on=True so R2 != R1 without raw SQL)
+        # and person approves R2 first, exercising F4's late task_moved withdrawal retry.
         broker_states(monkeypatch, {github: signed_in})
         lead2 = _make_lead(tmp_path, agent_id="lead-2-f4", task_id=task_id)
         with pytest.raises(InterruptException) as raised2:
-            run_tool(lead2, set_up_tools, [github], ToolCall("tu-f4-2", "set_up_tools"), purpose="list repos")
+            run_tool(
+                lead2,
+                set_up_tools,
+                [github],
+                ToolCall("tu-f4-2", "set_up_tools"),
+                level="write",
+                agent_type="WebResearchAgent",
+                purpose="list repos",
+            )
         await pause_turn(lead2, raised2.value.interrupt, task_id=task_id)
         run2 = next(
             r
@@ -2673,6 +2677,153 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
         wf_after = wf_svc.repository.get(wf_id)
         assert wf_after is not None
         assert wf_after.step("access_github").state is WorkflowStepState.COMPLETE
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_f4_set_up_tools_reuse_rebinds_r1_and_late_release_does_not_withdraw_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: in the F4 shape with identical set_up_tools, lead-2 reuses/rebinds R1 and lead-1's late release leaves R1 WAITING."""
+
+    from strands.interrupt import InterruptException
+
+    from custom_tools.providers.tool_setup import set_up_tools
+    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    github = "cli:github"
+    signed_out = {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}
+    signed_in = {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}
+
+    def _make_lead(root_dir: Path, *, agent_id: str, task_id: str) -> Any:
+        lead = lead_agent(root_dir, task_id=task_id)
+        old_info = lead.task_manager.get_task_info(task_id)
+        assert old_info is not None
+        tm = TaskManager(db_path=str(root_dir / "manager.db"))
+        tm.set_owner_identity(agent_id, "TeamArchitect", WF_TEAM, "TeamArchitect")
+        tm.add_task(
+            old_info.task,
+            old_info.header,
+            old_info.meta,
+            owner_person_id=OWNER.person_id,
+            protocol1_custody=True,
+            protocol1_root_task_id=task_id,
+            protocol1_origin="person_request",
+            awaiting_custody=False,
+            custody_token=1,
+            custody_sequence=1,
+        )
+        lead.id = agent_id
+        lead.task_manager = tm
+        access_runtime.register_task_access_cleanup(lead)
+        return lead
+
+    try:
+        task_id = "task-f4-reuse"
+        lead1 = _make_lead(tmp_path, agent_id="lead-1-f4-reuse", task_id=task_id)
+        broker_states(monkeypatch, {github: signed_out})
+        with pytest.raises(InterruptException) as raised1:
+            run_tool(lead1, set_up_tools, [github], ToolCall("tu-f4-r1", "set_up_tools"), purpose="list repos")
+        await pause_turn(lead1, raised1.value.interrupt, task_id=task_id)
+        run1 = the_run(lead1, task_id=task_id)
+        wf_id = run1.workflow_id
+        assert wf_id is not None
+        r1_id = next(p.request_id for p in run1.pieces if p.kind == PIECE_ACCESS)
+        assert r1_id is not None
+
+        # Lead-2 runs identical set_up_tools -> reuses and rebinds R1 onto lead-2!
+        broker_states(monkeypatch, {github: signed_in})
+        lead2 = _make_lead(tmp_path, agent_id="lead-2-f4-reuse", task_id=task_id)
+        with pytest.raises(InterruptException) as raised2:
+            run_tool(lead2, set_up_tools, [github], ToolCall("tu-f4-r2", "set_up_tools"), purpose="list repos")
+        await pause_turn(lead2, raised2.value.interrupt, task_id=task_id)
+        run2 = next(
+            r
+            for r in tool_setup_run_runtime.run_repository(lead2).for_task(team_id=WF_TEAM, task_id=task_id)
+            if r.run_id != run1.run_id
+        )
+        r2_id = next(p.request_id for p in run2.pieces if p.kind == PIECE_ACCESS)
+        assert r2_id == r1_id
+        rebound = access_runtime.runtime_access(lead2).service.store.get_request(r1_id)
+        assert rebound is not None and rebound.requester_agent_id == lead2.id
+
+        # Lead-1's late custody.moved(reassigned) must NOT withdraw R1 (now owned by lead-2).
+        coord1 = Protocol1CustodyCoordinator(
+            agent_id=lead1.id, task_manager=lead1.task_manager, on_timeout_handback=_noop_handback, clock=lambda: NOW
+        )
+        assert (
+            await coord1.handle_custody_moved(
+                DecodedCustodyMoved(task_id=task_id, custody_token=1, sequence=2, reason=CUSTODY_MOVED_REASSIGNED)
+            )
+            == "dropped"
+        )
+        after_release = access_runtime.runtime_access(lead2).service.store.get_request(r1_id)
+        assert after_release is not None and after_release.status is AccessRequestStatus.WAITING
+
+        # Approving R1 completes the access_github workflow step cleanly.
+        await decide(lead2, r1_id, AccessReviewChoice.APPROVE, person=OWNER)
+        wf_after = workflow_service_for(lead2).repository.get(wf_id)
+        assert wf_after is not None and wf_after.step("access_github").state is WorkflowStepState.COMPLETE
+    finally:
+        access_runtime._runtime_access.cache_clear()
+
+
+def test_set_up_tools_failure_does_not_withdraw_reused_waiting_card_owned_by_another_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17: when set_up_tools reuses another call's WAITING card and then fails, rollback leaves the reused card WAITING."""
+
+    from custom_tools.providers.tool_setup import set_up_tools
+    from custom_tools.runtime_context import task_work
+    from tests.access_workflow_support import ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent
+
+    use_signed_contexts(monkeypatch)
+    access_runtime._runtime_access.cache_clear()
+    github = "cli:github"
+    signed_in = {"sign_in": {"state": "signed_in", "account": "alice"}, "team_sign_in_app": "not_needed"}
+    broker_states(monkeypatch, {github: signed_in})
+    try:
+        task_id = "task-c17-rollback"
+        lead = lead_agent(tmp_path, task_id=task_id)
+        requests = access_runtime.runtime_requests(lead)
+        with task_work(task_id):
+            principal, _person, _tid = access_runtime.task_access(lead, access_runtime.runtime_access(lead))
+        # Another waiting call (e.g., request_access on the same task) already opened a WAITING card for cli:github.
+        existing = requests.submit(
+            requester=principal,
+            person=OWNER,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=github),
+            level=AccessLevel.WRITE,
+            reason="earlier request_access call",
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            task_id=task_id,
+            tool_use_id="tu-earlier-request-access",
+        )
+        assert existing.waiting and existing.request is not None
+        card_id = existing.request.request_id
+
+        # Simulate repository.create failing after _ask_for_access reuses card_id.
+        repo = tool_setup_run_runtime.run_repository(lead)
+
+        def _boom(_run: Any) -> Any:
+            raise RuntimeError("simulated setup run persistence failure")
+
+        monkeypatch.setattr(repo, "create", _boom)
+        parsed_out = run_tool(lead, set_up_tools, [github], ToolCall("tu-c17-setup", "set_up_tools"), purpose="list repos")
+        assert parsed_out["status"] == "refused"
+        assert "simulated setup run persistence failure" in parsed_out["reason"]
+
+        # The reused card owned by the earlier call MUST remain WAITING (never withdrawn by rollback).
+        after = requests.service.store.get_request(card_id)
+        assert after is not None and after.status is AccessRequestStatus.WAITING
     finally:
         access_runtime._runtime_access.cache_clear()
 

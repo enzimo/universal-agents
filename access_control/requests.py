@@ -769,6 +769,7 @@ class AccessRequests:
         lifetime: GrantLifetime | None,
         hours: int | None,
         action_digest: str | None,
+        custody_token: int | None = None,
         now: datetime,
     ) -> bool:
         if (
@@ -781,6 +782,7 @@ class AccessRequests:
             or candidate.hand_on != effective_hand_on
             or (lifetime is not None and candidate.lifetime is not lifetime)
             or candidate.action_digest != action_digest
+            or (candidate.lifetime is GrantLifetime.ONE_TIME and candidate.custody_token != custody_token)
         ):
             return False
         if lifetime is GrantLifetime.UNTIL:
@@ -849,6 +851,7 @@ class AccessRequests:
         lifetime: GrantLifetime,
         hours: int | None,
         action_digest: str | None,
+        custody_token: int | None,
         now: datetime,
     ) -> None:
         """Withdraw stale matching WAITING cards when a retry finds both sides already hold the access."""
@@ -868,6 +871,7 @@ class AccessRequests:
                 lifetime=lifetime,
                 hours=hours,
                 action_digest=action_digest,
+                custody_token=custody_token,
                 now=now,
             ):
                 continue
@@ -899,6 +903,7 @@ class AccessRequests:
         lifetime: GrantLifetime,
         hours: int | None,
         action_digest: str | None,
+        custody_token: int | None,
         now: datetime,
         withdraw_waiting: bool,
     ) -> RequestOutcome:
@@ -914,6 +919,7 @@ class AccessRequests:
                     lifetime=lifetime,
                     hours=hours,
                     action_digest=action_digest,
+                    custody_token=custody_token,
                     now=now,
                 )
             self._clear_superseded(
@@ -979,6 +985,50 @@ class AccessRequests:
             return None, current
         return None, None
 
+    def find_matching_request(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        task_id: str | None,
+        hand_on: bool = False,
+        lifetime: GrantLifetime | None = None,
+        hours: int | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
+        now: datetime | None = None,
+    ) -> AccessRequestV1 | None:
+        """Read-only lookup for a WAITING access request matching these inputs (no rebind or withdrawal)."""
+
+        if not task_id:
+            return None
+        person_id = person.person_id if person else None
+        effective_hand_on = hand_on and requester.agent_type == self.lead_agent_type
+        effective_digest = action_digest if lifetime is GrantLifetime.ONE_TIME else None
+        effective_custody = custody_token if lifetime is GrantLifetime.ONE_TIME else None
+        moment = now if now is not None else self.service.clock()
+        candidates = self.service.store.waiting_for_task_id(
+            self.service.team_id, task_id, agent_type=requester.agent_type
+        )
+        for candidate in candidates:
+            if self._matches_waiting_access_candidate(
+                candidate,
+                requester=requester,
+                person_id=person_id,
+                target=target,
+                level=level,
+                effective_hand_on=effective_hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                action_digest=effective_digest,
+                custody_token=effective_custody,
+                now=moment,
+            ):
+                return candidate
+        return None
+
     def _find_or_decided_access_request(
         self,
         *,
@@ -992,9 +1042,10 @@ class AccessRequests:
         hours: int | None = None,
         person_lacks: bool = False,
         action_digest: str | None = None,
+        custody_token: int | None = None,
         now: datetime | None = None,
     ) -> tuple[AccessRequestV1 | None, AccessRequestV1 | None]:
-        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, duration, and action digest, or one concurrently decided during rebind."""
+        """Find a WAITING access request of this task with the same requester type, target, level, hand-on, lifetime, duration, action digest, and one-time custody token, or one concurrently decided during rebind."""
 
         if not task_id:
             return None, None
@@ -1015,6 +1066,7 @@ class AccessRequests:
                 lifetime=lifetime,
                 hours=hours,
                 action_digest=action_digest,
+                custody_token=custody_token,
                 now=moment,
             ):
                 continue
@@ -1302,6 +1354,7 @@ class AccessRequests:
                 lifetime=lifetime,
                 hours=hours,
                 action_digest=effective_digest,
+                custody_token=effective_custody,
                 now=now,
                 withdraw_waiting=True,
             )
@@ -1316,6 +1369,7 @@ class AccessRequests:
             hours=hours,
             person_lacks=person_lacks,
             action_digest=effective_digest,
+            custody_token=effective_custody,
             now=now,
         )
         if existing is not None:
@@ -1365,6 +1419,7 @@ class AccessRequests:
                 lifetime=lifetime,
                 hours=hours,
                 action_digest=effective_digest,
+                custody_token=effective_custody,
                 now=now,
                 withdraw_waiting=False,
             )
