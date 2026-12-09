@@ -237,6 +237,38 @@ def _drop_any_paused_turn(agent: Any, task_id: str) -> None:
         pending.pop(task_id, None)
 
 
+async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_id: str, message: str) -> None:
+    """Withdraw waiting requests of ``task_id`` (including earlier pre-upgrade agent ids) and end task grants."""
+
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    if not agent_type:
+        return
+    from custom_agents.access_runtime import _ended_request_id, withdraw_waiting_requests_for_agent_type
+
+    requests = await asyncio.to_thread(
+        withdraw_waiting_requests_for_agent_type,
+        agent,
+        task_id,
+        why=message,
+        agent_type=agent_type,
+    )
+    if requests is None or getattr(getattr(task_info, "task", None), "parent_task_id", None):
+        return
+    req_id = _ended_request_id(agent, task_id)
+    if not req_id:
+        return
+    try:
+        await asyncio.to_thread(requests.service.end_task_grants, [req_id])
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED
+        logger.warning(
+            "Task failed for unreadable wait record, but ending task grants raised. "
+            "event=unreadable_wait_end_task_grants_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+
+
 async def _cleanup_failed_unreadable_wait(
     agent: Any,
     manager: Any,
@@ -267,6 +299,8 @@ async def _cleanup_failed_unreadable_wait(
             getattr(agent, "id", "-"),
             type(exc).__name__,
         )
+
+    await _withdraw_requests_and_end_grants(agent, task_info, task_id=task_id, message=message)
 
     finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
     notify = getattr(agent, "_notify_context_after_turn", None)

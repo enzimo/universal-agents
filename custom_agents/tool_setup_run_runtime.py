@@ -376,19 +376,23 @@ def reconcile_setup_run(
     start_pending_access_steps: bool = False,
     relink_access_requests: bool = False,
     update_agent_id: bool = True,
+    rebind_access_requests: bool | None = None,
     person_roles: tuple[str, ...] | None = None,
 ) -> tuple[ToolSetupRunV1, list[AccessRequestV1]]:
     """Reconcile a reused or recovered setup run with its workflow and access store.
 
     Restores missing own-workflow step links, updates ``agent_id`` (and
-    ``person_roles`` when supplied), rebinds waiting access requests to the
-    current agent id, idempotently links them to workflow steps, applies
-    already-decided request statuses, and closes pieces whose request row no
-    longer exists with a warning.
+    ``person_roles`` when supplied), optionally rebinds waiting access requests
+    to the current agent id (defaults to ``update_agent_id``; recovery passes
+    ``rebind_access_requests=False`` after rebinding on the operations lane
+    through ``rebind_waiting_task_requests``), idempotently links them to
+    workflow steps, applies already-decided request statuses, and closes pieces
+    whose request row no longer exists with a warning.
     """
 
     from custom_agents.access_runtime import AuthorizationOff, runtime_requests
 
+    should_rebind_requests = update_agent_id if rebind_access_requests is None else rebind_access_requests
     updates: dict[str, Any] = {}
     if update_agent_id and run.agent_id != str(agent.id):
         updates["agent_id"] = str(agent.id)
@@ -420,7 +424,7 @@ def reconcile_setup_run(
             run,
             piece,
             requests=requests,
-            update_agent_id=update_agent_id,
+            update_agent_id=should_rebind_requests,
             relink_access_requests=relink_access_requests,
         )
         if denied is not None:
@@ -1483,11 +1487,34 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
 
     if run.status != RUN_WAITING:
         return run
+    from custom_agents.access_runtime import AuthorizationOff, rebind_waiting_task_requests
+
     denied_requests: list[AccessRequestV1] = []
     async with _lock(agent, run.run_id):
         current = await _load(agent, run.run_id)
         if current is None or current.status != RUN_WAITING:
             return current or run
+        waiting_request_ids = [
+            piece.request_id
+            for piece in current.pieces
+            if piece.kind == PIECE_ACCESS and piece.request_id and piece.status in {WAITING, PENDING}
+        ]
+
+        current_task_id = current.task_id
+
+        def _check_custody_and_rebind() -> bool:
+            if not holds_task_custody(agent, current_task_id):
+                return False
+            if waiting_request_ids:
+                try:
+                    rebind_waiting_task_requests(agent, current_task_id, waiting_request_ids)
+                except AuthorizationOff:
+                    pass
+            return True
+
+        if not await agent.task_manager.operations_runtime.run(_check_custody_and_rebind):
+            return current
+
         reconciled, initial_denied = await asyncio.to_thread(
             reconcile_setup_run,
             agent,
@@ -1495,6 +1522,7 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
             start_pending_access_steps=True,
             relink_access_requests=True,
             update_agent_id=True,
+            rebind_access_requests=False,
         )
         denied_requests.extend(initial_denied)
         if reconciled != current:
@@ -1506,6 +1534,7 @@ async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetup
                     start_pending_access_steps=True,
                     relink_access_requests=True,
                     update_agent_id=True,
+                    rebind_access_requests=False,
                 )
                 denied_requests.extend(retry_denied)
                 return updated

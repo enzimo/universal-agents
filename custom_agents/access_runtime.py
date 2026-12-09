@@ -1783,7 +1783,7 @@ def rebind_waiting_task_requests(
 
     Shared by ``_on_custody_confirmed_task_requests`` (on ``custody.confirmed``),
     ``access_request_runtime._settle_requests``, and
-    ``tool_setup_run_runtime._reconcile_decided_access_pieces`` so every path
+    ``tool_setup_run_runtime._reconcile_recovered_run`` so every path
     applies the same custody check and task-scoped ``rebind_requests`` call.
     """
 
@@ -2066,7 +2066,16 @@ def _waiting_setup_runs_for_archived_task(agent: Any, task_id: str) -> tuple[Any
         repo = run_repository_for_agent(agent, optional=True)
         if repo is None:
             return None, []
-        runs = [run for run in repo.for_task(team_id=team_id, task_id=task_id) if run.status == RUN_WAITING]
+        readable, unreadable = repo.for_task_partitioned(team_id=team_id, task_id=task_id)
+        for err in unreadable:
+            logger.warning(
+                "Skipping unreadable setup run during archived-task cleanup. "
+                "event=tool_setup_run_unreadable team_id=%s run_id=%s task_id=%s",
+                team_id,
+                getattr(err, "run_id", None) or "-",
+                getattr(err, "task_id", None) or task_id,
+            )
+        runs = [run for run in readable if run.status == RUN_WAITING]
         return repo, runs
     except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
         logger.exception(
@@ -2367,6 +2376,54 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
             by="task_ended",
         )
     clear_refused_actions_for_task(agent, task_id)
+
+
+def withdraw_waiting_requests_for_agent_type(
+    agent: Any,
+    task_id: str,
+    *,
+    why: str,
+    agent_type: str,
+) -> Any:
+    """Withdraw waiting requests of ``task_id`` created by ``agent_type`` (including pre-upgrade agent ids).
+
+    Called only after custody-confirmed failure of an unreadable wait record
+    (``paused_wait_resume.fail_unreadable_wait_task``) so waiting Inbox cards
+    from an earlier process of the same agent type are cleaned up too.
+    """
+
+    try:
+        requests = runtime_requests(agent)
+        store = requests.service.store
+        waiting = [
+            req
+            for req in store.list_requests(agent.team_id, status=AccessRequestStatus.WAITING)
+            if req.task_id == task_id and req.requester_agent_type == agent_type
+        ]
+    except AuthorizationOff:
+        return None
+    except Exception:  # noqa: BLE001 - the task is already FAILED
+        logger.exception(
+            "Could not look up access requests for an unreadable-wait failed task. "
+            "event=access_request_lookup_failed task_id=%s",
+            task_id,
+        )
+        return None
+    for request in waiting:
+        try:
+            requests.withdraw(request.request_id, why=why)
+        except HandDownRefused:
+            continue
+        except Exception:  # noqa: BLE001 - isolate withdraw failure so remaining cleanup continues
+            logger.warning(
+                "Could not withdraw an access request of an unreadable-wait failed task. "
+                "event=access_request_withdraw_failed task_id=%s agent_id=%s request_id=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                request.request_id,
+                exc_info=True,
+            )
+    return requests
 
 
 def _withdraw_waiting_requests(

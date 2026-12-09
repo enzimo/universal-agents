@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from strands import tool
@@ -1165,6 +1165,47 @@ def _wait(agent: Any, run: Any, tool_context: ToolContext) -> Any:
     return run_repository(agent).get(run.run_id) or run
 
 
+def interrupt_setup_run_id(tool_context: Any) -> str | None:
+    """Return the ``run_id`` already bound on a live Strands interrupt for this ``set_up_tools`` call, if any.
+
+    When a crash-window retry reused an existing setup run whose ``run_id`` was
+    derived from an earlier ``tool_use_id``, the resumed live Strands turn calls
+    ``set_up_tools`` again with the retry's ``tool_use_id``. Reading the bound
+    ``run_id`` from the live interrupt state (or test ``ToolCall.response``)
+    ensures the resumed call returns that run's outcome instead of planning a
+    second setup run.
+    """
+
+    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+
+    def _run_id_from(mapping: Any, *, require_response_kind: bool = False) -> str | None:
+        if not isinstance(mapping, Mapping):
+            return None
+        if require_response_kind and mapping.get("kind") != TOOL_SETUP_RUN_RESPONSE_KIND:
+            return None
+        raw = mapping.get("run_id")
+        return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
+
+    interrupt_id_fn = getattr(tool_context, "_interrupt_id", None)
+    if callable(interrupt_id_fn):
+        owner = getattr(tool_context, "agent", None) or getattr(tool_context, "source", None)
+        state = getattr(owner, "_interrupt_state", None) if owner is not None else None
+        interrupts = getattr(state, "interrupts", None)
+        if isinstance(interrupts, Mapping):
+            try:
+                interrupt_id = interrupt_id_fn(TOOL_SETUP_RUN_KIND)
+            except Exception:  # noqa: BLE001 - defensive fallback for non-standard tool contexts
+                interrupt_id = None
+            interrupt_obj = interrupts.get(interrupt_id) if interrupt_id is not None else None
+            if interrupt_obj is not None:
+                found = _run_id_from(getattr(interrupt_obj, "response", None), require_response_kind=True) or _run_id_from(
+                    getattr(interrupt_obj, "reason", None)
+                )
+                if found:
+                    return found
+    return _run_id_from(getattr(tool_context, "response", None), require_response_kind=True)
+
+
 def _set_up(
     tool_ids: list[str], tool_context: ToolContext, *, agent_type: str, purpose: str, level: str,
     extra_steps: list[dict[str, Any]],
@@ -1179,8 +1220,15 @@ def _set_up(
     person, task_id = task_person(agent, start.access)
     if person is None or not task_id:
         raise IdentityRejected("This task works for no person, so there is nobody to set tools up for.")
-    # A resumed call finds the run it started by the tool call's id.
-    run = run_repository(agent).get(run_id_for(person.team_id, task_id, start.tool_use_id))
+    # A resumed call finds the run it paused on (even when crash-window reuse kept an earlier run_id),
+    # falling back to this tool call's deterministic run_id.
+    repo = run_repository(agent)
+    resumed_run_id = interrupt_setup_run_id(tool_context)
+    run = repo.get(resumed_run_id) if resumed_run_id else None
+    if run is not None and run.task_id != task_id:
+        run = None
+    if run is None:
+        run = repo.get(run_id_for(person.team_id, task_id, start.tool_use_id))
     if run is None:
         started = start.run(start.catalog.setup_order(wanted), list(extra_steps or []))
         if isinstance(started, dict):
