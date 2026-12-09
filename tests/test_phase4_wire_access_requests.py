@@ -2680,6 +2680,7 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
     from types import SimpleNamespace
     from strands.interrupt import InterruptException
 
+    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal
     from custom_agents.protocol1_control_work import DecodedAccessDecision
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
@@ -2778,6 +2779,14 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
             reason="retry after crash",
             hand_on=False,
             action_digest=None,
+            requester=AgentPrincipal(
+                agent_id="worker-2",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id="work_wire_reuse",
+            ),
+            person=OWNER,
         )
     assert len(raised_reasons) == 1
     assert raised_reasons[0]["access_request_id"] == "req_original_waiting"
@@ -2934,10 +2943,13 @@ async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_den
 
 
 @pytest.mark.asyncio
-async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_waiting_card(tmp_path: Path) -> None:
-    """C15: when wire_sender returns None (timeout/ambiguous waiter), bind interrupt to matching stored WAITING card."""
+async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_waiting_card(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C15/C18: when wire_sender returns None (timeout/ambiguous waiter), bind interrupt to matching stored WAITING card and log a structured warning."""
 
     import asyncio
+    import logging
     from types import SimpleNamespace
 
     from strands.interrupt import InterruptException, _InterruptState
@@ -3005,32 +3017,36 @@ async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_wa
             _owned_tasks=set(),
             task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
         )
-        with pytest.raises(InterruptException) as raised:
-            await asyncio.to_thread(
-                _request_access_over_wire,
-                agent=fake_agent,
-                requests=reqs,
-                wire_sender=_timeout_wire_sender,
-                tool_context=tool_ctx,
-                task_id="task-c15-timeout",
-                tool_use_id="tu_c15_timeout",
-                target=target,
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.TASK,
-                hours=None,
-                reason="retry with timeout",
-                hand_on=False,
-                action_digest=None,
-                requester=AgentPrincipal(
-                    agent_id="worker-2",
-                    agent_type="WebResearchAgent",
-                    role=AGENT_ROLE_WORKER,
-                    team_id=TEAM,
-                    work_id="work-c15-timeout",
-                ),
-                person=OWNER,
-            )
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(InterruptException) as raised:
+                await asyncio.to_thread(
+                    _request_access_over_wire,
+                    agent=fake_agent,
+                    requests=reqs,
+                    wire_sender=_timeout_wire_sender,
+                    tool_context=tool_ctx,
+                    task_id="task-c15-timeout",
+                    tool_use_id="tu_c15_timeout",
+                    target=target,
+                    level=AccessLevel.WRITE,
+                    lifetime=GrantLifetime.TASK,
+                    hours=None,
+                    reason="retry with timeout",
+                    hand_on=False,
+                    action_digest=None,
+                    requester=AgentPrincipal(
+                        agent_id="worker-2",
+                        agent_type="WebResearchAgent",
+                        role=AGENT_ROLE_WORKER,
+                        team_id=TEAM,
+                        work_id="work-c15-timeout",
+                    ),
+                    person=OWNER,
+                )
         assert raised.value.interrupt.reason["access_request_id"] == "req_stored_timeout"
+        assert "event=access_request_wire_no_reply" in caplog.text
+        assert "bound_request_id=req_stored_timeout" in caplog.text
+        assert "matched=True" in caplog.text
         # Read-only lookup must not have mutated requester_agent_id.
         after = repo.get_request("req_stored_timeout")
         assert after is not None and after.requester_agent_id == "worker-1"

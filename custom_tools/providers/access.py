@@ -34,7 +34,7 @@ from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.decisions import HandDownRefused
-from access_control.entities import AGENT_ROLE_TEAM_LEAD
+from access_control.entities import AGENT_ROLE_TEAM_LEAD, AgentPrincipal, PersonPrincipal
 from access_control.folders import FolderIdError, grantable_folder_id
 from access_control.identity import IdentityRejected
 from access_control.requests import LEVEL_WORDS, AccessRequests, refused_when_applied_text
@@ -510,8 +510,8 @@ def _request_access_over_wire(
     reason: str,
     hand_on: bool,
     action_digest: str | None,
-    requester: Any = None,
-    person: Any = None,
+    requester: AgentPrincipal,
+    person: PersonPrincipal | None,
 ) -> str:
     if lifetime is GrantLifetime.UNTIL and not hours:
         raise ValueError("Give hours for an until access request.")
@@ -574,23 +574,31 @@ def _request_access_over_wire(
         stored_direct = requests.service.store.get_request(request_id)
         if stored_direct is not None and stored_direct.status is not AccessRequestStatus.WAITING:
             return _request_result(stored_direct, requests)
-        if stored_direct is None and requester is not None:
-            find_fn = getattr(requests, "find_matching_request", None)
-            if callable(find_fn):
-                matched = find_fn(
-                    requester=requester,
-                    person=person,
-                    target=target,
-                    level=level,
-                    task_id=task_id,
-                    hand_on=hand_on,
-                    lifetime=lifetime,
-                    hours=hours,
-                    action_digest=action_digest,
-                    custody_token=_live_custody_token(agent, task_id),
-                )
-                if matched is not None:
-                    effective_request_id = matched.request_id
+        matched_stored = stored_direct is not None
+        if stored_direct is None:
+            matched = requests.find_matching_request(
+                requester=requester,
+                person=person,
+                target=target,
+                level=level,
+                task_id=task_id,
+                hand_on=hand_on,
+                lifetime=lifetime,
+                hours=hours,
+                action_digest=action_digest,
+                custody_token=_live_custody_token(agent, task_id),
+            )
+            if matched is not None:
+                effective_request_id = matched.request_id
+                matched_stored = True
+        logger.warning(
+            "Wire access.request received no reply before wait timeout; binding interrupt to resolved request id. "
+            "event=access_request_wire_no_reply task_id=%s sent_request_id=%s bound_request_id=%s matched=%s",
+            task_id,
+            request_id,
+            effective_request_id,
+            matched_stored,
+        )
     return _interrupt_for_wire_access(
         tool_context=tool_context,
         requests=requests,
