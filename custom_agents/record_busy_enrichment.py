@@ -526,7 +526,7 @@ def _writable_folder_keys_for_command(
 
     writable_paths: list[Path] = []
     if unconfined:
-        if authorization_enabled(agent):
+        if authorization_enabled(getattr(agent, "authorization_config", None)):
             # F13: Filter writable data folders through code_access so ungranted data folders are
             # neither leaked from local DB nor allowed to poison remote shared_work.check chunks.
             writable_paths.extend(Path(r) for r in getattr(scope, "roots", ()))
