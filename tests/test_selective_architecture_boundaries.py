@@ -4,6 +4,9 @@ Ensures:
 - ``custom_messages`` does not statically or transitively import ``model_providers``.
 - Endpoint primitives moved to ``custom_messages.endpoints`` are never imported from
   ``model_providers.endpoints`` anywhere in the repository.
+- ``assistant_gateway.onboarding_web`` does not statically or transitively import
+  ``team_transfer`` (onboarding mounts ``team_transfer.onboarding_import`` through
+  ``assistant_gateway.onboarding_web.extensions``).
 """
 
 from __future__ import annotations
@@ -83,3 +86,45 @@ def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> No
                     if alias.name in moved:
                         violations.append((path.relative_to(REPO_ROOT).as_posix(), alias.name))
     assert violations == []
+
+
+def test_onboarding_web_does_not_import_team_transfer() -> None:
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "assistant_gateway" / "onboarding_web").rglob("*.py"):
+        for imported in _imports(path):
+            if imported == "team_transfer" or imported.startswith("team_transfer."):
+                violations.append((path.relative_to(REPO_ROOT).as_posix(), imported))
+    assert violations == []
+
+
+def test_importing_onboarding_web_server_does_not_load_onboarding_import() -> None:
+    """Importing onboarding_web.server never loads team_transfer.onboarding_import or review/service modules.
+
+    Note: on release/0.10 (without transfer_codec), assistant_gateway.application still imports
+    team_transfer.export_requests, so this probe specifically verifies that onboarding_web does
+    not pull in onboarding_import, review_session, review, service, or credential_handover.
+    """
+
+    probe = """
+import sys
+import assistant_gateway.onboarding_web.server
+
+forbidden = (
+    "team_transfer.onboarding_import",
+    "team_transfer.review",
+    "team_transfer.review_session",
+    "team_transfer.service",
+    "team_transfer.credential_handover",
+)
+loaded = sorted(name for name in sys.modules if name in forbidden)
+if loaded:
+    raise SystemExit("onboarding_web.server import loaded forbidden team_transfer modules: " + ", ".join(loaded))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout

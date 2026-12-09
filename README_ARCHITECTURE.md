@@ -7643,7 +7643,9 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   the passphrase is collected, not only when the page is read.
 - **Two pages, one review.** The operator's loopback page (`team review`,
   `team_transfer.review_web`) and onboarding's **Import a team export**
-  (`assistant_gateway.onboarding_web.team_import`, for an export copied into
+  (`team_transfer.onboarding_import`, mounted through
+  `assistant_gateway.onboarding_web.extensions` from `assistant_cli._onboard_web`,
+  for an export copied into
   `InstanceLayout.import_dir`) both run `team_transfer.review_session`: the
   same selection, edits, schedule confirmation, validated digest and import,
   with readable record names from `team_transfer.titles`. Each page decides who

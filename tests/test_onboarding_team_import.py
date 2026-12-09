@@ -33,6 +33,7 @@ from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_transfer.broker_credentials import BrokerCredentialsSection
 from team_transfer.credential_handover import import_handed_over_credentials
 from team_transfer.crypto import new_key_derivation
+from team_transfer.onboarding_import import create_team_import_extension
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.schedules import SchedulesSection
@@ -111,7 +112,8 @@ async def _export(
 
 def _onboarding(root: Path) -> OnboardingWebService:
     service = OnboardingWebService(
-        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root), restart_on_complete=True)
+        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(root), restart_on_complete=True),
+        extensions=(create_team_import_extension,),
     )
     service.completion_event = asyncio.Event()
     return service
@@ -299,3 +301,156 @@ async def _validated_import(client) -> tuple[dict[str, str], str]:
     validation = await (await client.post("/api/team-import/validate", json={}, headers=headers)).json()
     assert validation["valid"], validation
     return headers, validation["digest"]
+
+
+@pytest.mark.asyncio
+async def test_onboarding_extension_port_mounts_team_import_only_when_injected(tmp_path: Path) -> None:
+    import inspect
+
+    from assistant_gateway.onboarding_web.server import run_onboarding_web, start_onboarding_web_service
+
+    for entrypoint in (start_onboarding_web_service, run_onboarding_web):
+        param = inspect.signature(entrypoint).parameters["extensions"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is inspect.Parameter.empty
+
+    bare = OnboardingWebService(OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(tmp_path / "bare")))
+    async with TestClient(TestServer(bare.build_app())) as client:
+        assert (await client.get("/health")).status == 200
+        assert (await client.get("/api/team-import/exports")).status == 404
+
+    with_import = _onboarding(tmp_path / "mounted")
+    async with TestClient(TestServer(with_import.build_app())) as client:
+        assert (await client.get("/team-import")).status == 200
+        assert (await client.get("/api/team-import/exports")).status == 200
+
+
+@pytest.mark.asyncio
+async def test_team_import_closes_and_removes_files_when_post_commit_completion_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: post-commit _completion errors still close the reader and remove temporary import files."""
+    from team_transfer import onboarding_import
+
+    exported = await _export(tmp_path, monkeypatch)
+    root = tmp_path / "post_commit_fail"
+    (root / "import").mkdir(parents=True)
+    archive_copy = root / "import" / "team.uatransfer"
+    shutil.copy(exported, archive_copy)
+    service = _onboarding(root)
+    team_import = service.extensions[0]
+
+    def boom(_layout, _opened):
+        raise RuntimeError("post-commit completion failed")
+
+    monkeypatch.setattr(onboarding_import, "_completion", boom)
+
+    async with TestClient(TestServer(service.build_app())) as client:
+        headers, digest = await _validated_import(client)
+        review_dir = team_import._open.review_dir
+        assert review_dir.exists()
+
+        response = await client.post(
+            "/api/team-import/import",
+            json={"digest": digest},
+            headers=headers,
+        )
+        assert response.status == 500
+
+    assert team_import._open is None
+    assert team_import._importing is False
+    assert not archive_copy.exists()
+    assert not review_dir.exists()
+
+    # close() also clears self._open even when reader.close() raises.
+    class _BrokenReader:
+        def close(self) -> None:
+            raise OSError("close failed")
+
+    team_import._open = onboarding_import._OpenImport(
+        reader=_BrokenReader(),  # type: ignore[arg-type]
+        archive_path=archive_copy,
+        review_dir=review_dir,
+        token="tok",
+        session=None,
+        exported_secrets_source="env_file",
+    )
+    with pytest.raises(OSError, match="close failed"):
+        await team_import.close()
+    assert team_import._open is None
+
+
+@pytest.mark.asyncio
+async def test_onboarding_web_cleanup_isolates_failing_extension_close(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F6: one extension failing during shutdown must not block remaining extension close() calls."""
+    closed: list[str] = []
+
+    class _FailingExtension:
+        def add_routes(self, _app) -> None:
+            return None
+
+        async def close(self, _app=None) -> None:
+            closed.append("first")
+            raise RuntimeError("extension close exploded")
+
+    class _HealthyExtension:
+        def add_routes(self, _app) -> None:
+            return None
+
+        async def close(self, _app=None) -> None:
+            closed.append("second")
+
+    service = OnboardingWebService(
+        OnboardingWebSettings(host="127.0.0.1", port=18090, instance_root=str(tmp_path / "cleanup")),
+        extensions=(lambda _ctx: _FailingExtension(), lambda _ctx: _HealthyExtension()),
+    )
+    with caplog.at_level("WARNING"):
+        async with TestClient(TestServer(service.build_app())) as client:
+            assert (await client.get("/health")).status == 200
+
+    assert closed == ["first", "second"]
+    assert "event=onboarding_extension_close_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_assistant_cli_onboard_web_mounts_team_import_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7: assistant_cli._onboard_web passes create_team_import_extension and serves /team-import routes."""
+    import argparse
+
+    import assistant_cli
+    from assistant_gateway.onboarding_web import server as onboarding_server
+
+    captured: dict[str, object] = {}
+
+    async def fake_run_onboarding_web(settings, *, extensions) -> None:
+        captured["settings"] = settings
+        captured["extensions"] = extensions
+
+    monkeypatch.setattr(onboarding_server, "run_onboarding_web", fake_run_onboarding_web)
+    args = argparse.Namespace(
+        env=None,
+        host="127.0.0.1",
+        port=18095,
+        instance_root=str(tmp_path / "cli_onboard"),
+        base_config=None,
+        base_env_file=None,
+        restart_on_complete=False,
+    )
+    await assistant_cli._onboard_web(args)
+
+    assert captured["extensions"] == (create_team_import_extension,)
+    service = OnboardingWebService(
+        captured["settings"],  # type: ignore[arg-type]
+        extensions=captured["extensions"],  # type: ignore[arg-type]
+    )
+    async with TestClient(TestServer(service.build_app())) as client:
+        page = await client.get("/team-import")
+        exports = await client.get("/api/team-import/exports")
+        assert page.status == 200
+        assert exports.status == 200
+        body = await exports.json()
+        assert body["exports"] == []
