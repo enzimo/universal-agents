@@ -137,30 +137,29 @@ def _store_allowed(
         _keep((*key_prefix, _SCOPE_FILE, chain[0]))
 
 
-def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: AccessLevel) -> AccessDecisionV1 | None:
-    """The decision for one file or folder use, or None with authorization off."""
-
-    # The switch is read first: with authorization off nothing else is needed.
-    if not authorization_enabled(getattr(agent, "authorization_config", None)):
-        return None
-    access = runtime_access(agent)
-    assert access.service is not None
+def _identity_refusal(
+    target_id: str, *, is_file: bool, level: AccessLevel, exc: Exception
+) -> AccessDecisionV1:
     operation = f"{'file' if is_file else 'folder'}.{level.value}"
-    try:
-        principal, person, task_id = task_access(agent, access)
-    except (IdentityRejected, ValueError) as exc:
-        return AccessDecisionV1(
-            allowed=False,
-            tool_id=FILES_TOOL_ID,
-            operation=operation,
-            level=level,
-            folder_id=target_id,
-            reason=f"Nobody verifiably asked for this task ({exc}).",
-            next_step="Tell the person; their request needs to come through the gateway again.",
-        )
-    chain = folder_chain(target_id)
-    version = access.service.store.version(access.team_id)
-    key_prefix = (
+    return AccessDecisionV1(
+        allowed=False,
+        tool_id=FILES_TOOL_ID,
+        operation=operation,
+        level=level,
+        folder_id=target_id,
+        reason=f"Nobody verifiably asked for this task ({exc}).",
+        next_step="Tell the person; their request needs to come through the gateway again.",
+    )
+
+
+def _cache_base_prefix(
+    access: Any,
+    version: int,
+    principal: Any,
+    person: Any,
+    task_id: str | None,
+) -> tuple[Any, ...]:
+    return (
         access.team_id,
         version,
         principal.agent_id,
@@ -171,18 +170,84 @@ def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: Acces
         task_id,
         person.person_id if person else None,
         tuple(sorted(person.roles)) if person else (),
-        level,
     )
-    if _is_kept(key_prefix, chain, is_file=is_file):
-        return AccessDecisionV1(
-            allowed=True, tool_id=FILES_TOOL_ID, operation=operation, level=level, folder_id=chain[0], reason="allowed"
-        )
+
+
+def _kept_decision(
+    key_prefix: tuple[Any, ...],
+    chain: list[str],
+    *,
+    is_file: bool,
+    level: AccessLevel,
+) -> AccessDecisionV1 | None:
+    if not _is_kept(key_prefix, chain, is_file=is_file):
+        return None
+    operation = f"{'file' if is_file else 'folder'}.{level.value}"
+    return AccessDecisionV1(
+        allowed=True,
+        tool_id=FILES_TOOL_ID,
+        operation=operation,
+        level=level,
+        folder_id=chain[0],
+        reason="allowed",
+    )
+
+
+def _active_call(access: Any, principal: Any, person: Any, task_id: str | None) -> Any:
     identity_key = tool_call_identity_key(
         team_id=access.team_id,
         principal=principal,
         person=person,
     )
-    active = active_call_for(task_id, identity_key)
+    return active_call_for(task_id, identity_key)
+
+
+def _store_if_reusable(
+    service: Any,
+    key_prefix: tuple[Any, ...],
+    principal: Any,
+    person: Any,
+    chain: list[str],
+    *,
+    is_file: bool,
+    level: AccessLevel,
+    decision: AccessDecisionV1,
+    consume: bool,
+) -> None:
+    # With consume=False, decide_all leaves consumed_grant_ids empty even when
+    # the allow relied on a one-time grant, so never cache non-consuming checks.
+    if consume and decision.allowed and not decision.consumed_grant_ids:
+        _store_allowed(
+            service,
+            key_prefix,
+            principal,
+            person,
+            chain,
+            is_file=is_file,
+            level=level,
+            decision=decision,
+        )
+
+
+def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: AccessLevel) -> AccessDecisionV1 | None:
+    """The decision for one file or folder use, or None with authorization off."""
+
+    # The switch is read first: with authorization off nothing else is needed.
+    if not authorization_enabled(getattr(agent, "authorization_config", None)):
+        return None
+    access = runtime_access(agent)
+    assert access.service is not None
+    try:
+        principal, person, task_id = task_access(agent, access)
+    except (IdentityRejected, ValueError) as exc:
+        return _identity_refusal(target_id, is_file=is_file, level=level, exc=exc)
+    chain = folder_chain(target_id)
+    version = access.service.store.version(access.team_id)
+    key_prefix = (*_cache_base_prefix(access, version, principal, person, task_id), level)
+    kept = _kept_decision(key_prefix, chain, is_file=is_file, level=level)
+    if kept is not None:
+        return kept
+    active = _active_call(access, principal, person, task_id)
     decision = access.service.decide_folder(
         agent=principal,
         person=person,
@@ -196,22 +261,25 @@ def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: Acces
     )
     if active is not None:
         observe_in_tool_decisions(active=active, decisions=(decision,))
-    if decision.allowed and not decision.consumed_grant_ids:
-        _store_allowed(
-            access.service,
-            key_prefix,
-            principal,
-            person,
-            chain,
-            is_file=is_file,
-            level=level,
-            decision=decision,
-        )
+    _store_if_reusable(
+        access.service,
+        key_prefix,
+        principal,
+        person,
+        chain,
+        is_file=is_file,
+        level=level,
+        decision=decision,
+        consume=True,
+    )
     return decision
 
 
 def decide_folders_use(
-    agent: Any, checks: Sequence[FolderCheck]
+    agent: Any,
+    checks: Sequence[FolderCheck],
+    *,
+    consume: bool = True,
 ) -> tuple[AccessDecisionV1, ...] | None:
     """Decide one or more file/folder checks together with all-or-nothing one-time consumption, or None with auth off."""
 
@@ -222,49 +290,20 @@ def decide_folders_use(
     access = runtime_access(agent)
     assert access.service is not None
     first = checks[0]
-    first_op = f"{'file' if first.is_file else 'folder'}.{first.level.value}"
     try:
         principal, person, task_id = task_access(agent, access)
     except (IdentityRejected, ValueError) as exc:
-        return (
-            AccessDecisionV1(
-                allowed=False,
-                tool_id=FILES_TOOL_ID,
-                operation=first_op,
-                level=first.level,
-                folder_id=first.target_id,
-                reason=f"Nobody verifiably asked for this task ({exc}).",
-                next_step="Tell the person; their request needs to come through the gateway again.",
-            ),
-        )
+        return (_identity_refusal(first.target_id, is_file=first.is_file, level=first.level, exc=exc),)
     version = access.service.store.version(access.team_id)
-    base_prefix = (
-        access.team_id,
-        version,
-        principal.agent_id,
-        principal.agent_type,
-        principal.role,
-        principal.work_id,
-        principal.schedule_id,
-        task_id,
-        person.person_id if person else None,
-        tuple(sorted(person.roles)) if person else (),
-    )
+    base_prefix = _cache_base_prefix(access, version, principal, person, task_id)
     results: list[AccessDecisionV1 | None] = [None] * len(checks)
     uncached: list[tuple[int, FolderCheck, list[str], tuple[Any, ...]]] = []
     for index, check in enumerate(checks):
         chain = folder_chain(check.target_id)
         key_prefix = (*base_prefix, check.level)
-        operation = f"{'file' if check.is_file else 'folder'}.{check.level.value}"
-        if _is_kept(key_prefix, chain, is_file=check.is_file):
-            results[index] = AccessDecisionV1(
-                allowed=True,
-                tool_id=FILES_TOOL_ID,
-                operation=operation,
-                level=check.level,
-                folder_id=chain[0],
-                reason="allowed",
-            )
+        kept = _kept_decision(key_prefix, chain, is_file=check.is_file, level=check.level)
+        if kept is not None:
+            results[index] = kept
             continue
         uncached.append(
             (
@@ -281,18 +320,13 @@ def decide_folders_use(
         )
     if not uncached:
         return tuple(item for item in results if item is not None)
-    identity_key = tool_call_identity_key(
-        team_id=access.team_id,
-        principal=principal,
-        person=person,
-    )
-    active = active_call_for(task_id, identity_key)
+    active = _active_call(access, principal, person, task_id)
     decisions = access.service.decide_all(
         agent=principal,
         person=person,
         checks=tuple(item[1] for item in uncached),
         task_id=principal.work_id,
-        consume=True,
+        consume=consume,
         operation_id=active.operation_id if active is not None else None,
     )
     if active is not None:
@@ -301,17 +335,17 @@ def decide_folders_use(
     if denied is not None:
         return (denied,)
     for (index, check, chain, key_prefix), decision in zip(uncached, decisions, strict=True):
-        if decision.allowed and not decision.consumed_grant_ids:
-            _store_allowed(
-                access.service,
-                key_prefix,
-                principal,
-                person,
-                chain,
-                is_file=check.is_file,
-                level=check.level,
-                decision=decision,
-            )
+        _store_if_reusable(
+            access.service,
+            key_prefix,
+            principal,
+            person,
+            chain,
+            is_file=check.is_file,
+            level=check.level,
+            decision=decision,
+            consume=consume,
+        )
         results[index] = decision
     return tuple(item for item in results if item is not None)
 

@@ -577,6 +577,7 @@ def test_notify_user_runs_agent_file_access_before_gateway_validation(
     gw_cfg.delivery.default_target.channel_name = "cli"
     gw_cfg.user.canonical_user_id = "alice"
     gw_cfg.manager.manager_agent_id = "manager_1"
+    gw_cfg.state.storage.sqlite.path = str(layout.root / "manager.db")
     cfg_path = gw_cfg.save(layout.root / "instance_config.yaml")
 
     agent = _make_agent(layout, "alice")
@@ -660,3 +661,150 @@ def test_notify_user_runs_agent_file_access_before_gateway_validation(
     assert sim.stat_calls == []
 
     agent.team_comms.send_message.assert_not_awaited()
+
+
+def test_notify_user_refuses_blocked_path_alongside_outside_path_without_spending_one_time_grant(
+    layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C13 / F6 (SEC-3): an outside attachment never bypasses access checks on a blocked path or spends/caches one-time grants."""
+
+    from unittest.mock import AsyncMock
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents import folder_access
+    from custom_tools.providers.communication import notify_user
+
+    finance_dir = layout.team_dir / "finance"
+    finance_dir.mkdir(parents=True, exist_ok=True)
+    (finance_dir / "payroll.csv").write_text("salary,100000\n", encoding="utf-8")
+
+    once_dir = layout.root.parent / "notify_once_box"
+    once_dir.mkdir(parents=True, exist_ok=True)
+    (once_dir / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    outside_file = layout.root.parent / "outside_host.txt"
+    outside_file.write_text("outside", encoding="utf-8")
+
+    gw_cfg = GatewayInstanceConfig.create(
+        instance_name="notify-mixed-test",
+        instance_root=str(layout.root),
+        team_id=TEAM,
+        timezone="UTC",
+    )
+    gw_cfg.delivery.default_target.channel_name = "cli"
+    gw_cfg.user.canonical_user_id = "alice"
+    gw_cfg.manager.manager_agent_id = "manager_1"
+    gw_cfg.state.storage.sqlite.path = str(layout.root / "manager.db")
+    cfg_path = gw_cfg.save(layout.root / "instance_config.yaml")
+
+    agent = _make_agent(layout, "alice")
+    agent.instance_config_path = str(cfg_path)
+    agent.team_comms = SimpleNamespace(send_message=AsyncMock())
+    set_agent_ref(agent)
+    store_data_folder(agent.task_manager.storage_settings, "once_box", once_dir, team_id=TEAM)
+    _store_grant(agent, target_id="team/finance", kind=GrantKind.BLOCK, level=AccessLevel.FULL)
+
+    access = access_runtime.runtime_access(agent)
+    service = access.service
+    assert service is not None
+    principal, _person, _task_id = access_runtime.task_access(agent, access)
+    _store_grant(
+        agent,
+        target_id="data/once_box",
+        kind=GrantKind.ACCESS,
+        level=AccessLevel.READ,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+    )
+    one_time = GrantV1(
+        grant_id=new_id("grant"),
+        team_id=TEAM,
+        kind=GrantKind.ACCESS,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{agent.named_agent_type}"),
+        target=TargetRefV1(kind=TargetKind.FOLDER, id="data/once_box"),
+        level=AccessLevel.READ,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=principal.work_id,
+        uses_remaining=1,
+        for_person_id="alice",
+        granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+        reason="One-time read.",
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    service.store.create(one_time)
+    folder_access.forget_kept_answers()
+
+    sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
+    install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
+
+    # 1. [outside_path, blocked missing file] -> refuses index 1 by access decision, no 'does not exist', 0 disk stats.
+    sim.stat_calls.clear()
+    missing_res = notify_user._tool_func(
+        message="Mixed attachments.",
+        attachments=[{"path": str(outside_file)}, {"path": str(finance_dir / "missing_secret.csv")}],
+    )
+    assert missing_res["status"] == "error"
+    assert any("attachments[1].path cannot be sent:" in err for err in missing_res["attachment_errors"])
+    assert all("does not exist" not in err for err in missing_res["attachment_errors"])
+    assert sim.stat_calls == []
+
+    # 2. [outside_path, blocked case-mismatched file] -> refuses index 1 without leaking on-disk spelling, 0 disk stats.
+    sim.stat_calls.clear()
+    spelling_res = notify_user._tool_func(
+        message="Mixed attachments.",
+        attachments=[{"path": str(outside_file)}, {"path": str(finance_dir / "PAYROLL.csv")}],
+    )
+    assert spelling_res["status"] == "error"
+    assert any("attachments[1].path cannot be sent:" in err for err in spelling_res["attachment_errors"])
+    assert all("payroll.csv" not in err for err in spelling_res["attachment_errors"])
+    assert sim.stat_calls == []
+
+    # 3. [outside_path, one-time allowed file, blocked file] -> refuses index 2, 0 disk stats, one-time grant unspent.
+    sim.stat_calls.clear()
+    trio_res = notify_user._tool_func(
+        message="Mixed attachments.",
+        attachments=[
+            {"path": str(outside_file)},
+            {"path": str(once_dir / "chart.png")},
+            {"path": str(finance_dir / "PAYROLL.csv")},
+        ],
+    )
+    assert trio_res["status"] == "error"
+    assert any("attachments[2].path cannot be sent:" in err for err in trio_res["attachment_errors"])
+    assert all("payroll.csv" not in err for err in trio_res["attachment_errors"])
+    assert sim.stat_calls == []
+    assert service.store.get(one_time.grant_id).uses_remaining == 1
+
+    # 4. [outside_path, one-time allowed file] -> fails on outside path, leaves one-time grant unspent AND uncached.
+    pair_res = notify_user._tool_func(
+        message="Mixed attachments.",
+        attachments=[{"path": str(outside_file)}, {"path": str(once_dir / "chart.png")}],
+    )
+    assert pair_res["status"] == "error"
+    assert service.store.get(one_time.grant_id).uses_remaining == 1
+
+    sent_outbound = AsyncMock()
+    monkeypatch.setattr("custom_agents.protocol1_work.send_agent_outbound", sent_outbound)
+
+    # 4b. Invalid attachment metadata with a one-time allowed file leaves the one-time grant unspent and uncached.
+    bad_kind_res = notify_user._tool_func(
+        message="Bad metadata.",
+        attachments=[{"path": str(once_dir / "chart.png"), "kind": "audio"}],
+    )
+    assert bad_kind_res["status"] == "error"
+    assert service.store.get(one_time.grant_id).uses_remaining == 1
+
+    # Subsequent valid call spends the one-time grant once; a third call is refused (proving consume=False did not cache).
+    ok_res = notify_user._tool_func(
+        message="Valid attachment.",
+        attachments=[{"path": str(once_dir / "chart.png")}],
+    )
+    assert ok_res["status"] == "success", ok_res
+    assert sent_outbound.await_count == 1
+    assert service.store.get(one_time.grant_id).uses_remaining == 0
+
+    third_res = notify_user._tool_func(
+        message="Third call.",
+        attachments=[{"path": str(once_dir / "chart.png")}],
+    )
+    assert third_res["status"] == "error"
+    assert any("attachments[0].path cannot be sent:" in err for err in third_res["attachment_errors"])

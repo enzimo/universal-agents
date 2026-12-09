@@ -954,3 +954,53 @@ def test_move_file_and_check_readable_paths_are_atomic_with_one_time_grants(
     assert not (box_a / "two.txt").exists() and (box_b / "two_moved.txt").read_text(encoding="utf-8") == "world"
     assert service.store.get(grant_a2.grant_id).uses_remaining == 0
     assert service.store.get(grant_b2.grant_id).uses_remaining == 0
+
+
+def test_decide_folders_use_non_consuming_never_spends_or_caches_one_time_grant(
+    layout: InstanceLayout, tmp_path: Path
+) -> None:
+    """C13: decide_folders_use(consume=False) evaluates one-time grants without spending or caching them."""
+
+    from access_control.decisions import FolderCheck
+    from custom_agents.access_runtime import task_access
+
+    agent = _authorized_agent(layout, "alice", agent_type="WebResearchAgent")
+    access = runtime_access(agent)
+    service = access.service
+    assert service is not None
+    _register_data_folder(layout, tmp_path, service, "preview_once")
+    principal, _person, _task_id = task_access(agent, access)
+
+    service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/preview_once"),
+            level=AccessLevel.READ,
+        ),
+    )
+    one_time = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/preview_once"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+    check = FolderCheck(target_id="data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+
+    preview = folder_access.decide_folders_use(agent, (check,), consume=False)
+    assert preview is not None and len(preview) == 1 and preview[0].allowed
+    assert service.store.get(one_time.grant_id).uses_remaining == 1
+
+    # Consuming call must still spend the one-time grant (not hit a cached allow), and a follow-up must be denied.
+    spent = folder_access.decide_folder_use(agent, "data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+    assert spent is not None and spent.allowed
+    assert service.store.get(one_time.grant_id).uses_remaining == 0
+
+    after = folder_access.decide_folder_use(agent, "data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+    assert after is not None and not after.allowed

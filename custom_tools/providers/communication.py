@@ -192,7 +192,9 @@ def _precheck_attachment_access(agent: Any, raw_attachments: Any) -> List[str]:
         return [coerce_error]
     if not paths:
         return []
-    checked = file_access.check_readable_paths([raw_path for _index, raw_path in paths], agent=agent)
+    checked = file_access.check_readable_paths(
+        [raw_path for _index, raw_path in paths], agent=agent, consume=False
+    )
     return [
         f"attachments[{paths[pos][0]}].path cannot be sent: {exc}"
         for pos, exc in checked
