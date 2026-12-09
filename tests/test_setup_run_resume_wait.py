@@ -1106,3 +1106,254 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
     assert len(woken) == 1
     blocker = get_human_interaction_blocker(manager, TASK)
     assert blocker is not None and answer_held(blocker, AGENT_ID)
+
+
+# -- CP4b: unreadable setup runs, shared request routing, and recovery reconciliation -----
+
+
+@pytest.mark.asyncio
+async def test_cp4b_unreadable_setup_run_fails_on_recovery_and_page_result_and_skips_other_access_wait(
+    lead, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CP4b: unreadable setup runs fail cleanly via fail_unreadable_wait_task and never block unrelated access waits."""
+
+    import json
+    from datetime import datetime, timezone
+
+    from custom_agents import tool_setup_runtime
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
+
+    lead._send_task_error_response = AsyncMock()
+    repo = run_repository(lead)
+
+    def _insert_unreadable(run_id: str, task_id: str, status: str = "waiting") -> None:
+        bad = ToolSetupRunV1(
+            run_id=run_id,
+            team_id="team",
+            person_id="jordan",
+            task_id=task_id,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            pieces=(RunPieceV1(piece_id="sign_in", tool_id="cli:github", kind="sign_in", status="waiting"),),
+        ).model_dump(mode="json")
+        bad["legacy_extra_field"] = "old"
+        with repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, "team", task_id, status, 1, _now(), json.dumps(bad)),
+            )
+            conn.commit()
+
+    # 1. Task waiting on an access_request blocker alongside an unreadable historical setup run:
+    #    on_access_decided skips the unreadable run and returns False so access_request_runtime handles it.
+    _insert_unreadable("run-old-hist", TASK, status="finished")
+    record_human_interaction_blocker(
+        lead.task_manager, TASK, {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-other"}
+    )
+    req = AccessRequestV1(
+        request_id="req-other",
+        team_id="team",
+        requester_agent_id=AGENT_ID,
+        requester_agent_type="TeamArchitect",
+        person_id="jordan",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.READ,
+        reason="Read",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.on_access_decided(lead, req) is False
+    assert "event=tool_setup_run_unreadable_skipped_for_access_decision" in caplog.text
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
+    lead._send_task_error_response.assert_not_awaited()
+
+    # 2. Task actively waiting on an unreadable setup run: incoming page result fails it cleanly with UNREADABLE.
+    caplog.clear()
+    _insert_unreadable("run-bad-page", TASK, status="waiting")
+    record_human_interaction_blocker(
+        lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-bad-page", "interrupt_id": "i-bad"}
+    )
+    page_result = ToolSetupResultV1(
+        parent_task_id=TASK,
+        setup_request_id="setup-req-bad",
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        status="completed",
+        source="task_request",
+    )
+    with caplog.at_level(logging.WARNING):
+        await tool_setup_runtime.handle_tool_setup_result(
+            lead, page_result, MessageHeader(from_agent_id="gateway"), MessageMeta()
+        )
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+    archived = lead.task_manager.get_task_from_db(TASK)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    lead._send_task_error_response.assert_awaited_once()
+    assert lead._send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    assert "event=tool_setup_run_unreadable_failed" in caplog.text
+
+    # 3. Recovery pass (resume_ended_setup_runs) on another task waiting on an unreadable setup run fails it cleanly.
+    caplog.clear()
+    lead._send_task_error_response.reset_mock()
+    task2 = "task-bad-recovery"
+    assert lead.task_manager.add_task(
+        Task(task_id=task2, task_type=MessageMetaType.REQUEST, problem_statement="Setup"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id="jordan",
+    )
+    assert lead.task_manager.get_next_task_to_process() == task2
+    lead.task_manager.update_main_task_state(task2, ProgressState.WAITING, _now())
+    _insert_unreadable("run-bad-rec", task2, status="waiting")
+    record_human_interaction_blocker(
+        lead.task_manager, task2, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-bad-rec", "interrupt_id": "i-rec"}
+    )
+    lead._setup_run_check_after = 0.0
+    with caplog.at_level(logging.WARNING):
+        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=100.0, at_start=True) == 0
+    assert get_human_interaction_blocker(lead.task_manager, task2) is None
+    archived2 = lead.task_manager.get_task_from_db(task2)
+    assert archived2 is not None and archived2["status"] == ProgressState.FAILED
+    lead._send_task_error_response.assert_awaited_once()
+    assert "event=tool_setup_run_unreadable_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_request_blocker(
+    lead,
+) -> None:
+    """CP4b: if an access_request blocker reused a request id from a stopped setup run, on_access_decided returns False."""
+
+    from datetime import datetime, timezone
+
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
+    from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    run_repository(lead).create(
+        ToolSetupRunV1(
+            run_id="run-superseded",
+            team_id="team",
+            person_id="jordan",
+            task_id=TASK,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            status=RUN_STOPPED,
+            stop_reason=STOP_REASON_SUPERSEDED,
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-shared",
+                ),
+            ),
+        )
+    )
+    record_human_interaction_blocker(
+        lead.task_manager, TASK, {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-shared"}
+    )
+    req = AccessRequestV1(
+        request_id="req-shared",
+        team_id="team",
+        requester_agent_id=AGENT_ID,
+        requester_agent_type="TeamArchitect",
+        person_id="jordan",
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+        level=AccessLevel.READ,
+        reason="Read",
+        task_id=TASK,
+        status=AccessRequestStatus.GRANTED,
+        created_at_utc=datetime.now(timezone.utc),
+    )
+
+    assert await tool_setup_run_runtime.on_access_decided(lead, req) is False
+    updated = run_repository(lead).get("run-superseded")
+    assert updated is not None and updated.pieces[0].status == DONE
+
+
+@pytest.mark.asyncio
+async def test_cp4b_recovery_reconciles_missing_access_request_row_and_resumes_task(
+    lead, woken: list, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CP4b: recovery closes a waiting setup-run access piece whose request row vanished and resumes the task."""
+
+    from types import SimpleNamespace as _NS
+
+    from custom_agents import access_runtime
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.tool_setup_runs import RUN_STOPPED
+
+    run_repository(lead).create(
+        ToolSetupRunV1(
+            run_id="run-missing-req",
+            team_id="team",
+            person_id="jordan",
+            task_id=TASK,
+            agent_id=AGENT_ID,
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            interrupt_id="i-missing",
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-vanished",
+                ),
+            ),
+        )
+    )
+    record_human_interaction_blocker(
+        lead.task_manager,
+        TASK,
+        {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-missing-req", "interrupt_id": "i-missing"},
+    )
+    fake_store = _NS(get_request=lambda _rid: None)
+    fake_reqs = _NS(service=_NS(store=fake_store), notify_stored=lambda _r: None)
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: fake_reqs)
+    monkeypatch.setattr(tool_setup_run_runtime, "_names", lambda _a, _r: {"cli:github": "GitHub"})
+    monkeypatch.setattr(tool_setup_run_runtime, "complete_access_steps", lambda _a, _r: 0)
+
+    lead._setup_run_check_after = 0.0
+    with caplog.at_level(logging.WARNING):
+        resumed = await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=200.0, at_start=True)
+
+    assert resumed == 1
+    assert "event=tool_setup_run_access_request_missing" in caplog.text
+    after = run_repository(lead).get("run-missing-req")
+    assert after is not None and after.status == RUN_STOPPED
+    assert "no longer exists" in after.pieces[0].note
+    assert get_human_interaction_blocker(lead.task_manager, TASK) is None
+    assert lead.task_manager.get_task_info(TASK).state == ProgressState.ACCEPTED
+    directive = lead.task_manager.read_runtime_resume_directive(TASK) or ""
+    assert "no longer exists" in directive

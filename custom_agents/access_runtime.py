@@ -2613,6 +2613,26 @@ def _recovery_cleanup_decision(
 def _waiting_setup_runs_for_recovery(setup_run_repository: Any, team_id: str) -> list[Any]:
     if setup_run_repository is None:
         return []
+    list_partitioned = getattr(setup_run_repository, "list_waiting_partitioned", None)
+    if callable(list_partitioned):
+        try:
+            readable, unreadable = list_partitioned(team_id=team_id)
+        except Exception:  # noqa: BLE001 - request sweep continues; next pass retries
+            logger.exception(
+                "Could not list waiting setup runs during finished-task recovery. "
+                "event=finished_task_setup_runs_lookup_failed team_id=%s",
+                team_id,
+            )
+            return []
+        for err in unreadable:
+            logger.warning(
+                "Skipping unreadable WAITING setup run during finished-task recovery. "
+                "event=tool_setup_run_unreadable team_id=%s run_id=%s task_id=%s",
+                team_id,
+                getattr(err, "run_id", None) or "-",
+                getattr(err, "task_id", None) or "-",
+            )
+        return list(readable)
     list_waiting = getattr(setup_run_repository, "list_waiting", None)
     if not callable(list_waiting):
         return []

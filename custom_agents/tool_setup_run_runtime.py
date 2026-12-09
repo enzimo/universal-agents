@@ -86,6 +86,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -97,6 +98,7 @@ from custom_agents.paused_wait_resume import (
     WaitLogSpec,
     append_wait_history,
     drop_paused_turn,
+    fail_unreadable_wait_task,
     hand_answer_to_paused_turn,
     paused_turn_waits,
     resume_from_note,
@@ -111,6 +113,7 @@ from custom_agents.task_human_interaction_blockers import (
     remove_answer_mark,
 )
 from custom_agents.tool_setup_runs import (
+    ACCESS_REQUESTED_CODE,
     FAILED,
     PENDING,
     PIECE_ACCESS,
@@ -122,8 +125,11 @@ from custom_agents.tool_setup_runs import (
     WAITING,
     RunPieceV1,
     ToolSetupRunV1,
+    link_workflow_steps,
+    needs_workflow,
     openable,
     outcome,
+    workflow_idempotency_key,
     workflow_notice,
     piece_for_request,
     piece_for_setup,
@@ -143,18 +149,24 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import (
+    ProgressState,
     TaskSteeringStatus,
     TaskSteeringType,
 )
 from id_generation import new_id
 from storage.tool_setup_run_repository import (
     ToolSetupRunConflict,
+    ToolSetupRunRepository,
+    UnreadableToolSetupRunError,
     run_repository,
 )
 
 logger = logging.getLogger(__name__)
 # The UserNotification reason of the setup workflow's notice (audit and delivery routing).
 WORKFLOW_NOTICE_REASON = "tool_setup_workflow"
+UNREADABLE_SETUP_RUN_MESSAGE = (
+    "This task was waiting on a setup saved by an older version and cannot continue. Ask again."
+)
 _SETUP_WAIT_LOG = WaitLogSpec(
     label="setup-run",
     dropped_event="tool_setup_paused_turn_dropped",
@@ -182,6 +194,299 @@ async def _load(agent: Any, run_id: str) -> ToolSetupRunV1 | None:
 
 async def _save(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
     return await asyncio.to_thread(run_repository(agent).save, run)
+
+
+# -- reconciliation (shared by set_up_tools reuse/supersede and restart recovery) ----------
+
+RUN_SAVE_ATTEMPTS = 5
+
+
+def _start_one_pending_step(service: Any, workflow_id: str, step_id: str) -> None:
+    """Move one PENDING workflow access step to ``running``, retrying workflow version conflicts."""
+
+    from custom_agents.access_workflows import SAVE_ATTEMPTS
+    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
+    from storage.access_workflow_repository import WorkflowConflict
+
+    for attempt in range(SAVE_ATTEMPTS):
+        record = service.repository.get(workflow_id)
+        step = record.step(step_id) if record is not None else None
+        if (
+            record is None
+            or record.terminal
+            or step is None
+            or step.state is not WorkflowStepState.PENDING
+            or step.blocked_by_person
+        ):
+            return
+        try:
+            service.trusted_progress(
+                record,
+                WorkflowProgressV2(step_id=step_id, state="running", summary="Asking for access."),
+                code=ACCESS_REQUESTED_CODE,
+            )
+            return
+        except WorkflowConflict:
+            if attempt == SAVE_ATTEMPTS - 1:
+                raise
+
+
+def start_pending_workflow_access_steps(agent: Any, run: ToolSetupRunV1) -> None:
+    """Move any PENDING access steps of ``run`` to ``running`` so requests link to them."""
+
+    from custom_agents.access_workflows import workflow_service_for
+
+    if not run.workflow_id:
+        return
+    step_ids = list(
+        dict.fromkeys(
+            piece.workflow_step_id
+            for piece in run.pieces
+            if piece.kind == PIECE_ACCESS and piece.workflow_step_id
+        )
+    )
+    if not step_ids:
+        return
+    service = workflow_service_for(agent)
+    for step_id in step_ids:
+        _start_one_pending_step(service, run.workflow_id, step_id)
+
+
+def _matches_own_workflow_key(idempotency_key: str, own_key: str) -> bool:
+    if idempotency_key == own_key:
+        return True
+    prefix = f"{own_key}:retry"
+    return idempotency_key.startswith(prefix) and idempotency_key[len(prefix) :].isdigit()
+
+
+def reconcile_own_workflow(
+    agent: Any,
+    run: ToolSetupRunV1,
+    *,
+    start_pending_access_steps: bool = False,
+) -> ToolSetupRunV1:
+    """Restore ``run``'s own workflow id and piece step links by its idempotency key.
+
+    Recovers from a crash between ``AccessWorkflowService.submit`` and
+    ``ToolSetupRunRepository.save``, where the workflow exists in the store
+    under ``{task_id}:set_up_tools:{run_id}`` (or ``:retryN``) while ``run``
+    still has ``workflow_id=None`` or pieces with ``workflow_step_id=None``.
+    """
+
+    from custom_agents.access_workflows import workflow_service_for
+
+    if not run.workflow_id and not needs_workflow(run.pieces):
+        return run
+    service = workflow_service_for(agent)
+    own_key = f"{run.task_id}:{workflow_idempotency_key(run.run_id)}"
+    own_workflow = None
+    if run.workflow_id:
+        candidate = service.repository.get(run.workflow_id)
+        if candidate is not None and _matches_own_workflow_key(candidate.idempotency_key, own_key):
+            own_workflow = candidate
+    else:
+        existing = service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
+        own_workflow = next(
+            (item for item in existing if _matches_own_workflow_key(item.idempotency_key, own_key)),
+            None,
+        )
+    if own_workflow is not None:
+        run = link_workflow_steps(run, own_workflow)
+    if start_pending_access_steps and run.workflow_id:
+        start_pending_workflow_access_steps(agent, run)
+    return run
+
+
+def _rebind_waiting_piece_request(
+    agent: Any,
+    run: ToolSetupRunV1,
+    stored: AccessRequestV1,
+    *,
+    store: Any,
+    update_agent_id: bool,
+) -> AccessRequestV1 | None:
+    if not update_agent_id or stored.requester_agent_id == str(agent.id):
+        return stored
+    store.rebind_requests(
+        run.team_id,
+        [stored.request_id],
+        agent_type=run.agent_type,
+        to_agent_id=str(agent.id),
+        task_id=run.task_id,
+    )
+    reloaded: AccessRequestV1 | None = store.get_request(stored.request_id)
+    return reloaded
+
+
+def _reconcile_single_access_piece(
+    agent: Any,
+    run: ToolSetupRunV1,
+    piece: RunPieceV1,
+    *,
+    requests: Any,
+    update_agent_id: bool,
+    relink_access_requests: bool,
+) -> tuple[ToolSetupRunV1, AccessRequestV1 | None]:
+    store = requests.service.store
+    request_id = piece.request_id
+    if not request_id:
+        return run, None
+    stored = store.get_request(request_id)
+    if stored is not None and stored.status is AccessRequestStatus.WAITING:
+        stored = _rebind_waiting_piece_request(
+            agent, run, stored, store=store, update_agent_id=update_agent_id
+        )
+    if stored is not None and stored.status is AccessRequestStatus.WAITING:
+        if relink_access_requests:
+            requests.notify_stored(stored)
+        if piece.status != WAITING:
+            run = run.with_piece(piece.model_copy(update={"status": WAITING}))
+        return run, None
+    if stored is None:
+        logger.warning(
+            "Access request row for a waiting tool setup piece no longer exists; closing piece. "
+            "event=tool_setup_run_access_request_missing run_id=%s task_id=%s request_id=%s piece_id=%s",
+            run.run_id,
+            run.task_id,
+            request_id,
+            piece.piece_id,
+        )
+        missing_piece = piece.model_copy(
+            update={"status": FAILED, "note": "The access request for this tool no longer exists."}
+        )
+        return run.with_piece(missing_piece), None
+    if relink_access_requests and stored.status in {
+        AccessRequestStatus.GRANTED,
+        AccessRequestStatus.DENIED,
+    }:
+        requests.notify_stored(stored)
+    updated = record_access_decision(run, request_id, stored.status.value)
+    if stored.status is AccessRequestStatus.REFUSED and stored.apply_error:
+        refused_piece = piece_for_request(updated, request_id)
+        if refused_piece is not None and not refused_piece.note:
+            updated = updated.with_piece(refused_piece.model_copy(update={"note": stored.apply_error}))
+    denied = stored if stored.status is AccessRequestStatus.DENIED else None
+    return updated, denied
+
+
+def reconcile_setup_run(
+    agent: Any,
+    run: ToolSetupRunV1,
+    *,
+    start_pending_access_steps: bool = False,
+    relink_access_requests: bool = False,
+    update_agent_id: bool = True,
+    person_roles: tuple[str, ...] | None = None,
+) -> tuple[ToolSetupRunV1, list[AccessRequestV1]]:
+    """Reconcile a reused or recovered setup run with its workflow and access store.
+
+    Restores missing own-workflow step links, updates ``agent_id`` (and
+    ``person_roles`` when supplied), rebinds waiting access requests to the
+    current agent id, idempotently links them to workflow steps, applies
+    already-decided request statuses, and closes pieces whose request row no
+    longer exists with a warning.
+    """
+
+    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+
+    updates: dict[str, Any] = {}
+    if update_agent_id and run.agent_id != str(agent.id):
+        updates["agent_id"] = str(agent.id)
+    if person_roles is not None and run.person_roles != person_roles:
+        updates["person_roles"] = person_roles
+    if updates:
+        run = run.model_copy(update=updates)
+
+    run = reconcile_own_workflow(agent, run, start_pending_access_steps=start_pending_access_steps)
+    denied_requests: list[AccessRequestV1] = []
+    if run.status != RUN_WAITING:
+        return run, denied_requests
+
+    access_pieces = [
+        piece
+        for piece in run.pieces
+        if piece.kind == PIECE_ACCESS and piece.request_id and piece.status in {WAITING, PENDING}
+    ]
+    if not access_pieces:
+        return run, denied_requests
+    try:
+        requests = runtime_requests(agent)
+    except AuthorizationOff:
+        return run, denied_requests
+
+    for piece in access_pieces:
+        run, denied = _reconcile_single_access_piece(
+            agent,
+            run,
+            piece,
+            requests=requests,
+            update_agent_id=update_agent_id,
+            relink_access_requests=relink_access_requests,
+        )
+        if denied is not None:
+            denied_requests.append(denied)
+    return run, denied_requests
+
+
+def _merge_piece(piece: RunPieceV1, candidate: RunPieceV1 | None) -> RunPieceV1:
+    if candidate is None:
+        return piece
+    piece_updates: dict[str, Any] = {}
+    if piece.workflow_step_id is None and candidate.workflow_step_id is not None:
+        piece_updates["workflow_step_id"] = candidate.workflow_step_id
+    if piece.request_id is None and candidate.request_id is not None:
+        piece_updates["request_id"] = candidate.request_id
+    can_advance_status = (
+        piece.status in {PENDING, WAITING}
+        and candidate.status != PENDING
+        and (candidate.status != WAITING or piece.status == PENDING)
+    )
+    if can_advance_status:
+        piece_updates["status"] = candidate.status
+        if candidate.note and not piece.note:
+            piece_updates["note"] = candidate.note
+    return piece.model_copy(update=piece_updates) if piece_updates else piece
+
+
+def merge_setup_run_update(latest: ToolSetupRunV1, target: ToolSetupRunV1) -> ToolSetupRunV1:
+    """Merge non-destructive setup-run updates onto a newer stored version after a version conflict."""
+
+    target_by_id = {piece.piece_id: piece for piece in target.pieces}
+    merged_pieces = tuple(_merge_piece(piece, target_by_id.get(piece.piece_id)) for piece in latest.pieces)
+    notes = tuple(dict.fromkeys((*latest.notes, *target.notes)))
+    run_updates: dict[str, Any] = {
+        "agent_id": target.agent_id,
+        "person_roles": target.person_roles,
+        "notes": notes,
+        "pieces": merged_pieces,
+    }
+    if latest.workflow_id is None and target.workflow_id is not None:
+        run_updates["workflow_id"] = target.workflow_id
+    if not latest.interrupt_id and target.interrupt_id:
+        run_updates["interrupt_id"] = target.interrupt_id
+    return latest.model_copy(update=run_updates)
+
+
+def save_setup_run_with_retry(
+    repository: ToolSetupRunRepository,
+    run: ToolSetupRunV1,
+    prepare: Callable[[ToolSetupRunV1], ToolSetupRunV1] | None = None,
+) -> ToolSetupRunV1:
+    """Save ``run`` retrying ``ToolSetupRunConflict`` by reloading and merging onto the latest row."""
+
+    candidate = run
+    for attempt in range(RUN_SAVE_ATTEMPTS):
+        try:
+            return repository.save(candidate)
+        except ToolSetupRunConflict:
+            if attempt == RUN_SAVE_ATTEMPTS - 1:
+                raise
+            latest = repository.get(run.run_id)
+            if latest is None:
+                raise
+            merged = merge_setup_run_update(latest, candidate)
+            candidate = prepare(merged) if prepare is not None else merged
+    return candidate  # pragma: no cover
 
 
 def _names(agent: Any, run: ToolSetupRunV1) -> dict[str, str]:
@@ -223,20 +528,60 @@ async def stage_run(
             "conversation_id": getattr(msg_meta, "conversation_id", None),
         },
     )
-    async with _lock(agent, run_id):
-        run = await _load(agent, run_id)
-        if run is None:
-            logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
-            return run_id
-        if run.interrupt_id != interrupt_id:
-            try:
-                await _save(agent, run.model_copy(update={"interrupt_id": interrupt_id}))
-            except ToolSetupRunConflict:
-                current = await _load(agent, run_id)
-                if current is None or current.status != RUN_WAITING:
-                    return run_id
-                raise
+    try:
+        async with _lock(agent, run_id):
+            run = await _load(agent, run_id)
+            if run is None:
+                logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
+                return run_id
+            if run.interrupt_id != interrupt_id:
+                try:
+                    await _save(agent, run.model_copy(update={"interrupt_id": interrupt_id}))
+                except ToolSetupRunConflict:
+                    current = await _load(agent, run_id)
+                    if current is None or current.status != RUN_WAITING:
+                        return run_id
+                    raise
+    except UnreadableToolSetupRunError as exc:
+        await _fail_unreadable_setup_run(
+            agent,
+            task_id=task_id,
+            run_id=run_id,
+            error=exc,
+            stage="stage_run",
+        )
     return run_id
+
+
+async def _fail_unreadable_setup_run(
+    agent: Any,
+    *,
+    task_id: str,
+    run_id: str | None,
+    error: UnreadableToolSetupRunError,
+    stage: str,
+) -> bool:
+    """Fail a task whose waited setup run cannot be validated (e.g. saved by an older version)."""
+
+    expected_run_id = (run_id or error.run_id or "").strip() or None
+    lock_key = expected_run_id or task_id
+    async with _lock(agent, lock_key):
+        return await fail_unreadable_wait_task(
+            agent,
+            task_id=task_id,
+            message=UNREADABLE_SETUP_RUN_MESSAGE,
+            log_event="tool_setup_run_unreadable_failed",
+            log_fields={
+                "run_id": expected_run_id or "-",
+                "stage": stage,
+                "error_type": type(error.__cause__ or error).__name__,
+            },
+            expected_blocker=(
+                (lambda blocker: is_setup_run_blocker(blocker, expected_run_id))
+                if expected_run_id
+                else is_setup_run_blocker
+            ),
+        )
 
 
 def _workflow_announce_attempted(agent: Any) -> set[str]:
@@ -258,16 +603,26 @@ async def start_run(agent: Any, *, task_id: str, run_id: str) -> None:
     """
 
     settled_run: ToolSetupRunV1 | None = None
-    async with _lock(agent, run_id):
-        run = await _load(agent, run_id)
-        if run is None:
-            return
-        if run.status != RUN_WAITING:
-            settled_run = run
-        else:
-            # The link comes before any page, so the person knows what the pages are for.
-            _workflow_announce_attempted(agent).add(run_id)
-            run = await _announce_workflow(agent, run)
+    try:
+        async with _lock(agent, run_id):
+            run = await _load(agent, run_id)
+            if run is None:
+                return
+            if run.status != RUN_WAITING:
+                settled_run = run
+            else:
+                # The link comes before any page, so the person knows what the pages are for.
+                _workflow_announce_attempted(agent).add(run_id)
+                run = await _announce_workflow(agent, run)
+    except UnreadableToolSetupRunError as exc:
+        await _fail_unreadable_setup_run(
+            agent,
+            task_id=task_id,
+            run_id=run_id,
+            error=exc,
+            stage="start_run",
+        )
+        return
     if settled_run is not None:
         await _resume(agent, settled_run)
         return
@@ -440,32 +795,43 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
     """
 
     manager = agent.task_manager
-    async with _lock(agent, run_id):
-        run = await _load(agent, run_id)
-        if run is None or run.status != RUN_WAITING:
-            return False
-        try:
-            task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
-            if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
-                await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": TASK_ENDED_STOP_REASON}))
-                logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
+    try:
+        async with _lock(agent, run_id):
+            run = await _load(agent, run_id)
+            if run is None or run.status != RUN_WAITING:
                 return False
-            for piece in openable(run):
-                run = await _open(agent, run, piece, task_info)
-            settled = settle(run)
-            if settled.status != run.status:
-                run = await _save(agent, settled)
-        except ToolSetupRunConflict:
-            current = await _load(agent, run_id)
-            if current is None or current.status != RUN_WAITING:
-                logger.info(
-                    "Setup run stopped or finished concurrently during advance; skipping stale save. "
-                    "event=tool_setup_run_advance_superseded run_id=%s status=%s",
-                    run_id,
-                    None if current is None else current.status,
-                )
-                return False
-            raise
+            try:
+                task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
+                if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
+                    await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": TASK_ENDED_STOP_REASON}))
+                    logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
+                    return False
+                for piece in openable(run):
+                    run = await _open(agent, run, piece, task_info)
+                settled = settle(run)
+                if settled.status != run.status:
+                    run = await _save(agent, settled)
+            except ToolSetupRunConflict:
+                current = await _load(agent, run_id)
+                if current is None or current.status != RUN_WAITING:
+                    logger.info(
+                        "Setup run stopped or finished concurrently during advance; skipping stale save. "
+                        "event=tool_setup_run_advance_superseded run_id=%s status=%s",
+                        run_id,
+                        None if current is None else current.status,
+                    )
+                    return False
+                raise
+    except UnreadableToolSetupRunError as exc:
+        if exc.task_id:
+            await _fail_unreadable_setup_run(
+                agent,
+                task_id=exc.task_id,
+                run_id=run_id,
+                error=exc,
+                stage="advance",
+            )
+        return False
     await asyncio.to_thread(complete_access_steps, agent, run)
     if run.status == RUN_WAITING:
         return False
@@ -473,11 +839,6 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
 
 
 # -- results ------------------------------------------------------------------------------
-
-
-async def _run_for(agent: Any, task_id: str, match: Any) -> ToolSetupRunV1 | None:
-    runs = await asyncio.to_thread(run_repository(agent).for_task, team_id=str(agent.team_id), task_id=task_id)
-    return next((run for run in runs if match(run)), None)
 
 
 class PageResultOutcome(StrEnum):
@@ -489,6 +850,8 @@ class PageResultOutcome(StrEnum):
     REPEAT = "repeat"
     # No run of the task knows this page.
     NO_RUN = "no_run"
+    # The task's active setup run could not be validated (older schema); task was failed cleanly.
+    UNREADABLE = "unreadable"
 
 
 @dataclass(frozen=True)
@@ -514,8 +877,49 @@ async def apply_page_result(agent: Any, result: ToolSetupResultV1) -> AppliedPag
     applied again, so the caller runs them now and the task continues.
     """
 
-    run = await _run_for(agent, result.parent_task_id, lambda item: _knows_page(item, result.setup_request_id))
+    runs, unreadable = await asyncio.to_thread(
+        run_repository(agent).for_task_partitioned,
+        team_id=str(agent.team_id),
+        task_id=result.parent_task_id,
+    )
+    run = next((item for item in runs if _knows_page(item, result.setup_request_id)), None)
     if run is None:
+        if unreadable:
+            manager = agent.task_manager
+            run_ops = manager.operations_runtime.run
+            task_info = await run_ops(manager.get_task_info, result.parent_task_id)
+            if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
+                logger.warning(
+                    "Ignoring unreadable older setup run for a terminal task's page result. "
+                    "event=tool_setup_run_unreadable_ignored_terminal task_id=%s run_id=%s setup_request_id=%s",
+                    result.parent_task_id,
+                    unreadable[0].run_id or "-",
+                    result.setup_request_id,
+                )
+                return AppliedPageResult(PageResultOutcome.NO_RUN)
+            blocker = await run_ops(partial(get_human_interaction_blocker, manager), result.parent_task_id)
+            if is_setup_run_blocker(blocker):
+                blocker_run_id = str((blocker or {}).get("run_id") or "").strip()
+                matched_err = next(
+                    (err for err in unreadable if err.run_id is None or not blocker_run_id or err.run_id == blocker_run_id),
+                    None,
+                )
+                if matched_err is not None:
+                    await _fail_unreadable_setup_run(
+                        agent,
+                        task_id=result.parent_task_id,
+                        run_id=blocker_run_id or matched_err.run_id,
+                        error=matched_err,
+                        stage="page_result",
+                    )
+                    return AppliedPageResult(PageResultOutcome.UNREADABLE)
+            logger.warning(
+                "Unreadable older setup run did not match an active setup-run blocker for page result. "
+                "event=tool_setup_run_unreadable_ignored_for_page_result task_id=%s run_id=%s setup_request_id=%s",
+                result.parent_task_id,
+                unreadable[0].run_id or "-",
+                result.setup_request_id,
+            )
         return AppliedPageResult(PageResultOutcome.NO_RUN)
     async with _lock(agent, run.run_id):
         for _ in range(3):
@@ -634,7 +1038,7 @@ def complete_open_access_steps_for_task(
     return complete_open_setup_access_steps_for_task(agent, task_id, work_ids=work_ids)
 
 
-def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) -> None:
+def record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) -> None:
     """A denied request closes its workflow step at once (logged on failure)."""
 
     from custom_agents.access_workflows import workflow_service_for
@@ -651,20 +1055,95 @@ def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) ->
         )
 
 
+async def _run_for_access_decision(agent: Any, task_id: str, request_id: str) -> ToolSetupRunV1 | None:
+    """Resolve the setup run awaiting ``request_id``, preferring the task's active blocker and active WAITING runs."""
+
+    manager = agent.task_manager
+    blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
+    if is_setup_run_blocker(blocker):
+        blocker_run_id = str((blocker or {}).get("run_id") or "").strip()
+        if blocker_run_id:
+            blocker_run = await _load(agent, blocker_run_id)
+            if blocker_run is not None and piece_for_request(blocker_run, request_id) is not None:
+                return blocker_run
+    runs, unreadable = await asyncio.to_thread(
+        run_repository(agent).for_task_partitioned,
+        team_id=str(agent.team_id),
+        task_id=task_id,
+    )
+    waiting = next(
+        (
+            item
+            for item in reversed(runs)
+            if item.status == RUN_WAITING and piece_for_request(item, request_id) is not None
+        ),
+        None,
+    )
+    if waiting is not None:
+        return waiting
+    matched = next((item for item in reversed(runs) if piece_for_request(item, request_id) is not None), None)
+    if matched is not None:
+        return matched
+    if unreadable:
+        raise unreadable[0]
+    return None
+
+
 async def on_access_decided(agent: Any, request: AccessRequestV1, *, wake: bool = True) -> bool:
-    """Apply a decision on one of a run's access requests; False when no run waits for it."""
+    """Apply a decision on one of a run's access requests.
+
+    Returns ``True`` only when this setup run owns the task's active wait (its
+    ``setup_run`` blocker names this run, it just resumed the task, or no
+    blocker is saved yet while the run is ``WAITING``). When the task waits on
+    another blocker (such as an ``access_request`` wait that reused the same
+    request id), records the decision on the run and returns ``False`` so
+    ``access_request_runtime.handle_access_decision`` resumes the task
+    immediately.
+    """
 
     if not request.task_id:
         return False
-    run = await _run_for(agent, str(request.task_id), lambda item: piece_for_request(item, request.request_id))
+    task_id = str(request.task_id)
+    try:
+        run = await _run_for_access_decision(agent, task_id, request.request_id)
+    except UnreadableToolSetupRunError as exc:
+        manager = agent.task_manager
+        blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
+        if is_setup_run_blocker(blocker):
+            blocker_run_id = str((blocker or {}).get("run_id") or "").strip()
+            if not blocker_run_id or exc.run_id is None or blocker_run_id == exc.run_id:
+                await _fail_unreadable_setup_run(
+                    agent,
+                    task_id=task_id,
+                    run_id=blocker_run_id or exc.run_id,
+                    error=exc,
+                    stage="access_decision",
+                )
+                return True
+        logger.warning(
+            "Skipping unreadable older setup run while routing an access decision for another wait. "
+            "event=tool_setup_run_unreadable_skipped_for_access_decision "
+            "task_id=%s run_id=%s request_id=%s error_type=%s",
+            task_id,
+            exc.run_id or "-",
+            request.request_id,
+            type(exc.__cause__ or exc).__name__,
+        )
+        return False
     if run is None:
         return False
+    was_waiting = run.status == RUN_WAITING
     async with _lock(agent, run.run_id):
         for _ in range(3):
             current = await _load(agent, run.run_id)
             if current is None:
-                return True
+                return False
+            was_waiting = current.status == RUN_WAITING
             changed = record_access_decision(current, request.request_id, request.status.value)
+            if request.status is AccessRequestStatus.REFUSED and request.apply_error:
+                refused_piece = piece_for_request(changed, request.request_id)
+                if refused_piece is not None and not refused_piece.note:
+                    changed = changed.with_piece(refused_piece.model_copy(update={"note": request.apply_error}))
             if changed != current:
                 try:
                     current = await _save(agent, changed)
@@ -675,9 +1154,13 @@ async def on_access_decided(agent: Any, request: AccessRequestV1, *, wake: bool 
         else:
             raise ToolSetupRunConflict("The tool setup run changed; read it again.")
     if piece is not None and request.status.value == "denied":
-        await asyncio.to_thread(_record_denial, agent, current, request)
-    await advance(agent, run.run_id, wake=wake)
-    return True
+        await asyncio.to_thread(record_denial, agent, current, request)
+    resumed = await advance(agent, run.run_id, wake=wake)
+    if resumed:
+        return True
+    manager = agent.task_manager
+    blocker = await manager.operations_runtime.run(partial(get_human_interaction_blocker, manager), task_id)
+    return is_setup_run_blocker(blocker, run.run_id) or (blocker is None and was_waiting)
 
 
 # -- resume --------------------------------------------------------------------------------
@@ -839,7 +1322,17 @@ async def resume_without_paused_turn(agent: Any, task_id: str, steering: TaskSte
         await manager.operations_runtime.run(
             partial(remove_answer_mark, manager), task_id, SETUP_RUN_BLOCKER, run_id
         )
-        run = await _load(agent, run_id)
+        try:
+            run = await _load(agent, run_id)
+        except UnreadableToolSetupRunError as exc:
+            await _fail_unreadable_setup_run(
+                agent,
+                task_id=task_id,
+                run_id=run_id,
+                error=exc,
+                stage="resume_without_paused_turn",
+            )
+            return False
         if run is None or run.task_id != task_id:
             return await _resume_missing_run(agent, task_id, run_id)
         return await _resume(agent, run)
@@ -908,7 +1401,7 @@ RECOVER_NOT_FOUND = "not_found"
 
 
 def _setup_run_waits(agent: Any) -> list[tuple[str, dict[str, Any]]]:
-    """This agent's unfinished tasks that have a setup-run record, with the record (an operations-lane read)."""
+    """This agent's unfinished (or unarchived FAILED) tasks that have a setup-run record (an operations-lane read)."""
 
     manager = agent.task_manager
     waits = []
@@ -916,7 +1409,7 @@ def _setup_run_waits(agent: Any) -> list[tuple[str, dict[str, Any]]]:
         if not is_setup_run_blocker(blocker):
             continue
         info = manager.get_task_info(task_id)
-        if info is not None and not manager.is_terminal_state(info.state):
+        if info is not None and (not manager.is_terminal_state(info.state) or info.state == ProgressState.FAILED):
             waits.append((task_id, dict(blocker)))
     return waits
 
@@ -985,69 +1478,53 @@ async def _announce_workflow_if_needed(agent: Any, run: ToolSetupRunV1) -> ToolS
         return await _announce_workflow(agent, current)
 
 
-async def _reconcile_decided_access_pieces(
-    agent: Any,
-    run: ToolSetupRunV1,
-    *,
-    wake: bool,
-) -> tuple[ToolSetupRunV1, bool]:
-    """Reconcile ``WAITING`` ``PIECE_ACCESS`` pieces against ``AccessRepository`` (F2)."""
+async def _reconcile_recovered_run(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
+    """Reconcile a recovered waiting run under its lock (workflow links, agent id, decided/missing requests)."""
 
     if run.status != RUN_WAITING:
-        return run, False
-    waiting_request_ids = [
-        piece.request_id
-        for piece in run.pieces
-        if piece.kind == PIECE_ACCESS and piece.status == WAITING and piece.request_id
-    ]
-    if not waiting_request_ids:
-        return run, False
-
-    from custom_agents.access_runtime import AuthorizationOff, rebind_waiting_task_requests, runtime_requests
-
-    try:
-        await agent.task_manager.operations_runtime.run(
-            partial(rebind_waiting_task_requests, agent, run.task_id, waiting_request_ids)
+        return run
+    denied_requests: list[AccessRequestV1] = []
+    async with _lock(agent, run.run_id):
+        current = await _load(agent, run.run_id)
+        if current is None or current.status != RUN_WAITING:
+            return current or run
+        reconciled, initial_denied = await asyncio.to_thread(
+            reconcile_setup_run,
+            agent,
+            current,
+            start_pending_access_steps=True,
+            relink_access_requests=True,
+            update_agent_id=True,
         )
-    except AuthorizationOff:
-        return run, False
+        denied_requests.extend(initial_denied)
+        if reconciled != current:
 
-    def _load_decided() -> list[AccessRequestV1]:
-        store = runtime_requests(agent).service.store
-        decided: list[AccessRequestV1] = []
-        for request_id in waiting_request_ids:
-            req = store.get_request(request_id)
-            if req is not None and req.status is not AccessRequestStatus.WAITING:
-                decided.append(req)
-        return decided
+            def _prepare_retry(latest: ToolSetupRunV1) -> ToolSetupRunV1:
+                updated, retry_denied = reconcile_setup_run(
+                    agent,
+                    latest,
+                    start_pending_access_steps=True,
+                    relink_access_requests=True,
+                    update_agent_id=True,
+                )
+                denied_requests.extend(retry_denied)
+                return updated
 
-    try:
-        decided_requests = await asyncio.to_thread(_load_decided)
-    except AuthorizationOff:
-        return run, False
-    if not decided_requests:
-        return run, False
-
-    for req in decided_requests:
-        logger.warning(
-            "Found a decided access request for a waiting setup run whose notice was missed; reconciling. "
-            "event=tool_setup_run_access_decided_on_recovery run_id=%s task_id=%s request_id=%s status=%s",
-            run.run_id,
-            run.task_id,
-            req.request_id,
-            req.status.value,
-        )
-        await on_access_decided(agent, req, wake=wake)
-
-    updated = await _load(agent, run.run_id) or run
-    fresh_blocker = await agent.task_manager.operations_runtime.run(
-        partial(get_human_interaction_blocker, agent.task_manager), run.task_id
-    )
-    resumed = (
-        not is_setup_run_blocker(fresh_blocker, run.run_id)
-        or (answer_held(fresh_blocker) and paused_turn_waits(agent, updated.task_id, updated.interrupt_id))
-    )
-    return updated, resumed
+            current = await asyncio.to_thread(
+                save_setup_run_with_retry,
+                run_repository(agent),
+                reconciled,
+                _prepare_retry,
+            )
+    seen: set[str] = set()
+    for denied in denied_requests:
+        if denied.request_id in seen:
+            continue
+        seen.add(denied.request_id)
+        await asyncio.to_thread(record_denial, agent, current, denied)
+    if current.workflow_id:
+        await asyncio.to_thread(complete_access_steps, agent, current)
+    return current
 
 
 async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at_start: bool) -> int:
@@ -1060,17 +1537,19 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
         return 0
     wake = not at_start
     stage = "read"
+    task_info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
+    is_unarchived_failed = task_info is not None and task_info.state == ProgressState.FAILED
     try:
         run = await _load(agent, run_id)
+        if is_unarchived_failed:
+            return 0  # Readable run on a FAILED task: only unreadable runs complete mid-fail cleanup here.
         if run is None or run.task_id != task_id:
             stage = RECOVER_NOT_FOUND
             return int(await _resume_missing_run(agent, task_id, run_id, wake=wake))
         if not at_start and _changed_recently(run):
             return 0
+        run = await _reconcile_recovered_run(agent, run)
         run = await _announce_workflow_if_needed(agent, run)
-        run, reconciled_resumed = await _reconcile_decided_access_pieces(agent, run, wake=wake)
-        if reconciled_resumed:
-            return 1
         step = _recovery_step(agent, blocker, run)
         if step is None:
             return 0
@@ -1085,6 +1564,26 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
             return int(await advance(agent, run_id, wake=wake))
         await asyncio.to_thread(complete_access_steps, agent, run)
         resumed = await _resume(agent, run, wake=wake)
+    except UnreadableToolSetupRunError as exc:
+        try:
+            await _fail_unreadable_setup_run(
+                agent,
+                task_id=task_id,
+                run_id=run_id,
+                error=exc,
+                stage=stage,
+            )
+        except Exception as fail_exc:  # noqa: BLE001 - ordinary DB error while failing keeps retrying
+            logger.warning(
+                "Could not fail a task waiting on an unreadable setup run; the next pass tries again. "
+                "event=tool_setup_run_recovery_failed "
+                "task_id=%s run_id=%s stage=fail_unreadable error_type=%s",
+                task_id,
+                run_id,
+                type(fail_exc).__name__,
+                exc_info=fail_exc,
+            )
+        return 0
     except Exception as exc:  # noqa: BLE001 - one task must not stop recovery for the others
         logger.warning(
             "Could not recover a task's setup run; it keeps its record and the next pass tries again. "
@@ -1152,19 +1651,27 @@ register_outbox_expiry_hook()
 __all__ = [
     "AppliedPageResult",
     "PageResultOutcome",
+    "RUN_SAVE_ATTEMPTS",
+    "UNREADABLE_SETUP_RUN_MESSAGE",
     "advance",
     "apply_page_result",
     "complete_access_steps",
     "complete_open_access_steps_for_task",
     "continue_after_page_result",
     "mark_page_result_handled",
+    "merge_setup_run_update",
     "on_access_decided",
     "outcome_for",
+    "reconcile_own_workflow",
+    "reconcile_setup_run",
+    "record_denial",
     "register_outbox_expiry_hook",
     "resume_ended_setup_runs",
     "resume_without_paused_turn",
     "run_repository",
+    "save_setup_run_with_retry",
     "send_setup_request",
     "stage_run",
+    "start_pending_workflow_access_steps",
     "start_run",
 ]

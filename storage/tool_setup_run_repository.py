@@ -135,6 +135,28 @@ class ToolSetupRunRepository:
             for row in rows
         ]
 
+    def list_waiting_partitioned(
+        self, *, team_id: str
+    ) -> tuple[list[ToolSetupRunV1], list[UnreadableToolSetupRunError]]:
+        """Return ``(readable_waiting_runs, unreadable_errors)`` for ``team_id``; database errors propagate."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT run_id, task_id, payload_json FROM {RUN_TABLE} WHERE team_id={p} AND status={p} ORDER BY updated_at",
+                (team_id, RUN_WAITING),
+            ).fetchall()
+        readable: list[ToolSetupRunV1] = []
+        unreadable: list[UnreadableToolSetupRunError] = []
+        for row in rows:
+            row_run_id = str(row[0] or "") or None
+            row_task_id = str(row[1] or "") or None
+            try:
+                readable.append(_parse_row(row[2], run_id=row_run_id, task_id=row_task_id))
+            except UnreadableToolSetupRunError as exc:
+                unreadable.append(exc)
+        return readable, unreadable
+
     def create(self, run: ToolSetupRunV1) -> ToolSetupRunV1:
         """Store a new run; an existing run with the same id is returned unchanged."""
 

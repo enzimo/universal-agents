@@ -500,3 +500,135 @@ def _async_failing_once(real, error: Exception):
         return await real(*args, **kwargs)
 
     return call
+
+
+# -- CP4b: crash-window reuse, superseding, and unreadable historical rows ----------------
+
+
+def test_cp4b_crash_window_retry_reuses_matching_waiting_run(tmp_path: Path, monkeypatch, caplog) -> None:
+    """Crash before blocker save: a retried call with a new tool_use_id reuses the matching WAITING run and request."""
+
+    lead = lead_agent(tmp_path, enabled=True)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    # First attempt creates the run, workflow, and WAITING access request, then simulates a crash before blocker save.
+    first_call = ToolCall("tooluse-crash-1", "set_up_tools")
+    with pytest.raises(InterruptException) as first_exc:
+        call(lead, [GITHUB], first_call, purpose="check your GitHub repos")
+    first_run_id = first_exc.value.interrupt.reason["run_id"]
+    first_run = tool_setup_run_runtime.run_repository(lead).get(first_run_id)
+    assert first_run is not None and first_run.workflow_id is not None
+    assert len(store(lead).list_requests(TEAM)) == 1
+    first_req_id = store(lead).list_requests(TEAM)[0].request_id
+
+    # Restarted agent retries with a brand-new tool_use_id and identical tools/level: reuses run, workflow, and request.
+    lead.id = "lead-restarted"
+    second_call = ToolCall("tooluse-crash-2", "set_up_tools")
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(InterruptException) as second_exc:
+            call(lead, [GITHUB], second_call, purpose="check your GitHub repos")
+
+    assert second_exc.value.interrupt.reason["run_id"] == first_run_id
+    reused = tool_setup_run_runtime.run_repository(lead).get(first_run_id)
+    assert reused is not None
+    assert reused.agent_id == "lead-restarted"
+    assert reused.workflow_id == first_run.workflow_id
+    requests = store(lead).list_requests(TEAM)
+    assert len(requests) == 1 and requests[0].request_id == first_req_id
+    assert requests[0].requester_agent_id == "lead-restarted"
+    assert "event=tool_setup_run_reused" in caplog.text
+
+
+def test_cp4b_crash_window_retry_supersedes_mismatched_run_and_closes_workflow_steps(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """Retry with a different tool set reuses shared WAITING request, closes leftover workflow steps, and supersedes orphan."""
+
+    from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, STOP_REASON_SUPERSEDED
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+
+    lead = lead_agent(tmp_path, enabled=True)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT, "cli:google": SIGNED_OUT | {"team_sign_in_app": "configured"}})
+
+    # First attempt starts a 2-tool setup run (GitHub + Google) with a workflow, then crashes before blocker save.
+    first_call = ToolCall("tooluse-multi-1", "set_up_tools")
+    with pytest.raises(InterruptException) as first_exc:
+        call(lead, [GITHUB, "cli:google"], first_call, purpose="check GitHub and Google")
+    orphan_id = first_exc.value.interrupt.reason["run_id"]
+    orphan = tool_setup_run_runtime.run_repository(lead).get(orphan_id)
+    assert orphan is not None and orphan.workflow_id is not None
+    initial_requests = {req.target.id: req for req in store(lead).list_requests(TEAM)}
+    assert set(initial_requests) == {GITHUB, "cli:google"}
+
+    # Retry asks for ONLY GitHub (different tool set): creates replacement run, reuses GitHub request,
+    # transfers GitHub steps, supersedes Google workflow steps, withdraws Google request, and stops orphan.
+    second_call = ToolCall("tooluse-single-2", "set_up_tools")
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(InterruptException) as second_exc:
+            call(lead, [GITHUB], second_call, purpose="check GitHub only")
+
+    replacement_id = second_exc.value.interrupt.reason["run_id"]
+    assert replacement_id != orphan_id
+    repo = tool_setup_run_runtime.run_repository(lead)
+    orphan_after = repo.get(orphan_id)
+    replacement = repo.get(replacement_id)
+    assert orphan_after is not None and orphan_after.status == RUN_STOPPED
+    assert orphan_after.stop_reason == STOP_REASON_SUPERSEDED
+    assert replacement is not None and replacement.status == RUN_WAITING
+    assert replacement.workflow_id == orphan.workflow_id
+
+    # Shared GitHub request stays WAITING and is referenced by replacement; Google request was withdrawn.
+    gh_req = store(lead).get_request(initial_requests[GITHUB].request_id)
+    google_req = store(lead).get_request(initial_requests["cli:google"].request_id)
+    assert gh_req is not None and gh_req.status is AccessRequestStatus.WAITING
+    assert google_req is not None and google_req.status is AccessRequestStatus.WITHDRAWN
+    assert any(p.request_id == gh_req.request_id for p in replacement.pieces)
+
+    # Leftover Google steps on the workflow were closed as superseded; GitHub steps remain open on replacement.
+    wf = workflow_service_for(lead).repository.get(orphan.workflow_id)
+    assert wf is not None
+    assert wf.step("access_google").superseded is True
+    assert wf.step("access_google").state is WorkflowStepState.OMITTED
+    assert wf.step("sign_in_google").superseded is True
+    assert wf.step("sign_in_google").state is WorkflowStepState.OMITTED
+    assert wf.step("access_github").superseded is False
+    assert wf.step("sign_in_github").superseded is False
+    assert "event=tool_setup_run_superseded" in caplog.text
+
+
+def test_cp4b_unreadable_historical_run_is_ignored_when_starting_new_setup(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """An unreadable historical setup-run row for the task is logged and ignored when starting a fresh set_up_tools call."""
+
+    from custom_agents.tool_setup_runs import RUN_FINISHED, RunPieceV1, ToolSetupRunV1
+
+    lead = lead_agent(tmp_path, enabled=False)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    repo = tool_setup_run_runtime.run_repository(lead)
+    bad_payload = ToolSetupRunV1(
+        run_id="run-old-unreadable",
+        team_id=TEAM,
+        person_id="owner",
+        task_id="task-lead",
+        agent_id=lead.id,
+        agent_type="TeamArchitect",
+        tool_ids=(GITHUB,),
+        status=RUN_FINISHED,
+        pieces=(RunPieceV1(piece_id="sign_in", tool_id=GITHUB, kind="sign_in", status="done"),),
+    ).model_dump(mode="json")
+    bad_payload["unknown_legacy_key"] = "old"
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-old-unreadable", TEAM, "task-lead", "finished", 1, "2026-11-19T12:00:00+00:00", json.dumps(bad_payload)),
+        )
+        conn.commit()
+
+    with caplog.at_level(logging.WARNING):
+        _tool_call, raised = start(lead, [GITHUB], purpose="check GitHub")
+
+    assert raised.interrupt.reason["run_id"] != "run-old-unreadable"
+    assert "event=tool_setup_unreadable_historical_run_ignored" in caplog.text

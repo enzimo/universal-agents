@@ -73,7 +73,7 @@ async def handle_tool_setup_result(
     )
 
     applied = await apply_page_result(self, setup_result)
-    if applied.outcome is PageResultOutcome.REPEAT:
+    if applied.outcome in {PageResultOutcome.REPEAT, PageResultOutcome.UNREADABLE}:
         return
     run = self.task_manager.operations_runtime.run
     parent_task_id = setup_result.parent_task_id
