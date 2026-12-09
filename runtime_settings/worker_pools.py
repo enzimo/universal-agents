@@ -30,9 +30,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from default_values import AGENT_DEFAULTS
 
 _DEFAULTS = AGENT_DEFAULTS.worker_pools.value
-# Failed starts older than this no longer count in the controller's history,
-# matching the hourly launch-rate window. Both start-failure backoff limits are
-# capped here so a configured wait never outlives the controller's memory.
+# Default failure-history lookback window (matching the hourly launch-rate
+# window) and upper bound on configured start-failure backoff delays. When
+# start_failure_max_backoff_seconds is configured high enough that two
+# consecutive max-backoff waits plus startup time exceed one hour, the
+# controller widens its start_history lookback dynamically
+# (``custom_agents.worker_pool_controller.start_failure_memory``).
 START_FAILURE_MEMORY_SECONDS: float = 3600.0
 START_FAILURE_MEMORY = timedelta(seconds=START_FAILURE_MEMORY_SECONDS)
 

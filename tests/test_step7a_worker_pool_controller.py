@@ -601,3 +601,148 @@ async def test_reconcile_preserves_scaling_backoff_rate_limit_draining_and_incid
     ]
     await WorkerPoolController(agent).reconcile()
     assert agent._local_team_runtime.drained == ["idle_w"]
+
+
+def _saved_p1_pool_agent(
+    tmp_path: Path,
+    *,
+    backoff_seconds: float,
+    max_backoff_seconds: float,
+) -> tuple[SimpleNamespace, AgentLaunchRepository, Any]:
+    """Protocol 1 team-lead stub backed by a real saved instance_config.yaml."""
+    from assistant_gateway.config import GatewayInstanceConfig
+    from storage.worker_pool_repository import WorkerPoolRepository
+
+    instance_root = tmp_path / "instance"
+    config = GatewayInstanceConfig.create(
+        instance_name="pool-backoff",
+        instance_root=str(instance_root),
+        team_id=TEAM,
+        timezone="UTC",
+    )
+    config.agent.worker_pools.start_failure_backoff_seconds = backoff_seconds
+    config.agent.worker_pools.start_failure_max_backoff_seconds = max_backoff_seconds
+    config_path = instance_root / "instance_config.yaml"
+    config.save(config_path)
+
+    storage = config.resolve_manager_storage_settings()
+    launch_repo = AgentLaunchRepository(storage)
+    pool_repo = WorkerPoolRepository(storage)
+    key = (f"UA1_POOL_WORK_{TEAM}", f"pool~{TEAM}~{WORKER_TYPE}")
+    js = _StrictConsumerInfoJS({key: SimpleNamespace(num_pending=2, num_waiting=0, num_ack_pending=0)})
+    host = _FakeProcessHost(team=TEAM, js=js, certified_types=(WORKER_TYPE,))
+    agent = _make_agent(tmp_path, host=host)
+    agent.instance_config_path = config_path
+    agent.task_manager = SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime())
+    return agent, launch_repo, pool_repo
+
+
+def _seed_failed_launch(repo: AgentLaunchRepository, *, failed_at: datetime) -> None:
+    started_at = failed_at - timedelta(seconds=10)
+    record, _ = repo.reserve(
+        make_launch(
+            team_id=TEAM,
+            named_agent_type=WORKER_TYPE,
+            source="pool",
+            host_id="lead",
+            agent_id=f"w_fail_{int(failed_at.timestamp())}",
+            created_at_utc=started_at,
+            updated_at_utc=started_at,
+        ),
+        LaunchCapacity.defaults(),
+        join=False,
+    )
+    record = repo.update(record, state=AgentLaunchState.STARTING, now=started_at)
+    repo.update(
+        record,
+        state=AgentLaunchState.FAILED,
+        reason="crashed_before_ready: RuntimeError (boom)",
+        now=failed_at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_failure_memory_widens_for_high_backoff_and_keeps_consecutive_failures_for_incidents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High tuned backoff up to 3600s widens start_history lookback so Failure 1 stays counted for start_failed."""
+    from custom_agents.worker_pool_controller import HUNG_START_MARGIN, start_failure_memory
+    from custom_agents.worker_pool_reviews import WorkerPoolIncidents
+    from custom_agents.worker_pool_settings import current_worker_pool_settings
+    from runtime_settings.worker_pools import START_FAILURE_MEMORY
+
+    defaults = WorkerPoolsConfig()
+    assert start_failure_memory(defaults, lease_seconds=120.0) == START_FAILURE_MEMORY
+
+    hourly = WorkerPoolsConfig(
+        start_failure_backoff_seconds=3600.0,
+        start_failure_max_backoff_seconds=3600.0,
+    )
+    assert start_failure_memory(hourly, lease_seconds=120.0) == timedelta(seconds=7200.0) + HUNG_START_MARGIN
+
+    agent, launch_repo, pool_repo = _saved_p1_pool_agent(
+        tmp_path,
+        backoff_seconds=3600.0,
+        max_backoff_seconds=3600.0,
+    )
+    now = datetime.now(timezone.utc)
+    _seed_failed_launch(launch_repo, failed_at=now - timedelta(seconds=3660))
+    _seed_failed_launch(launch_repo, failed_at=now - timedelta(seconds=5))
+
+    opened: list[tuple[str, str]] = []
+
+    async def _noop_review(self: Any, incident: Any, *, created: bool) -> None:
+        opened.append((incident.kind, incident.agent_type))
+
+    monkeypatch.setattr(WorkerPoolIncidents, "_maybe_review", _noop_review)
+
+    controller = WorkerPoolController(agent)
+    launches_attempted: list[str] = []
+    controller._launch = lambda agent_type: launches_attempted.append(agent_type)  # type: ignore[assignment]
+
+    observations, _, _ = await controller.observe(current_worker_pool_settings(agent))
+    assert len(observations) == 1
+    assert observations[0].failed_starts_in_row == 2
+    assert observations[0].start_retry_in_seconds > 3500.0
+
+    await controller.reconcile()
+
+    pool_view = agent._worker_pool_snapshot["pools"][WORKER_TYPE]
+    assert pool_view["failed_starts_in_row"] == 2
+    assert launches_attempted == []
+    incidents = pool_repo.list_open_incidents(TEAM)
+    assert any(inc.kind == INCIDENT_START_FAILED and inc.agent_type == WORKER_TYPE for inc in incidents)
+
+
+@pytest.mark.asyncio
+async def test_worker_pool_controller_observe_and_reconcile_apply_custom_backoff_from_saved_config(
+    tmp_path: Path,
+) -> None:
+    """WorkerPoolController.observe()/reconcile() read and apply non-default backoff saved in instance_config.yaml."""
+    from custom_agents.worker_pool_settings import current_worker_pool_settings
+
+    agent, launch_repo, _pool_repo = _saved_p1_pool_agent(
+        tmp_path,
+        backoff_seconds=45.0,
+        max_backoff_seconds=180.0,
+    )
+    now = datetime.now(timezone.utc)
+    # With default 10s backoff, a failure 15s ago would already retry; saved 45s backoff must hold ~30s.
+    _seed_failed_launch(launch_repo, failed_at=now - timedelta(seconds=15))
+
+    controller = WorkerPoolController(agent)
+    launches_attempted: list[str] = []
+    controller._launch = lambda agent_type: launches_attempted.append(agent_type)  # type: ignore[assignment]
+
+    observations, _, _ = await controller.observe(current_worker_pool_settings(agent))
+    assert len(observations) == 1
+    assert observations[0].failed_starts_in_row == 1
+    assert 20.0 <= observations[0].start_retry_in_seconds <= 35.0
+
+    await controller.reconcile()
+
+    pool_view = agent._worker_pool_snapshot["pools"][WORKER_TYPE]
+    assert pool_view["failed_starts_in_row"] == 1
+    assert launches_attempted == []
+    assert pool_view["decision"]["starts"] == 0
+    assert "failed" in pool_view["decision"]["reason"]

@@ -26,8 +26,10 @@ and decides (``decide``):
 - the type's latest starts failed (``start_history``): wait
   ``start_failure_backoff_seconds`` after the last failure, twice as long for
   each further failure in a row, up to ``start_failure_max_backoff_seconds``
-  (capped by the one-hour ``START_FAILURE_MEMORY``); then
-  start exactly one, and none while that one is still starting
+  (capped at ``START_FAILURE_MEMORY_SECONDS``; ``start_failure_memory`` widens
+  the failure-history lookback past ``START_FAILURE_MEMORY`` when needed so
+  consecutive failures at max backoff still count toward ``start_failed``
+  incidents); then start exactly one, and none while that one is still starting
   (``_held_after_failed_starts``; a hung start, ``HUNG_START_MARGIN``, no
   longer holds);
 - more workers than the pool size (TeamArchitect lowered it): idle ones leave
@@ -284,6 +286,24 @@ def start_retry_seconds(
     # Bounded exponent: the wait reaches its maximum long before this.
     doubled = initial_seconds * 2 ** min(failures_in_row - 1, 30)
     return float(min(doubled, max_seconds))
+
+
+def start_failure_memory(
+    settings: WorkerPoolsConfig, *, lease_seconds: float = 0.0
+) -> timedelta:
+    """How far back ``start_history`` reads failed starts for ``settings``.
+
+    At least ``START_FAILURE_MEMORY`` (one hour), widened when
+    ``start_failure_max_backoff_seconds`` plus startup time would otherwise let
+    an earlier failure expire before a retry fails or across consecutive
+    max-backoff waits while a ``start_failed`` incident is open.
+    """
+
+    startup_margin = max(HUNG_START_MARGIN, timedelta(seconds=max(0.0, lease_seconds)))
+    backoff_window = (
+        timedelta(seconds=2 * settings.start_failure_max_backoff_seconds) + startup_margin
+    )
+    return max(START_FAILURE_MEMORY, backoff_window)
 
 
 def start_retry_in(
@@ -891,8 +911,9 @@ class WorkerPoolController:
                 oldest_queued_by_type=oldest_queued_by_type,
             )
             bucket = workers.get(agent_type, _Workers())
+            failure_window = start_failure_memory(settings, lease_seconds=limits.lease_seconds)
             history = start_history(
-                launches, agent_type, since=now - START_FAILURE_MEMORY, hung_before=hung_before
+                launches, agent_type, since=now - failure_window, hung_before=hung_before
             )
             observations.append(
                 PoolObservation(
