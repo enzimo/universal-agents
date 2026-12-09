@@ -1638,3 +1638,82 @@ async def test_scheduler_pass_leaves_due_timed_waits_to_a_winding_down_agent(
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
     assert woken == [agent]
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_interrupt_id_fails_cleanly_and_skips_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: a timed_wait blocker missing interrupt_id never spins the scheduler and fails the task cleanly."""
+
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "missing_interrupt.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 10,
+            "reason": "legacy timed wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=15)).isoformat(),
+            "resume_at": (BASE_TIME + timedelta(minutes=10)).isoformat(),
+        },
+    )
+
+    assert await seconds_until_next_resume(agent) is None
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    archived = mgr.get_task_from_db(TASK_ID)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+    assert "event=timed_wait_unreadable_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_interrupt_id_custody_loss_is_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: if custody moved before fail_unreadable_wait_task persists FAILED, blocker and requester stay untouched."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents import task_terminalization_runtime
+    from storage.runtime_custody import RuntimeCustodyLost
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "missing_interrupt_custody.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    unreadable_blocker = {
+        "kind": TIMED_WAIT_KIND,
+        "tool": WAIT_TOOL_NAME,
+        "minutes": 5,
+        "reason": "legacy wait",
+        "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+    }
+    record_human_interaction_blocker(mgr, TASK_ID, unreadable_blocker)
+
+    def _raise_custody_lost(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeCustodyLost("custody moved")
+
+    monkeypatch.setattr(mgr, "fail_task", _raise_custody_lost)
+    monkeypatch.setattr(task_terminalization_runtime, "custody_moved", lambda *_a, **_k: True)
+
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+
+    agent._send_task_error_response.assert_not_awaited()
+    assert get_human_interaction_blocker(mgr, TASK_ID) == unreadable_blocker
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+    assert "event=timed_wait_unreadable_failed" not in caplog.text

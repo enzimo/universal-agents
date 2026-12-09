@@ -190,45 +190,70 @@ def _already_resumed_request(task_info: Any, request_id: str) -> bool:
     return False
 
 
-def _still_waiting(agent: Any, request_ids: list[str]) -> list[str]:
-    """Requests of one pause that nobody has decided yet (read from the access store)."""
-
+def _read_requests_with_missing(agent: Any, request_ids: list[str]) -> tuple[list[AccessRequestV1], list[str]]:
     from custom_agents.access_runtime import runtime_requests
 
     store = runtime_requests(agent).service.store
-    waiting = []
-    for request_id in request_ids:
-        request = store.get_request(request_id)
-        if request is not None and request.status is AccessRequestStatus.WAITING:
-            waiting.append(request_id)
-    return waiting
-
-
-def _batch_decisions(agent: Any, request_ids: list[str]) -> list[dict[str, Any]]:
-    """Each decided request of one pause as the agent sees it (status, and the reason when refused).
-
-    A task resumed after a restart has no tool call to re-read the store, so
-    the directive carries each request's own outcome; without it a request
-    refused when applied looks like any other and the agent asks again for
-    the same target. A request missing from the store is reported as such.
-    """
-
-    from custom_agents.access_runtime import runtime_requests
-
-    store = runtime_requests(agent).service.store
-    decisions: list[dict[str, Any]] = []
+    found: list[AccessRequestV1] = []
+    missing: list[str] = []
     for request_id in request_ids:
         request = store.get_request(request_id)
         if request is None:
-            logger.warning(
-                "A request of a paused batch is missing from the access store. "
-                "event=access_batch_request_missing request_id=%s",
-                request_id,
-            )
-            decisions.append({"kind": ACCESS_DECISION_RESPONSE_KIND, "access_request_id": request_id, "status": "unknown"})
-            continue
-        decisions.append(decision_response(request))
-    return decisions
+            missing.append(request_id)
+        else:
+            found.append(request)
+    return found, missing
+
+
+def _missing_request_summary(request_id: str) -> dict[str, Any]:
+    return {
+        "kind": ACCESS_DECISION_RESPONSE_KIND,
+        "access_request_id": request_id,
+        "status": "missing",
+        "note": "This access request row no longer exists in the access store.",
+    }
+
+
+def _missing_request_resume_note(missing_ids: list[str], decided: list[AccessRequestV1]) -> str:
+    """Build the durable resume note when one or more waited access-request rows no longer exist."""
+
+    ids = ", ".join(missing_ids)
+    if not decided:
+        return (
+            f"The access request(s) this task was waiting on ({ids}) no longer exist in the access store. "
+            "Do not assume access was granted or applied. Ask for access again if you still need it, "
+            "or explain the situation to the requester and continue."
+        )
+    summaries = [decision_response(item) for item in decided] + [
+        _missing_request_summary(request_id) for request_id in missing_ids
+    ]
+    return (
+        f"One or more access requests this task paused for no longer exist in the access store ({ids}), "
+        "while the remaining request(s) were decided. Do not assume any missing request was granted or applied; "
+        "ask again for anything missing that you still need or tell the requester, call apply_change for each "
+        "approved staged change, follow any reviewer notes, and do not ask again for anything denied. Decisions: "
+        + json.dumps(summaries, sort_keys=True)
+    )
+
+
+def _log_missing_access_requests(
+    agent: Any, *, task_id: str, missing_ids: list[str], request_ids: list[str]
+) -> None:
+    logger.warning(
+        "Waited access request row(s) no longer exist in the access store; resumed task with a missing-request note. "
+        "event=access_request_missing_row task_id=%s agent_id=%s missing_request_ids=%s request_ids=%s",
+        task_id,
+        getattr(agent, "id", "-"),
+        ",".join(missing_ids),
+        ",".join(request_ids),
+    )
+
+
+def _still_waiting(agent: Any, request_ids: list[str]) -> list[str]:
+    """Requests of one pause that nobody has decided yet (read from the access store)."""
+
+    found, _missing = _read_requests_with_missing(agent, request_ids)
+    return [request.request_id for request in found if request.status is AccessRequestStatus.WAITING]
 
 
 async def _batch_still_waiting(agent: Any, request: AccessRequestV1, request_ids: list[str]) -> bool:
@@ -257,7 +282,15 @@ async def _build_access_resume_directive(
     """Build the deterministic resume directive shared by live recovery and restart resume (C04)."""
 
     if len(waited) > 1:
-        decisions = await agent.task_manager.operations_runtime.run(partial(_batch_decisions, agent, waited))
+        found, missing = await agent.task_manager.operations_runtime.run(
+            partial(_read_requests_with_missing, agent, waited)
+        )
+        if missing:
+            _log_missing_access_requests(
+                agent, task_id=str(request.task_id or "-"), missing_ids=missing, request_ids=waited
+            )
+            return _missing_request_resume_note(missing, found)
+        decisions = [decision_response(item) for item in found]
         return (
             "The access requests this task paused for were decided while it was paused. Continue the task; "
             "for each granted staged change call apply_change with its change_id (it finds its approved request). "
@@ -617,16 +650,66 @@ def _unfinished_confirmed_task_ids(agent: Any) -> list[str]:
 
 def _settle_requests(
     agent: Any, task_id: str, request_ids: list[str]
-) -> tuple[list[AccessRequestV1], list[str]]:
-    """The requests (pointed at this agent first while it still holds custody) and the ids that moved."""
+) -> tuple[list[AccessRequestV1], list[str], list[str]]:
+    """The found requests (rebound to this agent while it holds custody), missing ids, and ids that moved."""
 
     from custom_agents.access_runtime import rebind_waiting_task_requests
 
     store, moved = rebind_waiting_task_requests(agent, task_id, request_ids)
     if store is None:
-        return [], []
-    requests = [store.get_request(request_id) for request_id in request_ids]
-    return [request for request in requests if request is not None], moved
+        return [], [], []
+    found: list[AccessRequestV1] = []
+    missing: list[str] = []
+    for request_id in request_ids:
+        request = store.get_request(request_id)
+        if request is None:
+            missing.append(request_id)
+        else:
+            found.append(request)
+    return found, missing, moved
+
+
+async def _resume_missing_access_wait(
+    agent: Any,
+    *,
+    task_id: str,
+    request_ids: list[str],
+    missing_ids: list[str],
+    decided: list[AccessRequestV1],
+) -> bool:
+    """Resume a task whose waited access request row(s) vanished from the access store (no row still WAITING)."""
+
+    manager = agent.task_manager
+    run = manager.operations_runtime.run
+    note = _missing_request_resume_note(missing_ids, decided)
+    outcome = await run(
+        partial(
+            resume_access_wait_from_directive,
+            manager,
+            task_id,
+            request_id=missing_ids[0],
+            directive=note,
+            history="Waited access request row(s) no longer exist; the task resumes from a note.",
+            history_details={
+                "event": "access_request_missing_row",
+                "missing_request_ids": list(missing_ids),
+                "request_ids": list(request_ids),
+            },
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            front=True,
+        )
+    )
+    if outcome == "resumed_from_directive":
+        sessions = getattr(agent, "_interrupted_turn_sessions", None)
+        if isinstance(sessions, dict):
+            session = sessions.pop(task_id, None)
+            if session is not None and getattr(session, "strands", None) is not None:
+                session.strands.replace_before_next_turn = True
+        _pending_interrupt_responses(agent).pop(task_id, None)
+        schedule_pending_work(agent)
+        _log_missing_access_requests(agent, task_id=task_id, missing_ids=missing_ids, request_ids=request_ids)
+        return True
+    return False
 
 
 async def _sweep_finished_task_requests_for_lead(agent: Any) -> None:
@@ -757,7 +840,7 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
 async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> bool:
     """Resume a just-staged live access interrupt when all waited requests are already decided (F1)."""
 
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+    from custom_agents.access_runtime import AuthorizationOff
 
     async with _task_lock_for(agent, task_id):
         session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
@@ -773,18 +856,14 @@ async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> b
         if not waited_ids:
             return False
 
-        def _load_waited() -> list[AccessRequestV1]:
-            store = runtime_requests(agent).service.store
-            loaded = [store.get_request(rid) for rid in waited_ids]
-            return [req for req in loaded if req is not None]
+        def _load_waited() -> tuple[list[AccessRequestV1], list[str]]:
+            return _read_requests_with_missing(agent, waited_ids)
 
         try:
-            requests = await agent.task_manager.operations_runtime.run(_load_waited)
+            requests, missing_ids = await agent.task_manager.operations_runtime.run(_load_waited)
         except AuthorizationOff:
             return False
-        if len(requests) != len(waited_ids) or any(
-            req.status is AccessRequestStatus.WAITING for req in requests
-        ):
+        if missing_ids or not requests or any(req.status is AccessRequestStatus.WAITING for req in requests):
             return False
         outcome = await _resume_live_interrupt(
             agent,
@@ -797,10 +876,10 @@ async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> b
 
 
 async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -> int:
-    """Point one waiting task's requests here; resume it when all are decided (1 if resumed)."""
+    """Point one waiting task's requests here; resume it when all are decided or missing (1 if resumed)."""
 
     run = agent.task_manager.operations_runtime.run
-    requests, moved = await run(partial(_settle_requests, agent, task_id, request_ids))
+    requests, missing_ids, moved = await run(partial(_settle_requests, agent, task_id, request_ids))
     if moved:
         logger.warning(
             "Pointed a task's access requests at the agent that now holds it. "
@@ -809,11 +888,20 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
             agent.id,
             ",".join(moved),
         )
-    if len(requests) != len(request_ids) or any(
+    if (not requests and not missing_ids) or any(
         request.status is AccessRequestStatus.WAITING for request in requests
     ):
         return 0
     async with _task_lock_for(agent, task_id):
+        if missing_ids:
+            resumed = await _resume_missing_access_wait(
+                agent,
+                task_id=task_id,
+                request_ids=request_ids,
+                missing_ids=missing_ids,
+                decided=requests,
+            )
+            return 1 if resumed else 0
         matched_session: Any | None = None
         matched_interrupt: Any | None = None
         matched_request: AccessRequestV1 | None = None

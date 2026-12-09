@@ -57,6 +57,7 @@ from custom_agents.task_terminalization_runtime import terminalized_despite_erro
 from custom_agents.paused_wait_resume import (
     WaitLogSpec,
     drop_paused_turn,
+    fail_unreadable_wait_task,
     hand_answer_to_paused_turn,
     paused_turn_waits,
     resume_from_note,
@@ -90,6 +91,17 @@ from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteerin
 from custom_tools.runtime_context import active_schedule_run, active_signed_task_context
 
 logger = logging.getLogger(__name__)
+UNREADABLE_TIMED_WAIT_MESSAGE = (
+    "This task was waiting on a timer saved by an older version and cannot continue. Ask again."
+)
+
+
+def _missing_interrupt_id(blocker: Mapping[str, Any] | None) -> bool:
+    return bool(
+        blocker is not None
+        and is_timed_wait_blocker(blocker)
+        and not str(blocker.get("interrupt_id") or "").strip()
+    )
 
 _TIMED_WAIT_LOG = WaitLogSpec(
     label="timed-wait",
@@ -581,7 +593,7 @@ async def finish_timed_wait(agent: Any, decision: TimedWaitDecision) -> bool:
 
 
 def _timed_wait_tasks(agent: Any) -> list[tuple[str, dict[str, Any]]]:
-    """This agent's non-terminal tasks with a timed-wait blocker (an operations-lane read)."""
+    """This agent's non-terminal tasks (or unarchived FAILED tasks missing interrupt_id) with a timed-wait blocker."""
 
     manager = agent.task_manager
     waits: list[tuple[str, dict[str, Any]]] = []
@@ -589,7 +601,11 @@ def _timed_wait_tasks(agent: Any) -> list[tuple[str, dict[str, Any]]]:
         if not is_timed_wait_blocker(blocker):
             continue
         info = manager.get_task_info(task_id)
-        if info is not None and not manager.is_terminal_state(info.state):
+        if info is None:
+            continue
+        if not manager.is_terminal_state(info.state) or (
+            info.state == ProgressState.FAILED and _missing_interrupt_id(blocker)
+        ):
             waits.append((task_id, dict(blocker)))
     return waits
 
@@ -701,28 +717,30 @@ async def _resume_one_due_task(agent: Any, task_id: str, moment: datetime, *, wa
     run_ops = manager.operations_runtime.run
     async with _lock(agent, task_id):
         task_info = await run_ops(manager.get_task_info, task_id)
-        if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
+        if task_info is None:
             return False
         blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
-        if blocker is None or not is_timed_wait_blocker(blocker) or not is_due(blocker, moment):
+        if blocker is None or not is_timed_wait_blocker(blocker):
             return False
-        interrupt_id = str(blocker.get("interrupt_id") or "")
+        interrupt_id = str(blocker.get("interrupt_id") or "").strip()
         resume_at_raw = str(blocker.get("resume_at") or "")
+        is_terminal = await run_ops(manager.is_terminal_state, task_info.state)
+        if is_terminal and not (task_info.state == ProgressState.FAILED and not interrupt_id):
+            return False
         if not interrupt_id:
-            level = _anomaly_log_level(
+            await fail_unreadable_wait_task(
                 agent,
                 task_id=task_id,
-                interrupt_id="",
-                resume_at=resume_at_raw,
-                anomaly="missing_interrupt_id",
+                message=UNREADABLE_TIMED_WAIT_MESSAGE,
+                log_event="timed_wait_unreadable_failed",
+                log_fields={
+                    "reason": "missing_interrupt_id",
+                    "resume_at": resume_at_raw or "-",
+                },
+                expected_blocker=_missing_interrupt_id,
             )
-            logger.log(
-                level,
-                "Timed wait record has no interrupt_id; cannot resume. "
-                "event=timed_wait_resume_failed task_id=%s interrupt_id=- agent_id=%s reason=missing_interrupt_id",
-                task_id,
-                getattr(agent, "id", "-"),
-            )
+            return False
+        if not is_due(blocker, moment):
             return False
         if paused_turn_waits(agent, task_id, interrupt_id):
             if answer_held(blocker, str(agent.id)):
@@ -766,16 +784,16 @@ async def resume_due_timed_waits(
     wake = not at_start
     still_active: set[tuple[str, str, str]] = set()
     for task_id, blocker in candidates:
-        interrupt_id = str(blocker.get("interrupt_id") or "")
+        interrupt_id = str(blocker.get("interrupt_id") or "").strip()
         resume_at_raw = str(blocker.get("resume_at") or "")
         record_key = (task_id, interrupt_id, resume_at_raw)
-        if not is_due(blocker, moment):
+        if interrupt_id and not is_due(blocker, moment):
             still_active.add(record_key)
             continue
         try:
             if await _resume_one_due_task(agent, task_id, moment, wake=wake):
                 resumed += 1
-            else:
+            elif interrupt_id:
                 still_active.add(record_key)
         except Exception as exc:  # noqa: BLE001 - one task must not stop other due waits
             still_active.add(record_key)
@@ -904,6 +922,8 @@ def _next_resume_delay_sync(agent: Any, moment: datetime) -> float | None:
     earliest_delay: float | None = None
     for task_id, blocker in list(blockers.items()):
         if not is_timed_wait_blocker(blocker):
+            continue
+        if not str(blocker.get("interrupt_id") or "").strip():
             continue
         info = manager.get_task_info(task_id)
         if info is None or manager.is_terminal_state(info.state):
@@ -1059,6 +1079,7 @@ async def fail_timed_wait_outlasting_deadline(
 __all__ = [
     "HopelessTimedWaitFailure",
     "TimedWaitDecision",
+    "UNREADABLE_TIMED_WAIT_MESSAGE",
     "check_schedule_next_run",
     "decide_timed_wait",
     "fail_timed_wait_outlasting_deadline",

@@ -756,3 +756,121 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     manager.append_runtime_resume_directive(TASK, "Unrelated later note.")
     manager.release_turn_start_notes(resumed_notes_2)
     assert manager.read_runtime_resume_directive(TASK) == "Unrelated later note."
+
+
+@pytest.mark.asyncio
+async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_already_failed(
+    manager: TaskManager,
+) -> None:
+    """fail_unreadable_wait_task skips IN_PROGRESS tasks and completes already-FAILED cleanup once."""
+
+    from unittest.mock import AsyncMock
+
+    record_human_interaction_blocker(manager, TASK, {"kind": "timed_wait", "resume_at": "2026-11-19T12:00:00+00:00"})
+    agent = _fake_agent(manager, interrupt_id="i-unreadable")
+    agent._send_task_error_response = AsyncMock()
+    agent._finalize_conversation_turn = AsyncMock()
+
+    # Executing task (IN_PROGRESS): untouched.
+    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, "2026-11-19T12:00:00+00:00")
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is False
+    )
+    assert get_human_interaction_blocker(manager, TASK) is not None
+    agent._send_task_error_response.assert_not_awaited()
+
+    # Simulate task already persisted as FAILED (deferred archive) before blocker cleared or requester notified.
+    info = manager.get_task_info(TASK)
+    assert info is not None
+    info.meta.is_response_requested = True
+    manager.update_main_task_state(TASK, ProgressState.WAITING, "2026-11-19T12:01:00+00:00")
+    manager.fail_task(
+        TASK,
+        "Unreadable wait",
+        "2026-11-19T12:02:00+00:00",
+        defer_archive_until_notified=True,
+    )
+    assert manager.get_task_info(TASK) is not None
+    assert manager.get_task_info(TASK).state == ProgressState.FAILED
+
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is True
+    )
+    assert get_human_interaction_blocker(manager, TASK) is None
+    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent._send_task_error_response.await_count == 1
+    assert TASK not in agent._interrupted_turn_sessions
+
+    # Second call after blocker cleared and archived is a clean no-op.
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is False
+    )
+    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent._send_task_error_response.await_count == 1
+
+
+def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_rows(tmp_path) -> None:
+    """UnreadableToolSetupRunError is raised by get/for_task and separated by for_task_partitioned."""
+
+    import json
+
+    from custom_agents.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
+    from storage.config import resolve_storage_settings
+    from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
+
+    repo = ToolSetupRunRepository(
+        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "setup_runs.db")}})
+    )
+    valid = ToolSetupRunV1(
+        run_id="run-valid",
+        team_id="team",
+        person_id="user-1",
+        task_id="task-1",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        status=RUN_WAITING,
+        pieces=(RunPieceV1(piece_id="p1", tool_id="cli:github", kind="access", status="waiting"),),
+    )
+    repo.create(valid)
+
+    bad_payload = valid.model_dump(mode="json")
+    bad_payload["run_id"] = "run-bad"
+    bad_payload["unexpected_extra_field"] = "boom"
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-bad", "team", "task-1", "waiting", 1, "2026-11-19T12:00:00+00:00", json.dumps(bad_payload)),
+        )
+        conn.commit()
+
+    with pytest.raises(UnreadableToolSetupRunError) as get_exc:
+        repo.get("run-bad")
+    assert get_exc.value.run_id == "run-bad" and get_exc.value.task_id == "task-1"
+
+    with pytest.raises(UnreadableToolSetupRunError):
+        repo.for_task(team_id="team", task_id="task-1")
+
+    readable, unreadable = repo.for_task_partitioned(team_id="team", task_id="task-1")
+    assert [r.run_id for r in readable] == ["run-valid"]
+    assert len(unreadable) == 1 and unreadable[0].run_id == "run-bad" and unreadable[0].task_id == "task-1"

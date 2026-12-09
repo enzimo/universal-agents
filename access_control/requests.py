@@ -446,11 +446,8 @@ class AccessRequests:
     def _clear_superseded(self, key: SupersededAccessKey) -> None:
         if self.watcher is None:
             return
-        clear = getattr(self.watcher, "clear_superseded", None)
-        if not callable(clear):
-            return
         try:
-            clear(key)
+            self.watcher.clear_superseded(key)
         except Exception:  # noqa: BLE001 - the access check stands; workflow completion also skips superseded rows
             logger.exception(
                 "Could not remove a superseded access request from its task's workflow. "

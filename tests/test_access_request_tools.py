@@ -576,3 +576,78 @@ def test_advance_approval_for_knowledge_pages_is_never_asked_for_one_use() -> No
     for lifetime in (GrantLifetime.TASK, GrantLifetime.UNTIL_REVOKED):
         _refuse_one_time_only_tool(publish, lifetime)
     _refuse_one_time_only_tool(TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"), GrantLifetime.ONE_TIME)
+
+
+@pytest.mark.asyncio
+async def test_a3_missing_access_request_row_resumes_with_note_and_respects_custody(
+    storage, tmp_path, monkeypatch, caplog
+) -> None:
+    """A3: missing access-request rows resume via recovery note once no sibling is WAITING, and never on lost custody."""
+
+    import logging
+
+    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY
+
+    # 1. Single missing row: lost custody does NOT treat the row as missing; held custody resumes with note.
+    worker, request_id, task_id = await _waiting_on_request(storage, tmp_path / "single")
+    store = access_runtime.runtime_requests(worker).service.store
+    with store._connect() as conn:
+        conn.execute("DELETE FROM access_requests WHERE request_id = ?", (request_id,))
+        conn.commit()
+
+    real_rebind = access_runtime.rebind_waiting_task_requests
+    monkeypatch.setattr(access_runtime, "rebind_waiting_task_requests", lambda *_a, **_k: (None, []))
+    worker._decided_access_check_after = 0.0
+    assert await access_request_runtime.resume_decided_access_waits(worker, now=100.0) == 0
+    assert worker.task_manager.get_task_info(task_id).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(worker.task_manager, task_id) is not None
+
+    monkeypatch.setattr(access_runtime, "rebind_waiting_task_requests", real_rebind)
+    worker._decided_access_check_after = 0.0
+    with caplog.at_level(logging.WARNING):
+        assert await access_request_runtime.resume_decided_access_waits(worker, now=200.0) == 1
+    assert get_human_interaction_blocker(worker.task_manager, task_id) is None
+    assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
+    directive = worker.task_manager.read_runtime_resume_directive(task_id) or ""
+    assert request_id in directive and "no longer exist" in directive
+    assert "event=access_request_missing_row" in caplog.text
+    assert task_id not in worker._interrupted_turn_sessions
+    await asyncio.wait_for(worker._pending_work_task, 2)
+
+    # 2. Batch wait: one deleted row + one WAITING sibling waits until sibling is decided, then resumes with both.
+    worker_b, first_id, task_b = await _waiting_on_request(storage, tmp_path / "batch")
+    second_ctx = Context("tooluse-batch-2")
+    with pytest.raises(InterruptException):
+        await asyncio.to_thread(
+            tools.request_access, tool_id="fn:publishing", level="write", reason="Post", tool_context=second_ctx
+        )
+    second_id = second_ctx.raised[0]["access_request_id"]
+    mgr_b = worker_b.task_manager
+    blocker_b = dict(get_human_interaction_blocker(mgr_b, task_b))
+    blocker_b[ACCESS_REQUEST_IDS_KEY] = [first_id, second_id]
+    record_human_interaction_blocker(mgr_b, task_b, blocker_b)
+
+    reqs_b = access_runtime.runtime_requests(worker_b)
+    with reqs_b.service.store._connect() as conn:
+        conn.execute("DELETE FROM access_requests WHERE request_id = ?", (first_id,))
+        conn.commit()
+
+    # Sibling second_id is still WAITING -> stays paused.
+    worker_b._decided_access_check_after = 0.0
+    assert await access_request_runtime.resume_decided_access_waits(worker_b, now=300.0) == 0
+    assert mgr_b.get_task_info(task_b).state == ProgressState.WAITING
+
+    # Decide sibling second_id -> now resumes with both the missing summary and the granted decision.
+    assert reqs_b.decide(second_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.GRANTED
+    worker_b._decided_access_check_after = 0.0
+    assert await access_request_runtime.resume_decided_access_waits(worker_b, now=400.0) == 1
+    assert get_human_interaction_blocker(mgr_b, task_b) is None
+    assert mgr_b.get_task_info(task_b).state == ProgressState.ACCEPTED
+    directive_b = mgr_b.read_runtime_resume_directive(task_b) or ""
+    assert first_id in directive_b
+    summaries = json.loads(directive_b[directive_b.index("Decisions: ") + len("Decisions: "):])
+    by_id = {item["access_request_id"]: item for item in summaries}
+    assert by_id[first_id]["status"] == "missing"
+    assert by_id[second_id]["status"] == "granted"
+    await asyncio.wait_for(worker_b._pending_work_task, 2)

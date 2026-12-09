@@ -99,12 +99,15 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any
 
+from pydantic import ValidationError
+
 from custom_agents.agent_liveness import parse_utc
 from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
 from custom_agents.requester_waits import RUNNING_STATES, last_started_at, waits_on_requester
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
     answer_held,
     is_setup_run_blocker,
     is_shared_work_wait_blocker,
@@ -112,16 +115,23 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.shared_work_runtime import shared_work_wait_running
 from custom_agents.timed_waits import timer_running, utc_now
-from custom_agents.tool_setup_runs import ToolSetupRunV1, still_waits
+from custom_agents.tool_setup_runs import (
+    PENDING as SETUP_PIECE_PENDING,
+    PIECE_ACCESS,
+    WAITING as SETUP_PIECE_WAITING,
+    ToolSetupRunV1,
+    still_waits,
+)
 from custom_messages.contracts.runtime_snapshot_v3 import (
     BATCH_WAITING_EXTERNAL_RESULT,
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
 )
-from custom_messages.contracts.task_v1 import entry_written_by_this_task
+from custom_messages.contracts.task_v1 import access_interrupt_request_ids, entry_written_by_this_task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
+from storage.tool_setup_run_repository import UnreadableToolSetupRunError
 
 # The runtime's state classes (TaskManager.is_terminal_state and
 # is_executing_state; RUNNING_STATES lives in custom_agents.requester_waits);
@@ -194,12 +204,18 @@ class SavedWork:
     roots_with_active_lease: frozenset[str]
     roots_with_pending_event: frozenset[str]
     tasks_in_isolated_recovery: frozenset[str]
-    # Records of waits for people (every kind but setup runs and timed waits).
+    # Records of waits for people (every kind but access requests, setup runs, timed waits, and shared work waits).
     tasks_waiting_on_person: frozenset[str]
-    # Setup-run or timed-wait records whose answer this owner holds for the task's lane.
+    # Waited access-request ids per task; the access store decides whether any row still waits.
+    access_request_waited: Mapping[str, tuple[str, ...]]
+    # Setup-run, timed-wait, or shared-work records whose answer this owner holds for the task's lane.
     tasks_with_answer_held: frozenset[str]
+    # Timed-wait records (including expired or unreadable ones) so fallback rules never mask them.
+    timed_wait_tasks: frozenset[str]
     # Timed-wait records whose timer (plus overdue grace) is still running.
     tasks_with_running_timer: frozenset[str]
+    # Shared-work wait records (including expired ones) so fallback rules never mask them.
+    shared_work_wait_tasks: frozenset[str]
     # Shared-work wait records whose ends_by (plus overdue grace) is still running.
     tasks_with_shared_work_wait: frozenset[str]
     # The run each other setup-run record names; the run store decides those.
@@ -216,6 +232,11 @@ class SavedWork:
         moment = (now or utc_now()).astimezone(timezone.utc)
         tasks = {record.task_id: record for record in snapshot.tasks}
         blockers = snapshot.human_interaction_blockers
+        access_records = {
+            task_id: blocker
+            for task_id, blocker in blockers.items()
+            if blocker.get("kind") == ACCESS_REQUEST_BLOCKER
+        }
         setup_records = {task_id: blocker for task_id, blocker in blockers.items() if is_setup_run_blocker(blocker)}
         timed_records = {task_id: blocker for task_id, blocker in blockers.items() if is_timed_wait_blocker(blocker)}
         shared_work_records = {
@@ -278,10 +299,20 @@ class SavedWork:
                 if link.merge_status == UNMERGED_RECOVERY and is_open(link.recovery_task_id)
             ),
             tasks_waiting_on_person=frozenset(
-                set(blockers) - set(setup_records) - set(timed_records) - set(shared_work_records)
+                set(blockers)
+                - set(access_records)
+                - set(setup_records)
+                - set(timed_records)
+                - set(shared_work_records)
             ),
+            access_request_waited={
+                task_id: tuple(access_interrupt_request_ids(blocker))
+                for task_id, blocker in access_records.items()
+            },
             tasks_with_answer_held=held,
+            timed_wait_tasks=frozenset(timed_records),
             tasks_with_running_timer=running_timers,
+            shared_work_wait_tasks=frozenset(shared_work_records),
             tasks_with_shared_work_wait=running_shared_waits,
             setup_run_waited={
                 task_id: str(blocker.get("run_id") or "")
@@ -411,6 +442,7 @@ class OutsideRecords:
     """
 
     waiting_access_task_ids: frozenset[str]
+    waiting_access_request_ids: frozenset[str]
     schedule_rows: Callable[[], Iterable[Mapping[str, Any]]]
     setup_runs_for_task: Callable[[str], Iterable[ToolSetupRunV1]]
     plan: Callable[[str, str], PlanRecord | None]
@@ -437,7 +469,16 @@ class OutsideRecords:
         steps run, never makes the pass read every schedule.
         """
         task_id = record.task_id
-        if task_id in self.waiting_access_task_ids:
+        waited_requests = work.access_request_waited.get(task_id)
+        if waited_requests is not None:
+            if any(request_id in self.waiting_access_request_ids for request_id in waited_requests):
+                return WaitReason.ACCESS_REQUEST
+        elif (
+            task_id not in work.setup_run_waited
+            and task_id not in work.timed_wait_tasks
+            and task_id not in work.shared_work_wait_tasks
+            and task_id in self.waiting_access_task_ids
+        ):
             return WaitReason.ACCESS_REQUEST
         plan_id = work.snapshot.task_to_plan_id.get(task_id)
         if (
@@ -457,11 +498,25 @@ class OutsideRecords:
             return WaitReason.RETRY_TIMER
         return None
 
+    def _setup_run_access_requests_waiting(self, run: ToolSetupRunV1) -> bool:
+        """Every open access piece on ``run`` must match an actually WAITING request row."""
+        return all(
+            bool(piece.request_id) and piece.request_id in self.waiting_access_request_ids
+            for piece in run.pieces
+            if piece.kind == PIECE_ACCESS and piece.status in {SETUP_PIECE_WAITING, SETUP_PIECE_PENDING}
+        )
+
     def _setup_run_waits(self, task_id: str, run_id: str) -> bool:
         """The run the task's record names still waits (module docstring, ``SETUP_RUN``)."""
         try:
-            return any(run.run_id == run_id and still_waits(run) for run in self.setup_runs_for_task(task_id))
-        except Exception as exc:  # a bad row (another version, damaged JSON) or a failed read
+            return any(
+                run.run_id == run_id and still_waits(run) and self._setup_run_access_requests_waiting(run)
+                for run in self.setup_runs_for_task(task_id)
+            )
+        except (UnreadableToolSetupRunError, ValidationError):
+            # Permanently unreadable row (e.g. saved by an older version): does not excuse the wait.
+            return False
+        except Exception as exc:  # a failed read or other transient store error
             raise UnreadableWaitRecord(SETUP_RUN_STORE, task_id) from exc
 
     def _plan(self, plan_id: str, plan_scope: str, task_id: str) -> PlanRecord | None:

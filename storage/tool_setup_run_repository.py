@@ -13,6 +13,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
+from pydantic import ValidationError
+
 from custom_agents.tool_setup_runs import (
     RUN_STOPPED,
     RUN_WAITING,
@@ -31,6 +33,26 @@ RUN_TABLE = "tool_setup_runs"
 
 class ToolSetupRunConflict(RuntimeError):
     """The run changed since it was read."""
+
+
+class UnreadableToolSetupRunError(ValueError):
+    """A stored tool setup run cannot be validated against the current schema (e.g. from an older version)."""
+
+    def __init__(self, message: str, *, run_id: str | None = None, task_id: str | None = None) -> None:
+        super().__init__(message)
+        self.run_id = run_id
+        self.task_id = task_id
+
+
+def _parse_row(payload_json: str, *, run_id: str | None = None, task_id: str | None = None) -> ToolSetupRunV1:
+    try:
+        return ToolSetupRunV1.model_validate_json(payload_json)
+    except ValidationError as exc:
+        raise UnreadableToolSetupRunError(
+            f"Stored tool setup run {run_id or '<unknown>'} cannot be validated.",
+            run_id=run_id,
+            task_id=task_id,
+        ) from exc
 
 
 class ToolSetupRunRepository:
@@ -63,29 +85,55 @@ class ToolSetupRunRepository:
     def get(self, run_id: str) -> ToolSetupRunV1 | None:
         with self._connect() as conn:
             row = conn.execute(
-                f"SELECT payload_json FROM {RUN_TABLE} WHERE run_id={self.dialect.bind}", (run_id,)
+                f"SELECT task_id, payload_json FROM {RUN_TABLE} WHERE run_id={self.dialect.bind}", (run_id,)
             ).fetchone()
-        return ToolSetupRunV1.model_validate_json(row[0]) if row else None
+        if not row:
+            return None
+        return _parse_row(row[1], run_id=run_id, task_id=str(row[0] or "") or None)
 
     def for_task(self, *, team_id: str, task_id: str) -> list[ToolSetupRunV1]:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM {RUN_TABLE} WHERE team_id={p} AND task_id={p} ORDER BY updated_at",
+                f"SELECT run_id, payload_json FROM {RUN_TABLE} WHERE team_id={p} AND task_id={p} ORDER BY updated_at",
                 (team_id, task_id),
             ).fetchall()
-        return [ToolSetupRunV1.model_validate_json(row[0]) for row in rows]
+        return [_parse_row(row[1], run_id=str(row[0] or "") or None, task_id=task_id) for row in rows]
 
-    def list_waiting(self, *, team_id: str) -> list[ToolSetupRunV1]:
-        """Return every ``RUN_WAITING`` setup run for ``team_id``."""
+    def for_task_partitioned(
+        self, *, team_id: str, task_id: str
+    ) -> tuple[list[ToolSetupRunV1], list[UnreadableToolSetupRunError]]:
+        """Return ``(readable_runs, unreadable_errors)`` for ``task_id``; database errors propagate."""
 
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM {RUN_TABLE} WHERE team_id={p} AND status={p} ORDER BY updated_at",
+                f"SELECT run_id, payload_json FROM {RUN_TABLE} WHERE team_id={p} AND task_id={p} ORDER BY updated_at",
+                (team_id, task_id),
+            ).fetchall()
+        readable: list[ToolSetupRunV1] = []
+        unreadable: list[UnreadableToolSetupRunError] = []
+        for row in rows:
+            row_run_id = str(row[0] or "") or None
+            try:
+                readable.append(_parse_row(row[1], run_id=row_run_id, task_id=task_id))
+            except UnreadableToolSetupRunError as exc:
+                unreadable.append(exc)
+        return readable, unreadable
+
+    def list_waiting(self, *, team_id: str) -> list[ToolSetupRunV1]:
+        """Return every readable ``RUN_WAITING`` setup run for ``team_id``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT run_id, task_id, payload_json FROM {RUN_TABLE} WHERE team_id={p} AND status={p} ORDER BY updated_at",
                 (team_id, RUN_WAITING),
             ).fetchall()
-        return [ToolSetupRunV1.model_validate_json(row[0]) for row in rows]
+        return [
+            _parse_row(row[2], run_id=str(row[0] or "") or None, task_id=str(row[1] or "") or None)
+            for row in rows
+        ]
 
     def create(self, run: ToolSetupRunV1) -> ToolSetupRunV1:
         """Store a new run; an existing run with the same id is returned unchanged."""
@@ -108,7 +156,7 @@ class ToolSetupRunRepository:
             )
             row = conn.execute(f"SELECT payload_json FROM {RUN_TABLE} WHERE run_id={p}", (run.run_id,)).fetchone()
             conn.commit()
-        return ToolSetupRunV1.model_validate_json(row[0])
+        return _parse_row(row[0], run_id=run.run_id, task_id=run.task_id)
 
     def save(self, run: ToolSetupRunV1) -> ToolSetupRunV1:
         """Store a changed run over the version it was read at; raises ``ToolSetupRunConflict``."""
@@ -183,6 +231,7 @@ __all__ = [
     "RUN_TABLE",
     "ToolSetupRunConflict",
     "ToolSetupRunRepository",
+    "UnreadableToolSetupRunError",
     "run_repository",
     "run_repository_for_agent",
 ]
