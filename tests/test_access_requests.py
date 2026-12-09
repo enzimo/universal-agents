@@ -332,8 +332,9 @@ def test_asking_again_before_using_one_time_approval_returns_already_held_and_sp
     assert not uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
 
 
-def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(requests) -> None:
-    """C01/C07: submit_change counts only reusable person grants for held_access."""
+def test_submit_change_recognizes_matching_one_time_grant_without_spending_and_isolates_agent_type(requests) -> None:
+    """PR #257: submit_change sees a matching one-time grant as already_held (leaving consumption to decide_held_change)
+    and never lets a person one-time grant bound to another agent_type satisfy held_access."""
 
     # Register a non-platform, non-standard team change target so agent_holds is
     # True once granted and the outcome depends solely on what MEMBER holds.
@@ -402,13 +403,13 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
     )
     assert reusable_outcome.already_held and not reusable_outcome.waiting and reusable_outcome.request is None
 
-    # Subject: replace MEMBER's reusable grant with a ONE_TIME grant -> waits in Inbox and stays unspent.
+    # Replace MEMBER's reusable grant with a ONE_TIME grant bound to another agent_type -> waits in Inbox.
     requests.service.store.revoke(
         member_task_grant.grant_id,
         actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
         at=requests.service.clock(),
     )
-    member_one_time = requests.service.grant_by_person(
+    other_agent_one_time = requests.service.grant_by_person(
         OWNER,
         GrantV1(
             grant_id="new",
@@ -419,6 +420,34 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
             lifetime=GrantLifetime.ONE_TIME,
             task_id="task-1",
             uses_remaining=1,
+            for_agent_type=WORKER.agent_type,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    other_outcome = requests.submit_change(
+        requester=lead,
+        person=MEMBER,
+        proposal=proposal,
+        reason="Needed for task",
+        task_id="task-1",
+    )
+    assert other_outcome.waiting and not other_outcome.already_held and other_outcome.request is not None
+    assert requests.service.store.get(other_agent_one_time.grant_id).uses_remaining == 1
+
+    # A ONE_TIME grant matching lead's agent_type returns already_held WITHOUT spending it (decide_held_change spends on apply).
+    lead_one_time = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=tool_target,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-1",
+            uses_remaining=1,
+            for_agent_type=lead.agent_type,
             granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
             created_at_utc=requests.service.clock(),
         ),
@@ -430,9 +459,8 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
         reason="Needed for task",
         task_id="task-1",
     )
-    assert one_time_outcome.waiting and not one_time_outcome.already_held and one_time_outcome.request is not None
-    stored_member_grant = requests.service.store.get(member_one_time.grant_id)
-    assert stored_member_grant is not None and stored_member_grant.uses_remaining == 1
+    assert one_time_outcome.already_held and not one_time_outcome.waiting and one_time_outcome.request is None
+    assert requests.service.store.get(lead_one_time.grant_id).uses_remaining == 1
 
 
 def test_f1_lasting_or_task_request_not_short_circuited_by_one_time_grant(requests) -> None:
@@ -625,8 +653,11 @@ def test_f2_may_decide_uses_work_id_and_falls_back_to_admin_when_person_loses_re
     assert not requests.may_decide(admin2, owner_req)
 
 
-def test_f3_submit_change_routes_to_inbox_when_agent_holds_only_one_time_grant(requests) -> None:
-    """F3: submit_change requires reusable access on the agent side too, never counting a one-time agent grant."""
+def test_f3_submit_change_recognizes_agent_one_time_grant_once_then_routes_to_inbox(requests) -> None:
+    """PR #257: submit_change sees an agent one-time grant as already_held without spending it;
+    after decide_all consumes the one-time grant on apply, the next submit_change waits in the Inbox."""
+
+    from access_control.decisions import OperationCheck
 
     change_kind = "team_gadget_update"
     change_tool_id = "fn:team_gadget"
@@ -688,8 +719,31 @@ def test_f3_submit_change_routes_to_inbox_when_agent_holds_only_one_time_grant(r
         reason="Need gadget update",
         task_id="tm-lead-f3",
     )
-    assert outcome.waiting and not outcome.already_held and outcome.request is not None
+    assert outcome.already_held and not outcome.waiting and outcome.request is None
     assert requests.service.store.get(agent_once.grant_id).uses_remaining == 1
+
+    # Consuming via decide_all (as decide_held_change does on apply) spends the one-time grant once.
+    target_resolution = requests.service.catalog.resolve_change(change_kind)
+    assert target_resolution is not None
+    decisions = requests.service.decide_all(
+        agent=lead,
+        person=MEMBER,
+        checks=(OperationCheck(resolution=target_resolution, hand_on_for_task=False),),
+        task_id="task-f3",
+        consume=True,
+    )
+    assert all(d.allowed for d in decisions)
+    assert requests.service.store.get(agent_once.grant_id).uses_remaining == 0
+
+    # A second change in the same request now waits in the Inbox.
+    second_outcome = requests.submit_change(
+        requester=lead,
+        person=MEMBER,
+        proposal=proposal.model_copy(update={"change_id": "gadget_change_2"}),
+        reason="Need second gadget update",
+        task_id="tm-lead-f3",
+    )
+    assert second_outcome.waiting and not second_outcome.already_held and second_outcome.request is not None
 
 
 def test_f7_person_one_time_approval_is_bound_to_requesting_agent_type(requests) -> None:
@@ -754,7 +808,6 @@ def test_f7_person_one_time_approval_is_bound_to_requesting_agent_type(requests)
 
 def test_resolve_change_and_change_target_share_one_resolution_path(requests: AccessRequests) -> None:
     catalog = requests.service.catalog
-    catalog.changes["model_choice"] = ("fn:model_choice", AccessLevel.WRITE)
 
     resolved = catalog.resolve_change("model_choice")
     assert resolved is not None
@@ -809,6 +862,31 @@ def test_consume_and_claim_change_is_atomic_on_sqlite(requests: AccessRequests) 
     )
     store.create_request(req)
     store.finish_request(req.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+
+    # WAITING and DENIED requests raise ChangeClaimConflict without spending any grant.
+    waiting_req = req.model_copy(update={"request_id": "req_sqlite_waiting", "status": AccessRequestStatus.WAITING})
+    store.create_request(waiting_req)
+    with pytest.raises(ChangeClaimConflict):
+        store.consume_and_claim_change(("g_sqlite_ok",), waiting_req.request_id, at=now)
+    assert store.get("g_sqlite_ok").uses_remaining == 1
+    assert store.get_request(waiting_req.request_id).applied_at_utc is None
+
+    denied_req = req.model_copy(update={"request_id": "req_sqlite_denied", "status": AccessRequestStatus.WAITING})
+    store.create_request(denied_req)
+    store.finish_request(denied_req.model_copy(update={"status": AccessRequestStatus.DENIED}))
+    with pytest.raises(ChangeClaimConflict):
+        store.consume_and_claim_change(("g_sqlite_ok",), denied_req.request_id, at=now)
+    assert store.get("g_sqlite_ok").uses_remaining == 1
+    assert store.get_request(denied_req.request_id).applied_at_utc is None
+
+    # Empty grant list claims the approved change directly and returns empty grant tuples.
+    claim_only_req = req.model_copy(update={"request_id": "req_sqlite_claim_only"})
+    store.create_request(claim_only_req)
+    store.finish_request(claim_only_req.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+    claimed_only, newly_only, kept_only = store.consume_and_claim_change((), claim_only_req.request_id, at=now)
+    assert claimed_only.applied_at_utc == now
+    assert newly_only == ()
+    assert kept_only == ()
 
     # Exhausted grant rolls back both tables: healthy grant stays unspent and change stays unclaimed.
     with pytest.raises(AccessStoreConflict) as exc_empty:

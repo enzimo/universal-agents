@@ -970,10 +970,13 @@ class AccessRequests:
             level,
             task_id=requester.work_id,
             person_id=person.person_id if person else None,
-            include_one_time=False,
         )
         person_holds = person is None or self.service.holds(
-            person, target, level, task_id=requester.work_id, include_one_time=False
+            person,
+            target,
+            level,
+            task_id=requester.work_id,
+            agent_type=requester.agent_type,
         )
         if agent_holds and person_holds:
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)

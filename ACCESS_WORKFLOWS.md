@@ -166,8 +166,14 @@ grant nothing.
    for several staged changes together: one change request per change, bound
    to that exact plan, and one pause until every one is decided. The agent
    then applies each approved change with `apply_change(change_id, reason)`,
-   which finds the approval by its change id. Denied changes are reported and
-   never asked for again.
+   which finds the approval by its change id. Consuming any one-time access
+   to `apply_change` and claiming the approval happen together in one database
+   transaction, so a crash or restart cannot spend the one-time access without
+   claiming the change. A change that applies right away under held access
+   (such as model choice or team skills) consumes any one-time access on both
+   `apply_change` and that change's target together right before applying,
+   never while staging or waiting in the Inbox. Denied changes are reported
+   and never asked for again.
 4. `get_access_workflow` reads the plan and each request's status before the
    agent continues, for example after a restart.
 5. `revise_access_workflow_step` corrects what an unfinished step needs, as

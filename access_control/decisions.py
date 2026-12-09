@@ -74,6 +74,7 @@ from custom_messages.contracts.access_v2 import (
     TASK_BOUND_LIFETIMES,
     AccessDecisionV1,
     AccessLevel,
+    AccessRequestV1,
     AccountMode,
     ClassificationSource,
     DelegationMode,
@@ -89,7 +90,13 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from id_generation import new_id
-from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope, HeldUseMatch
+from storage.access_repository import (
+    AccessRepository,
+    AccessStoreConflict,
+    ChangeClaimConflict,
+    GrantUseScope,
+    HeldUseMatch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -890,7 +897,7 @@ class AccessService:
                     )
         return use_scopes
 
-    def _commit_evaluated(
+    def _commit_evaluated_with_claim(
         self,
         evaluated: tuple[_EvaluatedDecision, ...],
         *,
@@ -902,18 +909,21 @@ class AccessService:
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
         before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
         held_match: HeldUseMatch | None = None,
-    ) -> tuple[AccessDecisionV1, ...]:
-        """Consume (or verify held) all selected one-time grants on both sides in one write, then record.
+        claim_request_id: str | None = None,
+    ) -> tuple[tuple[AccessDecisionV1, ...], AccessRequestV1 | None]:
+        """Consume (or verify held) selected one-time grants and optionally claim an approved change in one write.
 
         When a concurrent call wins a non-held one-time grant between Cedar
-        evaluation and ``store.consume_all``, exclude that grant and re-cover
-        from the remaining candidate grants already matched by Cedar before
-        refusing.
+        evaluation and ``store.consume_all`` / ``store.consume_and_claim_change``,
+        exclude that grant and re-cover from the remaining candidate grants
+        already matched by Cedar before refusing. A ``ChangeClaimConflict``
+        always rolls back without retrying and raises ``HandDownRefused`` so
+        no one-time grant is spent on an already-claimed or unapproved change.
         """
 
         denied_item = next((item for item in evaluated if not item.decision.allowed), None)
         if denied_item is not None:
-            return (self._finish(denied_item.decision, agent, person, task_id),)
+            return (self._finish(denied_item.decision, agent, person, task_id),), None
         current = evaluated
         excluded: set[str] = set()
         while True:
@@ -923,12 +933,15 @@ class AccessService:
                 if consume
                 else ()
             )
-            if not to_consume:
-                return self._record_allowed(
-                    minimized, consume=consume, agent=agent, person=person, task_id=task_id
+            if not to_consume and claim_request_id is None:
+                return (
+                    self._record_allowed(
+                        minimized, consume=consume, agent=agent, person=person, task_id=task_id
+                    ),
+                    None,
                 )
             held = held_ids_loader()
-            if before_consume is not None:
+            if to_consume and before_consume is not None:
                 pending = frozenset(grant_id for grant_id in to_consume if grant_id not in held)
                 refusal = before_consume(pending)
                 if refusal is not None:
@@ -947,20 +960,33 @@ class AccessService:
                         if fallback_current is not None:
                             current = fallback_current
                             continue
-                    return (self._finish(refusal, agent, person, task_id),)
+                    return (self._finish(refusal, agent, person, task_id),), None
             use_scopes = (
                 self._build_use_scopes(minimized, agent=agent, person=person, task_id=task_id)
-                if operation_id is not None
+                if operation_id is not None and to_consume
                 else None
             )
+            claimed: AccessRequestV1 | None = None
             try:
-                _newly_consumed, kept = self.store.consume_all(
-                    to_consume,
-                    at=self.clock(),
-                    operation_id=operation_id,
-                    use_scopes=use_scopes,
-                    held_match=held_match,
-                )
+                if claim_request_id is not None:
+                    claimed, _newly_consumed, kept = self.store.consume_and_claim_change(
+                        to_consume,
+                        claim_request_id,
+                        at=self.clock(),
+                        operation_id=operation_id,
+                        use_scopes=use_scopes,
+                        held_match=held_match,
+                    )
+                else:
+                    _newly_consumed, kept = self.store.consume_all(
+                        to_consume,
+                        at=self.clock(),
+                        operation_id=operation_id,
+                        use_scopes=use_scopes,
+                        held_match=held_match,
+                    )
+            except ChangeClaimConflict as exc:
+                raise HandDownRefused(str(exc)) from exc
             except AccessStoreConflict as exc:
                 lost_id = exc.grant_id
                 if lost_id and lost_id not in held and lost_id not in excluded:
@@ -972,11 +998,40 @@ class AccessService:
                 refusal = self._already_used_decision(
                     self._conflict_item(minimized, lost_id).decision, exc
                 )
-                return (self._finish(refusal, agent, person, task_id),)
+                return (self._finish(refusal, agent, person, task_id),), None
             self._log_kept_uses(kept, operation_id)
-            return self._record_allowed(
-                minimized, consume=consume, agent=agent, person=person, task_id=task_id
+            return (
+                self._record_allowed(
+                    minimized, consume=consume, agent=agent, person=person, task_id=task_id
+                ),
+                claimed,
             )
+
+    def _commit_evaluated(
+        self,
+        evaluated: tuple[_EvaluatedDecision, ...],
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        consume: bool,
+        operation_id: str | None = None,
+        held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
+        before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> tuple[AccessDecisionV1, ...]:
+        decisions, _claimed = self._commit_evaluated_with_claim(
+            evaluated,
+            agent=agent,
+            person=person,
+            task_id=task_id,
+            consume=consume,
+            operation_id=operation_id,
+            held_ids_loader=held_ids_loader,
+            before_consume=before_consume,
+            held_match=held_match,
+        )
+        return decisions
 
     def _held_ids_loader(
         self,
@@ -1243,6 +1298,75 @@ class AccessService:
             before_consume=before_consume,
             held_match=held_match,
         )
+
+    def decide_and_claim_change(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        resolution: OperationResolutionV1,
+        task_id: str | None,
+        request_id: str,
+        hand_on_for_task: bool = False,
+        operation_id: str | None = None,
+        before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
+    ) -> tuple[AccessDecisionV1, AccessRequestV1 | None]:
+        """Decide one operation and atomically consume its one-time grant(s) while claiming an approved change.
+
+        Evaluates ``resolution`` on both sides without writing. When denied,
+        records the denial and returns ``(decision, None)`` without touching
+        ``request_id``. When allowed, consumes any selected one-time grant(s)
+        and claims ``request_id`` in one store write transaction:
+        - ``ChangeClaimConflict`` -> rolls back and raises ``HandDownRefused``
+          (keeping every one-time grant intact);
+        - any other ``AccessStoreConflict`` -> rolls back (keeping the approved
+          change unclaimed), retries remaining candidate grants, and if none
+          remain returns ``(denied_decision, None)``;
+        - success -> records the allowed decision with ``consumed_grant_ids``
+          and returns ``(decision, claimed_request)``.
+        """
+
+        held_match = (
+            HeldUseMatch.for_scope(self._use_scope(agent=agent, person=person, task_id=task_id))
+            if operation_id is not None
+            else None
+        )
+        held_ids_loader = self._held_ids_loader(operation_id, held_match=held_match)
+        evaluated: list[_EvaluatedDecision] = []
+        denied = self._evaluate_checks(
+            (OperationCheck(resolution=resolution, hand_on_for_task=hand_on_for_task),),
+            agent=agent,
+            person=person,
+            task_id=task_id,
+            operation_id=operation_id,
+            held_ids_loader=held_ids_loader,
+            evaluated=evaluated,
+            held_match=held_match,
+        )
+        if denied is not None:
+            decisions, _claimed = self._commit_evaluated_with_claim(
+                (denied,),
+                agent=agent,
+                person=person,
+                task_id=task_id,
+                consume=False,
+                operation_id=operation_id,
+                held_ids_loader=held_ids_loader,
+            )
+            return decisions[0], None
+        decisions, claimed = self._commit_evaluated_with_claim(
+            tuple(evaluated),
+            agent=agent,
+            person=person,
+            task_id=task_id,
+            consume=True,
+            operation_id=operation_id,
+            held_ids_loader=held_ids_loader,
+            before_consume=before_consume,
+            held_match=held_match,
+            claim_request_id=request_id,
+        )
+        return decisions[0], claimed
 
     def hand_on_sources(self, agent: AgentPrincipal, person_id: str | None) -> list[GrantV1]:
         """The team lead's access a worker's delegated task can draw on without asking (``hand_on_for_task``).

@@ -299,7 +299,14 @@ words. On an access request:
   broker-backed SSH tool call across both the agent check and the broker check,
   and a one-time folder or file-share grant covers one tool call that may check
   or open several files in the folder, after which the next tool call is
-  refused. A block or a removal still takes effect at once on every check that
+  refused. For staged changes (`apply_change`), a one-time grant on
+  `fn:changes` stays unspent while the change waits in the Inbox (or if the
+  plan is stale or refused) and is consumed atomically with claiming the
+  approval right before applying; for changes that can apply under held access
+  (`fn:model_choice` and `fn:team_skills`), a one-time grant on `fn:changes` or
+  the change target covers one applied change (consumed together right before
+  applying), after which the next change in the same request waits in the Inbox.
+  A block or a removal still takes effect at once on every check that
   the call actually runs. Execution jobs and SSH sessions that rely on held
   access (including polling a running command with `get_execution_ssh_command`)
   require lasting access on both the agent and the person rather than one-time

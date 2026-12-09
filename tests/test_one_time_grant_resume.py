@@ -279,7 +279,7 @@ def resume(agent: Agent, paused: Any, answer: str = "approved") -> Any:
     ("function", "later_call"),
     [
         ("set_up_tools", "call-2"),
-        ("apply_change", "call-2"),
+        ("open_execution_ssh_session", "call-2"),
         # Some model servers repeat their tool use ids in later steps.
         ("set_up_tools", "call-1"),
     ],
@@ -343,18 +343,18 @@ def test_after_a_restart_the_tasks_fresh_call_cannot_use_what_the_paused_call_to
 
     RAN.clear()
     ua_agent = worker(storage)
-    grant = give_one_use(storage, ua_agent, "apply_change")
-    paused = asyncio.run(strands_agent(ua_agent, [[("apply_change", "call-1")]]).invoke_async("go"))
+    grant = give_one_use(storage, ua_agent, "set_up_tools")
+    paused = asyncio.run(strands_agent(ua_agent, [[("set_up_tools", "call-1")]]).invoke_async("go"))
     assert paused.stop_reason == "interrupt"
 
     # The process stops: its paused Strands agent and its access service are gone.
     access_runtime._runtime_access.cache_clear()
-    fresh = strands_agent(ua_agent, [[("apply_change", "call-1")]])
+    fresh = strands_agent(ua_agent, [[("set_up_tools", "call-1")]])
     asyncio.run(fresh.invoke_async("Continue the task."))
 
     [[result]] = [list(step.values()) for step in step_results(fresh)]
     assert refused(result), result
-    assert RAN == ["apply_change:call-1:start"]
+    assert RAN == ["set_up_tools:call-1:start"]
     assert uses_taken(storage, grant) == 1
 
 
@@ -362,7 +362,7 @@ def test_after_a_restart_the_tasks_fresh_call_cannot_use_what_the_paused_call_to
     ("function", "person"),
     [
         pytest.param("open_execution_ssh_session", MEMBER, id="member-execution-control"),
-        pytest.param("apply_change", RESTRICTED_PERSON, id="apply-change-person-one-time"),
+        pytest.param("set_up_tools", RESTRICTED_PERSON, id="tool-setup-person-one-time"),
     ],
 )
 def test_person_one_time_grant_through_hook_spends_once_resumes_and_refuses_second(
@@ -681,3 +681,125 @@ def test_person_and_agent_one_time_grants_consume_atomically_across_stores(store
         assert AccessRepository(store_settings).get(person_grant.grant_id).uses_remaining == 0
     finally:
         cedar.close()
+
+
+def test_apply_change_defers_one_time_grant_across_wait_restart_and_stale_plan(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #257 / C08a: apply_change defers fn:changes consumption in the hook, survives Inbox wait/restart,
+    keeps fn:changes unspent on stale-plan mismatch (_consume_stale_approval), and spends atomically on apply."""
+
+    from access_control.changes import ChangeApproval
+    from custom_messages.contracts.access_v2 import (
+        AccessReviewChoice,
+        ChangeProposalV1,
+    )
+    from custom_tools.providers import changes as changes_provider
+    from custom_tools.runtime_context import set_agent_ref
+
+    ua_agent = worker(storage, person=RESTRICTED_PERSON)
+    agent_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id="fn:changes",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=RESTRICTED_PERSON.person_id,
+    )
+    person_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=RESTRICTED_PERSON.person_id),
+        tool_id="fn:changes",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+
+    # 1. Pre-tool hook checks apply_change with consume=False (DEFERRED_CONSUME_FUNCTIONS).
+    assert "apply_change" in access_runtime.DEFERRED_CONSUME_FUNCTIONS
+    RAN.clear()
+    hook_agent = strands_agent(ua_agent, [[("apply_change", "call-defer-1")]])
+    paused = asyncio.run(hook_agent.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+    # Even after a simulated restart clearing caches, both grants remain unspent.
+    access_runtime._runtime_access.cache_clear()
+    assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+    # 2. Wire a fake ChangeAdapter to test real changes._decide_and_apply.
+    applied_calls: list[tuple[str, ChangeApproval]] = []
+    plan_state = {"digest": "digest-v1"}
+
+    class _FakeAdapter:
+        def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
+            return ChangeProposalV1(
+                change_id=change_id,
+                kind="runtime_settings",
+                title="Update setting",
+                summary="Update setting from a to b.",
+                plan_digest=plan_state["digest"],
+                effect=("setting: a -> b",),
+                owner_person_id=RESTRICTED_PERSON.person_id,
+            )
+
+        def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
+            applied_calls.append((change_id, approval))
+            return {"ok": True, "change_id": change_id}
+
+    monkeypatch.setattr("custom_agents.change_approvals.change_adapter", lambda _cid: _FakeAdapter())
+
+    class _InterruptStop(BaseException):
+        def __init__(self, reason: dict[str, Any]) -> None:
+            self.reason = reason
+
+    class _FakeContext:
+        def __init__(self, tool_use_id: str, change_id: str, *, resume: bool = False) -> None:
+            self.tool_use = {"toolUseId": tool_use_id, "input": {"change_id": change_id, "reason": "go"}}
+            self._resume = resume
+
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> Any:
+            if self._resume:
+                return {"status": "granted"}
+            raise _InterruptStop(reason)
+
+    set_agent_ref(ua_agent)
+    try:
+        # 2a. Stale-plan mismatch after approval uses plain claim_change and leaves BOTH fn:changes grants unspent (C08a).
+        with pytest.raises(_InterruptStop) as exc_stale:
+            changes_provider._decide_and_apply("chg-stale", "go", _FakeContext("tu-stale", "chg-stale"), False)
+        stale_req_id = exc_stale.value.reason["access_request_id"]
+        access_runtime.runtime_requests(ua_agent).decide(stale_req_id, OWNER, AccessReviewChoice.APPROVE)
+        plan_state["digest"] = "digest-changed"
+        stale_res = changes_provider._decide_and_apply(
+            "chg-stale", "go", _FakeContext("tu-stale", "chg-stale", resume=True), False
+        )
+        assert isinstance(stale_res, dict) and stale_res["status"] == "refused"
+        assert AccessRepository(storage).get_request(stale_req_id).applied_at_utc is not None
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+
+        # 2b. Fresh Inbox approval + matching digest consumes BOTH one-time fn:changes grants and claims atomically.
+        plan_state["digest"] = "digest-v2"
+        with pytest.raises(_InterruptStop) as exc_ok:
+            changes_provider._decide_and_apply("chg-ok", "go", _FakeContext("tu-ok", "chg-ok"), False)
+        ok_req_id = exc_ok.value.reason["access_request_id"]
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 1
+        access_runtime.runtime_requests(ua_agent).decide(ok_req_id, OWNER, AccessReviewChoice.APPROVE)
+
+        # Simulate restart before applying: fresh call after restart spends both grants and claims once.
+        access_runtime._runtime_access.cache_clear()
+        ok_res = changes_provider._decide_and_apply(
+            "chg-ok", "go", _FakeContext("tu-ok", "chg-ok", resume=True), False
+        )
+        assert isinstance(ok_res, changes_provider._Applied)
+        assert len(applied_calls) == 1 and applied_calls[0][0] == "chg-ok"
+        assert AccessRepository(storage).get_request(ok_req_id).applied_at_utc is not None
+        assert AccessRepository(storage).get(agent_grant.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 0
+    finally:
+        set_agent_ref(None)

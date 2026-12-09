@@ -3739,8 +3739,14 @@ staged as exact, digest-checked plans and applied with one tool,
 Agents never hold `full` access to platform tools (a standard Cedar guardrail),
 so with authorization on a person approves the exact plan in the Inbox; the
 resumed call re-checks the stored request's change id, plan digest, owner and
-change kind against a fresh description, claims the approval once and applies
-the plan in the agent's process. When the same change's digest, owner or kind
+change kind against a fresh description, atomically consumes any deferred
+`fn:changes` one-time grant together with claiming the approval once
+(`decide_call_and_claim_change` / `AccessRepository.consume_and_claim_change`),
+and applies the plan in the agent's process. Changes that apply directly under
+held access (`fn:model_choice` and `fn:team_skills`) consume any one-time
+grants on both `fn:changes` and the change target together right before
+applying (`decide_held_change`), never while staging or waiting in the Inbox.
+When the same change's digest, owner or kind
 no longer matches (for example after an upgrade that tightened who may approve
 it, or if the plan file changed), trusted code uses up the approval and records
 why so a stale approval cannot be reused; a request for a different change id

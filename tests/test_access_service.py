@@ -1907,3 +1907,125 @@ def test_concurrent_person_one_time_conflict_retry_preserves_broker_claimable(wo
         operation_id=winner_op_id,
         claim_broker_use=True,
     ).allowed
+
+
+def test_decide_and_claim_change_is_atomic_and_respects_claim_and_grant_conflicts(
+    world,
+) -> None:
+    from access_control.decisions import HandDownRefused
+    from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
+
+    service, _clock = world
+
+    resolution = service.catalog.resolve_function("apply_change", {"change_id": "chg-1"})
+    worker = AgentPrincipal("agent-web", "WebResearchAgent", "worker", TEAM, work_id="task-claim-1")
+
+    def _make_approved_request(request_id: str) -> AccessRequestV1:
+        req = AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            requester_agent_id=worker.agent_id,
+            requester_agent_type=worker.agent_type,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+            level=AccessLevel.WRITE,
+            reason="Apply staged change",
+            lifetime=GrantLifetime.ONE_TIME,
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=service.clock(),
+        )
+        service.store.create_request(req)
+        service.store.finish_request(req.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+        return req
+
+    # 1. Denied when worker lacks fn:changes -> leaves approved request unclaimed.
+    req1 = _make_approved_request("req-atomic-1")
+    decision1, claimed1 = service.decide_and_claim_change(
+        agent=worker,
+        person=ALICE,
+        resolution=resolution,
+        task_id=worker.work_id,
+        request_id=req1.request_id,
+    )
+    assert not decision1.allowed
+    assert claimed1 is None
+    assert service.store.get_request(req1.request_id).applied_at_utc is None
+
+    # 2. Allowed with one-time fn:changes -> consumes grant AND claims request together.
+    g1 = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.work_id,
+            uses_remaining=1,
+            for_person_id=ALICE.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=service.clock(),
+        ),
+    )
+    decision2, claimed2 = service.decide_and_claim_change(
+        agent=worker,
+        person=ALICE,
+        resolution=resolution,
+        task_id=worker.work_id,
+        request_id=req1.request_id,
+    )
+    assert decision2.allowed
+    assert decision2.consumed_grant_ids == (g1.grant_id,)
+    assert claimed2 is not None and claimed2.applied_at_utc is not None
+    assert service.store.get(g1.grant_id).uses_remaining == 0
+
+    # 3. Already-claimed request raises HandDownRefused without spending a fresh one-time grant.
+    g2 = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.work_id,
+            uses_remaining=1,
+            for_person_id=ALICE.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=service.clock(),
+        ),
+    )
+    with pytest.raises(HandDownRefused):
+        service.decide_and_claim_change(
+            agent=worker,
+            person=ALICE,
+            resolution=resolution,
+            task_id=worker.work_id,
+            request_id=req1.request_id,
+        )
+    assert service.store.get(g2.grant_id).uses_remaining == 1
+
+    # 4. Grant-race AccessStoreConflict leaves the new approved request unclaimed and returns denied.
+    req2 = _make_approved_request("req-atomic-2")
+    orig_consume_and_claim = service.store.consume_and_claim_change
+
+    def _race_out(*args, **kwargs):
+        service.store.consume(g2.grant_id, at=service.clock())
+        return orig_consume_and_claim(*args, **kwargs)
+
+    service.store.consume_and_claim_change = _race_out  # type: ignore[method-assign]
+    try:
+        decision4, claimed4 = service.decide_and_claim_change(
+            agent=worker,
+            person=ALICE,
+            resolution=resolution,
+            task_id=worker.work_id,
+            request_id=req2.request_id,
+        )
+    finally:
+        service.store.consume_and_claim_change = orig_consume_and_claim  # type: ignore[method-assign]
+    assert not decision4.allowed
+    assert claimed4 is None
+    assert service.store.get_request(req2.request_id).applied_at_utc is None
