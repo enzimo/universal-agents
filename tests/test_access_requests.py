@@ -750,3 +750,100 @@ def test_f7_person_one_time_approval_is_bound_to_requesting_agent_type(requests)
     assert uses(requests, worker, MEMBER, "cli:x#auth.status", task_id="task-f7")
     assert requests.service.store.get(person_grant.grant_id).uses_remaining == 0
     assert not uses(requests, worker, MEMBER, "cli:x#auth.status", task_id="task-f7")
+
+
+def test_resolve_change_and_change_target_share_one_resolution_path(requests: AccessRequests) -> None:
+    catalog = requests.service.catalog
+    catalog.changes["model_choice"] = ("fn:model_choice", AccessLevel.WRITE)
+
+    resolved = catalog.resolve_change("model_choice")
+    assert resolved is not None
+    assert resolved.tool_id == "fn:model_choice"
+    assert resolved.operation == "change:model_choice"
+    assert resolved.level is AccessLevel.WRITE
+    assert catalog.resolve_change("nonexistent_kind") is None
+
+    target, level = requests.change_target("model_choice")
+    assert target == TargetRefV1(kind=TargetKind.OPERATION, id="fn:model_choice#change:model_choice")
+    assert level is AccessLevel.WRITE
+
+    with pytest.raises(HandDownRefused):
+        requests.change_target("nonexistent_kind")
+
+
+def test_consume_and_claim_change_is_atomic_on_sqlite(requests: AccessRequests) -> None:
+    from storage.access_repository import AccessStoreConflict, ChangeClaimConflict
+
+    store = requests.service.store
+    now = requests.service.clock()
+    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-atomic")
+
+    g_ok = GrantV1(
+        grant_id="g_sqlite_ok",
+        team_id=TEAM,
+        subject=lead.type_subject(),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-atomic",
+        uses_remaining=1,
+        granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+        created_at_utc=now,
+    )
+    g_empty = g_ok.model_copy(update={"grant_id": "g_sqlite_empty", "uses_remaining": 0})
+    store.create(g_ok)
+    store.create(g_empty)
+
+    req = AccessRequestV1(
+        request_id="req_sqlite_atomic",
+        team_id=TEAM,
+        subject=lead.type_subject(),
+        requester_agent_id=lead.agent_id,
+        requester_agent_type=lead.agent_type,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+        level=AccessLevel.WRITE,
+        reason="Apply staged change",
+        lifetime=GrantLifetime.ONE_TIME,
+        status=AccessRequestStatus.WAITING,
+        created_at_utc=now,
+    )
+    store.create_request(req)
+    store.finish_request(req.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+
+    # Exhausted grant rolls back both tables: healthy grant stays unspent and change stays unclaimed.
+    with pytest.raises(AccessStoreConflict) as exc_empty:
+        store.consume_and_claim_change(("g_sqlite_ok", "g_sqlite_empty"), req.request_id, at=now)
+    assert not isinstance(exc_empty.value, ChangeClaimConflict)
+    assert exc_empty.value.grant_id == "g_sqlite_empty"
+    assert store.get("g_sqlite_ok").uses_remaining == 1
+    assert store.get_request(req.request_id).applied_at_utc is None
+
+    # Valid call consumes and claims atomically.
+    claimed, newly, kept = store.consume_and_claim_change(
+        ("g_sqlite_ok",), req.request_id, at=now, operation_id="op-claim-1"
+    )
+    assert claimed.applied_at_utc == now
+    assert newly == ("g_sqlite_ok",)
+    assert kept == ()
+    assert store.get("g_sqlite_ok").uses_remaining == 0
+
+    # Already-claimed change raises ChangeClaimConflict and leaves a fresh grant unspent.
+    store.create(g_ok.model_copy(update={"grant_id": "g_sqlite_fresh", "uses_remaining": 1}))
+    with pytest.raises(ChangeClaimConflict):
+        store.consume_and_claim_change(("g_sqlite_fresh",), req.request_id, at=now)
+    assert store.get("g_sqlite_fresh").uses_remaining == 1
+
+    # Held operation_id reuse does not decrement a grant a second time while claiming a new change.
+    store.create(g_ok.model_copy(update={"grant_id": "g_sqlite_held", "uses_remaining": 2}))
+    store.consume_all(("g_sqlite_held",), at=now, operation_id="op-claim-held")
+    assert store.get("g_sqlite_held").uses_remaining == 1
+    req2 = req.model_copy(update={"request_id": "req_sqlite_atomic_2"})
+    store.create_request(req2)
+    store.finish_request(req2.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+    claimed2, newly2, kept2 = store.consume_and_claim_change(
+        ("g_sqlite_held",), req2.request_id, at=now, operation_id="op-claim-held"
+    )
+    assert claimed2.applied_at_utc == now
+    assert newly2 == ()
+    assert kept2 == ("g_sqlite_held",)
+    assert store.get("g_sqlite_held").uses_remaining == 1
