@@ -1,10 +1,10 @@
 """Record changes run first in a model step; a failed one skips the step's later calls.
 
 Real pieces: Strands agents on the locked SDK version, with the executor
-(``custom_agents.sdk.strands.changes_first``), durable wait stopping
-(``DurableWaitStopHook``), structured-output handling, and a hook that denies a
-call the way the access hook does. Only the model is scripted. These tests also
-guard the private SDK names the executor uses.
+(``custom_agents.sdk.strands.changes_first``), Strands' own interrupt, resume
+and structured-output handling, and a hook that denies a call the way the
+access hook does. Only the model is scripted. These tests also guard the
+private SDK names the executor uses.
 """
 
 from __future__ import annotations
@@ -18,18 +18,13 @@ import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.interrupt import _InterruptState
 from strands.models.model import Model
+from strands.types.tools import ToolContext
 
-from custom_agents.sdk.strands.changes_first import (
-    DURABLE_WAIT_END_TURN_TEXT,
-    NOT_RUN_TEXT,
-    NOT_RUN_WAIT_TEXT,
-    ChangesFirstToolExecutor,
-    DurableWaitStopHook,
-)
-from custom_agents.turn_work_notes import tool_calls_from_messages
+from custom_agents.default_tools import builtin_tool_catalog
+from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
 from custom_messages.enums import ChangeRecordKind
-from custom_tools.runtime_context import request_durable_wait, task_work
 
 CALLS: list[str] = []
 
@@ -59,17 +54,13 @@ def change_b() -> str:
     return "saved"
 
 
-@tool
-def change_after_approval() -> str:
-    """A record change that requests a durable wait for a person's decision first."""
-    CALLS.append("change_after_approval:wait")
-    request_durable_wait(
-        kind="access_request",
-        wait_id="req-approval-1",
-        reason={"kind": "access_request", "access_request_id": "req-approval-1"},
-        tool_name="change_after_approval",
-    )
-    return json.dumps({"status": "waiting", "request_id": "req-approval-1"})
+@tool(context=True)
+def change_after_approval(tool_context: ToolContext) -> str:
+    """A record change that waits for a person's decision first."""
+    CALLS.append("change_after_approval:start")
+    answer = tool_context.interrupt("test-approval", reason={"why": "approval"})
+    CALLS.append(f"change_after_approval:{answer}")
+    return "saved after approval"
 
 
 TOOLS = [read_note, change_a, change_b, change_after_approval]
@@ -209,31 +200,30 @@ def test_a_denied_other_call_does_not_stop_the_changes() -> None:
     assert results[0]["status"] == "error" and not not_run(results[0])
 
 
-def test_skipped_calls_never_run_when_a_record_change_requests_a_durable_wait() -> None:
-    """C28: a record change that starts a durable wait runs first and skips later calls without Strands interrupts."""
-    CALLS.clear()
-    model = ScriptedModel([("read_note", {}), ("change_after_approval", {}), ("change_b", {})])
-    agent = Agent(
-        model=model,
-        tools=TOOLS,
-        callback_handler=None,
-        hooks=[DurableWaitStopHook()],
-        tool_executor=ChangesFirstToolExecutor(
-            record_kind_of,
-            pauses_turn_of=lambda name, _args: name == "change_after_approval",
-        ),
-    )
+def test_skipped_calls_never_run_after_a_paused_change_resumes() -> None:
+    agent = make_agent([("read_note", {}), ("change_after_approval", {}), ("change_b", {})])
 
-    with task_work("t-change-wait", can_pause=True):
-        paused = asyncio.run(agent.invoke_async("go"))
+    paused = asyncio.run(agent.invoke_async("go"))
 
-    assert paused.stop_reason == "end_turn"
-    assert model.steps == 1
-    assert CALLS == ["change_after_approval:wait"]
+    assert paused.stop_reason == "interrupt"
+    assert CALLS == ["change_after_approval:start"]
+    pending = agent._interrupt_state.pending_tool_execution
+    assert {result["toolUseId"] for result in pending.completed_tool_results} == {"call-0", "call-2"}
+    # A session manager stores the pause and restores it before the resume.
+    agent._interrupt_state = _InterruptState.from_dict(json.loads(json.dumps(agent._interrupt_state.to_dict())))
+
+    interrupt = paused.interrupts[0]
+    asyncio.run(agent.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
+
+    # Strands starts the paused call again; the skipped calls never run.
+    assert CALLS == [
+        "change_after_approval:start",
+        "change_after_approval:start",
+        "change_after_approval:approved",
+    ]
     results = {result["toolUseId"]: result for result in step_results(agent)}
+    assert not_run(results["call-0"]) and not_run(results["call-2"])
     assert results["call-1"]["status"] == "success"
-    assert results["call-0"]["status"] == "error" and results["call-0"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
-    assert results["call-2"]["status"] == "error" and results["call-2"]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
 
 
 def test_a_turn_decision_skipped_with_the_step_is_asked_for_again() -> None:
@@ -246,57 +236,91 @@ def test_a_turn_decision_skipped_with_the_step_is_asked_for_again() -> None:
     assert result.structured_output == TurnDecision(done=True)
 
 
-@tool
-def read_after() -> str:
-    """A read call listed after a waiting tool."""
-    CALLS.append("read_after")
-    return "after"
+class _UnwrapForTestHook(HookProvider):
+    """Minimal call_tool rewriter for ChangesFirstToolExecutor tests without an access store."""
+
+    def __init__(self, tools_by_name: Mapping[str, Any]) -> None:
+        self._tools = dict(tools_by_name)
+
+    def register_hooks(self, registry: HookRegistry, **_kwargs: Any) -> None:
+        registry.add_callback(BeforeToolCallEvent, self._before, order=-200.0)
+
+    def _before(self, event: BeforeToolCallEvent) -> None:
+        from custom_agents.tool_use_unwrap import CALL_TOOL_NAME, resolve_tool_use
+
+        if event.tool_use.get("name") != CALL_TOOL_NAME:
+            return
+        resolved = resolve_tool_use(event.tool_use)
+        assert resolved.error is None
+        event.tool_use = {"toolUseId": event.tool_use["toolUseId"], "name": resolved.name, "input": resolved.inputs}
+        event.selected_tool = self._tools.get(resolved.name)
 
 
-@tool
-def wait_durably() -> str:
-    """A tool that requests a durable wait without an in-process Strands interrupt."""
-    CALLS.append("wait_durably")
-    request_durable_wait(kind="timed_wait", wait_id="w-1", reason={"kind": "timed_wait"})
-    return json.dumps({"status": "waiting", "wait_id": "w-1"})
-
-
-def test_durable_wait_preserves_earlier_calls_skips_later_calls_as_not_run_and_stops_turn(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("outcome", ["refused", "raises"])
+def test_a_failed_record_change_through_call_tool_runs_first_and_skips_later_calls(
+    outcome: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C05/C10: calls listed before a waiting tool run; later calls are skipped with NOT_RUN_WAIT_TEXT and logged as not_run."""
-    CALLS.clear()
-    model = ScriptedModel([("read_note", {}), ("wait_durably", {}), ("read_after", {})])
-    agent = Agent(
-        model=model,
-        tools=[read_note, wait_durably, read_after],
-        callback_handler=None,
-        hooks=[DurableWaitStopHook()],
-        tool_executor=ChangesFirstToolExecutor(
-            record_kind_of,
-            pauses_turn_of=lambda name, _args: name == "wait_durably",
-        ),
+    tools_by_name = {t.tool_name: t for t in TOOLS}
+    agent = make_agent(
+        [
+            ("call_tool", {"name": "read_note", "inputs": {}}),
+            ("call_tool", {"name": "change_a", "inputs": {"outcome": outcome}}),
+            ("call_tool", {"name": "change_b", "inputs": {}}),
+            ("read_note", {}),
+        ],
+        hooks=[_UnwrapForTestHook(tools_by_name)],
     )
 
-    with caplog.at_level("INFO", logger="custom_agents.sdk.strands.changes_first"), task_work("t-1", can_pause=True):
-        result = asyncio.run(agent.invoke_async("go", structured_output_model=TurnDecision))
+    with caplog.at_level("INFO", logger="custom_agents.sdk.strands.changes_first"):
+        asyncio.run(agent.invoke_async("go"))
 
-    assert result.stop_reason == "end_turn"
-    assert model.steps == 1
-    assert CALLS == ["read_note", "wait_durably"]
+    assert CALLS == [f"change_a:{outcome}"]
     results = step_results(agent)
-    assert [r["toolUseId"] for r in results] == ["call-0", "call-1", "call-2"]
-    assert results[0]["status"] == "success"
-    assert results[1]["status"] == "success"
-    assert results[2]["status"] == "error" and results[2]["content"][0]["text"] == NOT_RUN_WAIT_TEXT
-    assert str(result).strip() == DURABLE_WAIT_END_TURN_TEXT
-    assert "event=changes_first_step_stopped" in caplog.text
-    assert "outcome=waiting" in caplog.text
+    assert [result["toolUseId"] for result in results] == ["call-0", "call-1", "call-2", "call-3"]
+    assert results[1]["status"] == "error" and not not_run(results[1])
+    assert [not_run(results[index]) for index in (0, 2, 3)] == [True, True, True]
+    assert "tool=change_a" in caplog.text
+    assert "skipped=change_b,read_note,read_note" in caplog.text
 
-    # Turn work note records the skipped call as not_run rather than error (C10).
-    recorded = tool_calls_from_messages(agent.messages)
-    assert [(c["tool"], c["status"]) for c in recorded] == [
-        ("read_note", "success"),
-        ("wait_durably", "success"),
-        ("read_after", "not_run"),
+
+def test_a_paused_record_change_through_call_tool_skips_other_calls_and_resumes_only_itself() -> None:
+    tools_by_name = {t.tool_name: t for t in TOOLS}
+    agent = make_agent(
+        [
+            ("call_tool", {"name": "read_note", "inputs": {}}),
+            ("call_tool", {"name": "change_after_approval", "inputs": {}}),
+            ("call_tool", {"name": "change_b", "inputs": {}}),
+        ],
+        hooks=[_UnwrapForTestHook(tools_by_name)],
+    )
+
+    paused = asyncio.run(agent.invoke_async("go"))
+
+    assert paused.stop_reason == "interrupt"
+    assert CALLS == ["change_after_approval:start"]
+    pending = agent._interrupt_state.pending_tool_execution
+    assert {result["toolUseId"] for result in pending.completed_tool_results} == {"call-0", "call-2"}
+    agent._interrupt_state = _InterruptState.from_dict(json.loads(json.dumps(agent._interrupt_state.to_dict())))
+
+    interrupt = paused.interrupts[0]
+    asyncio.run(agent.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
+
+    assert CALLS == [
+        "change_after_approval:start",
+        "change_after_approval:start",
+        "change_after_approval:approved",
     ]
+    results = {result["toolUseId"]: result for result in step_results(agent)}
+    assert not_run(results["call-0"]) and not_run(results["call-2"])
+    assert results["call-1"]["status"] == "success"
+
+
+def test_json_string_inputs_in_call_tool_still_classify_record_changes() -> None:
+    executor = ChangesFirstToolExecutor(builtin_tool_catalog().record_kind)
+    uses: list[Any] = [
+        {"toolUseId": "c1", "name": "call_tool", "input": {"name": "memory", "inputs": '{"action": "list"}'}},
+        {"toolUseId": "c2", "name": "call_tool", "input": {"name": "memory", "inputs": '{"action": "replace"}'}},
+    ]
+    changes, others = executor._split(uses)
+    assert [u["toolUseId"] for u in changes] == ["c2"]
+    assert [u["toolUseId"] for u in others] == ["c1"]

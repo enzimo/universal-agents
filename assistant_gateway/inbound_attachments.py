@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Optional
 
 from access_control.sensitive_paths import is_sensitive_path
-from custom_messages.contracts.attachments_v1 import AttachmentOrigin, AttachmentStorageRef, UserTaskAttachment
+from custom_messages.contracts.attachments_v1 import AttachmentOrigin, UserTaskAttachment
 from id_generation import new_id
 
 DEFAULT_MAX_FILE_BYTES = 30 * 1024 * 1024
@@ -102,6 +102,22 @@ def resolve_inbound_attachment_cache_dir(config: Any) -> Path:
 
 def resolve_web_chat_attachment_cache_dir(config: Any) -> Path:
     return resolve_inbound_attachment_cache_dir(config)
+
+
+def gateway_inbound_attachment_policy(config: Any) -> InboundAttachmentStoragePolicy:
+    """The checks and the folder (``state/uploads``) for every file people send to the gateway.
+
+    Chat apps running in the gateway and chat apps run by the adapter host
+    (``assistant_gateway.adapter_host.gateway_application``) save under this
+    one policy, so agents open any chat's file by id and the upload retention,
+    history clean-up and person departure find all of them.
+    """
+
+    return InboundAttachmentStoragePolicy(
+        cache_dir=resolve_inbound_attachment_cache_dir(config),
+        max_file_bytes=_max_file_bytes(config),
+        allowed_kinds=frozenset(_allowed_kinds(getattr(_settings(config), "allowed_kinds", None))),
+    )
 
 
 def safe_attachment_session_dir_name(value: str | None) -> str:
@@ -210,9 +226,9 @@ def _stored_attachment(
         sha256=sha256,
         created_at=created_at.isoformat(),
         origin=origin,
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=str(local_path))],
+        storage_refs=[],
         caption=caption,
-    )
+    ).to_blob_attachment()
     return StoredInboundAttachment(
         attachment=attachment,
         local_path=local_path,
@@ -237,13 +253,7 @@ def store_inbound_attachment_bytes(
         data=data,
         filename=filename,
         content_type=content_type,
-        policy=InboundAttachmentStoragePolicy(
-            cache_dir=resolve_inbound_attachment_cache_dir(config),
-            max_file_bytes=_max_file_bytes(config),
-            allowed_kinds=frozenset(
-                _allowed_kinds(getattr(_settings(config), "allowed_kinds", None))
-            ),
-        ),
+        policy=gateway_inbound_attachment_policy(config),
         session_key=session_key,
         conversation_id=conversation_id,
         correlation_id=correlation_id,
@@ -342,16 +352,7 @@ def store_inbound_attachment_bytes_with_policy(
 
 
 def user_task_attachment_from_record(record: Any) -> UserTaskAttachment:
-    refs = [AttachmentStorageRef(storage_type="local", path=str(record.local_path))]
-    if getattr(record, "nats_bucket", None) and getattr(record, "nats_object_name", None):
-        refs.append(
-            AttachmentStorageRef(
-                storage_type="nats_object",
-                bucket=str(record.nats_bucket),
-                object_name=str(record.nats_object_name),
-            )
-        )
-    return UserTaskAttachment(
+    attachment = UserTaskAttachment(
         attachment_id=str(record.attachment_id),
         filename=str(record.filename),
         content_type=str(record.content_type),
@@ -359,8 +360,12 @@ def user_task_attachment_from_record(record: Any) -> UserTaskAttachment:
         size_bytes=int(record.size_bytes),
         sha256=str(record.sha256),
         created_at=str(record.created_at),
-        storage_refs=refs,
+        storage_refs=[],
     )
+    try:
+        return attachment.to_blob_attachment()
+    except ValueError:
+        return attachment
 
 
 def attachment_public_payload(attachment: UserTaskAttachment, *, url: str | None = None) -> dict[str, Any]:
@@ -381,18 +386,6 @@ def attachment_debug_summary(attachments: Iterable[UserTaskAttachment] | None, *
     summary: list[dict[str, Any]] = []
     values = list(attachments or [])
     for attachment in values[:max_items]:
-        local_path = attachment.local_path()
-        local_path_text = str(local_path) if local_path else None
-        local_exists = None
-        local_size_bytes = None
-        if local_path:
-            path = Path(str(local_path)).expanduser()
-            try:
-                local_exists = path.exists() and path.is_file()
-                local_size_bytes = path.stat().st_size if local_exists else None
-            except OSError:
-                local_exists = False
-                local_size_bytes = None
         summary.append(
             {
                 "attachment_id": attachment.attachment_id,
@@ -404,9 +397,6 @@ def attachment_debug_summary(attachments: Iterable[UserTaskAttachment] | None, *
                 "sha256": attachment.sha256,
                 "caption_present": bool(attachment.caption),
                 "storage_types": [ref.storage_type for ref in list(attachment.storage_refs or [])],
-                "local_path": local_path_text,
-                "local_exists": local_exists,
-                "local_size_bytes": local_size_bytes,
             }
         )
     if len(values) > max_items:

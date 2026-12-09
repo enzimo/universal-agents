@@ -28,6 +28,7 @@ from nats.js.errors import BadRequestError
 from pydantic import BaseModel, ValidationError
 
 from custom_agents.agent_instantiation_service import (
+    CRASHED_BEFORE_READY,
     DEFINITION_CHANGED_BEFORE_START,
     LAUNCH_POLICY_REVOKED,
     LAUNCHER_RECONCILIATION,
@@ -153,32 +154,13 @@ def _start_record(name: str, created: timedelta, state: AgentLaunchState, ended:
 
 
 def test_the_wait_doubles_with_each_failure_in_a_row_up_to_the_maximum() -> None:
-    defaults = WorkerPoolsConfig()
-    waits = [
-        start_retry_seconds(
-            n,
-            initial_seconds=defaults.start_failure_backoff_seconds,
-            max_seconds=defaults.start_failure_max_backoff_seconds,
-        )
-        for n in range(0, 9)
-    ]
+    waits = [start_retry_seconds(n) for n in range(0, 9)]
     assert waits == [0.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0]
-    assert (
-        start_retry_seconds(
-            10_000,
-            initial_seconds=defaults.start_failure_backoff_seconds,
-            max_seconds=defaults.start_failure_max_backoff_seconds,
-        )
-        == 600.0
-    )
+    assert start_retry_seconds(10_000) == 600.0
     # 11 tries in the first hour instead of the hourly limit of 60.
     elapsed, tries = 0.0, 1
     while True:
-        elapsed += start_retry_seconds(
-            tries,
-            initial_seconds=defaults.start_failure_backoff_seconds,
-            max_seconds=defaults.start_failure_max_backoff_seconds,
-        )
+        elapsed += start_retry_seconds(tries)
         if elapsed > 3600:
             break
         tries += 1
@@ -224,7 +206,7 @@ def _observed(launches, **overrides) -> PoolObservation:
     values = dict(
         failed_starts_in_row=history.failures_in_row,
         last_start_failure=history.last_failure_reason,
-        start_retry_in_seconds=start_retry_in(history, NOW, settings=WorkerPoolsConfig()),
+        start_retry_in_seconds=start_retry_in(history, NOW),
         start_recovered=history.recovered,
         starts_in_progress=history.starts_in_progress,
         uncounted_start_ends=history.uncounted_ends,
@@ -416,6 +398,10 @@ class _ThreadWorker:
         self._worker_launch = None
         self._exit = asyncio.Event()
         self._connect = connect
+        self.transport_closed_handler = None
+
+    def set_transport_closed_handler(self, handler) -> None:
+        self.transport_closed_handler = handler
 
     def get_exit_event(self) -> asyncio.Event:
         return self._exit
@@ -494,6 +480,44 @@ def test_a_worker_stopped_for_its_startup_timeout_records_that(lead, monkeypatch
     stored = _ended(repository, record)
     assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, STARTUP_TIMED_OUT)
     assert counts_as_failed_start(stored.reason)
+
+
+def test_a_workers_nats_connection_closed_for_good_ends_its_thread_and_records_the_crash(lead, monkeypatch, caplog) -> None:
+    """The worker stops and its end is recorded; the lead's process keeps running (strands_main exits it only
+    when the lead's own connection closes)."""
+
+    from custom_agents import strands_team
+
+    monkeypatch.setattr(strands_team, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
+
+    async def closes(worker) -> None:
+        worker.transport_closed_handler(RuntimeError("nats: 'Authorization Violation'"))
+        await worker.get_exit_event().wait()
+
+    repository, record, _ = _spawn(lead, monkeypatch, closes)
+    stored = _ended(repository, record)
+    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: RuntimeError")
+    assert "event=worker_nats_close " in caplog.text
+
+
+def test_a_worker_cleanup_stuck_after_its_nats_connection_closed_is_cancelled_after_the_grace(
+    lead, monkeypatch, caplog
+) -> None:
+    """The watchdog cancels the worker's run on its own loop instead of exiting the lead's process, and the
+    start record still names the closed connection (RuntimeError), not a bare cancellation."""
+
+    from custom_agents import strands_team
+
+    monkeypatch.setattr(strands_team, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.2)
+
+    async def stuck(worker) -> None:
+        worker.transport_closed_handler(RuntimeError("nats: 'Authorization Violation'"))
+        await asyncio.Event().wait()  # a cleanup that never returns on the dead connection
+
+    repository, record, _ = _spawn(lead, monkeypatch, stuck)
+    stored = _ended(repository, record)
+    assert (stored.state, stored.reason) == (AgentLaunchState.FAILED, f"{CRASHED_BEFORE_READY}: RuntimeError")
+    assert "event=worker_nats_close_run_cancelled " in caplog.text
 
 
 # -- the launcher's reconciliation of starts still in progress --------------------

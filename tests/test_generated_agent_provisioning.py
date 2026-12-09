@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from strands.interrupt import InterruptException
 
 from access_control.changes import ChangeApproval
 from assistant_gateway.config import GatewayInstanceConfig
@@ -197,8 +198,8 @@ def test_a_person_approves_the_exact_specialist_and_its_removal(tmp_path: Path) 
     plan = _stage(service)
     call = ToolCall()
 
-    waiting = run_apply_change(agent, plan["change_id"], call, confirmed=True)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        run_apply_change(agent, plan["change_id"], call, confirmed=True)
     nothing_written = not Path(plan["final_bundle_path"]).exists()
     request = stored_request(agent, call)
     decide(agent, call)
@@ -220,8 +221,8 @@ def test_a_person_approves_the_exact_specialist_and_its_removal(tmp_path: Path) 
     # Removing it is its own change, approved separately.
     rollback = service.stage_rollback(plan["change_id"], reason="Remove the test specialist.")
     removal = ToolCall("tooluse_rollback")
-    removal_waiting = run_apply_change(agent, rollback["change_id"], removal)
-    assert removal_waiting["status"] == "waiting", removal_waiting
+    with pytest.raises(InterruptException):
+        run_apply_change(agent, rollback["change_id"], removal)
     removal_request = stored_request(agent, removal)
     decide(agent, removal)
     removed = run_apply_change(agent, rollback["change_id"], removal)

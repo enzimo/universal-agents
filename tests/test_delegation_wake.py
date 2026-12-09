@@ -21,7 +21,6 @@ from custom_agents.task_resume_runtime import resume_task_with_directive as real
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
-from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
@@ -62,7 +61,7 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
     manager.parallel_lanes_enabled = parallel
     context = GatewayContext(
         canonical_user_id="jordan",
-        session_key="s",
+        delivery_ref="dr_" + "W" * 43,
         delivery_mode="interactive" if interactive else "background",
         parallel_thread=parallel,
     )
@@ -81,6 +80,9 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _logger=logging.getLogger("delegation-wake-test"),
     )
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     agent._execution_gate = _ExecutionGate()
     agent._execution_lanes = agent._execution_gate.lanes
     agent._execution_scope = agent._execution_gate.scope
@@ -112,10 +114,42 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
 
 def _notes(agent) -> list[str]:
     return [
-        call.kwargs["message"].msg_content.text
-        for call in agent.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, UserNotification)
+        frame.body["text"]
+        for frame in agent._p1_harness.js.person_notifies()
     ]
+
+
+@pytest.mark.asyncio
+async def test_recovered_work_finds_its_workers_progress_and_check_backs_under_a_new_agent_id(tmp_path, monkeypatch):
+    agent, resume = _lead(tmp_path, monkeypatch, children=4)
+    repository = delegated_tasks(agent)
+    repository.record_claim(team_id="team", task_id="child_0", worker_agent_id="worker_old",
+                            worker_agent_name="Researcher", claimed_at=NOW)
+    repository.set_check_back(team_id="team", parent_task_id="root", requester_agent_id="lead", at=NOW)
+    # The saved task tree belongs to this runtime after recovery, but the delegated
+    # rows and check-back still name the earlier requester.
+    agent.id = "lead_after_restart"
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
+    holders = await subtask_watchdog_runtime._delegated_holders(agent)
+    assert holders["child_0"].holder_agent_id == "worker_old"
+    assert await delegation_wake.send_progress_notes(agent, now=NOW) == 1
+    assert "1 running" in _notes(agent)[0]
+    assert await delegation_wake.wake_due_check_backs(agent, now=NOW) == 1
+    assert resume.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_custody_before_the_claim_reply_starts_the_watchdogs_clock_at_actual_admission(tmp_path, monkeypatch):
+    agent, _ = _lead(tmp_path, monkeypatch, children=1)
+    admitted = NOW + timedelta(minutes=10)
+    monkeypatch.setattr(agent.task_manager.runtime_state_store, "get_task_custody", lambda *_: {
+        "child_0": SimpleNamespace(holder_agent_id="replacement_worker", claimed_at=admitted.isoformat())})
+    records = await subtask_watchdog_runtime._delegated_holders(agent)
+    child = agent.task_manager.get_task_info("child_0")
+    assert records["child_0"].holder_agent_id == "replacement_worker"
+    assert await subtask_watchdog_runtime._queue_tracking(agent, records, child) == (False, admitted.isoformat())
 
 
 @pytest.mark.asyncio
@@ -207,6 +241,58 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
     assert woken is False
     assert turns == [("result_delivery", "in_progress")]
     assert manager.get_task_info("root") is None
+
+
+def _add_waiting_request(agent, *, root_id: str, child_id: str) -> None:
+    """A second request of the same person, waiting on one delegated task."""
+
+    manager = agent.task_manager
+    context = GatewayContext(canonical_user_id="jordan", session_key=f"s_{root_id}", delivery_mode="interactive")
+    manager.add_task(
+        Task(task_id=root_id, task_type=MessageMetaType.REQUEST, problem_statement="Other"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+        MessageMeta(gateway_context=context, requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="jordan",
+    )
+    manager.update_main_task_state(root_id, ProgressState.IN_PROGRESS, _iso())
+    manager.add_subtask(
+        root_id,
+        Task(task_id=child_id, parent_task_id=root_id, task_type=MessageMetaType.REQUEST, problem_statement="Fetch"),
+        MessageHeader(from_agent_id="lead", to_routing_path="team_WebResearchAgent"),
+        MessageMeta(to_named_agent_type="WebResearchAgent", gateway_context=context),
+    )
+    record_publication(agent, subtask_id=child_id, parent_task_id=root_id, named_agent_type="WebResearchAgent",
+                       target_agent_name=None, publish_sequence=99)
+    manager.update_main_task_state(root_id, ProgressState.WAITING, _iso())
+
+
+@pytest.mark.asyncio
+async def test_a_check_back_moved_while_an_earlier_wake_ran_its_turn_keeps_its_new_time(tmp_path, monkeypatch):
+    """Regression (PR #116 review): the pass read every wait once, then ran each wake's turn
+    before the next. A request whose own turn meanwhile set a later check-back time had that
+    time erased and was woken at once from the pass's old reading."""
+
+    agent, _ = _lead(tmp_path, monkeypatch, children=1)
+    _add_waiting_request(agent, root_id="root2", child_id="child2")
+    repository = delegated_tasks(agent)
+    for parent in ("root", "root2"):
+        repository.set_check_back(team_id="team", parent_task_id=parent, requester_agent_id="lead", at=NOW)
+    later = NOW + timedelta(minutes=30)
+    woken: list[str] = []
+
+    async def turn(_agent, parent, _directive):
+        woken.append(parent.task.task_id)
+        if parent.task.task_id == "root":
+            # While root's turn runs, root2's own turn asks to be looked at in 30 minutes.
+            repository.set_check_back(team_id="team", parent_task_id="root2", requester_agent_id="lead", at=later)
+
+    monkeypatch.setattr("custom_agents.task_resume_runtime.resume_task_with_directive", turn)
+    assert await delegation_wake.wake_due_check_backs(agent, now=NOW + timedelta(minutes=1)) == 1
+    assert woken == ["root"]
+    assert repository.get_wait("team", "root2").check_back_at_utc == later
+
+    assert await delegation_wake.wake_due_check_backs(agent, now=later) == 1
+    assert woken == ["root", "root2"]
 
 
 def _capture_lanes(agent, monkeypatch) -> list[list[str]]:

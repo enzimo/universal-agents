@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,19 +23,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 from tests.tool_result_support import tool_json
+from strands.interrupt import Interrupt, InterruptException, _InterruptState
 
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
-from custom_agents import access_runtime, change_approvals
+from custom_agents import change_approvals
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import ChangeProposalV1, contract_digest
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.runtime_context import bound_task_id, pending_durable_wait, task_work
 from tests.task_work_support import bind_task, set_agent_ref
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -51,19 +56,18 @@ def storage_settings(tmp_path: Path) -> Any:
 
 
 def use_signed_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
 
 
 def signed_context(person: PersonPrincipal = OWNER) -> Any:
-    return context_signer().issue(team_id=TEAM, person_id=person.person_id, person_roles=person.roles)
+    return signed_task_token(person.person_id, team_id=TEAM, roles=person.roles)
 
 
 def make_agent(
     tmp_path: Path,
     *,
     agent_type: str = LEAD_TYPE,
-    agent_id: str | None = None,
     lead: bool = True,
     task_id: str = "task-lead",
     signed: Any = None,
@@ -71,16 +75,15 @@ def make_agent(
 ) -> SimpleNamespace:
     """An agent running ``task_id`` for the owner (or for ``signed``'s person)."""
 
-    resolved_agent_id = agent_id or f"agent-{agent_type}"
     manager = TaskManager(db_path=str(tmp_path / "manager.db"))
-    manager.set_owner_identity(resolved_agent_id, agent_type, TEAM, agent_type)
+    manager.set_owner_identity(f"agent-{agent_type}", agent_type, TEAM, agent_type)
     meta = MessageMeta(conversation_id="conv-1")
     meta.gateway_context = SimpleNamespace(task_context=signed or signed_context(), session_key="s-owner")
     manager.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id=None)
     # The test's direct calls work for this task (tests.task_work_support).
     bind_task(task_id)
     return SimpleNamespace(
-        id=resolved_agent_id,
+        id=f"agent-{agent_type}",
         name=agent_type,
         named_agent_type=agent_type,
         team_id=TEAM,
@@ -90,6 +93,7 @@ def make_agent(
         task_manager=manager,
         instance_root=None,
         test_task_id=task_id,
+        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
@@ -144,35 +148,48 @@ def use_staged_changes(monkeypatch: pytest.MonkeyPatch, *changes: StagedChanges)
 
 
 class ToolCall:
-    """A Strands tool context: captures durable wait requests made during a call."""
+    """A Strands tool context backed by a real ``_InterruptState``."""
 
     def __init__(self, tool_use_id: str = "tooluse-batch", name: str = "request_access_workflow_approvals") -> None:
         self.tool_use = {"toolUseId": tool_use_id, "name": name}
+        self.agent = SimpleNamespace(_interrupt_state=_InterruptState())
+        self._response: Any = None
         self.reasons: list[dict[str, Any]] = []
-        self.waits: list[Any] = []
+
+    def _interrupt_id(self, name: str) -> str:
+        return f"v1:tool_call:{self.tool_use['toolUseId']}:{uuid.uuid5(uuid.NAMESPACE_OID, name)}"
+
+    @property
+    def response(self) -> Any:
+        return self._response
+
+    @response.setter
+    def response(self, value: Any) -> None:
+        self._response = value
+        for interrupt in self.agent._interrupt_state.interrupts.values():
+            interrupt.response = value
+
+    def interrupt(self, name: str, reason: Any = None) -> Any:
+        interrupt_id = self._interrupt_id(name)
+        interrupt = self.agent._interrupt_state.interrupts.setdefault(
+            interrupt_id,
+            Interrupt(id=interrupt_id, name=name, reason=reason, response=self._response),
+        )
+        if self._response is not None and interrupt.response is None:
+            interrupt.response = self._response
+        if interrupt.response is not None:
+            return interrupt.response
+        self.reasons.append(reason)
+        raise InterruptException(interrupt)
 
 
 def run_tool(agent: Any, tool: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
     """Call a tool function as the agent (async tools are run to completion)."""
 
-    active_task_id = getattr(agent, "test_task_id", None) or bound_task_id()
-    tool_ctx = kwargs.get("tool_context")
-    if tool_ctx is None:
-        for arg in args:
-            if isinstance(arg, ToolCall):
-                tool_ctx = arg
-                break
-
     def call() -> Any:
         set_agent_ref(agent)
-        with task_work(active_task_id, can_pause=True):
-            result = tool._tool_func(*args, **kwargs)
-            resolved = asyncio.run(result) if asyncio.iscoroutine(result) else result
-            wait = pending_durable_wait()
-            if wait is not None and isinstance(tool_ctx, ToolCall):
-                tool_ctx.reasons.append(dict(wait.reason))
-                tool_ctx.waits.append(wait)
-            return resolved
+        result = tool._tool_func(*args, **kwargs)
+        return asyncio.run(result) if asyncio.iscoroutine(result) else result
 
     try:
         asyncio.get_running_loop()

@@ -44,9 +44,15 @@ known at that moment, under a message id naming that lead
 (``secure_results``). If no lead is known, or the publish fails (NATS
 disconnected), the result stays kept and the chat request is left as it was,
 so the task's other pages keep their cards and later pages still open. Kept
-results are sent at gateway start, on every team-lead-available transition
-(``manager_transitions``), and, after a failed publish while a lead is known,
-by a retry with backoff; one pass at a time sends them, oldest first. A
+results are sent on every team-lead-available transition and whenever the
+team's records confirm the lead chats already go to (``manager_transitions``,
+from the lead follower, ``team_view.TeamLeadFollower``), at start by a
+gateway without a team view, and, after a failed publish while a lead is known,
+by a retry with backoff; one pass at a time sends them, oldest first. With a
+team view they go only to a lead that team records the follower read named
+(``lead_from_records``): until then a pass, a page's ending included, keeps
+them and stops with no retry, because a route saved by the previous run may
+name a lead that is gone. A
 result that can never be sent (its chat no longer exists, or the kept copy
 cannot be read) is marked ``unsendable`` and logged once. Rationale (review
 of the 2026-11-14 incident fixes): the record was marked finished before the
@@ -83,7 +89,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Protocol
@@ -106,6 +112,7 @@ from assistant_gateway.application.account_links import (
     account_link_status_is_final,
 )
 from assistant_gateway.application.broker_session_watch import (
+    SIGN_IN_MAY_REMAIN_NOTE,
     WATCH_EXPIRED,
     WATCH_FINISHED,
     BrokerSessionOutcome,
@@ -124,6 +131,7 @@ from assistant_gateway.application.secure_results import (
     SECURE_RESULT_RETRY_MIN_SECONDS,
     SecureResultPublisher,
     SendOutcome,
+    is_permanent_wire_error,
 )
 from assistant_gateway.application.transient_presentation import (
     TOOL_SETUP_ACTION_KIND,
@@ -137,6 +145,7 @@ from assistant_gateway.domain.message_types import (
 from assistant_gateway.domain.request_state import (
     TOOL_SETUP_RESULT_SENT,
     TOOL_SETUP_RESULT_UNSENDABLE,
+    TOOL_SETUP_STATUS_WAITING,
     ToolSetupRecord,
 )
 from assistant_gateway.domain.sessions import SessionRecord
@@ -147,13 +156,11 @@ from access_control.tool_setup_states import (
     SOURCE_PERSON_ACTION,
     SOURCE_SETUP_PAGE,
     STEP_ACCOUNT_LINK,
-    STEP_GATE_LINK,
     STEP_TEAM_SIGN_IN_APP,
     ToolSetupStates,
     safely,
 )
 from assistant_gateway.ports.repositories import SessionRepository, ToolSetupRepository
-from custom_messages.contracts.access_v2 import ToolSetupState
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,
@@ -171,6 +178,11 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
+from secure_tools.broker_pages import (
+    SIGN_IN_FINAL_STATUSES,
+    SIGN_IN_STATUS_DECLINED,
+    SIGN_IN_STATUS_ERROR,
+)
 from secure_tools.auth_methods import (
     TEAM_CLIENT_METHOD,
     ToolSignIn,
@@ -179,7 +191,7 @@ from secure_tools.auth_methods import (
 )
 
 # A waiting setup record; finished records keep the result status.
-SETUP_STATUS_WAITING = "waiting"
+SETUP_STATUS_WAITING = TOOL_SETUP_STATUS_WAITING
 REQUEST_KIND_TOOL_SETUP_RESULT = "tool_setup_result"
 
 # Why a request was refused or a page could not be used (reason_code).
@@ -196,9 +208,6 @@ REASON_LINK_MISMATCH = "tool_setup_link_mismatch"
 # The gateway restarted while the page was open (custom_agents.tool_setup_runtime).
 REASON_PAGE_NOT_WATCHED = "tool_setup_page_not_watched"
 
-SIGN_IN_STATUS_SUCCESS = "success"
-SIGN_IN_STATUS_ERROR = "error"
-_SIGN_IN_FINAL = frozenset({SIGN_IN_STATUS_SUCCESS, SIGN_IN_STATUS_ERROR})
 _BROKER_NOTE = "What you enter goes straight to the secure broker, never to the agent."
 
 TeamRolesResolver = Callable[[str], tuple[str, ...]]
@@ -253,14 +262,6 @@ def _what(kind: str, tool_name: str, step_title: str = "") -> str:
     if kind == TOOL_SETUP_EXTERNAL_STEP:
         return f"the {tool_name} setup step '{step_title}'" if step_title else f"the {tool_name} setup step"
     raise ValueError(f"Unknown tool setup kind {kind!r}.")
-
-
-def _link_what(tool_display_name: str, purpose: AccountLinkPurpose) -> str:
-    """Plain-language phrase for an account or team gate link form."""
-
-    if purpose == ACCOUNT_LINK_PURPOSE_GATE:
-        return f"the team gate credential for {tool_display_name}"
-    return _what(TOOL_SETUP_ACCOUNT_LINK, tool_display_name)
 
 
 # Lines several page endings share; ``what`` is always a ``_what`` phrase.
@@ -372,8 +373,13 @@ def sign_in_page_ending(outcome: BrokerSessionOutcome, *, what: str) -> PageEndi
     if outcome.ending == WATCH_EXPIRED:
         return PageEnding(TOOL_SETUP_EXPIRED, f"The page for {what} expired before it was finished.")
     status = str(outcome.payload.get("status") or "")
-    if outcome.ending != WATCH_FINISHED or status not in _SIGN_IN_FINAL:
+    if outcome.ending != WATCH_FINISHED or status not in SIGN_IN_FINAL_STATUSES:
         return PageEnding(TOOL_SETUP_UNAVAILABLE, _unconfirmed(what), reason_code=REASON_PAGE_UNCONFIRMED)
+    if status == SIGN_IN_STATUS_DECLINED:
+        # The person chose Decline on the page; no further page for this tool opens in the task.
+        if outcome.sign_in_may_remain:
+            return PageEnding(TOOL_SETUP_DECLINED, f"{_capitalized(what)} was declined. {SIGN_IN_MAY_REMAIN_NOTE}")
+        return PageEnding(TOOL_SETUP_DECLINED, f"{_capitalized(what)} was closed without finishing.")
     if status == SIGN_IN_STATUS_ERROR:
         why = _sentence(str(outcome.payload.get("message") or ""))[:300]
         return PageEnding(
@@ -446,9 +452,15 @@ class GatewayToolSetups:
         states: ToolSetupStates | None = None,
         team_id: str = "",
         event_output: GatewayEventOutput | None = None,
+        lead_from_records: Callable[[], bool] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._assistant = assistant_display_name
+        # With a team view: False while a lead is routed that no team record the lead follower read names
+        # (GatewayManagerClient.lead_from_records); kept results wait then, because a route saved by the previous
+        # run may name a lead that is gone. With no route at all it is True, so the publisher logs no_route. None
+        # without a team view: the saved route is used as it is.
+        self._lead_from_records = lead_from_records
         # People's last known tool setup states; a finished setup makes the tool ready.
         self._states = states
         self._team_id = team_id
@@ -535,6 +547,7 @@ class GatewayToolSetups:
                 conversation_id=conversation_id,
                 status=SETUP_STATUS_WAITING,
                 created_at=self._clock.now_utc().isoformat(),
+                step_id=request_content.step_id,
             )
         )
         # For the request's own task, the chat request now waits on its pages;
@@ -623,15 +636,24 @@ class GatewayToolSetups:
             instructions=instructions,
         )
 
-    async def external_step_done(self, setup_request_id: str, *, person_id: str, step_title: str) -> bool:
+    async def external_step_done(
+        self,
+        setup_request_id: str,
+        *,
+        person_id: str,
+        step_title: str,
+        step_id: str | None = None,
+    ) -> bool:
         """The person marked an external step done (the workflow page); False when it is not theirs or not waiting.
 
         ``step_title`` is the step's title the workflow page stores, which
         trusted code wrote from the catalog when the page opened (never words
-        from the browser); it is the row the person clicked. Marking a step
-        done is a ``person_action`` result like the person's own ``/link``,
-        with its own words: "You marked the Gitea setup step 'Create a Gitea
-        token' done."
+        from the browser); it is the row the person clicked. ``step_id`` is the
+        catalog step id stored on that same workflow link, used as a fallback
+        for pre-upgrade waiting rows whose ``gateway_tool_setups.step_id`` is
+        still NULL. Marking a step done is a ``person_action`` result like the
+        person's own ``/link``, with its own words: "You marked the Gitea setup
+        step 'Create a Gitea token' done."
         """
 
         record = self._setups.get_tool_setup(setup_request_id)
@@ -652,7 +674,13 @@ class GatewayToolSetups:
             )
         what = self._page_what(record, title)
         ending = PageEnding(TOOL_SETUP_COMPLETED, f"The person marked {what} done.", closing=f"You marked {what} done.")
-        return await self._finish(setup_request_id, ending, attempt=1, source=TOOL_SETUP_SOURCE_PERSON)
+        return await self._finish(
+            setup_request_id,
+            ending,
+            attempt=1,
+            source=TOOL_SETUP_SOURCE_PERSON,
+            step_id=step_id,
+        )
 
     def _page_what(self, record: ToolSetupRecord, step_title: str = "") -> str:
         """The record's page in plain words, with the tool named as its page named it."""
@@ -753,7 +781,7 @@ class GatewayToolSetups:
         async def watch() -> PageEnding:
             outcome = await watch_broker_session(
                 read_status=lambda: self._broker.get_sign_in_status(status_url=page.status_url),
-                is_final=lambda payload: str(payload.get("status") or "") in _SIGN_IN_FINAL,
+                is_final=lambda payload: str(payload.get("status") or "") in SIGN_IN_FINAL_STATUSES,
                 deadline=watch_deadline(page.expires_at_utc),
                 clock=self._clock,
                 poll_interval_seconds=self._poll_interval_seconds(),
@@ -803,7 +831,11 @@ class GatewayToolSetups:
         *,
         purpose: AccountLinkPurpose = ACCOUNT_LINK_PURPOSE_ACCOUNT,
     ) -> _OpenedPage:
-        what = _link_what(form.tool_display_name, purpose)
+        what = (
+            f"the team gate credential for {form.tool_display_name}"
+            if purpose == ACCOUNT_LINK_PURPOSE_GATE
+            else _what(TOOL_SETUP_ACCOUNT_LINK, form.tool_display_name)
+        )
 
         async def watch() -> PageEnding:
             outcome = await watch_broker_session(
@@ -874,7 +906,7 @@ class GatewayToolSetups:
         """
 
         watched = [
-            (form, tool_id, owner, purpose, self._account_link_page(tool_id, owner, form, purpose=purpose))
+            (form, tool_id, owner, self._account_link_page(tool_id, owner, form, purpose=purpose))
             for form, tool_id, owner, purpose in forms
         ]
         self._watches.start(
@@ -888,37 +920,25 @@ class GatewayToolSetups:
         form: AccountLinkForm,
         tool_id: str,
         owner: str,
-        purpose: AccountLinkPurpose,
         page: _OpenedPage,
         on_form_ended: Callable[[AccountLinkForm, str, str, PageEnding], Awaitable[None] | None] | None,
     ) -> PageEnding:
-        what = _link_what(form.tool_display_name, purpose)
+        what = _what(TOOL_SETUP_ACCOUNT_LINK, form.tool_display_name)
         try:
             ending = await page.watch()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - report an unconfirmed ending so the link clears and siblings finish
             self._logger.exception(
-                "Could not watch an approved proposal's link form. "
-                "event=gateway_proposal_link_watch_failed request_id=%s tool_id=%s purpose=%s",
+                "Could not watch an approved proposal's account link form. "
+                "event=gateway_proposal_link_watch_failed request_id=%s tool_id=%s",
                 request_id,
                 tool_id,
-                purpose,
             )
             ending = PageEnding(
                 TOOL_SETUP_UNAVAILABLE,
                 _unconfirmed(what),
                 reason_code=REASON_PAGE_UNCONFIRMED,
-            )
-        if ending.status == TOOL_SETUP_COMPLETED and purpose == ACCOUNT_LINK_PURPOSE_GATE:
-            self.record_completed(
-                person_id="",
-                tool_id=tool_id,
-                kind=TOOL_SETUP_ACCOUNT_LINK,
-                owner=owner,
-                account_label=None,
-                source=SOURCE_SETUP_PAGE,
-                purpose=ACCOUNT_LINK_PURPOSE_GATE,
             )
         if on_form_ended is not None:
             try:
@@ -929,26 +949,25 @@ class GatewayToolSetups:
                 raise
             except Exception:  # noqa: BLE001 - one callback error must not disrupt sibling forms or release
                 self._logger.exception(
-                    "Could not record an approved proposal's link form ending. "
-                    "event=gateway_proposal_link_callback_failed request_id=%s tool_id=%s purpose=%s",
+                    "Could not record an approved proposal's account link form ending. "
+                    "event=gateway_proposal_link_callback_failed request_id=%s tool_id=%s",
                     request_id,
                     tool_id,
-                    purpose,
                 )
         return ending
 
     async def _after_pages(
         self,
         request_id: str,
-        watched: list[tuple[AccountLinkForm, str, str, AccountLinkPurpose, _OpenedPage]],
+        watched: list[tuple[AccountLinkForm, str, str, _OpenedPage]],
         then: Callable[[], Awaitable[None]],
         on_form_ended: Callable[[AccountLinkForm, str, str, PageEnding], Awaitable[None] | None] | None = None,
     ) -> None:
         try:
             results = await asyncio.gather(
                 *(
-                    self._watch_proposal_form(request_id, form, tool_id, owner, purpose, page, on_form_ended)
-                    for form, tool_id, owner, purpose, page in watched
+                    self._watch_proposal_form(request_id, form, tool_id, owner, page, on_form_ended)
+                    for form, tool_id, owner, page in watched
                 ),
                 return_exceptions=True,
             )
@@ -981,21 +1000,13 @@ class GatewayToolSetups:
         kind: str,
         owner: str | None = None,
         account_label: str | None = None,
-        purpose: AccountLinkPurpose = ACCOUNT_LINK_PURPOSE_ACCOUNT,
     ) -> int:
         """The person finished this setup on their own (``/link``, ``/auth``); end their waiting tasks' waits."""
 
         self.record_completed(
-            person_id=person_id,
-            tool_id=tool_id,
-            kind=kind,
-            owner=owner or "person",
-            account_label=account_label,
-            source=SOURCE_PERSON_ACTION,
-            purpose=purpose,
+            person_id=person_id, tool_id=tool_id, kind=kind, owner=owner or "person",
+            account_label=account_label, source=SOURCE_PERSON_ACTION,
         )
-        if purpose == ACCOUNT_LINK_PURPOSE_GATE:
-            return 0
         finished = 0
         for record in self._setups.list_tool_setups(status=SETUP_STATUS_WAITING, person_id=person_id, tool_id=tool_id):
             if record.kind != kind or (owner is not None and record.owner_kind != owner):
@@ -1012,28 +1023,14 @@ class GatewayToolSetups:
                 finished += 1
         return finished
 
-    def _tool_has_gate(self, tool_id: str) -> bool:
-        checker = getattr(self.guide, "has_gate", None)
-        return bool(checker(tool_id)) if callable(checker) else False
-
     def record_completed(
-        self,
-        *,
-        person_id: str,
-        tool_id: str,
-        kind: str,
-        owner: str,
-        account_label: str | None,
-        source: str,
-        purpose: AccountLinkPurpose = ACCOUNT_LINK_PURPOSE_ACCOUNT,
+        self, *, person_id: str, tool_id: str, kind: str, owner: str, account_label: str | None, source: str
     ) -> None:
-        """Update stored tool setup states after a setup page or ``/link`` completes.
+        """A finished setup makes the tool ready for the person (``access_control.tool_setup_states``).
 
-        Team-wide steps (team sign-in app, team gate link, or team account link
-        for other people) clear matching ``missing_step`` rows to ``unknown`` so
-        TeamLead checks them before use instead of asking again. Completing an
-        account link for a tool that still needs a team gate link never marks it
-        ``ready``.
+        The team's sign-in app, or the team's account, can also fix the tool for
+        other people: their states that lacked it become ``unknown``, so
+        TeamLead checks them before use instead of asking again.
         """
 
         states = self._states
@@ -1045,17 +1042,8 @@ class GatewayToolSetups:
             if kind == TOOL_SETUP_TEAM_SIGN_IN_APP:
                 _forget_missing_step(states, team_id, tool_id, STEP_TEAM_SIGN_IN_APP, source)
                 return
-            if purpose == ACCOUNT_LINK_PURPOSE_GATE:
-                _forget_missing_step(states, team_id, tool_id, STEP_GATE_LINK, source)
-                return
             if owner == "team":
                 _forget_missing_step(states, team_id, tool_id, STEP_ACCOUNT_LINK, source)
-            current = states.get(team_id, person_id, tool_id)
-            if current is not None and current.state is ToolSetupState.NEEDS_SETUP and current.missing_step == STEP_GATE_LINK:
-                return
-            if self._tool_has_gate(tool_id):
-                states.note_unknown(team_id, person_id, tool_id, source=source)
-                return
             how = HOW_SIGNED_IN if kind == TOOL_SETUP_SIGN_IN else (HOW_TEAM_LINK if owner == "team" else HOW_OWN_LINK)
             states.note_ready(
                 team_id, person_id, tool_id, how=how, account_label=account_label, source=source, worked=False
@@ -1128,6 +1116,7 @@ class GatewayToolSetups:
         *,
         attempt: int | None,
         source: str,
+        step_id: str | None = None,
     ) -> bool:
         """Claim the waiting record with its one result and send it; False when another path finished it.
 
@@ -1138,7 +1127,7 @@ class GatewayToolSetups:
         record = self._setups.get_tool_setup(setup_request_id)
         if record is None or record.status != SETUP_STATUS_WAITING:
             return False
-        result = self._result_for(record, ending, attempt=attempt, source=source)
+        result = self._result_for(record, ending, attempt=attempt, source=source, step_id=step_id)
         if not self._setups.finish_tool_setup(setup_request_id, status=ending.status, result_json=result.model_dump_json()):
             return False
         if ending.status == TOOL_SETUP_COMPLETED and source == TOOL_SETUP_SOURCE_TASK:
@@ -1152,7 +1141,13 @@ class GatewayToolSetups:
         return True
 
     def _result_for(
-        self, record: ToolSetupRecord, ending: PageEnding, *, attempt: int | None, source: str
+        self,
+        record: ToolSetupRecord,
+        ending: PageEnding,
+        *,
+        attempt: int | None,
+        source: str,
+        step_id: str | None = None,
     ) -> ToolSetupResultV1:
         """The task's result for a page that ended, without any address (it is addressed when sent).
 
@@ -1160,12 +1155,10 @@ class GatewayToolSetups:
         the form's bearer, and the record keeps this result.
         """
 
+        resolved_step_id = (record.step_id or step_id or "").strip() or None
         if attempt is None:
-            attempt = sum(
-                1
-                for item in self._setups.list_tool_setups(parent_task_id=record.parent_task_id, tool_id=record.tool_id)
-                if item.kind == record.kind
-            )
+            earlier = self._setups.list_tool_setups(parent_task_id=record.parent_task_id, tool_id=record.tool_id)
+            attempt = self._attempt_count_for(earlier, kind=record.kind, step_id=resolved_step_id)
         return ToolSetupResultV1(
             setup_request_id=record.setup_request_id,
             status=ending.status,
@@ -1180,6 +1173,7 @@ class GatewayToolSetups:
             reason_code=ending.reason_code,
             message=ending.message,
             link_id=ending.link_id if ending.status == TOOL_SETUP_COMPLETED else None,
+            step_id=resolved_step_id,
         )
 
     async def _post_closing(self, record: ToolSetupRecord, ending: PageEnding, source: str) -> None:
@@ -1232,6 +1226,33 @@ class GatewayToolSetups:
             source,
         )
 
+    @staticmethod
+    def _attempt_count_for(
+        earlier: Sequence[ToolSetupRecord],
+        *,
+        kind: str,
+        step_id: str | None = None,
+    ) -> int:
+        """Count prior attempts for a setup kind (per ``step_id`` for ``external_step``), clamped to ``0..3`` (F8)."""
+
+        if kind == TOOL_SETUP_EXTERNAL_STEP:
+            normalized_step = (step_id or "").strip()
+            if normalized_step:
+                count = sum(
+                    1
+                    for record in earlier
+                    if record.kind == kind and (record.step_id or "").strip() == normalized_step
+                )
+            else:
+                count = sum(
+                    1
+                    for record in earlier
+                    if record.kind == kind and not (record.step_id or "").strip()
+                )
+        else:
+            count = sum(1 for record in earlier if record.kind == kind)
+        return min(count, TOOL_SETUP_OFFER_LIMIT)
+
     async def _refuse(
         self,
         request: ToolSetupRequestV1,
@@ -1262,10 +1283,11 @@ class GatewayToolSetups:
             tool_id=request.tool_id,
             kind=request.kind,
             owner=request.owner,
-            attempt=sum(1 for record in earlier if record.kind == request.kind),
+            attempt=self._attempt_count_for(earlier, kind=request.kind, step_id=request.step_id),
             needs_administrator=refused.needs_administrator,
             reason_code=refused.reason_code,
             message=refused.message,
+            step_id=request.step_id,
         )
         # A refusal has no page record, so a refusal that is not sent is not
         # kept: the task asked a moment ago, so a team lead was there to ask.
@@ -1352,9 +1374,10 @@ class GatewayToolSetups:
     async def resend_kept_results(self) -> ResendPass:
         """Send every kept page result to the team lead known now, oldest first; one pass at a time.
 
-        The one way page results are sent: when a page ends, at gateway start,
-        on every team-lead-available transition (``manager_transitions``) and
-        from the retry after a failed publish. Each pass reads the kept results
+        The one way page results are sent: when a page ends, on every
+        team-lead-available transition and lead confirmation
+        (``manager_transitions``), at start by a gateway without a team view,
+        and from the retry after a failed publish. Each pass reads the kept results
         afresh under the lock, so a result is never sent twice at once. A pass
         stops at the first result it cannot send for want of a lead or because
         the publish failed; a result that can never be sent is marked and
@@ -1421,16 +1444,39 @@ class GatewayToolSetups:
     async def _send_kept(self, record: ToolSetupRecord) -> SendOutcome | None:
         """Send one kept result; None when it can never be sent (marked, logged once)."""
 
+        if self._lead_from_records is not None and not self._lead_from_records():
+            # Stops the pass with no retry: the lead follower's transition or confirmation sends the kept results
+            # once read records name the lead (team_view.TeamLeadFollower).
+            self._logger.info(
+                "Kept setup page results wait until the team's records name the team lead. "
+                "event=gateway_tool_setup_resend_waits_for_records setup_request_id=%s task_id=%s",
+                record.setup_request_id,
+                record.parent_task_id,
+            )
+            return SendOutcome.LEAD_NOT_FROM_RECORDS
         try:
             result = ToolSetupResultV1.model_validate_json(record.result_json or "")
         except ValidationError:
             self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
             return None
+        if result.kind == TOOL_SETUP_EXTERNAL_STEP and not (result.step_id and result.step_id.strip()):
+            fallback_step_id = (record.step_id or "").strip()
+            if fallback_step_id:
+                result = result.model_copy(update={"step_id": fallback_step_id})
+            else:
+                self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
+                return None
         session = self._sessions.get_session(record.session_key)
         if session is None:
             self._mark_unsendable(record, UNSENDABLE_SESSION_MISSING)
             return None
-        outcome = await self._publish(result, session, record.correlation_id, record.conversation_id)
+        try:
+            outcome = await self._publish(result, session, record.correlation_id, record.conversation_id)
+        except Exception as error:
+            if is_permanent_wire_error(error):
+                self._mark_unsendable(record, UNSENDABLE_UNREADABLE)
+                return None
+            raise
         if outcome is SendOutcome.SENT and not self._setups.mark_tool_setup_result(
             record.setup_request_id, state=TOOL_SETUP_RESULT_SENT
         ):
@@ -1561,6 +1607,8 @@ class GatewayToolSetups:
             expires_at_utc=page.expires_at_utc,
             receipt=page.receipt,
             request_id=request.setup_request_id,
+            # Every setup page is a broker page except a step outside Universal Agents.
+            broker_page=request.kind != TOOL_SETUP_EXTERNAL_STEP,
         )
         return GatewayResponse(
             correlation_id=correlation_id,

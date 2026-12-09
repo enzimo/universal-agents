@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -91,6 +91,7 @@ class GatewayManagerTransitionApplication:
         manager: GatewayManagerClient,
         responses: GatewayResponseCoordinator,
         event_output: GatewayEventOutput,
+        wake_credential_results: Callable[[], Awaitable[object] | object] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -99,6 +100,7 @@ class GatewayManagerTransitionApplication:
         self._proactive_sessions = proactive_sessions
         self._maintenance = maintenance
         self._kept_results = kept_results
+        self._wake_credential_results = wake_credential_results
         self._manager = manager
         self._responses = responses
         self._event_output = event_output
@@ -134,7 +136,8 @@ class GatewayManagerTransitionApplication:
         a change to another lead alike, because a result whose publish failed
         while the old lead was known is kept too. They go last, after the
         notice and the apps' hook (which resumes Telegram polling), so many
-        kept results never delay those, and even when one of them fails.
+        kept results never delay those. Each part runs on its own (``_step``),
+        so one that fails skips none of the others.
         """
 
         if not self._active:
@@ -150,34 +153,101 @@ class GatewayManagerTransitionApplication:
                 transition.source,
                 type(exc).__name__,
             )
-        try:
-            if transition.became_available:
-                if self._notices_enabled:
-                    await self._emit_notice(available=True)
-                await self._run_hook(self._available_hook, label="available")
-        finally:
-            await self._resend_kept_results(transition)
+        if transition.became_available:
+            if self._notices_enabled:
+                await self._step("notice", transition, lambda: self._emit_notice(available=True))
+            await self._step("hook", transition, lambda: self._run_hook(self._available_hook, label="available"))
+        # Every available transition, a lead's return and a change to another lead alike; the lead follower
+        # reaches this through GatewayManagerClient.set_lead (assistant_gateway.team_view.TeamLeadFollower). A
+        # failed send is logged by _step; the next transition, page end or gateway start sends the results.
+        await self._step("resend_kept_results", transition, self._kept_results.resend_kept_results)
+        if self._wake_credential_results is not None:
+            await self._step("wake_credential_results", transition, self._wake_kept_credential_results)
 
-    async def _resend_kept_results(self, transition: GatewayManagerTransition) -> None:
-        try:
-            await self._kept_results.resend_kept_results()
-        except Exception as exc:  # noqa: BLE001 - the next transition or start sends them
-            self._logger.error(
-                "Gateway could not send the setup results kept for the team lead. "
-                "event=gateway_manager_transition_step_failed step=resend_kept_results manager_id=%s source=%s "
-                "error_type=%s",
+    async def handle_lead_confirmed(self, transition: GatewayManagerTransition) -> None:
+        """The team's records name the lead chats already go to (``GatewayManagerClient.confirm_lead``).
+
+        Nothing changed, so there is no schedule check, notice or hook; only the setup and credential form
+        results kept for the team lead are sent/woken, so they never wait for a lead change when the route saved
+        by the previous run is the live lead. Before ``start`` (the gateway's start decision) and after ``stop``
+        it does nothing; the lead follower never confirms its start decision (``TeamLeadFollower``).
+        """
+
+        if not self._active:
+            return
+        await self._step("resend_kept_results", transition, self._kept_results.resend_kept_results)
+        if self._wake_credential_results is not None:
+            await self._step("wake_credential_results", transition, self._wake_kept_credential_results)
+
+    async def _wake_kept_credential_results(self) -> object:
+        if self._wake_credential_results is None:
+            return None
+        result = self._wake_credential_results()
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    async def handle_unavailable(self, transition: GatewayManagerTransition) -> None:
+        """The notice, the hook (pausing Telegram polling) and failing people's waiting replies, each on its own:
+        one that fails does not skip the others. The replies a lead on another contract still answers
+        (``kept_replies``) are left to arrive; the lead follower fails them once that lead leaves."""
+
+        if self._notices_enabled:
+            await self._step("notice", transition, lambda: self._emit_notice(available=False))
+        await self._step("hook", transition, lambda: self._run_hook(self._unavailable_hook, label="unavailable"))
+        waiting = self._manager.pending_response_ids
+        failing = tuple(correlation_id for correlation_id in waiting if correlation_id not in transition.kept_replies)
+        if len(failing) < len(waiting):
+            self._logger.info(
+                "Replies a team lead on another contract still answers are kept; the others are failed. "
+                "event=gateway_manager_waits_kept manager_id=%s kept=%d failed=%d",
                 transition.manager_id,
-                transition.source,
-                type(exc).__name__,
-                exc_info=exc,
+                len(waiting) - len(failing),
+                len(failing),
+            )
+        await self.fail_waiting(failing, transition=transition)
+
+    async def fail_waiting(
+        self,
+        correlation_ids: Iterable[str],
+        *,
+        transition: GatewayManagerTransition | None = None,
+    ) -> None:
+        """Tell each person still waiting for one of these replies that the team lead is unavailable, with no
+        notice or hook of its own. Replies that arrived meanwhile are no longer waited for and are skipped
+        (``GatewayResponseCoordinator.queue_manager_unavailable``)."""
+
+        for correlation_id in tuple(correlation_ids):
+            await self._step(
+                "fail_waiting",
+                transition,
+                lambda: self._responses.queue_manager_unavailable(correlation_id),
+                correlation_id=correlation_id,
             )
 
-    async def handle_unavailable(self, _transition: GatewayManagerTransition) -> None:
-        if self._notices_enabled:
-            await self._emit_notice(available=False)
-        await self._run_hook(self._unavailable_hook, label="unavailable")
-        for correlation_id in self._manager.pending_response_ids:
-            await self._responses.queue_manager_unavailable(correlation_id)
+    async def _step(
+        self,
+        step: str,
+        transition: GatewayManagerTransition | None,
+        run: Callable[[], Awaitable[object]],
+        *,
+        correlation_id: str | None = None,
+    ) -> None:
+        """One part of a transition; a failure is logged and the next part still runs (critique C03)."""
+
+        try:
+            await run()
+        except Exception as error:
+            self._logger.error(
+                "Part of the team lead's availability change failed; the rest still runs. "
+                "event=gateway_manager_transition_step_failed step=%s manager_id=%s correlation_id=%s "
+                "error_type=%s",
+                step,
+                transition.manager_id if transition is not None else None,
+                correlation_id,
+                type(error).__name__,
+                exc_info=error,
+            )
 
     async def _run_hook(
         self,

@@ -1,21 +1,19 @@
-"""Task handback from a worker runtime that lost its launch lease.
+"""Durable handback records for workers that lost their launch lease or drained on another contract.
 
-A spawned worker renews a fenced launch lease from its scheduler loop. Once the
-lease is lost, another owner may hold that launch, so the worker winds down: it
-returns work it has not started and the task it was executing to the TeamLead,
-keeps tasks that wait on a person or subtask until a deadline, then exits.
+On the wire, worker handbacks travel exclusively as signed protocol 1 ``task.handback`` frames
+(Step 7b, A3). This module defines the internal durable storage record (``WorkerHandbackRecord``),
+wire reason cause encoding (distinguishing ``launch_lease_lost`` from ``other_message_contract``
+without losing escalation exemption), and deterministic ``handback_identity``.
 
-Each message carries exactly one task so it stays small and so its identity is
-deterministic per worker launch and task: a resend is a duplicate, not new
-work. The message is evidence from a trusted runtime, never an authorization
-grant; the TeamLead validates the sender against the stored launch record.
+Per Decision 105, ``WorkerHandbackRecord.worker_agent_id`` allows up to 240 characters so
+settled 0.9 handback rows with pre-protocol-1 agent ids (> 32 chars) load and migrate cleanly.
 """
 
 from __future__ import annotations
 
 import hashlib
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,16 +23,56 @@ from custom_messages.contracts.task_v1 import Task
 
 HANDBACK_NOT_STARTED = "not_started"
 HANDBACK_INTERRUPTED = "interrupted"
+# Request fields preserved when reconstructing a handed-back Task.
+HANDBACK_REQUEST_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "message_class",
+        "task_id",
+        "parent_task_id",
+        "task_type",
+        "problem_statement",
+        "attachments",
+        "replied_message",
+    }
+)
+# Why a worker winds down and hands work back (``WorkerLeaseLossEvidenceV1.cause``).
+WIND_DOWN_LEASE_LOST: Final = "launch_lease_lost"
+WIND_DOWN_OTHER_CONTRACT: Final = "other_message_contract"
+WIND_DOWN_PARTITION_HANDOVER: Final = "partition_handover"
+WIND_DOWN_CONFIRMATION_TIMEOUT: Final = "custody_confirmation_timeout"
+WIND_DOWN_UNKNOWN: Final = "unknown"
+WindDownCause = Literal[
+    "launch_lease_lost",
+    "other_message_contract",
+    "partition_handover",
+    "custody_confirmation_timeout",
+    "unknown",
+]
 MAX_HANDBACK_ERROR_ENTRIES = 10
 MAX_HANDBACK_ACTION_NOTES = 50
 MAX_HANDBACK_TEXT = 500
 
 __all__ = [
     "DispatchedActionNoteV1",
+    "HANDBACK_INTERRUPTED",
+    "HANDBACK_NOT_STARTED",
+    "HANDBACK_REQUEST_FIELDS",
     "HandedBackTaskV1",
+    "MAX_HANDBACK_ACTION_NOTES",
+    "MAX_HANDBACK_ERROR_ENTRIES",
+    "MAX_HANDBACK_TEXT",
+    "WIND_DOWN_CONFIRMATION_TIMEOUT",
+    "WIND_DOWN_LEASE_LOST",
+    "WIND_DOWN_OTHER_CONTRACT",
+    "WIND_DOWN_PARTITION_HANDOVER",
+    "WIND_DOWN_UNKNOWN",
+    "WindDownCause",
+    "WorkerHandbackRecord",
     "WorkerLeaseLossEvidenceV1",
-    "WorkerTaskHandbackV1",
+    "decode_worker_handback_record",
+    "encode_handback_wire_reason",
     "handback_identity",
+    "parse_handback_wire_reason",
 ]
 
 
@@ -52,6 +90,9 @@ class WorkerLeaseLossEvidenceV1(HandbackContract):
     recent_scheduler_errors: tuple[str, ...] = Field(
         default=(), max_length=MAX_HANDBACK_ERROR_ENTRIES
     )
+    # Why it winds down (module docstring). Handbacks saved before the cause was
+    # recorded all came from a lost lease, the only cause there was.
+    cause: WindDownCause = WIND_DOWN_LEASE_LOST
 
 
 class HandedBackTaskV1(HandbackContract):
@@ -69,23 +110,77 @@ class HandedBackTaskV1(HandbackContract):
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = Field(
         default=(), max_length=MAX_HANDBACK_ACTION_NOTES
     )
+    ledger_snapshot: Optional[dict[str, Any]] = None
 
 
-class WorkerTaskHandbackV1(HandbackContract):
-    """One task returned to the TeamLead by a worker that lost its lease."""
+class WorkerHandbackRecord(HandbackContract):
+    """Durable TeamLead record of one task returned via protocol 1 ``task.handback`` (not a wire envelope)."""
 
     schema_version: Literal[1] = 1
-    message_class: Literal["WorkerTaskHandbackV1"] = "WorkerTaskHandbackV1"
     handback_id: str = Field(min_length=1, max_length=240)
     team_id: str = Field(min_length=1, max_length=240)
+    # Decision 105: settled 0.9 handbacks may carry >32-char agent ids.
     worker_agent_id: str = Field(min_length=1, max_length=240)
     worker_named_agent_type: str = Field(min_length=1, max_length=240)
     evidence: WorkerLeaseLossEvidenceV1
     handed_back: HandedBackTaskV1
 
 
-def handback_identity(*, worker_agent_id: str, launch_id: str | None, task_id: str) -> str:
-    """Deterministic handback id: one handback per worker launch and task."""
+def decode_worker_handback_record(raw_json: str) -> WorkerHandbackRecord:
+    """Decode a stored ``worker_task_handbacks.payload_json`` row."""
 
-    material = "\x1f".join((worker_agent_id, launch_id or "", task_id))
+    return WorkerHandbackRecord.model_validate_json(raw_json)
+
+
+def encode_handback_wire_reason(cause: WindDownCause, reason: str) -> str:
+    """Encode wind-down ``cause`` into protocol 1 ``task.handback`` ``body.reason`` (``short_text``)."""
+
+    cleaned = str(reason or "").strip() or cause
+    if cause in (
+        WIND_DOWN_OTHER_CONTRACT,
+        WIND_DOWN_PARTITION_HANDOVER,
+        WIND_DOWN_LEASE_LOST,
+        WIND_DOWN_CONFIRMATION_TIMEOUT,
+    ):
+        prefix = f"{cause}: "
+        if cleaned == cause or cleaned.startswith(prefix):
+            return cleaned[:MAX_HANDBACK_TEXT]
+        return f"{prefix}{cleaned}"[:MAX_HANDBACK_TEXT]
+    return cleaned[:MAX_HANDBACK_TEXT]
+
+
+def parse_handback_wire_reason(wire_reason: str) -> tuple[WindDownCause, str]:
+    """Decode ``(cause, reason)`` from protocol 1 ``task.handback`` ``body.reason``."""
+
+    cleaned = str(wire_reason or "").strip()
+    if not cleaned:
+        return WIND_DOWN_UNKNOWN, WIND_DOWN_UNKNOWN
+    for cause in (
+        WIND_DOWN_OTHER_CONTRACT,
+        WIND_DOWN_PARTITION_HANDOVER,
+        WIND_DOWN_LEASE_LOST,
+        WIND_DOWN_CONFIRMATION_TIMEOUT,
+    ):
+        if cleaned == cause:
+            return cause, cleaned
+        prefix = f"{cause}:"
+        if cleaned.startswith(prefix):
+            detail = cleaned[len(prefix) :].strip()
+            return cause, (detail or cleaned)[:MAX_HANDBACK_TEXT]
+    return WIND_DOWN_UNKNOWN, cleaned[:MAX_HANDBACK_TEXT]
+
+
+def handback_identity(
+    *,
+    worker_agent_id: str,
+    launch_id: str | None,
+    task_id: str,
+    attempt_token: str | None = None,
+) -> str:
+    """Deterministic handback id: one handback per worker launch (or startup session/attempt) and task."""
+
+    parts = [worker_agent_id, launch_id or "", task_id]
+    if attempt_token:
+        parts.append(str(attempt_token))
+    material = "\x1f".join(parts)
     return "handback_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]

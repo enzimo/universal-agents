@@ -3,25 +3,190 @@
 from __future__ import annotations
 import copy
 from functools import lru_cache
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional, TypeAlias, cast, get_args
 from pydantic import BaseModel, Field, field_validator, model_validator
 from runtime_settings.knowledge import KnowledgeSettings
-from runtime_settings.memory import MemoryConfig
+from runtime_settings.memory import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    MAX_FACT_SUMMARY_MAX_CHARS,
+    MIN_FACT_SUMMARY_MAX_CHARS,
+    MIN_FACT_SUMMARY_MIN_CHARS,
+    MemoryConfig,
+)
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from runtime_settings.review_cleanup import ReviewCleanupSettings
 from runtime_settings.stale_schedules import StaleScheduleSettings
 from runtime_settings.stuck_tasks import StuckTaskSettings
-from runtime_settings.timed_waits import TimedWaitLimits, refuse_per_type_wait_limits
-from default_values import AGENT_DEFAULTS
+from runtime_settings.timed_waits import (
+    WAIT_MINUTES_CEILING,
+    TimedWaitLimits,
+    refuse_per_type_wait_limits,
+)
+from default_values import (
+    AGENT_DEFAULTS,
+    MAX_BLOB_RETENTION_DAYS,
+    MAX_CHECKPOINT_INTERVAL_SECONDS,
+    MAX_STEERING_ACCOUNT_WAIT_SECONDS,
+    MAX_STEERING_HOLD_MARGIN_SECONDS,
+    MAX_STEERING_HOLD_SECONDS,
+    MAX_UNREACHABLE_OVERDUE_SECONDS,
+    MIN_BLOB_RETENTION_DAYS,
+    MIN_CHECKPOINT_INTERVAL_SECONDS,
+    MIN_STEERING_ACCOUNT_WAIT_SECONDS,
+    MIN_STEERING_HOLD_MARGIN_SECONDS,
+    MIN_STEERING_HOLD_SECONDS,
+    MIN_UNREACHABLE_OVERDUE_SECONDS,
+)
 from runtime_settings.common import (
     _default_conversation_compactor_config,
     _merge_missing_defaults,
     _normalize_external_mcp_server_list,
 )
+from runtime_settings.values import whole_number
+from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION, TOOL_PRESENTATIONS
 
 
 TOOL_LIST_FIELDS = ("tool_allowlist", "tool_blocklist")
+DEFAULT_TOPOLOGY_NAME = "hub_and_spoke"
+
+
+@lru_cache(maxsize=1)
+def _wire_topologies() -> frozenset[str]:
+    """Lazily load canonical topology names from ``custom_messages.wire.kinds`` (C07)."""
+
+    from custom_messages.wire.kinds import TOPOLOGIES
+
+    return frozenset(TOPOLOGIES)
+
+
+@lru_cache(maxsize=1)
+def _cutoff_deadline_rules() -> tuple[str, ...]:
+    """Lazily load canonical cutoff deadline rules from ``custom_messages.wire.models`` (C07)."""
+
+    from custom_messages.wire.models import WorkContextDeadline
+
+    return tuple(str(item) for item in get_args(WorkContextDeadline.model_fields["rule"].annotation))
+
+
+def validate_allowed_topologies(value: Any) -> list[str]:
+    """Validate team-wide ``agent.allowed_topologies`` against ``custom_messages.wire.kinds.TOPOLOGIES``."""
+
+    if value is None:
+        return [DEFAULT_TOPOLOGY_NAME]
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ValueError("agent.allowed_topologies must be a list of topology names.")
+    wire_topologies = _wire_topologies()
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            raise ValueError("agent.allowed_topologies entries must be topology name strings.")
+        name = raw.strip()
+        if not name:
+            raise ValueError("agent.allowed_topologies entries must be non-empty topology names.")
+        if name not in wire_topologies:
+            valid = ", ".join(sorted(wire_topologies))
+            raise ValueError(
+                f"agent.allowed_topologies contains unknown topology {name!r}; expected one of: {valid}."
+            )
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    if not deduped or len(deduped) > len(wire_topologies):
+        raise ValueError(
+            f"agent.allowed_topologies must contain 1..{len(wire_topologies)} valid topology names."
+        )
+    if DEFAULT_TOPOLOGY_NAME not in deduped:
+        raise ValueError(
+            f"agent.allowed_topologies must include {DEFAULT_TOPOLOGY_NAME!r} as the active default topology."
+        )
+    return deduped
+
+
+def refuse_per_type_allowed_topologies(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse ``allowed_topologies`` inside per-agent-type overrides (team-wide setting only)."""
+
+    if isinstance(agent_overrides, dict) and "allowed_topologies" in agent_overrides:
+        raise ValueError(
+            f"agent_types.{agent_type}.agent.allowed_topologies is not allowed: "
+            "allowed_topologies is a team-wide setting under top-level agent.allowed_topologies."
+        )
+
+
+TEAM_STEERING_SETTING_FIELDS = (
+    "steering_account_wait_seconds",
+    "steering_hold_seconds",
+    "steering_hold_margin_seconds",
+)
+
+TEAM_CUTOFF_WAITING_SETTING_FIELDS = (
+    "unreachable_overdue_seconds",
+    "checkpoint_interval_seconds",
+    "cutoff_deadline_action",
+)
+
+
+def refuse_per_type_team_steering_settings(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse team steering timer settings inside per-agent-type overrides (team-wide only)."""
+
+    if not isinstance(agent_overrides, dict):
+        return
+    for field_name in TEAM_STEERING_SETTING_FIELDS:
+        if field_name in agent_overrides:
+            raise ValueError(
+                f"agent_types.{agent_type}.agent.{field_name} is not allowed: "
+                f"{field_name} is a team-wide setting under top-level agent.{field_name}."
+            )
+
+
+def refuse_per_type_cutoff_waiting_settings(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse cut-off waiting-rule settings inside per-agent-type overrides (team-wide only)."""
+
+    if not isinstance(agent_overrides, dict):
+        return
+    for field_name in TEAM_CUTOFF_WAITING_SETTING_FIELDS:
+        if field_name in agent_overrides:
+            raise ValueError(
+                f"agent_types.{agent_type}.agent.{field_name} is not allowed: "
+                f"{field_name} is a team-wide setting under top-level agent.{field_name}."
+            )
+
+
+CutoffDeadlineAction: TypeAlias = Literal["partial_result", "stop", "continue"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CUTOFF_DEADLINE_RULES":
+        return _cutoff_deadline_rules()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def validate_cutoff_deadline_action(value: Any) -> CutoffDeadlineAction:
+    """Validate ``agent.cutoff_deadline_action`` against ``WorkContextDeadline.rule``."""
+
+    rules = _cutoff_deadline_rules()
+    if not isinstance(value, str):
+        raise ValueError(
+            "agent.cutoff_deadline_action must be one of "
+            f"{', '.join(rules)}, not {value!r}."
+        )
+    cleaned = value.strip()
+    if cleaned not in rules:
+        raise ValueError(
+            "agent.cutoff_deadline_action must be one of "
+            f"{', '.join(rules)}, not {value!r}."
+        )
+    return cast(CutoffDeadlineAction, cleaned)
+
+
+def check_tool_presentation(value: Optional[str]) -> Optional[str]:
+    """``agent.tool_presentation`` must name one of the known ways of showing tools (or be unset in overrides)."""
+
+    if value is None or value in TOOL_PRESENTATIONS:
+        return value
+    raise ValueError(f"agent.tool_presentation must be one of {', '.join(TOOL_PRESENTATIONS)}, not {value!r}.")
 
 
 @lru_cache(maxsize=1)
@@ -67,7 +232,13 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     default_request_timezone: str = AGENT_DEFAULTS.default_request_timezone.value
     memory_graph_enabled: bool = AGENT_DEFAULTS.memory_graph_enabled.value
     memory: MemoryConfig = Field(
-        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value)
+        default_factory=lambda: copy.deepcopy(AGENT_DEFAULTS.memory.value),
+        description=(
+            "Memory plugin, pinned-memory, domain-topic, and review settings, including "
+            f"review.fact_summary_min_chars (default {DEFAULT_FACT_SUMMARY_MIN_CHARS}, min {MIN_FACT_SUMMARY_MIN_CHARS}) and "
+            f"review.fact_summary_max_chars (default {DEFAULT_FACT_SUMMARY_MAX_CHARS}, min {MIN_FACT_SUMMARY_MAX_CHARS}, "
+            f"max {MAX_FACT_SUMMARY_MAX_CHARS}, strictly less than min_chars)."
+        ),
     )
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     schedule_maintenance: Dict[str, Any] = Field(
@@ -93,6 +264,29 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     # (storage.change_ledger). Not in the per-type overrides: one value for
     # every agent, and agents cannot stage it (OPERATOR_ONLY_RUNTIME_SETTINGS).
     request_conflict_checks: bool = AGENT_DEFAULTS.request_conflict_checks.value
+    # How many days team services keep each owner's claim on a protocol 1 blob
+    # in OBJ_UA1_BLOBS (departed people's blobs are deleted immediately). Not in
+    # the per-type overrides: one value for the team, and agents cannot stage it
+    # (OPERATOR_ONLY_RUNTIME_SETTINGS).
+    blob_retention_days: int = AGENT_DEFAULTS.blob_retention_days.value
+    # Team communication topologies allowed for new requests (11A.2). Not in per-type
+    # overrides: one policy for the team, mirrored to UA1_TEAM_VIEW_<team>, and agents
+    # cannot stage it (OPERATOR_ONLY_RUNTIME_SETTINGS).
+    allowed_topologies: list[str] = Field(
+        default_factory=lambda: list(AGENT_DEFAULTS.allowed_topologies.value)
+    )
+    # Team-wide intent-driven steering timers (Phase 4 Section 11A.4). Not in per-type
+    # overrides: one policy for the team, and agents cannot stage them
+    # (OPERATOR_ONLY_RUNTIME_SETTINGS).
+    steering_account_wait_seconds: int = AGENT_DEFAULTS.steering_account_wait_seconds.value
+    steering_hold_seconds: int = AGENT_DEFAULTS.steering_hold_seconds.value
+    steering_hold_margin_seconds: int = AGENT_DEFAULTS.steering_hold_margin_seconds.value
+    unreachable_overdue_seconds: int = AGENT_DEFAULTS.unreachable_overdue_seconds.value
+    checkpoint_interval_seconds: int = AGENT_DEFAULTS.checkpoint_interval_seconds.value
+    cutoff_deadline_action: CutoffDeadlineAction = cast(
+        CutoffDeadlineAction,
+        AGENT_DEFAULTS.cutoff_deadline_action.value,
+    )
     same_role_runtime_takeover_enabled: bool = (
         AGENT_DEFAULTS.same_role_runtime_takeover_enabled.value
     )
@@ -107,10 +301,14 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     # (AgentRuntimeOverrideSettings and config_loader.resolve_agent_type_settings),
     # and agents cannot stage it (OPERATOR_ONLY_RUNTIME_SETTINGS).
     max_wait_minutes_without_approval: int = Field(
-        default=AGENT_DEFAULTS.max_wait_minutes_without_approval.value, ge=1
+        default=AGENT_DEFAULTS.max_wait_minutes_without_approval.value,
+        ge=1,
+        le=WAIT_MINUTES_CEILING,
     )
     max_wait_minutes_with_approval: int = Field(
-        default=AGENT_DEFAULTS.max_wait_minutes_with_approval.value, ge=1
+        default=AGENT_DEFAULTS.max_wait_minutes_with_approval.value,
+        ge=1,
+        le=WAIT_MINUTES_CEILING,
     )
     runtime_budget_policy: Dict[str, Any] = Field(
         default_factory=lambda: copy.deepcopy(
@@ -149,6 +347,7 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     )
     tool_allowlist: Optional[list[str]] = None
     tool_blocklist: list[str] = Field(default_factory=list)
+    tool_presentation: str = DEFAULT_TOOL_PRESENTATION
     external_mcp_servers: list[Dict[str, Any]] = Field(default_factory=list)
     agent_definition_paths: list[str] = Field(default_factory=list)
     prompt_skill_description_exclusions: list[str] = Field(default_factory=list)
@@ -158,14 +357,95 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     )
     result_transformer: Optional[str] = None
 
+    @field_validator("blob_retention_days", mode="before")
+    @classmethod
+    def _validate_blob_retention_days(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.blob_retention_days",
+            least=MIN_BLOB_RETENTION_DAYS,
+            most=MAX_BLOB_RETENTION_DAYS,
+        )
+
+    @field_validator("allowed_topologies", mode="before")
+    @classmethod
+    def _validate_allowed_topologies(cls, value: Any) -> list[str]:
+        return validate_allowed_topologies(value)
+
+    @field_validator("steering_account_wait_seconds", mode="before")
+    @classmethod
+    def _validate_steering_account_wait_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_account_wait_seconds",
+            least=MIN_STEERING_ACCOUNT_WAIT_SECONDS,
+            most=MAX_STEERING_ACCOUNT_WAIT_SECONDS,
+        )
+
+    @field_validator("steering_hold_seconds", mode="before")
+    @classmethod
+    def _validate_steering_hold_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_hold_seconds",
+            least=MIN_STEERING_HOLD_SECONDS,
+            most=MAX_STEERING_HOLD_SECONDS,
+        )
+
+    @field_validator("steering_hold_margin_seconds", mode="before")
+    @classmethod
+    def _validate_steering_hold_margin_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_hold_margin_seconds",
+            least=MIN_STEERING_HOLD_MARGIN_SECONDS,
+            most=MAX_STEERING_HOLD_MARGIN_SECONDS,
+        )
+
+    @field_validator("unreachable_overdue_seconds", mode="before")
+    @classmethod
+    def _validate_unreachable_overdue_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.unreachable_overdue_seconds",
+            least=MIN_UNREACHABLE_OVERDUE_SECONDS,
+            most=MAX_UNREACHABLE_OVERDUE_SECONDS,
+        )
+
+    @field_validator("checkpoint_interval_seconds", mode="before")
+    @classmethod
+    def _validate_checkpoint_interval_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.checkpoint_interval_seconds",
+            least=MIN_CHECKPOINT_INTERVAL_SECONDS,
+            most=MAX_CHECKPOINT_INTERVAL_SECONDS,
+        )
+
+    @field_validator("cutoff_deadline_action", mode="before")
+    @classmethod
+    def _validate_cutoff_deadline_action(cls, value: Any) -> CutoffDeadlineAction:
+        return validate_cutoff_deadline_action(value)
+
     @field_validator(*TOOL_LIST_FIELDS)
     @classmethod
     def _known_tool_names(cls, value: Optional[list[str]], info: Any) -> Optional[list[str]]:
         return check_tool_names(info.field_name, value)
 
+    @field_validator("tool_presentation")
+    @classmethod
+    def _known_tool_presentation(cls, value: Optional[str]) -> Optional[str]:
+        return check_tool_presentation(value)
+
     @model_validator(mode="after")
     def _valid_wait_limits(self) -> "AgentRuntimeDefaultsSettings":
         self.timed_wait_limits()
+        if self.steering_account_wait_seconds >= self.steering_hold_seconds:
+            raise ValueError(
+                "agent.steering_account_wait_seconds "
+                f"({self.steering_account_wait_seconds}) must be less than "
+                f"agent.steering_hold_seconds ({self.steering_hold_seconds})."
+            )
         return self
 
     def timed_wait_limits(self) -> TimedWaitLimits:
@@ -280,6 +560,9 @@ class AgentRuntimeOverrideSettings(BaseModel):
         # Unknown keys are otherwise dropped without a word; these must not be.
         if isinstance(value, dict):
             refuse_per_type_wait_limits(value)
+            refuse_per_type_allowed_topologies(value)
+            refuse_per_type_team_steering_settings(value)
+            refuse_per_type_cutoff_waiting_settings(value)
         return value
 
     @field_validator("schedule_worker_rules")
@@ -316,6 +599,7 @@ class AgentRuntimeOverrideSettings(BaseModel):
     conversation_summary_generator_type: Optional[str] = None
     tool_allowlist: Optional[list[str]] = None
     tool_blocklist: Optional[list[str]] = None
+    tool_presentation: Optional[str] = None
     external_mcp_servers: Optional[list[Dict[str, Any]]] = None
     agent_definition_paths: Optional[list[str]] = None
     prompt_skill_description_exclusions: Optional[list[str]] = None
@@ -326,6 +610,11 @@ class AgentRuntimeOverrideSettings(BaseModel):
     @classmethod
     def _known_tool_names(cls, value: Optional[list[str]], info: Any) -> Optional[list[str]]:
         return check_tool_names(info.field_name, value)
+
+    @field_validator("tool_presentation")
+    @classmethod
+    def _known_tool_presentation(cls, value: Optional[str]) -> Optional[str]:
+        return check_tool_presentation(value)
 
     @field_validator("external_mcp_servers", mode="before")
     @classmethod

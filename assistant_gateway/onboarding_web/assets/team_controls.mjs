@@ -323,7 +323,7 @@ export function createTeamControls({
     state.lastSeenCells = new Map();
     if (!members.length) {
       nodes.push(emptyState(document,
-        "No live team presence is available yet. Agents appear after the gateway receives their status heartbeat."));
+        "No running agents yet. An agent appears here once it has started and joined the team."));
       return nodes;
     }
     const { wrap, body } = table(document, "team-table-wrap", "team-table team-members-table",
@@ -426,7 +426,11 @@ export function createTeamControls({
     hostedServers.forEach(server => {
       const row = element(document, "tr");
       tableCell(document, row, "Server", server.server_name);
-      tableCell(document, row, "Status", server.lifecycle);
+      // The state people chose, or what actually happened to a server set to run.
+      tableCell(document, row, "Status", server.start_failure
+        ? `Set to run, but it could not start: ${text(server.start_failure.reason)} `
+          + `(last tried ${formatTime(server.start_failure.failed_at)})`
+        : server.lifecycle);
       tableCell(document, row, "Agents", list(server.target_agent_types).join(", ") || "None");
       tableCell(document, row, "Tools", list(server.tools).join(", ") || "None");
       tableCell(document, row, "Internal listener", `${text(server.bind_host)}:${text(server.port)}`);

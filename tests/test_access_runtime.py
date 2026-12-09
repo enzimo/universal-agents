@@ -21,12 +21,16 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import REASON_PREFIX, apply_starter_profile
 from tests.task_work_support import bind_task
-from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook, decide_call
 from custom_messages.contracts.access_v2 import GrantStatus, TargetKind, TargetRefV1
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from tests.broker_access_support import context_signer, context_verify_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_token,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from strands.models.model import Model as _StrandsModel
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,16 +43,19 @@ pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-aut
 
 @pytest.fixture
 def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     yield resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
 
 
 def agent(storage, *, agent_type="WebResearchAgent", lead=False, role="worker", person="user-1", enabled=True, signed=True):
-    signed_context = (
-        context_signer().issue(team_id=TEAM, person_id=person, person_roles=("admin",)) if signed else None
-    )
+    if not signed:
+        signed_context = None
+    elif person is None:
+        signed_context = signed_scheduler_token(None, team_id=TEAM, root_task_id="task-1", schedule_id="sched-system")
+    else:
+        signed_context = signed_task_token(person, team_id=TEAM, roles=("admin",), root_task_id="task-1")
     meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed_context), conversation_id="c1")
     task_manager = SimpleNamespace(
         storage_settings=storage,
@@ -84,7 +91,7 @@ def admin_service(storage) -> AccessService:
 def test_own_runtime_tools_need_no_grant_and_other_tools_do(storage) -> None:
     worker = agent(storage)
 
-    assert decide_call(worker, "send_message", {}).allowed
+    assert decide_call(worker, "notify_user", {}).allowed
     # Internet access is standard for every role (decision D14).
     assert decide_call(worker, "exa_search", {}).allowed
     refused = decide_call(worker, "publish_single_page_site", {})
@@ -141,12 +148,12 @@ def test_broker_calls_off_mode_unsigned_tasks_and_system_work(storage) -> None:
     assert decide_call(worker, "secure_cli", {"provider": "google"}) is None, "the broker decides"
     assert decide_call(agent(storage, enabled=False), "shell", {"command": "rm -rf /"}) is None, "authorization off"
 
-    unsigned = decide_call(agent(storage, signed=False), "send_message", {})
+    unsigned = decide_call(agent(storage, signed=False), "notify_user", {})
     assert not unsigned.allowed and "verifiably" in unsigned.reason
 
     memory = agent(storage, agent_type="MemReviewAgent", role="system", person=None)
     assert decide_call(memory, "list_pending_memory_review_jobs", {}).allowed
-    assert not decide_call(agent(storage, person=None), "send_message", {}).allowed, "only system agents work for nobody"
+    assert not decide_call(agent(storage, person=None), "notify_user", {}).allowed, "only system agents work for nobody"
 
 
 def test_the_hook_cancels_a_refused_call_with_the_next_step(storage) -> None:
@@ -155,7 +162,7 @@ def test_the_hook_cancels_a_refused_call_with_the_next_step(storage) -> None:
     refused = SimpleNamespace(
         tool_use={"name": "publish_single_page_site", "input": {"title": "x"}}, cancel_tool=False, selected_tool=registered
     )
-    allowed = SimpleNamespace(tool_use={"name": "send_message", "input": {}}, cancel_tool=False, selected_tool=registered)
+    allowed = SimpleNamespace(tool_use={"name": "notify_user", "input": {}}, cancel_tool=False, selected_tool=registered)
 
     asyncio.run(hook.before_tool_call(refused))
     asyncio.run(hook.before_tool_call(allowed))

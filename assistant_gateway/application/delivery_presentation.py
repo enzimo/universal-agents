@@ -10,7 +10,7 @@ from assistant_gateway.domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
 )
 from custom_messages.contracts.notification_v1 import (
-    MODEL_PROVIDER_FAILOVER_NOTIFICATION_REASON,
+    SYSTEM_NOTIFICATION_REASONS,
 )
 from custom_messages.contracts.control_v1 import (
     AGENT_STATUS_RUNTIME_ONLY_FIELDS,
@@ -18,6 +18,8 @@ from custom_messages.contracts.control_v1 import (
     SystemStatusMessage,
 )
 from custom_messages.contracts.credentials_v1 import (
+    CREDENTIAL_DECLINED,
+    CREDENTIAL_DELETION_FLOWS,
     TOOL_SETUP_COMPLETED,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
@@ -26,13 +28,11 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.presentation.task_query import render_task_query_text
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 
 
@@ -63,6 +63,8 @@ def _render_credential_result_fallback(
         return f"Your credentials{service_suffix} were stored successfully."
     if content.status == "credential_deleted":
         return f"Your saved credentials{service_suffix} were deleted successfully."
+    if content.status == CREDENTIAL_DECLINED:
+        return f"You declined the secure form{service_suffix}, so nothing was stored or deleted."
     if content.status == "signup_completed":
         service = " ".join(str(content.service_name or "").split()).strip(" .")
         account = f"Your {service} account" if service else "Your account"
@@ -78,7 +80,7 @@ def _render_credential_result_fallback(
         return (
             f"I couldn't create the requested account{service_suffix}. Please try again."
         )
-    if flow in {"credential_deletion", "credential_delete", "delete_credential"}:
+    if flow in CREDENTIAL_DELETION_FLOWS:
         return (
             f"I couldn't delete your saved credentials{service_suffix}. "
             "Nothing was changed."
@@ -127,7 +129,6 @@ class GatewayDeliveryPresentation:
             (
                 Task,
                 TaskQuery,
-                TaskSteering,
                 UserNotification,
                 AgentStatus,
                 SystemStatusMessage,
@@ -144,10 +145,8 @@ class GatewayDeliveryPresentation:
             return "task"
         if isinstance(content, TaskQuery):
             return "task_query"
-        if isinstance(content, TaskSteering):
-            return "task_steering"
         if isinstance(content, UserNotification):
-            if content.reason == MODEL_PROVIDER_FAILOVER_NOTIFICATION_REASON:
+            if content.reason in SYSTEM_NOTIFICATION_REASONS:
                 return SYSTEM_NOTIFICATION_MESSAGE_TYPE
             return "user_notification"
         status_message_type = _status_message_type(content)
@@ -203,8 +202,6 @@ class GatewayDeliveryPresentation:
         if isinstance(content, AgentStatus):
             shown = content.model_dump(mode="json", exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS))
             return json.dumps(shown, indent=2)
-        if isinstance(content, TaskSteering):
-            return GatewayDeliveryPresentation._render_task_steering(content)
         if isinstance(content, UserNotification):
             return content.text
         if isinstance(content, SystemStatusMessage):
@@ -212,18 +209,6 @@ class GatewayDeliveryPresentation:
         raise ValueError(
             f"Unsupported gateway delivery content type: {type(content).__name__}."
         )
-
-    @staticmethod
-    def _render_task_steering(content: TaskSteering) -> str:
-        reason = (content.status_reason or "").strip()
-        if content.steering_type == TaskSteeringType.STATUS:
-            return GatewayDeliveryPresentation._render_steering_status(
-                content,
-                reason=reason,
-            )
-        if content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-            return "Mid-turn guidance received."
-        return reason or "Task steering update received."
 
     @staticmethod
     def _task_attention(content: Task) -> bool:
@@ -292,17 +277,3 @@ class GatewayDeliveryPresentation:
         if content.answer is not None:
             return str(content.answer)
         return None
-
-    @staticmethod
-    def _render_steering_status(content: TaskSteering, *, reason: str) -> str:
-        if content.status == TaskSteeringStatus.ACCEPTED:
-            return "👍"
-        if content.status == TaskSteeringStatus.STALE:
-            return (
-                reason
-                or "Mid-turn guidance arrived after the target task was no longer active."
-            )
-        if content.status == TaskSteeringStatus.REJECTED:
-            return reason or "Mid-turn guidance was not applied."
-        status = getattr(content.status, "value", content.status)
-        return reason or f"Mid-turn guidance status: {status}."

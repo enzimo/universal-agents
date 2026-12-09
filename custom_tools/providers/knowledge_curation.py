@@ -195,7 +195,7 @@ def knowledge_activity_report(hours: int = 24) -> str | dict[str, Any]:
 @tool
 def knowledge_problems(stale_days: int = 180) -> str | dict[str, Any]:
     """
-    Check team pages for broken links, stale pages, open notes and exact duplicates.
+    Check team pages for broken links, stale pages, open notes, exact duplicates, and high-revision pages (20+ revisions).
 
     Args:
         stale_days: Pages not updated for this many days are listed as stale.
@@ -209,6 +209,7 @@ def knowledge_problems(stale_days: int = 180) -> str | dict[str, Any]:
             "stale_pages": [{"page": page, "updated_at": at} for page, at in problems.stale_pages],
             "pages_with_open_notes": [{"page": page, "open_notes": count} for page, count in problems.pages_with_open_notes],
             "duplicate_pages": [{"page": page, "duplicate": duplicate} for page, duplicate in problems.duplicate_pages],
+            "high_revision_pages": [{"page": page, "revisions": revisions} for page, revisions in problems.high_revision_pages],
         }
 
     return _run(action)

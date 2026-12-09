@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tests.memory_support import SYSTEM_MEMORY_WRITER
 import json
 
 import pytest
@@ -11,15 +12,15 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.schedule_store import ScheduleStore
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
-from transfer_codec.errors import TransferError
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.review import ReviewFiles, prepare_review, text_digest
 from team_transfer.review_web import build_review_app
 from team_transfer.schedules import SchedulesSection
 from team_transfer.service import (
+    TransferError,
     export_source,
     export_team,
     import_team,
@@ -64,6 +65,12 @@ def backup(tmp_path):
         manager_agent_id=None,
     )
     for key in ("sched_first", "sched_second"):
+        people.upsert_scheduled_target(
+            scheduled_job_id=key,
+            session_key="sess_ana",
+            conversation_id=f"conv_{key}",
+            owner_canonical_user_id="usr_ana",
+        )
         if key == "sched_first":
             store.add(
                 _schedule(key, "usr_ana", repeat_count=5), remaining_count_override=2
@@ -71,8 +78,8 @@ def backup(tmp_path):
         else:
             store.add(_schedule(key, "usr_ana"))
     memory = create_pinned_memory_repository(config.manager_storage_settings)
-    memory.create_coremem(team_id="team_a", fact_text="First fact", capacity=10)
-    memory.create_coremem(team_id="team_a", fact_text="Second fact", capacity=10)
+    memory.create_coremem(writer=SYSTEM_MEMORY_WRITER, team_id="team_a", fact_text="First fact", capacity=10)
+    memory.create_coremem(writer=SYSTEM_MEMORY_WRITER, team_id="team_a", fact_text="Second fact", capacity=10)
     out = tmp_path / "team.uatransfer"
     export_team(
         export_source(path),
@@ -136,7 +143,7 @@ def test_two_edited_batches_preserve_ids_and_do_not_repeat_memories(backup):
         files,
         lambda r: (
             r.section in {"settings", "people"}
-            or r.key in {schedule.key, first_memory.key, "session/sess_ana"}
+            or r.key in {schedule.key, "scheduled_target/sched_first", first_memory.key, "session/sess_ana"}
         ),
         confirm=True,
     )
@@ -154,7 +161,7 @@ def test_two_edited_batches_preserve_ids_and_do_not_repeat_memories(backup):
 
     choose(
         files,
-        lambda r: r.section != "schedules" or r.key == "schedule/sched_second",
+        lambda r: r.section != "schedules" or r.key in {"schedule/sched_second", "scheduled_target/sched_second"},
         confirm=True,
     )
     write_batch(files)
@@ -225,7 +232,7 @@ async def test_browser_requires_private_token_and_validated_exact_review(backup)
                     "section": r.section,
                     "key": r.key,
                     "selected": r.section in {"settings", "people"}
-                    or r.key in {"schedule/sched_first", "session/sess_ana"},
+                    or r.key in {"schedule/sched_first", "scheduled_target/sched_first", "session/sess_ana"},
                     "confirmed": r.key == "schedule/sched_first",
                     "text": files.text(r),
                 },
@@ -267,3 +274,49 @@ def test_review_paths_and_source_are_bound_to_the_backup(backup):
     (directory / "review.json").write_text(json.dumps(raw))
     with pytest.raises(TransferError, match="file path does not match"):
         ReviewFiles.open(reader, directory)
+
+
+@pytest.mark.asyncio
+async def test_a_closed_review_session_refuses_every_later_step_with_its_reason(backup, caplog):
+    """Each of the four steps checks the closed mark, not only the save.
+
+    Onboarding's Import closes a replaced opening's session (``ReviewSession.close``) so
+    nothing it accepted earlier writes into, validates or imports the newer review. Through
+    the page only a late save can still reach a closed session today, but the rule is the
+    shared class's, so each step is checked here on its own.
+    """
+    import logging
+    import re
+
+    from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
+    from team_transfer.sections import DestinationChoices
+
+    reader, target, directory = backup
+    files = prepare_review(reader, target, directory)
+    session = ReviewSession(files)
+    record = next(row for row in files.review.records if row.key == "schedule/sched_first")
+    saved_review = (directory / "review.json").read_bytes()
+    saved_text = files.text(record)
+    reason = "This review was closed because the export was opened again."
+    await session.close(reason)
+
+    steps = {
+        "update": lambda: session.update(ReviewUpdateV1(
+            section=record.section, key=record.key, selected=not record.selected,
+            text=saved_text + "\n")),
+        "set_destination": lambda: session.set_destination(
+            DestinationChoices(secrets_source="environment")),
+        "validate": session.validate,
+        "apply": lambda: session.apply(ReviewApplyV1(digest="any")),
+    }
+    caplog.set_level(logging.WARNING, logger="team_transfer.review_session")
+    for step, call in steps.items():
+        caplog.clear()
+        with pytest.raises(TransferError, match=re.escape(reason)):
+            await call()
+        assert f"event=team_transfer_review_step_after_close step={step} " in caplog.text
+
+    assert (directory / "review.json").read_bytes() == saved_review
+    assert files.text(record) == saved_text
+    assert session.destination is None
+    assert not (target / "instance_config.yaml").exists()

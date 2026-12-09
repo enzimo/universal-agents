@@ -120,6 +120,8 @@ onboarding's server, titled **Choose what to import**, with these differences:
 - Credentials waiting for the first start show as attention lines, not
   failures. Missing environment secrets are listed by name, purpose and how to
   create them, and the page does not wait for a start.
+- The line under the title names the team, and reads "Team X, imported as Y"
+  when the import gives the team a new id (both review pages).
 - No review folder is shown: it is private to the new instance and deleted
   after the import. The token, as on the loopback page, is never stored; after
   a reload the person opens the export again and keeps their selections.
@@ -267,12 +269,61 @@ onboarding's server, titled **Choose what to import**, with these differences:
   exception is the coder-critic work report (see Generated Sites).
 - Standalone credential and broker auth pages must match the same frosted
   visual language and embedded static mesh, even when the main website service
-  is not running.
+  is not running. Since 2026-11-19 they use the compact card look of their Web
+  Chat cards: one card on the mesh, a small eyebrow, a 1.5rem heading, compact
+  fields, 8 px buttons, and, on every open form, the same footer as the card
+  view: "Goes straight to the secure broker, not to the chat or agents." on the
+  left and **Decline** as a quiet text button on the right. The card view of a
+  page (`?view=card`) drops the header, mesh and countdown and keeps that
+  footer; the long-lived `/auth model` and `/upgrade` pages keep their own
+  **Close** instead of Decline.
+- The broker's credential collection form includes a temporary-credential
+  expiry control above **Store Credential**, matching the frosted broker style
+  and the three-column **Keep for later tasks** + **How long** grid (checkbox,
+  wrapping label, inline select, with muted helper text aligned under the
+  label) on both the standalone page and Web Chat's inline card view
+  (`?view=card`):
+  - **Delete automatically** checkbox (unticked by default). When ticked, a
+    **When** select appears with seven choices: **In 15 minutes**, **In 1
+    hour**, **In 1 day**, **In 7 days**, **In 1 month** (30 days), **In 3
+    months** (90 days), and **Choose a date and time**.
+  - Choosing **Choose a date and time** reveals a local date-and-time input
+    (`datetime-local`) and sends the browser's IANA time zone and the selected
+    date-time's UTC offset so the broker converts it accurately across daylight
+    saving changes. Preset durations are computed by the broker at submission.
+  - When the collection request proposed `expires_at`, the box starts ticked
+    with **Choose a date and time** pre-filled in the browser's local time; the
+    person can change or untick it, and the submitted form controls are
+    authoritative.
+  - When the credential key already exists in the owner's catalog, the expiry
+    area states that setting a deletion time deletes the whole credential,
+    including earlier versions, at that time. When that existing entry already
+    has an active deletion time, the expiry area also names it (in the
+    browser's local time) and notes that saving with **Delete automatically**
+    unticked keeps the credential until it is deleted by hand.
+  - When the write source is not Sealbox, the checkbox and time controls are
+    omitted and replaced by one muted line explaining that automatic deletion
+    is only available for Sealbox credentials (hand-made submissions with an
+    expiry are still refused at the handler).
+  - The form posts to `#credential-form`; pre-claim validation errors (past
+    times, times less than 5 minutes away, invalid local times, and unsupported
+    non-Sealbox write sources) keep the form open and re-render it with a red
+    `.status-error` (`role="alert"`) at the top of the form (per **Errors and
+    Results**), preserving non-secret inputs and the expiry selection while
+    clearing secret fields. Once the form is claimed for storage, a storage
+    failure ends the page with a red `.status-error` and no form, telling the
+    person to ask the agent for a new form. If the new credential is stored
+    over an existing key whose replaced Sealbox records fail to delete, the
+    result page shows a red `.status-error` naming those record keys and notes
+    that automatic cleanup is queued on the maintenance janitor (omitting the
+    auto-collapse card outcome so inline cards stay readable).
 - The broker's account link form states whose account it is, a **Used by**
   line naming the agents that may use the tool, where the credential goes and
   how it is sent. It then offers two parts, each a small form with its own
   confirmation checkbox: **Use a stored credential** (only when one has every
-  field the tool needs) and **Add a new credential** (one masked field with
+  field the tool needs; expired temporary credentials are hidden, and active
+  temporary credentials are labeled with their deletion time in UTC as
+  `(deletes YYYY-MM-DD HH:MM UTC)`) and **Add a new credential** (one masked field with
   the standard inline reveal button per required field, and **Save and link
   account**). When nothing is stored, only the second part is shown.
 - Broker authentication failures lead with an explanation and recovery step,
@@ -304,8 +355,10 @@ onboarding's server, titled **Choose what to import**, with these differences:
   the page shows only that waiting line, without **Close** (the page must
   hear how the export ended), and updates itself. The result then replaces
   it: the file's path and size in a neutral `.status` line, a `.note` when
-  copying the file may need `sudo`, the parts it holds and the numbered next
-  steps; or a red `.status-error` saying why nothing was exported and to run
+  copying the file may need `sudo`, the parts it holds, the export's notices
+  (an external NATS server's `NATS:` lines) as a list under a **Before you
+  start the new instance** heading, and the numbered next steps; or a red
+  `.status-error` saying why nothing was exported and to run
   `/upgrade` again. A page the broker rebuilt after a restart keeps the intro
   panel (with its **Close**) and, in place of the form, a red `.status-error`
   saying the broker restarted and to run `/upgrade` again, then **Close** at
@@ -444,7 +497,8 @@ Ex HUDs, "subtle and indicative of motion or being alive", never jarring
   Hovering one names the agent's class (e.g. WebResearchAgent), not its id;
   the canvas describes which agent classes are working for
   screen readers. It shows the whole team's work, as the Team tab does
-  (owner's decision). Agents broadcast their state when work starts and ends.
+  (owner's decision). Each agent's record in the team's agent records changes
+  when its work starts and ends.
   The mesh, Settings → Team and the Tasks view show one copy of the team's
   status, which arrives with each live update (about every two seconds,
   `team_activity.mjs`); none of them reads it on a timer of its own (owner's
@@ -828,7 +882,11 @@ that leads to it (owner's request 2026-10-12).
   one shows as current, not queued.
   When a task waits, show its reason as **Waiting on:** followed by the reason
   text. Do not add a request ID or claim that a request waits in the Inbox
-  merely because the task is waiting.
+  merely because the task is waiting. When a request holds a live coordination
+  claim (`shared_work`), show its active claim summary on the task row; when a
+  second request pauses behind another request's claim, show **Waiting for
+  another request** with the claimed resource label (and release/expiry updates
+  on refresh).
   Limit description previews to 280 characters and waiting/activity previews to
   240 characters, with at most three visible lines per long preview. Offer a
   keyboard-accessible disclosure for the full received text. Keep expanded text
@@ -849,6 +907,11 @@ that leads to it (owner's request 2026-10-12).
   destructive request automatically. Preserve the outcome message when a purge
   shrinks the list to an earlier page; a refresh failure must label the old list
   as potentially outdated.
+- In the chat's runtime controls → **Schedules** view, each schedule card shows
+  whether it is a reminder that sends set text (**Fixed reminder (0 turns)**) or
+  an **Agent task**, with an action to **Switch to fixed reminder** or **Switch
+  to agent task**. Administrators also see team-wide schedule kind defaults
+  listed as `kind → agent type` with a remove control for each default.
 - Team shows running members and a separate **Defined agent classes** table with
   names and descriptions, including classes with no running instance. Catalog
   text is rendered as text. Task paging, refresh errors and mutation
@@ -940,7 +1003,10 @@ that leads to it (owner's request 2026-10-12).
   (**Full** or **Basic**).
 - Memories uses compact secondary tabs for **Personal** and **Team**. Render
   active facts as a readable list with tags, a local-time update label, optional
-  expiration, and actions aligned to the right. Personal facts expose **Edit**
+  expiration, and actions aligned to the right. When a fact has a current
+  background summary, show it as a read-only muted secondary line beneath the
+  full fact text labeled `Short version agents see: <summary>` (omitted when
+  absent, and not editable in the inline editor). Personal facts expose **Edit**
   and **Delete** to their owner. Team facts remain readable to active team
   members, but only administrators receive mutation actions from the gateway;
   the browser must not infer administrator access from client state.
@@ -1100,27 +1166,38 @@ that leads to it (owner's request 2026-10-12).
   use the amber warning treatment and always include their text.
 - The decision area has the optional note, **Approve all** (primary), and
   **Deny** (danger).
-- After approval, the collapsed card shows a compact un-underlined
-  **Choose the credential** link button for each account link in the proposal.
-  It opens the broker's account link form in a new tab; the credential is
-  chosen only there. The gateway tracks active opened forms per `request_id`
-  scoped strictly to the approving person (`approver_person_id`): reloading
-  mid-flow keeps only still-pending non-expired `follow_up_links` for that
-  approver (never for other viewers). As soon as each broker form finishes (via
-  `GatewayToolSetups.after_proposal_links`), the gateway removes that link and
-  returns a plain-language `follow_up_outcomes` line in its place. If a form's
-  `expires_at_utc` passes before the broker watch reports an ending, the link
-  button is hidden immediately, the card shows **"Checking whether the
-  credential form finished…"** in the status list (`role="status"`), and the
-  gateway reports `follow_up_settling: true` with `follow_up_settling_until_utc`
+- After approval, each account link form the proposal opened is a broker card
+  in the conversation (see "Broker pages appear inside the chat"): right under
+  the review card when it was approved there, with the line "Choose the
+  credentials in the secure pages below."; after the open conversation's
+  latest message when it was approved in the Inbox panel, whose decided card
+  says "The secure pages to choose the credentials are in the conversation."
+  with a secondary **Show in the conversation** button that closes Settings
+  and brings the first card into view. The credential is chosen only on the
+  broker's page. A form the chat cannot show as a card keeps a compact
+  un-underlined **Choose the credential** link button that opens the form in a
+  new tab. The gateway tracks active opened forms per `request_id` scoped
+  strictly to the approving person (`approver_person_id`), keeping `frame_url`
+  and `expires_at_utc` across reloads so only still-pending non-expired
+  `follow_up_links` appear for that approver (never for other viewers). As soon
+  as each broker form finishes (via `GatewayToolSetups.after_proposal_links`),
+  the gateway removes that link and returns a plain-language
+  `follow_up_outcomes` line in its place. If a form's `expires_at_utc` passes
+  before the broker watch reports an ending, the link or inline-card prompt is
+  hidden immediately, the card shows **"Checking whether the credential form
+  finished…"** in the status list (`role="status"`), and the gateway reports
+  `follow_up_settling: true` with `follow_up_settling_until_utc`
   (`expires_at_utc` plus the 60 s broker watch grace and a 15 s backup buffer)
   so a submission started just before expiry can still settle to its real
   outcome. Both Web Chat and Settings Inbox refresh decided cards that have
   pending or settling follow-up forms on focus/visibility change, incoming agent
   messages, and a bounded short poll—stopping immediately once every form
   reports its ending or the settling deadline passes (or on sign-out, or when
-  Settings Inbox is hidden)—replacing the button or settling text with the final
-  plain-language `follow_up_outcomes` line (`role="status"`).
+  Settings Inbox is hidden)—clearing both fallback link buttons and inline-card
+  prompts and showing the final plain-language `follow_up_outcomes` lines
+  (`role="status"`). The standalone workflow page's decided card shows no
+  follow-up today: the approver reaches the forms through the Inbox notice (a
+  proposed follow-up).
 
 ### Delivery Request Cards
 
@@ -1140,6 +1217,24 @@ that leads to it (owner's request 2026-10-12).
 - Chat announcements and the Web Chat card lead with the change's one-line
   summary instead of the title (see Access Requests in Chat Channels); the
   Inbox card keeps the title and the full list.
+
+### Change Review Cards
+
+- When two concurrent requests try to change the same fields on a personal
+  knowledge page, memory fact, schedule, Objective, heartbeat item, or
+  workspace file, the waiting agent opens a **Change review** card in
+  Settings → **Inbox** (and announces it once in the chat thread) via
+  `ask_about_change`.
+- The card uses the shared compact Inbox card layout and shows the record
+  name, **Current values** (what changed outside this request), **Planned
+  change** (what this request wants to save), and the agent's short question.
+- Decision buttons are bound to server choice keys: **Keep current**, **Use
+  this change** (applied once against the recorded digest and refused with a
+  plain-language conflict notice if the record or values changed again while
+  the review was open), and **Stop request**.
+- Open change review cards expire automatically after **2 days** and withdraw
+  automatically if the person sends a new message in that thread or stops the
+  waiting task.
 
 ### Host Join and Team Link Cards (Planned: Phases 5 and 6)
 
@@ -1209,8 +1304,11 @@ that leads to it (owner's request 2026-10-12).
   stays open, the card collapses to one line with the outcome, such as
   **Approved for this task**, **Approved reading only**, or **Denied**, and the
   list refreshes. Decided lines stay until the next Inbox open or Refresh. A
-  request whose task ended first reads **Withdrawn**. On failure, keep the card
-  and the note, and show the error on the card's message line.
+  request whose task ended first reads **Withdrawn**. An approval that trusted
+  code refused when applying it (for example, the folder named is a file)
+  reads **Approved, not applied** in the denied style, followed by the
+  gateway's reason; chat buttons close with the same reason. On failure, keep
+  the card and the note, and show the error on the card's message line.
 - The gateway decides which choices a card offers and binds each button to its
   outcome with a stable choice key, not its label. The browser sends back only
   the chosen key, each grant's Keep setting, and the note. Agent text never
@@ -1278,6 +1376,15 @@ that leads to it (owner's request 2026-10-12).
   the starter profile choices as radio buttons, each with its description, the
   one in use marked **In use**, and **Save**, which applies the choice to the
   signed-in person's own work only and reloads the view.
+- Below it, in the same kind of box, **Cleaning up your chat history**: a line
+  saying what it does (TeamLead deletes the person's old chats and finished
+  tasks when asked, without a review each time; a notice follows; remembered
+  facts are kept and managed under Memories) and the standard slider switch
+  labeled **Let TeamLead clean up my history without asking**. Flipping it
+  saves at once (no Save button) and reloads the view; while saving the switch
+  is disabled, and a refusal puts it back to the stored state with the reason
+  under it. It is shown only while the tool catalog has the tool
+  (owner's decision 2026-10-27).
 - **By Agent Type** shows one card per agent type, with its role as a badge,
   and one card per scheduled job that holds access, titled **Scheduled job
   <name>** (its id when it has no name), after the agent types. Access follows
@@ -1431,6 +1538,32 @@ knowledge pages. It applies the existing rules; it adds none.
   <agent>)**. Archive proposals describe a status change that keeps the current
   page's content. They offer **Publish** and **Withdraw**, with a notice when the
   page changed since the proposal, and no **Edit, then publish** action.
+  The meta line names the proposed page (`team/<name>`). Publishing a new page
+  keeps that name; **Edit, then publish** on a new page adds a **Page name**
+  field, filled with it, for when the name was taken meanwhile.
+- **My proposals** opens with **Publishing without asking**, in the Access
+  page's profile box: a line saying what it does (pages agents write for the
+  person go straight onto team pages; changes with private details still
+  wait; TeamArchitect passes it on to its helpers) and the standard slider
+  switch labeled **Let agents publish team pages without asking**, like the
+  Access page's history clean-up switch: flipping it saves at once, the
+  switch is disabled while saving, the gateway's sentence appears under it,
+  and a refusal puts it back with the reason. It shows even with nothing
+  waiting. Without access control, or for someone who is not a member, the
+  box holds only the gateway's explanation and no switch.
+- **My proposals** deciding several at once follows the Inbox **Notices**
+  toolbar: above the rows, **Select all on this page** (a checkbox) on its own
+  line, then **Publish selected (<n>)** (primary), **Withdraw selected (<n>)**
+  (danger) and **Publish all (<total>)** (ghost; it covers every page). Each row
+  starts with a checkbox left of its title. Ticks survive list pages and clear
+  after a decision, a tab change or sign-out. All three use the two-step
+  confirmation, whose second label counts what it acts on and how many carry
+  flagged details (**Confirm: publish 5, 2 with flagged details**). While they
+  run, the boxes and buttons are disabled and a status line under the toolbar
+  reads **Publishing 3 of 5…**. The viewer then reports **Published 4 of 5
+  proposals** and lists each proposal still waiting with its reason in plain
+  words (the page changed after it was proposed, its name was taken), and the
+  list and count re-read.
 
 ## Workspace Files
 
@@ -1514,7 +1647,8 @@ The live implementation uses the shared `workflow_graph.mjs` renderer in chat
 and on `/workflows/<id>`. It presents a validated dependency graph, reasons,
 agent-reported progress, information dialogs, and diagnostic downloads. Each
 step lists its linked access and change requests with their current status in
-words (waiting, approved, approved and applied, denied, withdrawn); a waiting
+words (waiting, approved, approved and applied, approved but applying it
+failed, denied, withdrawn); a waiting
 request links to its Inbox review. A denied step reads **Denied: it will not be
 asked for again**. Requests that matched no single step are listed separately.
 Setup pages a step waits for (sign-ins, account links, the team's sign-in app)
@@ -1725,6 +1859,14 @@ its history. Steps with linked requests cannot use this correction.
   instance shows the reason as an alert and disables **Open export**; a wrong
   passphrase shows "The export was not opened." with the reason as an alert and
   clears the field.
+- When the export's team id does not fit this version (owner's decision 103),
+  opening it shows, in the same card, why in plain words, a **New team id**
+  field starting from the suggested id, **Choose another export** and
+  **Continue**. When the export was opened before and given an id, the field
+  starts from that id and a note says that keeping it keeps the selections and
+  another id starts the review again. A refused id shows under the field as a
+  red `field-error` alert beginning "This id was not used." and keeps what was
+  typed; other failures use the card's alert line.
 - Below the path choices, Let's Begin shows one toggle card, **Secrets come
   from the environment (Docker secrets). Don't write team.env.**, off by
   default, using the standard `choice-card` toggle with its help text always
@@ -1919,16 +2061,140 @@ its history. Steps with linked requests cannot use this correction.
   from an earlier sign-in or invalidated history revision. Cursor resets
   invalidate cached history and reload only the active thread; metadata-only
   refreshes must not advance the event cursor or rewind older-page navigation.
-- Thread history includes a New Chat button plus per-thread rename and archive
-  icon buttons. Archive hides a thread from the active list without implying
-  permanent transcript deletion. Keep the history label and its scrollable
-  thread list together as the sidebar's flexible region so rows stay
-  top-anchored immediately below the label rather than drifting toward the
-  account controls.
+- Web Chat fills the browser window's height, with about 6 px around and
+  between its panes (owner's request, 2026-11-19: more threads in view; it
+  was capped at 1100 px with 12-16 px gaps). The sidebar keeps 10 px padding
+  and 8 px between its parts, and the activity mesh stays above the account
+  area. Below 900 px the sidebar is `min(460px, 60vh)` tall so its list keeps
+  a few rows; a max-height alone left the list 0 px tall there.
+- The thread list sits below New Chat as the sidebar's flexible, scrolling
+  region, in sections (`chat_thread_list.mjs`): **Needs you** (a highlighted
+  box in attention gold, Ember in dark mode, for threads waiting on the
+  person), **Pinned**, **Recent**, then **Snoozed** and **Dismissed**. In the
+  light theme the status line and the list sit on a pale backing (about 82%
+  cover; owner's choice, 2026-11-20), while the rest of the sidebar stays
+  glassy, because the glass shows a mid-dark band of the mesh where the list's
+  text measured 1.0 to 2.5:1 (review F8). On it the Needs you box has a
+  nearly opaque pale fill and dark amber text (#8a4508), and the status
+  line's failure a pale fill. Measured in Chromium against what is drawn
+  behind the text (worst pixel, motion off), light: waiting reason 6.1,
+  Needs you header 5.9, status line 5.3, section headers 6.5, ages 6.8,
+  snippets 6.9, titles 7.0; dark mode, which has no backing, 6.3 or more.
+  The browser probe holds all of them to 4.5:1. Each
+  header is a button with the section's count and a chevron; it opens and
+  closes its rows in place and keeps focus. Snoozed and Dismissed start
+  collapsed; the person's choices are kept in this browser. Needs you,
+  Pinned, Snoozed and Dismissed show only when they hold a thread.
+- Each thread row has two lines: the title, a **Woke** pill when a snooze
+  ended and the person has not opened the thread yet, and the time since
+  anything was last posted in it, cards included (now, 5m, 3h, 2d, 3w, 1y;
+  the list is ordered by the same time, so it is not the snippet's time);
+  then the agent trail (below) and, after it, what the thread waits on
+  (gold/Ember, with the full sentence as its title), else who works on the
+  thread's request now, else the latest message as "You: ..." or
+  "<assistant name>: ...". The waiting reasons are short enough to fit
+  beside six triangles at the usual sidebar width: at 1280 by 880 the words
+  have 178 px there, and the longest reason, "Waiting for your answer",
+  measures 170 px in the probe's fonts, about 5% to spare for a slightly
+  wider system font ("Finish the setup page" replaced "Needs you to finish
+  setup", 180 px, review C21/C23). The snippet is plain text: no Markdown
+  markers, inline code as written, never a system card or a slash command.
+  Ages move on once a minute in place.
+- **Agent trail** (`agent_trail.mjs`; owner's request 2026-11-19, rule
+  2026-11-20): one small triangle per turn, oldest first, alternating up and
+  down and overlapping, before the second line's words. The person's turns
+  are grey (`#96a5af`), the team lead's gold (`#f6c84c`) and every other
+  agent type in the activity mesh's colour for it (`agentColor`). A turn is a
+  request that started work, then each agent type that worked on it, in the
+  order the gateway first learned of it (the team lead first). At most six
+  triangles, counting the ones working now; when the thread has older turns
+  the leftmost is drawn hollow with a dotted outline.
+  - The triangles of the agents working on the thread's current request
+    pulse their glow (1.4 s); the triangle's own colour never fades, so its
+    contrast holds through the pulse. Without motion (the system's reduced
+    motion or Interface Animation off) the glow stays steady, which is also
+    the working mark. A busy row (this page's reply wait or the server's
+    busy mark), or one the server says someone works on, always pulses
+    something: the current request's team-lead triangle, else a team-lead
+    triangle added at the end. Right after this page sends a new request
+    the row shows its turn and a pulsing team-lead triangle until the
+    server's trail catches up; guidance and slash commands add no turn.
+  - While someone works, the second line names them in words after the
+    trail, in the team lead's gold (`#6b5000` in the light theme, `#f6c84c`
+    in dark): "Web Research Agent working", "Team lead and Web Research
+    Agent working", cut with an ellipsis and the full "Working: ..." as the
+    line's title (owner-approved mockup, lead ruling on review C22). A
+    waiting reason wins over it. Measured worst pixel: 5.7:1 light, 4.5:1
+    or more dark.
+  - Colours keep at least 3:1 against every row background in both themes.
+    Each colour's lightness is moved within its own hue: resting triangles to
+    about 3.2:1 (a quieter look, like the mockup's half-strength triangles),
+    working ones to 4.5:1 or more. Dark colours are fitted to the brightest
+    dark row background (relative luminance 0.05; the raised row measures
+    0.03), light ones to the darkest light one (0.6; the pale backing over
+    the mesh measures 0.74 behind the trail). Measured in Chromium at the
+    worst pixel, normal, hovered, active and Needs you rows: 3.9:1 light,
+    4.0:1 dark (`tests/web_chat_agent_trail_probe.cjs`, which fails when a
+    background leaves the fitted range).
+  - The hover card's footer shows the same trail and the agent types that
+    worked in the thread, then the turn count ("Team lead, Web Research
+    Agent, Memory Review Agent · 12 turns").
+- A row's name for screen readers is its title, who works ("Working: team
+  lead, Web Research Agent") and the unread-reply dot in words ("New
+  reply", "Reply needs attention"; both when someone works and a reply is
+  unread, "Working: Web Research Agent. Reply needs attention", because
+  sighted people see the dot beside the pulsing triangles; the dot and the triangles themselves are
+  hidden from them, and so are the visible working words, which would say it
+  twice), Woke, the age in words ("active 5 minutes ago") and the second
+  line. Each row's button carries `aria-keyshortcuts="Shift+F10
+  ContextMenu"` and a hidden description saying the row has a menu, because
+  the menu is the only way to rename or delete; no `aria-haspopup`, since
+  Enter opens the chat.
+- Keyboard focus never falls to the page when the list is drawn again: it
+  stays on the same row or header; when a row moved into a collapsed section
+  or went away (Dismiss, Snooze, Delete) it goes to the row that took its
+  place, else the one before it, else its section's header, else New Chat;
+  a focused header whose section is no longer drawn hands focus to New Chat.
+  After a rename is saved or cancelled it is on the renamed row. The full
+  title tooltip shows only for keyboard focus (`:focus-visible`), so a mouse
+  Dismiss does not leave one over the next row.
+- Rename and Delete live in the row's menu, not on the row. The menu opens
+  with a right-click, a long press on touch screens, or the context-menu key
+  or Shift+F10 on a focused row (`chat_thread_menu.mjs`): Pin to top or
+  Unpin, Snooze (For 1 hour, Until this evening before 5 PM, Until tomorrow,
+  Until next week, each with its time; then Pick a time... and the note
+  **Comes back early if the team posts.**), Dismiss or Restore, Rename and
+  Delete (danger color). It is a compact frosted list placed where it opened
+  with Snooze's choices beside it; arrow keys, Home and End move through it,
+  Escape closes it and gives focus back to the row. Each Snooze choice is
+  described by the note, which arrow keys do not reach. Pick a time opens a
+  small labelled dialog with a date and time field, Snooze and Cancel; Tab
+  and Shift+Tab stay inside it (a hidden focusable guard at each end sends
+  focus to the other end, so Tab still moves between the field's own parts),
+  and switching to another app closes the menu but keeps the dialog and the
+  time chosen in it. Delete keeps
+  the archive behaviour: it hides the thread without deleting its messages.
+  While renaming, the row shows the name field with Save and Cancel icons;
+  Enter saves and Escape cancels.
+- What happened to a change from the menu shows in one line above the list,
+  outside the part that scrolls (`chat_thread_status.mjs`, review F5): a
+  polite live region present from page load. A failure names the chat in
+  quotes and says why, in the danger colour inside a thin rounded border,
+  with **Retry** only when the request did not get through (a refusal
+  cannot be fixed by repeating it) and **Close**; no timer clears it, and
+  signing out does. A change that worked is announced in visually hidden
+  text ("Dismissed “Check the backups”.") and takes no room. Failures are
+  never shown in the open chat: the person was working in the list.
+- A mouse resting on a row for about 400 ms shows a hover card beside it
+  (`chat_thread_preview.mjs`): the title and "active 1d ago" (when anything
+  was last posted, as the row's age), the last four turns with who and when,
+  each cut to two lines, and the turn count. Escape closes it, and it stays
+  closed until the pointer leaves that row (WCAG 1.4.13). Never on touch,
+  never for the chat already open, never under an open menu.
 - Opening or refreshing Web Chat must not create a conversation. Restore an
   existing selection when available; otherwise, once the server has answered
-  with no thread, show one selected, unsaved "New Chat" row (no rename or
-  archive; choosing it focuses the composer) and an empty composer (owner's
+  with no thread, show one selected, unsaved "New Chat" row (no menu;
+  choosing it focuses the composer) and an empty composer (owner's
   request, 2026-10-09). New Chat and the first submitted message explicitly
   create a conversation, which replaces that row.
   Opening Settings during sign-in waits for the saved-thread lookup before
@@ -1949,25 +2215,26 @@ its history. Steps with linked requests cannot use this correction.
   something has arrived in them, as "Updates" and "Memory review". They used
   to show as two empty "New Chat" rows on a newly set-up Web Chat, and the
   first message went into the memory-review thread.
-- Thread rows show a compact active-reply indicator between the truncated
-  thread title and rename/delete actions while the agent is still replying.
-- The active-reply pulse must remain clearly visible after its thread loses the
-  active-row backdrop. Keep the pulse at 78% opacity or higher and use scale
-  plus a stronger blue halo to convey motion on an unfocused row.
-- The initiating browser request owns that active-reply indicator until its
-  terminal success or failure. Durable transcript delivery only merges
-  presentation rows; an accepted user row must not clear the indicator while
-  the request is still waiting for the agent or create an unread-reply dot.
+- Work in a thread shows in its agent trail (above), not in a dot: the
+  busy dot was removed (owner's request, 2026-11-19). The initiating browser
+  request owns its reply wait until its terminal success or failure. Durable
+  transcript delivery only merges presentation rows; an accepted user row
+  must not end the wait while the request is still waiting for the agent or
+  create an unread-reply dot.
 - Any unfocused thread with a fresh unread reply uses a green border and halo.
-  If that thread is still running, keep the blue pulsing dot so unread content
+  If that thread is still running, its trail keeps pulsing, so unread content
   and active execution remain distinct signals. Use a gold border and halo
   instead when the unread reply needs user attention.
-- Completed replies in unfocused threads use that same indicator slot as a
-  solid dot: green for ordinary unread replies, gold/yellow when the reply
+- Unread replies in unfocused threads show a solid dot at the row's left,
+  in the indicator slot before the title: green for ordinary unread replies, gold/yellow when the reply
   needs user attention such as an error or recoverable runtime-pause choice.
 - Truncated thread titles show their full title in a custom frosted tooltip
-  after one second of hover or focus; do not rely on native browser title
-  tooltips for this.
+  after one second of keyboard focus, or of mouse hover on the open chat's
+  row (it has no hover card, and Web Chat has no chat header), though not
+  right after a click opened it: like the hover card, it waits until the
+  pointer has left that row and come back; for other rows
+  mouse users see it in the hover card, whose title wraps instead of being
+  cut. Do not rely on native browser title tooltips for this.
 - The Web Chat sidebar header places the brand/UA lockup on the left and a
   compact Settings cog on the far right. The cog uses the same frosted control
   treatment as other icon buttons, has an accessible name, and opens Settings;
@@ -1981,10 +2248,11 @@ its history. Steps with linked requests cannot use this correction.
   setting of the selected thread, not of one message: show that thread's saved
   setting, and save a change at once (`PATCH /api/web-chat/sessions/{key}` with
   `parallel_thread` and the conversation shown). On, every request admitted in
-  the thread runs at the same time as the agent's other work; off, its requests
-  wait their turn. Admit such a request without waiting for the current model
-  turn, so Settings → Tasks can show and control it immediately. New Chat and
-  `/new` start with it off. Messages never carry it, and sending never moves it.
+  the thread runs at the same time as the agent's other work (up to four
+  concurrent lanes); off, its requests wait their turn. Admit such a request
+  without waiting for the current model turn, so Settings → Tasks can show and
+  control it immediately. New Chat and `/new` start with it on. Messages never
+  carry it, and sending never moves it.
   Keep the message, files, name and replies in the selected chat.
   Lock the switch while a message is on its way or a request is open in the
   thread (`open_request_session_keys` on every event page): a message sent then
@@ -1993,9 +2261,14 @@ its history. Steps with linked requests cannot use this correction.
   sentence. A refused change puts the saved position back and says why in red
   in the same line (`role="alert"`), starting with **Run concurrently was not
   changed.**; the next change replaces that message.
-  When no chat is selected, create one before clearing the composer, save the
-  switch's position for it, then send. While doing so, disable composer edits,
-  the switch and New Chat, and announce **Preparing your chat…**.
+  When no chat is selected, the switch starts on; create the chat before
+  clearing the composer, save the switch's position if it differs from the new
+  chat's saved value (for example, when turned off before sending), then send.
+  If saving that switch position fails, show a switch-specific error
+  (**Run concurrently was not changed.**) and re-apply the chosen position on
+  **Retry** before sending instead of sending with the server default. While
+  preparing, disable composer edits, the switch and New Chat, and announce
+  **Preparing your chat…**.
   A failed creation or save keeps the draft and files. A failed send keeps the
   thread's setting, so the person can change it before **Retry**, which
   resends the original message and files with the same request id and destination.
@@ -2050,12 +2323,43 @@ its history. Steps with linked requests cannot use this correction.
   appear in a dismissible, copyable memory-only notice in the same ordered chat
   timeline as durable messages. Place the notice immediately after its safe
   durable System receipt. Refresh intentionally removes the secret notice.
-- Broker sign-in pages from `/link <tool>` (GitHub, Google, X) and `/auth`
-  (team sign-in apps, password managers) use the memory-only **Open** link control,
-  never a copyable raw-URL notice. Open the secure form in a separate tab with
-  `noopener noreferrer`; show the broker expiry countdown when supplied.
-  Dismiss or refresh removes the link. Authentication status remains available
-  through `/auth status`.
+- **Broker pages appear inside the chat** (owner's choice "Option A",
+  2026-11-19). Every page of the secure broker the chat sends a person to (a
+  credential form, credential deletion, an account link, a `/link` or `/auth`
+  sign-in including the team sign-in apps, the `/auth model` pages and the
+  `/upgrade` passphrase page) is shown as a card in the conversation: the
+  broker's own page in a sandboxed frame (`assets/broker_card.mjs`), never a
+  copyable raw-URL notice and never a form the chat page draws itself. The card
+  has, top to bottom: one muted line with the task's reason (the first line
+  of the card's text), the framed page with the broker's own footer ("Goes
+  straight to the secure broker, not to the chat or agents." and a quiet
+  **Decline**), then one quiet right-aligned line: the `m:ss remaining`
+  countdown and **Open in its own tab** as an underlined text link (it opens
+  the full page with `noopener noreferrer`). Say where the values go once: the
+  card view hides the page's own sentence about it. The card is a calm
+  neutral surface (white in light mode, `#11171b` in dark mode, the same as the
+  frame's own background), not the amber notice of other memory-only items,
+  and it has no Dismiss: Decline inside the frame ends the page. When the page
+  finishes or is declined the card shrinks to one line ("Done. This secure
+  page is closed." or "Declined. Nothing was saved."; a declined sign-in that
+  may have signed in just before reads "Done.", which claims nothing about
+  saving). A page that ended in its other view, or is opened again after a
+  thread switch, shows how it ended and the card shrinks the same way; an
+  inline proposal card whose form ended outside its frame before expiry shrinks
+  to the neutral "This secure page is closed." line while the decided card's
+  `follow_up_outcomes` says whether it was done or declined. At expiry the frame
+  closes and the existing expired line stays. A frame that never reports
+  becomes "This secure page could not be shown here. Open it in its own tab."
+  with the link and countdown. The frame follows the page's height up to 70%
+  of the window; a longer page scrolls inside. The card follows the chat's
+  light or dark mode when it opens and keeps it until opened again. A thread
+  switch reloads a half-filled form (say so in user docs; long forms can use
+  **Open in its own tab**). Keyboard: the frame is in the tab order (Tab goes
+  into the broker page, through its fields, its button and **Decline**, then
+  to **Open in its own tab**); when a card whose frame has focus closes, focus
+  moves to the message box, never to the page body, and the closed line is a
+  status. Other channels keep the plain link.
+  Authentication status remains available through `/auth status`.
 - Credential collection, deletion, manual-signup collection, and tool setup
   pages a task asks for (kind `tool_setup`: a sign-in, an account link form,
   the team's sign-in app, or a step done outside Universal Agents) use the
@@ -2071,24 +2375,28 @@ its history. Steps with linked requests cannot use this correction.
   "You finished the account link for Portainer yourself, so this page is no
   longer needed.", or after **Mark Done** "You marked the Gitea setup step
   'Create a Gitea token' done." A page offered again gets a new card that this
-  line never closes. Show a compact `.message-transient-notice.is-link-card`
-  in the same ordered chat timeline as durable messages: a
-  `.message-transient-header` flex row pairing a status pill (**Action
+  line never closes. A step outside Universal Agents (a vendor's website) or a
+  non-framed link keeps a compact `.message-transient-notice.is-link-card` with
+  a `.message-transient-header` flex row pairing a status pill (**Action
   needed**, switching to **Expired** on expiry) with the working `m:ss` broker
   expiry countdown, clean descriptive copy, a compact un-underlined primary
   action link (`.button.primary.small`), and a subtle transparent ghost
-  **Dismiss** button (`.button.ghost.small`). Use the
+  **Dismiss** button (`.button.ghost.small`); a broker page shows as the
+  neutral broker card described above. Place either in the same ordered chat
+  timeline as durable messages. Use the
   gateway-owned `session_sequence` plus an in-memory subsequence so the action
   follows the safe System receipt created with it and remains before every
   later message. Do not use displayed wall-clock timestamps as the canonical
   sort key. Use concise descriptive copy and the action label as the visible
-  link; never print the bearer URL as text. Open it in a separate tab with
-  `noopener noreferrer`, and display a working `m:ss` countdown from the broker
-  expiry. At expiry, remove the Open action and countdown, switch the badge to
-  **Expired**, show a clear local expired status, and keep manual Dismiss
-  available. Keep the inert card until a correlated terminal result arrives
-  because a submission claimed before expiry may still finish. Remove the card
-  after either a successful or failed terminal result. Multiple pending actions retain independent positions, countdowns, and
+  link; never print the bearer URL as text. Open a link card's page in a
+  separate tab with `noopener noreferrer`, and display a working `m:ss`
+  countdown from the broker expiry. At expiry, remove the Open action and
+  countdown, switch the badge to **Expired**, show a clear local expired
+  status, and keep manual Dismiss available on link cards (broker page cards
+  have none). Keep the inert card until a
+  correlated terminal result arrives because a submission claimed before expiry
+  may still finish. Remove the card after either a successful or failed terminal
+  result. Multiple pending actions retain independent positions, countdowns, and
   terminal correlation. Do not show the generic copy control for these link
   actions. The broker URL must never enter transcript history, replay events,
   local storage, or session storage. Setup pages that a waiting task
@@ -2157,7 +2465,7 @@ its history. Steps with linked requests cannot use this correction.
 - Team displays the gateway's live same-team presence as a table with Agent,
   Type, Status, Skills, and Last Seen columns. Pair every colored status dot
   with a label: green Available, amber Busy, red Exiting, and neutral gray
-  Paused, Stale, or unavailable. Show skills as a count with an expandable
+  Paused or Not accepting work. Show skills as a count with an expandable
   semantic-name list rather than an unbounded cell. The automatic presence
   refresh must preserve each expanded skill row by stable agent identity and
   discard that UI state only after the agent leaves the roster.
@@ -2608,8 +2916,12 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
   the Inbox decide API with the signed-in session and CSRF header. After a
   saved decision the card collapses to the compact decided form (`is-compact
   is-decided`): concise summary + inline outcome pill, compact muted
-  explanation, any active un-underlined follow-up credential link buttons, and
-  plain completion status lines (`role="status"`) as each form finishes.
+  explanation, the compact inline-card prompt (`.access-review-follow-up-note`:
+  "Choose the credentials in the secure pages below.") while any framed
+  account-link card is still open, any active un-underlined fallback link
+  buttons for forms the chat could not show as cards (both can appear
+  together), and plain completion status lines (`role="status"`) as each form
+  finishes.
 - The card reads its request from the gateway by id, so after a reload or a
   decision made elsewhere it shows the stored outcome and who decided, such as
   **Approved for this task** with "Decided by Dana on <local time>.". A request
@@ -2618,11 +2930,12 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
   read again; one with active `follow_up_links` or `follow_up_settling`
   refreshes on tab focus/visibility change, incoming agent messages, and a
   bounded short poll. When a link reaches `expires_at_utc` before the broker
-  watch finishes, the button is hidden and the card shows **"Checking whether
-  the credential form finished…"** (`role="status"`) while polling continues
-  until the form's ending arrives or `follow_up_settling_until_utc` (expiry plus
-  the 60 s watch grace and 15 s backup buffer) passes (or on sign-out), then
-  replaces it with the final compact completion or expiry line.
+  watch finishes, both the inline-card prompt and any fallback link button are
+  hidden and the card shows **"Checking whether the credential form
+  finished…"** (`role="status"`) while polling continues until the form's ending
+  arrives or `follow_up_settling_until_utc` (expiry plus the 60 s watch grace
+  and 15 s backup buffer) passes (or on sign-out), then replaces it with the
+  final compact completion or expiry line.
 - While the request loads, the card says "Loading this request…". When it
   cannot be read, it says why in plain words and offers **Open Inbox**
   (secondary), which opens Settings at that request.

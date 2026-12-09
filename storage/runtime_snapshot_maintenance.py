@@ -20,8 +20,9 @@ from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from storage.runtime_snapshot_layout import assemble_snapshot
+from storage.schema_setup import begin_schema_setup
 from storage.sqlite_connection import connect_sqlite
-from storage.task_custody_repository import CUSTODY_TABLE, release_owners
+from storage.team_custody_repository import TeamCustodyRepository
 
 LOGGER = logging.getLogger(__name__)
 ARCHIVE_TABLE = "retired_task_runtime"
@@ -182,6 +183,9 @@ def retire_runtime_snapshots(
 
     This is operator maintenance, never a startup fallback or an agent tool.
     Fully recoverable owners and owners outside the selected team are rejected.
+    Any open ``team_services_task_custody`` rows claimed by the retired owners
+    are closed atomically in the retirement transaction so retired work never
+    leaves stranded custody (C28, C34).
     """
     if (
         not team_id.strip()
@@ -193,6 +197,9 @@ def retire_runtime_snapshots(
             "Retirement requires a team, explicit owner ids, and a reason."
         )
     postgres = storage.backend == STORAGE_BACKEND_POSTGRES
+    now = datetime.now(timezone.utc)
+    custody_reason = f"runtime_snapshot_retired:{reason.strip()}"
+    closed_offline_task_ids: list[str] = []
     with _connection(storage) as conn:
         if not postgres:
             conn.execute("BEGIN IMMEDIATE")
@@ -212,6 +219,7 @@ def retire_runtime_snapshots(
             raise ValueError(
                 "Every selected owner must have an unsupported snapshot in the selected team. Run --dry-run again."
             )
+        begin_schema_setup(conn, __name__)
         conn.execute(f"""CREATE TABLE IF NOT EXISTS {ARCHIVE_TABLE} (
             archive_id TEXT PRIMARY KEY,
             owner_agent_id TEXT NOT NULL, owner_agent_name TEXT, team_id TEXT,
@@ -225,13 +233,19 @@ def retire_runtime_snapshots(
             )
             for owner in selected
         ]
-        if _has_table(conn, CUSTODY_TABLE, postgres=postgres):
-            # Retired work is abandoned: its tasks no longer have a holder.
-            release_owners(conn, conn.dialect, selected)
+        closed_offline_task_ids = TeamCustodyRepository.close_retired_holders_in_tx(
+            conn,
+            conn.dialect,
+            team_id=team_id,
+            owner_agent_ids=selected,
+            reason=custody_reason,
+            now=now,
+        )
     LOGGER.warning(
-        "event=runtime_snapshots_retired team_id=%s owner_count=%d archive_ids=%s",
+        "event=runtime_snapshots_retired team_id=%s owner_count=%d archive_ids=%s closed_custody_tasks=%d",
         team_id,
         len(archive_ids),
         ",".join(archive_ids),
+        len(closed_offline_task_ids),
     )
     return archive_ids

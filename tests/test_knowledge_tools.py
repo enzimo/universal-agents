@@ -24,7 +24,7 @@ from storage.config import resolve_storage_settings
 from storage.change_ledger import ChangeRequestStore
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import SqlitePinnedMemoryRepository
-from tests.broker_access_support import context_signer
+from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 
 TEAM = "team_test"
@@ -44,7 +44,7 @@ class _TaskManager:
         self._signed_for = signed_for
         self._claimed = claimed
         self.signed = (
-            context_signer().issue(team_id=TEAM, person_id=self._signed_for, person_roles=("member",))
+            signed_task_token(self._signed_for, team_id=TEAM, roles=("member",))
             if self._signed_for
             else None
         )
@@ -74,10 +74,12 @@ class _Agent:
         self.task_manager = _TaskManager(signed_for=signed_for, claimed=claimed or (signed_for or ""))
         self.task_manager.storage_settings = settings
         self.task_manager._db_path = str(db_path)
-        if self.task_manager.signed is not None:
-            context = self.task_manager.signed.context
+        if self.task_manager.signed is not None and signed_for is not None:
             ChangeRequestStore(settings).open(
-                team_id=TEAM, request_id=context.context_id, person_id=context.person_id, now=datetime.now(timezone.utc),
+                team_id=TEAM,
+                request_id=self.task_manager.signed.bound_to.request_id,
+                person_id=signed_for,
+                now=datetime.now(timezone.utc),
             )
 
 
@@ -127,3 +129,34 @@ def test_tools_write_read_search_and_never_name_people(tmp_path):
     archived = _call(system, knowledge_archive, page="team/ci", base_revision=1, reason="Moved to team/build")
     assert archived["page_status"] == "archived"
     assert _call(system, knowledge_search, query="ci")["results"] == []
+
+
+def test_agents_read_and_write_whole_pages_longer_than_inline_text_limit(tmp_path):
+    """Agents' tools carry whole pages up to agent.knowledge.limits.max_body_chars (up to 500,000)."""
+
+    from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+    from custom_tools.providers.knowledge_curation import publish_contribution, read_contribution
+
+    db = tmp_path / "kb.db"
+    longest = {"limits": {"max_body_chars": 500_000}}
+    system, alice = _Agent(db, signed_for=None), _Agent(db, signed_for="alice")
+    system.knowledge_config = alice.knowledge_config = longest
+    first = ("Ünïcode line — ✓ 🚀 " * 30_000)[:499_999] + "."
+    second = first[:-1] + "!"
+    proposal = ("Proposed text. " * 3_000).strip()
+
+    saved = _call(system, knowledge_write, page="team/big", title="Big", body=first)
+    edited = _call(system, knowledge_write, page="team/big", body=second, base_revision=1)
+    current = _call(alice, knowledge_read, page="team/big")
+    earlier = _call(alice, knowledge_read, page="team/big", revision=1)
+    proposed = _call(alice, knowledge_write, page="team/big", body=proposal, base_revision=2)
+    # The knowledge curator's tools, working for alice, read and publish the whole proposal.
+    reviewed = _call(alice, read_contribution, contribution_id=proposed["contribution_id"])
+    published = _call(alice, publish_contribution, contribution_id=proposed["contribution_id"], base_revision=2)
+
+    assert len(first) == 500_000 and len(proposal) > INLINE_TEXT_MAX_CHARS
+    assert (saved["status"], edited["revision"]) == ("saved", 2)
+    assert current["body"] == second and earlier["body"] == first
+    assert reviewed["text"] == proposal and reviewed["current_page"]["body"] == second
+    assert published["revision"] == 3
+    assert _call(alice, knowledge_read, page="team/big")["body"] == proposal

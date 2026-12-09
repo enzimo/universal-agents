@@ -51,6 +51,7 @@ is decided again when it is made.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Literal
@@ -58,7 +59,6 @@ from typing import Any, Iterable, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from custom_messages.contracts.access_workflow_v2 import utc_now
-from id_generation import new_id
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,
@@ -73,8 +73,11 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
 )
 from custom_messages.contracts.tool_setup_spec_v1 import EXTERNAL_STEP_BY_ADMINISTRATOR
-from custom_tools.runtime_context import TOOL_SETUP_RUN_KIND
 from secure_tools.auth_methods import tool_sign_in
+
+# The interrupt that pauses TeamLead's turn, and the task blocker it records.
+TOOL_SETUP_RUN_KIND = "tool_setup_run"
+TOOL_SETUP_RUN_RESPONSE_KIND = "tool_setup_run_finished"
 
 PIECE_ACCESS = "access"
 PAGE_KINDS = frozenset({TOOL_SETUP_SIGN_IN, TOOL_SETUP_ACCOUNT_LINK, TOOL_SETUP_TEAM_SIGN_IN_APP, TOOL_SETUP_EXTERNAL_STEP})
@@ -94,6 +97,7 @@ SETTLED = frozenset({DONE, SKIPPED})
 RUN_WAITING = "waiting"
 RUN_FINISHED = "finished"
 RUN_STOPPED = "stopped"
+TASK_ENDED_STOP_REASON = "task_ended"
 RunStatus = Literal["waiting", "finished", "stopped"]
 
 # Why a page may be offered again: it expired, or nobody watched it after a gateway restart.
@@ -102,9 +106,9 @@ WORK_STEP_ID = "do_the_work"
 # Workflow event codes for what trusted code, not the agent, did on a step.
 ACCESS_REQUESTED_CODE = "access_requested"
 ACCESS_APPROVED_CODE = "access_approved"
+SETUP_ABORTED_CODE = "tool_setup_aborted"
 SETUP_SUPERSEDED_CODE = "setup_superseded"
 STOP_REASON_SUPERSEDED = "superseded"
-STOP_REASON_TASK_ENDED = "task_ended"
 
 
 class RunPieceV1(BaseModel):
@@ -147,6 +151,7 @@ class ToolSetupRunV1(BaseModel):
     workflow_id: str | None = None
     # The person was told about the workflow in chat, once (tool_setup_run_runtime).
     workflow_announced: bool = False
+    interrupt_id: str | None = None
     status: RunStatus = RUN_WAITING
     stop_reason: str = ""
     pieces: tuple[RunPieceV1, ...] = ()
@@ -167,10 +172,11 @@ class ToolSetupRunV1(BaseModel):
         return self.model_copy(update={"pieces": pieces})
 
 
-def new_run_id() -> str:
-    """Fresh unique id for one tool setup run."""
+def run_id_for(team_id: str, task_id: str, tool_use_id: str) -> str:
+    """A stable id for one tool call, so a resumed call finds its run."""
 
-    return new_id("tool_setup_run")
+    digest = hashlib.sha256(f"{team_id}\n{task_id}\n{tool_use_id}".encode("utf-8")).hexdigest()
+    return f"tool_setup_run_{digest[:24]}"
 
 
 def service_name(tool_id: str, catalog_name: str = "") -> str:
@@ -305,11 +311,24 @@ def plan_run(reports: Iterable[dict[str, Any]], catalog: Any, *, is_admin: bool)
 # -- 3. the workflow -----------------------------------------------------------------
 
 
+def settled_access_steps(run: ToolSetupRunV1) -> list[str]:
+    """The workflow access steps whose pieces are all done or skipped."""
+
+    steps = {piece.workflow_step_id for piece in run.pieces if piece.kind == PIECE_ACCESS}
+    return [
+        step_id
+        for step_id in sorted(item for item in steps if item)
+        if all(item.status in SETTLED for item in run.pieces if item.workflow_step_id == step_id)
+    ]
+
+
 def _slug(text: str) -> str:
     return "".join(char if char.isalnum() else "_" for char in text.lower())[:40].strip("_") or "tool"
 
 
-def _step_id(piece: RunPieceV1) -> str:
+def piece_step_id(piece: RunPieceV1) -> str:
+    """The deterministic workflow step id ``set_up_tools`` uses for one setup piece."""
+
     tool = _slug(piece.tool_id.split(":", 1)[-1])
     if piece.kind == PIECE_ACCESS:
         return f"access_{tool}"
@@ -349,7 +368,7 @@ def workflow_idempotency_key(run_id: str) -> str:
 def piece_workflow_step_id(piece: RunPieceV1) -> str:
     """Deterministic workflow step id for one setup run piece."""
 
-    return _step_id(piece)
+    return piece_step_id(piece)
 
 
 def link_workflow_steps(run: ToolSetupRunV1, workflow: Any) -> ToolSetupRunV1:
@@ -359,7 +378,7 @@ def link_workflow_steps(run: ToolSetupRunV1, workflow: Any) -> ToolSetupRunV1:
     any_piece_changed = False
     for piece in run.pieces:
         if piece.workflow_step_id is None:
-            step_id = _step_id(piece)
+            step_id = piece_step_id(piece)
             if workflow.step(step_id) is not None:
                 changed_pieces.append(piece.model_copy(update={"workflow_step_id": step_id}))
                 any_piece_changed = True
@@ -376,7 +395,7 @@ def link_workflow_steps(run: ToolSetupRunV1, workflow: Any) -> ToolSetupRunV1:
 def _piece_step(piece: RunPieceV1, name: str, level: str, depends_on: list[str]) -> dict[str, Any]:
     title = piece_title(piece, name)
     step: dict[str, Any] = {
-        "step_id": _step_id(piece),
+        "step_id": piece_step_id(piece),
         "title": title[:160],
         "depends_on": depends_on,
         "success_criterion": f"{title[:150]}: done.",
@@ -415,7 +434,7 @@ def workflow_proposal(
     steps: dict[str, dict[str, Any]] = {}
     step_of: dict[str, str] = {}
     for piece in run.pieces:
-        step_id = _step_id(piece)
+        step_id = piece_step_id(piece)
         step_of[piece.piece_id] = step_id
         depends = sorted({step_of[item] for item in piece.depends_on if item in step_of} - {step_id})
         if step_id in steps:  # worker access shares its tool's access step
@@ -636,10 +655,12 @@ __all__ = [
     "RUN_STOPPED",
     "RUN_WAITING",
     "RunPieceV1",
+    "SETUP_ABORTED_CODE",
     "SETUP_SUPERSEDED_CODE",
     "STOP_REASON_SUPERSEDED",
-    "STOP_REASON_TASK_ENDED",
+    "TASK_ENDED_STOP_REASON",
     "TOOL_SETUP_RUN_KIND",
+    "TOOL_SETUP_RUN_RESPONSE_KIND",
     "ToolSetupRunV1",
     "WORK_STEP_ID",
     "link_workflow_steps",
@@ -648,6 +669,7 @@ __all__ = [
     "outcome",
     "piece_for_request",
     "piece_for_setup",
+    "piece_step_id",
     "piece_title",
     "piece_workflow_step_id",
     "plan_run",
@@ -655,9 +677,10 @@ __all__ = [
     "record_page_result",
     "result_applied",
     "result_handled",
-    "new_run_id",
+    "run_id_for",
     "service_name",
     "settle",
+    "settled_access_steps",
     "still_waits",
     "workflow_idempotency_key",
     "workflow_notice",

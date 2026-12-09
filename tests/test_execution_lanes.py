@@ -239,6 +239,7 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
         task_manager=SimpleNamespace(
             parallel_lanes_enabled=True, operations_runtime=_Operations(), due_turn_action_retry_records=list
         ),
+        _pending_interrupt_responses={},
         deferred_inbox=None,
         _pending_work_task=None,
         _pending_work_requested=False,

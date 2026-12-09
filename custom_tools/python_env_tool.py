@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import stat
 import shlex
 from contextlib import nullcontext
@@ -17,6 +16,12 @@ from strands import tool
 from strands.types.tools import ToolContext
 
 from custom_tools import file_access
+from custom_tools.file_change_ledger import (
+    checked_remove_env_tree,
+    checked_write_text,
+    file_refusal_result,
+)
+from storage.change_ledger import ChangeRefused
 from custom_tools.call_arg_rules import (
     DEFAULT_PYTHON_CODE_PATH as DEFAULT_CODE_PATH,
     PYTHON_ENV_ACTIONS,
@@ -28,24 +33,20 @@ from custom_tools.call_arg_rules import (
     resolve_python_env_slug,
 )
 from custom_tools.non_interactive_shell import execute_non_interactive_command
-from custom_tools.tool_stop import ToolStop, tracked_tool_call
-from custom_tools.path_policy import (
-    _shares_decided,
-    ensure_allowed_path,
-)
+from custom_tools.path_policy import ensure_allowed_path
 from custom_tools.path_rules import (
     inspect_python_source_in_scope,
+    is_same_or_child as _same_or_child,
+    lazy_data_folders,
     resolve_python_env_path_in_scope,
 )
 from custom_tools.runtime_context import get_agent_ref
+from custom_tools.tool_stop import ToolStop, tracked_tool_call
 from custom_tools.workspace_scope import (
-    configured_data_folders,
     current_instance_layout,
     current_workspace_scope,
 )
-from python_env_lifecycle import (
-    LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock,
-)
+from python_env_lifecycle import LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock
 from runtime_settings.instance_layout import PERSON_PYTHON_ENVS_DIRNAME
 
 
@@ -62,7 +63,6 @@ DEFAULT_CREATE_TIMEOUT_SECONDS = 120
 DEFAULT_INSTALL_TIMEOUT_SECONDS = 900
 DEFAULT_RUN_TIMEOUT_SECONDS = 300
 MAX_TEXT_RESULT_CHARS = 20000
-SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _utc_now() -> str:
@@ -108,10 +108,6 @@ def _env_dir(env_name: str | None) -> Path:
     return file_access.locate(root / _safe_env_name(env_name), for_write=True).path
 
 
-def _same_or_child(path: Path, parent: Path) -> bool:
-    return path == parent or parent in path.parents
-
-
 def _resolve_env_path(env_dir: Path, raw_path: str | None, *, default: str, for_write: bool = False) -> Path:
     agent = get_agent_ref()
     return resolve_python_env_path_in_scope(
@@ -120,9 +116,9 @@ def _resolve_env_path(env_dir: Path, raw_path: str | None, *, default: str, for_
         default=default,
         scope=current_workspace_scope(agent),
         layout=current_instance_layout(agent),
-        data_folders=configured_data_folders(agent),
+        data_folders=lazy_data_folders(agent),
         for_write=for_write,
-        shares_decided=_shares_decided(agent),
+        shares_decided=False,
     )
 
 
@@ -243,6 +239,7 @@ def inspect_python_source(
     ``base_dir`` is the folder the code runs in; relative path literals are
     resolved from it.
     """
+
     agent = get_agent_ref()
     return inspect_python_source_in_scope(
         source,
@@ -328,7 +325,7 @@ def _install_packages(
 
 def _write_file(env_dir: Path, *, raw_path: str | None, content: str) -> dict[str, Any]:
     target = _resolve_env_path(env_dir, raw_path, default=DEFAULT_CODE_PATH, for_write=True)
-    file_access.write_text(target, content)
+    checked_write_text(target, content)
     inspection = _inspect_file_if_python(target, env_dir)
     return {
         "path": _relative_to_env(env_dir, target),
@@ -449,6 +446,7 @@ def python_env(
     recreate: bool = False,
     reason: Optional[str] = None,
     unconfined: bool = False,
+    claims_seen: bool = False,
 ) -> dict[str, Any]:
     """
     Create and use managed Python virtual environments for generated code.
@@ -479,7 +477,10 @@ def python_env(
     work; a request cannot lift a block, so tell the person.
     OpenShell mode uses its own sandbox. If a task needs more, ask with
     request_access and say exactly why; with tool_id='code:unconfined' approved,
-    `install` and `run` accept unconfined=true to run outside the sandbox.
+    `install` and `run` accept unconfined=true to run outside the sandbox. If
+    another request holds a live claim inside a writable folder, `install` and
+    `run` return those claims once before running; pass claims_seen=true to
+    proceed after reviewing them.
     """
     # The call counts as running until its commands end, keeps its task (and
     # person) throughout, and its commands stop when the task stops
@@ -502,6 +503,7 @@ def python_env(
             recreate=recreate,
             reason=reason,
             unconfined=unconfined,
+            claims_seen=claims_seen,
             tool_stop=tool_stop,
         )
 
@@ -522,6 +524,7 @@ def _python_env_action(
     recreate: bool,
     reason: Optional[str],
     unconfined: bool,
+    claims_seen: bool = False,
     tool_stop: ToolStop | None,
 ) -> dict[str, Any]:
     """Carry out one python_env action; its commands stop with ``tool_stop``."""
@@ -534,6 +537,23 @@ def _python_env_action(
         if normalized_action == "list":
             payload = _list_envs()
             return _tool_result("success", f"Found {len(payload['envs'])} managed Python env(s).", payload=payload)
+
+        if normalized_action in {"run", "install"} and not parse_bool_arg(claims_seen, default=False):
+            from custom_agents.code_access import CODE_PYTHON_TOOL_ID
+            from custom_agents.record_busy_enrichment import check_writable_folder_claims
+            from custom_tools.path_rules import configured_data_folders
+
+            agent = get_agent_ref()
+            scope = current_workspace_scope(agent) if agent is not None else current_workspace_scope()
+            claim_hold = check_writable_folder_claims(
+                agent,
+                scope,
+                tool_id=CODE_PYTHON_TOOL_ID,
+                unconfined=parse_bool_arg(unconfined, default=False),
+                data_folders=configured_data_folders(agent) if agent is not None else (),
+            )
+            if claim_hold is not None:
+                return claim_hold
 
         safe_name = _safe_env_name(env_name)
         env_dir = _env_dir(safe_name)
@@ -566,6 +586,8 @@ def _python_env_action(
                     manifest[REQUEST_DEFAULT_FIELD] = request_default
                     manifest[LAST_USED_FIELD] = _utc_now()
                     _write_manifest(env_dir, manifest)
+    except ChangeRefused as refusal:
+        return file_refusal_result(refusal)
     except Exception as exc:
         logger.warning(
             "Managed Python env action failed. event=python_env_action_failed action=%s env_name=%s error=%s",
@@ -584,7 +606,7 @@ def _python_env_in_directory(
     """One action while the environment's use/cleanup lock is held."""
 
     if normalized_action == "delete":
-        file_access.remove_tree(env_dir)
+        checked_remove_env_tree(env_dir)
         logger.info("Managed Python env deleted. event=python_env_deleted env_name=%s reason=%s", safe_name, reason)
         return _tool_result("success", f"Deleted Python env `{safe_name}`.", payload={"env_name": safe_name})
 

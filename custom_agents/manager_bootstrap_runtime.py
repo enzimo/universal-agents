@@ -1,4 +1,4 @@
-"""Manager-owned bootstrap and legacy-state migrations.
+"""Manager-owned bootstrap, startup cleanup and legacy-state migrations.
 
 The gateway supplies only configuration values. This module performs every
 manager-store read and write from inside the manager process.
@@ -21,10 +21,30 @@ from custom_agents.pinned_memory_runtime import (
 )
 from id_generation import new_id
 from storage.pinned_memory_repository import USERMEM_BANK
+from storage.change_ledger import ChangeWriter, ChangeWriterKind
+
+# Startup imports are trusted code working for nobody: system upkeep in the change ledger.
+_STARTUP_WRITER = ChangeWriter(ChangeWriterKind.SYSTEM)
 
 ONBOARDING_USER_CONTEXT_SOURCE_KEY = "onboarding:user_context:v1"
 LEGACY_USER_MD_SOURCE_KEY = "legacy_workspace:USER.md:v1"
 LEGACY_ARCHIVE_DIR = "workspace_legacy_markdown"
+
+
+async def resume_manager_data_cleanups(agent: Any) -> None:
+    """After task recovery, check team_services departure sweep status before resuming history clean-ups.
+
+    ``team_services`` is the single mutating owner of departed-person sweeps
+    (``PersonStandingOperations``, Step 8 C05), so lead startup only reads the
+    latest sweep status read-only and never races ``team_services`` on held
+    rows, schedules, or workspace folders.
+    """
+
+    from custom_agents.person_departure_runtime import read_latest_departure_sweep_summary
+    from custom_agents.history_cleanup import resume_history_cleanups
+
+    await read_latest_departure_sweep_summary(agent, when="manager_start")
+    await resume_history_cleanups(agent)
 
 
 @dataclass(frozen=True)
@@ -83,6 +103,7 @@ def seed_onboarding_user_context(
     source_hash = _content_hash(content)
     context = PinnedMemoryRequestContext(
         team_id=team_id,
+        writer=_STARTUP_WRITER,
         canonical_user_id=canonical_user_id,
         request_timezone=request_timezone,
         actor=PinnedMemoryActor(kind="system", id="manager_bootstrap", display_name="Manager Bootstrap"),
@@ -135,6 +156,7 @@ def migrate_legacy_user_markdown(
     if content:
         context = PinnedMemoryRequestContext(
             team_id=team_id,
+            writer=_STARTUP_WRITER,
             canonical_user_id=canonical_user_id,
             request_timezone=request_timezone,
             actor=PinnedMemoryActor(
@@ -262,9 +284,24 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
 
     if not getattr(agent, "is_team_lead", False):
         return ManagerBootstrapResult(None, ())
-    from custom_agents.internal_improvement_runtime import note_trusted_cleanups_at_start
+    from custom_agents.internal_improvement_runtime import (
+        ensure_internal_improvement_schedule_for_manager,
+        note_trusted_cleanups_at_start,
+    )
 
     note_trusted_cleanups_at_start(agent)
+    ensure_internal_improvement_schedule_for_manager(agent)
+    try:
+        from custom_agents.stable_agent_identity import retire_removed_configured_slots
+
+        retire_removed_configured_slots(agent)
+    except Exception:
+        agent._logger.warning(
+            "[%s] Could not reconcile configured startup worker stable identities at bootstrap. "
+            "event=stable_agent_id_bootstrap_retire_failed",
+            agent.id,
+            exc_info=True,
+        )
     config = dict(getattr(agent, "bootstrap_config", {}) or {})
     if not config:
         return ManagerBootstrapResult(None, ())

@@ -25,7 +25,7 @@ conversation stores and the gateway's own upload storage, for Ann's team lead
   files it may use: work for another person in Ann's conversation, Ann's
   other conversation, and a delegated task, which opens only the files its
   delegation gave it;
-- a record pointing outside the upload folders is refused by both tools;
+- a record pointing outside the upload folder is refused by both tools;
 - an id from a turn saved before files were recorded says so;
 - an answer's files open by id after a restart without a conversation store;
 - the media tool takes exactly one of path and id, and checks the model and
@@ -35,20 +35,20 @@ conversation stores and the gateway's own upload storage, for Ann's team lead
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
 
-from access_control import safe_open
-from access_control.identity import ENV_VERIFY_KEYS
 from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
     store_inbound_attachment_bytes_with_policy,
 )
 from custom_agents import task_message_runtime, task_steering_runtime
+from custom_agents.conversation_attachments import (
+    UPLOAD_CORRUPTED,
+)
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -59,8 +59,9 @@ from custom_tools.task_uploads import (
     RESULT_UNKNOWN_ATTACHMENT,
 )
 from custom_tools.user_attachment_tools import inspect_user_attachment
+from custom_transport.protocol1.blobs import BlobDeleted
 from runtime_settings.instance_layout import InstanceLayout
-from tests.broker_access_support import context_verify_keys, forget_task_context_keys
+from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, _admit, _answer, _lead, _payload
 from tests.test_turn_files_recording import _send, _steering
@@ -77,21 +78,17 @@ TOOLS_LOGGER = "custom_tools.task_uploads"
 
 @pytest.fixture(autouse=True)
 def _verify_keys(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
     forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
 
 @pytest.fixture(autouse=True)
 def _quiet_runtime(monkeypatch: pytest.MonkeyPatch):
-    # Each test plays the turns itself: no queue drain, and steering statuses are not published.
+    # Each test plays the turns itself: no queue drain.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-
-    async def no_status(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(task_steering_runtime, "_send_steering_status_response", no_status)
+    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture
@@ -101,10 +98,52 @@ def layout(tmp_path: Path) -> InstanceLayout:
     return layout
 
 
-def _stored(layout: InstanceLayout, name: str, data: bytes, content_type: str) -> UserTaskAttachment:
-    """A file the gateway stored for Ann's session, with its record."""
+class _MemoryBlobStore:
+    def __init__(self) -> None:
+        self.payloads: dict[str, bytes] = {}
+        self.errors: dict[str, Exception] = {}
 
-    return store_inbound_attachment_bytes_with_policy(
+    def put_bytes(self, attachment: UserTaskAttachment, data: bytes) -> None:
+        ref = attachment.blob_ref()
+        assert ref is not None
+        self.payloads[str(ref["sha256"])] = data
+
+    def delete(self, attachment: UserTaskAttachment) -> None:
+        ref = attachment.blob_ref()
+        assert ref is not None
+        self.payloads.pop(str(ref["sha256"]), None)
+
+    def corrupt(self, attachment: UserTaskAttachment, bad_bytes: bytes) -> None:
+        ref = attachment.blob_ref()
+        assert ref is not None
+        self.payloads[str(ref["sha256"])] = bad_bytes
+
+    def fail_with(self, attachment: UserTaskAttachment, exc: Exception) -> None:
+        ref = attachment.blob_ref()
+        assert ref is not None
+        self.errors[str(ref["sha256"])] = exc
+
+    async def get(self, ref: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+        del max_bytes
+        sha = str(ref["sha256"])
+        if sha in self.errors:
+            raise self.errors[sha]
+        if sha not in self.payloads:
+            raise BlobDeleted(f"Blob {sha} was deleted.")
+        return self.payloads[sha]
+
+
+def _stored(
+    layout: InstanceLayout,
+    name: str,
+    data: bytes,
+    content_type: str,
+    *,
+    blobs: _MemoryBlobStore | None = None,
+) -> UserTaskAttachment:
+    """A file the gateway stored for Ann's session and uploaded to ``UA1_BLOBS``."""
+
+    att = store_inbound_attachment_bytes_with_policy(
         data=data,
         filename=name,
         content_type=content_type,
@@ -113,24 +152,30 @@ def _stored(layout: InstanceLayout, name: str, data: bytes, content_type: str) -
         conversation_id=CONVERSATION,
         origin="web_chat",
     ).attachment
+    if blobs is not None:
+        blobs.put_bytes(att, data)
+    return att
 
 
 @pytest_asyncio.fixture
 async def earlier(tmp_path: Path, layout: InstanceLayout) -> dict[str, Any]:
-    """Turn 1 received a photo, a CSV and a PDF; turn 2 (no files) runs in a restarted lead."""
+    """Turn 1 received a photo, a CSV and a PDF in UA1_BLOBS; turn 2 (no files) runs in a restarted lead."""
 
+    blobs = _MemoryBlobStore()
     files = {
-        "photo": _stored(layout, "garden plant.png", PHOTO_BYTES, "image/png"),
-        "csv": _stored(layout, "watering.csv", CSV_TEXT.encode(), "text/csv"),
-        "pdf": _stored(layout, "Care Guide.pdf", PDF_BYTES, "application/pdf"),
+        "photo": _stored(layout, "garden plant.png", PHOTO_BYTES, "image/png", blobs=blobs),
+        "csv": _stored(layout, "watering.csv", CSV_TEXT.encode(), "text/csv", blobs=blobs),
+        "pdf": _stored(layout, "Care Guide.pdf", PDF_BYTES, "application/pdf", blobs=blobs),
     }
     first_lead = _lead(tmp_path, layout)
+    first_lead._blob_store = blobs
     await _admit(first_lead, task_id=FIRST, text="Here are my plant files.", attachments=list(files.values()))
     await _answer(first_lead, FIRST, "Thanks, I have them.")
     lead = _lead(tmp_path, layout)
+    lead._blob_store = blobs
     await _admit(lead, task_id=FOLLOW_UP, text="How often should I water it?", attachments=[])
     use_agent(lead, FOLLOW_UP)
-    return {"lead": lead, "layout": layout, **files}
+    return {"lead": lead, "layout": layout, "blobs": blobs, **files}
 
 
 def _inspect(attachment_id: str, **kwargs: Any) -> dict[str, Any]:
@@ -201,10 +246,10 @@ async def test_a_follow_up_loads_an_earlier_pdf_as_a_document_named_after_its_fi
 
 
 @pytest.mark.asyncio
-async def test_an_upload_that_cannot_be_opened_safely_is_not_read_and_its_location_stays_hidden(earlier, caplog) -> None:
+async def test_an_upload_with_corrupted_blob_digest_is_refused_and_not_returned(earlier, caplog) -> None:
     photo: UserTaskAttachment = earlier["photo"]
-    # A second hard link makes the file reachable from elsewhere; it is not opened.
-    os.link(photo.local_path(), Path(photo.local_path()).with_name("second_link.png"))
+    # Tamper with the UA1_BLOBS bytes so SHA-256 verification fails.
+    earlier["blobs"].corrupt(photo, b"X" * len(PHOTO_BYTES))
     earlier["lead"].supports_image_input = True
 
     with caplog.at_level(logging.WARNING, logger=TOOLS_LOGGER):
@@ -212,7 +257,11 @@ async def test_an_upload_that_cannot_be_opened_safely_is_not_read_and_its_locati
 
     assert loaded["status"] == "error"
     payload = _payload(loaded)
-    assert (payload["reason"], payload["attachment"]["attachment_id"]) == (safe_open.REASON_SEVERAL_LINKS, photo.attachment_id)
+    assert (payload["result"], payload["reason"], payload["attachment"]["attachment_id"]) == (
+        RESULT_REFUSED,
+        UPLOAD_CORRUPTED,
+        photo.attachment_id,
+    )
     assert all("image" not in block for block in loaded["content"])
     _no_storage_details(loaded, earlier["layout"])
     assert f"event=attachment_read_failed attachment_id={photo.attachment_id}" in caplog.text
@@ -281,10 +330,11 @@ async def test_a_delegated_task_opens_only_the_files_its_delegation_gave_it(earl
 
 
 @pytest.mark.asyncio
-async def test_a_record_pointing_outside_the_upload_folders_is_refused_by_both_tools(earlier, caplog) -> None:
+async def test_a_forged_digest_mismatch_record_is_refused_by_both_tools(earlier, caplog) -> None:
     lead, layout = earlier["lead"], earlier["layout"]
-    secret = layout.state_dir / "secret.png"
-    secret.write_bytes(PHOTO_BYTES)
+    valid = earlier["photo"].blob_ref()
+    assert valid is not None
+    # Forged attachment whose blob_ref sha256 disagrees with attachment.sha256.
     forged = UserTaskAttachment(
         attachment_id="att_forged",
         filename="looks fine.png",
@@ -292,7 +342,15 @@ async def test_a_record_pointing_outside_the_upload_folders_is_refused_by_both_t
         kind="image",
         size_bytes=len(PHOTO_BYTES),
         sha256="0" * 64,
-        storage_refs=[AttachmentStorageRef(storage_type="local", path=str(secret))],
+        storage_refs=[
+            AttachmentStorageRef(
+                storage_type="blob",
+                sha256=str(valid["sha256"]),
+                size=len(PHOTO_BYTES),
+                media_type="image/png",
+                name="looks fine.png",
+            )
+        ],
     )
     # A delegated task's files are not vouched for by the gateway; any agent process could send this one.
     lead.task_manager.add_task(
@@ -317,25 +375,29 @@ async def test_a_record_pointing_outside_the_upload_folders_is_refused_by_both_t
         assert _payload(result)["result"] == RESULT_REFUSED
         assert all("image" not in block for block in result["content"])
         _no_storage_details(result, layout)
-    assert "event=attachment_outside_upload_folders attachment_id=att_forged task_id=task_forged" in caplog.text
+    assert "event=attachment_blob_digest_refused attachment_id=att_forged task_id=task_forged" in caplog.text
 
 
 # --- An answer's files after a restart --------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_a_guidances_files_open_by_id_after_a_restart_without_a_conversation_store(
+async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversation_store(
     tmp_path: Path, layout: InstanceLayout
 ) -> None:
-    from tests.test_turn_files_recording import TASK
+    from tests.test_turn_files_recording import TASK, _mark_waiting_for_requester
 
+    blobs = _MemoryBlobStore()
     lead = _lead(tmp_path, layout)
+    lead._blob_store = blobs
     await _admit(lead, task_id=TASK, text="Which pan should I use?", attachments=[])
-    lead._conversation_store = None  # the task's history is the only record of the guidance's files
-    pan = _stored(layout, "pan.png", PHOTO_BYTES, "image/png")
-    await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [pan], "guidance_pan", "Use this pan."))
+    lead._conversation_store = None  # the task's history is the only record of the answer's files
+    _mark_waiting_for_requester(lead)
+    pan = _stored(layout, "pan.png", PHOTO_BYTES, "image/png", blobs=blobs)
+    await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [pan], "answer_pan", "This pan."))
 
     restarted = _lead(tmp_path, layout)
+    restarted._blob_store = blobs
     restarted._conversation_store = None
     assert restarted.task_manager.restore_runtime_state() is not None
     use_agent(restarted, TASK)

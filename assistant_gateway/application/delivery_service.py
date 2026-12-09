@@ -206,5 +206,12 @@ class GatewayDeliveryService:
     ) -> ScheduledTargetRecord | None:
         return self._repository.get_scheduled_target_by_conversation_id(conversation_id)
 
+    def list_scheduled_targets(
+        self,
+        *,
+        limit: int = 10_000,
+    ) -> list[ScheduledTargetRecord]:
+        return self._repository.list_scheduled_targets(limit=limit)
+
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         return self._repository.remove_scheduled_target(scheduled_job_id)

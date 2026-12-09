@@ -113,27 +113,22 @@ def _user_communication_payload(instance_config: Any) -> dict[str, Any]:
     if instance_config is None:
         return {}
     delivery = getattr(instance_config, "delivery", None)
-    target = getattr(delivery, "default_target", None)
     notification_routing = getattr(delivery, "notification_routing", None)
     manager = getattr(instance_config, "manager", None)
     user = getattr(instance_config, "user", None)
     return {
-        "preferred_channel": getattr(target, "channel_name", None),
-        "preferred_chat_id": getattr(target, "chat_id", None),
-        "preferred_thread_id": getattr(target, "thread_id", None),
         "notification_routing_mode": getattr(notification_routing, "mode", None),
         "gateway_response_queue": getattr(manager, "response_queue_name", None),
         "canonical_user_id": getattr(user, "canonical_user_id", None),
-        "default_session_key": getattr(user, "default_session_key", None),
         "tool": "notify_user",
         "note": (
             "Use notify_user for proactive user-visible messages. Its default target='auto' follows "
             "notification_routing_mode: source_thread_or_default returns notifications to an active "
-            "interactive chat/thread when one exists, while default_target uses the preferred channel "
-            "below. For workspace files to share as download links or large binary files, save the "
-            "file in the workspace and use workspace_file_link(path) to share its download_url. "
-            "Reserve notify_user attachments (with local file paths) for small inline binary items "
-            "like screenshots; never inline bytes or base64."
+            "interactive chat/thread when one exists, while default_target uses the person's default "
+            "delivery target configured on the gateway. For workspace files to share as download links "
+            "or large binary files, save the file in the workspace and use workspace_file_link(path) "
+            "to share its download_url. Reserve notify_user attachments (with local file paths) for "
+            "small inline binary items like screenshots; never inline bytes or base64."
         ),
     }
 

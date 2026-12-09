@@ -51,9 +51,19 @@ from custom_messages.contracts.schedule_worker_v1 import (
     utc_now,
 )
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, LaunchConflict
+from storage.schedule_worker_repository import ScheduleOccurrencePruneResult
 
 
 logger = logging.getLogger(__name__)
+
+# Steady-state launch and receipt pruning runs hourly rather than on every
+# 5-second supervision tick. When a bounded prune pass reports remaining backlog
+# (has_more=True, e.g., right after an in-place upgrade), a short catch-up
+# interval drains it in small millisecond transactions before returning to hourly.
+PRUNE_INTERVAL = timedelta(hours=1)
+PRUNE_CATCHUP_INTERVAL = timedelta(seconds=60)
+_LAST_PRUNE_AT_ATTR = "_schedule_worker_last_prune_at"
+_PRUNE_HAS_MORE_ATTR = "_schedule_worker_prune_has_more"
 
 # The codes a schedule's blocked reason may hold: the scheduler's own block
 # reasons, plus the readiness check's fixed code for a requirement no adapter
@@ -163,11 +173,71 @@ def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
 
 
 class ScheduleWorkerController:
-    def __init__(self, agent: Any) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        *,
+        prune_interval: timedelta = PRUNE_INTERVAL,
+        prune_catchup_interval: timedelta = PRUNE_CATCHUP_INTERVAL,
+    ) -> None:
         self.agent = agent
         self.store = agent._schedule_store
         self.launcher = AgentInstantiationService(agent)
         self.runtime = agent.task_manager.operations_runtime
+        self.prune_interval = prune_interval
+        self.prune_catchup_interval = prune_catchup_interval
+        self._last_prune_at: datetime | None = getattr(agent, _LAST_PRUNE_AT_ATTR, None)
+        self._prune_has_more: bool = bool(getattr(agent, _PRUNE_HAS_MORE_ATTR, False))
+
+    def _record_prune_state(self, now: datetime, *, has_more: bool) -> None:
+        self._last_prune_at = now
+        self._prune_has_more = has_more
+        try:
+            setattr(self.agent, _LAST_PRUNE_AT_ATTR, now)
+            setattr(self.agent, _PRUNE_HAS_MORE_ATTR, has_more)
+        except AttributeError:
+            pass
+
+    async def prune_records(
+        self, *, now: datetime | None = None, limits: Any | None = None
+    ) -> ScheduleOccurrencePruneResult:
+        """Prune old launch records and schedule receipts once and update cadence state."""
+        effective_now = now if now is not None else utc_now()
+        effective_limits = (
+            limits if limits is not None else current_worker_limits(self.agent)
+        )
+        if int(effective_limits.retention_days) <= 0:
+            self._record_prune_state(effective_now, has_more=False)
+            return ScheduleOccurrencePruneResult(has_more=False)
+        cutoff = effective_now - timedelta(days=effective_limits.retention_days)
+        await self.runtime.run(
+            partial(self.launcher.repository.prune, self.agent.team_id, before=cutoff)
+        )
+        result = await self.runtime.run(
+            partial(
+                self.store.worker_records.prune,
+                self.agent.team_id,
+                before=cutoff,
+                now=effective_now,
+            )
+        )
+        has_more = bool(getattr(result, "has_more", False))
+        self._record_prune_state(effective_now, has_more=has_more)
+        if isinstance(result, ScheduleOccurrencePruneResult):
+            return result
+        return ScheduleOccurrencePruneResult(has_more=has_more)
+
+    async def prune_if_due(
+        self, *, now: datetime | None = None, limits: Any | None = None
+    ) -> ScheduleOccurrencePruneResult | None:
+        """Run launch and receipt pruning at most once per hour (or catch-up interval on backlog)."""
+        effective_now = now if now is not None else utc_now()
+        last_prune_at = getattr(self.agent, _LAST_PRUNE_AT_ATTR, self._last_prune_at)
+        has_more = bool(getattr(self.agent, _PRUNE_HAS_MORE_ATTR, self._prune_has_more))
+        required = self.prune_catchup_interval if has_more else self.prune_interval
+        if last_prune_at is not None and effective_now - last_prune_at < required:
+            return None
+        return await self.prune_records(now=effective_now, limits=limits)
 
     async def reconcile(self) -> None:
         now = utc_now()
@@ -216,16 +286,7 @@ class ScheduleWorkerController:
                     },
                 )
                 await self._block(binding, WORKER_RECONCILIATION_FAILED)
-        await self.runtime.run(
-            self.launcher.repository.prune,
-            self.agent.team_id,
-            before=now - timedelta(days=limits.retention_days),
-        )
-        await self.runtime.run(
-            self.store.worker_records.prune,
-            self.agent.team_id,
-            before=now - timedelta(days=limits.retention_days),
-        )
+        await self.prune_if_due(now=now, limits=limits)
 
     async def _reconcile_launches(self, now: datetime, limits: Any) -> None:
         records = await self.runtime.run(
@@ -685,8 +746,12 @@ class ScheduleWorkerController:
 
 
 async def reconcile_schedule_workers(agent: Any) -> None:
+    from custom_agents.contract_drain_state import is_contract_draining
+
     if not getattr(agent, "is_team_lead", False) or agent._local_team_runtime is None:
         return
+    if is_contract_draining(agent):
+        return  # the process runs another message contract: it starts no workers (custom_agents.contract_drain)
     try:
         await ScheduleWorkerController(agent).reconcile()
     except Exception:
@@ -705,7 +770,6 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
     from custom_agents.local_schedule_policy import install_schedule_default
     from custom_agents.memory_review_cleanup_runtime import ReviewCleanupController
 
-    from custom_agents.worker_consumer_cleanup import sweep_worker_consumers_if_due
     from custom_agents.worker_pool_controller import reconcile_worker_pools
 
     review_cleanup = ReviewCleanupController(agent)
@@ -725,9 +789,6 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
             )
     while not agent.get_exit_event().is_set():
         try:
-            # Before this pass starts workers: remove gone workers' consumers
-            # again while the lead's last sweep kept some (worker_consumer_cleanup).
-            await sweep_worker_consumers_if_due(agent)
             rows = await agent.task_manager.operations_runtime.run(agent._schedule_store.get_all)
             for row in rows:
                 try:

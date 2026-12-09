@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from assistant_gateway.application.execution_ssh_page import (
+    ExecutionSSHPage,
+    ExecutionSSHRevokeResult,
+)
 from assistant_gateway.application.file_retention_page import FileRetentionPage
 from custom_messages.contracts.access_v2 import ChangeApprovalRecordV1
 from custom_messages.contracts.control_v1 import KnowledgeCommandPayload, KnowledgeCommandResultPayload
@@ -123,7 +127,7 @@ class WebMemoryConflictError(ValueError):
 class WebTeamMemberStatusV1(WebsiteContractV1):
     """Redacted availability state for one team member."""
 
-    key: Literal["available", "busy", "paused", "stale", "exiting"]
+    key: Literal["available", "busy", "paused", "not_accepting", "exiting"]
     label: str = Field(min_length=1, max_length=80)
     tone: Literal["success", "warning", "neutral", "danger"]
 
@@ -298,6 +302,7 @@ class WebMemoryV1(WebsiteContractV1):
     scope: Literal["personal", "team"]
     memory_id: int = Field(ge=1)
     fact_text: str = Field(min_length=1)
+    summary_text: str | None = None
     tags: tuple[str, ...] = ()
     valid_from_utc: datetime
     invalid_after_utc: datetime | None = None
@@ -405,8 +410,19 @@ class WebMCPConnectionListV1(WebsiteContractV1):
     connections: tuple[WebMCPConnectionV1, ...]
 
 
+class WebHostedMCPStartFailureV1(WebsiteContractV1):
+    """Why the broker could not start a server set to run, and when it last tried."""
+
+    reason: str = Field(min_length=1, max_length=4000)
+    failed_at: datetime
+
+
 class WebHostedMCPServerV1(WebsiteContractV1):
-    """Secret-free hosted MCP server projection."""
+    """Secret-free hosted MCP server projection.
+
+    ``lifecycle`` is the state people chose; ``start_failure`` is set while a
+    server set to run could not start.
+    """
 
     hosted_server_id: str = Field(min_length=1, max_length=240)
     definition_digest: str = Field(min_length=64, max_length=64)
@@ -418,6 +434,7 @@ class WebHostedMCPServerV1(WebsiteContractV1):
     bind_host: str = Field(min_length=1, max_length=240)
     port: int = Field(ge=1, le=65535)
     available_actions: tuple[Literal["install", "start", "stop", "remove"], ...] = ()
+    start_failure: WebHostedMCPStartFailureV1 | None = None
 
 
 class WebHostedMCPServerListV1(WebsiteContractV1):
@@ -503,6 +520,26 @@ class WebRuntimeWorkCancellationReceiptV1(WebsiteContractV1):
     message: str = ""
 
 
+class WebTaskClaimV1(WebsiteContractV1):
+    """One live coordination claim held by an active request (§7.8)."""
+
+    claim_id: str
+    resources: tuple[str, ...] = ()
+    ends_at: str
+    extensions_left: int = 0
+    reason: str = ""
+
+
+class WebTaskWaitingForV1(WebsiteContractV1):
+    """What an active request is waiting for and when the wait ends (§7.8)."""
+
+    type: Literal["request", "resource"]
+    ends_by: str
+    title: str | None = None
+    root_task_id: str | None = None
+    resource: str | None = None
+
+
 class WebTaskV1(WebsiteContractV1):
     root_task_id: str
     state: str
@@ -516,6 +553,9 @@ class WebTaskV1(WebsiteContractV1):
     owner_agent_id: str | None = None
     owner_agent_name: str | None = None
     answer: str | None = None
+    claims: tuple[WebTaskClaimV1, ...] = ()
+    claims_total: int = 0
+    waiting_for: WebTaskWaitingForV1 | None = None
 
 
 class WebTaskListRequestV1(WebsiteContractV1):
@@ -578,22 +618,53 @@ class WebScheduleV1(WebsiteContractV1):
     schedule_name: str | None = None
     objective_id: str | None = None
     management_class: str
+    action_type: Literal["task", "fixed_message"] = "task"
     system_schedule_kind: str | None = None
     enabled: bool
     paused_until: datetime | None = None
     next_fire_at: datetime | None = None
     worker_assignment: WebScheduleWorkerAssignmentV1
-    available_actions: tuple[Literal["pause", "resume", "disable", "remove"], ...] = ()
+    available_actions: tuple[
+        Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"],
+        ...,
+    ] = ()
+
+
+class WebScheduleKindDefaultV1(WebsiteContractV1):
+    """One team-wide default agent type for a free-text schedule kind (Phase S)."""
+
+    schedule_kind: str = Field(min_length=1, max_length=120)
+    target_agent_type: str = Field(min_length=1, max_length=200)
+    set_by: str = Field(min_length=1, max_length=240)
+    set_at_utc: str = Field(min_length=1, max_length=80)
 
 
 class WebScheduleListV1(WebsiteContractV1):
     schedules: tuple[WebScheduleV1, ...]
+    kind_defaults: tuple[WebScheduleKindDefaultV1, ...] = ()
+    can_manage_kind_defaults: bool = False
+    available_agent_types: tuple[str, ...] = ()
+
+
+class WebScheduleKindDefaultControlRequestV1(WebsiteContractV1):
+    context: GatewayRouteContextV1
+    action: Literal["set", "remove"]
+    schedule_kind: str = Field(min_length=1, max_length=120)
+    target_agent_type: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class WebScheduleKindDefaultControlResultV1(WebsiteContractV1):
+    action: Literal["set", "remove"]
+    schedule_kind: str
+    success: bool
+    message: str
+    kind_defaults: tuple[WebScheduleKindDefaultV1, ...] = ()
 
 
 class WebScheduleControlRequestV1(WebsiteContractV1):
     context: GatewayRouteContextV1
     schedule_id: str = Field(min_length=1, max_length=240)
-    action: Literal["pause", "resume", "disable", "remove"]
+    action: Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"]
     expected_record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     paused_until: datetime | None = None
 
@@ -653,6 +724,30 @@ class WebTranscriptEventPageV1(WebsiteContractV1):
     has_more: bool
 
 
+class WebChatWorkingAgentV1(WebsiteContractV1):
+    """An agent type working on a thread's request now (Web Chat's agent trail), with the name the page shows."""
+
+    agent_type: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=200)
+    lead: bool = False
+
+
+class WebChatThreadWorkingV1(WebsiteContractV1):
+    """Who works on one listed thread's running request now, the team lead first."""
+
+    session_key: str = Field(min_length=1, max_length=240)
+    agents: tuple[WebChatWorkingAgentV1, ...] = Field(min_length=1, max_length=64)
+
+
+class WebChatThreadCoordinationV1(WebsiteContractV1):
+    """Live coordination status (waiting for another request, live claims) for one listed thread (§7.8)."""
+
+    session_key: str = Field(min_length=1, max_length=240)
+    waiting_for: WebTaskWaitingForV1 | None = None
+    claims: tuple[WebTaskClaimV1, ...] = ()
+    claims_total: int = 0
+
+
 class WebChatThreadStatesV1(WebsiteContractV1):
     """Live thread-list state each open page compares on every event read.
 
@@ -661,8 +756,10 @@ class WebChatThreadStatesV1(WebsiteContractV1):
     would otherwise reach other open pages only on reload.
     """
 
-    # Changes whenever a listed thread appears, disappears, or changes name
-    # (a rename, or its first ordinary message naming it); later messages do
+    # Changes whenever a listed thread appears, disappears, changes name (a
+    # rename, or its first ordinary message naming it), changes its Run
+    # concurrently setting, or moves (pinned, snoozed, woke, dismissed, or
+    # waiting on the person; web_chat_threads_revision). Later messages do
     # not change it, so the page reloads the thread list only when it shows
     # something new.
     threads_revision: str = Field(min_length=1, max_length=64)
@@ -673,14 +770,46 @@ class WebChatThreadStatesV1(WebsiteContractV1):
     # Run concurrently switch stays locked for them; busy_session_keys can end
     # sooner (a reply wait times out or the gateway restarts).
     open_request_session_keys: tuple[str, ...] = ()
+    # Listed threads whose running request agents work on now, from the agents' signed records matched to the
+    # thread's own running request (request_agents_service.working). The page pulses their trail triangles.
+    working: tuple[WebChatThreadWorkingV1, ...] = ()
+    # Listed threads waiting for another request or holding live coordination claims (from tasks.inventory, §7.8).
+    coordination: tuple[WebChatThreadCoordinationV1, ...] = ()
+
+
+# How many threads the sidebar lists. The sessions route and every live read
+# use this one value, so the revision covers exactly the threads a page shows.
+# Snoozed and dismissed threads count toward it (there is no paging yet).
+WEB_CHAT_THREAD_LIST_LIMIT = 100
 
 
 def web_chat_threads_revision(threads: list[WebChatThread]) -> str:
     """Digest of what the thread list shows, so pages refetch only on change."""
 
-    # The Run concurrently setting is shown too (the switch below Send).
+    # The Run concurrently setting is shown too (the switch below Send), and
+    # so is where each thread sits: pinned, snoozed until when, woke,
+    # dismissed, or waiting on the person. A wake or return is derived when
+    # the list is read, so it changes the revision on the next live page.
+    # Message snippets and times are left out: pages update them from the
+    # transcript events they already receive, without refetching the list.
+    # The agent trail is in (a new turn or agent type redraws the row); who
+    # works now is not, since every live read carries it (``working``).
     shown = sorted(
-        (thread.session_key, thread.session_alias or "", thread.title or "", thread.parallel_thread)
+        (
+            thread.session_key,
+            thread.session_alias or "",
+            thread.title or "",
+            thread.parallel_thread,
+            thread.pinned,
+            thread.list_state.value if thread.list_state else "",
+            thread.snoozed_until or "",
+            thread.needs_you.value if thread.needs_you else "",
+            [
+                [entry.agent.agent_type, entry.agent.lead] if entry.agent is not None else []
+                for entry in thread.trail.entries
+            ],
+            thread.trail.has_older,
+        )
         for thread in threads
     )
     encoded = json.dumps(shown, separators=(",", ":")).encode()
@@ -788,6 +917,37 @@ class GatewaySessionAliasConflict(ValueError):
     """Raised when a requested session alias is owned by another session."""
 
 
+class WebChatThreadAction(StrEnum):
+    """A change to where a Web Chat thread sits in the person's list (``thread_action``)."""
+
+    PIN = "pin"
+    UNPIN = "unpin"
+    SNOOZE = "snooze"
+    DISMISS = "dismiss"
+    # Back from snooze or dismiss right away (the menu's Restore).
+    RESTORE = "restore"
+    # Sent by the page when the person opens a woke thread: clears the Woke
+    # mark only if the thread is still woke by the gateway's own rule, so a
+    # page with an old copy of the list cannot undo a newer snooze or dismiss.
+    CLEAR_WOKE = "clear_woke"
+
+
+# The refusal for an unknown ``thread_action``, built from the actions so a new
+# one is never missing from it (the gateway route and the aesthetic preview).
+WEB_CHAT_THREAD_ACTION_REFUSAL = "thread_action must be one of: " + ", ".join(
+    action.value for action in WebChatThreadAction
+) + "."
+
+
+class WebChatThreadPlacementResult(StrEnum):
+    """What a thread placement change did; someone else's or a missing thread is not found."""
+
+    SAVED = "saved"
+    # ``clear_woke`` on a thread that is not woke (any more): nothing to change.
+    UNCHANGED = "unchanged"
+    NOT_FOUND = "not_found"
+
+
 class WebChatParallelSettingResult(StrEnum):
     """What a change to a thread's Run concurrently switch did.
 
@@ -867,10 +1027,26 @@ class WebSessionApplication(Protocol):
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
-        limit: int = 50,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+        include_last_message: bool = False,
     ) -> list[WebChatThread]:
         """List the Web Chat threads an authenticated identity sees, named (web_chat_threads)."""
+
+    def set_web_chat_thread_placement(
+        self,
+        *,
+        session_key: str,
+        action: WebChatThreadAction,
+        owner_canonical_user_id: str | None,
+        snooze_until: str | None = None,
+        seen_sequence: int | None = None,
+    ) -> WebChatThreadPlacementResult:
+        """Pin, unpin, snooze, dismiss or restore one of the person's threads.
+
+        Raises ``InvalidThreadPlacement`` for a snooze time or seen sequence
+        the gateway refuses.
+        """
 
     def can_access_web_chat_session(
         self,
@@ -912,7 +1088,7 @@ class WebSessionApplication(Protocol):
     def web_chat_thread_states(
         self,
         *,
-        owner_canonical_user_id: str | None,
+        owner_canonical_user_id: str,
     ) -> WebChatThreadStatesV1:
         """Return the live thread-list revision, busy threads and open requests for one owner."""
 
@@ -973,6 +1149,9 @@ class WebTranscriptApplication(Protocol):
         limit: int,
     ) -> WebTranscriptHistoryPageV1 | None:
         """Return one visible session page or ``None`` when inaccessible."""
+
+    def count_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int | None:
+        """Ordinary messages in one visible thread (the hover preview), or ``None`` when inaccessible."""
 
     def list_events(
         self,
@@ -1143,6 +1322,12 @@ class WebOperationsApplication(Protocol):
     ) -> WebScheduleControlResultV1:
         """Apply one exact schedule lifecycle action."""
 
+    async def control_web_chat_schedule_kind_default(
+        self,
+        request: WebScheduleKindDefaultControlRequestV1,
+    ) -> WebScheduleKindDefaultControlResultV1:
+        """Set or remove one team-wide schedule kind default (administrators only)."""
+
     async def emit_delivery_event(self, event: GatewayDeliveryEvent) -> bool:
         """Emit a normalized delivery event through the configured output port."""
 
@@ -1209,7 +1394,13 @@ class FileRetentionApplication(Protocol):
         upload_days: object,
         scratch_days: object,
         output_days: object,
+        quiet_scheduled_runs_days: object = ...,
+        audit_history_days: object = ...,
+        activity_events_days: object = ...,
+        schedule_receipts_days: object = ...,
+        execution_records_days: object = ...,
         person_step_gb: object,
+        team_step_gb: object = ...,
         nearing_limit_percent: object,
         nearly_full_percent: object,
     ) -> FileRetentionPage:
@@ -1218,6 +1409,24 @@ class FileRetentionApplication(Protocol):
         Raises ``FileRetentionRefused``, ``FileRetentionInvalid`` or ``FileRetentionConflict``;
         nothing is saved then.
         """
+
+
+@runtime_checkable
+class ExecutionSSHApplication(Protocol):
+    """Settings > Tasks > Brokered SSH (``assistant_gateway.execution_ssh.GatewayExecutionSSH``)."""
+
+    def page(self, *, person_id: str) -> ExecutionSSHPage:
+        """Enrolled SSH targets and delegated sessions for administrators."""
+
+    async def revoke_target(
+        self, *, person_id: str, target_id: str
+    ) -> ExecutionSSHRevokeResult:
+        """Revoke one enrolled SSH target and stop any live sessions targeting it."""
+
+    async def revoke_session(
+        self, *, person_id: str, session_id: str
+    ) -> ExecutionSSHRevokeResult:
+        """Revoke and terminate one delegated SSH session."""
 
 
 class WebsiteGatewayApplication(GatewayApplication, Protocol):
@@ -1266,3 +1475,7 @@ class WebsiteGatewayApplication(GatewayApplication, Protocol):
     @property
     def file_retention(self) -> FileRetentionApplication:
         """Return Settings > Team > File Retention: how long uploads and scratch files are kept."""
+
+    @property
+    def execution_ssh(self) -> ExecutionSSHApplication:
+        """Return Settings > Tasks > Brokered SSH: enrolled targets and delegated sessions."""

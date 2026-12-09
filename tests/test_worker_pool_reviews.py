@@ -201,7 +201,7 @@ async def _review_instructions(monkeypatch, details: dict) -> str:
     )
     captured: dict = {}
 
-    async def admit(*, task_request, msg_header, msg_meta, **_kwargs) -> None:
+    async def admit(*, task_request, msg_header, msg_meta) -> None:
         captured["task"] = task_request
 
     agent = SimpleNamespace(id="lead", name="lead", team_id="team", _handle_task_request=admit)
@@ -239,21 +239,15 @@ async def test_a_problem_of_failed_starts_ends_with_the_first_ready_worker(world
 
 
 class _Queues:
-    """The two queue reads observe() makes; one type's queue cannot be read this pass."""
+    """Protocol 1 pool consumer reads observe() makes; one type's queue cannot be read this pass."""
 
     def __init__(self, unreadable: str) -> None:
         self.unreadable = unreadable
 
-    async def ensure_worker_queue(self, agent_type: str) -> None:
-        return None
-
-    async def worker_queue_state(self, agent_type: str):
+    async def protocol1_pool_queue_state(self, agent_type: str):
         if agent_type == self.unreadable:
             return None
         return SimpleNamespace(waiting=2, asking=0, unacknowledged=0)
-
-    async def oldest_worker_queue_message_at(self, agent_type: str):
-        return datetime.now(timezone.utc) - timedelta(seconds=30)
 
 
 # -- round 3: advice by the kind of failure, and a queue that cannot be created ----
@@ -276,20 +270,15 @@ def _nats_crash(wrapped: bool = False) -> str:
 
 
 class _QueueAdapter:
-    """observe()'s queue reads; one type's queue creation fails with ``error`` until ``error`` is None."""
+    """observe()'s protocol 1 pool consumer reads; one type fails with ``error`` until ``error`` is None."""
 
     def __init__(self, failing: str, error) -> None:
         self.failing, self.error = failing, error
 
-    async def ensure_worker_queue(self, agent_type: str) -> None:
+    async def protocol1_pool_queue_state(self, agent_type: str):
         if agent_type == self.failing and self.error is not None:
             raise self.error
-
-    async def worker_queue_state(self, agent_type: str):
         return SimpleNamespace(waiting=0, asking=0, unacknowledged=0)
-
-    async def oldest_worker_queue_message_at(self, agent_type: str):
-        return None
 
 
 def _queue_world(world, monkeypatch, error):
@@ -302,7 +291,6 @@ def _queue_world(world, monkeypatch, error):
                         lambda _agent: ScheduleWorkersConfig())
     world.agent._local_team_runtime = SimpleNamespace(agent_types=lambda: (WORKER_TYPE, "Queueless"),
                                                       local_workers=lambda _team: ())
-    world.agent._ensured_worker_queues = set()
     world.agent._worker_pool_snapshot = {}
     adapter = _QueueAdapter("Queueless", error)
     world.agent._ensure_nats_transport_adapter = lambda: adapter
@@ -311,7 +299,7 @@ def _queue_world(world, monkeypatch, error):
 
 @pytest.mark.asyncio
 async def test_a_queue_nats_refuses_to_create_is_reported_from_the_second_pass(world, monkeypatch):
-    """Review finding GEN-3 (round 3): the type's queue at the consumer limit reaches TeamArchitect and administrators."""
+    """Review finding GEN-3 (round 3): a NATS refusal inspecting the pool consumer reaches TeamArchitect and administrators."""
 
     from nats.js.errors import BadRequestError
 
@@ -335,14 +323,14 @@ async def test_a_queue_nats_refuses_to_create_is_reported_from_the_second_pass(w
     instructions = reviews._instructions(incident, recurring=False, recurrences=1, settings=_settings())
     (finding,) = [f for f in world.told[-1] if f.subject_id == f"Queueless:{INCIDENT_START_FAILED}"]
     for shown in (instructions, finding.message.text):
-        assert "cannot be created" in shown and "NATS 10026" in shown
+        assert "cannot be read or is not provisioned" in shown and "NATS 10026" in shown
         assert "no worker of this type can take tasks until its queue exists" in shown
         assert "check the NATS server" in shown
         assert "launcher refuses" not in shown
         # Critique C09: the log line written for it, not the start events.
-        assert "event=worker_pool_queue_create_failed" in shown and "event=worker_start_failed" not in shown
+        assert "event=worker_pool_queue_inspect_failed" in shown and "event=worker_start_failed" not in shown
 
-    adapter.error = None  # the queue can be created again: the row ends
+    adapter.error = None  # the queue can be inspected again: the row ends
     await reconcile()
     assert "Queueless" not in world.agent._pool_refusals_in_row
     assert "queue_unavailable" not in world.agent._worker_pool_snapshot["pools"]["Queueless"]

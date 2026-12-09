@@ -24,9 +24,9 @@ from pathlib import Path
 import pytest
 
 from team_transfer.access import AccessSection
-from transfer_codec.container import TransferFileError, TransferReader
-from transfer_codec.crypto import new_key_derivation
-from transfer_codec.format import SectionDocumentV1
+from team_transfer.container import TransferFileError, TransferReader
+from team_transfer.crypto import new_key_derivation
+from team_transfer.format import SectionDocumentV1
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.registry import TRANSFER_SECTIONS
@@ -42,46 +42,52 @@ PASSPHRASE = "correct horse battery staple"
 
 
 def test_previous_release_sections_read_and_validate_with_current_record_models():
-    # The broker owns its own conversion steps in BROKER_CREDENTIALS_UPGRADES.
-    from secure_tool_broker.credential_transfer_api import (
-        BROKER_CREDENTIALS_SCHEMA_VERSION,
-        BROKER_CREDENTIALS_UPGRADES,
-        upgrade_credential_records,
-    )
+    # The broker registers its own conversion steps; load them like the broker does.
+    import secure_tool_broker.credential_transfer_api  # noqa: F401
 
     sections = {section.name: section for section in TRANSFER_SECTIONS}
     fixtures = json.loads(FIXTURES.read_text())
-    for version, target in BROKER_CREDENTIALS_UPGRADES:
-        assert version == fixtures["broker_credentials"]["schema_version"]
-        assert target == BROKER_CREDENTIALS_SCHEMA_VERSION
-    assert not any(name == "broker_credentials" for name, _version, _target in SECTION_UPGRADES), (
-        "broker_credentials steps belong in secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES"
-    )
     for name, version, target in SECTION_UPGRADES:
         # The schedule section changed three times while retaining the frozen
         # source fixture; versions 4 and 5 were exported by stable releases
         # (v0.9.6, and v0.9.7 to v0.9.8).
         allowed = {fixtures[name]["schema_version"]}
+        # Schedules versions 4..10 have real export/import cases (v4/v5 from stable
+        # releases v0.9.6-v0.9.8, v6/v7/v9/v10 in test_team_transfer_schedules, and
+        # v3-v6 legacy context upgrades below).
         if name == "schedules":
-            allowed.update({4, 5})
-        # Settings versions 6, 7 and 8 have real export/import cases in
-        # test_team_transfer_settings; version 8's keeps the skill
-        # semantic review turned off.
+            allowed.update({4, 5, 6, 7, 8, 9, 10})
+        # Settings versions 6 to 20 have real export/import cases in
+        # test_team_transfer_settings, including keep-forever output retention, the
+        # retired presence setting (8 and main's 9), version 8 keeping the skill
+        # semantic review off, for 9 both main's semantic-review choice and this
+        # branch's pre-release shape, for every one the retired concurrency key, for
+        # 11 the queue settings taking their defaults, for 12 the api_request_user_agent
+        # default, for 13 the SSH network guardrail settings taking their defaults, for
+        # 15 the blob settings taking their defaults, for 16 the timed-wait limits
+        # taking their defaults, for 17 the agent capture notice taking its default,
+        # for 18 agent.tool_presentation taking its default, for 19 dropping
+        # the retired ua_attachments object-store settings, for 20 taking
+        # the 14-day default for agent.schedule_workers.retention_days, for
+        # 21 taking defaults for the retention database row retention section,
+        # for 22 taking the 5 GB default for gateway.storage_warnings.team_step_gb,
+        # for 23 taking defaults for agent.memory.review.fact_summary_min_chars/max_chars,
+        # for 24 dropping retired transport.nats_user/nats_password/credentials_file,
+        # for 25 taking the default ['hub_and_spoke'] for agent.allowed_topologies,
+        # for 26 taking defaults for team steering hold timers (15/300/30),
+        # for 27 taking defaults for cut-off waiting rules (86400/300/partial_result),
+        # and for 28 taking the new default 20 for agent.knowledge.limits.new_pages_per_work.
         if name == "settings":
-            allowed.update((6, 7, 8))
-        # Access version 4 has a real export/import case in
-        # test_team_transfer_access.
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28))
+        # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
-            allowed.add(4)
+            allowed.update({4, 5})
         assert version in allowed, f"the conversion step from {name} version {version} has no supported export case"
         assert target == sections[name].schema_version
     for name, raw in fixtures.items():
         section = sections[name]
         document = SectionDocumentV1.model_validate(raw)
-        if name == "broker_credentials":
-            converted = upgrade_credential_records(document)
-        else:
-            converted = upgrade_records(document, section.schema_version)
+        converted = upgrade_records(document, section.schema_version)
         if name == "settings":
             # The last stable release's version 6 reads through its own step too.
             as_six = SectionDocumentV1.model_validate({**raw, "schema_version": 6})
@@ -106,6 +112,57 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
             ]
             # The Markdown parses into this version's ScheduledMessage.
             assert schedule.schedule.document["schedule_id"] == "sched_previous"
+
+
+@pytest.mark.parametrize("source_version", [3, 4, 5, 6])
+def test_v3_to_v6_schedules_with_legacy_signed_context_upgrade_to_v7_keeping_owner_vouched(
+    source_version: int,
+) -> None:
+    """A 0.9 export (schedules v3-v6) carrying a SignedTaskContextV1 strips the legacy wrapper
+    during the v7 upgrade while keeping owner_vouched so the schedule validates and imports."""
+
+    import yaml
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    raw = json.loads(FIXTURES.read_text())["schedules"]
+    raw["schema_version"] = source_version
+    sched_record = next(rec for rec in raw["records"] if rec["kind"] == "schedule")
+    sched_record["schedule"]["owner_vouched"] = True
+    md = sched_record["schedule"]["markdown"]
+    match = _BLOCK.search(md)
+    assert match is not None
+    doc = yaml.safe_load(match.group(1))
+    doc["payload_meta"]["gateway_context"]["task_context"] = {
+        "context": {
+            "schema_version": 1,
+            "context_id": "task_context_legacy_v6",
+            "issuer": "gateway",
+            "team_id": "team_a",
+            "person_id": "usr_ana",
+            "person_roles": ["owner"],
+            "issued_at_utc": "2026-10-12T15:55:19Z",
+            "expires_at_utc": "2026-10-19T15:55:19Z",
+        },
+        "key_id": "gateway-old",
+        "signature": "AAAA",
+    }
+    sched_record["schedule"]["markdown"] = (
+        md[: match.start()]
+        + "```yaml\n"
+        + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+        + "```"
+        + md[match.end() :]
+    )
+
+    converted = upgrade_records(SectionDocumentV1.model_validate(raw), SchedulesSection.schema_version)
+    [schedule] = [
+        SchedulesSection.record_model.model_validate(record).schedule
+        for record in converted
+        if record["kind"] == "schedule"
+    ]
+    assert schedule.owner_vouched is True
+    assert schedule.document["payload_meta"]["gateway_context"]["task_context"] is None
 
 
 def _run_cli(*argv: str) -> None:
@@ -136,7 +193,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8 and 9.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 and 29.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),
@@ -168,7 +225,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
         assert message.startswith(expected_problem)
         assert f"exported by an older release ({source_release})" in message
         assert "Repeat with newer releases until this release can read the file." in message
-        assert "See the 'Moving a team to a new version' guide for the required releases." in message
+        assert "See the 'Moving a team to a fresh instance' guide for the required releases." in message
 
     # The CLI requires a saved review before writing. Exercise the write-capable
     # service directly to prove an unsupported file never creates the target.

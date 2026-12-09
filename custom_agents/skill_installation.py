@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import errno
 import json
 import logging
 import os
@@ -12,12 +13,24 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, ClassVar, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 import yaml
 
+from access_control import safe_open
 from access_control.changes import ChangeApproval
+from access_control.safe_open import UnsafePath
+from old_file_cleanup import (
+    FOLDER_FLAGS,
+    SKIPPED_CANNOT_REMOVE,
+    SKIPPED_NOT_FILE_OR_FOLDER,
+    OldFilesRemoved,
+    note_open_failure,
+    note_skipped,
+    remove_folder_tree,
+    retention_cutoff,
+)
 from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_access
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
@@ -75,7 +88,12 @@ SKILL_INSTALLATION_PLAN_SCHEMA_VERSION = 3
 SKILL_INSTALLATION_PLAN_TTL_SECONDS = 24 * 60 * 60
 TEAM_SKILL_INSTALL_CHANGE_KIND = "team_skill_install"
 DEFAULT_SKILLSPECTOR_EXECUTABLE = "skillspector"
+SKILL_STAGING_RETENTION_DAYS = 7
 _CHANGE_ID_PATTERN = re.compile(r"skill_install_[0-9a-f]{12}\Z")
+_UNINSTALL_CHANGE_ID_PATTERN = re.compile(r"skill_uninstall_[0-9a-f]{12}\Z")
+_MAX_STAGED_PLAN_JSON_BYTES = 2 * 1024 * 1024
+_PLAN_READ_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+_SKIPPED_CORRUPT_PLAN = "corrupt_plan"
 _COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}\Z")
 # The staging gate's log line (_require_assessment_passed): identifiers and the
 # report's codes only, never file names, details or provider text.
@@ -1222,6 +1240,39 @@ class SkillInstallationService:
         )
 
 
+def _expected_attestation_digest(
+    *,
+    skill_name: str,
+    attestation: Mapping[str, Any],
+) -> str:
+    if not isinstance(attestation, Mapping):
+        raise PermissionError("Managed skill attestation is unreadable.")
+    if attestation.get("skill_name") != skill_name:
+        raise PermissionError("Managed skill attestation targets another skill.")
+    return verify_sha256(
+        str(attestation.get("tree_sha256") or ""), field_name="tree_sha256"
+    )
+
+
+def verify_managed_skill_attestation_digest(
+    *,
+    skill_name: str,
+    attestation: Mapping[str, Any],
+    tree_sha256: str,
+) -> str:
+    """Verify an attested ``skill_name`` and ``tree_sha256`` without touching disk."""
+
+    expected = _expected_attestation_digest(
+        skill_name=skill_name, attestation=attestation
+    )
+    actual = verify_sha256(tree_sha256, field_name="tree_sha256")
+    if actual != expected:
+        raise PermissionError(
+            "Managed skill contents changed after their reviewed installation."
+        )
+    return actual
+
+
 def verify_managed_skill_attestation_paths(
     *,
     skill_path: Path,
@@ -1247,18 +1298,17 @@ def verify_managed_skill_attestation_paths(
         attestation = json.loads(attestation_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise PermissionError("Managed skill attestation is unreadable.") from exc
-    if (
-        attestation.get("skill_name") != resolved.name
-        or Path(str(attestation.get("installed_path") or "")).resolve() != resolved
-    ):
+    if not isinstance(attestation, Mapping):
+        raise PermissionError("Managed skill attestation is unreadable.")
+    if Path(str(attestation.get("installed_path") or "")).resolve() != resolved:
         raise PermissionError("Managed skill attestation targets another skill.")
-    expected = verify_sha256(attestation.get("tree_sha256"), field_name="tree_sha256")
+    _expected_attestation_digest(skill_name=resolved.name, attestation=attestation)
     actual = build_skill_tree_manifest(resolved).tree_sha256
-    if actual != expected:
-        raise PermissionError(
-            "Managed skill contents changed after their reviewed installation."
-        )
-    return actual
+    return verify_managed_skill_attestation_digest(
+        skill_name=resolved.name,
+        attestation=attestation,
+        tree_sha256=actual,
+    )
 
 
 def verify_managed_skill_attestation(agent: Any, skill_path: Path) -> Optional[str]:
@@ -1279,8 +1329,431 @@ def verify_managed_skill_attestation(agent: Any, skill_path: Path) -> Optional[s
     )
 
 
+@dataclass(kw_only=True)
+class SkillStagingPruneResult(OldFilesRemoved):
+    """What one cleanup of expired ``runtime/skill-installation`` staging artifacts removed."""
+
+    SKIPPED_EVENT: ClassVar[str] = "skill_staging_prune_skipped"
+
+    retention_days: int = SKILL_STAGING_RETENTION_DAYS
+    plans_removed: int = 0
+    quarantine_removed: int = 0
+
+    def instruction_sentence(self) -> str:
+        """One sentence for InternalImprovementAgent's run instructions."""
+
+        if self.retention_days <= 0:
+            return "Expired skill-installation staging cleanup is turned off."
+        return (
+            f"Before this review, trusted maintenance removed {self.plans_removed} expired "
+            f"never-applied skill plans and {self.quarantine_removed} quarantine folders "
+            f"({self.files_removed} files, {self.bytes_removed} bytes) older than "
+            f"{self.retention_days} days and left {self.skipped} links or unreadable entries in place."
+        )
+
+
+def _open_skill_staging_root(
+    skill_installation_dir: Path, result: SkillStagingPruneResult
+) -> int | None:
+    target = skill_installation_dir.expanduser().absolute()
+    try:
+        if target != target.parent:
+            return safe_open.open_directory(target.parent.resolve(), (target.name,))
+        return safe_open.open_root(target)
+    except UnsafePath as exc:
+        if exc.reason == safe_open.REASON_NOT_FOUND or (
+            exc.reason == safe_open.REASON_ROOT_UNAVAILABLE and isinstance(exc.__cause__, FileNotFoundError)
+        ):
+            return None
+        note_open_failure(result, target, exc)
+        return None
+
+
+def _open_staging_subdir(
+    root_fd: int, name: str, shown: Path, result: SkillStagingPruneResult
+) -> tuple[int | None, bool]:
+    """Open ``name`` below ``root_fd`` without following links; returns ``(fd, ok)``.
+
+    A genuinely absent directory (``FileNotFoundError``) returns ``(None, True)``; a symlink,
+    permission error, or non-directory returns ``(None, False)`` so callers never mistake an
+    unreadable reference directory (``receipts/``, ``plans/``) for an empty one.
+    """
+
+    try:
+        return os.open(name, FOLDER_FLAGS, dir_fd=root_fd), True
+    except FileNotFoundError:
+        return None, True
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return None, False
+
+
+def _entry_exists_no_follow(dir_fd: int | None, name: str) -> bool:
+    if dir_fd is None:
+        return False
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Fail-safe: treat unreadable entries as present so referenced artifacts stay intact.
+        return True
+
+
+def _read_plan_expiry(
+    dir_fd: int, name: str, shown: Path, result: SkillStagingPruneResult
+) -> datetime | None:
+    """Read raw JSON ``expires_at_utc`` without enforcing current schema_version or following links."""
+
+    try:
+        fd = os.open(name, _PLAN_READ_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+            return None
+        if info.st_size > _MAX_STAGED_PLAN_JSON_BYTES:
+            note_skipped(result, shown, _SKIPPED_CORRUPT_PLAN, failed=True)
+            return None
+        with os.fdopen(os.dup(fd), "rb") as reader:
+            raw = json.loads(reader.read(_MAX_STAGED_PLAN_JSON_BYTES + 1).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        note_skipped(result, shown, _SKIPPED_CORRUPT_PLAN, failed=True)
+        return None
+    finally:
+        os.close(fd)
+    if not isinstance(raw, Mapping):
+        note_skipped(result, shown, _SKIPPED_CORRUPT_PLAN, failed=True)
+        return None
+    raw_expires = raw.get("expires_at_utc")
+    if not isinstance(raw_expires, str) or not raw_expires.strip():
+        note_skipped(result, shown, _SKIPPED_CORRUPT_PLAN, failed=True)
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw_expires.strip())
+    except ValueError:
+        note_skipped(result, shown, _SKIPPED_CORRUPT_PLAN, failed=True)
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+
+
+def _unlink_regular_file(
+    dir_fd: int | None, name: str, shown: Path, result: SkillStagingPruneResult
+) -> bool:
+    if dir_fd is None:
+        return False
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+        return False
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            note_skipped(result, shown, SKIPPED_CANNOT_REMOVE, failed=True)
+        return False
+    result.files_removed += 1
+    result.bytes_removed += info.st_size
+    return True
+
+
+def _remove_quarantine_folder(
+    quarantine_fd: int | None, change_id: str, root: Path, result: SkillStagingPruneResult
+) -> bool:
+    """Remove ``quarantine/<change_id>`` if present; False means it could not be safely removed."""
+
+    if quarantine_fd is None:
+        return True
+    shown = root / "quarantine" / change_id
+    try:
+        info = os.stat(change_id, dir_fd=quarantine_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+        return False
+    if not remove_folder_tree(quarantine_fd, change_id, shown, result):
+        return False
+    result.quarantine_removed += 1
+    return True
+
+
+def _remove_report_if_present(
+    reports_fd: int | None, name: str, shown: Path, result: SkillStagingPruneResult
+) -> bool:
+    """Remove an optional scan report file; False means it exists but could not be safely removed."""
+
+    if reports_fd is None:
+        return True
+    try:
+        info = os.stat(name, dir_fd=reports_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        note_open_failure(result, shown, exc)
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+        return False
+    try:
+        os.unlink(name, dir_fd=reports_fd)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if exc.errno != errno.ENOENT:
+            note_skipped(result, shown, SKIPPED_CANNOT_REMOVE, failed=True)
+            return False
+        return True
+    result.files_removed += 1
+    result.bytes_removed += info.st_size
+    return True
+
+
+def _prune_one_install_plan(
+    subdirs: Mapping[str, int | None],
+    root: Path,
+    name: str,
+    cutoff_dt: datetime,
+    result: SkillStagingPruneResult,
+) -> None:
+    if not name.endswith(".json"):
+        return
+    change_id = name[:-5]
+    if not _CHANGE_ID_PATTERN.fullmatch(change_id):
+        return
+    receipts_fd = subdirs["receipts"]
+    plans_fd = subdirs["plans"]
+    if plans_fd is None or _entry_exists_no_follow(receipts_fd, name):
+        return
+    expires_at = _read_plan_expiry(plans_fd, name, root / "plans" / name, result)
+    if expires_at is None or expires_at > cutoff_dt or _entry_exists_no_follow(receipts_fd, name):
+        return
+    # Remove quarantine and reports before unlinking the plan so a mid-sweep crash or
+    # symlinked/unremovable artifact leaves the plan behind for the next pass to retry.
+    if not _remove_quarantine_folder(subdirs["quarantine"], change_id, root, result):
+        return
+    reports_fd = subdirs["reports"]
+    if not _remove_report_if_present(
+        reports_fd, f"{change_id}.json", root / "reports" / f"{change_id}.json", result
+    ):
+        return
+    if not _remove_report_if_present(
+        reports_fd,
+        f"{change_id}.semantic.json",
+        root / "reports" / f"{change_id}.semantic.json",
+        result,
+    ):
+        return
+    if _unlink_regular_file(plans_fd, name, root / "plans" / name, result):
+        result.plans_removed += 1
+
+
+def _prune_expired_install_plans(
+    subdirs: Mapping[str, int | None],
+    root: Path,
+    cutoff_dt: datetime,
+    result: SkillStagingPruneResult,
+) -> None:
+    plans_fd = subdirs["plans"]
+    if plans_fd is None:
+        return
+    for name in os.listdir(plans_fd):
+        _prune_one_install_plan(subdirs, root, name, cutoff_dt, result)
+
+
+def _prune_orphan_quarantine(
+    subdirs: Mapping[str, int | None],
+    root: Path,
+    cutoff: float,
+    result: SkillStagingPruneResult,
+) -> None:
+    quarantine_fd = subdirs["quarantine"]
+    if quarantine_fd is None:
+        return
+    plans_fd = subdirs["plans"]
+    for name in os.listdir(quarantine_fd):
+        shown = root / "quarantine" / name
+        try:
+            info = os.stat(name, dir_fd=quarantine_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            note_open_failure(result, shown, exc)
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+            continue
+        if not _CHANGE_ID_PATTERN.fullmatch(name):
+            continue
+        if _entry_exists_no_follow(plans_fd, f"{name}.json"):
+            continue
+        if info.st_mtime < cutoff and remove_folder_tree(quarantine_fd, name, shown, result):
+            result.quarantine_removed += 1
+
+
+def _report_change_id(name: str) -> str | None:
+    if name.endswith(".semantic.json"):
+        candidate = name[:-14]
+    elif name.endswith(".json"):
+        candidate = name[:-5]
+    else:
+        return None
+    return candidate if _CHANGE_ID_PATTERN.fullmatch(candidate) else None
+
+
+def _prune_orphan_reports(
+    subdirs: Mapping[str, int | None],
+    root: Path,
+    cutoff: float,
+    result: SkillStagingPruneResult,
+) -> None:
+    """Sweep scan reports left behind by refused or crashed staging once older than ``cutoff``."""
+
+    reports_fd = subdirs["reports"]
+    if reports_fd is None:
+        return
+    plans_fd = subdirs["plans"]
+    receipts_fd = subdirs["receipts"]
+    for name in os.listdir(reports_fd):
+        change_id = _report_change_id(name)
+        if change_id is None:
+            continue
+        plan_name = f"{change_id}.json"
+        if _entry_exists_no_follow(plans_fd, plan_name) or _entry_exists_no_follow(receipts_fd, plan_name):
+            continue
+        shown = root / "reports" / name
+        try:
+            info = os.stat(name, dir_fd=reports_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            note_open_failure(result, shown, exc)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            note_skipped(result, shown, SKIPPED_NOT_FILE_OR_FOLDER)
+            continue
+        if info.st_mtime < cutoff:
+            _unlink_regular_file(reports_fd, name, shown, result)
+
+
+def _prune_expired_uninstall_plans(
+    subdirs: Mapping[str, int | None],
+    root: Path,
+    cutoff_dt: datetime,
+    result: SkillStagingPruneResult,
+) -> None:
+    plans_fd = subdirs["uninstallation-plans"]
+    if plans_fd is None:
+        return
+    receipts_fd = subdirs["uninstallation-receipts"]
+    for name in os.listdir(plans_fd):
+        if not name.endswith(".json"):
+            continue
+        change_id = name[:-5]
+        if not _UNINSTALL_CHANGE_ID_PATTERN.fullmatch(change_id):
+            continue
+        if _entry_exists_no_follow(receipts_fd, name):
+            continue
+        expires_at = _read_plan_expiry(plans_fd, name, root / "uninstallation-plans" / name, result)
+        if expires_at is None or expires_at > cutoff_dt:
+            continue
+        if _entry_exists_no_follow(receipts_fd, name):
+            continue
+        if _unlink_regular_file(plans_fd, name, root / "uninstallation-plans" / name, result):
+            result.plans_removed += 1
+
+
+def prune_expired_skill_staging(
+    skill_installation_dir: Path,
+    *,
+    retention_days: int = SKILL_STAGING_RETENTION_DAYS,
+    now: float | None = None,
+) -> SkillStagingPruneResult:
+    """Remove expired never-applied skill staging artifacts older than ``retention_days``.
+
+    Sweeps ``plans/``, ``quarantine/``, ``reports/``, and ``uninstallation-plans/`` inside
+    ``skill_installation_dir`` without following symlinks, preserving active/unexpired plans,
+    applied receipts and their reports, ``installed/``, ``attestations/``, and ``removed/``.
+    """
+
+    result = SkillStagingPruneResult(retention_days=retention_days)
+    if retention_days <= 0:
+        logger.info(
+            "Skill-installation staging cleanup is turned off. "
+            "event=skill_staging_prune_disabled retention_days=%s",
+            retention_days,
+        )
+        return result
+    root = skill_installation_dir.expanduser().absolute()
+    root_fd = _open_skill_staging_root(root, result)
+    if root_fd is None:
+        return result
+    cutoff = retention_cutoff(retention_days, now)
+    cutoff_dt = datetime.fromtimestamp(cutoff, tz=timezone.utc)
+    subdir_names = (
+        "plans",
+        "quarantine",
+        "reports",
+        "receipts",
+        "uninstallation-plans",
+        "uninstallation-receipts",
+    )
+    subdirs: dict[str, int | None] = {}
+    failed_subdirs: set[str] = set()
+    try:
+        for name in subdir_names:
+            fd, ok = _open_staging_subdir(root_fd, name, root / name, result)
+            subdirs[name] = fd
+            if not ok:
+                failed_subdirs.add(name)
+        if not ({"receipts", "quarantine", "reports"} & failed_subdirs):
+            _prune_expired_install_plans(subdirs, root, cutoff_dt, result)
+        if "plans" not in failed_subdirs:
+            _prune_orphan_quarantine(subdirs, root, cutoff, result)
+        if "plans" not in failed_subdirs and "receipts" not in failed_subdirs:
+            _prune_orphan_reports(subdirs, root, cutoff, result)
+        if "uninstallation-receipts" not in failed_subdirs:
+            _prune_expired_uninstall_plans(subdirs, root, cutoff_dt, result)
+    finally:
+        for fd in subdirs.values():
+            if fd is not None:
+                os.close(fd)
+        os.close(root_fd)
+    logger.info(
+        "Expired skill-installation staging artifacts were pruned. event=skill_staging_pruned "
+        "retention_days=%s plans_removed=%s quarantine_removed=%s files_removed=%s "
+        "bytes_removed=%s folders_removed=%s skipped=%s",
+        result.retention_days,
+        result.plans_removed,
+        result.quarantine_removed,
+        result.files_removed,
+        result.bytes_removed,
+        result.folders_removed,
+        result.skipped,
+    )
+    return result
+
+
 __all__ = [
     "DEFAULT_SKILLSPECTOR_EXECUTABLE",
+    "SKILL_STAGING_RETENTION_DAYS",
     "TEAM_SKILL_INSTALL_CHANGE_KIND",
     "SKILL_INSTALLATION_PLAN_SCHEMA_VERSION",
     "SkillInstallPlan",
@@ -1288,8 +1761,11 @@ __all__ = [
     "SkillInstallationPaths",
     "SkillInstallationService",
     "SkillInstallationSettings",
+    "SkillStagingPruneResult",
     "managed_skill_directory_for_runtime_config",
+    "prune_expired_skill_staging",
     "resolve_skill_installation_paths",
     "verify_managed_skill_attestation",
+    "verify_managed_skill_attestation_digest",
     "verify_managed_skill_attestation_paths",
 ]

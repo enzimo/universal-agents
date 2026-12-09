@@ -6,17 +6,17 @@
     {
       "filename": "TransferManifestV1.schema.json",
       "model": "TransferManifestV1",
-      "sha256": "a0cdf12f0ce49d6e1ce814ec2fd943e4926dc4988f08bdb7a785cbca3bfb5ddb"
+      "sha256": "352861276fb73bc205e6d9a0f5bad0267fc9b3c5567b0df79d7572ad3b9a85f9"
     },
     {
       "filename": "SectionDocumentV1.schema.json",
       "model": "SectionDocumentV1",
-      "sha256": "df68d9f790bf994c47814de5c62cfb012c793ae95561c992bf8cb20e78c8718f"
+      "sha256": "1521965ae8d477ff71ed419a534b9248ff3ee2f97566b66c7174bb58d8d9ea32"
     },
     {
       "filename": "ImportReviewV1.schema.json",
       "model": "ImportReviewV1",
-      "sha256": "1798b1f466b2bf16f903f3b72780f295cd58e9ceeb94fe68f787b8ddb18e35de"
+      "sha256": "3726bd9d678fbf32234b21e746463443dcbe8177adc2894d13313c95df5a24d9"
     },
     {
       "filename": "SettingV1.schema.json",
@@ -71,7 +71,7 @@
     {
       "filename": "ScheduleTransferRecordV2.schema.json",
       "model": "ScheduleTransferRecordV2",
-      "sha256": "aa1882cad58134449cdfa1330c8fc02d41410a69c138aaa25be33b21dc9bbd1a"
+      "sha256": "149328baa5e4b75fa2d8c8c3e42e10ef34b38398a15a4a6d57818031d43a032a"
     },
     {
       "filename": "PinnedMemoryFactRecordV1.schema.json",
@@ -86,12 +86,12 @@
     {
       "filename": "BrokerCredentialsDocumentV1.schema.json",
       "model": "BrokerCredentialsDocumentV1",
-      "sha256": "eceb5b5b8162940d2a2673067ec5d6fa18d1ce80b939551917dcbfbc35876a93"
+      "sha256": "8627013127eba3470b93b4e3932b83c9f8d535069fcbcb8b59171b7ed5bcf433"
     },
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "3cc6ad63866b967b6ece84ff53c9284b2a89a3cd820c39fdc19ecacb9e562498"
+      "sha256": "13faeea27fb1ad500c7b5da646d3f636bb19a359f5831bf28403b7a9fb0455cb"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -116,7 +116,7 @@
     {
       "filename": "GrantV1.schema.json",
       "model": "GrantV1",
-      "sha256": "3bf0130dade9a81755fc208bc3dc6364b82a9974e521cfd47a2e249bf4e58da6"
+      "sha256": "2babcb9dc80fe63226fed8d2cb74c185a23b8b8e0a649795d5ebd97c628fc1a5"
     },
     {
       "filename": "DataFolderRecordV1.schema.json",
@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "87b38c00001bb8e372cef854e9886e0c0d415d040655bd47c63f66549e9980dd"
+      "sha256": "3b2bcde7d064b37b8f2ca9d913eb1902f8b503f178ea406c2af4f8938eddbd8c"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -176,7 +176,7 @@
     {
       "filename": "CatalogCredential.schema.json",
       "model": "CatalogCredential",
-      "sha256": "5273865388059a661ee4ea6e1d7403609992fb44e4a784d396975ae3170069a4"
+      "sha256": "5eaf0074d512205746c936400c7aadc4775f221a2158f969fe8d45f07e6728cc"
     },
     {
       "filename": "StoredModelKey.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 9
+      "schema_version": 29
     },
     {
       "name": "operator_secrets",
@@ -282,7 +282,7 @@
         "AccountSharingV1"
       ],
       "record_model": "AccessRecordV1",
-      "schema_version": 5
+      "schema_version": 6
     },
     {
       "name": "objectives",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 6
+      "schema_version": 11
     },
     {
       "name": "pinned_memory",
@@ -325,7 +325,7 @@
         "StoredModelKey"
       ],
       "record_model": "BrokerCredentialsDocumentV1",
-      "schema_version": 2
+      "schema_version": 3
     }
   ]
 }

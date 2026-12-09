@@ -21,6 +21,7 @@ from custom_agents.heartbeat_store import (
     HeartbeatStore,
 )
 from custom_agents.change_followups import after_saved_change
+from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import TaskHistorySource
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
@@ -29,6 +30,7 @@ from custom_tools.runtime_context import (
     get_agent_ref,
 )
 from storage.change_ledger import ChangeRefused
+from storage.heartbeat_changes import HeartbeatWriter
 from storage.heartbeat_repository import heartbeat_item_version
 from storage.turn_attachments import summarize_file_records
 from id_generation import (
@@ -91,9 +93,26 @@ def _missing_version() -> dict[str, Any]:
 
 
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
-    """A change the store refused (``changed_since_read``), as a failed result."""
+    """A change the store refused (``changed_since_read`` or change-ledger conflict), as a failed result."""
 
-    return failed({"error": refusal.message, "error_code": refusal.reason.value, **refusal.details})
+    from custom_agents.record_busy_enrichment import refusal_details
+
+    details = refusal_details(get_agent_ref(), refusal.reason, refusal.details)
+    return failed(
+        {
+            "error": refusal.message,
+            "error_code": refusal.reason.value,
+            "reason_code": refusal.reason.value,
+            **details,
+        }
+    )
+
+
+def _heartbeat_writer(agent: "UniversalAgent") -> HeartbeatWriter | None:
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
+    return HeartbeatWriter(team_id=team_id, writer=agent_change_writer(agent))
 
 
 def _heartbeat_store(agent: "UniversalAgent") -> HeartbeatStore:
@@ -264,6 +283,7 @@ def add_heartbeat_item(
             conversation_id=_new_conversation_id(),
             target_agent_type=target_agent_type.strip() or None,
             objective_id=resolved_objective_id,
+            writer=_heartbeat_writer(agent),
         )
         payload = _heartbeat_item_payload(item)
         payload.update(
@@ -301,6 +321,8 @@ def add_heartbeat_item(
                 "schedule store. The gateway may need to be restarted or storage wiring checked."
             )
         return json.dumps(payload)
+    except ChangeRefused as refusal:
+        return _refused(refusal)
     except Exception as exc:
         return failed({"error": str(exc)})
 
@@ -351,6 +373,7 @@ def update_heartbeat_item(
             target_agent_type=target_agent_type if target_agent_type else None,
             objective_id=resolved_objective_id,
             expected_version=expected_version.strip(),
+            writer=_heartbeat_writer(agent),
         )
         if item is None:
             return failed(
@@ -397,7 +420,11 @@ def remove_heartbeat_item(heartbeat_item_id: str, expected_version: str) -> str 
         existing = store.get_item(heartbeat_item_id)
         if existing is None or not _heartbeat_item_in_view(agent, existing, action=PRIVATE_UPDATE):
             return failed({"heartbeat_item_id": heartbeat_item_id, "removed": False})
-        removed = store.remove_item(heartbeat_item_id, expected_version=expected_version.strip())
+        removed = store.remove_item(
+            heartbeat_item_id,
+            expected_version=expected_version.strip(),
+            writer=_heartbeat_writer(agent),
+        )
         payload = {"heartbeat_item_id": heartbeat_item_id, "removed": removed}
         return json.dumps(payload) if removed else failed(payload)
     except ChangeRefused as refusal:
@@ -418,7 +445,12 @@ def _switch_item(heartbeat_item_id: str, expected_version: str, enabled: bool) -
         existing = store.get_item(heartbeat_item_id)
         if existing is None or not _heartbeat_item_in_view(agent, existing, action=PRIVATE_UPDATE):
             return failed({"error": f"Heartbeat item not found: {heartbeat_item_id}"})
-        item = store.set_item_enabled(heartbeat_item_id, enabled, expected_version=expected_version.strip())
+        item = store.set_item_enabled(
+            heartbeat_item_id,
+            enabled,
+            expected_version=expected_version.strip(),
+            writer=_heartbeat_writer(agent),
+        )
         if item is None:
             return failed(
                 {"error": f"Heartbeat item not found: {heartbeat_item_id}"}

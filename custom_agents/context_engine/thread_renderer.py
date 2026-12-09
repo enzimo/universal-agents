@@ -8,7 +8,9 @@ from default_values import AGENT_DEFAULTS
 from custom_agents.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIVERY_STATES
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.prompt_context_sanitization import extract_display_request_text
+from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.token_estimation import estimate_tokens
+from storage.conversation_repository import is_memory_review_turn
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,7 +67,11 @@ class BudgetedThreadContextRenderer:
 
         epoch = self._load_latest_epoch(store, conversation_id=conversation_id)
         epoch_through_turn = int((epoch or {}).get("through_turn_index") or 0)
-        turns = self._load_turns(store, conversation_id=conversation_id)
+        turns = self._load_turns(
+            store,
+            conversation_id=conversation_id,
+            after_turn_index=epoch_through_turn,
+        )
         turns, duplicate_task_ids = self._dedupe_turns(turns)
         if duplicate_task_ids:
             _LOGGER.warning(
@@ -157,21 +163,26 @@ class BudgetedThreadContextRenderer:
             return store.get_latest_context_epoch(conversation_id)
         return None
 
-    def _load_turns(self, store: Any, *, conversation_id: str) -> list[dict[str, Any]]:
+    def _load_turns(
+        self,
+        store: Any,
+        *,
+        conversation_id: str,
+        after_turn_index: int = 0,
+    ) -> list[dict[str, Any]]:
         if hasattr(store, "get_recent_turns"):
-            return list(
-                store.get_recent_turns(
-                    conversation_id,
-                    limit=self.config.max_turns_to_load,
-                    include_pending_delivery=False,
-                )
-                or []
-            )
+            kwargs: dict[str, Any] = {
+                "limit": self.config.max_turns_to_load,
+                "include_pending_delivery": False,
+            }
+            if after_turn_index > 0:
+                kwargs["after_turn_index"] = after_turn_index
+            return list(store.get_recent_turns(conversation_id, **kwargs) or [])
         if hasattr(store, "get_conversation_turns"):
             return list(
                 store.get_conversation_turns(
                     conversation_id=conversation_id,
-                    start_turn=1,
+                    start_turn=after_turn_index + 1 if after_turn_index > 0 else 1,
                     limit=self.config.max_turns_to_load,
                 )
                 or []
@@ -202,6 +213,8 @@ class BudgetedThreadContextRenderer:
         return list(reversed(kept_reversed)), sorted(set(duplicate_task_ids))
 
     def _is_model_visible_turn(self, turn: dict[str, Any]) -> bool:
+        if is_memory_review_turn(turn):
+            return False
         if (
             turn.get("requester_type") == "timer_req"
             and turn.get("delivery_state") not in MODEL_VISIBLE_TIMER_DELIVERY_STATES
@@ -221,9 +234,17 @@ class BudgetedThreadContextRenderer:
             parts = [
                 header,
                 "User:",
-                self._display_user_text(turn.get("problem_text") or "(no user text stored)"),
+                render_fenced_message_content(
+                    self._display_user_text(turn.get("problem_text") or ""),
+                    label="EARLIER USER MESSAGE",
+                    empty_placeholder="(no user text stored)",
+                ),
                 "Assistant:",
-                self._clean_text(turn.get("final_answer_text") or "(no assistant answer stored)"),
+                render_fenced_message_content(
+                    self._clean_text(turn.get("final_answer_text") or ""),
+                    label="EARLIER ASSISTANT MESSAGE",
+                    empty_placeholder="(no assistant answer stored)",
+                ),
             ]
             artifacts = self._render_artifacts(turn.get("artifact_summary") or turn.get("tool_artifact_manifest") or [])
             if artifacts:
@@ -245,10 +266,16 @@ class BudgetedThreadContextRenderer:
             [
                 header,
                 "User summary:",
-                self._truncate_tokens(self._clean_text(user_summary), user_summary_budget),
+                render_fenced_message_content(
+                    self._truncate_tokens(self._clean_text(user_summary), user_summary_budget),
+                    label="EARLIER USER SUMMARY",
+                ),
                 "",
                 "Assistant summary:",
-                self._truncate_tokens(self._clean_text(assistant_summary), assistant_summary_budget),
+                render_fenced_message_content(
+                    self._truncate_tokens(self._clean_text(assistant_summary), assistant_summary_budget),
+                    label="EARLIER ASSISTANT SUMMARY",
+                ),
             ]
         )
 
@@ -283,7 +310,7 @@ class BudgetedThreadContextRenderer:
                 f"- Summarized through turn: {epoch.get('through_turn_index')}",
                 f"- Preserved suffix starts at turn: {epoch.get('preserved_suffix_start_turn')}",
                 "Epoch summary:",
-                summary,
+                render_fenced_message_content(summary, label="CONTEXT EPOCH SUMMARY"),
             ]
         )
 

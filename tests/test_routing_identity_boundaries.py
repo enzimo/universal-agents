@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 import logging
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,57 +10,23 @@ import pytest
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_steering_runtime import _find_target_task_info
 from custom_agents.task_message_runtime import _handle_task_response
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    RoutingType,
-    TaskSteeringType,
 )
 from custom_tools.providers import communication
 
 
-@pytest.mark.asyncio
-async def test_send_message_uses_actual_sender(monkeypatch, caplog):
-    agent = SimpleNamespace(
-        id="worker-id",
-        name="Worker",
-        _construct_header=AsyncMock(
-            return_value=MessageHeader(
-                from_agent_id="worker-id", to_routing_path="lead"
-            )
-        ),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    monkeypatch.setattr(communication, "get_agent_ref", lambda: agent)
-    result = await communication.send_message(
-        '{"msg_content":{"message_class":"TaskQuery","query_type":"request","parent_task_id":"parent","message":"Which account?"},"msg_meta":{"from_agent_name":"Manager","to_agent_name":"Lead"}}'
-    )
-    assert "successfully" in result
-    sent = agent.team_comms.send_message.await_args.kwargs["message"]
-    assert sent.msg_meta.from_agent_name == "Worker"
-    assert sent.msg_header.from_agent_id == "worker-id"
-    assert "event=message_sender_name_overridden" in caplog.text
+def test_raw_send_message_tool_and_action_are_deleted():
+    import custom_agents.structured_llm_messages as slm
 
-
-@pytest.mark.asyncio
-async def test_send_message_refuses_task_requests(monkeypatch):
-    agent = SimpleNamespace(
-        id="worker-id",
-        name="Worker",
-        _construct_header=AsyncMock(return_value=MessageHeader(to_routing_path="lead")),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    monkeypatch.setattr(communication, "get_agent_ref", lambda: agent)
-    result = await communication.send_message(
-        '{"msg_content":{"message_class":"Task","task_type":"request","problem_statement":"Do work"},"msg_meta":{"to_agent_name":"Lead"}}'
-    )
-    assert "delegate_task" in result
-    agent.team_comms.send_message.assert_not_awaited()
+    assert not hasattr(communication, "send_message")
+    assert [getattr(t, "__name__", "") for t in communication.PROVIDER.tools] == ["notify_user"]
+    assert not hasattr(slm, "SendMessageAction")
+    assert not hasattr(slm, "StructuredLLMResponse")
 
 
 @pytest.mark.asyncio
@@ -137,6 +103,65 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
         agent._resume_parent_task_if_ready.assert_not_awaited()
 
 
+def _seed_team_custody(
+    db_path: str,
+    *,
+    team_id: str,
+    task_id: str,
+    holder_agent_id: str,
+    holder_agent_type: str = "Worker",
+) -> None:
+    """Record active worker custody in ``team_services_task_custody`` (Step 7b A4)."""
+    from datetime import timedelta
+
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    now = datetime.now(timezone.utc)
+    repo = TeamCustodyRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    )
+    if repo.get(team_id, task_id) is None:
+        repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=team_id,
+                task_id=task_id,
+                root_task_id="parent",
+                parent_task_id="parent",
+                request_id=f"req_{task_id}",
+                task_number=1,
+                origin="delegation",
+                requester_id="lead",
+                requester_target="agent",
+                target_kind="pool",
+                target_id=holder_agent_type,
+                dispatch_message_id=f"msg_{task_id}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead",
+                sender_session_role="lead",
+            )
+        )
+    repo.process_claim(
+        team_id=team_id,
+        task_id=task_id,
+        claimant_agent_id=holder_agent_id,
+        claimant_runtime_id=f"rt_{holder_agent_id}",
+        claimant_agent_type=holder_agent_type,
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({holder_agent_type}),
+        claimant_session_role="worker",
+        claimant_session_id=f"sess_{holder_agent_id}",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_finished", [False, True])
 async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path, worker_finished):
@@ -154,6 +179,7 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     worker = TaskManager(db_path=manager._db_path)
     worker.set_owner_identity("current_worker", "Current worker", "team", "Worker")
     assert worker.add_task(child.model_copy(deep=True), MessageHeader(), MessageMeta(), owner_person_id=None)
+    _seed_team_custody(manager._db_path, team_id="team", task_id="child", holder_agent_id="current_worker")
     if worker_finished:
         worker.complete_task("child", datetime.now(timezone.utc).isoformat())
     await handle_delegated_task_claimed(
@@ -168,28 +194,49 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     assert task_response_matches_holder(lead, manager.get_task_info("child"), child, "current_worker")
 
 
+# -- the operational subject was removed in message contract step 8 (plan decision 68) ----------
+
+
+def test_operational_subject_and_delivery_handler_are_removed_in_step8():
+    """Decision 68 & Step 10: <prefix>.operational and legacy UniversalAgent delivery paths are gone."""
+
+    assert not hasattr(UniversalAgent, "on_nats_delivery")
+    assert not hasattr(UniversalAgent, "on_nats_operational_delivery")
+    assert not hasattr(UniversalAgent, "_is_operational_content")
+    assert not hasattr(UniversalAgent, "_operational_target_matches")
+    assert not hasattr(UniversalAgent, "_send_operational_message")
+
+
 @pytest.mark.asyncio
-async def test_explicit_steering_target_does_not_select_sibling_by_correlation():
-    sibling = SimpleNamespace(task=SimpleNamespace(task_id="sibling"))
-    manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        get_task_info=lambda _id: None,
-        find_task_info_by_correlation_id=lambda _id: sibling,
-    )
+async def test_a_leftover_status_request_in_a_mailbox_is_logged_and_not_answered(caplog):
+    """A 0.9 sender may have queued one; answering is a no-op and sends nothing."""
+
+    from custom_messages.contracts.control_v1 import AgentStatus
+    from custom_messages.enums import ControlType
+
     agent = SimpleNamespace(
-        task_manager=manager, id="worker", name="Worker", named_agent_type="Worker"
+        id="worker_1",
+        _logger=logging.getLogger("test.operational"),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="other",
-        target_correlation_id="shared",
-        target_named_agent_type="Worker",
-        guidance_text="Change direction",
+    agent._ignore_agent_status = MethodType(UniversalAgent._ignore_agent_status, agent)
+    status = AgentStatus(
+        status_type=MessageMetaType.REQUEST,
+        info_type=ControlType.STATUS_REQUEST_BASIC,
+        self_id="",
+        team_id="team",
+        name="",
+        named_agent_type="",
+        agent_role="",
+        is_paused=False,
     )
-    assert await _find_target_task_info(agent, steering) is None
-    assert not UniversalAgent._operational_target_matches(
-        agent,
-        msg_content=steering,
-        msg_header=MessageHeader(to_routing_path=RoutingType.ALL_AGENTS_ROUTE),
-        msg_meta=MessageMeta(),
-    )
+
+    with caplog.at_level(logging.INFO):
+        await UniversalAgent._dispatch_message(
+            agent, MessageHeader(from_agent_id="old_gateway", response_routing_key="old_gateway"), status,
+            MessageMeta(msg_correlation_id="corr_status"),
+        )
+
+    agent.team_comms.send_message.assert_not_awaited()
+    assert ("event=agent_status_request_ignored agent_id=worker_1 from_agent_id=old_gateway "
+            "correlation_id=corr_status") in caplog.text

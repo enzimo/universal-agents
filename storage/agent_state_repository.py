@@ -24,7 +24,9 @@ from .postgres_connection import (
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 
 
 @dataclass(frozen=True)
@@ -34,8 +36,6 @@ class AgentStateQuery:
 
 class AgentStateRepository(Protocol):
     def upsert(self, status: AgentStatus) -> None: ...
-
-    def upsert_if_newer(self, status: AgentStatus) -> bool: ...
 
     def remove(self, agent_id: str) -> bool: ...
 
@@ -65,6 +65,7 @@ class _RelationalAgentStateRepository:
         try:
             ensure_storage_parent_dir(self._db_path)
             with self._connect() as conn:
+                begin_schema_setup(conn, __name__)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS agent_states (
@@ -89,7 +90,7 @@ class _RelationalAgentStateRepository:
                     )
                     """
                 )
-                self._ensure_column(conn, "agent_states", "team_id", "TEXT")
+                ensure_column(conn, "agent_states", "team_id", "TEXT", logger=self._logger)
                 for column_name, column_type in (
                     ("is_executing", "INTEGER"),
                     ("has_execution_capacity", "INTEGER"),
@@ -104,7 +105,7 @@ class _RelationalAgentStateRepository:
                     ("last_seen_at", "TEXT"),
                     ("is_exiting", "INTEGER"),
                 ):
-                    self._ensure_column(conn, "agent_states", column_name, column_type)
+                    ensure_column(conn, "agent_states", column_name, column_type, logger=self._logger)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_name ON agent_states(agent_name)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_named_agent_type ON agent_states(named_agent_type)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_team_id ON agent_states(team_id)")
@@ -119,18 +120,9 @@ class _RelationalAgentStateRepository:
 
     def upsert(self, status: AgentStatus) -> None:
         """Write an agent's own status (its own refresh is always current)."""
-        self._write_status(status, only_if_newer=False)
+        self._write_status(status)
 
-    def upsert_if_newer(self, status: AgentStatus) -> bool:
-        """Write a status another agent sent only if it is newer than the stored row.
-
-        The team lead stores received presence this way, in one statement, so
-        a delayed older status cannot overwrite what the agent wrote itself
-        (such as its exiting mark), however the two writes interleave.
-        """
-        return self._write_status(status, only_if_newer=True)
-
-    def _write_status(self, status: AgentStatus, *, only_if_newer: bool) -> bool:
+    def _write_status(self, status: AgentStatus) -> bool:
         agent_id = status.self_id
         if not agent_id:
             self._logger.warning("Cannot upsert AgentStatus without self_id.")
@@ -140,14 +132,6 @@ class _RelationalAgentStateRepository:
         is_executing = status.is_executing if status.is_executing is not None else status.is_busy
         has_capacity = None if status.has_execution_capacity is None else int(bool(status.has_execution_capacity))
         bind = self._dialect.bind
-        # Postgres compares text by the database collation; "C" compares bytes like SQLite.
-        collate = ' COLLATE "C"' if self._dialect == POSTGRES else ""
-        newer_only = (
-            f" WHERE agent_states.last_seen_at IS NULL OR agent_states.last_seen_at{collate}"
-            f" < excluded.last_seen_at{collate}"
-            if only_if_newer
-            else ""
-        )
         try:
             with self._connect() as conn:
                 cursor = conn.execute(
@@ -177,7 +161,7 @@ class _RelationalAgentStateRepository:
                         diagnostic_json = excluded.diagnostic_json,
                         last_seen_at = excluded.last_seen_at,
                         is_exiting = excluded.is_exiting,
-                        full_status_json = excluded.full_status_json{newer_only}
+                        full_status_json = excluded.full_status_json
                     """,
                     (
                         agent_id,
@@ -336,16 +320,10 @@ class SqliteAgentStateRepository(_RelationalAgentStateRepository):
 
 
     def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger)
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, column_type, logger=self._logger)
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'PRAGMA table_info({table_name})').fetchall()
-        return {str(row[1]) for row in rows}
+        # Status rows an agent rewrites every few seconds; in an agent process
+        # they are flushed before its next send (storage.sqlite_connection,
+        # "Flushing before sending").
+        return connect_sqlite(self._db_path, logger=self._logger, defer_flush=True)
 
 
 class PostgresAgentStateRepository(_RelationalAgentStateRepository):
@@ -362,15 +340,6 @@ class PostgresAgentStateRepository(_RelationalAgentStateRepository):
 
     def _connect(self) -> PostgresConnection:
         return connect_postgres(self._dsn)
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}')
-        return
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'\n                SELECT column_name\n                FROM information_schema.columns\n                WHERE table_name = {self._dialect.bind}\n                ', (table_name,)).fetchall()
-        return {str(row[0]) for row in rows}
 
 
 def create_agent_state_repository(

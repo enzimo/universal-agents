@@ -16,8 +16,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping
 
-from env_secrets import get_env_with_file_fallback
 from runtime_settings.network import reject_removed_public_url_env_vars
+from runtime_settings.security import normalize_api_request_user_agent
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
@@ -53,13 +54,6 @@ def _apply_transport(config: "GatewayInstanceConfig", env: Mapping[str, str]) ->
         transport.process_consumer_inactive_threshold_seconds = float(
             env["NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS"]
         )
-    # Secrets come from the environment or Docker secret files, never the file.
-    if user := get_env_with_file_fallback("NATS_USER", env=env):
-        transport.nats_user = user
-    if password := get_env_with_file_fallback("NATS_PASSWORD", env=env):
-        transport.nats_password = password
-    if env.get("NATS_CREDENTIALS_FILE"):
-        transport.credentials_file = env["NATS_CREDENTIALS_FILE"]
 
 
 def _apply_website(config: "GatewayInstanceConfig", env: Mapping[str, str]) -> None:
@@ -86,9 +80,14 @@ def apply_deployment_environment(
     """The configuration with the deployment's own details from ``env``, changed in place and returned."""
 
     reject_removed_public_url_env_vars(env)
+    reject_removed_nats_auth_env_vars(env)
     _apply_transport(config, env)
     if env.get("SECURE_TOOL_BROKER_INTERNAL_BASE_URL"):
         config.security_layer.broker_internal_base_url = env["SECURE_TOOL_BROKER_INTERNAL_BASE_URL"]
+    if env.get("SECURE_TOOL_BROKER_API_REQUEST_USER_AGENT"):
+        config.security_layer.api_request_user_agent = normalize_api_request_user_agent(
+            env["SECURE_TOOL_BROKER_API_REQUEST_USER_AGENT"]
+        )
     if env.get("NETWORK_PUBLIC_ORIGIN"):
         config.network.public_origin = env["NETWORK_PUBLIC_ORIGIN"]
     _apply_website(config, env)

@@ -21,8 +21,13 @@ from assistant_gateway.application.local_responses import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayIdGenerator
+from assistant_gateway.domain.protocol1_ports import (
+    GatewayProtocol1WorkPort,
+    GatewayTaskRequestDispatch,
+)
 from assistant_gateway.application.request_context import (
     GatewayAdmissionDecision,
+    GatewayAuthorityTokenUnavailable,
     GatewayRequestContextService,
     GatewayRequestRoute,
 )
@@ -46,7 +51,11 @@ from assistant_gateway.application.transcript_service import (
     TranscriptRequestRecord,
     gateway_response_from_transcript,
 )
-from assistant_gateway.domain.transcript import GatewayTranscriptMessage
+from assistant_gateway.domain.transcript import (
+    TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
+    TRANSCRIPT_SOURCE_GUIDANCE_ANSWER,
+    GatewayTranscriptMessage,
+)
 from assistant_gateway.domain.sessions import SessionRecord
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_HELD,
@@ -59,11 +68,11 @@ from assistant_gateway.domain.request_state import (
 from assistant_gateway.inbound_attachments import attachment_debug_summary
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 
 
 @dataclass(frozen=True)
@@ -131,6 +140,8 @@ class GatewayInteractiveSubmissionService:
         refresh_delivery_preferences: Callable[[], None],
         transcript: GatewayTranscriptService,
         personal_setup: GatewayPersonalSetupGate,
+        request_sent: Callable[[str], None] = lambda task_id: None,
+        protocol1_work: GatewayProtocol1WorkPort | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -147,6 +158,9 @@ class GatewayInteractiveSubmissionService:
         self._refresh_delivery_preferences = refresh_delivery_preferences
         self._transcript = transcript
         self._personal_setup = personal_setup
+        # Told the request's task once the team lead has it (Web Chat's agent trail, request_agents_service).
+        self._request_sent = request_sent
+        self._protocol1_work = protocol1_work
         self._logger = logger or logging.getLogger(__name__)
 
     async def submit(
@@ -307,6 +321,8 @@ class GatewayInteractiveSubmissionService:
             route=thread.route,
             response=response,
             accepted=accepted,
+            # Marks the answer so it does not wake a snoozed thread (domain.sessions).
+            source_kind=TRANSCRIPT_SOURCE_GUIDANCE_ANSWER,
         )
 
     async def _submit_new_request(self, thread: _ThreadMessage) -> GatewayResponse:
@@ -336,6 +352,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             ),
         )
         if accepted is not None and accepted.correlation_id != correlation_id:
@@ -354,6 +371,7 @@ class GatewayInteractiveSubmissionService:
                 followup_to_task_id=thread.followup_to_task_id,
                 active_task_id=task.task_id,
                 run_state=RUN_STATE_RUNNING,
+                original_message_id=thread.route.original_message_id,
             )
         # The request takes the thread's Run concurrently setting now that it
         # is recorded as open: the session read above came before awaits
@@ -439,6 +457,7 @@ class GatewayInteractiveSubmissionService:
         route: GatewayRequestRoute,
         response: GatewayResponse,
         accepted: GatewayTranscriptMessage | None,
+        source_kind: str = TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     ) -> GatewayResponse:
         if accepted is not None:
             self._transcript.append_gateway_response(
@@ -446,6 +465,7 @@ class GatewayInteractiveSubmissionService:
                 route=route,
                 response=response,
                 reply_to=accepted,
+                source_kind=source_kind,
             )
         return response
 
@@ -529,39 +549,46 @@ class GatewayInteractiveSubmissionService:
                     query_handler=request.query_handler,
                     response_task_id=task.task_id,
                 )
-            envelope = MessageEnvelope(
-                msg_content=task,
-                msg_meta=MessageMeta(
-                    from_agent_name=thread.requester_display_name,
-                    msg_correlation_id=correlation_id,
+            await self._request_context.ensure_signer_ready()
+            source_attachments = tuple(request.attachments)
+            if task.attachments:
+                task = task.model_copy(
+                    update={"attachments": [a.to_blob_attachment() for a in task.attachments]}
+                )
+            try:
+                gateway_context = self._request_context.build_gateway_context(
+                    session_key=session.session_key,
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    route=thread.route,
+                    manager_agent_id=manager_id,
+                    # A request admitted while its thread is set to Run
+                    # concurrently may run beside the lead's other work
+                    # (custom_agents.execution_lanes).
+                    parallel_thread=parallel_thread,
+                    # Vouches for the request's files (sent_files_access).
+                    root_task_id=task.task_id,
                     conversation_id=thread.conversation_id,
-                    followup_to_task_id=thread.followup_to_task_id,
-                    request_timezone=thread.request_timezone,
-                    requester_type=RequesterType.USER_REQUESTER,
-                    is_response_requested=True,
-                    gateway_context=self._request_context.build_gateway_context(
-                        session_key=session.session_key,
-                        delivery_mode=DELIVERY_MODE_INTERACTIVE,
-                        route=thread.route,
-                        manager_agent_id=manager_id,
-                        # A request admitted while its thread is set to Run
-                        # concurrently may run beside the lead's other work
-                        # (custom_agents.execution_lanes).
-                        parallel_thread=parallel_thread,
-                        # Vouches for the request's identity, text and files
-                        # (task_request_access, sent_files_access).
-                        root_task_id=task.task_id,
-                        conversation_id=thread.conversation_id,
-                        context_id=request_context_id(task),
-                    ),
-                ),
-                msg_header=MessageHeader(
-                    from_agent_id=self._settings.response_route,
-                    to_routing_path=manager_id,
-                    response_routing_key=self._settings.response_route,
-                    agent_signature="",
-                ),
-            )
+                    context_id=request_context_id(task, conversation_id=thread.conversation_id),
+                )
+            except GatewayAuthorityTokenUnavailable as exc:
+                self._logger.warning(
+                    "Gateway did not publish interactive user request because its host could not "
+                    "sign an authority token yet. event=gateway_user_request_signer_unavailable "
+                    "correlation_id=%s task_id=%s conversation_id=%s session_key=%s person_id=%s",
+                    correlation_id,
+                    task.task_id,
+                    thread.conversation_id,
+                    session.session_key,
+                    thread.route.canonical_user_id or session.owner_canonical_user_id or "",
+                )
+                self._requests.finish(correlation_id)
+                await self._responses.queue_manager_unavailable(correlation_id, message=str(exc))
+                return await self._responses.await_terminal_response(
+                    correlation_id=correlation_id,
+                    session_key=session.session_key,
+                    query_handler=request.query_handler,
+                    response_task_id=task.task_id,
+                )
             self._logger.info(
                 "Gateway publishing interactive user request. "
                 "event=gateway_user_request_publish correlation_id=%s task_id=%s "
@@ -575,7 +602,30 @@ class GatewayInteractiveSubmissionService:
                 manager_id,
                 len(request.attachments),
             )
-            await self._publish_request(envelope, routing_key=manager_id, correlation_id=correlation_id)
+            if not await self._publish_request(
+                task,
+                gateway_context=gateway_context,
+                conversation_id=thread.conversation_id,
+                followup_to_task_id=thread.followup_to_task_id,
+                request_timezone=thread.request_timezone,
+                routing_key=manager_id,
+                correlation_id=correlation_id,
+                request_id=request_context_id(task, conversation_id=thread.conversation_id),
+                parallel_thread=parallel_thread,
+                source_attachments=source_attachments,
+            ):
+                # Never sent: answer like the no-route branch above, so every
+                # channel replies and the chat history records the reply (Web
+                # Chat's Retry then shows it instead of "still being processed").
+                await self._responses.queue_not_sent_reconnecting(correlation_id)
+                return await self._responses.await_terminal_response(
+                    correlation_id=correlation_id,
+                    session_key=session.session_key,
+                    query_handler=request.query_handler,
+                    response_task_id=task.task_id,
+                )
+            # The team lead has the request and works on it first; the agent trail shows that at once.
+            self._request_sent(task.task_id)
             self._logger.info(
                 "Gateway published interactive user request. "
                 "event=gateway_user_request_published correlation_id=%s "
@@ -594,13 +644,63 @@ class GatewayInteractiveSubmissionService:
 
     async def _publish_request(
         self,
-        envelope: MessageEnvelope,
+        task: Task,
         *,
+        gateway_context: GatewayContext,
+        conversation_id: str | None,
+        followup_to_task_id: str | None,
+        request_timezone: str | None,
         routing_key: str,
         correlation_id: str,
-    ) -> None:
+        request_id: str,
+        parallel_thread: bool,
+        source_attachments: tuple[UserTaskAttachment, ...] = (),
+    ) -> bool:
+        """Publish the request; False when it was never sent because the message server is reconnecting."""
+
         try:
-            await self._manager.publish_durable(envelope, routing_key=routing_key)
+            if self._protocol1_work is None:
+                raise RuntimeError(
+                    "Gateway protocol 1 work bridge is required to send interactive task.request."
+                )
+            delivery_ref = getattr(gateway_context, "delivery_ref", None)
+            token = getattr(gateway_context, "task_context", None)
+            person_ref = getattr(token, "person", None)
+            if not delivery_ref or not person_ref:
+                raise RuntimeError(
+                    "Interactive protocol 1 task.request requires a delivery reference and signed person token."
+                )
+            await self._protocol1_work.send_task_request(
+                GatewayTaskRequestDispatch(
+                    task_id=task.task_id,
+                    manager_id=routing_key,
+                    instructions=str(task.problem_statement or ""),
+                    delivery_ref=delivery_ref,
+                    person_ref=person_ref,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    origin="person_request",
+                    conversation_id=conversation_id,
+                    follows_task_id=followup_to_task_id,
+                    time_zone=request_timezone,
+                    parallel_thread=parallel_thread,
+                    replied_message=task.replied_message,
+                    source_attachments=source_attachments,
+                )
+            )
+        except GatewayMessageServerReconnecting:
+            # Raised before the transport accepted the message, so it will not
+            # be delivered late; release the thread so the person's next
+            # message starts a new request.
+            self._requests.finish(correlation_id)
+            self._logger.warning(
+                "Gateway did not send interactive user request while the message server is reconnecting. "
+                "event=gateway_user_request_publish_reconnecting correlation_id=%s routing_key=%s",
+                correlation_id,
+                routing_key,
+            )
+            return False
         except Exception:
             # A missing publication acknowledgment does not prove the broker
             # refused the request. Keep its identity while it may be running,
@@ -612,6 +712,7 @@ class GatewayInteractiveSubmissionService:
                 routing_key,
             )
             raise
+        return True
 
     def _log_admission_rejection(
         self,

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from tests.memory_support import SYSTEM_MEMORY_WRITER
 from pathlib import Path
 from typing import Any
 
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, create_pinned_memory_repository
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.sections import RecordOutcome
@@ -31,11 +32,11 @@ def _old_instance(tmp_path: Path) -> Path:
         people.create_gateway_user(canonical_user_id=person, display_name=person, timezone="UTC")
         people.create_team_membership(canonical_user_id=person, team_id=TEAM, role=role, status=status)
     memory = create_pinned_memory_repository(config.manager_storage_settings)
-    memory.create_coremem(team_id=TEAM, fact_text="The team ships on Fridays.", capacity=10, tags=["process"], actor=AUTHOR)
-    memory.create_usermem(canonical_user_id="usr_ana", fact_text="Ana prefers short answers.", capacity=10, actor=AUTHOR)
-    memory.create_usermem(canonical_user_id="usr_ben", fact_text="Ben is on call on Mondays.", capacity=10)
-    memory.create_usermem(canonical_user_id="usr_gone", fact_text="Held until deletion.", capacity=10)
-    memory.create_usermem(canonical_user_id="usr_stranger", fact_text="Not in the team.", capacity=10)
+    memory.create_coremem(writer=SYSTEM_MEMORY_WRITER, team_id=TEAM, fact_text="The team ships on Fridays.", capacity=10, tags=["process"], actor=AUTHOR)
+    memory.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="usr_ana", fact_text="Ana prefers short answers.", capacity=10, actor=AUTHOR)
+    memory.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="usr_ben", fact_text="Ben is on call on Mondays.", capacity=10)
+    memory.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="usr_gone", fact_text="Held until deletion.", capacity=10)
+    memory.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id="usr_stranger", fact_text="Not in the team.", capacity=10)
     return path
 
 
@@ -77,3 +78,35 @@ def test_pinned_facts_arrive_under_the_same_people(tmp_path: Path) -> None:
     team_fact = next(fact for fact in facts if fact.bank == COREMEM_BANK)
     assert team_fact.tags == ["process"]
     assert team_fact.metadata["imported_from"]["created_by_id"] == "usr_ana"
+
+
+def test_derived_fact_summaries_are_omitted_from_transfer(tmp_path: Path) -> None:
+    from assistant_gateway.config import GatewayInstanceConfig
+    from storage.pinned_memory_repository import pinned_memory_record_digest
+
+    old_path = _old_instance(tmp_path)
+    old_config = GatewayInstanceConfig.load(old_path)
+    memory = create_pinned_memory_repository(old_config.manager_storage_settings)
+    long_text = (
+        "Long team procedure that exceeds four hundred characters so the background reviewer "
+        "writes a concise summary for prompt hydration while keeping every detail in storage for "
+        "full-text lookup when needed by any agent working on release tasks, incident response, "
+        "or quarterly operational audits across environments and staging clusters."
+    )
+    created = memory.create_coremem(writer=SYSTEM_MEMORY_WRITER, team_id=TEAM, fact_text=long_text, capacity=10)
+    memory.summarize_coremem(
+        team_id=TEAM,
+        memory_id=created.fact.memory_id,
+        summary_text="Long team procedure for release, incident response, and quarterly audits.",
+        expected_record_digest=pinned_memory_record_digest(created.fact),
+        max_summary_chars=240,
+    )
+
+    _, target = _transfer(tmp_path, old_path)
+
+    new_config = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    arrived = create_pinned_memory_repository(new_config.manager_storage_settings).list_coremem(team_id=TEAM)
+    long_row = next(row for row in arrived if row.fact_text == long_text)
+    assert long_row.summary_text is None
+    assert long_row.summary_source_sha256 is None
+    assert long_row.has_current_summary() is False

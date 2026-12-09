@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import threading
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -37,6 +40,10 @@ from custom_agents.prompt_context_sanitization import (
     render_current_request_context,
     render_incoming_message_summary,
 )
+from custom_agents.verified_sender import (
+    render_verified_sender_line,
+    resolve_verified_sender,
+)
 from custom_agents.token_estimation import count_text_tokens
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
@@ -52,6 +59,28 @@ def _no_tool_setup_context(_meta: MessageMeta) -> str:
 
 
 def _no_person_role_context(_meta: MessageMeta) -> str:
+    return ""
+
+
+def _no_team_view_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
+def _no_work_ledger_digest(_request: ContextAssemblyRequest) -> Any:
+    return ""
+
+
+def _no_changed_records_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
+def _no_shared_work_context(_meta: MessageMeta, _task_id: Optional[str] = None) -> Any:
+    return ""
+
+
+def _default_verified_sender_line(
+    _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
+) -> str:
     return ""
 
 
@@ -72,6 +101,21 @@ class ContextEngineAdapters:
     # TeamLead's line naming the verified person's team role, for guidance only
     # (custom_agents.person_role_context.person_role_context); empty for others.
     build_person_role_context: Callable[[MessageMeta], str] = _no_person_role_context
+    # Person-scoped, change-only UA1_TEAM_VIEW_<team> digest
+    # (custom_agents.team_view_reader.team_view_digest_for_agent); returns text or TeamViewDigestResult.
+    build_team_view_context: Callable[[MessageMeta], Any] = _no_team_view_context
+    # Every-turn bounded, person-scoped Your Work digest from WorkLedger (11A.4, A3, C01).
+    # Returns text or WorkLedgerDigestResult whose commit callback runs only on post_invocation(error=None).
+    build_work_ledger_digest: Callable[[ContextAssemblyRequest], Any] = _no_work_ledger_digest
+    # Code-built verified sender line derived strictly from verified frame/thread/roster/people
+    # facts (custom_agents.verified_sender.build_verified_sender_line_for_agent), never meta.from_agent_name.
+    build_verified_sender_line: Callable[[Any, Any, Any, Optional[str]], str] = _default_verified_sender_line
+    # Turn-start changed-record context line (R1d, custom_agents.changed_records_context):
+    # returns text or ChangedRecordsContext(text, commit).
+    build_changed_records_context: Callable[[MessageMeta], Any] = _no_changed_records_context
+    # Turn-start shared-work count & 2-min claim-expiry reminder (§7.2, §7.4, custom_agents.shared_work_context):
+    # returns text or SharedWorkContext(text, commit).
+    build_shared_work_context: Callable[[MessageMeta, Optional[str]], Any] = _no_shared_work_context
 
 
 class DefaultContextEngine:
@@ -134,6 +178,19 @@ class DefaultContextEngine:
             config=self._thread_renderer_config(thread_window, saved_outputs),
             estimate_tokens=self.estimate_tokens,
         )
+        # C21: Cache the assembled team-view digest per turn so provider-overflow retries
+        # (recovery_attempt > 0) reuse the same digest instead of losing it after commit.
+        self._team_view_retry_lock = threading.Lock()
+        self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
+            OrderedDict()
+        )
+        # C01 + C33 + C18: Retry-safe per-assembly cursor commits keyed by unique
+        # assembly_token (never id(assembly), which can be reused after CancelledError GC).
+        # Both WorkLedger and R1d changed-records cursors advance only in post_invocation(error=None).
+        self._ledger_commit_lock = threading.Lock()
+        self._pending_ledger_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
+        self._pending_changed_records_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
+        self._pending_shared_work_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -238,6 +295,53 @@ class DefaultContextEngine:
             source="instance_delivery_context.build_instance_delivery_context",
         )
 
+        changed_records_commit: Optional[Callable[[], None]] = None
+        if "changed_records_context" not in degraded_sections:
+            raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
+            changed_records_text = ""
+            if isinstance(raw_changed_records, str):
+                changed_records_text = raw_changed_records
+            elif raw_changed_records is not None:
+                changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
+                maybe_cr_commit = getattr(raw_changed_records, "commit", None)
+                if callable(maybe_cr_commit):
+                    changed_records_commit = maybe_cr_commit
+            if changed_records_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="changed_records_context",
+                    text=changed_records_text,
+                    priority=26,
+                    pinned=True,
+                    source="changed_records_context.build_changed_records_context_for_agent",
+                )
+
+        shared_work_commit: Optional[Callable[[], None]] = None
+        if "shared_work_context" not in degraded_sections:
+            raw_shared_work = self.adapters.build_shared_work_context(
+                request.identity_meta,
+                request.execution_task_id,
+            )
+            shared_work_text = ""
+            if isinstance(raw_shared_work, str):
+                shared_work_text = raw_shared_work
+            elif raw_shared_work is not None:
+                shared_work_text = str(getattr(raw_shared_work, "text", "") or "")
+                maybe_sw_commit = getattr(raw_shared_work, "commit", None)
+                if callable(maybe_sw_commit):
+                    shared_work_commit = maybe_sw_commit
+            if shared_work_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="shared_work_context",
+                    text=shared_work_text,
+                    priority=26,
+                    pinned=True,
+                    source="shared_work_context.build_shared_work_context_for_agent",
+                )
+
         incoming_task = (
             request.incoming_content
             if isinstance(request.incoming_content, Task)
@@ -251,11 +355,17 @@ class DefaultContextEngine:
             if incoming_task is not None
             else ""
         )
+        verified_sender_line = self._resolve_verified_sender_line(request)
+        incoming_message_context = self._render_incoming_message_context(
+            request,
+            verified_sender_line=verified_sender_line,
+        )
         if incoming_task is not None:
             current_request_context = render_current_request_context(
                 incoming_task,
                 request.incoming_meta,
                 continuing=bool(earlier_turn_work),
+                verified_sender_line=verified_sender_line,
             )
             if current_request_context:
                 sections.append(
@@ -280,6 +390,63 @@ class DefaultContextEngine:
             pinned=True,
             source="UniversalAgent._build_team_routing_prompt_context",
         )
+
+        team_view_commit: Optional[Callable[[], None]] = None
+        team_view_text = ""
+        team_view_turn_key = (
+            request.execution_task_id,
+            getattr(request.incoming_header, "message_id", None),
+            getattr(request.incoming_meta, "correlation_id", None),
+        )
+        team_view_has_turn_key = any(part is not None for part in team_view_turn_key)
+        if "team_view_context" not in degraded_sections:
+            cached_retry_digest: Optional[str] = None
+            if int(request.recovery_attempt or 0) > 0 and team_view_has_turn_key:
+                with self._team_view_retry_lock:
+                    cached_retry_digest = self._team_view_retry_cache.get(team_view_turn_key)
+            if cached_retry_digest is not None:
+                team_view_text = cached_retry_digest
+            else:
+                raw_team_view = self.adapters.build_team_view_context(request.identity_meta)
+                if isinstance(raw_team_view, str):
+                    team_view_text = raw_team_view
+                elif raw_team_view is not None:
+                    team_view_text = str(getattr(raw_team_view, "text", "") or "")
+                    maybe_commit = getattr(raw_team_view, "commit", None)
+                    if callable(maybe_commit):
+                        team_view_commit = maybe_commit
+            if team_view_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="team_view_context",
+                    text=team_view_text,
+                    priority=32,
+                    pinned=False,
+                    source="team_view_reader.team_view_digest_for_agent",
+                )
+
+        work_ledger_commit: Optional[Callable[[], None]] = None
+        if "work_ledger_digest" not in degraded_sections:
+            raw_work_digest = self.adapters.build_work_ledger_digest(request)
+            work_digest_text = ""
+            if isinstance(raw_work_digest, str):
+                work_digest_text = raw_work_digest
+            elif raw_work_digest is not None:
+                work_digest_text = str(getattr(raw_work_digest, "text", "") or "")
+                maybe_ledger_commit = getattr(raw_work_digest, "commit", None)
+                if callable(maybe_ledger_commit):
+                    work_ledger_commit = maybe_ledger_commit
+            if work_digest_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="work_ledger_digest",
+                    text=work_digest_text,
+                    priority=31,
+                    pinned=True,
+                    source="work_ledger_digest.build_work_ledger_digest_for_agent",
+                )
 
         if isinstance(request.incoming_content, Task) and request.incoming_content.task_type == MessageMetaType.REQUEST:
             if request.isolated_recovery_task or request.plan_step_task:
@@ -344,7 +511,7 @@ class DefaultContextEngine:
                 if request.incoming_content.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
                     available_thread_tokens = self._available_thread_tokens(
                         sections=sections,
-                        incoming_message_summary=self._render_incoming_message_context(request),
+                        incoming_message_summary=incoming_message_context,
                         pending_pinned_texts=[execution_digest, markdown_summary, attachment_inventory],
                     )
                     rendered_thread = self.thread_renderer.render(
@@ -415,7 +582,6 @@ class DefaultContextEngine:
                     source="TaskManager.render_task_runtime_timing_markdown",
                 )
 
-        incoming_message_context = self._render_incoming_message_context(request)
         self._append_prompt_section(
             sections,
             prompt_parts,
@@ -533,6 +699,7 @@ class DefaultContextEngine:
                 }
             )
 
+        assembly_token = uuid.uuid4().hex
         assembly = AssembledContext(
             sections=sections,
             prompt=prompt,
@@ -548,6 +715,7 @@ class DefaultContextEngine:
             context_epoch_id=self._latest_context_epoch_id(request),
             recovery_attempt=int(request.recovery_attempt or 0),
             degraded_sections=sorted(degraded_sections),
+            assembly_token=assembly_token,
         )
         for plugin in self.plugins:
             hook = getattr(plugin, "assemble", None)
@@ -560,6 +728,29 @@ class DefaultContextEngine:
                 continue
             if plugin_result is not None:
                 assembly = plugin_result
+        # C07 + C21: Advance the team-view digest cursor only after assembly succeeds, and
+        # remember the rendered digest for this turn so provider-overflow retries keep it.
+        if team_view_commit is not None:
+            team_view_commit()
+        if "team_view_context" not in degraded_sections and team_view_text and team_view_has_turn_key:
+            with self._team_view_retry_lock:
+                self._team_view_retry_cache[team_view_turn_key] = team_view_text
+                self._team_view_retry_cache.move_to_end(team_view_turn_key)
+                while len(self._team_view_retry_cache) > 64:
+                    self._team_view_retry_cache.popitem(last=False)
+        with self._ledger_commit_lock:
+            self._pending_ledger_commits[assembly_token] = work_ledger_commit
+            self._pending_ledger_commits.move_to_end(assembly_token)
+            while len(self._pending_ledger_commits) > 64:
+                self._pending_ledger_commits.popitem(last=False)
+            self._pending_changed_records_commits[assembly_token] = changed_records_commit
+            self._pending_changed_records_commits.move_to_end(assembly_token)
+            while len(self._pending_changed_records_commits) > 64:
+                self._pending_changed_records_commits.popitem(last=False)
+            self._pending_shared_work_commits[assembly_token] = shared_work_commit
+            self._pending_shared_work_commits.move_to_end(assembly_token)
+            while len(self._pending_shared_work_commits) > 64:
+                self._pending_shared_work_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -602,6 +793,41 @@ class DefaultContextEngine:
         assembly: AssembledContext,
         **kwargs: Any,
     ) -> None:
+        token = getattr(assembly, "assembly_token", "") or ""
+        with self._ledger_commit_lock:
+            pending_commit = self._pending_ledger_commits.pop(token, None) if token else None
+            pending_changed_records = self._pending_changed_records_commits.pop(token, None) if token else None
+            pending_shared_work = self._pending_shared_work_commits.pop(token, None) if token else None
+        if pending_commit is not None and kwargs.get("error") is None:
+            try:
+                pending_commit()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to advance WorkLedger digest cursor after turn completion. "
+                    "event=work_ledger_digest_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        if pending_changed_records is not None and kwargs.get("error") is None:
+            try:
+                pending_changed_records()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to advance changed-records noticed cursor after turn completion. "
+                    "event=changed_records_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        if pending_shared_work is not None and kwargs.get("error") is None:
+            try:
+                pending_shared_work()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to commit shared-work reminder state after turn completion. "
+                    "event=shared_work_context_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
         self._notify_plugins("post_invocation", request, assembly, **kwargs)
 
     def build_inner_loop_conversation_manager(
@@ -734,11 +960,76 @@ class DefaultContextEngine:
             estimated_tokens=self.estimate_tokens(text),
         )
 
-    def _render_incoming_message_context(self, request: ContextAssemblyRequest) -> str:
+    def _resolve_verified_sender_line(self, request: ContextAssemblyRequest) -> str:
+        custom_line = self.adapters.build_verified_sender_line(
+            request.incoming_content,
+            request.incoming_header,
+            request.incoming_meta,
+            request.execution_task_id,
+        )
+        if custom_line:
+            return custom_line
+        verified_person_id = self.adapters.verified_person_of(request.identity_meta)
+        return render_verified_sender_line(
+            resolve_verified_sender(
+                content=request.incoming_content,
+                header=request.incoming_header,
+                meta=request.incoming_meta,
+                receiver_agent_id=self.agent_id,
+                receiver_is_lead=self.is_team_lead,
+                verified_person_id=verified_person_id,
+                task_id=request.execution_task_id,
+            )
+        )
+
+    def _render_incoming_message_context(
+        self,
+        request: ContextAssemblyRequest,
+        *,
+        verified_sender_line: Optional[str] = None,
+    ) -> str:
+        resolved_line = (
+            verified_sender_line
+            if verified_sender_line is not None
+            else self._resolve_verified_sender_line(request)
+        )
+        ledger = None
+        root_tid = None
+        meta = request.incoming_meta
+        if meta is not None and getattr(meta, "manager_escalation", None) is not None:
+            store = getattr(self.task_manager, "runtime_state_store", None)
+            team_id = getattr(self, "team_id", None) or getattr(self.task_manager, "team_id", None)
+            agent_id = getattr(self, "agent_id", None) or getattr(self.task_manager, "agent_id", None)
+            if (
+                store is not None
+                and hasattr(store, "apply_work_ledger_changes")
+                and isinstance(team_id, str)
+                and team_id.strip()
+                and isinstance(agent_id, str)
+                and agent_id.strip()
+            ):
+                from custom_agents.work_ledger import WorkLedger
+
+                ledger = WorkLedger(
+                    repository=store,
+                    team_id=team_id.strip(),
+                    owner_agent_id=agent_id.strip(),
+                )
+            resolve_root = getattr(self.task_manager, "resolve_root_task_id", None)
+            if callable(resolve_root) and request.execution_task_id:
+                try:
+                    candidate = resolve_root(request.execution_task_id)
+                    if isinstance(candidate, str) and candidate.strip():
+                        root_tid = candidate.strip()
+                except Exception:
+                    root_tid = None
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,
             meta=request.incoming_meta,
+            verified_sender_line=resolved_line,
+            work_ledger=ledger,
+            root_task_id=root_tid,
         )
 
     def _render_task_runtime_timing_context(self, request: ContextAssemblyRequest) -> str:

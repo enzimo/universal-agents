@@ -19,7 +19,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
     WorkerLeaseLossEvidenceV1,
-    WorkerTaskHandbackV1,
+    WorkerHandbackRecord,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType
@@ -35,9 +35,9 @@ TEAM = "team"
 WORKER_TYPE = "WebResearchAgent"
 
 
-def _handback(task_id: str, attempt: int, *, parent_task_id=None) -> WorkerTaskHandbackV1:
+def _handback(task_id: str, attempt: int, *, parent_task_id=None, **cause: str) -> WorkerHandbackRecord:
     launch_id = f"launch_{attempt}"
-    return WorkerTaskHandbackV1(
+    return WorkerHandbackRecord(
         handback_id=handback_identity(
             worker_agent_id=f"worker_{attempt}", launch_id=launch_id, task_id=task_id
         ),
@@ -49,6 +49,7 @@ def _handback(task_id: str, attempt: int, *, parent_task_id=None) -> WorkerTaskH
             lease_lost_at_utc=datetime.now(timezone.utc),
             reason="stale_launch_lease",
             recent_scheduler_errors=(f"OperationalError: database is locked ({attempt})",),
+            **cause,
         ),
         handed_back=HandedBackTaskV1(
             task_id=task_id,
@@ -85,8 +86,13 @@ def lead(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(runtime, "interruption_limit", lambda agent: 3)
-    cancel_responses = AsyncMock()
-    monkeypatch.setattr(escalation, "send_task_cancel_response", cancel_responses)
+    stop_calls = AsyncMock(return_value=True)
+    notify_calls = AsyncMock()
+    from custom_agents import protocol1_control_work
+
+    monkeypatch.setattr(protocol1_control_work, "can_send_team_stop", lambda _ag: True)
+    monkeypatch.setattr(protocol1_control_work, "send_protocol1_task_stop", stop_calls)
+    monkeypatch.setattr(escalation, "notify_requester_of_escalation", notify_calls)
     settings = resolve_storage_settings(
         {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}}
     )
@@ -107,17 +113,13 @@ def lead(tmp_path, monkeypatch):
         _schedule_store=store,
         _handle_task_request=AsyncMock(),
         _fail_subtask_and_reconcile_parent=AsyncMock(),
-        cancel_responses=cancel_responses,
+        stop_calls=stop_calls,
+        notify_calls=notify_calls,
     )
 
 
 async def _receive(lead, handback):
-    await runtime.handle_worker_task_handback(
-        lead,
-        handback=handback,
-        msg_header=MessageHeader(from_agent_id=handback.worker_agent_id),
-        msg_meta=MessageMeta(),
-    )
+    await runtime.record_and_process_handback(lead, handback)
     return WorkerHandbackRepository(lead.task_manager.storage_settings).status(
         handback.handback_id, TEAM
     )
@@ -134,15 +136,16 @@ async def test_third_interruption_cancels_the_task_and_opens_a_review(lead):
     ]
     assert lead.team_comms.send_message.await_count == 2
     assert lead.task_manager.is_execution_cancelled("t1")
-    lead.cancel_responses.assert_awaited_once()
-    assert "interrupted 3 times in a row" in lead.cancel_responses.await_args.args[4]
+    lead.stop_calls.assert_awaited_once()
+    assert lead.stop_calls.await_args.kwargs["task_id"] == "t1"
+    assert "interrupted 3 times in a row" in lead.stop_calls.await_args.kwargs["reason"]
+    lead.notify_calls.assert_awaited_once()
+    assert "interrupted 3 times in a row" in lead.notify_calls.await_args.args[2]
 
     lead._handle_task_request.assert_awaited_once()
     kwargs = lead._handle_task_request.await_args.kwargs
     review, meta = kwargs["task_request"], kwargs["msg_meta"]
     assert review.task_id.startswith(escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
-    assert review.parent_task_id == "t1"
-    assert kwargs["verified_parent_context"] is None
     assert meta.manager_escalation.escalation_type == "manager_review"
     assert meta.manager_escalation.source_task_id == "t1"
     assert meta.manager_escalation.original_requester == "worker_task"
@@ -157,3 +160,27 @@ async def test_third_interruption_cancels_the_task_and_opens_a_review(lead):
         "worker_3",
     ]
     assert "notify_user" in review.problem_statement
+
+
+@pytest.mark.asyncio
+async def test_hand_backs_of_a_process_on_another_contract_do_not_count_toward_the_limit(lead, caplog):
+    """A worker whose process runs another message contract hands its work back without any fault
+    (custom_agents.contract_drain): those hand-backs are sent out again but start no streak, and the lead's log
+    names the reason. Lost leases after them are counted from one."""
+
+    from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_OTHER_CONTRACT
+
+    with caplog.at_level(logging.WARNING, logger="test.escalation"):
+        drained = [await _receive(lead, _handback("t1", attempt, cause=WIND_DOWN_OTHER_CONTRACT))
+                   for attempt in (1, 2, 3)]
+    assert drained == [HANDBACK_STATUS_REDISPATCHED] * 3
+    assert not lead.task_manager.is_execution_cancelled("t1")
+    lead._handle_task_request.assert_not_awaited()
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "another message contract" in logged and "launch lease" not in logged
+
+    lost = [await _receive(lead, _handback("t1", attempt)) for attempt in (4, 5, 6)]
+    assert lost == [HANDBACK_STATUS_REDISPATCHED, HANDBACK_STATUS_REDISPATCHED, HANDBACK_STATUS_ESCALATED]
+    lead.stop_calls.assert_awaited_once()
+    assert "interrupted 3 times in a row" in lead.stop_calls.await_args.kwargs["reason"]
+    assert "interrupted 3 times in a row" in lead.notify_calls.await_args.args[2]

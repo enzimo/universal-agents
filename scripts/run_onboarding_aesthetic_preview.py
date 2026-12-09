@@ -29,6 +29,7 @@ from runtime_settings.appearance import (  # noqa: E402
 from assistant_gateway.application.website_application import WebAppearanceV1  # noqa: E402
 from custom_messages.contracts.status_v1 import StatusSeverity  # noqa: E402
 from runtime_settings.network import compose_public_base_url  # noqa: E402
+from secure_tools.broker_pages import card_view_url  # noqa: E402
 from assistant_gateway.application.command_help import (  # noqa: E402
     build_web_chat_command_guide_payload,
     build_web_chat_help,
@@ -39,6 +40,7 @@ from assistant_gateway.application.workspace_text_presentation import (  # noqa:
 from assistant_gateway.onboarding_web import provider_test as provider_test_runtime  # noqa: E402
 from custom_agents.agent_catalog import get_onboarding_agent_catalog  # noqa: E402
 from scripts import preview_knowledge, preview_web_chat_samples  # noqa: E402
+from scripts.preview_web_chat_threads import PreviewThreads  # noqa: E402
 
 DEFAULT_ASSET_ROOT = REPO_ROOT / "assistant_gateway" / "onboarding_web" / "assets"
 EXPORT_FILENAME = "universal_agents_onboarding_appearance.json"
@@ -55,7 +57,44 @@ PUBLIC_VERSION = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
 # The real live updates stream sends a page every 2 seconds; Web Chat
 # reconnects when nothing arrives for 15 (chat_live_events.mjs).
 PREVIEW_STREAM_HEARTBEAT_SECONDS = 2
-PREVIEW_THREADS_REVISION = "preview-threads:1"
+# Cards --broker-page adds to the preview conversation (running broker pages).
+PREVIEW_BROKER_PAGE_ID = "preview-broker-page"
+
+
+def preview_broker_page(url: str, index: int, *, seconds: int = 15 * 60) -> dict[str, str]:
+    """One running broker page for the preview conversation, open for ``seconds``."""
+
+    now = datetime.now(timezone.utc)
+    return {
+        "id": f"{PREVIEW_BROKER_PAGE_ID}-{index}",
+        "url": url,
+        "created_at_utc": now.isoformat(),
+        "expires_at_utc": datetime.fromtimestamp(now.timestamp() + seconds, timezone.utc).isoformat(),
+    }
+
+
+def _preview_broker_card(page: dict[str, str]) -> dict[str, object]:
+    """The transient action Web Chat gets for a broker page, as the gateway sends it (conversation.py)."""
+
+    return {
+        "session_key": WEB_CHAT_PREVIEW_SESSION_KEY,
+        "kind": "tool_setup",
+        "item_id": f"tool_setup:{page['id']}",
+        "request_id": page["id"],
+        "correlation_id": page["id"],
+        "session_sequence": 1,
+        "created_at_utc": page["created_at_utc"],
+        "content": (
+            "To list your stacks, I need your Portainer API token.\n"
+            "What you enter goes straight to the secure broker, never to the agent."
+        ),
+        "action": {
+            "label": "Store your Portainer API token",
+            "url": page["url"],
+            "expires_at_utc": page["expires_at_utc"],
+            "frame_url": card_view_url(page["url"]),
+        },
+    }
 
 
 class PreviewRequestHandler(SimpleHTTPRequestHandler):
@@ -170,14 +209,17 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                     HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired."
                 )
                 return
+            now = datetime.now(timezone.utc)
             self._write_json(
                 {
                     "status": "ok",
-                    "sessions": [self._preview_session_payload()],
+                    # The development thread, then sample threads in every
+                    # section of the list (preview_web_chat_threads).
+                    "sessions": [self._preview_session_payload(), *self._preview_threads().rows(now)],
                     "event_cursor": self._preview_event_cursor(),
                     # The live updates carry the same revision, so Web Chat
                     # reloads the thread list only when it changes.
-                    "threads_revision": PREVIEW_THREADS_REVISION,
+                    "threads_revision": self._preview_threads().revision(now),
                 }
             )
             return
@@ -186,6 +228,16 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 self._write_json_error(
                     HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired."
                 )
+                return
+            sample_key = urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/").removesuffix("/messages"))
+            if self._preview_threads().owns(sample_key):
+                limit = self._query_value("limit", "50")
+                page = self._preview_threads().history(
+                    sample_key,
+                    limit=int(limit) if limit.isdigit() else 50,
+                    turn_count=self._query_value("turn_count", "") == "1",
+                )
+                self._write_json({**(page or {}), "event_cursor": self._preview_event_cursor()})
                 return
             self._write_json(
                 {
@@ -324,10 +376,11 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                     HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired."
                 )
                 return
+            # An empty thread in the preview's thread list (preview_web_chat_threads).
             self._write_json(
                 {
                     "status": "ok",
-                    "session": self._preview_session_payload(),
+                    "session": self._preview_threads().new_thread(datetime.now(timezone.utc)),
                     "event_cursor": self._preview_event_cursor(),
                 },
                 status=HTTPStatus.CREATED,
@@ -339,6 +392,10 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                     HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired."
                 )
                 return
+            # A sample thread leaves the list; the development thread stays.
+            self._preview_threads().archive(
+                urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/").removesuffix("/archive"))
+            )
             self._write_json({"status": "ok", "dev_preview": True})
             return
         if route == "/api/web-chat/chat":
@@ -436,6 +493,16 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 return
             payload = self._read_json_payload("thread rename payload")
             if payload is None:
+                return
+            if "thread_action" in payload:
+                # Pin, snooze, dismiss and restore change the samples in memory.
+                refusal = self._preview_threads().place(
+                    urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/")), payload, datetime.now(timezone.utc)
+                )
+                if refusal:
+                    self._write_json_error(HTTPStatus.BAD_REQUEST, refusal)
+                    return
+                self._write_json({"status": "ok", "thread_action": payload["thread_action"], "dev_preview": True})
                 return
             session_alias = str(
                 payload.get("session_alias") or payload.get("title") or ""
@@ -568,6 +635,13 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
             "title": "Development Preview",
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    def _preview_threads(self) -> PreviewThreads:
+        threads = getattr(self.server, "preview_threads", None)
+        if not isinstance(threads, PreviewThreads):
+            threads = PreviewThreads(datetime.now(timezone.utc))
+            setattr(self.server, "preview_threads", threads)
+        return threads
 
     def _preview_messages(self) -> list[dict[str, object]]:
         messages = getattr(self.server, "web_chat_preview_messages", None)
@@ -1026,11 +1100,17 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
             "messages": messages[start:],
             "next_cursor": self._preview_event_cursor(),
             "has_more": False,
-            "threads_revision": PREVIEW_THREADS_REVISION,
-            "busy_session_keys": [],
+            # The thread states the gateway sends: revision, busy marks and who works now (agent trail).
+            **self._preview_threads().live_states(datetime.now(timezone.utc)),
             "team_activity": {"members": self._preview_members()},
-            "transient_actions": [],
+            "transient_actions": self._preview_transient_actions(),
         }
+
+    def _preview_transient_actions(self) -> list[dict[str, object]]:
+        """A card per running broker page the preview was given (--broker-page, preview_broker_pages)."""
+
+        pages = getattr(self.server, "preview_broker_pages", None)
+        return [_preview_broker_card(page) for page in pages] if isinstance(pages, list) else []
 
     def _write_preview_event_stream(self) -> None:
         """Server-sent events like the gateway's stream, until the browser closes it.
@@ -1406,6 +1486,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Open the preview URL in the default browser.",
     )
     parser.add_argument(
+        "--broker-page",
+        action="append",
+        default=[],
+        help=(
+            "Address of a running broker's page (for example a credential collection form) to show "
+            "as a card in the Web Chat preview (repeat for several); the broker must allow this "
+            "preview's address to frame it."
+        ),
+    )
+    parser.add_argument(
         "--export-dir",
         default=str(Path.home() / "Downloads"),
         help="Directory for one-time appearance exports.",
@@ -1426,6 +1516,7 @@ def serve(
     asset_root: Path,
     export_dir: Path,
     open_browser: bool = False,
+    broker_pages: tuple[str, ...] = (),
 ) -> int:
     if not asset_root.is_dir():
         raise SystemExit(f"Preview asset directory does not exist: {asset_root}")
@@ -1438,6 +1529,12 @@ def serve(
             f"Unable to bind onboarding aesthetic preview on {host}:{port}: {exc}"
         ) from exc
 
+    if broker_pages:
+        setattr(
+            httpd,
+            "preview_broker_pages",
+            [preview_broker_page(url, index) for index, url in enumerate(broker_pages)],
+        )
     actual_host, actual_port = httpd.server_address[:2]
     url = f"http://{_display_host(str(actual_host))}:{actual_port}/"
     print(f"Onboarding aesthetic preview listening on {url}")
@@ -1469,6 +1566,7 @@ def main() -> int:
         asset_root=Path(args.asset_root).expanduser().resolve(),
         export_dir=Path(args.export_dir).expanduser().resolve(),
         open_browser=bool(args.open),
+        broker_pages=tuple(str(url).strip() for url in args.broker_page if str(url).strip()),
     )
 
 

@@ -31,8 +31,10 @@ only its history line and Mark Done on the workflow page.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from assistant_gateway.application.credential_workflow import GatewayCredentialWorkflow
 from assistant_gateway.application.secure_results import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
@@ -86,11 +88,13 @@ class ToolSetupHandoffs:
         requests: GatewayRequestService,
         sessions: SessionRepository,
         transcript: GatewayTranscriptService,
+        delivery_refs: Any = None,
     ) -> None:
         self._workflow = workflow
         self._requests = requests
         self._sessions = sessions
         self._transcript = transcript
+        self._delivery_refs = delivery_refs
         self._pending: dict[str, PendingCredentialAction] = {}
         self._lock = asyncio.Lock()
         self._logger = logging.getLogger(__name__)
@@ -278,10 +282,10 @@ class ToolSetupHandoffs:
             meta is None
             or context is None
             or not meta.msg_correlation_id
-            or not context.session_key
+            or not meta.conversation_id
         ):
             return None
-        session = self._sessions.get_session(context.session_key)
+        session = self._sessions.get_session_by_conversation_id(meta.conversation_id)
         if (
             session is None
             or session.status != "active"
@@ -289,8 +293,15 @@ class ToolSetupHandoffs:
             or session.chat_id != "web-chat"
             or not session.owner_canonical_user_id
             or context.canonical_user_id != session.owner_canonical_user_id
-            or not meta.conversation_id
             or meta.conversation_id != session.conversation_id
+            or (
+                context.delivery_ref
+                and self._delivery_refs is not None
+                and not hmac.compare_digest(
+                    self._delivery_refs.ref(session.session_key),
+                    context.delivery_ref,
+                )
+            )
         ):
             return None
         self._requests.record(
@@ -333,7 +344,15 @@ class ToolSetupHandoffs:
             or (record.active_task_id or record.followup_to_task_id)
             != content.parent_task_id
             or not content.parent_task_id
-            or (context and context.session_key != session.session_key)
+            or (
+                context
+                and context.delivery_ref
+                and self._delivery_refs is not None
+                and not hmac.compare_digest(
+                    self._delivery_refs.ref(session.session_key),
+                    context.delivery_ref,
+                )
+            )
             or (
                 context and context.canonical_user_id != session.owner_canonical_user_id
             )

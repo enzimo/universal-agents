@@ -6,7 +6,10 @@ verified file, plans every record against a fresh instance root and, unless
 it is a dry run, applies the plan section by section.
 
 A fresh instance is one without ``instance_config.yaml``: the import creates
-the instance. While it writes, a marker file
+the instance. The reader's ``team_ids`` say which team id the import writes:
+the export's own, or a new one a first import gives a team whose id does not
+fit (``team_transfer.team_id_choice``); later batches into the instance use the id
+its first import recorded in the receipt. While it writes, a marker file
 (``InstanceLayout.team_import_marker_path``) records that the import has not
 finished; ``require_finished_import`` refuses to start the runtime while it is
 there, because a half-imported team must never run. A failed first import is
@@ -22,27 +25,29 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from transfer_codec.container import TransferReader, TransferWriter
-from transfer_codec.crypto import (
+from team_transfer.container import TransferFileError, TransferReader, TransferWriter
+from team_transfer.errors import TransferError
+from team_transfer.crypto import (
     TransferKeys,
     check_passphrase,
     derive_keys,
     new_key_derivation,
 )
-from transfer_codec.errors import TransferError
-from transfer_codec.format import (
+from team_transfer.format import (
     ExporterV1,
     KeyDerivationV1,
     SectionDocumentV1,
     SectionEntryV1,
     TransferManifestV1,
-    encrypted_member,
 )
-from transfer_codec.private_files import write_private_json
-from transfer_codec.runtime_guard import import_writer, require_finished_import
+from team_transfer.private_files import write_private_json
+from team_transfer.protocol1_ids import require_protocol1_ids
+from team_transfer.runtime_guard import import_writer, require_finished_import
+from team_transfer.team_ids import TeamIds
 from team_transfer.sections import (
     DestinationChoices,
     ExportSource,
+    encrypted_member,
     ImportContext,
     PlannedRecord,
     RecordOutcome,
@@ -88,6 +93,8 @@ def _section_versions(sections: Sequence[TransferSection]) -> dict[str, int]:
 class ExportReport:
     path: Path
     manifest: TransferManifestV1
+    # The sections' notices for the operator, in section order (SectionExport.notices).
+    notices: tuple[str, ...] = ()
 
 
 def export_source(config_path: str | Path) -> ExportSource:
@@ -157,7 +164,9 @@ def export_team(
     keys = derive_keys(passphrase, derivation)
     writer = TransferWriter.create(out_path)
     try:
-        entries = [_export_section(section, source, writer, keys) for section in chosen]
+        exported = [_export_section(section, source, writer, keys) for section in chosen]
+        entries = [entry for entry, _notices in exported]
+        notices = tuple(notice for _entry, section_notices in exported for notice in section_notices)
         manifest = TransferManifestV1(
             application_version=application_version(),
             exported_at_utc=utc_now_iso(),
@@ -171,7 +180,7 @@ def export_team(
     except BaseException:
         writer.discard()
         raise
-    return ExportReport(writer.destination, signed)
+    return ExportReport(writer.destination, signed, notices)
 
 
 def _export_section(
@@ -179,7 +188,9 @@ def _export_section(
     source: ExportSource,
     writer: TransferWriter,
     keys: TransferKeys,
-) -> SectionEntryV1:
+) -> tuple[SectionEntryV1, list[str]]:
+    """Writes one section into the file; returns its manifest entry and its notices for the operator."""
+
     exported = section.export(source, SectionFiles(section.name, writer, keys))
     if section.encrypted:
         if exported.ciphertext is None:
@@ -194,7 +205,7 @@ def _export_section(
             records=exported.records,
         )
         writer.add_section(document)
-    return SectionEntryV1(
+    entry = SectionEntryV1(
         name=section.name,
         schema_version=section.schema_version,
         record_count=exported.record_count
@@ -202,6 +213,7 @@ def _export_section(
         else len(exported.records),
         encrypted=section.encrypted,
     )
+    return entry, list(exported.notices)
 
 
 # -- import ----------------------------------------------------------------------
@@ -211,6 +223,8 @@ def _export_section(
 class ImportPlan:
     manifest: TransferManifestV1
     target_root: Path
+    # The export's team id and the one the import writes (``team_transfer.team_ids``).
+    team_ids: TeamIds
     records: list[PlannedRecord] = field(default_factory=list)
     # Sections in the file this version does not know, and known sections the file lacks.
     unknown_sections: list[str] = field(default_factory=list)
@@ -253,7 +267,9 @@ def plan_import(
     context, previous = _import_context(reader, target_root, chosen, allow_existing)
     if destination is not None:
         context.destination = destination
-    plan = ImportPlan(manifest=reader.manifest, target_root=context.layout.root)
+    plan = ImportPlan(
+        manifest=reader.manifest, target_root=context.layout.root, team_ids=context.team_ids
+    )
     in_file = {entry.name for entry in reader.manifest.sections}
     plan.unknown_sections = sorted(in_file - set(context.versions))
     plan.missing_sections = [
@@ -304,18 +320,26 @@ def _import_context(reader, target_root, sections, allow_existing):
         target_root=layout.root,
         layout=layout,
         versions=_section_versions(sections),
+        team_ids=reader.team_ids,
     )
     if not allow_existing or not layout.instance_config_path.is_file():
         require_fresh_target(layout)
+        # The import creates this version's team: ids it cannot carry are refused now, not by
+        # the launcher once everything is written (team_transfer.protocol1_ids). The team id
+        # checked is the one the import writes.
+        require_protocol1_ids(reader)
         return context, {}
     from assistant_gateway.config import GatewayInstanceConfig
     from team_transfer.batches import previous_records
 
     require_finished_import(layout)
     config = GatewayInstanceConfig.load_saved(layout.instance_config_path)
-    if config.gateway.team_id != reader.manifest.team_id:
+    if config.gateway.team_id != context.team_id:
         raise TransferError(
-            "The target instance and transfer file belong to different teams."
+            f"The target instance is team {config.gateway.team_id}, and this import is for "
+            f"{context.team_ids.describe()}: they are different teams. If this instance's first import came from "
+            "this same export, prepare a new review folder for it with assistant_cli team review; it takes the "
+            "instance's id."
         )
     context.existing = True
     context.scratch["settings.config"] = config
@@ -328,23 +352,20 @@ def _check_later_section(section, reader):
 
     from team_transfer.sections import readable_version_problem
 
-    stored = reader.manifest.section(section.name).schema_version
-    check = getattr(section, "version_problem", None)
-    if callable(check):
-        problem = check(stored, exported_by=reader.manifest.application_version)
-    else:
-        problem = readable_version_problem(
-            section.name,
-            stored,
-            section.schema_version,
-            exported_by=reader.manifest.application_version,
-        )
+    problem = readable_version_problem(
+        section.name,
+        reader.manifest.section(section.name).schema_version,
+        section.schema_version,
+        exported_by=reader.manifest.application_version,
+    )
     if problem:
         raise TransferError(problem)
 
 
 def _selected_records(section, context, plan, choices, overrides, previous):
-    records = read_section_records(context.reader, section.name, section.schema_version)
+    records = read_section_records(
+        context.reader, section.name, section.schema_version, team_ids=context.team_ids
+    )
     if section.name == "schedules":
         from team_transfer.selection import keyed_records
 
@@ -496,6 +517,14 @@ def _apply_import(
     from team_transfer.settings import require_empty_postgres
 
     require_empty_postgres(context)
+    if context.team_ids.renamed:
+        logger.info(
+            "The team is imported under a new team id. event=team_transfer_new_team_id team_id=%r "
+            "imported_team_id=%r root=%s",
+            context.team_ids.exported,
+            context.team_ids.imported,
+            layout.root,
+        )
     write_private_json(layout.team_import_marker_path, _report(plan, finished=False))
     from team_transfer.settings import storage_environment
 
@@ -547,6 +576,8 @@ def _report(plan: ImportPlan, *, finished: bool) -> dict[str, Any]:
     return {
         "finished": finished,
         "written_at_utc": utc_now_iso(),
+        # The team id the import wrote; ``source.team_id`` is the export's, where the team came from.
+        "team_id": plan.team_ids.imported,
         "source": {
             "application_version": manifest.application_version,
             "exported_at_utc": manifest.exported_at_utc,
@@ -578,12 +609,15 @@ __all__ = [
     "DestinationChoices",
     "ExportReport",
     "ImportPlan",
-    "active_owner_problem",
+    "TransferError",
+    "TransferFileError",
     "application_version",
     "export_source",
     "export_team",
     "import_team",
     "plan_import",
+    "active_owner_problem",
     "require_active_owner",
+    "require_finished_import",
     "require_fresh_target",
 ]

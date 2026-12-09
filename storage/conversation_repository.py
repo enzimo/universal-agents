@@ -6,37 +6,58 @@ from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 
 import json
 import logging
-import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from collections.abc import Collection, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any, Iterator, Optional, Protocol
 
 from custom_agents.conversation_delivery_states import (
     MODEL_VISIBLE_TIMER_DELIVERY_STATES,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
+from topic_tags import TOPIC_TAG_MAX, normalize_topic_tag, normalize_topic_tags
+from storage.operation_outcomes import (
+    CommandOutcome, StoredOutcome, ensure_outcome_table, stored_outcome, save_refusal, purge_expired,
+)
+from storage.protocol1_replay_ledger import (
+    ReplayAdmission,
+    ReplayStatus,
+    admit_once,
+    ensure_replay_ledger_table,
+)
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
+    CONVERSATION_TAG_WRITE_LOCK_KEY,
     PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 from .turn_attachments import (
+    LegacyLocalAttachment,
     NewestFilesFirst,
     TurnAttachment,
     attachment_summary,
+    decode_legacy_local_attachments,
     decode_turn_attachments,
     encode_turn_attachments,
+    merge_stored_turn_attachments,
     merge_unique,
+    relocate_turn_attachment,
 )
+
+# Maximum number of context epochs retained per conversation (newest kept).
+MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
 
 
 def utc_now_iso() -> str:
@@ -78,12 +99,31 @@ def enum_value(value: Any) -> Optional[str]:
     return getattr(value, "value", value)
 
 
+def is_memory_review_turn(
+    turn: Optional[Mapping[str, Any]] = None,
+    *,
+    owner_named_agent_type: Optional[str] = None,
+    delivery_mode: Optional[str] = None,
+) -> bool:
+    """Return True when a turn is a memory-review turn, decided by trusted runtime fields only."""
+    if turn is not None:
+        owner = turn.get("owner_named_agent_type")
+        mode = turn.get("delivery_mode")
+    else:
+        owner = owner_named_agent_type
+        mode = delivery_mode
+    return (
+        owner == MEMORY_REVIEW_AGENT_TYPE
+        or mode == MEMORY_REVIEW_DELIVERY_MODE
+    )
+
+
 def _memory_review_initial_status(
     *,
     memory_review_status: Optional[str],
     requester_type: Optional[str],
     owner_named_agent_type: Optional[str],
-    problem_text: str,
+    delivery_mode: Optional[str],
 ) -> str:
     explicit_status = enum_value(memory_review_status)
     if explicit_status:
@@ -94,9 +134,10 @@ def _memory_review_initial_status(
     requester_value = enum_value(requester_type)
     if requester_value is not None and requester_value != "user_req":
         return TURN_MEMORY_REVIEW_IGNORED
-    if owner_named_agent_type == MEMORY_REVIEW_AGENT_TYPE:
-        return TURN_MEMORY_REVIEW_IGNORED
-    if str(problem_text or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(
+        owner_named_agent_type=owner_named_agent_type,
+        delivery_mode=delivery_mode,
+    ):
         return TURN_MEMORY_REVIEW_IGNORED
     return TURN_MEMORY_REVIEW_UNREVIEWED
 
@@ -107,9 +148,7 @@ def _is_memory_review_source_turn(turn: dict[str, Any]) -> bool:
     requester_type = enum_value(turn.get("requester_type"))
     if requester_type is not None and requester_type != "user_req":
         return False
-    if turn.get("owner_named_agent_type") == MEMORY_REVIEW_AGENT_TYPE:
-        return False
-    if str(turn.get("problem_text") or "").startswith(MEMORY_REVIEW_PROMPT_PREFIX):
+    if is_memory_review_turn(turn):
         return False
     return True
 
@@ -142,14 +181,6 @@ def _json_loads(raw_value: Any, default: Any) -> Any:
         return default
 
 
-def normalize_topic_tag(raw_value: str) -> str:
-    normalized = re.sub(r"[^a-z0-9_-]+", "-", str(raw_value or "").strip().lower())
-    normalized = re.sub(r"-+", "-", normalized).strip("-_")
-    if not normalized:
-        raise ValueError("Topic tag must contain at least one letter or number.")
-    return normalized
-
-
 TURN_MEMORY_REVIEW_UNREVIEWED = "unreviewed"
 TURN_MEMORY_REVIEW_QUEUED = "review_queued"
 TURN_MEMORY_REVIEW_REVIEWED = "reviewed"
@@ -158,13 +189,20 @@ TURN_MEMORY_REVIEW_IGNORED = "ignored"
 
 MEMORY_REVIEW_AGENT_TYPE = "MemReviewAgent"
 MEMORY_REVIEW_PROMPT_PREFIX = "Review the queued memory job below."
-MEMORY_REVIEW_PROMPT_LIKE_PATTERN = f"{MEMORY_REVIEW_PROMPT_PREFIX}%"
-def _memory_review_eligible_turn_sql(bind: str) -> str:
+
+
+def _exclude_memory_review_turns_sql() -> str:
     return f"""
-                  AND (requester_type IS NULL OR requester_type = 'user_req')
-                  AND COALESCE(owner_named_agent_type, '') <> 'MemReviewAgent'
-                  AND (problem_text IS NULL OR problem_text NOT LIKE {bind})
+                  AND COALESCE(owner_named_agent_type, '') <> '{MEMORY_REVIEW_AGENT_TYPE}'
+                  AND COALESCE(delivery_mode, '') <> '{MEMORY_REVIEW_DELIVERY_MODE}'
 """
+
+
+def _memory_review_eligible_turn_sql() -> str:
+    return (
+        "\n                  AND (requester_type IS NULL OR requester_type = 'user_req')"
+        + _exclude_memory_review_turns_sql()
+    )
 VALID_TURN_MEMORY_REVIEW_STATUSES = {
     TURN_MEMORY_REVIEW_UNREVIEWED,
     TURN_MEMORY_REVIEW_QUEUED,
@@ -227,9 +265,28 @@ class ConversationRepository(Protocol):
         latest_task_id: Optional[str] = None,
     ) -> None: ...
 
+    def mark_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        warned_at: Optional[str] = None,
+    ) -> bool: ...
+
+    def clear_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        expected_warned_at: str,
+    ) -> bool: ...
+
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]: ...
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]: ...
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]: ...
 
     def append_turn(
         self,
@@ -274,6 +331,14 @@ class ConversationRepository(Protocol):
         self, conversation_id: str, *, exclude_task_id: Optional[str] = None
     ) -> Optional[int]: ...
 
+    def scan_turn_attachments(
+        self, *, after: Optional[tuple[str, str]] = None, limit: int = TURN_ATTACHMENT_SCAN_BATCH_ROWS
+    ) -> list[tuple[str, str, list[LegacyLocalAttachment]]]: ...
+
+    def relocate_turn_attachment(
+        self, turns: Sequence[tuple[str, str]], attachment_id: str, *, local_path: Optional[str]
+    ) -> int: ...
+
     def append_clarification(
         self,
         *,
@@ -309,12 +374,16 @@ class ConversationRepository(Protocol):
         delivered_at: Optional[str] = None,
     ) -> Optional[dict[str, Any]]: ...
 
-    def update_turn_gateway_context(
+    def apply_protocol1_delivery_receipt(
         self,
         *,
         task_id: str,
-        gateway_context: dict[str, Any],
-    ) -> bool: ...
+        conversation_id: str,
+        delivery_state: str,
+        delivery_via: str,
+        delivered_at: str,
+        replay_admission: ReplayAdmission,
+    ) -> tuple[Optional[dict[str, Any]], ReplayStatus]: ...
 
     def list_conversations(
         self,
@@ -331,6 +400,7 @@ class ConversationRepository(Protocol):
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]: ...
 
     def get_recent_turns(
@@ -339,6 +409,8 @@ class ConversationRepository(Protocol):
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
+        after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]: ...
 
     def offload_large_text(
@@ -398,6 +470,17 @@ class ConversationRepository(Protocol):
         source: str = "manual",
         created_by_agent_id: Optional[str] = None,
     ) -> dict[str, Any]: ...
+
+    def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
+                    canonical_user_id: Optional[str] = None, source: str = "manual",
+                    created_by_agent_id: Optional[str] = None,
+                    command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]: ...
+
+    def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]: ...
+
+    def save_command_refusal(self, command_outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]: ...
+
+    def purge_command_outcomes(self, now: datetime) -> int: ...
 
     def untag_thread(self, *, conversation_id: str, tag: str) -> bool: ...
 
@@ -516,12 +599,21 @@ class _RelationalConversationRepository:
     """Shared record operations for durable conversation-thread persistence."""
 
     _dialect: SqlDialect
+    _logger: logging.Logger
+    _db_path: str
+    _artifacts_dir: Path
+
+    def _connect(self) -> Any:
+        raise NotImplementedError
 
 
     def _init_schema(self) -> None:
         ensure_storage_parent_dir(self._db_path)
         self._artifacts_dir.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
+            ensure_outcome_table(conn)
+            ensure_replay_ledger_table(conn, self._dialect)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_threads (
@@ -545,14 +637,16 @@ class _RelationalConversationRepository:
                     last_compacted_at TEXT,
                     compaction_version INTEGER DEFAULT 1,
                     compactor_type TEXT,
-                    compaction_state_json TEXT
+                    compaction_state_json TEXT,
+                    summary_trim_warned_at TEXT
                 )
                 """
             )
-            self._ensure_column(conn, "conversation_threads", "team_id", "TEXT")
-            self._ensure_column(conn, "conversation_threads", "owner_canonical_user_id", "TEXT")
+            ensure_column(conn, "conversation_threads", "team_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_threads", "owner_canonical_user_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_threads", "summary_trim_warned_at", "TEXT", logger=self._logger)
             conn.execute(
-                """
+                f"""
                 CREATE TABLE IF NOT EXISTS conversation_task_links (
                     conversation_id TEXT NOT NULL,
                     task_id TEXT NOT NULL,
@@ -587,38 +681,50 @@ class _RelationalConversationRepository:
                     attachments_recorded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT,
                     updated_at TEXT,
+                    memory_review_status TEXT NOT NULL DEFAULT '{TURN_MEMORY_REVIEW_UNREVIEWED}',
+                    memory_review_job_id TEXT,
+                    memory_review_queued_at_utc TEXT,
+                    memory_reviewed_at_utc TEXT,
+                    memory_reviewed_by_agent_id TEXT,
                     PRIMARY KEY (conversation_id, task_id)
                 )
                 """
             )
-            self._ensure_column(conn, "conversation_task_links", "owner_canonical_user_id", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "owner_named_agent_type", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "user_request_summary", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "assistant_response_summary", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "context_summary_text", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "artifact_summary_json", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "summary_generator", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "summary_generated_at", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "gateway_context_json", "TEXT")
-            # The turn's files (storage.turn_attachments); NULL or [] when none were recorded.
-            self._ensure_column(conn, "conversation_task_links", "attachments_json", "TEXT")
-            # 1 when all of the turn's own request files are recorded, 0 when some or all
-            # are not (not kept at admission, or the row was saved before turns kept their
-            # files): append_turn writes it, nothing else changes it, and merging files
-            # sent later leaves it as it is (storage.turn_attachments).
-            self._ensure_column(
-                conn, "conversation_task_links", "attachments_recorded", "INTEGER NOT NULL DEFAULT 0"
-            )
-            self._ensure_column(
+            ensure_column(conn, "conversation_task_links", "owner_canonical_user_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "owner_named_agent_type", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "user_request_summary", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "assistant_response_summary", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "context_summary_text", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "artifact_summary_json", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "summary_generator", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "summary_generated_at", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "gateway_context_json", "TEXT", logger=self._logger)
+            ensure_column(
                 conn,
                 "conversation_task_links",
                 "memory_review_status",
                 f"TEXT NOT NULL DEFAULT '{TURN_MEMORY_REVIEW_UNREVIEWED}'",
+                logger=self._logger,
             )
-            self._ensure_column(conn, "conversation_task_links", "memory_review_job_id", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "memory_review_queued_at_utc", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "memory_reviewed_at_utc", "TEXT")
-            self._ensure_column(conn, "conversation_task_links", "memory_reviewed_by_agent_id", "TEXT")
+            ensure_column(conn, "conversation_task_links", "memory_review_job_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "memory_review_queued_at_utc", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "memory_reviewed_at_utc", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_task_links", "memory_reviewed_by_agent_id", "TEXT", logger=self._logger)
+            # The turn's files (storage.turn_attachments); NULL or [] when none were recorded.
+            ensure_column(conn, "conversation_task_links", "attachments_json", "TEXT", logger=self._logger)
+            # 1 when all of the turn's own request files are recorded, 0 when some or all
+            # are not (not kept at admission, or the row was saved before turns kept their
+            # files): append_turn writes it, the adapter-host files upgrade step sets it
+            # to 0 when it drops a file it could not move (relocate_turn_attachment),
+            # and merging files sent later leaves it as it is (storage.turn_attachments).
+            # Added before the partial index below, which reads it.
+            ensure_column(
+                conn,
+                "conversation_task_links",
+                "attachments_recorded",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_artifacts (
@@ -665,7 +771,7 @@ class _RelationalConversationRepository:
                 )
                 """
             )
-            self._ensure_column(conn, "conversation_context_epochs", "owner_canonical_user_id", "TEXT")
+            ensure_column(conn, "conversation_context_epochs", "owner_canonical_user_id", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS conversation_thread_tags (
@@ -738,6 +844,12 @@ class _RelationalConversationRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_conversation_task_links_timer_quiet
+                ON conversation_task_links(requester_type, delivery_state, task_status, updated_at)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_owner
                 ON conversation_task_links(owner_agent_id, updated_at DESC)
                 """
@@ -752,6 +864,20 @@ class _RelationalConversationRepository:
                 """
                 CREATE INDEX IF NOT EXISTS idx_conversation_threads_owner
                 ON conversation_threads(owner_agent_id, updated_at DESC)
+                """
+            )
+            # A person's own conversations and turns, by the person they belong
+            # to (history overview and clean-up, person departure).
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_conversation_threads_person
+                ON conversation_threads(owner_canonical_user_id, updated_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_conversation_task_links_person
+                ON conversation_task_links(owner_canonical_user_id, created_at)
                 """
             )
             conn.execute(
@@ -849,7 +975,8 @@ class _RelationalConversationRepository:
                        status, subject_preview, created_at, updated_at,
                        synopsis_json, synopsis_markdown, summarized_through_turn_index,
                        last_token_estimate, last_compacted_at, compaction_version,
-                       compactor_type, compaction_state_json, owner_canonical_user_id
+                       compactor_type, compaction_state_json, owner_canonical_user_id,
+                       summary_trim_warned_at
                 FROM conversation_threads
                 WHERE conversation_id = {self._dialect.bind}
                 """,
@@ -890,6 +1017,7 @@ class _RelationalConversationRepository:
             "compaction_version": row["compaction_version"] or 1,
             "compactor_type": row["compactor_type"],
             "compaction_state": compaction_state,
+            "summary_trim_warned_at": row["summary_trim_warned_at"],
         }
 
     def update_thread_compaction(
@@ -947,6 +1075,47 @@ class _RelationalConversationRepository:
             )
             conn.commit()
 
+    def mark_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        warned_at: Optional[str] = None,
+    ) -> bool:
+        """Atomically record that this thread's summary-trimmed notice was claimed once."""
+        bind = self._dialect.bind
+        timestamp = str(warned_at or utc_now_iso())
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_threads
+                SET summary_trim_warned_at = {bind}, updated_at = {bind}
+                WHERE conversation_id = {bind}
+                  AND (summary_trim_warned_at IS NULL OR summary_trim_warned_at = '')
+                """,
+                (timestamp, utc_now_iso(), conversation_id),
+            )
+        return bool(cursor.rowcount)
+
+    def clear_summary_trim_warned(
+        self,
+        conversation_id: str,
+        *,
+        expected_warned_at: str,
+    ) -> bool:
+        """Roll back a failed notice claim only if the stored timestamp matches."""
+        bind = self._dialect.bind
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE conversation_threads
+                SET summary_trim_warned_at = NULL, updated_at = {bind}
+                WHERE conversation_id = {bind}
+                  AND summary_trim_warned_at = {bind}
+                """,
+                (utc_now_iso(), conversation_id, expected_warned_at),
+            )
+        return bool(cursor.rowcount)
+
     def get_turn_by_task_id(self, task_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
             row = conn.execute(
@@ -961,13 +1130,20 @@ class _RelationalConversationRepository:
             ).fetchone()
         return self._row_to_turn(row) if row else None
 
-    def get_latest_task_link(self, conversation_id: str) -> Optional[dict[str, Any]]:
+    def get_latest_task_link(
+        self,
+        conversation_id: str,
+        *,
+        include_memory_review_turns: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        review_filter = "" if include_memory_review_turns else _exclude_memory_review_turns_sql()
         with self._connect() as conn:
             row = conn.execute(
                 f"""
                 SELECT {TURN_SELECT_COLUMNS}
                 FROM conversation_task_links
                 WHERE conversation_id = {self._dialect.bind}
+                {review_filter}
                 ORDER BY turn_index DESC
                 LIMIT 1
                 """,
@@ -1087,7 +1263,11 @@ class _RelationalConversationRepository:
             memory_review_status=memory_review_status,
             requester_type=requester_type,
             owner_named_agent_type=owner_named_agent_type,
-            problem_text=problem_text,
+            delivery_mode=delivery_mode,
+        )
+        review_turn = is_memory_review_turn(
+            owner_named_agent_type=owner_named_agent_type,
+            delivery_mode=delivery_mode,
         )
         # Only the caller's verified owner counts, never the gateway context's
         # claim (custom_agents.conversation_runtime).
@@ -1153,18 +1333,19 @@ class _RelationalConversationRepository:
                     now_ts,
                 ),
             )
-            conn.execute(
-                f"""
-                UPDATE conversation_threads
-                SET latest_task_id = {self._dialect.bind},
-                    updated_at = {self._dialect.bind},
-                    status = {self._dialect.bind},
-                    root_task_id = COALESCE(root_task_id, {self._dialect.bind}),
-                    owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind})
-                WHERE conversation_id = {self._dialect.bind}
-                """,
-                (task_id, now_ts, task_status, task_id, resolved_owner, conversation_id),
-            )
+            if not review_turn:
+                conn.execute(
+                    f"""
+                    UPDATE conversation_threads
+                    SET latest_task_id = {self._dialect.bind},
+                        updated_at = {self._dialect.bind},
+                        status = {self._dialect.bind},
+                        root_task_id = COALESCE(root_task_id, {self._dialect.bind}),
+                        owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind})
+                    WHERE conversation_id = {self._dialect.bind}
+                    """,
+                    (task_id, now_ts, task_status, task_id, resolved_owner, conversation_id),
+                )
             conn.commit()
         return self.get_turn_by_task_id(task_id) or {}
 
@@ -1180,8 +1361,8 @@ class _RelationalConversationRepository:
         One write transaction reads, merges and writes the list, so concurrent
         merges into one turn each see the other's files: SQLite's write
         transaction (``BEGIN IMMEDIATE``) runs them one at a time, and in
-        PostgreSQL the turn's row stays locked (``SELECT ... FOR UPDATE``)
-        until commit. Ids already recorded are skipped, so a retried merge adds
+        PostgreSQL the store's write lock (``_write``) and the turn's row lock
+        (``SELECT ... FOR UPDATE``) hold until commit. Ids already recorded are skipped, so a retried merge adds
         nothing twice. ``attachments`` are trusted records only, as for
         ``append_turn``.
 
@@ -1194,8 +1375,7 @@ class _RelationalConversationRepository:
 
         bind = self._dialect.bind
         row_lock = " FOR UPDATE" if self._dialect == POSTGRES else ""
-        with self._connect() as conn:
-            conn.begin_write()
+        with self._write() as conn:
             row = conn.execute(
                 f"""
                 SELECT attachments_json FROM conversation_task_links
@@ -1205,11 +1385,12 @@ class _RelationalConversationRepository:
             ).fetchone()
             if row is None:
                 return None
-            stored = decode_turn_attachments(
-                row["attachments_json"], logger=self._logger, conversation_id=conversation_id, task_id=task_id
-            )
-            merged, added = merge_unique(
-                stored, attachments, logger=self._logger, conversation_id=conversation_id, task_id=task_id
+            encoded, added = merge_stored_turn_attachments(
+                row["attachments_json"],
+                attachments,
+                logger=self._logger,
+                conversation_id=conversation_id,
+                task_id=task_id,
             )
             if added:
                 conn.execute(
@@ -1218,9 +1399,8 @@ class _RelationalConversationRepository:
                     SET attachments_json = {bind}, updated_at = {bind}
                     WHERE conversation_id = {bind} AND task_id = {bind}
                     """,
-                    (encode_turn_attachments(merged), utc_now_iso(), conversation_id, task_id),
+                    (encoded, utc_now_iso(), conversation_id, task_id),
                 )
-            conn.commit()
         return added
 
     def list_turn_attachments(
@@ -1313,6 +1493,92 @@ class _RelationalConversationRepository:
             ).fetchone()
         return None if row is None or row[0] is None else int(row[0])
 
+    def scan_turn_attachments(
+        self, *, after: Optional[tuple[str, str]] = None, limit: int = TURN_ATTACHMENT_SCAN_BATCH_ROWS
+    ) -> list[tuple[str, str, list[LegacyLocalAttachment]]]:
+        """One batch of every conversation's turns that recorded files: ``(conversation_id, task_id, files)``.
+
+        Ordered by conversation and task id; ``after`` is the last pair of the
+        previous batch. For the upgrade step that moves files out of the
+        adapter host's transfer folder (``instance_upgrades.adapter_host_files``),
+        which reads every turn once. The records decode 0.9.13 local storage
+        references for upgrade callers only.
+        """
+
+        bind = self._dialect.bind
+        later = ""
+        params: tuple[Any, ...] = ()
+        if after is not None:
+            later = f" AND (conversation_id > {bind} OR (conversation_id = {bind} AND task_id > {bind}))"
+            params = (after[0], after[0], after[1])
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT conversation_id, task_id, attachments_json FROM conversation_task_links
+                WHERE attachments_json IS NOT NULL AND attachments_json <> '[]'{later}
+                ORDER BY conversation_id, task_id
+                LIMIT {int(limit)}
+                """,
+                params,
+            ).fetchall()
+        return [
+            (
+                str(row["conversation_id"]),
+                str(row["task_id"]),
+                decode_legacy_local_attachments(
+                    row["attachments_json"],
+                    logger=self._logger,
+                    conversation_id=str(row["conversation_id"]),
+                    task_id=str(row["task_id"]),
+                ),
+            )
+            for row in rows
+        ]
+
+    def relocate_turn_attachment(
+        self, turns: Sequence[tuple[str, str]], attachment_id: str, *, local_path: Optional[str]
+    ) -> int:
+        """Point ``attachment_id``'s entries on ``turns`` at ``local_path``, or remove them; how many turns changed.
+
+        For the upgrade step that moves files out of the adapter host's
+        transfer folder. With ``local_path`` None the file could not be moved:
+        its entries are removed and each changed turn's ``attachments_recorded``
+        is set to 0, the marker 0.9.12 shipped for a turn that does not record
+        all of its request's files, so the model is told to ask for it again
+        (``storage.turn_attachments``). Every turn is changed in one write
+        transaction with the row locks ``merge_turn_attachments`` takes, because
+        remote workers may share a PostgreSQL store while the step runs. A turn
+        already changed is left as it is, so a step run again changes nothing
+        twice.
+        """
+
+        bind = self._dialect.bind
+        row_lock = " FOR UPDATE" if self._dialect == POSTGRES else ""
+        recorded = ", attachments_recorded = 0" if local_path is None else ""
+        changed = 0
+        with self._write() as conn:
+            for conversation_id, task_id in turns:
+                row = conn.execute(
+                    f"""
+                    SELECT attachments_json FROM conversation_task_links
+                    WHERE conversation_id = {bind} AND task_id = {bind}{row_lock}
+                    """,
+                    (conversation_id, task_id),
+                ).fetchone()
+                relocated = relocate_turn_attachment(row["attachments_json"], attachment_id, local_path) if row else None
+                if relocated is None:
+                    continue
+                conn.execute(
+                    f"""
+                    UPDATE conversation_task_links
+                    SET attachments_json = {bind}, updated_at = {bind}{recorded}
+                    WHERE conversation_id = {bind} AND task_id = {bind}
+                    """,
+                    (relocated, utc_now_iso(), conversation_id, task_id),
+                )
+                changed += 1
+        return changed
+
     def append_clarification(
         self,
         *,
@@ -1398,37 +1664,17 @@ class _RelationalConversationRepository:
                     task_id,
                 ),
             )
-            conn.execute(
-                f"""
-                UPDATE conversation_threads
-                SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
-                WHERE conversation_id = {self._dialect.bind}
-                """,
-                (task_id, now_ts, task_status, turn["conversation_id"]),
-            )
+            if not is_memory_review_turn(turn):
+                conn.execute(
+                    f"""
+                    UPDATE conversation_threads
+                    SET latest_task_id = {self._dialect.bind}, updated_at = {self._dialect.bind}, status = {self._dialect.bind}
+                    WHERE conversation_id = {self._dialect.bind}
+                    """,
+                    (task_id, now_ts, task_status, turn["conversation_id"]),
+                )
             conn.commit()
         return self.get_turn_by_task_id(task_id)
-
-    def update_turn_gateway_context(
-        self,
-        *,
-        task_id: str,
-        gateway_context: dict[str, Any],
-    ) -> bool:
-        """Persist a signed ``gateway_context`` onto an existing conversation turn."""
-
-        now_ts = utc_now_iso()
-        with self._connect() as conn:
-            cursor = conn.execute(
-                f"""
-                UPDATE conversation_task_links
-                SET gateway_context_json = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE task_id = {self._dialect.bind}
-                """,
-                (json.dumps(gateway_context or {}), now_ts, task_id),
-            )
-            conn.commit()
-            return bool(getattr(cursor, "rowcount", 0))
 
     def update_turn_delivery(
         self,
@@ -1488,6 +1734,73 @@ class _RelationalConversationRepository:
             conn.commit()
         return self.get_turn_by_task_id(row["task_id"])
 
+    def apply_protocol1_delivery_receipt(
+        self,
+        *,
+        task_id: str,
+        conversation_id: str,
+        delivery_state: str,
+        delivery_via: str,
+        delivered_at: str,
+        replay_admission: ReplayAdmission,
+    ) -> tuple[Optional[dict[str, Any]], ReplayStatus]:
+        """Atomically record ``replay_admission`` and mark the conversation turn delivered (C03)."""
+
+        matched_task_id: Optional[str] = None
+        p = self._dialect.bind
+
+        def _apply(conn: Any) -> None:
+            nonlocal matched_task_id
+            row = conn.execute(
+                f"""
+                SELECT conversation_id, task_id
+                FROM conversation_task_links
+                WHERE conversation_id = {p} AND task_id = {p}
+                LIMIT 1
+                """,
+                (conversation_id, task_id),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    f"""
+                    SELECT conversation_id, task_id
+                    FROM conversation_task_links
+                    WHERE task_id = {p}
+                    ORDER BY updated_at DESC
+                    LIMIT 1
+                    """,
+                    (task_id,),
+                ).fetchone()
+            if row is None:
+                return
+            matched_task_id = str(row["task_id"])
+            conn.execute(
+                f"""
+                UPDATE conversation_task_links
+                SET delivery_state = {p}, delivery_via = {p}, delivered_at = {p}, updated_at = {p}
+                WHERE conversation_id = {p} AND task_id = {p}
+                """,
+                (
+                    delivery_state,
+                    delivery_via,
+                    delivered_at,
+                    utc_now_iso(),
+                    row["conversation_id"],
+                    row["task_id"],
+                ),
+            )
+
+        with self._connect() as conn:
+            conn.begin_write()
+            status = admit_once(conn, self._dialect, replay_admission, _apply)
+            if status is ReplayStatus.NEW:
+                conn.commit()
+            else:
+                conn.rollback()
+        if status is not ReplayStatus.NEW or matched_task_id is None:
+            return None, status
+        return self.get_turn_by_task_id(matched_task_id), status
+
     def list_conversations(
         self,
         *,
@@ -1544,6 +1857,7 @@ class _RelationalConversationRepository:
         limit: int = 10,
         created_after: Optional[str] = None,
         created_before: Optional[str] = None,
+        include_memory_review_turns: bool = True,
     ) -> list[dict[str, Any]]:
         safe_start = max(1, start_turn)
         safe_limit = max(1, min(limit, 200))
@@ -1570,6 +1884,8 @@ class _RelationalConversationRepository:
         if normalized_before:
             query += f" AND created_at {before_op} {self._dialect.bind}"
             params.append(normalized_before)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql()
         query += f" ORDER BY turn_index ASC LIMIT {self._dialect.bind}"
         params.append(safe_limit)
 
@@ -1583,6 +1899,8 @@ class _RelationalConversationRepository:
         limit: Optional[int] = None,
         *,
         include_pending_delivery: bool = True,
+        include_memory_review_turns: bool = False,
+        after_turn_index: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         query = f"""
             SELECT {{columns}}
@@ -1590,6 +1908,9 @@ class _RelationalConversationRepository:
             WHERE conversation_id = {self._dialect.bind}
         """.format(columns=TURN_SELECT_COLUMNS)
         params: list[Any] = [conversation_id]
+        if after_turn_index is not None:
+            query += f" AND turn_index > {self._dialect.bind}"
+            params.append(int(after_turn_index))
         if not include_pending_delivery:
             visible_states = sorted(MODEL_VISIBLE_TIMER_DELIVERY_STATES)
             placeholders = ", ".join([f"{self._dialect.bind}"] * len(visible_states))
@@ -1601,6 +1922,8 @@ class _RelationalConversationRepository:
             )
             """.format(placeholders=placeholders)
             params.extend(visible_states)
+        if not include_memory_review_turns:
+            query += _exclude_memory_review_turns_sql()
         if limit is not None:
             query = (
                 "SELECT * FROM ("
@@ -1625,6 +1948,7 @@ class _RelationalConversationRepository:
     ) -> Optional[dict[str, Any]]:
         safe_max = max(1, min(int(max_unreviewed_turns or 1), 200))
         safe_overlap = max(0, min(int(overlap_turns or 0), 200))
+        eligible_sql = _memory_review_eligible_turn_sql()
         with self._connect() as conn:
             unreviewed_rows = conn.execute(
                 f"""
@@ -1633,33 +1957,68 @@ class _RelationalConversationRepository:
                 WHERE conversation_id = {self._dialect.bind}
                   AND task_status = 'completed'
                   AND memory_review_status = {self._dialect.bind}
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{eligible_sql}
                 ORDER BY turn_index ASC
                 LIMIT {self._dialect.bind}
                 """,
                 (
                     conversation_id,
                     TURN_MEMORY_REVIEW_UNREVIEWED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                     safe_max,
                 ),
             ).fetchall()
-        if not unreviewed_rows:
-            return None
-        if not allow_partial and len(unreviewed_rows) < safe_max:
-            return None
+            if not unreviewed_rows:
+                return None
+            if not allow_partial and len(unreviewed_rows) < safe_max:
+                return None
 
-        unreviewed_indexes = [int(row["turn_index"]) for row in unreviewed_rows]
-        first_unreviewed = unreviewed_indexes[0]
-        last_unreviewed = unreviewed_indexes[-1]
-        window_start = max(1, first_unreviewed - safe_overlap)
+            unreviewed_indexes = [int(row["turn_index"]) for row in unreviewed_rows]
+            first_unreviewed = unreviewed_indexes[0]
+            last_unreviewed = unreviewed_indexes[-1]
+            overlap_rows = (
+                conn.execute(
+                    f"""
+                    SELECT {TURN_SELECT_COLUMNS}
+                    FROM conversation_task_links
+                    WHERE conversation_id = {self._dialect.bind}
+                      AND turn_index < {self._dialect.bind}
+                      AND task_status = 'completed'
+{eligible_sql}
+                    ORDER BY turn_index DESC
+                    LIMIT {self._dialect.bind}
+                    """,
+                    (conversation_id, first_unreviewed, safe_overlap),
+                ).fetchall()
+                if safe_overlap > 0
+                else []
+            )
+            window_rows = conn.execute(
+                f"""
+                SELECT {TURN_SELECT_COLUMNS}
+                FROM conversation_task_links
+                WHERE conversation_id = {self._dialect.bind}
+                  AND turn_index >= {self._dialect.bind}
+                  AND turn_index <= {self._dialect.bind}
+                  AND task_status = 'completed'
+{eligible_sql}
+                ORDER BY turn_index ASC
+                """,
+                (conversation_id, first_unreviewed, last_unreviewed),
+            ).fetchall()
+
+        overlap_list = [
+            turn
+            for turn in (self._row_to_turn(row) for row in reversed(overlap_rows))
+            if _is_memory_review_source_turn(turn)
+        ]
+        window_list = [
+            turn
+            for turn in (self._row_to_turn(row) for row in window_rows)
+            if _is_memory_review_source_turn(turn)
+        ]
+        turns = overlap_list + window_list
+        window_start = int(overlap_list[0]["turn_index"]) if overlap_list else first_unreviewed
         window_end = last_unreviewed
-        turns = self.get_conversation_turns(
-            conversation_id=conversation_id,
-            start_turn=window_start,
-            limit=(window_end - window_start) + 1,
-        )
-        turns = [turn for turn in turns if _is_memory_review_source_turn(turn)]
         return {
             "conversation_id": conversation_id,
             "window_start_turn": window_start,
@@ -1668,7 +2027,7 @@ class _RelationalConversationRepository:
             "last_unreviewed_turn": last_unreviewed,
             "unreviewed_turn_indexes": unreviewed_indexes,
             "unreviewed_count": len(unreviewed_indexes),
-            "overlap_turns": max(0, first_unreviewed - window_start),
+            "overlap_turns": len(overlap_list),
             "turns": turns,
         }
 
@@ -1696,11 +2055,10 @@ class _RelationalConversationRepository:
             JOIN conversation_task_links tl ON tl.conversation_id = ct.conversation_id
             WHERE tl.task_status = 'completed'
               AND tl.memory_review_status = {self._dialect.bind}
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
         """
         params: list[Any] = [
             TURN_MEMORY_REVIEW_UNREVIEWED,
-            MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
         ]
         if team_id:
             query += f" AND ct.team_id = {self._dialect.bind}"
@@ -1755,7 +2113,7 @@ class _RelationalConversationRepository:
                   AND turn_index BETWEEN {self._dialect.bind} AND {self._dialect.bind}
                   AND task_status = 'completed'
                   AND memory_review_status IN ({self._dialect.bind}, {self._dialect.bind})
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
                 """,
                 (
                     TURN_MEMORY_REVIEW_QUEUED,
@@ -1767,7 +2125,6 @@ class _RelationalConversationRepository:
                     int(end_turn),
                     TURN_MEMORY_REVIEW_UNREVIEWED,
                     TURN_MEMORY_REVIEW_FAILED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                 ),
             )
             conn.commit()
@@ -1799,7 +2156,7 @@ class _RelationalConversationRepository:
                         memory_review_job_id = {self._dialect.bind}
                         OR memory_review_status IN ({self._dialect.bind}, {self._dialect.bind})
                   )
-{_memory_review_eligible_turn_sql(self._dialect.bind)}
+{_memory_review_eligible_turn_sql()}
                 """,
                 (
                     TURN_MEMORY_REVIEW_REVIEWED,
@@ -1813,7 +2170,6 @@ class _RelationalConversationRepository:
                     review_job_id,
                     TURN_MEMORY_REVIEW_UNREVIEWED,
                     TURN_MEMORY_REVIEW_FAILED,
-                    MEMORY_REVIEW_PROMPT_LIKE_PATTERN,
                 ),
             )
             conn.commit()
@@ -1851,74 +2207,82 @@ class _RelationalConversationRepository:
             conn.commit()
         return int(cursor.rowcount or 0)
 
-    def tag_thread(
-        self,
-        *,
-        conversation_id: str,
-        tag: str,
-        team_id: Optional[str] = None,
-        canonical_user_id: Optional[str] = None,
-        source: str = "manual",
-        created_by_agent_id: Optional[str] = None,
-    ) -> dict[str, Any]:
-        normalized_tag = normalize_topic_tag(tag)
-        thread = self.get_thread(conversation_id)
-        if thread is None:
-            raise ValueError(f"Conversation {conversation_id!r} was not found.")
-        resolved_team_id = team_id if team_id is not None else thread.get("team_id")
-        resolved_user_id = str(canonical_user_id or "").strip()
-        now_ts = utc_now_iso()
+    @contextmanager
+    def _write(self) -> Iterator[Any]:
         with self._connect() as conn:
-            existing = conn.execute(
-                f"""
-                SELECT conversation_id, tag
-                FROM conversation_thread_tags
-                WHERE conversation_id = {self._dialect.bind} AND tag = {self._dialect.bind}
-                """,
-                (conversation_id, normalized_tag),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    f"""
-                    INSERT INTO conversation_thread_tags (
-                        conversation_id, tag, team_id, canonical_user_id, source, status,
-                        created_by_agent_id, created_at, updated_at
-                    ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
-                    """,
-                    (
-                        conversation_id,
-                        normalized_tag,
-                        resolved_team_id,
-                        resolved_user_id,
-                        source or "manual",
-                        "active",
-                        created_by_agent_id,
-                        now_ts,
-                        now_ts,
-                    ),
-                )
-            else:
-                conn.execute(
-                    f"""
-                    UPDATE conversation_thread_tags
-                    SET team_id = {self._dialect.bind}, canonical_user_id = {self._dialect.bind}, source = {self._dialect.bind}, status = {self._dialect.bind},
-                        created_by_agent_id = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                    WHERE conversation_id = {self._dialect.bind} AND tag = {self._dialect.bind}
-                    """,
-                    (
-                        resolved_team_id,
-                        resolved_user_id,
-                        source or "manual",
-                        "active",
-                        created_by_agent_id,
-                        now_ts,
-                        conversation_id,
-                        normalized_tag,
-                    ),
-                )
+            conn.begin_write()
+            yield conn
             conn.commit()
-        tags = self.list_thread_tags(conversation_id)
-        return next(item for item in tags if item["tag"] == normalized_tag)
+
+    def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
+        with self._connect() as conn:
+            return stored_outcome(conn, self._dialect, command_outcome.team_id, command_outcome.retry_key)
+
+    def save_command_refusal(self, command_outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
+        with self._write() as conn:
+            return save_refusal(conn, self._dialect, command_outcome, reply)
+
+    def purge_command_outcomes(self, now: datetime) -> int:
+        with self._write() as conn:
+            return purge_expired(conn, self._dialect, now)
+
+    def tag_thread(self, *, conversation_id: str, tag: str, team_id: Optional[str] = None,
+                   canonical_user_id: Optional[str] = None, source: str = "manual",
+                   created_by_agent_id: Optional[str] = None) -> dict[str, Any]:
+        return self.tag_thread_with_tags(conversation_id=conversation_id, tags=[tag], team_id=team_id,
+                                canonical_user_id=canonical_user_id, source=source,
+                                created_by_agent_id=created_by_agent_id)[0]
+
+    def tag_thread_with_tags(self, *, conversation_id: str, tags: list[str], team_id: Optional[str] = None,
+                    canonical_user_id: Optional[str] = None, source: str = "manual",
+                    created_by_agent_id: Optional[str] = None,
+                    command_outcome: Optional[CommandOutcome] = None) -> list[dict[str, Any]]:
+        """All tags and the command reply commit together, after checking the retry key under the write lock.
+
+        Upserts also handle automatic tagging racing a person's command. A retry must
+        never restore a tag or privacy setting changed by a newer command.
+        """
+
+        normalized = normalize_topic_tags(tags)
+        with self._write() as conn:
+            if command_outcome is not None:
+                command_outcome.raise_if_stored(conn, self._dialect)
+            thread = conn.execute(
+                f"SELECT team_id FROM conversation_threads WHERE conversation_id = {self._dialect.bind}",
+                (conversation_id,),
+            ).fetchone()
+            if thread is None:
+                raise ValueError("That conversation was not found.")
+            resolved_team_id = team_id if team_id is not None else thread["team_id"]
+            rows = [self._tag_thread_row(conn, conversation_id, tag, resolved_team_id,
+                                         str(canonical_user_id or "").strip(), source, created_by_agent_id)
+                    for tag in normalized]
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, rows)
+        return rows
+
+    def _tag_thread_row(self, conn: Any, conversation_id: str, tag: str, team_id: Optional[str],
+                        person_id: str, source: str, agent_id: Optional[str]) -> dict[str, Any]:
+        now = utc_now_iso()
+        p = self._dialect.bind
+        conn.execute(
+            f"""
+            INSERT INTO conversation_thread_tags
+                (conversation_id, tag, team_id, canonical_user_id, source, status,
+                 created_by_agent_id, created_at, updated_at)
+            VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+            ON CONFLICT (conversation_id, tag) DO UPDATE SET
+                team_id = excluded.team_id, canonical_user_id = excluded.canonical_user_id,
+                source = excluded.source, status = excluded.status,
+                created_by_agent_id = excluded.created_by_agent_id, updated_at = excluded.updated_at
+            """,
+            (conversation_id, tag, team_id, person_id, source or "manual", "active", agent_id, now, now),
+        )
+        row = conn.execute(
+            f"SELECT * FROM conversation_thread_tags WHERE conversation_id = {p} AND tag = {p}",
+            (conversation_id, tag),
+        ).fetchone()
+        return self._row_to_topic_tag(row)
 
     def untag_thread(self, *, conversation_id: str, tag: str) -> bool:
         normalized_tag = normalize_topic_tag(tag)
@@ -1946,7 +2310,14 @@ class _RelationalConversationRepository:
                 """,
                 (conversation_id, "active"),
             ).fetchall()
-        return [self._row_to_topic_tag(row) for row in rows]
+        return self._visible_topic_tags(rows)
+
+    def _visible_topic_tags(self, rows: list[Any]) -> list[dict[str, Any]]:
+        hidden = sum(len(row["tag"]) > TOPIC_TAG_MAX for row in rows)
+        if hidden:
+            self._logger.warning("Omitted stored topic tags longer than the limit. "
+                                 "event=topic_tags_omitted count=%s limit=%s", hidden, TOPIC_TAG_MAX)
+        return [self._row_to_topic_tag(row) for row in rows if len(row["tag"]) <= TOPIC_TAG_MAX]
 
     def list_known_thread_tags(
         self,
@@ -1957,7 +2328,6 @@ class _RelationalConversationRepository:
     ) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit or 200), 1000))
         query = f"""
-            SELECT tt.tag, COUNT(DISTINCT tt.conversation_id) AS thread_count, MAX(tt.updated_at) AS updated_at
             FROM conversation_thread_tags tt
             LEFT JOIN conversation_threads ct ON ct.conversation_id = tt.conversation_id
             WHERE tt.status = {self._dialect.bind}
@@ -1973,6 +2343,17 @@ class _RelationalConversationRepository:
             params.append(canonical_user_id)
         else:
             query += " AND tt.canonical_user_id = ''"
+        with self._connect() as conn:
+            hidden = conn.execute(
+                f"SELECT COUNT(*) AS count {query} AND LENGTH(tt.tag) > {TOPIC_TAG_MAX}", params,
+            ).fetchone()["count"]
+        if hidden:
+            self._logger.warning("Omitted stored topic tags longer than the limit. "
+                                 "event=topic_tags_omitted person=%s count=%s limit=%s",
+                                 canonical_user_id, hidden, TOPIC_TAG_MAX)
+        query += f" AND LENGTH(tt.tag) <= {TOPIC_TAG_MAX}"
+        query = ("SELECT tt.tag, COUNT(DISTINCT tt.conversation_id) AS thread_count, "
+                 f"MAX(tt.updated_at) AS updated_at {query}")
         query += f" GROUP BY tt.tag ORDER BY updated_at DESC, tt.tag ASC LIMIT {self._dialect.bind}"
         params.append(safe_limit)
         with self._connect() as conn:
@@ -2129,7 +2510,7 @@ class _RelationalConversationRepository:
                 """,
                 (conversation_id, int(turn_index), "active"),
             ).fetchall()
-        return [self._row_to_topic_tag(row) for row in rows]
+        return self._visible_topic_tags(rows)
 
     @staticmethod
     def _row_to_topic_tag(row: sqlite3.Row) -> dict[str, Any]:
@@ -2298,9 +2679,10 @@ class _RelationalConversationRepository:
         if resolved_owner is None:
             thread = self.get_thread(conversation_id) or {}
             resolved_owner = str(thread.get("owner_canonical_user_id") or "").strip() or None
-        with self._connect() as conn:
+        bind = self._dialect.bind
+        with self._write() as conn:
             row = conn.execute(
-                f"SELECT COALESCE(MAX(epoch_index), 0) FROM conversation_context_epochs WHERE conversation_id = {self._dialect.bind}",
+                f"SELECT COALESCE(MAX(epoch_index), 0) FROM conversation_context_epochs WHERE conversation_id = {bind}",
                 (conversation_id,),
             ).fetchone()
             epoch_index = int((row[0] or 0) + 1)
@@ -2313,7 +2695,7 @@ class _RelationalConversationRepository:
                     source_lengths_before_json, source_lengths_after_json,
                     pre_compact_estimated_tokens, post_compact_estimated_tokens,
                     compactor_type, created_by_agent_id, created_at, updated_at, error_text
-                ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                ) VALUES ({", ".join([bind] * 21)})
                 """,
                 (
                     context_epoch_id,
@@ -2339,7 +2721,20 @@ class _RelationalConversationRepository:
                     error_text,
                 ),
             )
-            conn.commit()
+            conn.execute(
+                f"""
+                DELETE FROM conversation_context_epochs
+                WHERE conversation_id = {bind}
+                  AND context_epoch_id NOT IN (
+                      SELECT context_epoch_id
+                      FROM conversation_context_epochs
+                      WHERE conversation_id = {bind}
+                      ORDER BY epoch_index DESC, created_at DESC, context_epoch_id DESC
+                      LIMIT {bind}
+                  )
+                """,
+                (conversation_id, conversation_id, MAX_CONTEXT_EPOCHS_PER_CONVERSATION),
+            )
         return self.get_context_epoch(context_epoch_id) or {}
 
     def get_latest_context_epoch(self, conversation_id: str) -> Optional[dict[str, Any]]:
@@ -2459,11 +2854,10 @@ class SqliteConversationRepository(_RelationalConversationRepository):
 
 
     def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, column_type, logger=self._logger)
+        # The task's conversation turns, written several times per task; in an
+        # agent process they are flushed before its next send
+        # (storage.sqlite_connection, "Flushing before sending").
+        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row, defer_flush=True)
 
 
 class PostgresConversationRepository(_RelationalConversationRepository):
@@ -2486,12 +2880,7 @@ class PostgresConversationRepository(_RelationalConversationRepository):
         self._init_schema()
 
     def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, column_type: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}')
-        return
+        return connect_postgres(self._dsn, write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY)
 
 
 def create_conversation_repository(

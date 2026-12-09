@@ -32,6 +32,12 @@ Every write runs in one transaction that first takes the store's write lock
 the revision check and the write limits are exact across processes. The 2026-10
 benchmark (``ua-architecture`` research note) showed writes stay in single
 milliseconds under this serialization with 200 agents.
+
+Shared-work coordination (C11, C20): pages are keyed by slug and are never
+renamed in place (``_page_for_update`` always resolves by ``change.key.slug``).
+Merging a source page into a target removes the source slug and calls
+``on_record_removed`` for the source key so any claims or waits on it end with
+``record_removed``.
 """
 
 from __future__ import annotations
@@ -48,6 +54,8 @@ from id_generation import new_id
 from knowledge_base.records import (
     ActivityReport,
     AgentActivity,
+    HighRevisionPage,
+    KnowledgeBaseStats,
     PageProblems,
     CODE_CONFLICT,
     CODE_EXISTS,
@@ -73,6 +81,7 @@ from knowledge_base.records import (
     CODE_WRITE_MISMATCH,
 )
 from knowledge_base.vocabulary import (
+    LOWEST_REVISION_MILESTONE,
     PAGE_STATE_ACTIONS,
     FREEZE_REASON_EDIT_WAR,
     ActorKind,
@@ -92,16 +101,30 @@ from knowledge_base.vocabulary import (
 from custom_messages.enums import ChangeRecordKind
 from runtime_settings.knowledge import KnowledgeWriteLimits
 from storage.change_ledger import (
+    ALL_FIELDS,
     ChangeRefused,
     ChangeType,
     ChangeWriter,
     ChangeWriterKind,
+    PlannedChange,
     RecordRef,
     check_change,
+    check_live_claim_for_change,
     ensure_ledger_tables,
     record_change,
+    save_review,
+    work_writer,
 )
 from storage.read_only import repositories_are_read_only
+from storage.coordination_repository import on_record_removed
+from storage.operation_outcomes import (
+    CommandOutcome,
+    StoredOutcome,
+    ensure_outcome_table,
+    purge_expired,
+    save_refusal,
+    stored_outcome,
+)
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
@@ -134,6 +157,16 @@ KNOWLEDGE_EVENTS_TABLE = "knowledge_write_events"
 KNOWLEDGE_EVENTS_PERSON_COLUMN = "work_person_id"
 KNOWLEDGE_RECEIPTS_TABLE = "knowledge_write_receipts"
 KNOWLEDGE_RECEIPTS_PERSON_COLUMN = "work_person_id"
+KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE = "knowledge_revision_milestone_notices"
+
+_PAGE_TEXT_COLUMNS = ("title", "summary", "tags_json", "body")
+_REVISION_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "change_summary")
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
+        return True
+    return getattr(exc, "sqlstate", None) == "42P01"
 
 # Search widens from all words to any word only below this many results
 # (2026-10 benchmark: any-word searches over common words were 20-40x slower).
@@ -184,7 +217,7 @@ class KnowledgeRepository(Protocol):
 
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
-        status: PageStatus = PageStatus.ACTIVE,
+        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
     ) -> int: ...
 
     def backlinks(self, page: KnowledgePage, *, reader_person_id: str, limit: int) -> list[KnowledgePage]: ...
@@ -192,6 +225,8 @@ class KnowledgeRepository(Protocol):
     def get_redirect_target(self, key: PageKey) -> Optional[KnowledgePage]: ...
 
     def list_notes(self, page_id: str, *, status: Optional[NoteStatus], limit: int) -> list[KnowledgeNote]: ...
+
+    def get_note(self, note_id: str) -> Optional[KnowledgeNote]: ...
 
     def get_contribution(self, contribution_id: str) -> Optional[KnowledgeContribution]: ...
 
@@ -217,10 +252,12 @@ class KnowledgeRepository(Protocol):
 
     def apply_page_change(
         self, change: PageChange, *, limits: Optional[KnowledgeWriteLimits], now: datetime,
-        write_key: Optional[KnowledgeWriteKey] = None,
+        write_key: Optional[KnowledgeWriteKey] = None, command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgePage: ...
 
-    def merge_pages(self, merge: PageMerge, *, now: datetime) -> tuple[KnowledgePage, KnowledgePage]: ...
+    def merge_pages(
+        self, merge: PageMerge, *, now: datetime, command_outcome: Optional[CommandOutcome] = None
+    ) -> tuple[KnowledgePage, KnowledgePage]: ...
 
     def add_note(
         self,
@@ -231,6 +268,7 @@ class KnowledgeRepository(Protocol):
         limits: Optional[KnowledgeWriteLimits],
         now: datetime,
         contribution_id: str = "",
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgeNote: ...
 
     def add_contribution(
@@ -246,6 +284,7 @@ class KnowledgeRepository(Protocol):
         actor: KnowledgeActor,
         reason: str,
         now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgeContribution: ...
 
     def record_refusal(self, actor: KnowledgeActor, *, action: WriteAction, page_id: str, reason: str, now: datetime) -> None: ...
@@ -261,6 +300,24 @@ class KnowledgeRepository(Protocol):
     ) -> None: ...
 
     def page_problems(self, *, team_id: str, stale_before: datetime, limit: int) -> PageProblems: ...
+
+    def high_revision_pages(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, limit: int = 50
+    ) -> list[HighRevisionPage]: ...
+
+    def knowledge_base_stats(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, high_revision_limit: int = 50
+    ) -> KnowledgeBaseStats: ...
+
+    def team_knowledge_text_bytes(self, *, team_id: str) -> int: ...
+
+    def announced_revision_milestones(self, *, team_id: str) -> dict[str, int]: ...
+
+    def max_announced_revision_milestone(self, *, team_id: str, page_id: str) -> int: ...
+
+    def record_revision_milestone(
+        self, *, team_id: str, page_id: str, milestone: int, now: datetime
+    ) -> None: ...
 
     def export_rows(self, table: str) -> list[dict[str, Any]]: ...
 
@@ -290,6 +347,8 @@ class _RelationalKnowledgeRepository:
                 conn.execute(statement)
             # Personal page changes are recorded in the change ledger, in the same transaction.
             ensure_ledger_tables(conn, self._dialect)
+            # People's commands from the team services store their outcomes with the change.
+            ensure_outcome_table(conn)
             conn.commit()
 
     def _table_statements(self) -> list[str]:
@@ -468,6 +527,17 @@ class _RelationalKnowledgeRepository:
                 PRIMARY KEY (team_id, work_person_id, operation_id)
             )
             """,
+            # Durable marker of announced revision milestones (20/50/100) so restarts and
+            # 180-day access_notices pruning never re-announce an already-reported milestone.
+            f"""
+            CREATE TABLE IF NOT EXISTS {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE} (
+                team_id TEXT NOT NULL,
+                page_id TEXT NOT NULL,
+                milestone INTEGER NOT NULL,
+                announced_at_utc TEXT NOT NULL,
+                PRIMARY KEY (team_id, page_id, milestone)
+            )
+            """,
         ]
 
     def _search_index_statements(self) -> list[str]:
@@ -488,6 +558,26 @@ class _RelationalKnowledgeRepository:
             self._take_write_lock(conn)
             yield conn
             conn.commit()
+
+    # -- stored outcomes of people's commands (storage.operation_outcomes) ------------------
+
+    def save_command_refusal(self, command_outcome: CommandOutcome, reply: dict[str, Any]) -> Optional[StoredOutcome]:
+        """Store a refused command's reply in a transaction of its own; what is stored under its key now."""
+
+        with self._write() as conn:
+            return save_refusal(conn, self._dialect, command_outcome, reply)
+
+    def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
+        """The reply or receipt already stored for this command's retry key, read without the write lock."""
+
+        with self._connect() as conn:
+            return stored_outcome(conn, self._dialect, command_outcome.team_id, command_outcome.retry_key)
+
+    def purge_command_outcomes(self, now: datetime) -> int:
+        """Delete stored outcomes past their retention; how many were deleted."""
+
+        with self._write() as conn:
+            return purge_expired(conn, self._dialect, now)
 
     # -- reads -----------------------------------------------------------------------------
 
@@ -612,16 +702,16 @@ class _RelationalKnowledgeRepository:
 
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
-        status: PageStatus = PageStatus.ACTIVE,
+        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
     ) -> int:
-        """How many pages ``search`` finds for these terms, for paged lists (the Web Chat Knowledge page).
+        """How many pages ``search`` finds for these terms and filters, for paged lists (the Web Chat Knowledge page).
 
         The same widening as ``search``: all words, or any word when all words
         find fewer than ``_ANY_WORD_FALLBACK_BELOW`` pages (any-word matches
         include every all-word match, so their count is the widened total).
         """
 
-        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, "", "", status)
+        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, page_type, tag, status)
         with self._connect() as conn:
             if not terms:
                 row = conn.execute(f"SELECT COUNT(*) AS total FROM knowledge_pages p WHERE {where}", params).fetchone()
@@ -741,6 +831,13 @@ class _RelationalKnowledgeRepository:
             ).fetchall()
         return [self._note(row) for row in rows]
 
+    def get_note(self, note_id: str) -> Optional[KnowledgeNote]:
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT * FROM knowledge_notes WHERE note_id = {self._dialect.bind}", (note_id,)
+            ).fetchone()
+        return self._note(row) if row is not None else None
+
     def get_contribution(self, contribution_id: str) -> Optional[KnowledgeContribution]:
         with self._connect() as conn:
             row = conn.execute(
@@ -806,18 +903,21 @@ class _RelationalKnowledgeRepository:
 
     def apply_page_change(
         self, change: PageChange, *, limits: Optional[KnowledgeWriteLimits], now: datetime,
-        write_key: Optional[KnowledgeWriteKey] = None,
+        write_key: Optional[KnowledgeWriteKey] = None, command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgePage:
         """Create, edit, archive or restore one page in one transaction.
 
         ``limits`` is given for agent writes and ``None`` for people's edits
         and the curator's publishing. A refusal raises ``KnowledgeError`` and
-        is recorded in the edit log.
+        is recorded in the edit log. ``command_outcome`` (a person's command
+        from the team services) stores the command's receipt with the change.
         """
 
         action = _action_for(change.change_kind)
         try:
             with self._write() as conn:
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
                 if write_key is not None:
                     receipt = self._write_receipt(conn, change.actor, write_key)
                     if receipt is not None:
@@ -829,8 +929,11 @@ class _RelationalKnowledgeRepository:
                         KnowledgeWriteReceipt(reference=page.reference(), page_id=page.page_id, revision=page.revision),
                         now=now,
                     )
+                if command_outcome is not None:
+                    command_outcome.save(conn, self._dialect, page)
                 return page
         except KnowledgeError as error:
+            self._save_ledger_review(error)
             self.record_refusal(
                 change.actor,
                 action=action,
@@ -863,8 +966,8 @@ class _RelationalKnowledgeRepository:
         current = self._page_for_update(conn, change.key)
         # Before the version check: a change another request made while this
         # one ran is refused even when this request read the new version.
-        change_type = ChangeType.CREATE if current is None else ChangeType.CHANGE
-        self._check_ledger(conn, change.key, change.actor, current, change_type=change_type, now=now)
+        planned = _planned_page_change(change, current)
+        self._check_ledger(conn, change.key, change.actor, planned, now=now)
         if change.base_revision == 0:
             if current is not None:
                 raise KnowledgeError(
@@ -901,41 +1004,43 @@ class _RelationalKnowledgeRepository:
             contribution_id=change.contribution_id,
             now=now,
         )
-        self._record_ledger(conn, page, change.actor, change_type=change_type, now=now)
+        self._record_ledger(conn, page, change.actor, planned, now=now)
+        if current is not None and current.status is not PageStatus.ARCHIVED and change.status is PageStatus.ARCHIVED:
+            arch_res_key, arch_scope = _page_coordination_key(page.key)
+            on_record_removed(
+                conn,
+                self._dialect,
+                team_id=page.team_id,
+                resource_key=arch_res_key,
+                person_scope=arch_scope,
+                now=now,
+            )
         return page
 
     # -- the change ledger (storage.change_ledger) ---------------------------------------
 
     def _check_ledger(
-        self,
-        conn: Any,
-        key: PageKey,
-        actor: KnowledgeActor,
-        page: Optional[KnowledgePage],
-        *,
-        change_type: ChangeType,
-        now: datetime,
+        self, conn: Any, key: PageKey, actor: KnowledgeActor, planned: PlannedChange, *, now: datetime
     ) -> None:
-        """Refuse a personal page change the person's request may not make now (team pages are reviewed instead)."""
+        """Refuse a page write blocked by a live claim (team or personal) or personal change-ledger rule (b)."""
 
-        if key.space is not KnowledgeSpace.PERSONAL:
-            return
-        page_id = page.page_id if page is not None else ""
+        page_id = "" if planned.change_type is ChangeType.CREATE else planned.record.key
+        writer = _change_writer(actor)
         try:
-            check_change(
-                conn,
-                self._dialect,
-                team_id=key.team_id,
-                writer=_change_writer(actor),
-                record=RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page_id or key.reference()),
-                change_type=change_type,
-                now=now,
-            )
+            if key.space is not KnowledgeSpace.PERSONAL:
+                check_live_claim_for_change(
+                    conn, self._dialect, team_id=key.team_id, writer=writer, change=planned, now=now
+                )
+                return
+            check_change(conn, self._dialect, team_id=key.team_id, writer=writer, change=planned, now=now)
         except ChangeRefused as refused:
-            raise KnowledgeError(refused.reason.value, refused.message, {"page_id": page_id, **refused.details}) from None
+            raise KnowledgeError(
+                refused.reason.value, refused.message, {"page_id": page_id, **refused.details},
+                ledger_review=refused.review,
+            ) from None
 
     def _record_ledger(
-        self, conn: Any, page: KnowledgePage, actor: KnowledgeActor, *, change_type: ChangeType, now: datetime
+        self, conn: Any, page: KnowledgePage, actor: KnowledgeActor, planned: PlannedChange, *, now: datetime
     ) -> None:
         if page.space is not KnowledgeSpace.PERSONAL:
             return
@@ -944,11 +1049,27 @@ class _RelationalKnowledgeRepository:
             self._dialect,
             team_id=page.team_id,
             writer=_change_writer(actor),
-            record=RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page.page_id),
-            change_type=change_type,
+            change=replace(planned, record=RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page.page_id)),
             version=str(page.revision),
             now=now,
         )
+
+    def _save_ledger_review(self, error: KnowledgeError) -> None:
+        """Save what a refused request was shown, after its transaction rolled back (storage.change_ledger)."""
+
+        if error.ledger_review is None or repositories_are_read_only():
+            return
+        try:
+            with self._write() as conn:
+                save_review(conn, self._dialect, error.ledger_review)
+        except Exception:
+            # The refusal still stands; without the saved review the request is shown the same change again.
+            self._logger.exception(
+                "Could not save what a refused request was shown. event=knowledge_ledger_review_failed "
+                "request_id=%s case_id=%s",
+                error.ledger_review.request_id,
+                error.ledger_review.case_id,
+            )
 
     def _check_agent_limits(
         self,
@@ -1155,7 +1276,9 @@ class _RelationalKnowledgeRepository:
             {"page_id": current.page_id, "frozen_until_utc": frozen_until},
         )
 
-    def merge_pages(self, merge: PageMerge, *, now: datetime) -> tuple[KnowledgePage, KnowledgePage]:
+    def merge_pages(
+        self, merge: PageMerge, *, now: datetime, command_outcome: Optional[CommandOutcome] = None
+    ) -> tuple[KnowledgePage, KnowledgePage]:
         """Merge one page into another in one transaction; returns (source, target) as stored.
 
         Writes the target's new revision and archives the source (both
@@ -1168,8 +1291,14 @@ class _RelationalKnowledgeRepository:
 
         try:
             with self._write() as conn:
-                return self._merge_pages(conn, merge, now=now)
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
+                source, target = self._merge_pages(conn, merge, now=now)
+                if command_outcome is not None:
+                    command_outcome.save(conn, self._dialect, target)
+                return source, target
         except KnowledgeError as error:
+            self._save_ledger_review(error)
             self.record_refusal(
                 merge.target.actor,
                 action=WriteAction.MERGE,
@@ -1224,6 +1353,15 @@ class _RelationalKnowledgeRepository:
                 ContributionStatus.PENDING.value,
             ),
         ).rowcount
+        src_res_key, src_scope = _page_coordination_key(source.key)
+        on_record_removed(
+            conn,
+            self._dialect,
+            team_id=source.team_id,
+            resource_key=src_res_key,
+            person_scope=src_scope,
+            now=now,
+        )
         self._logger.info(
             "Knowledge pages merged. event=knowledge_pages_merged team_id=%s source_page_id=%s target_page_id=%s "
             "target_revision=%s notes_moved=%s contributions_moved=%s actor_kind=%s actor_id=%s",
@@ -1257,6 +1395,7 @@ class _RelationalKnowledgeRepository:
         limits: Optional[KnowledgeWriteLimits],
         now: datetime,
         contribution_id: str = "",
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgeNote:
         note = KnowledgeNote(
             note_id=new_id(NOTE_ID_PREFIX),
@@ -1275,6 +1414,8 @@ class _RelationalKnowledgeRepository:
         p = self._dialect.bind
         try:
             with self._write() as conn:
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
                 # The service read the page before this transaction. A merge
                 # may have committed meanwhile, so follow its name again under
                 # the write lock, including when publishing a proposed note.
@@ -1283,7 +1424,8 @@ class _RelationalKnowledgeRepository:
                     note, page_id=page.page_id, team_id=page.team_id,
                     space=page.space, owner_person_id=page.owner_person_id,
                 )
-                self._check_ledger(conn, page.key, actor, page, change_type=ChangeType.APPEND, now=now)
+                noted = _noted_page(page)
+                self._check_ledger(conn, page.key, actor, noted, now=now)
                 if limits is not None:
                     self._check_hourly_writes(conn, actor, limits=limits, now=now, page_id=page.page_id)
                 conn.execute(
@@ -1324,7 +1466,9 @@ class _RelationalKnowledgeRepository:
                     contribution_id=contribution_id,
                     now=now,
                 )
-                self._record_ledger(conn, page, actor, change_type=ChangeType.APPEND, now=now)
+                self._record_ledger(conn, page, actor, noted, now=now)
+                if command_outcome is not None:
+                    command_outcome.save(conn, self._dialect, note)
         except KnowledgeError as error:
             self.record_refusal(actor, action=WriteAction.NOTE, page_id=page.page_id, reason=error.code, now=now)
             raise
@@ -1459,11 +1603,14 @@ class _RelationalKnowledgeRepository:
         actor: KnowledgeActor,
         reason: str,
         now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgeContribution:
         """Reject or withdraw a pending contribution (publishing goes through the page change)."""
 
         p = self._dialect.bind
         with self._write() as conn:
+            if command_outcome is not None:
+                command_outcome.raise_if_stored(conn, self._dialect)
             updated = conn.execute(
                 f"""
                 UPDATE knowledge_contributions
@@ -1495,7 +1642,10 @@ class _RelationalKnowledgeRepository:
             row = conn.execute(
                 f"SELECT * FROM knowledge_contributions WHERE contribution_id = {p}", (contribution_id,)
             ).fetchone()
-        return self._contribution(row)
+            decided = self._contribution(row)
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, decided)
+        return decided
 
     def record_refusal(self, actor: KnowledgeActor, *, action: WriteAction, page_id: str, reason: str, now: datetime) -> None:
         """Log a refused write (outside the refused transaction, which rolled back)."""
@@ -1715,12 +1865,190 @@ class _RelationalKnowledgeRepository:
                 """,
                 (team_id, team, PageStatus.ACTIVE.value, team_id, team, PageStatus.ACTIVE.value, int(limit)),
             ).fetchall()
+            # Curator team report covers active team pages at or above the lowest revision milestone (20),
+            # matching broken_links, stale_pages, and duplicate_pages status filtering.
+            high_rev = conn.execute(
+                f"""
+                SELECT slug, revision FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND status = {p} AND revision >= {p}
+                ORDER BY revision DESC, slug ASC LIMIT {p}
+                """,
+                (team_id, team, PageStatus.ACTIVE.value, LOWEST_REVISION_MILESTONE, int(limit)),
+            ).fetchall()
         return PageProblems(
             broken_links=[(f"{team}/{row[0]}", f"{team}/{row[1]}") for row in broken],
             stale_pages=[(f"{team}/{row[0]}", str(row[1])) for row in stale],
             pages_with_open_notes=[(f"{team}/{row[0]}", int(row[1])) for row in noted],
             duplicate_pages=[(f"{team}/{row[0]}", f"{team}/{row[1]}") for row in duplicates],
+            high_revision_pages=[(f"{team}/{row[0]}", int(row[1])) for row in high_rev],
         )
+
+    def high_revision_pages(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, limit: int = 50
+    ) -> list[HighRevisionPage]:
+        """All pages (team and personal, active and archived) at or above ``min_revision`` revisions."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT page_id, team_id, space, slug, title, revision, status
+                    FROM knowledge_pages
+                    WHERE team_id = {p} AND revision >= {p}
+                    ORDER BY revision DESC, page_id ASC LIMIT {p}
+                    """,
+                    (team_id, int(min_revision), int(limit)),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return []
+            raise
+        return [self._high_revision_row(row) for row in rows]
+
+    @staticmethod
+    def _high_revision_row(row: Any) -> HighRevisionPage:
+        space = KnowledgeSpace(str(row[2]))
+        return HighRevisionPage(
+            page_id=str(row[0]),
+            team_id=str(row[1]),
+            space=space,
+            slug="" if space is KnowledgeSpace.PERSONAL else str(row[3]),
+            title="" if space is KnowledgeSpace.PERSONAL else str(row[4]),
+            revision=int(row[5]),
+            status=PageStatus(str(row[6])),
+        )
+
+    def knowledge_base_stats(
+        self, *, team_id: str, min_revision: int = LOWEST_REVISION_MILESTONE, high_revision_limit: int = 50
+    ) -> KnowledgeBaseStats:
+        """Total pages, UTF-8 text bytes (pages + revisions, active and archived), and high-revision pages."""
+
+        p = self._dialect.bind
+        page_expr = " + ".join(self._dialect.text_bytes(col) for col in _PAGE_TEXT_COLUMNS)
+        rev_expr = " + ".join(self._dialect.text_bytes(col) for col in _REVISION_TEXT_COLUMNS)
+        try:
+            with self._connect() as conn:
+                page_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM({page_expr}), 0),
+                           COALESCE(SUM(CASE WHEN revision >= {p} THEN 1 ELSE 0 END), 0)
+                    FROM knowledge_pages
+                    WHERE team_id = {p}
+                    """,
+                    (int(min_revision), team_id),
+                ).fetchone()
+                rev_row = conn.execute(
+                    f"SELECT COALESCE(SUM({rev_expr}), 0) FROM knowledge_revisions WHERE team_id = {p}",
+                    (team_id,),
+                ).fetchone()
+                high_rows = conn.execute(
+                    f"""
+                    SELECT page_id, team_id, space, slug, title, revision, status
+                    FROM knowledge_pages
+                    WHERE team_id = {p} AND revision >= {p}
+                    ORDER BY revision DESC, page_id ASC LIMIT {p}
+                    """,
+                    (team_id, int(min_revision), int(high_revision_limit)),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return KnowledgeBaseStats(
+                    page_count=0, text_bytes=0, high_revision_pages=(), high_revision_count=0
+                )
+            raise
+        page_count = int(page_row[0] or 0) if page_row else 0
+        page_bytes = int(page_row[1] or 0) if page_row else 0
+        high_revision_count = int(page_row[2] or 0) if page_row else 0
+        rev_bytes = int(rev_row[0] or 0) if rev_row else 0
+        high_pages = tuple(self._high_revision_row(row) for row in high_rows)
+        return KnowledgeBaseStats(
+            page_count=page_count,
+            text_bytes=page_bytes + rev_bytes,
+            high_revision_pages=high_pages,
+            high_revision_count=high_revision_count,
+        )
+
+    def team_knowledge_text_bytes(self, *, team_id: str) -> int:
+        """Total UTF-8 text bytes in team-space pages and all their revisions (active and archived)."""
+
+        p = self._dialect.bind
+        team = KnowledgeSpace.TEAM.value
+        page_expr = " + ".join(self._dialect.text_bytes(col) for col in _PAGE_TEXT_COLUMNS)
+        rev_expr = " + ".join(self._dialect.text_bytes(col) for col in _REVISION_TEXT_COLUMNS)
+        try:
+            with self._connect() as conn:
+                page_row = conn.execute(
+                    f"SELECT COALESCE(SUM({page_expr}), 0) FROM knowledge_pages WHERE team_id = {p} AND space = {p}",
+                    (team_id, team),
+                ).fetchone()
+                rev_row = conn.execute(
+                    f"SELECT COALESCE(SUM({rev_expr}), 0) FROM knowledge_revisions WHERE team_id = {p} AND space = {p}",
+                    (team_id, team),
+                ).fetchone()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return 0
+            raise
+        return int((page_row[0] or 0) if page_row else 0) + int((rev_row[0] or 0) if rev_row else 0)
+
+    def announced_revision_milestones(self, *, team_id: str) -> dict[str, int]:
+        """Highest announced milestone per ``page_id`` for ``team_id``."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT page_id, MAX(milestone)
+                    FROM {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    WHERE team_id = {p}
+                    GROUP BY page_id
+                    """,
+                    (team_id,),
+                ).fetchall()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return {}
+            raise
+        return {str(row[0]): int(row[1]) for row in rows if row[1] is not None}
+
+    def max_announced_revision_milestone(self, *, team_id: str, page_id: str) -> int:
+        """Highest announced milestone recorded for ``(team_id, page_id)`` (0 if none)."""
+
+        p = self._dialect.bind
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    f"""
+                    SELECT MAX(milestone)
+                    FROM {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    WHERE team_id = {p} AND page_id = {p}
+                    """,
+                    (team_id, page_id),
+                ).fetchone()
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return 0
+            raise
+        return int(row[0]) if row and row[0] is not None else 0
+
+    def record_revision_milestone(
+        self, *, team_id: str, page_id: str, milestone: int, now: datetime
+    ) -> None:
+        """Record that ``(team_id, page_id, milestone)`` was announced to administrators."""
+
+        p = self._dialect.bind
+        with self._write() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE}
+                    (team_id, page_id, milestone, announced_at_utc)
+                VALUES ({p}, {p}, {p}, {p})
+                ON CONFLICT (team_id, page_id, milestone) DO NOTHING
+                """,
+                (team_id, page_id, int(milestone), utc_text(now)),
+            )
 
     # -- write helpers ---------------------------------------------------------------------
 
@@ -2100,21 +2428,87 @@ def _require_transfer_table(table: str) -> None:
         raise ValueError(f"{table!r} is not a knowledge table the transfer carries.")
 
 
+def _page_values(
+    title: str, page_type: str, summary: str, tags: tuple[str, ...], body: str, status: PageStatus
+) -> dict[str, str]:
+    """A page's fields as the change ledger names them, as text for a brief."""
+
+    return {
+        "title": title,
+        "type": page_type,
+        "summary": summary,
+        "tags": ", ".join(tags),
+        "body": body,
+        "status": status.value,
+    }
+
+
+def _page_coordination_key(key: PageKey) -> tuple[str, str]:
+    """Explicit ``(resource_key, person_scope)`` for a knowledge page built directly from ``PageKey`` (C11)."""
+
+    if key.space is KnowledgeSpace.PERSONAL:
+        return (f"record:knowledge_page:personal:{key.slug}", str(key.owner_person_id or ""))
+    return (f"record:knowledge_page:team:{key.slug}", "")
+
+
+def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -> PlannedChange:
+    """Describe a page change for the change ledger: which fields it sets, and their values now and planned.
+
+    Archiving removes the page from use, so it overlaps every field another
+    writer set; restoring changes only the status.
+    """
+
+    label = change.key.reference()
+    coord_key = _page_coordination_key(change.key)
+    if current is None:
+        record = RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, label)
+        return PlannedChange(
+            record,
+            ChangeType.CREATE,
+            label=label,
+            fields=frozenset({ALL_FIELDS}),
+            coordination_key=coord_key,
+        )
+    draft = change.draft
+    now = _page_values(current.title, current.page_type, current.summary, current.tags, current.body, current.status)
+    planned = _page_values(draft.title, draft.page_type, draft.summary, draft.tags, draft.body, change.status)
+    changed = frozenset(name for name, value in planned.items() if value != now[name])
+    archiving = change.status is PageStatus.ARCHIVED and current.status is not PageStatus.ARCHIVED
+    return PlannedChange(
+        RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, current.page_id),
+        ChangeType.CHANGE,
+        label=label,
+        fields=frozenset({ALL_FIELDS}) if archiving else changed,
+        current=now,
+        planned={name: planned[name] for name in sorted(changed)},
+        current_version=str(current.revision),
+        coordination_key=coord_key,
+    )
+
+
+def _noted_page(page: KnowledgePage) -> PlannedChange:
+    return PlannedChange(
+        RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page.page_id),
+        ChangeType.APPEND,
+        label=page.reference(),
+        coordination_key=_page_coordination_key(page.key),
+    )
+
+
 def _change_writer(actor: KnowledgeActor) -> ChangeWriter:
     """Who writes, for the change ledger, from the actor's verified identity."""
 
     if actor.kind is ActorKind.PERSON:
         return ChangeWriter(ChangeWriterKind.PERSON, person_id=actor.work_person_id)
-    if actor.kind is ActorKind.AGENT and actor.request_id:
-        return ChangeWriter(
-            ChangeWriterKind.REQUEST,
-            request_id=actor.request_id,
+    if actor.kind is ActorKind.AGENT:
+        return work_writer(
             person_id=actor.work_person_id,
+            request_id=actor.request_id,
             checked=actor.conflict_checks,
+            scheduled=actor.is_scheduled,
+            coordination_request_id=actor.work_id,
         )
-    if actor.kind is ActorKind.AGENT and actor.work_person_id:
-        return ChangeWriter(ChangeWriterKind.SCHEDULED, person_id=actor.work_person_id)
-    return ChangeWriter(ChangeWriterKind.SYSTEM)
+    return ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id=actor.work_id)
 
 
 def _work_key(actor: KnowledgeActor) -> str:

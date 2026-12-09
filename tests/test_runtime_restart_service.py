@@ -4,7 +4,7 @@ The manager is a real ``TaskManager`` on SQLite and, with
 ``LIVE_TEST_POSTGRES_DSN``, PostgreSQL; the access store shares its database. It
 holds the request that asks for the restart (running), another person's
 request (waiting) and work the first one delegated to a specialist, who
-reports it in their status.
+reports it when the team lead asks for its status (``restart_team_support``).
 
 Covers: a restart pauses until a person approves the exact plan, then the
 supervisor accepts the request it writes, and its receipt tells the task that
@@ -12,7 +12,9 @@ asked for it what happened (with the approver's note); a denial returns the
 note; the approval covers the tasks the restart interrupts, so other state
 changes and tasks finishing keep it valid, while a new task the restart would
 interrupt is refused, writes nothing, returns the note, and a person is asked
-again; the supervisor refuses agent restart requests that record no approval.
+again, as is a specialist that stops answering; a specialist that does not
+answer is shown to the person as not answering; the supervisor refuses agent
+restart requests that record no approval.
 """
 
 from __future__ import annotations
@@ -26,14 +28,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from custom_tools.runtime_context import bound_task_id, pending_durable_wait, task_work
 from tests.tool_result_support import tool_json
+from strands.interrupt import Interrupt, InterruptException
 
 from access_control.entities import PersonPrincipal
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents import access_runtime
+from custom_agents import access_runtime, runtime_restart_service
+from custom_agents.agent_requests import configure_process_host
 from custom_agents.runtime_restart_service import (
     RuntimeRestartService,
+    TeamUnseen,
+    resolve_runtime_restart_paths,
     restart_resume_directive,
     restarts_dispatched_for_task,
 )
@@ -48,8 +53,8 @@ from custom_tools.providers.changes import apply_change
 from tests.task_work_support import set_agent_ref
 from docker.launch_headless import pop_runtime_restart_request
 from storage.config import StorageSettings
-from tests.broker_access_support import context_signer, context_verify_keys
 from tests.knowledge_support import BACKENDS, knowledge_storage
+from tests.restart_team_support import FakeTeam
 
 ROOT = Path(__file__).resolve().parents[1]
 CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -66,7 +71,9 @@ def _now() -> str:
 
 
 def _meta(owner_id: str, task_id: str) -> MessageMeta:
-    signed = context_signer().issue(team_id=TEAM, person_id=owner_id, person_roles=("owner",))
+    from tests.broker_access_support import signed_task_token
+
+    signed = signed_task_token(owner_id, team_id=TEAM, roles=("owner",), root_task_id=task_id)
     return MessageMeta(
         conversation_id=f"conversation_{task_id}",
         gateway_context=GatewayContext(source="test", task_context=signed, canonical_user_id=owner_id),
@@ -96,7 +103,7 @@ def _set_state(agent, task_id: str, state: ProgressState) -> None:
 
 
 def _specialist_status(*, current_task_id: str | None, deferred: int = 1) -> AgentStatus:
-    """The specialist's presence report, as the manager keeps it (``known_agents``)."""
+    """The specialist's own status, which it answers when the team lead asks."""
 
     return AgentStatus(
         status_type=MessageMetaType.RESPONSE,
@@ -112,30 +119,28 @@ def _specialist_status(*, current_task_id: str | None, deferred: int = 1) -> Age
         top_level_queue_depth=0,
         waiting_top_level_task_count=0,
         deferred_message_count=deferred,
-        last_seen_at=_now(),
     )
 
 
 def _report(agent, status: AgentStatus) -> None:
-    agent.known_agents.agent_map[SPECIALIST_ID] = status
+    """What the specialist answers the team lead from now on."""
+
+    agent.test_team.answer(SPECIALIST_ID, status)
 
 
 class _Call:
-    """A Strands tool context for one apply_change call; captures durable wait reasons."""
+    """A Strands tool context for one apply_change call; pauses until answered."""
 
-    def __init__(self, tool_use_id: str = "tooluse_restart") -> None:
-        self.tool_use = {"toolUseId": tool_use_id, "name": "apply_change"}
+    def __init__(self) -> None:
+        self.tool_use = {"toolUseId": "tooluse_restart", "name": "apply_change"}
+        self.response = None
         self.reasons: list[dict] = []
 
-
-def _run_apply(agent, change_id: str, reason: str, call: _Call) -> dict:
-    task_id = bound_task_id() or "task_restart"
-    with task_work(task_id, can_pause=True):
-        result = tool_json(asyncio.run(apply_change._tool_func(change_id, reason, call)))
-        wait = pending_durable_wait()
-        if wait is not None:
-            call.reasons.append(dict(wait.reason))
-    return result
+    def interrupt(self, name, reason=None):
+        if self.response is not None:
+            return self.response
+        self.reasons.append(reason)
+        raise InterruptException(Interrupt(id=f"interrupt-{name}", name=name, reason=reason))
 
 
 def _make_agent(
@@ -143,8 +148,12 @@ def _make_agent(
 ) -> Iterator[SimpleNamespace]:
     """TeamArchitect with its manager and access store on ``storage`` (the instance's SQLite by default)."""
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    # The specialist's process answers within this; one that does not answer costs no longer.
+    monkeypatch.setattr(runtime_restart_service, "TEAM_STATUS_TIMEOUT_SECONDS", 0.5)
     root = tmp_path / "instance"
     config = GatewayInstanceConfig.create(
         instance_name="runtime-restart-test", instance_root=str(root), team_id=TEAM, timezone="UTC"
@@ -170,8 +179,12 @@ def _make_agent(
         bootstrap_config={"instance_root": str(root)},
         workspace_dir=str(config.workspace_path),
         task_manager=manager,
-        known_agents=SimpleNamespace(agent_map={}),
     )
+    # The team's live agents: the lead and the specialist, which answers the lead's status requests.
+    lead.test_team = FakeTeam()
+    lead.test_team.join(LEAD_ID, "TeamArchitect", "TeamArchitect", is_lead=True)
+    lead.test_team.join(SPECIALIST_ID, "Ada")
+    configure_process_host(lead.test_team)
     # The task that asks for the restart runs; another request waits for its
     # person; the first delegated part of its work to the specialist.
     _admit(lead, "task_restart")
@@ -187,6 +200,7 @@ def _make_agent(
     set_agent_ref(lead)
     yield lead
     set_agent_ref(None)
+    configure_process_host(None)
     access_runtime._runtime_access.cache_clear()
 
 
@@ -204,6 +218,7 @@ def _decide(agent, call: _Call, choice: AccessReviewChoice = AccessReviewChoice.
     requests = access_runtime.runtime_requests(agent)
     owner = PersonPrincipal(agent.owner_id, TEAM, ("owner",))
     requests.decide(call.reasons[0]["access_request_id"], owner, choice, note=note)
+    call.response = {"kind": "access_request_decision", "status": choice.value}
 
 
 def _approve(agent, call: _Call, note: str = "") -> None:
@@ -214,14 +229,14 @@ def test_a_restart_waits_for_a_person_and_the_supervisor_accepts_it(agent) -> No
     plan = RuntimeRestartService(agent).stage(scope="manager", reason="Load the new model settings")
     call = _Call()
 
-    waiting = _run_apply(agent, plan["change_id"], "Load the new model settings", call)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        asyncio.run(apply_change._tool_func(plan["change_id"], "Load the new model settings", call))
     assert not list(_requests_dir(agent).glob("*.json")), "nothing restarts before approval"
     request = access_runtime.runtime_requests(agent).service.store.get_request(call.reasons[0]["access_request_id"])
     assert request.change.kind == "runtime_restart" and "manager" in request.change.title
     assert request.change.summary.startswith("Restart ") and "manager" in request.change.summary
     _approve(agent, call, note="Go ahead, nobody is using it now")
-    applied = _run_apply(agent, plan["change_id"], "Load the new model settings", _Call("tooluse_restart_resumed"))
+    applied = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Load the new model settings", call)))
 
     assert applied["status"] == "applied", applied
     assert applied["note"] == "Go ahead, nobody is using it now"
@@ -250,11 +265,11 @@ def test_a_restart_waits_for_a_person_and_the_supervisor_accepts_it(agent) -> No
 def test_a_denied_restart_returns_the_note(agent) -> None:
     plan = RuntimeRestartService(agent).stage(scope="manager", reason="Reload")
     call = _Call()
-    waiting = _run_apply(agent, plan["change_id"], "Reload", call)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        asyncio.run(apply_change._tool_func(plan["change_id"], "Reload", call))
     _decide(agent, call, AccessReviewChoice.DENY, note="Not during office hours")
 
-    result = _run_apply(agent, plan["change_id"], "Reload", _Call("tooluse_restart_denied"))
+    result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Reload", call)))
 
     assert result["status"] == "denied" and result["note"] == "Not during office hours"
     assert not list(_requests_dir(agent).glob("*.json"))
@@ -264,18 +279,19 @@ def test_a_denied_restart_returns_the_note(agent) -> None:
 def _ask(agent, change_id: str, *, call_id: str = "tooluse_restart") -> _Call:
     """apply_change asks a person; the task waits for them, as the runtime records it."""
 
-    call = _Call(call_id)
-    waiting = _run_apply(agent, change_id, "Reload", call)
-    assert waiting["status"] == "waiting", waiting
+    call = _Call()
+    call.tool_use["toolUseId"] = call_id
+    with pytest.raises(InterruptException):
+        asyncio.run(apply_change._tool_func(change_id, "Reload", call))
     _set_state(agent, "task_restart", ProgressState.WAITING)
     return call
 
 
 def _resume(agent, change_id: str, call: _Call) -> dict:
-    """The person decided; the task runs again on a fresh turn and applies the change."""
+    """The person decided; the task runs again and the call returns."""
 
     _set_state(agent, "task_restart", ProgressState.IN_PROGRESS)
-    return _run_apply(agent, change_id, "Reload", _Call(f"{call.tool_use['toolUseId']}_resumed"))
+    return tool_json(asyncio.run(apply_change._tool_func(change_id, "Reload", call)))
 
 
 def _published(agent) -> list[dict]:
@@ -341,6 +357,53 @@ def test_an_all_restart_covers_work_delegated_by_approved_tasks_only(agent, next
         assert _published(agent) == []
 
 
+def test_the_person_sees_a_specialist_that_did_not_answer(agent) -> None:
+    agent.test_team.silence(SPECIALIST_ID)
+    plan = RuntimeRestartService(agent).stage(scope="all", reason="Load the new model settings")
+
+    proposal = RuntimeRestartService(agent).describe(plan["change_id"])
+
+    [specialist] = plan["impact_snapshot"]["known_team_agents"]
+    assert specialist["answered"] is False and specialist["is_executing"] is None
+    effect = "\n".join(proposal.effect)
+    assert "Tasks it may interrupt or delay (2), with their state when planned: task_restart (in_progress), " \
+        "task_waiting (waiting)." in effect
+    assert "Agents that did not answer when asked what they are running (1): Ada (agent_specialist). " \
+        "Their work is unknown" in effect
+    assert "If an agent that answered stops answering" in effect
+    assert proposal.summary.endswith("2 tasks may be interrupted or delayed; 1 agent did not answer or cannot be "
+                                     "asked, so its work is unknown.")
+    assert "Ada (agent_specialist)" in plan["user_impact_summary"]
+
+
+def test_a_specialist_that_stops_answering_needs_a_new_approval(agent) -> None:
+    plan = RuntimeRestartService(agent).stage(scope="all", reason="Reload")
+    call = _ask(agent, plan["change_id"])
+    _approve(agent, call)
+    agent.test_team.silence(SPECIALIST_ID)
+
+    result = _resume(agent, plan["change_id"], call)
+
+    assert result["status"] == "refused", result
+    assert "These agents do not answer now" in result["reason"] and "Ada" in result["reason"]
+    assert _published(agent) == []
+
+
+def test_an_all_restart_waits_while_the_team_cannot_be_seen(agent) -> None:
+    service = RuntimeRestartService(agent)
+    plan = service.stage(scope="all", reason="Reload")
+    configure_process_host(None)
+
+    status = service.status(plan["change_id"])
+
+    assert status["status"] == "pending" and status["still_applies"] is False
+    assert "cannot ask the team's other agents" in status["refusal_reason"]
+    with pytest.raises(TeamUnseen):
+        service.describe(plan["change_id"])
+    with pytest.raises(TeamUnseen):
+        service.stage(scope="all", reason="Reload")
+
+
 def test_the_supervisor_refuses_agent_restarts_without_an_approval(tmp_path: Path) -> None:
     request_dir = tmp_path / "runtime" / "restart_requests"
     request_dir.mkdir(parents=True)
@@ -371,11 +434,12 @@ def test_the_supervisor_refuses_agent_restarts_without_an_approval(tmp_path: Pat
 
 def _dispatch_approved(agent, *, scope: str = "manager", call_id: str = "tooluse_restart") -> dict:
     plan = RuntimeRestartService(agent).stage(scope=scope, reason="Reload saved settings")
-    call = _Call(call_id)
-    waiting = _run_apply(agent, plan["change_id"], "Reload saved settings", call)
-    assert waiting["status"] == "waiting", waiting
+    call = _Call()
+    call.tool_use["toolUseId"] = call_id
+    with pytest.raises(InterruptException):
+        asyncio.run(apply_change._tool_func(plan["change_id"], "Reload saved settings", call))
     _approve(agent, call, note="Check the saved settings")
-    result = _run_apply(agent, plan["change_id"], "Reload saved settings", _Call(f"{call_id}_resumed"))
+    result = tool_json(asyncio.run(apply_change._tool_func(plan["change_id"], "Reload saved settings", call)))
     assert result["status"] == "applied", result
     return plan
 
@@ -415,3 +479,39 @@ def test_supervisor_records_dispatch_before_removing_request_and_does_not_replay
     request_path.write_text(original_payload)
     assert pop_runtime_restart_request(_requests_dir(agent)) is None
     assert not request_path.exists()
+
+
+def _rewrite_as_schema_3(agent, change_id: str) -> None:
+    """The plan as 0.9 wrote it: schema 3, other agents without ``answered`` and with ``last_seen_at``."""
+
+    import os
+
+    path = resolve_runtime_restart_paths(agent).plans / f"{change_id}.json"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    plan["schema_version"] = 3
+    for item in plan["impact_snapshot"]["known_team_agents"]:
+        item.pop("answered", None)
+        item["last_seen_at"] = None
+    os.chmod(path, 0o600)
+    path.write_text(json.dumps(plan), encoding="utf-8")
+
+
+def test_a_plan_staged_by_an_earlier_version_is_refused_in_plain_words(agent) -> None:
+    from custom_agents.runtime_restart_service import PLAN_FROM_OTHER_RELEASE, RestartPlanFromOtherRelease
+
+    service = RuntimeRestartService(agent)
+    plan = service.stage(scope="all", reason="Reload")
+    call = _ask(agent, plan["change_id"])
+    _rewrite_as_schema_3(agent, plan["change_id"])  # waiting in the Inbox at the upgrade
+    _approve(agent, call, note="ok")
+
+    result = _resume(agent, plan["change_id"], call)
+
+    assert result["status"] == "refused" and PLAN_FROM_OTHER_RELEASE in result["reason"]
+    for leak in ("validation error", "errors.pydantic.dev", "schema_version", "known_team_agents", "[type="):
+        assert leak not in result["reason"]
+    assert _published(agent) == []
+    for read in (service.status, service.describe, service.load_plan):
+        with pytest.raises(RestartPlanFromOtherRelease) as refused:
+            read(plan["change_id"])
+        assert str(refused.value) == PLAN_FROM_OTHER_RELEASE

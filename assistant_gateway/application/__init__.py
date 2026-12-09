@@ -79,12 +79,6 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
     GatewayManagerTransition,
 )
-from assistant_gateway.application.manager_commands import (
-    GatewayManagerCommand,
-    GatewayManagerCommandRequest,
-    GatewayManagerCommandService,
-    GatewayManagerCommandSettings,
-)
 from assistant_gateway.application.manager_control_command_service import (
     GatewayManagerControlCommandService,
 )
@@ -132,7 +126,6 @@ from assistant_gateway.application.ports import (
     GatewayIdentitySecrets,
     GatewayIdGenerator,
     GatewayManagerRuntime,
-    GatewayManagerTransport,
 )
 from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
@@ -145,7 +138,8 @@ from assistant_gateway.application.session_command_service import (
 )
 from assistant_gateway.application.schedule_management import (
     GatewayScheduleApplication,
-    GatewayScheduleCommandRequest,
+    GatewayScheduleListing,
+    GatewayScheduleView,
     GatewayScheduleCreateRequest,
     GatewayScheduleSettings,
 )
@@ -224,13 +218,8 @@ __all__ = [
     "SessionCommandResult",
     "GatewayManagerClient",
     "GatewayManagerClientSettings",
-    "GatewayManagerCommand",
-    "GatewayManagerCommandRequest",
-    "GatewayManagerCommandService",
-    "GatewayManagerCommandSettings",
     "GatewayManagerRuntime",
     "GatewayManagerTransition",
-    "GatewayManagerTransport",
     "GatewayContextDebugControlRequest",
     "GatewayOperationalControlApplication",
     "GatewayOperationalControlSettings",
@@ -250,7 +239,8 @@ __all__ = [
     "GatewayProactiveTargetProvider",
     "GatewayScheduledJob",
     "GatewayScheduleApplication",
-    "GatewayScheduleCommandRequest",
+    "GatewayScheduleListing",
+    "GatewayScheduleView",
     "GatewayScheduleCreateRequest",
     "GatewayScheduleSettings",
     "GatewayRequestService",

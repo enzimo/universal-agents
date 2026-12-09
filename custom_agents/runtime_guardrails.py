@@ -28,7 +28,6 @@ MODEL_TURN_DECISION_TOOL_NAMES = {
 STRUCTURED_OUTPUT_TOOL_NAMES = {
     *MODEL_TURN_DECISION_TOOL_NAMES,
     "StructuredAgentTurnDecision",
-    "StructuredLLMResponse",
 }
 
 MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
@@ -38,20 +37,6 @@ MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
     "schedule_message": "scheduled_message",
     "secure_credential_collection_request": "secure_credential_collection_request",
     "signup_automation_request": "signup_automation_request",
-}
-
-LEGACY_PAYLOAD_FIELD_BY_MESSAGE_TYPE = {
-    "AgentStatus": "agent_status",
-    "ControlInstruction": "control_instruction",
-    "NoOpMessage": "no_op_message",
-    "ScheduledMessage": "scheduled_message",
-    "SecureCredentialCollectionRequest": "secure_credential_collection_request",
-    "SecureCredentialCollectionResult": "secure_credential_collection_result",
-    "SignupAutomationRequest": "signup_automation_request",
-    "SignupAutomationResult": "signup_automation_result",
-    "SystemStatusMessage": "system_status_message",
-    "Task": "task",
-    "TaskQuery": "task_query",
 }
 
 RUNTIME_OWNED_ID_FIELDS = {
@@ -465,8 +450,8 @@ class RuntimeGuardrailsPlugin:
             expected_payload_field = "actions"
             payload_fields = {"actions"}
         else:
-            expected_payload_field = LEGACY_PAYLOAD_FIELD_BY_MESSAGE_TYPE.get(str(selected_message_type))
-            payload_fields = set(LEGACY_PAYLOAD_FIELD_BY_MESSAGE_TYPE.values())
+            expected_payload_field = "actions"
+            payload_fields = {"actions"}
         top_level_keys = sorted(str(key) for key in tool_input.keys())
 
         diagnostics["selected_message_type"] = selected_message_type
@@ -479,16 +464,6 @@ class RuntimeGuardrailsPlugin:
             "target_named_agent_type": tool_input.get("target_named_agent_type"),
             "target_agent_name": tool_input.get("target_agent_name"),
             "is_response_requested": tool_input.get("is_response_requested"),
-            "msg_meta.to_named_agent_type": (
-                tool_input.get("msg_meta", {}).get("to_named_agent_type")
-                if isinstance(tool_input.get("msg_meta"), dict)
-                else None
-            ),
-            "msg_meta.to_agent_name": (
-                tool_input.get("msg_meta", {}).get("to_agent_name")
-                if isinstance(tool_input.get("msg_meta"), dict)
-                else None
-            ),
         }
         diagnostics["populated_payload_fields"] = sorted(
             field_name

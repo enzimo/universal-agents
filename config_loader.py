@@ -8,10 +8,16 @@ from runtime_settings.security import (
     CredentialCatalogSettings,
     CredentialStateBackendSettings,
     SealboxSecuritySettings,
+    normalize_api_request_user_agent,
     normalize_security_layer_mode,
     reject_removed_security_layer_settings,
 )
-from runtime_settings.resolution import normalize_runtime_sections, validate_agent_tool_lists
+from runtime_settings.memory import validate_merged_memory_config
+from runtime_settings.resolution import (
+    normalize_runtime_sections,
+    validate_agent_tool_lists,
+    validate_memory_configurations,
+)
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
@@ -50,8 +56,24 @@ from runtime_settings.model_request_options import (
 )
 from runtime_settings.environment import _apply_env_overrides
 from runtime_settings.governance import refuse_removed_access_settings
+from runtime_settings.agents import (
+    refuse_per_type_allowed_topologies,
+    refuse_per_type_cutoff_waiting_settings,
+    refuse_per_type_team_steering_settings,
+)
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
 from runtime_settings.worker_pools import move_worker_capacity_settings
+from runtime_settings.retired_concurrency import (
+    drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
+)
+from runtime_settings.transport import (
+    drop_retired_nats_auth_settings,
+    drop_retired_presence_setting,
+    refuse_retired_nats_auth_settings,
+    refuse_retired_presence_setting,
+    replicas_step,
+    write_upgraded_replicas,
+)
 from runtime_settings.values import (
     DEFAULT_AUTHORIZATION_CONFIG,
     _mapping_or_empty,
@@ -72,7 +94,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 10
+CONFIG_SCHEMA_VERSION = 15
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -385,7 +407,59 @@ def _migrate_config_dict(
         )
         version = 10
 
+    if version == 10:
+        # The presence stream was removed (message contract step 7d), and with it
+        # the setting for how long it kept messages (config.example.yaml had it).
+        removed = drop_retired_presence_setting(migrated)
+        migrated["schema_version"] = 11
+        applied_steps.append(
+            "10 -> 11: the presence stream was removed"
+            + ("; transport.presence_max_age_seconds removed" if removed else "")
+        )
+        version = 11
+
+    if version == 11:
+        removed = drop_retired_concurrency_setting(migrated)
+        migrated["schema_version"] = 12
+        applied_steps.append(
+            "11 -> 12: remove the obsolete per-agent concurrency setting"
+            + ("; agent.max_concurrent_top_level_tasks removed" if removed else "")
+        )
+        version = 12
+
+    if version == 12:
+        # A replica count earlier releases read but this one refuses (0, which they read as one
+        # copy, "3", 1.0, true) is written as the whole number they read
+        # (runtime_settings.transport.write_upgraded_replicas).
+        written = write_upgraded_replicas(migrated)
+        migrated["schema_version"] = 13
+        applied_steps.append("12 -> 13: transport.replicas is 1 to 5" + replicas_step(written))
+        version = 13
+
+    if version == 13:
+        from runtime_settings.interactive_apps import drop_retired_ua_attachments_settings
+
+        removed_keys = drop_retired_ua_attachments_settings(migrated)
+        migrated["schema_version"] = 14
+        applied_steps.append(
+            "13 -> 14: remove retired ua_attachments object-store settings replaced by UA1_BLOBS"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 14
+
+    if version == 14:
+        removed_keys = drop_retired_nats_auth_settings(migrated)
+        migrated["schema_version"] = 15
+        applied_steps.append(
+            "14 -> 15: remove retired shared NATS user/password settings (replaced by NATS operator mode)"
+            + (f"; removed {', '.join(removed_keys)}" if removed_keys else "")
+        )
+        version = 15
+
     refuse_removed_access_settings(migrated)
+    refuse_retired_presence_setting(migrated)
+    refuse_retired_concurrency_setting(migrated)
+    refuse_retired_nats_auth_settings(migrated)
     agent_cfg = _mapping_or_empty(migrated.get("agent"))
     removed_agent_workspace_keys = {
         "skills_dir",
@@ -532,6 +606,7 @@ def load_config(
             )
             removed_secret_fields = _drop_env_owned_api_key_fields(config_data)
             validate_agent_tool_lists(config_data)
+            validate_memory_configurations(config_data)
             logger.info(f"Loaded configuration from {config_file}")
             for step in applied_steps:
                 logger.warning(
@@ -1081,7 +1156,12 @@ def resolve_agent_type_settings(
     }
     # Any agent type's override refuses every resolution, not only that type's start.
     for type_name, overrides in _mapping_or_empty(raw_config.get("agent_types")).items():
-        refuse_per_type_wait_limits(_mapping_or_empty(_mapping_or_empty(overrides).get("agent")), str(type_name))
+        agent_override = _mapping_or_empty(_mapping_or_empty(overrides).get("agent"))
+        refuse_per_type_wait_limits(agent_override, str(type_name))
+        refuse_per_type_allowed_topologies(agent_override, str(type_name))
+        refuse_per_type_team_steering_settings(agent_override, str(type_name))
+        refuse_per_type_cutoff_waiting_settings(agent_override, str(type_name))
+    validate_memory_configurations(raw_config)
     if agent_type:
         agent_overrides = _mapping_or_empty(
             _mapping_or_empty(raw_config.get("agent_types")).get(agent_type)
@@ -1196,6 +1276,9 @@ def resolve_agent_type_settings(
             "broker_credentials_dir",
             SECURITY_LAYER_DEFAULTS.broker_credentials_dir.value,
         )
+    )
+    secure_tool_broker_api_request_user_agent = normalize_api_request_user_agent(
+        security_layer_cfg.get("api_request_user_agent")
     )
     internal_website_public_port = _normalize_optional_port(
         internal_website_cfg.get(
@@ -1353,6 +1436,7 @@ def resolve_agent_type_settings(
         dict(AGENT_DEFAULTS.memory.value),
         dict(agent_cfg.get("memory", {}) or {}),
     )
+    validate_merged_memory_config(memory_config)
     schedule_maintenance = deep_merge_dicts(
         dict(AGENT_DEFAULTS.schedule_maintenance.value),
         dict(agent_cfg.get("schedule_maintenance", {}) or {}),
@@ -1403,6 +1487,7 @@ def resolve_agent_type_settings(
             secure_tool_broker_bind_host=secure_tool_broker_bind_host,
             secure_tool_broker_bind_port=secure_tool_broker_bind_port,
             secure_tool_broker_credentials_dir=secure_tool_broker_credentials_dir,
+            secure_tool_broker_api_request_user_agent=secure_tool_broker_api_request_user_agent,
             secure_tool_broker_internal_base_url=secure_tool_broker_internal_base_url,
             secure_tool_broker_public_base_url=secure_tool_broker_public_base_url,
             secure_tool_broker_public_port=secure_tool_broker_public_port,

@@ -492,18 +492,8 @@ class WebChatAttachmentSettings(BaseModel):
             INTERACTIVE_APP_DEFAULTS.internal_website_attachment_allowed_kinds.value
         )
     )
-    nats_object_bucket: str = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_bucket.value
-    )
-    nats_object_ttl_seconds: int = INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_ttl_seconds.value
-    nats_object_max_bytes: Optional[int] = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_nats_object_max_bytes.value
-    )
-    remote_copy_enabled: bool = (
-        INTERACTIVE_APP_DEFAULTS.internal_website_attachment_remote_copy_enabled.value
-    )
 
-    @field_validator("max_file_bytes", "nats_object_ttl_seconds", mode="before")
+    @field_validator("max_file_bytes", mode="before")
     @classmethod
     def _normalize_positive_int(cls, value: Any, info: Any) -> int:
         try:
@@ -517,35 +507,6 @@ class WebChatAttachmentSettings(BaseModel):
                 f"interactive_apps.plugins.builtin.internal_website.settings.attachments.{info.field_name} must be >= 1."
             )
         return parsed
-
-    @field_validator("nats_object_max_bytes", mode="before")
-    @classmethod
-    def _normalize_optional_positive_int(cls, value: Any) -> Optional[int]:
-        if value in (None, ""):
-            return None
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes must be an integer."
-            ) from exc
-        if parsed < 1:
-            raise ValueError(
-                "interactive_apps.plugins.builtin.internal_website.settings.attachments.nats_object_max_bytes must be >= 1."
-            )
-        return parsed
-
-    @field_validator("nats_object_bucket", mode="before")
-    @classmethod
-    def _normalize_required_string(cls, value: Any, info: Any) -> str:
-        normalized = str(value or "").strip()
-        if not normalized:
-            default_value = getattr(
-                INTERACTIVE_APP_DEFAULTS,
-                f"internal_website_attachment_{info.field_name}",
-            ).value
-            return str(default_value)
-        return normalized
 
     @field_validator("allowed_kinds", mode="before")
     @classmethod
@@ -783,12 +744,12 @@ class AdapterHostSettings(BaseModel):
         return normalized
 
     def resolved_upload_dir(self, instance_root: str | Path) -> Path:
-        """Where the gateway stores adapter-host uploads: ``upload_dir``, a relative one under the instance root.
+        """The adapter host's transfer folder: ``upload_dir``, a relative one under the instance root.
 
-        The gateway writes them there (``assistant_gateway.adapter_host.composition``),
-        and agents open an upload by id only from this folder or ``state/uploads``
-        (``custom_agents.conversation_attachments.UploadFolders``), so both use
-        this one method and cannot disagree.
+        An adapter host's upload lands here first
+        (``assistant_gateway.adapter_host.composition``); the gateway then stores
+        it in ``state/uploads``, the only folder agents open files from
+        (``custom_agents.conversation_attachments.UploadFolder``).
         """
 
         path = Path(self.upload_dir).expanduser()
@@ -1127,3 +1088,74 @@ class InteractiveAppsSettings(BaseModel):
     @internal_website.setter
     def internal_website(self, value: InternalWebsiteAppSettings) -> None:
         self.require_plugin(BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID).settings = value
+
+
+RETIRED_UA_ATTACHMENTS_KEYS: tuple[str, ...] = (
+    "nats_object_bucket",
+    "nats_object_ttl_seconds",
+    "nats_object_max_bytes",
+    "remote_copy_enabled",
+)
+RETIRED_UA_ATTACHMENTS_SETTINGS: tuple[tuple[str, ...], ...] = tuple(
+    (
+        "interactive_apps",
+        "plugins",
+        BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
+        "settings",
+        "attachments",
+        key,
+    )
+    for key in RETIRED_UA_ATTACHMENTS_KEYS
+)
+
+
+def drop_retired_ua_attachments_settings(config: dict[str, Any]) -> list[str]:
+    """Remove the retired ``ua_attachments`` settings replaced by protocol 1 ``UA1_BLOBS``."""
+
+    removed: list[str] = []
+    interactive = config.get("interactive_apps")
+    if not isinstance(interactive, dict):
+        return removed
+    interactive_copy: dict[str, Any] | None = None
+    plugins = interactive.get("plugins")
+    if isinstance(plugins, dict):
+        website = plugins.get(BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID)
+        if isinstance(website, dict):
+            settings = website.get("settings")
+            if isinstance(settings, dict):
+                attachments = settings.get("attachments")
+                if isinstance(attachments, dict):
+                    present = [key for key in RETIRED_UA_ATTACHMENTS_KEYS if key in attachments]
+                    if present:
+                        interactive_copy = dict(interactive)
+                        plugins_copy = dict(plugins)
+                        website_copy = dict(website)
+                        settings_copy = dict(settings)
+                        attachments_copy = dict(attachments)
+                        for key in present:
+                            attachments_copy.pop(key, None)
+                            if key not in removed:
+                                removed.append(key)
+                        settings_copy["attachments"] = attachments_copy
+                        website_copy["settings"] = settings_copy
+                        plugins_copy[BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID] = website_copy
+                        interactive_copy["plugins"] = plugins_copy
+    legacy_website = interactive.get("internal_website")
+    if isinstance(legacy_website, dict):
+        legacy_attachments = legacy_website.get("attachments")
+        if isinstance(legacy_attachments, dict):
+            present = [key for key in RETIRED_UA_ATTACHMENTS_KEYS if key in legacy_attachments]
+            if present:
+                if interactive_copy is None:
+                    interactive_copy = dict(interactive)
+                legacy_website_copy = dict(legacy_website)
+                legacy_attachments_copy = dict(legacy_attachments)
+                for key in present:
+                    legacy_attachments_copy.pop(key, None)
+                    if key not in removed:
+                        removed.append(key)
+                legacy_website_copy["attachments"] = legacy_attachments_copy
+                interactive_copy["internal_website"] = legacy_website_copy
+    if interactive_copy is not None:
+        config["interactive_apps"] = interactive_copy
+    return removed

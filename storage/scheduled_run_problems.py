@@ -31,6 +31,7 @@ from storage.config import StorageSettings
 from storage.database_clock import database_now
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 
@@ -70,9 +71,15 @@ def claimed_schedule_id(meta: MessageMeta) -> str | None:
     if gateway is None:
         return None
     if gateway.schedule_run is not None:
-        return gateway.schedule_run.permit.permit.schedule_id
+        permit = gateway.schedule_run.permit
+        inner = getattr(permit, "permit", None)
+        if inner is not None:
+            return getattr(inner, "schedule_id", None)
+        raw = getattr(permit, "schedule_id", None)
+        return raw if isinstance(raw, str) and raw else None
     if gateway.task_context is not None:
-        return gateway.task_context.context.schedule_id
+        raw = getattr(gateway.task_context, "schedule_id", None)
+        return raw if isinstance(raw, str) and raw else None
     return None
 
 
@@ -93,6 +100,7 @@ class ScheduledRunProblems:
 
     @staticmethod
     def ensure_schema(conn: Any) -> None:
+        begin_schema_setup(conn, __name__)
         conn.execute("""CREATE TABLE IF NOT EXISTS scheduled_run_problems (
             team_id TEXT NOT NULL, schedule_id TEXT NOT NULL, failed_task_id TEXT NOT NULL,
             failed_json TEXT NOT NULL, recovered_json TEXT,

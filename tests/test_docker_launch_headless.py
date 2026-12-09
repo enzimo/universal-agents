@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
 import os
 from pathlib import Path
-import subprocess
+import signal
 import sys
 from types import SimpleNamespace
 
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from runtime_settings.transport import TransportSettings
 from assistant_gateway.config import (
     GatewayInstanceConfig,
 )
+from docker import message_hosts
 from docker.launch_headless import (
     build_instance_env_defaults,
     build_process_env,
@@ -192,6 +196,28 @@ def test_build_process_env_prefers_env_file_then_process_env(tmp_path: Path) -> 
     )
 
 
+def test_build_process_env_drops_a_store_folder_from_team_env_and_keeps_the_inherited_one(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only the start of the bundled NATS server sets it; under the bundle it arrives inherited."""
+
+    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV
+
+    config = _make_config(tmp_path)
+    env_file = tmp_path / "team.env"
+    env_file.write_text(f"{BUNDLED_NATS_STORE_DIR_ENV}=/srv/from-team-env\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="docker.launch_headless"):
+        alone = build_process_env(config, env_path=env_file, base_env={})
+        inherited = build_process_env(
+            config, env_path=env_file, base_env={BUNDLED_NATS_STORE_DIR_ENV: "/data/services/nats/data"}
+        )
+
+    assert BUNDLED_NATS_STORE_DIR_ENV not in alone
+    assert inherited[BUNDLED_NATS_STORE_DIR_ENV] == "/data/services/nats/data"
+    assert caplog.text.count(f"event=bundled_nats_marker_dropped source={env_file}") == 2
+
+
 def test_build_process_env_materializes_secret_file_variables(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -224,31 +250,31 @@ def test_build_process_env_materializes_secret_file_variables(
 def test_build_process_env_secret_file_overrides_env_file_value(
     monkeypatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv("NATS_USER", raising=False)
-    monkeypatch.delenv("NATS_USER_FILE", raising=False)
-    monkeypatch.delenv("NATS_PASSWORD", raising=False)
-    monkeypatch.delenv("NATS_PASSWORD_FILE", raising=False)
+    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN", raising=False)
+    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("GOG_KEYRING_PASSWORD", raising=False)
+    monkeypatch.delenv("GOG_KEYRING_PASSWORD_FILE", raising=False)
     config = _make_config(tmp_path)
-    user_secret_path = tmp_path / "nats.user"
-    password_secret_path = tmp_path / "nats.password"
-    user_secret_path.write_text("user-from-secret-file\n", encoding="utf-8")
-    password_secret_path.write_text("from-secret-file\n", encoding="utf-8")
+    broker_secret_path = tmp_path / "broker.token"
+    keyring_secret_path = tmp_path / "gog.password"
+    broker_secret_path.write_text("broker-from-secret-file\n", encoding="utf-8")
+    keyring_secret_path.write_text("from-secret-file\n", encoding="utf-8")
     env_file = tmp_path / "team.env"
     env_file.write_text(
-        "NATS_USER=user-from-team-env\nNATS_PASSWORD=from-team-env\n", encoding="utf-8"
+        "SECURE_TOOL_BROKER_TOKEN=broker-from-team-env\nGOG_KEYRING_PASSWORD=from-team-env\n", encoding="utf-8"
     )
 
     process_env = build_process_env(
         config,
         env_path=env_file,
         base_env={
-            "NATS_USER_FILE": str(user_secret_path),
-            "NATS_PASSWORD_FILE": str(password_secret_path),
+            "SECURE_TOOL_BROKER_TOKEN_FILE": str(broker_secret_path),
+            "GOG_KEYRING_PASSWORD_FILE": str(keyring_secret_path),
         },
     )
 
-    assert process_env["NATS_USER"] == "user-from-secret-file"
-    assert process_env["NATS_PASSWORD"] == "from-secret-file"
+    assert process_env["SECURE_TOOL_BROKER_TOKEN"] == "broker-from-secret-file"
+    assert process_env["GOG_KEYRING_PASSWORD"] == "from-secret-file"
 
 
 def test_broker_tool_credentials_and_settings_reach_only_the_broker() -> None:
@@ -323,20 +349,20 @@ def test_openshell_sandboxes_are_prepared_per_person_not_created_at_start(
     assert env["OPENSHELL_CREATE_IF_MISSING"] == "true"
 
 
-def test_launch_refuses_without_task_context_keys_and_names_the_command(tmp_path: Path) -> None:
-    from docker.launch_headless import missing_task_context_keys, task_context_keys_message
+def test_launch_refuses_removed_task_context_signing_keys(tmp_path: Path) -> None:
+    from docker.launch_headless import build_process_env
 
     config = _make_config(tmp_path)
-    assert missing_task_context_keys({"ACCESS_GATEWAY_SIGNING_KEY": "k", "ACCESS_SCHEDULER_SIGNING_KEY": "k"}) == []
-    missing = missing_task_context_keys({"ACCESS_GATEWAY_SIGNING_KEY": "k"})
-    assert missing == ["ACCESS_SCHEDULER_SIGNING_KEY"]
-
-    message = task_context_keys_message(config, tmp_path / "team.env", missing)
-
-    assert "task_context_keys_missing" in message
-    assert f"--env-file {tmp_path / 'team.env'} --write" in message
-    assert "python3 -m scripts.generate_internal_credentials" in message
-    assert "ACCESS_GATEWAY_SIGNING_KEY_FILE" in message, "Docker secrets are offered too"
+    for key in (
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
+    ):
+        with pytest.raises(ValueError, match=key):
+            build_process_env(config, env_path=None, base_env={key: "obsolete-value"})
 
 
 def test_processes_started_by_hand_derive_their_own_broker_token(monkeypatch) -> None:
@@ -354,46 +380,35 @@ def test_processes_started_by_hand_derive_their_own_broker_token(monkeypatch) ->
     assert os.environ["SECURE_TOOL_BROKER_TOKEN"] == manager_token, "a supervisor-given token is kept"
 
 
-def test_signing_keys_from_docker_secret_files_reach_only_their_process(tmp_path: Path, caplog) -> None:
-    from access_control.identity import ContextVerifier, generate_signing_key
-    from docker.launch_headless import (
-        BROKER_TOKEN_ENV,
-        with_verify_keys,
-    )
+def test_removed_signing_keys_never_reach_any_scoped_process(tmp_path: Path) -> None:
+    from docker.launch_headless import BROKER_TOKEN_ENV
     from env_secrets import materialize_secret_file_envs
 
-    gateway_value, _ = generate_signing_key("gateway")
-    scheduler_value, _ = generate_signing_key("scheduler")
-    (tmp_path / "gateway_key").write_text(gateway_value + "\n", encoding="utf-8")
-    (tmp_path / "scheduler_key").write_text(scheduler_value, encoding="utf-8")
     (tmp_path / "broker_root").write_text("root-secret", encoding="utf-8")
     env = {
-        "ACCESS_GATEWAY_SIGNING_KEY_FILE": str(tmp_path / "gateway_key"),
-        "ACCESS_SCHEDULER_SIGNING_KEY_FILE": str(tmp_path / "scheduler_key"),
+        "ACCESS_GATEWAY_SIGNING_KEY": "obsolete-gateway-key",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE": "/run/secrets/gateway_key",
+        "ACCESS_SCHEDULER_SIGNING_KEY": "obsolete-scheduler-key",
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE": "/run/secrets/scheduler_key",
         "ACCESS_CONTEXT_VERIFY_KEYS": "[]",
         f"{BROKER_TOKEN_ENV}_FILE": str(tmp_path / "broker_root"),
     }
-    materialize_secret_file_envs(env)
-    assert env["ACCESS_GATEWAY_SIGNING_KEY"] == gateway_value
+    materialize_secret_file_envs({f"{BROKER_TOKEN_ENV}_FILE": str(tmp_path / "broker_root")})
 
-    with caplog.at_level("WARNING"):
-        env = with_verify_keys(env)
-    assert "task_context_verify_keys_mismatch" in caplog.text
-    assert set(ContextVerifier.from_value(env["ACCESS_CONTEXT_VERIFY_KEYS"]).keys) == {
-        gateway_value.split(":")[0],
-        scheduler_value.split(":")[0],
-    }
-
-    manager = scoped_environment("manager", env)
-    assert "ACCESS_GATEWAY_SIGNING_KEY" not in manager and "ACCESS_GATEWAY_SIGNING_KEY_FILE" not in manager
-    assert manager["ACCESS_SCHEDULER_SIGNING_KEY"] == scheduler_value
-    gateway = scoped_environment("gateway", env)
-    assert gateway["ACCESS_GATEWAY_SIGNING_KEY"] == gateway_value
-    assert "ACCESS_SCHEDULER_SIGNING_KEY_FILE" not in gateway
+    for process in ("manager", "gateway", "agent", "secure_broker", "team_services", "installation_authority"):
+        scoped = scoped_environment(
+            process,
+            env,
+            broker_root="root-secret" if process == "agent" else None,
+            caller_label="agent/Coder" if process == "agent" else None,
+        )
+        assert not {
+            key
+            for key in scoped
+            if key.startswith(("ACCESS_GATEWAY_SIGNING_KEY", "ACCESS_SCHEDULER_SIGNING_KEY", "ACCESS_CONTEXT_VERIFY_KEYS"))
+        }, process
     worker = scoped_environment("agent", env, broker_root="root-secret", caller_label="agent/Coder")
-    assert not {key for key in worker if key.startswith(("ACCESS_GATEWAY", "ACCESS_SCHEDULER"))}
     assert f"{BROKER_TOKEN_ENV}_FILE" not in worker and worker[BROKER_TOKEN_ENV] != "root-secret"
-    assert worker["ACCESS_CONTEXT_VERIFY_KEYS"] == env["ACCESS_CONTEXT_VERIFY_KEYS"]
 
 
 def _secret_env() -> dict[str, str]:
@@ -401,7 +416,6 @@ def _secret_env() -> dict[str, str]:
 
     return {
         "PATH": "/usr/bin",
-        "NATS_PASSWORD": "nats",
         "OPENAI_API_KEY": "model",
         "EMBEDDING_API_KEY": "embedding",
         "XAI_API_KEY": "voice",
@@ -414,9 +428,6 @@ def _secret_env() -> dict[str, str]:
         "ACTIVITY_COLLECTOR_INGEST_TOKEN": "activity-ingest",
         "BW_SESSION_FILE": "/run/secrets/gh",
         "VAULT_TOKEN": "vault",
-        "ACCESS_GATEWAY_SIGNING_KEY": "gateway-key",
-        "ACCESS_SCHEDULER_SIGNING_KEY": "scheduler-key",
-        "ACCESS_SCHEDULER_SIGNING_KEY_FILE": "/run/secrets/scheduler",
         "OPENSHELL_SSH_HANDSHAKE_SECRET": "handshake",
         "SECURE_TOOL_BROKER_TOKEN": "root",
     }
@@ -439,15 +450,11 @@ def test_manager_and_agents_hold_no_gateway_channel_or_broker_tool_secret(tmp_pa
             "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
             "BW_SESSION_FILE",
             "VAULT_TOKEN",
-            "ACCESS_GATEWAY_SIGNING_KEY",
             "OPENSHELL_SSH_HANDSHAKE_SECRET",
         } & set(process_env)
         assert process_env["OPENAI_API_KEY"] == "model"
         assert process_env["ACTIVITY_COLLECTOR_INGEST_TOKEN"] == "activity-ingest"
         assert process_env["SECURE_TOOL_BROKER_TOKEN"] != "root"
-    assert manager["ACCESS_SCHEDULER_SIGNING_KEY"] == "scheduler-key"
-    assert "ACCESS_SCHEDULER_SIGNING_KEY" not in agents["Coder"]
-    assert "ACCESS_SCHEDULER_SIGNING_KEY_FILE" not in agents["Coder"]
 
 
 def test_gateway_and_services_get_only_their_own_secrets(tmp_path: Path) -> None:
@@ -462,15 +469,15 @@ def test_gateway_and_services_get_only_their_own_secrets(tmp_path: Path) -> None
 
     gateway = environments.gateway
     assert gateway["WEB_CHAT_AUTH_TOKEN"] == "web-chat" and gateway["TELEGRAM_BOT_TOKEN"] == "telegram"
-    assert gateway["ACCESS_GATEWAY_SIGNING_KEY"] == "gateway-key" and gateway["XAI_API_KEY"] == "voice"
-    assert not {"BW_SESSION_FILE", "VAULT_TOKEN", "OPENAI_API_KEY", "EMBEDDING_API_KEY", "ACCESS_SCHEDULER_SIGNING_KEY"} & set(gateway)
+    assert gateway["XAI_API_KEY"] == "voice"
+    assert not {"BW_SESSION_FILE", "VAULT_TOKEN", "OPENAI_API_KEY", "EMBEDDING_API_KEY"} & set(gateway)
     adapter_host = environments.adapter_host
     assert adapter_host["TELEGRAM_BOT_TOKEN"] == "telegram" and adapter_host["ADAPTER_HOST_AUTH_TOKEN"] == "adapter"
-    assert not {"WEB_CHAT_AUTH_TOKEN", "ACCESS_GATEWAY_SIGNING_KEY", "OPENAI_API_KEY"} & set(adapter_host)
+    assert not {"WEB_CHAT_AUTH_TOKEN", "OPENAI_API_KEY"} & set(adapter_host)
     broker = environments.secure_broker
     assert broker["VAULT_TOKEN"] == "vault" and broker["SECURE_TOOL_BROKER_TOKEN"] == "root"
-    assert not {"WEB_CHAT_AUTH_TOKEN", "TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY", "ACCESS_GATEWAY_SIGNING_KEY"} & set(broker)
-    assert set(environments.execution_controller) - {"UA_RUNTIME_MANIFEST"} == {"PATH", "NATS_PASSWORD"}
+    assert not {"WEB_CHAT_AUTH_TOKEN", "TELEGRAM_BOT_TOKEN", "OPENAI_API_KEY"} & set(broker)
+    assert set(environments.execution_controller) - {"UA_RUNTIME_MANIFEST"} == {"PATH"}
     collector = environments.activity_collector
     assert collector["ACTIVITY_COLLECTOR_ADMIN_TOKEN"] == "activity-admin"
     assert "WEB_CHAT_AUTH_TOKEN" not in collector
@@ -552,6 +559,231 @@ def test_a_runtime_restart_reuses_the_scoped_environments(monkeypatch) -> None:
         assert env == envs[name], name
 
 
+class _SupervisedProcess:
+    """A child that runs until it is stopped; a second team lead exits at once, ending the run."""
+
+    def __init__(self, name: str, events: list[str]):
+        self.name, self.events, self.code = name, events, None
+        self.pid = len(events)
+        if name == "manager" and events.count("start:manager") > 1:
+            self.code = 0
+
+    def poll(self):
+        return self.code
+
+    def terminate(self) -> None:
+        self.events.append(f"stop:{self.name}")
+        self.code = 0
+
+    def kill(self) -> None:
+        self.code = -9
+
+    def wait(self, timeout=None):
+        return self.code
+
+
+class _RecordedExports:
+    """Stands in for TeamExportRunner (/upgrade's export requests): records each poll and the stop."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    def poll(self) -> None:
+        self.events.append("poll:exports")
+
+    def stop(self) -> None:
+        self.events.append("stop:exports")
+
+
+def _supervised_with_message_services(tmp_path: Path, monkeypatch, *, restart_team_services, with_exports=False):
+    """run_supervised with real MessageServices and one restart of everything; returns the events and the run.
+
+    ``with_exports`` also passes main's /upgrade export runner (a recorder), as ``main()`` does.
+    """
+
+    from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts
+    from runtime_settings.instance_layout import InstanceLayout
+
+    events: list[str] = []
+    handlers: dict = {}
+    requests = iter([{"scope": "all", "reason": "Config editor requested restart", "request_path": "r"}])
+    limits = iter([2, 5])
+
+    def hosts() -> dict[str, ExpectedHost]:
+        # As the saved configuration lists them; the operator raised a host's session limit meanwhile.
+        limit = next(limits)
+        events.append(f"hosts:{limit}")
+        return {"lead-host": ExpectedHost("lead-host", "lead-host.0123", "AAAA", frozenset({"lead_host"}),
+                                          frozenset({"team_test"}), frozenset({"researcher"}), limit)}
+
+    def start_authority(layout, command, env, *, cwd, timeout_seconds, stop_requested):
+        listed = read_expected_hosts(layout.trust_expected_hosts_path)["lead-host"].session_limit
+        events.append(f"start:authority:{env.get('REFRESHED', 'launch')}:limit={listed}")
+        return _SupervisedProcess("authority", events)
+
+    def start_team_services(layout, command, env, *, cwd, timeout_seconds, stop_requested):
+        events.append(f"start:team-services:{env.get('REFRESHED', 'launch')}")
+        if events.count("start:authority:installation authority:limit=5"):
+            return restart_team_services(events, handlers)
+        return _SupervisedProcess("team-services", events)
+
+    def fake_popen(command, **_kwargs):
+        events.append(f"start:{command[0]}")
+        return _SupervisedProcess(command[0], events)
+
+    monkeypatch.setattr(message_hosts, "start_installation_authority", start_authority)
+    monkeypatch.setattr(message_hosts, "start_team_services", start_team_services)
+    monkeypatch.setattr("docker.launch_headless.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("docker.launch_headless.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("docker.launch_headless.signal.signal", handlers.__setitem__)
+    monkeypatch.setattr("docker.launch_headless.pop_runtime_restart_request", lambda _path: next(requests, None))
+    services = message_hosts.MessageServices(InstanceLayout.at(tmp_path), hosts, TransportSettings, ["authority"], {},
+                                             ["team-services"], {}, cwd=tmp_path)
+    assert services.start() is True  # what the launcher does before it supervises
+
+    code = run_supervised(
+        manager_command=["manager"],
+        startup_agent_commands=(("Coder", ["agent"]),),
+        gateway_command=["gateway"],
+        activity_collector_command=["activity"],
+        external_processes=(("nats", _SupervisedProcess("nats", events)),),
+        manager_env={},
+        gateway_env={},
+        activity_collector_env={},
+        startup_agent_envs={"Coder": {}},
+        # Recomputes each restarted process's copies of saved settings (docker.settings_environment).
+        settings_environment=SimpleNamespace(refresh=lambda env, process: {**env, "REFRESHED": process}),
+        message_services=services,
+        team_exports=_RecordedExports(events) if with_exports else None,
+    )
+    return events, code
+
+
+def test_a_restart_of_everything_restarts_the_authority_and_the_team_services_first(tmp_path: Path, monkeypatch) -> None:
+    """Plan 13B.2: they read the approved hosts and their settings at start, so the configuration editor's
+    restart restarts them too, before the hosts that need them, with the expected hosts written again first."""
+
+    events, code = _supervised_with_message_services(
+        tmp_path, monkeypatch, restart_team_services=lambda events, _handlers: _SupervisedProcess("team-services", events)
+    )
+
+    assert code == 0
+    restart = events.index("stop:gateway")
+    assert events[:restart] == [
+        "hosts:2", "start:authority:launch:limit=2", "start:team-services:launch",
+        "start:manager", "start:agent", "start:activity", "start:gateway",
+    ]
+    assert events[restart:restart + 13] == [
+        # The others first, then the team services and the authority, the reverse of their start.
+        "stop:gateway", "stop:activity", "stop:agent", "stop:manager", "stop:team-services", "stop:authority",
+        # The raised limit is approved before the authority starts again; each restarted process reads its saved
+        # settings again; the team lead and the others start only once both are ready.
+        "hosts:5", "start:authority:installation authority:limit=5", "start:team-services:team services",
+        "start:manager", "start:agent", "start:activity", "start:gateway",
+    ]
+    # The second team lead ends the run: everything stops, the authority and the team services after the others.
+    assert events[restart + 13:] == [
+        "stop:gateway", "stop:activity", "stop:agent", "stop:team-services", "stop:authority", "stop:nats",
+    ]
+
+
+def test_a_restart_whose_team_services_cannot_start_again_stops_the_runtime(tmp_path: Path, monkeypatch, caplog) -> None:
+    def fail(_events, _handlers):
+        raise RuntimeError("The team services did not get ready within 98 seconds: they join and take the team's lock")
+
+    events, code = _supervised_with_message_services(tmp_path, monkeypatch, restart_team_services=fail)
+
+    assert code == 1
+    assert "event=runtime_restart_failed" in caplog.text and "did not get ready within 98 seconds" in caplog.text
+    assert events.count("start:manager") == 1, "nothing else starts without the team services"
+    assert events[-2:] == ["stop:authority", "stop:nats"]
+
+
+def test_a_stop_while_the_restarted_team_services_start_ends_the_run_cleanly(tmp_path: Path, monkeypatch) -> None:
+    def stopped_meanwhile(events, handlers):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return _SupervisedProcess("team-services", events)
+
+    events, code = _supervised_with_message_services(tmp_path, monkeypatch, restart_team_services=stopped_meanwhile)
+
+    assert code == 0
+    assert events.count("start:manager") == 1
+    assert events[-3:] == ["stop:team-services", "stop:authority", "stop:nats"]
+
+
+def test_the_upgrade_export_runner_is_polled_with_the_message_services_and_stopped_before_everything(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Main's /upgrade export runner beside release's message services (the merged supervise loop).
+
+    It is polled while the team runs, after a restart of everything has finished, and is stopped first,
+    before the processes an export talks to and before the team services and the authority.
+    """
+
+    events, code = _supervised_with_message_services(
+        tmp_path, monkeypatch, with_exports=True,
+        restart_team_services=lambda events, _handlers: _SupervisedProcess("team-services", events),
+    )
+
+    assert code == 0
+    assert events.count("poll:exports") == 1
+    assert events.index("poll:exports") > events.index("start:team-services:team services"), "after the restart"
+    final_stop = events.index("stop:exports")
+    assert events[final_stop:] == [
+        "stop:exports", "stop:gateway", "stop:activity", "stop:agent", "stop:team-services", "stop:authority",
+        "stop:nats",
+    ]
+
+
+def test_a_stop_during_a_restart_takes_no_export_request_and_still_stops_the_runner(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def stopped_meanwhile(events, handlers):
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return _SupervisedProcess("team-services", events)
+
+    events, code = _supervised_with_message_services(
+        tmp_path, monkeypatch, with_exports=True, restart_team_services=stopped_meanwhile
+    )
+
+    assert code == 0
+    assert "poll:exports" not in events, "the loop ends before it takes a new export request"
+    assert events[-4:] == ["stop:exports", "stop:team-services", "stop:authority", "stop:nats"]
+
+
+def test_first_start_steps_import_credentials_then_move_adapter_host_files_once(tmp_path: Path) -> None:
+    """The credential import (broker's environment) runs before the file move (gateway's), each only when needed."""
+
+    from docker.launch_headless import build_first_start_tasks
+
+    config = _make_config(tmp_path)
+    config_path = tmp_path / "instance" / "instance_config.yaml"
+    broker_env, gateway_env = {"SECURE_TOOL_BROKER_TOKEN": "root"}, {"ROLE": "gateway"}
+
+    def steps() -> list[tuple[str, list[str], object]]:
+        return [
+            (name, command[-4:], env)
+            for name, command, env in build_first_start_tasks(
+                config, config_path, broker_env=broker_env, gateway_env=gateway_env
+            )
+        ]
+
+    move = ("upgrade step for adapter-host files", ["upgrade", "adapter-host-files", "--config", str(config_path)], gateway_env)
+    assert steps() == [move]
+    handover = config.layout.team_import_credentials_path
+    handover.parent.mkdir(parents=True)
+    handover.write_text("{}")
+    assert steps() == [
+        ("first-start credential import", ["team", "finish-import", "--config", str(config_path)], broker_env),
+        move,
+    ]
+    marker = config.layout.adapter_host_files_upgrade_path
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}")
+    handover.unlink()
+    assert steps() == []
+
+
 # --- the manager database is set up before any service opens it -------------
 
 
@@ -567,7 +799,7 @@ def _launch_until_after_preparation(tmp_path: Path, monkeypatch, prepare) -> tup
     config_path = _make_config(tmp_path).save(tmp_path / "instance" / "instance_config.yaml")
     steps: list[str] = []
     monkeypatch.setattr(lh, "acquire_process_run", lambda _path: steps.append("run lock") or SimpleNamespace())
-    monkeypatch.setattr(lh, "prepare_manager_database", lambda config: steps.append("prepare") or prepare(config))
+    monkeypatch.setattr(lh, "prepare_instance_databases", lambda config: steps.append("prepare") or prepare(config))
 
     def next_step(*_args, **_kwargs):
         steps.append("manifests")
@@ -582,147 +814,16 @@ def _launch_until_after_preparation(tmp_path: Path, monkeypatch, prepare) -> tup
         return None, steps
 
 
-def _source_stripped_app(tmp_path: Path, *, with_consumer_check: bool = True) -> Path:
-    """An app folder as images leave it: compiled programs, no Python sources."""
-
-    root = tmp_path / "app"
-    (root / "scripts").mkdir(parents=True)
-    if with_consumer_check:
-        (root / "scripts" / "reconcile_nats_consumers.pyc").write_bytes(b"compiled")
-    return root
-
-
-def _record_consumer_check_runs(monkeypatch, outcome) -> list[tuple[list[str], dict]]:
-    import docker.launch_headless as lh
-
-    runs: list[tuple[list[str], dict]] = []
-
-    def fake_run(command, **kwargs):
-        runs.append((list(command), kwargs))
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return subprocess.CompletedProcess(command, outcome)
-
-    monkeypatch.setattr(lh.subprocess, "run", fake_run)
-    return runs
-
-
-def _run_lock(tmp_path: Path, *, proven: bool = True):
-    from runtime_hosting.process_run import ProcessRunLock
-
-    return ProcessRunLock(run_id="run_test", fd=None, proven=proven, path=tmp_path / "process_run.lock")
-
-
-# --- the message streams exist before any service checks them ----------------
-
-# Stand-ins for the started services. The gateway creates the team's streams
-# only after the manager's single check, the order slow storage produced; the
-# manager runs the same check every participant runs when it connects.
-_STREAM_CHECK_CHILD = '''
-import asyncio
-import sys
-import time
-from pathlib import Path
-
-repo_root, role, config_path, folder = sys.argv[1:]
-sys.path.insert(0, repo_root)
-folder = Path(folder)
-
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.nats_topology import NatsTopologyMismatch
-from custom_transport.subjects import NatsSubjectMapper
-
-
-def wait_for(name, seconds):
-    deadline = time.monotonic() + seconds
-    while not (folder / name).exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-
-
-async def ignore(_envelope):
-    return None
-
-
-async def gateway(config):
-    wait_for("manager.checked", 10)
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(config)
-    await runtime.connect(on_response=ignore, on_operational=ignore, on_presence=ignore)
-    (folder / "gateway.connected").touch()
-    await asyncio.sleep(60)
-
-
-async def manager(config):
-    transport = config.transport
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(
-            servers=list(transport.nats_servers or [transport.nats_url]),
-            subject_prefix=transport.subject_prefix,
-            storage=transport.storage,
-            replicas=transport.replicas,
-            duplicate_window_seconds=transport.duplicate_window_seconds,
-            work_max_age_seconds=transport.work_max_age_seconds,
-            presence_max_age_seconds=transport.presence_max_age_seconds,
-            user=transport.nats_user,
-            password=transport.nats_password,
-        ),
-        mapper=NatsSubjectMapper(team_id=config.manager.team_id, subject_prefix=transport.subject_prefix),
-    )
-    try:
-        await adapter.connect()
-    except NatsTopologyMismatch as exc:
-        (folder / "manager.checked").write_text(str(exc))
-        sys.exit(1)
-    (folder / "manager.checked").write_text("ok")
-    await adapter.close()
-    wait_for("gateway.connected", 20)
-
-
-config = GatewayInstanceConfig.load_for_process(config_path)
-if role == "gateway":
-    asyncio.run(gateway(config))
-elif role == "manager":
-    asyncio.run(manager(config))
-else:
-    time.sleep(60)
-'''
-
-
-def _delete_streams(nats_url: str, settings, mapper) -> None:
-    import asyncio
-
-    import nats
-    from nats.js.errors import NotFoundError
-
-    async def delete() -> None:
-        connection = await nats.connect(servers=[nats_url], user=settings.nats_user, password=settings.nats_password)
-        try:
-            jetstream = connection.jetstream()
-            for name in (mapper.work_stream_name(), mapper.presence_stream_name(), mapper.dead_letter_stream_name()):
-                try:
-                    await jetstream.delete_stream(name)
-                except NotFoundError:
-                    pass
-        finally:
-            await connection.close()
-
-    asyncio.run(delete())
-
-
 def _prepare_launch(tmp_path: Path, monkeypatch, *, team_id: str, env: Mapping[str, str]) -> Path:
     """Let the launcher's main run to its services; the steps that start other tools are left out."""
 
     import docker.launch_headless as lh
-    from access_control.identity import ISSUER_GATEWAY, ISSUER_SCHEDULER, generate_signing_key
 
     config = GatewayInstanceConfig.create(
         instance_name="streamtest", instance_root=str(tmp_path / "instance"), team_id=team_id, timezone="UTC"
     )
     config_path = config.save(tmp_path / "instance" / "instance_config.yaml")
     for name, value in {
-        "ACCESS_GATEWAY_SIGNING_KEY": generate_signing_key(ISSUER_GATEWAY)[0],
-        "ACCESS_SCHEDULER_SIGNING_KEY": generate_signing_key(ISSUER_SCHEDULER)[0],
         "SECURE_TOOL_BROKER_TOKEN": "root",
         **env,
     }.items():
@@ -731,31 +832,263 @@ def _prepare_launch(tmp_path: Path, monkeypatch, *, team_id: str, env: Mapping[s
     for name, replacement in {
         "validate_runtime_layout": lambda _config: None,
         "use_process_timezone": lambda _env: None,
-        "run_nats_consumer_preflight": lambda **_kwargs: None,
         "ensure_managed_sealbox_service": lambda _config, env: None,
         "ensure_openshell_gateway": lambda _config, env: None,
         "ensure_openshell_sandbox": lambda _config, env: None,
         "validate_memory_graph_embedding_preflight": lambda *_args, **_kwargs: None,
     }.items():
         monkeypatch.setattr(lh, name, replacement)
+    for name in ("start_installation_authority", "start_team_services"):
+        monkeypatch.setattr(message_hosts, name, lambda *_args, **_kwargs: _StandInProcess())
     monkeypatch.setattr(lh.signal, "signal", lambda *_args: None)
     return config_path
 
 
-def _stream_setup_case(tmp_path: Path, *, team_id: str, storage: str = "file") -> tuple[Path, dict[str, str]]:
-    from live_nats_client import resolve_live_transport_settings
+class _StandInProcess:
+    """A started process that keeps running, for launches whose services the tests replace."""
 
-    settings = resolve_live_transport_settings()
-    config = GatewayInstanceConfig.create(
-        instance_name="streamtest", instance_root=str(tmp_path / "instance"), team_id=team_id, timezone="UTC"
+    returncode = None
+    pid = 0
+
+    def poll(self) -> None:
+        return None
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+    def send_signal(self, _signum: int) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def test_the_authority_and_the_team_services_start_after_the_streams_each_ready_before_the_services(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """docker.message_hosts: the trust folder, the authority, then the team services, before any other host starts."""
+
+    import docker.launch_headless as lh
+    from env_secrets import PROCESS_INSTALLATION_AUTHORITY
+    from installation_authority.expected_hosts import read_expected_hosts
+
+    config_path = _prepare_launch(
+        tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_URL": "nats://127.0.0.1:4222"}
     )
-    config.transport.storage = storage
-    env = {
-        "NATS_URL": settings.nats_servers[0],
-        "NATS_USER": settings.nats_user or "",
-        "NATS_PASSWORD": settings.nats_password or "",
-    }
-    return config.save(tmp_path / "instance" / "instance_config.yaml"), env
+    steps: list[tuple[str, object]] = []
+    authority = _StandInProcess()
+
+    def start(layout, command, env, *, cwd, timeout_seconds, stop_requested):
+        steps.append(("authority", (layout, command, env)))
+        return authority
+
+    team_services = _StandInProcess()
+
+    def start_team_services(layout, command, env, *, cwd, timeout_seconds, stop_requested):
+        # The real one returns only once they serve (docker.message_hosts.start_team_services).
+        steps.append(("team services", (command, env)))
+        return team_services
+
+    monkeypatch.setattr(message_hosts, "start_installation_authority", start)
+    monkeypatch.setattr(message_hosts, "start_team_services", start_team_services)
+    monkeypatch.setattr(lh, "run_supervised", lambda **kwargs: steps.append(("services", kwargs)) or 0)
+
+    assert lh.main() == 0
+    assert [name for name, _ in steps] == ["authority", "team services", "services"]
+    layout, command, env = steps[0][1]
+    assert layout.trust_bootstrap_path.exists() and command[-3:] == ["run-installation-authority", "--config",
+                                                                    str(config_path)]
+    assert env["NATS_URL"] == "nats://127.0.0.1:4222" and "SECURE_TOOL_BROKER_TOKEN" not in env
+    command, env = steps[1][1]
+    assert command[-3:] == ["run-team-services", "--config", str(config_path)] and env["NATS_URL"] == "nats://127.0.0.1:4222"
+    assert "SECURE_TOOL_BROKER_TOKEN" not in env
+    # The team services and the gateway are hosts the authority approves without asking anyone.
+    expected = read_expected_hosts(layout.trust_expected_hosts_path)
+    assert expected["team-services"].roles == {"team_services", "scheduler"}
+    assert expected["gateway"].roles == {"gateway"} and expected["gateway"].teams == {"team_test"}
+    # The agent processes: the team lead's may run any type in the catalog, a startup agent's its one type.
+    assert expected["lead"].roles == {"lead_host", "worker_host"} and expected["lead"].agent_types_from_catalog
+    startup_hosts = [host for runtime, host in expected.items() if runtime.startswith("agent-")]
+    assert startup_hosts and all(host.roles == {"worker_host"} and host.session_limit == 1
+                                 and len(host.agent_types) == 1 for host in startup_hosts)
+    services = steps[2][1]["message_services"]
+    assert services.processes() == (("installation authority", authority), ("team services", team_services))
+    assert PROCESS_INSTALLATION_AUTHORITY == "installation_authority"
+    # The hosts to approve are read from the saved configuration each time, so a restart takes a saved change.
+    saved = GatewayInstanceConfig.load_saved(config_path)
+    saved.manager.team_id = "team_renamed"
+    saved.save(config_path)
+    assert services.hosts()["team-services"].teams == {"team_renamed"}
+
+
+@pytest.mark.parametrize("failing", ["authority", "team services"])
+def test_a_launch_stops_when_the_authority_or_the_team_services_cannot_start(
+    tmp_path: Path, monkeypatch, caplog, failing: str
+) -> None:
+    import docker.launch_headless as lh
+
+    _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false"})
+    stopped: list[str] = []
+    authority = _StandInProcess()
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError(f"The {failing} exited with code 1 before getting ready.")
+
+    monkeypatch.setattr(message_hosts, "start_installation_authority",
+                        fail if failing == "authority" else lambda *_args, **_kwargs: authority)
+    monkeypatch.setattr(message_hosts, "start_team_services", fail)
+    monkeypatch.setattr(lh, "terminate_process", lambda process, name: stopped.append(name))
+    monkeypatch.setattr(lh, "run_supervised", lambda **_kwargs: pytest.fail("no service may start"))
+    assert lh.main() == 2
+    assert "event=message_services_start_failed" in caplog.text
+    assert f"The {failing} exited with code 1" in caplog.text
+    # A running authority is stopped with the launch.
+    assert stopped == ([] if failing == "authority" else ["installation authority"])
+
+
+def test_a_renamed_secret_never_reaches_the_installation_authority_or_the_team_services(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Both get the NATS login only, also when a secret's variable has a configured name."""
+
+    import docker.launch_headless as lh
+    from docker import message_hosts
+
+    config_path = _prepare_launch(
+        tmp_path, monkeypatch, team_id="team_test",
+        env={"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_URL": "nats://127.0.0.1:4222", "TEAM_WEB_CHAT_TOKEN": "web"},
+    )
+    config = GatewayInstanceConfig.load(config_path)
+    config.interactive_apps.internal_website.web_chat_token_env_var = "TEAM_WEB_CHAT_TOKEN"
+    config.save(config_path)
+    environments: list[Mapping[str, str]] = []
+    for name in ("start_installation_authority", "start_team_services"):
+        monkeypatch.setattr(message_hosts, name, lambda _layout, _command, env, **_kwargs:
+                            environments.append(env) or _StandInProcess())
+    monkeypatch.setattr(lh, "run_supervised", lambda **_kwargs: 0)
+
+    assert lh.main() == 0
+    assert len(environments) == 2
+    for environment in environments:
+        assert environment["NATS_URL"] == "nats://127.0.0.1:4222" and "TEAM_WEB_CHAT_TOKEN" not in environment
+
+
+@pytest.mark.parametrize("interrupted_at", ["authority", "team services"])
+def test_an_interrupted_message_services_start_stops_the_services_already_started(
+    tmp_path: Path, monkeypatch, interrupted_at: str
+) -> None:
+    """Ctrl+C while waiting for the authority or the team services stops what started, then ends the launch."""
+
+    import docker.launch_headless as lh
+    from docker import message_hosts
+
+    _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false"})
+    stopped: list[object] = []
+
+    def interrupted(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    authority = _StandInProcess()
+    monkeypatch.setattr(message_hosts, "start_installation_authority",
+                        interrupted if interrupted_at == "authority" else lambda *_args, **_kwargs: authority)
+    monkeypatch.setattr(message_hosts, "start_team_services", interrupted)
+    monkeypatch.setattr(lh, "terminate_process", lambda process, name: stopped.append(name))
+    monkeypatch.setattr(lh, "stop_external_processes", lambda processes, cleanup: stopped.append("external"))
+    monkeypatch.setattr(lh, "run_supervised", lambda **_kwargs: pytest.fail("no service may start"))
+    with pytest.raises(KeyboardInterrupt):
+        lh.main()
+    assert stopped == (["external"] if interrupted_at == "authority" else ["installation authority", "external"])
+
+
+def test_a_stop_signal_while_the_message_services_start_stops_them_and_ends_the_launch_cleanly(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """``docker stop`` or Ctrl+C while the launcher waits for the team services (minutes after an unclean stop)
+    stops what started, so the team services release their lock, and ends the launch without an error."""
+
+    import docker.launch_headless as lh
+    from docker import message_hosts
+
+    install_handler = signal.signal
+    _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={"TEAM_LOCAL_NATS_ENABLED": "false"})
+    monkeypatch.setattr(lh.signal, "signal", install_handler)  # the launch's handlers are the subject here
+    stopped: list[str] = []
+    authority, team_services = _StandInProcess(), _StandInProcess()
+    monkeypatch.setattr(message_hosts, "start_installation_authority", lambda *_args, **_kwargs: authority)
+
+    def waiting_for_the_team_services(*_args, stop_requested, **_kwargs):
+        os.kill(os.getpid(), signal.SIGINT)  # Ctrl+C, as the launcher waits
+        assert stop_requested(), "the stop reached the wait"
+        return team_services
+
+    monkeypatch.setattr(message_hosts, "start_team_services", waiting_for_the_team_services)
+    monkeypatch.setattr(lh, "terminate_process", lambda process, name: stopped.append(name))
+    monkeypatch.setattr(lh, "stop_external_processes", lambda processes, cleanup: stopped.append("external"))
+    monkeypatch.setattr(lh, "run_supervised", lambda **_kwargs: pytest.fail("no service may start"))
+    previous = signal.getsignal(signal.SIGINT)
+    with caplog.at_level(logging.INFO):
+        assert lh.main() == 0
+    assert stopped == ["team services", "installation authority", "external"]
+    assert "event=message_services_start_stopped" in caplog.text
+    assert signal.getsignal(signal.SIGINT) is previous, "the launcher's own handlers come back"
+
+
+@pytest.mark.parametrize("started_by", ["bundle", "this_launcher"])
+def test_the_gateway_gets_the_bundled_store_folder_and_keeps_it_across_an_in_app_restart(
+    tmp_path: Path, monkeypatch, started_by: str
+) -> None:
+    """Under the bundle the folder is inherited; otherwise this launcher's own NATS start sets it."""
+
+    import docker.launch_headless as lh
+    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir, local_nats_url
+
+    store = tmp_path / "nats" / "data"
+    if started_by == "bundle":
+        env = {
+            "TEAM_LOCAL_NATS_ENABLED": "false",
+            "NATS_URL": local_nats_url(),
+            "NATS_SERVERS": local_nats_url(),
+            BUNDLED_NATS_STORE_DIR_ENV: str(store),
+        }
+    else:
+        env = {"TEAM_LOCAL_NATS_ENABLED": "true"}
+
+        def start_local_nats(*, env, **_kwargs):
+            env[BUNDLED_NATS_STORE_DIR_ENV] = str(store)  # what the real start sets once its server is ready
+            return SimpleNamespace(pid=4222, poll=lambda: None)
+
+        monkeypatch.setattr(lh, "start_local_nats", start_local_nats)
+    _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env=env)
+    services: dict[str, object] = {}
+    monkeypatch.setattr(lh, "run_supervised", lambda **kwargs: services.update(kwargs) or 0)
+
+    assert lh.main() == 0
+    gateway_env = services["gateway_env"]
+    assert bundled_nats_store_dir(gateway_env) == store
+    # An in-app restart recomputes the saved settings' copies and leaves this hand-off alone.
+    restarted = services["settings_environment"].refresh(gateway_env, process="gateway")
+    assert bundled_nats_store_dir(restarted) == store
+
+
+def test_each_agent_process_is_told_its_host(tmp_path: Path, monkeypatch) -> None:
+    """The launcher passes each agent process the host id it listed for the authority."""
+
+    import docker.launch_headless as lh
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    config_path = _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={})
+    config = GatewayInstanceConfig.load_for_process(config_path)
+    manager = lh.build_manager_command(config)
+    assert manager[manager.index("--host-runtime") + 1] == "lead"
+    commands = lh.build_startup_agent_commands(config)
+    hosts = lh.agent_process_hosts(config, commands)
+    for label, command in commands:
+        runtime = command[command.index("--host-runtime") + 1]
+        assert runtime in hosts
+        assert hosts[runtime].agent_types == {lh.startup_agent_type(label)}
 
 
 # -- /upgrade: the supervisor runs export requests ----------------------------------------
@@ -764,7 +1097,7 @@ def _stream_setup_case(tmp_path: Path, *, team_id: str, storage: str = "file") -
 def _export_request(requests_dir: Path, export_id: str, minute: int) -> None:
     from datetime import datetime, timezone
 
-    from transfer_codec.export_requests import TeamExportRequestV1, write_export_request
+    from team_transfer.export_requests import TeamExportRequestV1, write_export_request
 
     write_export_request(
         requests_dir,

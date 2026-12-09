@@ -8,13 +8,11 @@ from custom_agents.task_runtime_state import (
     TurnStartNotes,
     add_runtime_resume_directive,
     release_turn_start_notes,
-    snapshot_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     build_task_history_entry,
     mark_terminal_tracking_effect,
-    rollback_task_state_change,
 )
 from custom_agents.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
@@ -25,6 +23,7 @@ from custom_agents.task_manager_ports import (
     ObjectiveCoordinatorOperations,
     ObjectiveWorkSessionCoordinatorOperations,
     SolutionVariationCoordinatorOperations,
+    run_task_custody_confirmed_callbacks,
 )
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
 from storage.objective_work_repository import ObjectiveWorkRepository
@@ -33,11 +32,11 @@ import logging
 from collections import deque
 from functools import partial
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
-from storage.task_custody_repository import TaskCustodyConflict, TaskCustodyTakeover
+from storage.task_custody_repository import TaskCustodyFinished
 
 from storage.backends import STORAGE_BACKEND_SQLITE
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -46,6 +45,10 @@ from custom_agents.prompt_context_sanitization import (
     extract_display_request_text,
     render_replied_message_lines,
     sanitize_history_summary_for_prompt,
+)
+from custom_agents.verified_sender import (
+    render_fenced_message_content,
+    sanitize_single_line_metadata,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore, TaskRuntimeSnapshotRow
 from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
@@ -174,6 +177,7 @@ class TaskManager(
         logger: logging.Logger = None,
         storage_settings: Optional[StorageSettings] = None,
         objective_execution_paths: Optional[List[str]] = None,
+        authority_verifier: Any = None,
     ):
         from custom_agents.task_operation_runtime import TaskOperationRuntime
 
@@ -194,7 +198,13 @@ class TaskManager(
         ] = []
         # Called for a task another agent took over, before it is dropped
         # (``add_task_release_callback``).
-        self._task_release_callbacks: list[Callable[[str], None]] = []
+        self._task_release_callbacks: list[Callable[[str, Optional[str]], None]] = []
+        # Called once when protocol 1 custody first confirms for a task
+        # (``add_task_custody_confirmed_callback``).
+        self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
+        # Called once after a task is archived to completed_tasks and before it
+        # is removed from memory (``add_task_archive_callback``).
+        self._task_archive_callbacks: list[Callable[[str, str], None]] = []
         self._db_path = (
             storage_settings.sqlite_path
             if storage_settings and storage_settings.sqlite_path
@@ -211,6 +221,7 @@ class TaskManager(
             db_path=self._db_path,
             logger=self._logger,
             storage_settings=self._storage_settings,
+            authority_verifier=authority_verifier,
         )
         self.task_archive_repository = create_task_archive_repository(
             self._storage_settings,
@@ -853,6 +864,7 @@ class TaskManager(
         progress_summary: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.create_objective(
             title=title,
@@ -871,6 +883,7 @@ class TaskManager(
             progress_summary=progress_summary,
             root_conversation_id=root_conversation_id,
             user_visible=user_visible,
+            writer=writer,
         )
 
     def update_objective_progress(
@@ -884,6 +897,7 @@ class TaskManager(
         plan_id: Optional[str] = None,
         user_visible: bool = True,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_progress(
             objective_id,
@@ -894,6 +908,7 @@ class TaskManager(
             plan_id=plan_id,
             user_visible=user_visible,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def update_objective_status(
@@ -909,6 +924,7 @@ class TaskManager(
         user_visible: bool = True,
         deletion_operation_id: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_status(
             objective_id,
@@ -921,6 +937,7 @@ class TaskManager(
             user_visible=user_visible,
             deletion_operation_id=deletion_operation_id,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def review_objective_after_task_terminal(
@@ -1698,12 +1715,22 @@ class TaskManager(
     def _persist_runtime_state(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
-        custody_takeover: "TaskCustodyTakeover | None" = None,
-    ) -> None:
-        self.runtime_snapshot_coordinator._persist_runtime_state(
+        replay_admission: Any = None,
+        task_id: Optional[str] = None,
+        thread_changes: Any = None,
+        admission_intent_text: Optional[str] = None,
+        admission_deadline_at: Optional[str] = None,
+        admission_deadline_rule: Optional[str] = None,
+    ) -> Any:
+        return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,
-            custody_takeover=custody_takeover,
+            replay_admission=replay_admission,
+            task_id=task_id,
+            thread_changes=thread_changes,
+            admission_intent_text=admission_intent_text,
+            admission_deadline_at=admission_deadline_at,
+            admission_deadline_rule=admission_deadline_rule,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2192,7 +2219,7 @@ class TaskManager(
                 },
             )
         else:
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=task_id)
         self._sync_plan_from_task(task_id, create=True)
         self._emit_activity(
             activity_type=TaskActivityType.PLAN_UPDATED,
@@ -2522,11 +2549,19 @@ class TaskManager(
         limit: Optional[int] = 20,
         include_system: bool = True,
         include_agent: bool = True,
+        include_all_agents: bool = False,
     ) -> List[TaskHistoryEntry]:
         task = self.get_task(task_id)
         if task is None:
-            archived = self.get_task_from_db(task_id)
+            archived = self.get_task_from_db(task_id, include_all_agents=include_all_agents)
             if not archived:
+                return []
+            if (
+                include_all_agents
+                and self.identity.team_id is not None
+                and archived.get("team_id") is not None
+                and archived.get("team_id") != self.identity.team_id
+            ):
                 return []
             task = archived["main_task"]
 
@@ -2563,10 +2598,16 @@ class TaskManager(
         if not entries:
             return "No execution history available."
 
+        from custom_agents.verified_sender import sanitize_single_line_metadata
+
         recent_entries = entries[-max_entries:]
         lines = []
         for entry in recent_entries:
-            actor = entry.agent_name or entry.agent_id or entry.source.value
+            actor = sanitize_single_line_metadata(
+                entry.agent_name or entry.agent_id or entry.source.value,
+                fallback="system",
+                max_chars=120,
+            )
             summary = sanitize_history_summary_for_prompt(entry.summary)
             if summary.startswith("Task received and queued:"):
                 continue
@@ -2677,18 +2718,38 @@ class TaskManager(
         )
 
     def enqueue_task(self, task_id: str, *, front: bool = False) -> bool:
-        """Ensure a runnable locally executable task is present in the queue."""
+        """Ensure a runnable locally executable task is present in the queue.
+
+        When ``front=True`` and ``task_id`` is already queued behind other items,
+        moves it to index 0 atomically and persists the reordered queue (C34).
+        """
         from custom_agents.task_queue_safety import is_ready
 
         if not is_ready(self, task_id):
             return False
         if task_id in self.task_state.task_queue:
+            if not front or self.task_state.task_queue[0] == task_id:
+                return True
+            previous = deque(self.task_state.task_queue)
+            filtered = deque(item for item in previous if item != task_id)
+            filtered.appendleft(task_id)
+            self.task_state.task_queue = filtered
+            try:
+                self._persist_runtime_state(task_id=task_id)
+            except Exception:
+                self.task_state.task_queue = previous
+                raise
             return True
+        previous = deque(self.task_state.task_queue)
         if front:
             self.task_state.task_queue.appendleft(task_id)
         else:
             self.task_state.task_queue.append(task_id)
-        self._persist_runtime_state()
+        try:
+            self._persist_runtime_state(task_id=task_id)
+        except Exception:
+            self.task_state.task_queue = previous
+            raise
         return True
 
     def is_waiting_on_task_query(self, parent_task_id: str) -> bool:
@@ -2760,7 +2821,7 @@ class TaskManager(
                 "pause_count_for_task": record.pause_count_for_task,
             },
         )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return record
 
     def get_pending_recoverable_pause(
@@ -2820,7 +2881,7 @@ class TaskManager(
                 "decision": decision,
             },
         )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return record
 
     def record_partial_tool_call_limit(
@@ -2830,7 +2891,7 @@ class TaskManager(
             self.task_state.partial_tool_call_limit_overrides.pop(task_id, None)
         else:
             self.task_state.partial_tool_call_limit_overrides[task_id] = int(limit)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
 
     def read_partial_tool_call_limit(self, task_id: Optional[str]) -> Optional[int]:
         """The limit the task's next turn uses; released with the turn's note (``TurnStartNotes``)."""
@@ -2851,7 +2912,7 @@ class TaskManager(
         """
         if not add_runtime_resume_directive(self.task_state, task_id, directive):
             return
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
 
     def read_runtime_resume_directive(self, task_id: Optional[str]) -> Optional[str]:
         """The note for the task's next turn; released once the turn's decision is recorded.
@@ -2879,15 +2940,15 @@ class TaskManager(
         return latest
 
     def has_unfinished_local_tasks(self) -> bool:
-        """True while this agent holds any unfinished task of its own or a pending terminalization record.
+        """True while this agent holds any unfinished task of its own.
 
-        Counts every non-terminal task this agent works on, waiting or paused
-        ones and tasks delegated to it from another agent included, as well as
-        any terminal task that still has a pending ``TaskTerminalizationRecord``
-        awaiting reply, effects, or archival; subtasks it delegated out are not
-        its own work. A worker's idle timer and pool drain use it
+        Counts every non-terminal task this agent works on (waiting or paused
+        ones and tasks delegated to it from another agent included) as well as
+        any terminal task still carrying an unarchived ``TaskTerminalizationRecord``
+        whose end effects or archival have not yet finished; subtasks it
+        delegated out are not its own work. A worker's idle timer uses it
         (``strands_team``): replies to a waiting task are addressed to this
-        agent, and pending terminalizations must finish before the worker exits.
+        agent, so it must not exit while it holds one.
         """
         delegated_out = self.task_state.subtask_to_parent_map
         pending_terminalizations = self.execution_state.terminalization_records
@@ -2939,7 +3000,21 @@ class TaskManager(
         handled_at: Optional[str] = None,
         handled_queue_name: Optional[str] = None,
         schedule_admission: "ScheduleOccurrenceV1 | None" = None,
-        custody_takeover_from: Optional[str] = None,
+        replay_admission: Any = None,
+        _replay_status_out: Optional[list[Any]] = None,
+        protocol1_custody: bool = False,
+        protocol1_root_task_id: Optional[str] = None,
+        protocol1_origin: Optional[str] = None,
+        awaiting_custody: bool = False,
+        awaiting_custody_since: Optional[str] = None,
+        custody_token: Optional[int] = None,
+        custody_sequence: int = 0,
+        custody_window: Optional[Mapping[str, Any]] = None,
+        thread_record: Any = None,
+        received_request_attachments: Any = None,
+        request_intent_text: Optional[str] = None,
+        request_deadline_at: Optional[str] = None,
+        request_deadline_rule: Optional[str] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -2949,12 +3024,15 @@ class TaskManager(
         only (``TaskInfo``); it has no default so no caller can leave it to
         the person the message names.
 
-        The first save claims the task's team-wide custody
-        (``storage.task_custody_repository``). It raises
-        ``TaskCustodyConflict`` when another agent holds the task, unless
-        ``custody_takeover_from`` names that holder (``custom_agents.task_custody``
-        decided it may be replaced).
+        The first save checks the team's finished-task archive and raises
+        ``TaskCustodyFinished`` when the task was already archived. Authoritative
+        task custody is managed by ``team_services`` (``team_services_task_custody``).
+        When ``replay_admission`` is supplied, the protocol 1 replay ledger entry
+        is recorded in the same transaction and the resulting ``ReplayStatus`` is
+        appended to ``_replay_status_out`` if provided (C41).
         """
+        from storage.protocol1_replay_ledger import ReplayStatus
+
         if self.is_execution_cancelled(task.task_id):
             self._logger.warning(
                 "Rejected cancelled task admission. event=cancelled_task_admission_rejected "
@@ -2976,23 +3054,54 @@ class TaskManager(
             )
             return False
 
-        task_info = TaskInfo(task, header, meta, owner_person_id=owner_person_id)
+        task_info = TaskInfo(
+            task,
+            header,
+            meta,
+            owner_person_id=owner_person_id,
+            protocol1_custody=protocol1_custody,
+            protocol1_root_task_id=protocol1_root_task_id,
+            protocol1_origin=protocol1_origin,
+            awaiting_custody=awaiting_custody,
+            awaiting_custody_since=awaiting_custody_since,
+            custody_token=custody_token,
+            custody_sequence=custody_sequence,
+            custody_window=custody_window,
+            received_request_attachments=received_request_attachments,
+        )
         self.task_state.tasks[task.task_id] = task_info
         self.task_state.task_queue.append(task.task_id)
         self.task_state.task_to_taskquery_list[task.task_id] = list(
             getattr(task, "task_queries", None) or []
         )
+        replay_status: Any = None
         try:
-            # Establish durable custody before history/Plan/Objective side effects.
+            # Establish durable snapshot before history/Plan/Objective side effects.
             # A failed initial admission must not become an in-memory duplicate.
-            self._persist_runtime_state(
-                schedule_admission=schedule_admission, deferred_admission_task_id=task.task_id,
-                custody_takeover=(
-                    TaskCustodyTakeover(task.task_id, custody_takeover_from)
-                    if custody_takeover_from
-                    else None
-                ),
+            from storage.thread_record_sql import ThreadRecordChanges
+
+            admission_thread_changes = (
+                ThreadRecordChanges(upsert_records=(thread_record,))
+                if thread_record is not None
+                else None
             )
+            replay_status = self._persist_runtime_state(
+                schedule_admission=schedule_admission,
+                deferred_admission_task_id=task.task_id,
+                replay_admission=replay_admission,
+                task_id=task.task_id,
+                thread_changes=admission_thread_changes,
+                admission_intent_text=request_intent_text,
+                admission_deadline_at=request_deadline_at,
+                admission_deadline_rule=request_deadline_rule,
+            )
+            if _replay_status_out is not None:
+                _replay_status_out.append(replay_status)
+            if replay_admission is not None and replay_status is not ReplayStatus.NEW:
+                del self.task_state.tasks[task.task_id]
+                self.task_state.task_queue.remove(task.task_id)
+                del self.task_state.task_to_taskquery_list[task.task_id]
+                return False
         except Exception as error:
             if _task_row_taken_over(error):
                 # Another agent took this agent's task row over: the snapshot
@@ -3007,7 +3116,7 @@ class TaskManager(
             del self.task_state.tasks[task.task_id]
             self.task_state.task_queue.remove(task.task_id)
             del self.task_state.task_to_taskquery_list[task.task_id]
-            if isinstance(error, TaskCustodyConflict):
+            if isinstance(error, TaskCustodyFinished):
                 raise  # an expected refusal; the admitting caller logs it
             self._logger.exception(
                 "Initial task admission did not commit",
@@ -3095,7 +3204,7 @@ class TaskManager(
         )
         self._check_queue_backlog_warning()
         self._sync_plan_from_task(task.task_id, create=False)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task.task_id)
         return True
 
     @staticmethod
@@ -3196,11 +3305,38 @@ class TaskManager(
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        direction: Optional[str] = None,
     ):
         """Adds a TaskQuery to the parent task's query history and execution timeline."""
-        if parent_task_id not in self.task_state.task_to_taskquery_list:
+        created_bucket = parent_task_id not in self.task_state.task_to_taskquery_list
+        if created_bucket:
             self.task_state.task_to_taskquery_list[parent_task_id] = []
         self.task_state.task_to_taskquery_list[parent_task_id].append(task_query)
+        from custom_agents.thread_records import build_task_query_thread_changes
+
+        query_thread_changes = build_task_query_thread_changes(
+            team_id=self.identity.team_id,
+            owner_agent_id=self.identity.owner_agent_id,
+            parent_task_id=parent_task_id,
+            task_query=task_query,
+            parent_task_info=self.task_state.tasks.get(parent_task_id),
+            agent_id=agent_id,
+            direction=direction,
+            now=timestamp,
+        )
+        try:
+            # C18: Persist query + thread question delta atomically before history/activity;
+            # roll back in-memory list on save failure so snapshot and thread rows never drift.
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
+        except Exception as error:
+            if _task_row_taken_over(error):
+                raise
+            bucket = self.task_state.task_to_taskquery_list.get(parent_task_id)
+            if bucket is not None and bucket and bucket[-1] is task_query:
+                bucket.pop()
+                if created_bucket and not bucket:
+                    self.task_state.task_to_taskquery_list.pop(parent_task_id, None)
+            raise
         summary = f"TaskQuery {task_query.query_type.value}: {task_query.message}"
         self.append_history_entry(
             parent_task_id,
@@ -3234,7 +3370,7 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=parent_task_id)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""
@@ -3259,7 +3395,10 @@ class TaskManager(
             return ""
         lines = ["", "## TaskQuery History"]
         for query in queries:
-            lines.append(f"- `{getattr(query, 'query_type', 'N/A')}`: {getattr(query, 'message', query)}")
+            q_type = sanitize_single_line_metadata(getattr(query, "query_type", "N/A"), max_chars=48)
+            q_msg = getattr(query, "message", query)
+            lines.append(f"- `{q_type}`:")
+            lines.append(render_fenced_message_content(str(q_msg or ""), label="CLARIFICATION CONTENT"))
             replied = getattr(query, "replied_message", None)
             if replied is not None:
                 lines.extend(render_replied_message_lines(replied, subject="clarification answer"))
@@ -3332,7 +3471,17 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            self._persist_runtime_state()
+            from custom_agents.thread_records import build_subtask_thread_changes
+
+            subtask_thread_changes = build_subtask_thread_changes(
+                team_id=self.identity.team_id,
+                owner_agent_id=self.identity.owner_agent_id,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask.task_id,
+                header=header,
+                meta=meta,
+            )
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=subtask_thread_changes)
         except Exception as error:
             if _task_row_taken_over(error):
                 # The snapshot coordinator already dropped every task, the parent too.
@@ -3406,7 +3555,7 @@ class TaskManager(
         )
         self._sync_plan_from_task(parent_task_id, create=False)
         self._sync_plan_from_task(subtask.task_id, create=False)
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=parent_task_id)
         return task_info
 
     def _bubble_subtask_entries(self, parent_task_id: str, subtask_task: Task) -> None:
@@ -3533,7 +3682,7 @@ class TaskManager(
                         details={"errors": cancellation_errors},
                     )
                 self._bubble_subtask_entries(parent_task_id, updated_subtask_info.task)
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=parent_task_id)
             break
 
     def get_subtasks(self, parent_task_id: str) -> List[TaskInfo]:
@@ -3586,12 +3735,7 @@ class TaskManager(
         return task_info.meta if task_info else None
 
     def _save_task_state_change(
-        self,
-        task_info: TaskInfo,
-        new_state: ProgressState,
-        timestamp: str,
-        *,
-        history_event: Optional[str] = None,
+        self, task_info: TaskInfo, new_state: ProgressState, timestamp: str
     ) -> ProgressState:
         """Save the state and its history before running the transition's effects.
 
@@ -3606,12 +3750,6 @@ class TaskManager(
         checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
         previous_state = task_info.state
         previous_states_count = len(task_info.task.task_state)
-        entry_details: Dict[str, Any] = {
-            "from_state": previous_state.value,
-            "to_state": new_state.value,
-        }
-        if history_event:
-            entry_details["event"] = history_event
         try:
             if not self.is_runnable_state(new_state):
                 from custom_agents.task_queue_safety import remove_queue_entry
@@ -3624,17 +3762,18 @@ class TaskManager(
                 entry_type=TaskHistoryType.STATE_CHANGE,
                 importance=TaskHistoryImportance.NORMAL,
                 timestamp=timestamp,
-                details=entry_details,
+                details={"from_state": previous_state.value, "to_state": new_state.value},
             )
         except Exception:
-            rollback_task_state_change(
-                self,
-                task_info,
-                previous_state=previous_state,
-                attempted_state=new_state,
-                previous_states_count=previous_states_count,
-                checkpoint=checkpoint,
-            )
+            if self.get_task_info(task_id) is task_info:
+                task_info.state = previous_state
+                del task_info.task.task_state[previous_states_count:]
+                self.runtime_snapshot_coordinator.state.restore(checkpoint)
+                self._logger.warning(
+                    "Task state change was not saved; retained its previous state. "
+                    "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
+                    task_id, previous_state.value, new_state.value,
+                )
             raise
         return previous_state
 
@@ -3664,13 +3803,7 @@ class TaskManager(
         self.task_state.current_in_progress_task_id = task_id
 
     def update_main_task_state(
-        self,
-        task_id: str,
-        new_state: ProgressState,
-        timestamp: str,
-        *,
-        release_notes: Optional[TurnStartNotes] = None,
-        history_event: Optional[str] = None,
+        self, task_id: str, new_state: ProgressState, timestamp: str
     ) -> bool:
         """
         Updates a task's state and manages local execution tracking.
@@ -3689,102 +3822,18 @@ class TaskManager(
         if not self.can_transition_task_state(task_id, new_state):
             return False
 
-        if release_notes is not None:
-            previous_state = task_info.state
-            checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
-            previous_queue = deque(self.task_state.task_queue)
-            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
-            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
-            previous_states_count = len(task_info.task.task_state)
-            previous_history_count = len(task_info.task.execution_history)
-            notes_task_id = release_notes.task_id
-            previous_notes = snapshot_turn_start_notes(self.task_state, notes_task_id)
-            entry_details: Dict[str, Any] = {
-                "from_state": previous_state.value,
-                "to_state": new_state.value,
-            }
-            if history_event:
-                entry_details["event"] = history_event
-            state_entry = build_task_history_entry(
-                self,
-                task_id,
-                f"State changed from {previous_state.value} to {new_state.value}.",
-                entry_type=TaskHistoryType.STATE_CHANGE,
-                importance=TaskHistoryImportance.NORMAL,
-                timestamp=timestamp,
-                details=entry_details,
-            )
-            if state_entry is None:
-                return False
-            try:
-                if not self.is_runnable_state(new_state):
-                    from custom_agents.task_queue_safety import remove_queue_entry
+        previous_state = self._save_task_state_change(task_info, new_state, timestamp)
+        if self.get_task_info(task_id) is not task_info:
+            return False
 
-                    remove_queue_entry(self, task_id)
-                release_turn_start_notes(self.task_state, release_notes, self._logger)
-                task_info.update_state(new_state, timestamp)
-                task_info.task.execution_history.append(state_entry)
-                apply_task_state_tracking(self, task_info, new_state, timestamp)
-                self._persist_runtime_state()
-            except Exception:
-                rollback_task_state_change(
-                    self,
-                    task_info,
-                    previous_state=previous_state,
-                    attempted_state=new_state,
-                    previous_states_count=previous_states_count,
-                    checkpoint=checkpoint,
-                    previous_queue=previous_queue,
-                    previous_waiting=previous_waiting,
-                    previous_final_review=previous_final_review,
-                    previous_history_count=previous_history_count,
-                    notes_task_id=notes_task_id,
-                    previous_notes=previous_notes,
-                )
-                raise
-        else:
-            previous_state = self._save_task_state_change(
-                task_info, new_state, timestamp, history_event=history_event
-            )
-            if self.get_task_info(task_id) is not task_info:
-                return False
+        apply_task_state_tracking(self, task_info, new_state, timestamp)
 
-            tracking_checkpoint = self.runtime_snapshot_coordinator.state.checkpoint()
-            previous_queue = deque(self.task_state.task_queue)
-            previous_waiting = set(self.task_state.waiting_top_level_task_ids)
-            previous_final_review = set(self.plan_state.final_review_pending_task_ids)
-            committed_states_count = len(task_info.task.task_state)
-            try:
-                apply_task_state_tracking(self, task_info, new_state, timestamp)
-                self._persist_runtime_state()
-            except Exception:
-                rollback_task_state_change(
-                    self,
-                    task_info,
-                    previous_state=task_info.state,
-                    attempted_state=new_state,
-                    previous_states_count=committed_states_count,
-                    checkpoint=tracking_checkpoint,
-                    previous_queue=previous_queue,
-                    previous_waiting=previous_waiting,
-                    previous_final_review=previous_final_review,
-                    tracking_only=True,
-                )
-                raise
+        self._sync_plan_from_task(task_id, create=False)
+        self._persist_runtime_state(task_id=task_id)
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
-        try:
-            self._sync_plan_from_task(task_id, create=False)
-        except Exception:
-            self._logger.warning(
-                "Plan sync failed after task state persisted. event=plan_sync_after_state_change_failed "
-                "task_id=%s state=%s",
-                task_id,
-                new_state.value,
-                exc_info=True,
-            )
         if self.is_terminal_state(new_state) and not self.is_terminal_state(
             previous_state
         ):
@@ -3849,27 +3898,29 @@ class TaskManager(
         if callback not in self._task_terminal_callbacks:
             self._task_terminal_callbacks.append(callback)
 
-    def add_task_release_callback(self, callback: Callable[[str], None]) -> None:
-        """Register one in-process cleanup callback for a task another agent took over.
+    def add_task_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
+        """Register one in-process cleanup callback for a task this agent no longer holds.
 
         It runs on the task lane before the task is dropped, so the task's
-        pending subtasks and waits can still be read. The task does not end:
-        its new holder runs it, so nothing may record an outcome or a
-        cancellation for the task itself (``RuntimeSnapshotCoordinator._release_taken_tasks``).
+        pending subtasks and waits can still be read. ``reason`` carries the
+        authoritative ``custody.moved`` reason when known (e.g. ``reassigned``,
+        ``withdrawn``, or ``cancelled``), or ``None`` when unspecified. The
+        task is not archived here: nothing may record a task outcome for it.
         """
 
         if callback not in self._task_release_callbacks:
             self._task_release_callbacks.append(callback)
 
-    def _run_task_release_callbacks(self, task_id: str) -> None:
+    def _run_task_release_callbacks(self, task_id: str, reason: Optional[str] = None) -> None:
         for callback in tuple(self._task_release_callbacks):
             try:
-                callback(task_id)
+                callback(task_id, reason)
             except Exception:
                 # The task is still dropped: its new holder runs it.
                 self._logger.exception(
-                    "Task release callback failed. event=task_release_callback_failed task_id=%s",
+                    "Task release callback failed. event=task_release_callback_failed task_id=%s reason=%s",
                     task_id,
+                    reason,
                 )
 
     def get_task_from_db(
@@ -4002,7 +4053,7 @@ class TaskManager(
         """
         if not self._forget_task(task_id):
             return False
-        self._persist_runtime_state()
+        self._persist_runtime_state(task_id=task_id)
         return True
 
     def _forget_task(self, task_id: str) -> bool:
@@ -4035,7 +4086,16 @@ class TaskManager(
             for sub_id, parent_id in self.task_state.subtask_to_parent_map.items()
             if parent_id == task_id
         ]
+        pending_records = self.execution_state.terminalization_records
         for sub_id in subtasks_to_remove:
+            if sub_id in pending_records:
+                self._logger.warning(
+                    "Forgetting subtask that still holds a pending terminalization record. "
+                    "event=subtask_terminalization_record_dropped_on_parent_forget "
+                    "parent_task_id=%s subtask_id=%s",
+                    task_id,
+                    sub_id,
+                )
             self._forget_task(sub_id)
 
         if task_id in self.task_state.task_to_subtask_list:
@@ -4121,23 +4181,28 @@ class TaskManager(
             if task_header is None and task_meta is None:
                 return ""
             lines: list[str] = []
-            from_agent = _metadata_value(getattr(task_meta, "from_agent_name", None))
-            if from_agent:
-                lines.append(f"- **From Agent:** {from_agent}")
+            # Use verified header.from_agent_id only; never render unverified meta.from_agent_name (11A.6).
+            from_agent_id = _metadata_value(getattr(task_header, "from_agent_id", None))
+            if from_agent_id:
+                lines.append(
+                    f"- **Verified Sender ID:** {sanitize_single_line_metadata(from_agent_id, max_chars=120)}"
+                )
             to_agent = _metadata_value(getattr(task_meta, "to_agent_name", None))
             to_named_agent_type = _metadata_value(
                 getattr(task_meta, "to_named_agent_type", None)
             )
             if to_agent:
-                lines.append(f"- **To Agent:** {to_agent}")
+                lines.append(f"- **To Agent:** {sanitize_single_line_metadata(to_agent, max_chars=120)}")
             if to_named_agent_type:
-                lines.append(f"- **To Named Agent Type:** {to_named_agent_type}")
+                lines.append(
+                    f"- **To Named Agent Type:** {sanitize_single_line_metadata(to_named_agent_type, max_chars=120)}"
+                )
             requester_type = _metadata_value(getattr(task_meta, "requester_type", None))
             if requester_type:
-                lines.append(f"- **Requester Type:** {requester_type}")
+                lines.append(f"- **Requester Type:** {sanitize_single_line_metadata(requester_type, max_chars=80)}")
             timestamp = _metadata_value(getattr(task_header, "timestamp", None))
             if timestamp:
-                lines.append(f"- **Envelope Timestamp:** {timestamp}")
+                lines.append(f"- **Envelope Timestamp:** {sanitize_single_line_metadata(timestamp, max_chars=64)}")
             return "\n".join(lines) + ("\n" if lines else "")
 
         history_entries = self.get_task_history_entries(
@@ -4175,9 +4240,12 @@ class TaskManager(
         if getattr(task, "errors", None):
             md += "- **Errors:**\n"
             for err in task.errors:
-                md += f"  - {err}\n"
+                md += render_fenced_message_content(str(err), label="TASK ERROR") + "\n"
         if getattr(task, "answer", None):
-            md += f"- **Answer:** {task.answer}\n"
+            answer_text = getattr(task.answer, "answer", None)
+            raw_ans = answer_text if isinstance(answer_text, str) else str(task.answer)
+            md += "- **Answer:**\n"
+            md += render_fenced_message_content(raw_ans, label="TASK ANSWER") + "\n"
 
         digest_markdown = (
             self.render_execution_digest_markdown(task_id)
@@ -4204,9 +4272,414 @@ class TaskManager(
             md += "\n## Subtasks\n"
             for subtask in subtasks:
                 state = subtask.task_state[-1][0] if subtask.task_state else "unknown"
-                md += f"- **{subtask.task_id}** ({state})"
+                md += f"- **{sanitize_single_line_metadata(subtask.task_id, max_chars=120)}** ({sanitize_single_line_metadata(state, max_chars=64)})\n"
                 if getattr(subtask, "answer", None):
-                    md += f" Answer: {subtask.answer}"
-                md += "\n"
+                    sub_ans_text = getattr(subtask.answer, "answer", None)
+                    raw_sub_ans = sub_ans_text if isinstance(sub_ans_text, str) else str(subtask.answer)
+                    md += "  Answer:\n"
+                    md += render_fenced_message_content(raw_sub_ans, label="SUBTASK ANSWER") + "\n"
+                if getattr(subtask, "errors", None):
+                    md += "  Errors:\n"
+                    for sub_err in subtask.errors:
+                        md += render_fenced_message_content(str(sub_err), label="SUBTASK ERROR") + "\n"
 
         return md
+
+
+def confirm_protocol1_custody(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    custody_token: int,
+    sequence: int,
+    custody_window: Mapping[str, Any],
+    owner_person_id: Optional[str] = None,
+    task_context: Any = None,
+    clear_awaiting: bool = True,
+    advance_sequence: bool = True,
+    ensure_protocol1_custody: bool = False,
+) -> bool:
+    """Apply a verified ``custody.confirmed`` update to a protocol 1 task and persist its snapshot.
+
+    Enforces strictly monotonic ``sequence > info.custody_sequence``. For pool tasks
+    that were admitted without an authority token (Decision 43), attaches the verified
+    ``task_context`` and ``owner_person_id`` before clearing ``awaiting_custody`` so
+    the first model turn can start with verified person identity.
+    """
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or (not info.protocol1_custody and not ensure_protocol1_custody):
+        return False
+    seq = int(sequence)
+    if seq <= int(getattr(info, "custody_sequence", 0) or 0):
+        return False
+
+    prev_state = (
+        info.protocol1_custody,
+        info.awaiting_custody,
+        info.awaiting_custody_since,
+        info.takeover_from_agent_id,
+        info.custody_token,
+        info.custody_sequence,
+        dict(info.custody_window) if info.custody_window is not None else None,
+        info.owner_person_id,
+        info.meta.gateway_context.model_copy(deep=True) if info.meta.gateway_context is not None else None,
+    )
+    was_awaiting = bool(info.awaiting_custody)
+    if ensure_protocol1_custody:
+        info.protocol1_custody = True
+    if clear_awaiting:
+        info.awaiting_custody = False
+        info.awaiting_custody_since = None
+        info.takeover_from_agent_id = None
+    info.custody_token = int(custody_token)
+    if advance_sequence:
+        info.custody_sequence = seq
+    info.custody_window = dict(custody_window)
+    if owner_person_id is not None and info.owner_person_id is None:
+        info.owner_person_id = owner_person_id
+    if task_context is not None:
+        raw_schedule_id = getattr(task_context, "schedule_id", None)
+        schedule_id = str(raw_schedule_id).strip() if isinstance(raw_schedule_id, str) and raw_schedule_id.strip() else None
+        gw = info.meta.gateway_context
+        if gw is None:
+            info.meta.gateway_context = GatewayContext(
+                task_context=task_context,
+                canonical_user_id=info.owner_person_id,
+                scheduled_job_id=schedule_id,
+            )
+        else:
+            update: dict[str, Any] = {}
+            if gw.task_context is None:
+                update["task_context"] = task_context
+            if info.owner_person_id is not None and not gw.canonical_user_id:
+                update["canonical_user_id"] = info.owner_person_id
+            if schedule_id is not None and not gw.scheduled_job_id:
+                update["scheduled_job_id"] = schedule_id
+            if update:
+                info.meta.gateway_context = gw.model_copy(update=update)
+    try:
+        from custom_agents.thread_records import build_custody_confirmed_authority_changes
+
+        authority_thread_changes = build_custody_confirmed_authority_changes(
+            task_id=task_id,
+            task_context=task_context,
+        )
+        task_manager._persist_runtime_state(task_id=task_id, thread_changes=authority_thread_changes)
+    except Exception:
+        (
+            info.protocol1_custody,
+            info.awaiting_custody,
+            info.awaiting_custody_since,
+            info.takeover_from_agent_id,
+            info.custody_token,
+            info.custody_sequence,
+            info.custody_window,
+            info.owner_person_id,
+            info.meta.gateway_context,
+        ) = prev_state
+        raise
+    if clear_awaiting and was_awaiting:
+        run_task_custody_confirmed_callbacks(task_manager, task_id)
+    return True
+
+
+def derive_protocol1_custody_confirmation_from_row(
+    info: Any,
+    custody_row: Any,
+) -> tuple[int, int, dict[str, Any]]:
+    """Derive ``(custody_token, sequence, custody_window)`` from a held-by-self ``team_services_task_custody`` row."""
+    info_token = int(getattr(info, "custody_token", 0) or 0)
+    info_seq = int(getattr(info, "custody_sequence", 0) or 0)
+    row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
+    row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
+    row_window = dict(
+        getattr(custody_row, "custody_window", None)
+        or getattr(info, "custody_window", None)
+        or {}
+    )
+    return row_token, row_seq, row_window
+
+
+def confirm_protocol1_custody_from_row(
+    task_manager: TaskManager,
+    task_id: str,
+    custody_row: Any,
+    *,
+    clear_awaiting: bool = True,
+    advance_sequence: bool = True,
+    ensure_protocol1_custody: bool = True,
+) -> Optional[int]:
+    """Confirm local protocol 1 custody from a held-by-self ``team_services_task_custody`` row.
+
+    Returns the applied ``custody_token`` when confirmation persisted, or ``None``
+    when the task is missing or rejected by ``confirm_protocol1_custody``.
+    """
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return None
+    row_token, row_seq, row_window = derive_protocol1_custody_confirmation_from_row(
+        info, custody_row
+    )
+    applied = confirm_protocol1_custody(
+        task_manager,
+        task_id,
+        custody_token=row_token,
+        sequence=row_seq,
+        custody_window=row_window,
+        clear_awaiting=clear_awaiting,
+        advance_sequence=advance_sequence,
+        ensure_protocol1_custody=ensure_protocol1_custody,
+    )
+    return row_token if applied else None
+
+
+def advance_protocol1_custody_sequence(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: int,
+) -> bool:
+    """Persist ``info.custody_sequence`` after post-confirmation callbacks finish cleanly (F22)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    seq = int(sequence)
+    prev_seq = int(getattr(info, "custody_sequence", 0) or 0)
+    if seq <= prev_seq:
+        return False
+    info.custody_sequence = seq
+    try:
+        task_manager._persist_runtime_state(task_id=task_id)
+    except Exception:
+        info.custody_sequence = prev_seq
+        raise
+    return True
+
+
+def can_drop_protocol1_task(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: Optional[int] = None,
+    require_unconfirmed: bool = True,
+    custody_token: Optional[int] = None,
+) -> bool:
+    """Whether ``task_id`` passes Protocol 1 drop guards (unconfirmed, sequence, and token checks)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None or not info.protocol1_custody:
+        return False
+    if (require_unconfirmed or sequence is None) and not info.awaiting_custody:
+        return False
+    if sequence is not None and int(sequence) <= int(getattr(info, "custody_sequence", 0) or 0):
+        return False
+    if custody_token is not None:
+        task_token = getattr(info, "custody_token", None)
+        if (
+            isinstance(task_token, int)
+            and not isinstance(task_token, bool)
+            and task_token >= 1
+            and int(custody_token) < task_token
+        ):
+            return False
+    return True
+
+
+def drop_unconfirmed_protocol1_task(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    sequence: Optional[int] = None,
+    require_unconfirmed: bool = True,
+    notify_released: bool = True,
+    custody_token: Optional[int] = None,
+    release_reason: Optional[str] = None,
+) -> bool:
+    """Drop a local protocol 1 task on ``custody.moved`` or confirmation timeout without archiving it.
+
+    When ``require_unconfirmed`` is true or ``sequence`` is ``None`` (the confirmation-wait
+    timeout path), only tasks still ``awaiting_custody`` are dropped so a racing timeout
+    never removes an already-confirmed or running task. Callers handling ``custody.moved``
+    for an already-confirmed task pass ``sequence=<int>`` with ``require_unconfirmed=False``,
+    pass ``release_reason=decoded.reason``, and set ``notify_released=False`` for
+    ``adopted_elsewhere`` where the replacement took over the delegation records with the
+    saved work (C28).
+    """
+
+    if not can_drop_protocol1_task(
+        task_manager,
+        task_id,
+        sequence=sequence,
+        require_unconfirmed=require_unconfirmed,
+        custody_token=custody_token,
+    ):
+        return False
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return False
+    if not require_unconfirmed and not info.awaiting_custody and notify_released:
+        notify_task_released(task_manager, task_id, reason=release_reason)
+    return task_manager.remove_task(task_id)
+
+
+def notify_task_released(task_manager: TaskManager, task_id: str, *, reason: Optional[str] = None) -> None:
+    """Run registered task-release callbacks before dropping a released task (C28, C36)."""
+
+    task_manager._run_task_release_callbacks(task_id, reason)
+
+
+def adopt_tasks_from_owner(
+    task_manager: TaskManager,
+    source_owner_agent_id: str,
+    task_ids: Sequence[str],
+    *,
+    protocol1_awaiting_custody: bool = False,
+    awaiting_custody_since: Optional[str] = None,
+    custody_token: Optional[int] = None,
+    takeover_from_agent_id: Optional[str] = None,
+    retire_excluded_from_source: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Incrementally adopt approved tasks from ``source_owner_agent_id`` (C31, C36, C42)."""
+
+    return task_manager.runtime_snapshot_coordinator.adopt_tasks_from_owner(
+        source_owner_agent_id,
+        task_ids,
+        protocol1_awaiting_custody=protocol1_awaiting_custody,
+        awaiting_custody_since=awaiting_custody_since,
+        custody_token=custody_token,
+        takeover_from_agent_id=takeover_from_agent_id,
+        retire_excluded_from_source=retire_excluded_from_source,
+    )
+
+
+def mark_protocol1_awaiting_custody(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    awaiting_since: str,
+    custody_token: Optional[int] = None,
+    takeover_from_agent_id: Optional[str] = None,
+) -> bool:
+    """Mark an adopted task as awaiting ``team_services`` custody confirmation and persist it (A4, C26)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return False
+    record = task_manager.execution_state.terminalization_records.get(task_id)
+    prev_record_awaiting = (
+        (record.awaiting_custody_attempts, record.last_awaiting_custody_attempt_at)
+        if record is not None
+        else None
+    )
+    prev = (
+        info.protocol1_custody,
+        info.awaiting_custody,
+        info.awaiting_custody_since,
+        info.custody_token,
+        info.takeover_from_agent_id,
+    )
+    info.protocol1_custody = True
+    info.awaiting_custody = True
+    info.awaiting_custody_since = awaiting_since
+    if custody_token is not None and custody_token >= 1:
+        info.custody_token = int(custody_token)
+    if takeover_from_agent_id is not None:
+        info.takeover_from_agent_id = str(takeover_from_agent_id).strip() or None
+    if record is not None:
+        record.awaiting_custody_attempts = 0
+        record.last_awaiting_custody_attempt_at = None
+    try:
+        task_manager._persist_runtime_state(task_id=task_id)
+    except Exception:
+        (
+            info.protocol1_custody,
+            info.awaiting_custody,
+            info.awaiting_custody_since,
+            info.custody_token,
+            info.takeover_from_agent_id,
+        ) = prev
+        if record is not None and prev_record_awaiting is not None:
+            record.awaiting_custody_attempts, record.last_awaiting_custody_attempt_at = (
+                prev_record_awaiting
+            )
+        raise
+    return True
+
+
+def mark_protocol1_stale_on_confirm(
+    task_manager: TaskManager,
+    task_id: str,
+    *,
+    enabled: bool = True,
+) -> bool:
+    """Persist whether a recovered executing task should fail stale once ``custody.confirmed`` arrives (C28)."""
+
+    info = task_manager.task_state.tasks.get(task_id)
+    if info is None:
+        return False
+    prev = info.fail_stale_on_custody_confirmed
+    info.fail_stale_on_custody_confirmed = bool(enabled)
+    try:
+        task_manager._persist_runtime_state(task_id=task_id)
+    except Exception:
+        info.fail_stale_on_custody_confirmed = prev
+        raise
+    return True
+
+
+def admit_task_with_replay(
+    task_manager: TaskManager,
+    task: Task,
+    header: MessageHeader,
+    meta: MessageMeta,
+    *,
+    owner_person_id: Optional[str],
+    handled_at: Optional[str] = None,
+    handled_queue_name: Optional[str] = None,
+    schedule_admission: "ScheduleOccurrenceV1 | None" = None,
+    replay_admission: Any = None,
+    protocol1_custody: bool = False,
+    protocol1_root_task_id: Optional[str] = None,
+    protocol1_origin: Optional[str] = None,
+    awaiting_custody: bool = False,
+    awaiting_custody_since: Optional[str] = None,
+    custody_token: Optional[int] = None,
+    custody_sequence: int = 0,
+    custody_window: Optional[Mapping[str, Any]] = None,
+    thread_record: Any = None,
+    received_request_attachments: Any = None,
+    request_intent_text: Optional[str] = None,
+    request_deadline_at: Optional[str] = None,
+    request_deadline_rule: Optional[str] = None,
+) -> tuple[bool, Any]:
+    """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
+
+    box: list[Any] = []
+    admitted = task_manager.add_task(
+        task,
+        header,
+        meta,
+        owner_person_id=owner_person_id,
+        handled_at=handled_at,
+        handled_queue_name=handled_queue_name,
+        schedule_admission=schedule_admission,
+        replay_admission=replay_admission,
+        _replay_status_out=box,
+        protocol1_custody=protocol1_custody,
+        protocol1_root_task_id=protocol1_root_task_id,
+        protocol1_origin=protocol1_origin,
+        awaiting_custody=awaiting_custody,
+        awaiting_custody_since=awaiting_custody_since,
+        custody_token=custody_token,
+        custody_sequence=custody_sequence,
+        custody_window=custody_window,
+        thread_record=thread_record,
+        received_request_attachments=received_request_attachments,
+        request_intent_text=request_intent_text,
+        request_deadline_at=request_deadline_at,
+        request_deadline_rule=request_deadline_rule,
+    )
+    return admitted, (box[-1] if box else None)

@@ -59,6 +59,8 @@ class AgentExecutionLanes:
         # Holders and waiters per lane; a lane's lock goes once nobody uses it.
         self._users: dict[str, int] = {}
         self._owners: dict[str, asyncio.Task[Any]] = {}
+        # Lanes whose current holder has already announced busy (C25); cleared on outer release.
+        self._announced: set[str] = set()
         self.on_release = on_release
 
     @property
@@ -83,6 +85,19 @@ class AgentExecutionLanes:
 
     def owned_by_current_task(self, lane: str = MAIN_LANE) -> bool:
         return self._owners.get(lane) is asyncio.current_task()
+
+    def is_announced(self, lane: str = MAIN_LANE) -> bool:
+        """Whether ``lane``'s current holder has announced busy (C25)."""
+
+        return lane in self._announced
+
+    def mark_announced(self, lane: str = MAIN_LANE) -> bool:
+        """Record that ``lane``'s current holder is announcing busy; False if already announced (C25)."""
+
+        if lane in self._announced:
+            return False
+        self._announced.add(lane)
+        return True
 
     @asynccontextmanager
     async def hold(self, lane: str = MAIN_LANE) -> AsyncIterator[None]:
@@ -111,6 +126,7 @@ class AgentExecutionLanes:
             yield
         finally:
             _CURRENT_LANE.reset(token)
+            self._announced.discard(lane)
             del self._owners[lane]
             lock.release()
             self._leave(lane)

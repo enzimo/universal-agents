@@ -29,20 +29,25 @@ from assistant_gateway.application.pending_questions import (
     QuestionDisplay,
 )
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
+from assistant_gateway.application.request_context import (
+    GatewayAuthorityTokenUnavailable,
+    SIGNER_UNAVAILABLE_USER_MESSAGE,
+)
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
+from assistant_gateway.domain.request_state import (
+    RequestRecord,
+)
 from assistant_gateway.ports.repositories import SessionRepository
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
-    ToolSetupRequestV1,
     SecureCredentialCollectionRequest,
-    SecureCredentialFieldSpec,
-    SignupAutomationRequest,
+    ToolSetupRequestV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType, RoutingType
 from custom_messages.presentation.task_query import render_task_query_text
 
@@ -59,6 +64,15 @@ class ResolveAttachments(Protocol):
 
 
 ManagerUnavailableText = Callable[[], str]
+
+# The reply to a message the gateway could not hand to the message server
+# because it was reconnecting for longer than a publish waits
+# (ports.GatewayMessageServerReconnecting). Nothing was sent, so the
+# person sends it again.
+MESSAGE_NOT_SENT_RECONNECTING_TEXT = (
+    "Your message was not sent because the gateway is reconnecting to the "
+    "message server. Please send it again in a moment."
+)
 
 
 @dataclass(frozen=True)
@@ -174,12 +188,15 @@ class GatewayResponseCoordinator:
             ):
                 rendered_query = render_task_query_text(content)
                 if query_handler is None:
+                    header = getattr(envelope, "msg_header", None)
                     arrival = self._questions.ask(
                         session_key=session_key,
                         correlation_id=correlation_id,
                         conversation_id=conversation_id,
                         query=content,
                         rendered_text=rendered_query,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
                     if arrival.display == QuestionDisplay.NOTHING:
                         continue  # a repeat of an ended question; keep waiting
@@ -199,32 +216,33 @@ class GatewayResponseCoordinator:
                 response_text = query_handler(content)
                 if inspect.isawaitable(response_text):
                     response_text = await response_text
-                await self._reply_to_task_query(
-                    content,
-                    correlation_id=correlation_id,
-                    response_text=str(response_text),
-                    session_key=session_key,
-                    conversation_id=conversation_id,
-                )
-                continue
-
-            if isinstance(content, TaskSteering):
-                status = "steering_status"
-                if content.target_task_id:
-                    self._request_service.update_coordination(
-                        correlation_id,
-                        status=status,
-                        active_task_id=content.target_task_id,
+                header = getattr(envelope, "msg_header", None)
+                try:
+                    await self._reply_to_task_query(
+                        content,
+                        correlation_id=correlation_id,
+                        response_text=str(response_text),
+                        session_key=session_key,
+                        conversation_id=conversation_id,
+                        asking_agent_id=getattr(header, "from_agent_id", None),
+                        asking_agent_role=getattr(header, "asking_agent_role", None),
                     )
-                else:
-                    self._request_service.update_status(correlation_id, status)
-                return self._response(
-                    correlation_id=correlation_id,
-                    conversation_id=conversation_id,
-                    task_id=content.target_task_id,
-                    message_type="task_steering",
-                    envelope=envelope,
-                )
+                except GatewayAuthorityTokenUnavailable:
+                    self._logger.warning(
+                        "Could not sign an interactive query answer yet; returning starting-up notice. "
+                        "event=gateway_query_handler_signer_unavailable correlation_id=%s task_query_id=%s",
+                        correlation_id,
+                        content.task_query_id,
+                    )
+                    return GatewayResponse(
+                        correlation_id=correlation_id,
+                        conversation_id=conversation_id,
+                        task_id=content.parent_task_id,
+                        message_type="system_status",
+                        text=SIGNER_UNAVAILABLE_USER_MESSAGE,
+                        raw_envelope=envelope,
+                    )
+                continue
 
             if (
                 isinstance(content, SecureCredentialCollectionRequest)
@@ -244,24 +262,6 @@ class GatewayResponseCoordinator:
             ):
                 return await self._credential_workflow.tool_setups.start(
                     request_content=content,
-                    request_envelope=envelope,
-                    correlation_id=correlation_id,
-                    conversation_id=conversation_id,
-                    session_key=session_key,
-                )
-
-            if (
-                isinstance(content, SignupAutomationRequest)
-                and content.request_type == MessageMetaType.REQUEST
-            ):
-                await self._credential_workflow.execute_approved_signup_probe(
-                    content,
-                    session_key=session_key,
-                    conversation_id=conversation_id,
-                )
-                collection_request = self._manual_signup_collection_request(content)
-                return await self._credential_workflow.start_collection(
-                    request_content=collection_request,
                     request_envelope=envelope,
                     correlation_id=correlation_id,
                     conversation_id=conversation_id,
@@ -330,7 +330,7 @@ class GatewayResponseCoordinator:
         await self.fail_credential_request_closed(envelope)
 
     async def fail_credential_request_closed(self, envelope: MessageEnvelope) -> bool:
-        """Tell the task its setup, form or signup request cannot be shown; False for any other message."""
+        """Tell the task its setup or credential form request cannot be shown; False for any other message."""
 
         content = envelope.msg_content
         if not isinstance(
@@ -338,20 +338,17 @@ class GatewayResponseCoordinator:
             (
                 SecureCredentialCollectionRequest,
                 ToolSetupRequestV1,
-                SignupAutomationRequest,
             ),
         ):
             return False
         meta = envelope.msg_meta
         correlation_id = str(getattr(meta, "msg_correlation_id", None) or "").strip()
         conversation_id = getattr(meta, "conversation_id", None)
-        gateway_context = getattr(meta, "gateway_context", None)
         request_record = (
             self._request_service.get(correlation_id) if correlation_id else None
         )
         session_key = str(
-            (getattr(gateway_context, "session_key", None) if gateway_context else None)
-            or (request_record.session_key if request_record is not None else None)
+            (request_record.session_key if request_record is not None else None)
             or ""
         ).strip()
         if not session_key and conversation_id:
@@ -378,16 +375,7 @@ class GatewayResponseCoordinator:
             session_key,
             type(content).__name__,
         )
-        if isinstance(content, SignupAutomationRequest):
-            collection_request = self._manual_signup_collection_request(content)
-            await self._credential_workflow.fail_unmatched_collection_request(
-                request_content=collection_request,
-                request_envelope=envelope,
-                correlation_id=correlation_id,
-                conversation_id=conversation_id,
-                session_key=session_key,
-            )
-        elif isinstance(content, SecureCredentialCollectionRequest):
+        if isinstance(content, SecureCredentialCollectionRequest):
             await self._credential_workflow.fail_unmatched_collection_request(
                 request_content=content,
                 request_envelope=envelope,
@@ -405,49 +393,46 @@ class GatewayResponseCoordinator:
             )
         return True
 
-    @staticmethod
-    def _manual_signup_collection_request(
-        content: SignupAutomationRequest,
-    ) -> SecureCredentialCollectionRequest:
-        return SecureCredentialCollectionRequest(
-            credential_request_id=content.signup_request_id,
-            parent_task_id=content.parent_task_id,
-            service_name=content.service_name,
-            signup_url=content.signup_url,
-            credential_key=content.credential_key,
-            display_name=f"{content.service_name} Login",
-            purpose="Account created for approved agent signup workflow.",
-            store_target=content.store_target,
-            flow="manual_signup",
-            fields=[
-                SecureCredentialFieldSpec(
-                    name="username",
-                    kind="username",
-                    visibility="metadata_visible",
-                    value_source="user_or_agent_supplied_metadata",
-                    value=content.desired_username,
-                ),
-                SecureCredentialFieldSpec(
-                    name=content.password_field_name,
-                    kind="password",
-                    visibility="secret",
-                    value_source="user_input",
-                ),
-            ],
-            automation_steps=content.automation_steps,
-            user_approved=content.user_approved,
-        )
-
-    async def queue_manager_unavailable(self, correlation_id: str) -> None:
+    async def queue_manager_unavailable(
+        self, correlation_id: str, *, message: str | None = None
+    ) -> None:
         if not self._manager_client.has_pending_response(correlation_id):
             return
         request_record = self._request_service.mark_manager_unavailable(correlation_id)
+        await self._queue_system_status(
+            correlation_id,
+            text=message or self._manager_unavailable_text(),
+            request_record=request_record,
+        )
+
+    async def queue_not_sent_reconnecting(self, correlation_id: str) -> None:
+        """Answer a request the gateway never sent because the message server was reconnecting.
+
+        Like ``queue_manager_unavailable``, the terminal reply reaches every
+        channel through the request's own reply wait, so the chat history and
+        Web Chat's Retry show it.
+        """
+
+        if not self._manager_client.has_pending_response(correlation_id):
+            return
+        request_record = self._request_service.mark_not_sent(correlation_id)
+        await self._queue_system_status(
+            correlation_id,
+            text=MESSAGE_NOT_SENT_RECONNECTING_TEXT,
+            request_record=request_record,
+        )
+
+    async def _queue_system_status(
+        self,
+        correlation_id: str,
+        *,
+        text: str,
+        request_record: RequestRecord | None,
+    ) -> None:
         await self._manager_client.queue_response(
             correlation_id,
             MessageEnvelope(
-                msg_content=SystemStatusMessage(
-                    system_status=self._manager_unavailable_text()
-                ),
+                msg_content=SystemStatusMessage(system_status=text),
                 msg_meta=MessageMeta(
                     from_agent_name=(f"{self._settings.gateway_instance_name}_gateway"),
                     msg_correlation_id=correlation_id,

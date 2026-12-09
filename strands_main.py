@@ -57,6 +57,12 @@ from config_loader import (
     set_config,
 )
 from runtime_settings.instance_layout import InstanceLayout
+from custom_agents.agent_host import process_host_for
+from custom_transport.unexpected_close import (
+    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+    UnexpectedCloseSignal,
+)
+from custom_agents.agent_requests import configure_process_host
 from access_control.caller_tokens import CALLER_MANAGER, agent_caller_label, with_own_caller_token
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
@@ -74,10 +80,26 @@ logger = logging.getLogger(__name__)
 
 
 async def run_agent_with_signal_handlers(agent) -> None:
-    """Run an agent while translating process signals into graceful exit."""
+    """Run an agent while translating process signals into graceful exit.
+
+    If the agent's NATS connection closes for good (for example a refused
+    credential), the agent stops the same way and the process then exits
+    with code 1 so its supervisor restarts it (``custom_transport.unexpected_close``).
+    """
 
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
+    unexpected_close = UnexpectedCloseSignal(
+        force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS
+    )
+    agent.set_transport_closed_handler(
+        unexpected_close.make_handler(
+            logger,
+            event="agent_nats_close",
+            stop=agent.set_exit_flag,
+            extra_fields={"agent_id": lambda: getattr(agent, "id", "unknown")},
+        )
+    )
 
     def _request_exit(received_signal: signal.Signals) -> None:
         logger.info(
@@ -109,6 +131,7 @@ async def run_agent_with_signal_handlers(agent) -> None:
     finally:
         for handled_signal in installed_signals:
             loop.remove_signal_handler(handled_signal)
+    unexpected_close.exit_if_triggered()
 
 
 @dataclass(frozen=True)
@@ -119,6 +142,8 @@ class OperatorContext:
     named_agent_type: Optional[str]
     is_team_lead: bool
     owner_agent_name: Optional[str]
+    instance_root: Optional[Path] = None
+    instance_config: Any = None
 
 
 def _collect_descendant_task_ids(task_manager, task_id: str) -> list[str]:
@@ -264,6 +289,8 @@ def _resolve_operator_storage_context(args: argparse.Namespace) -> OperatorConte
                 named_agent_type=instance_config.manager.named_agent_type,
                 is_team_lead=(instance_config.manager.named_agent_type == AGENT_DEFAULTS.named_agent_type.value),
                 owner_agent_name=instance_config.manager.named_agent_type,
+                instance_root=instance_config.instance_root_path,
+                instance_config=instance_config,
             )
 
     config_path = _ensure_config_ready(args.config)
@@ -310,29 +337,104 @@ def _resolve_operator_storage_context(args: argparse.Namespace) -> OperatorConte
         named_agent_type=args.agent_type,
         is_team_lead=bool(args.is_lead),
         owner_agent_name=args.agent_type,
+        instance_root=Path(instance_root).expanduser().resolve() if instance_root else None,
     )
 
 
-def _verified_deferred_task_owner(context: OperatorContext, task_id: str, msg_meta: Any) -> Optional[str]:
+def _operator_authority_verifier(context: OperatorContext) -> Any:
+    """One-shot ``AuthorityTokenVerifier`` backed by ``TrustReader.snapshot`` (or process override in tests)."""
+
+    from access_control.authority_verifier import AuthorityTokenVerifier, get_process_verifier
+    from storage.access_repository import AccessRepository
+
+    existing = get_process_verifier()
+    if existing is not None:
+        return existing
+    if context.instance_root is None:
+        return AuthorityTokenVerifier(None, people=AccessRepository(context.storage_settings))
+    from runtime_settings.instance_layout import InstanceLayout
+
+    layout = InstanceLayout.at(context.instance_root)
+    if not layout.trust_bootstrap_path.exists():
+        logger.warning(
+            "Protocol 1 trust bootstrap bundle is unavailable for operator verification; failing closed. "
+            "event=operator_trust_bootstrap_missing path=%s",
+            layout.trust_bootstrap_path,
+        )
+        return AuthorityTokenVerifier(None, people=AccessRepository(context.storage_settings))
+
+    async def _snapshot() -> Any:
+        from custom_transport.nats_adapter import NatsTransportAdapter
+        from custom_transport.protocol1.trust_reader import (
+            TrustReader,
+            build_ephemeral_trust_reader_credential_source,
+            trust_reader_transport_config,
+        )
+
+        if context.instance_config is None:
+            return None
+        cred_source = build_ephemeral_trust_reader_credential_source(
+            layout, reader_id="strands-operator"
+        )
+        if cred_source is None:
+            raise RuntimeError(
+                "NATS operator-mode account signing keys are missing; refusing unauthenticated trust snapshot."
+            )
+        adapter = NatsTransportAdapter(
+            config=trust_reader_transport_config(
+                context.instance_config,
+                reader_id="strands-operator",
+                credential_source=cred_source,
+            ),
+            team_id=str(context.team_id or ""),
+            logger=logger,
+        )
+        await adapter.connect()
+        try:
+            return await TrustReader.snapshot(layout, "strands-operator", adapter.nats_connection)
+        finally:
+            await adapter.close()
+
+    try:
+        reader = asyncio.run(_snapshot())
+    except Exception as exc:  # noqa: BLE001 - fail closed when NATS or trust records are unavailable
+        logger.warning(
+            "Could not snapshot protocol 1 trust records for operator verification; failing closed. "
+            "event=operator_trust_snapshot_failed error=%s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        reader = None
+    return AuthorityTokenVerifier(reader, people=AccessRepository(context.storage_settings))
+
+
+def _verified_deferred_task_owner(
+    context: OperatorContext,
+    task_id: str,
+    msg_meta: Any,
+    *,
+    verifier: Any = None,
+) -> Optional[str]:
     """The person a deferred task verifiably works for, or None (logged).
 
     No agent admitted this task, so nothing recorded its owner. The operator
-    decides it here like admission does: only from the task's signed context
+    decides it here like admission does: only from the task's authority token
     or schedule run identity, checked by the one resolver
-    (``access_control.task_identity.resolve_task_identity``) with the
-    verifying keys in this process's environment. The person the message
-    names is never used; an expired or unverifiable identity archives the
-    task for nobody.
+    (``access_control.task_identity.resolve_task_identity``) against a one-shot
+    ``TrustReader.snapshot`` of ``UA1_CERTS``. The person the message names is
+    never used; an expired, unverifiable, or offline identity archives the task
+    for nobody.
     """
 
-    from access_control.identity import ContextVerifier, IdentityRejected
+    from access_control.authority_verifier import IdentityRejected
     from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 
     gateway_context = getattr(msg_meta, "gateway_context", None)
+    active_verifier = verifier if verifier is not None else _operator_authority_verifier(context)
     try:
         return resolve_task_identity(
-            verifier=ContextVerifier.from_env(),
-            # An empty team id refuses every context instead of skipping the team check.
+            verifier=active_verifier,
+            # An empty team id refuses every token instead of skipping the team check.
             team_id=str(context.team_id or ""),
             task_context=getattr(gateway_context, "task_context", None),
             schedule_run=getattr(gateway_context, "schedule_run", None),
@@ -390,10 +492,12 @@ def _archive_failed_envelope_task(
     from custom_agents.task_manager_terminalization import run_fail_task_sync
 
     operator_logger = logging.getLogger("TaskRuntimeOperator")
+    verifier = _operator_authority_verifier(context)
     task_manager = TaskManager(
         db_path=context.db_path,
         logger=operator_logger,
         storage_settings=context.storage_settings,
+        authority_verifier=verifier,
     )
     task_manager.set_owner_identity(
         owner_agent_id,
@@ -405,7 +509,12 @@ def _archive_failed_envelope_task(
         task_request,
         msg_header,
         msg_meta,
-        owner_person_id=_verified_deferred_task_owner(context, task_request.task_id, msg_meta),
+        owner_person_id=_verified_deferred_task_owner(
+            context,
+            task_request.task_id,
+            msg_meta,
+            verifier=verifier,
+        ),
     )
     if not added:
         raise RuntimeError(f"Failed to admit operator-selected task {task_request.task_id} into the archive path.")
@@ -641,7 +750,7 @@ def _fail_persisted_runtime_task(
         if task_manager.get_task_info(descendant_id) is not None:
             # Keep descendants on run_fail_task_sync so terminal delegated-subtask
             # tracking copies stay a logged no-op and are forgotten when the root
-            # archives rather than synthesized into this agent's archive (C01, C19).
+            # archives rather than synthesized into this agent's archive.
             desc_outcome = run_fail_task_sync(
                 task_manager,
                 descendant_id,
@@ -655,7 +764,7 @@ def _fail_persisted_runtime_task(
     if target_info is not None and target_info.state in TERMINALIZED_TASK_STATES:
         # Operator explicitly targeted an already-terminal unarchived task
         # (e.g. left behind by an earlier version without a record): finish
-        # its terminalization and archive it without an automatic sweep (F10).
+        # its terminalization and archive it without an automatic sweep.
         result = task_manager.finish_task_terminalization(
             resolved_task_id,
             reason=reason,
@@ -712,6 +821,14 @@ def build_parser() -> argparse.ArgumentParser:
         '--is-lead',
         action='store_true',
         help='Whether this agent is the team leader'
+    )
+    parser.add_argument(
+        '--host-runtime',
+        type=str,
+        default=None,
+        help=("This process's protocol 1 host id (the launcher sets it). Without it the process runs no host, so "
+              "its agents hold no session: other agents and the gateway do not see them, and a run with several "
+              "agents needs the launcher"),
     )
     parser.add_argument(
         '--model-provider',
@@ -1012,6 +1129,16 @@ def run_with_args(args: argparse.Namespace) -> None:
         logger.error("Agent start refused. %s", obsolete_binding_message(obsolete_bindings))
         sys.exit(2)
     skills_dir = str(layout.skills_dir)
+    if args.host_runtime:
+        configure_process_host(
+            process_host_for(args.host_runtime, layout, team_id, is_lead=args.is_lead, agent_type=args.agent_type,
+                             worker_pools=cfg.get('agent.worker_pools') or {})
+        )
+    else:
+        configure_process_host(None)
+        logger.warning("This manual agent has no message host. Its Tasks controls and live context dump setting "
+                       "are unavailable. Start the team through the launcher for those controls. "
+                       "event=agent_host_not_prepared agent_type=%s", args.agent_type)
     task_history_db_path = resolve_task_history_db_path(
         args.task_history_db_path or storage_sqlite_path or agent_runtime_settings['task_history_db_path'],
         instance_root=instance_root,
@@ -1049,13 +1176,9 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'max_deliver': agent_runtime_settings.get('nats_max_deliver'),
                 'duplicate_window_seconds': agent_runtime_settings.get('nats_duplicate_window_seconds'),
                 'work_max_age_seconds': agent_runtime_settings.get('nats_work_max_age_seconds'),
-                'presence_max_age_seconds': agent_runtime_settings.get('nats_presence_max_age_seconds'),
                 'process_consumer_inactive_threshold_seconds': agent_runtime_settings.get(
                     'nats_process_consumer_inactive_threshold_seconds'
                 ),
-                'nats_user': agent_runtime_settings.get('nats_user'),
-                'nats_password': agent_runtime_settings.get('nats_password'),
-                'credentials_file': agent_runtime_settings.get('nats_credentials_file'),
             },
             'llm': {
                 'provider': model_provider,
@@ -1120,6 +1243,7 @@ def run_with_args(args: argparse.Namespace) -> None:
                 'conversation_summary_generator_type': agent_runtime_settings.get('conversation_summary_generator_type'),
                 'tool_allowlist': agent_runtime_settings.get('tool_allowlist'),
                 'tool_blocklist': agent_runtime_settings.get('tool_blocklist'),
+                'tool_presentation': agent_runtime_settings.get('tool_presentation'),
                 'external_mcp_servers': agent_runtime_settings.get('external_mcp_servers'),
                 'prompt_skill_description_exclusions': agent_runtime_settings.get('prompt_skill_description_exclusions'),
                 'prompt_skill_description_limit': agent_runtime_settings.get('prompt_skill_description_limit'),
@@ -1269,6 +1393,12 @@ def run_with_args(args: argparse.Namespace) -> None:
     logger.info(f'  Model ID: {model_id}')
 
     try:
+        # The agent's own records are flushed before each send, not in each
+        # commit (custom_agents.commit_flushes); set before any store opens.
+        from custom_agents.commit_flushes import flush_commits_at_exit, flush_commits_before_sending
+
+        flush_commits_before_sending()
+
         # Create the agent
         agent = create_strands_agent(agent_config)
 
@@ -1280,7 +1410,10 @@ def run_with_args(args: argparse.Namespace) -> None:
         logger.info(f'Tools: {[t.__name__ if hasattr(t, "__name__") else str(t) for t in agent.tools]}')
 
         # Run the agent (blocks until exit)
-        asyncio.run(run_agent_with_signal_handlers(agent))
+        try:
+            asyncio.run(run_agent_with_signal_handlers(agent))
+        finally:
+            flush_commits_at_exit(logger)
 
     except KeyboardInterrupt:
         logger.info('Received interrupt signal, shutting down...')

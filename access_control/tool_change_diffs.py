@@ -78,6 +78,7 @@ _DESCRIBED_TOOL_FIELDS = frozenset(
 )
 _OWNER_SCOPE_WORDS = {
     OwnerScope.TEAM: "team",
+    OwnerScope.PERSON: "each person's own",
     OwnerScope.ADMINISTRATORS: "administrators only",
     OwnerScope.PLATFORM: "platform",
 }

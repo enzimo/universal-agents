@@ -24,7 +24,6 @@ from custom_agents.orphaned_subtasks import (
 )
 from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.control_v1 import ControlInstruction
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -57,7 +56,8 @@ def lead(tmp_path):
         name="lead",
         team_id="team",
         task_manager=manager,
-        team_comms=SimpleNamespace(send_message=AsyncMock(), delete_work_message=AsyncMock(return_value=True)),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
         _logger=logging.getLogger("orphaned-subtasks-test"),
         _should_exit=asyncio.Event(),
@@ -97,11 +97,7 @@ async def settle() -> None:
 
 
 def stops(agent):
-    return [
-        call.kwargs
-        for call in agent.team_comms.send_message.await_args_list
-        if isinstance(call.kwargs["message"].msg_content, ControlInstruction)
-    ]
+    return [call.kwargs for call in agent._protocol1_work_bridge.send_task_stop.await_args_list]
 
 
 @pytest.mark.asyncio
@@ -111,10 +107,9 @@ async def test_a_failed_request_stops_its_delegated_work(lead, caplog):
     await settle()
     assert lead.task_manager.is_execution_cancelled("child")  # barrier for workers sharing the database
     (sent,) = stops(lead)
-    instruction = sent["message"].msg_content
-    assert instruction.target_task_id == "child" and instruction.cascade_to_subtasks
-    assert instruction.reason == PARENT_ENDED_REASON
-    assert sent["routing_key"] == "worker-3"  # the worker holding it, never the shared queue
+    assert sent["task_id"] == "child" and sent["cascade_to_subtasks"]
+    assert sent["reason"] == PARENT_ENDED_REASON
+    assert sent["holder_agent_id"] == "worker-3"  # the worker holding it, never the shared queue
     assert "event=parent_end_subtasks_stopping" in caplog.text
 
 
@@ -127,7 +122,7 @@ async def test_stop_sends_are_owned_and_stopped_at_shutdown(lead):
         sending.set()
         await asyncio.Event().wait()
 
-    lead.team_comms.send_message = AsyncMock(side_effect=slow_send)
+    lead._protocol1_work_bridge.send_task_stop = AsyncMock(side_effect=slow_send)
     lead.task_manager.fail_task("root", "The model call failed.", now())
     await asyncio.wait_for(sending.wait(), 5)
     assert len(lead._owned_tasks) == 1

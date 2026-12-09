@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from strands.interrupt import InterruptException
 
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
@@ -299,11 +300,11 @@ def _plan_service(agent: Any, **extra: Any) -> dict[str, Any]:
 
 
 def _approved(agent: Any, change_id: str, tool_use_id: str) -> dict[str, Any]:
-    """Pause for review, let the owner approve, resume on a fresh turn."""
+    """Pause for review, let the owner approve, resume (one tool call id per apply_change call)."""
 
     call = ToolCall(tool_use_id)
-    waiting = run_apply_change(agent, change_id, call)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        run_apply_change(agent, change_id, call)
     decide(agent, call)
     return run_apply_change(agent, change_id, call)
 
@@ -333,8 +334,8 @@ def test_a_managed_service_waits_for_a_person_then_runs_and_cannot_be_replayed(l
     assert any("blocks network access" in line for line in staged["effect"])
     call = ToolCall()
 
-    waiting = run_apply_change(lead, staged["change_id"], call)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        run_apply_change(lead, staged["change_id"], call)
     assert ExecutionControlService(lead).list_services() == (), "nothing exists before approval"
     request = stored_request(lead, call)
     assert request.change is not None and request.change.kind == "managed_execution_service"

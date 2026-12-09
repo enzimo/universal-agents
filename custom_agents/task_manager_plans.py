@@ -16,10 +16,11 @@ from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
 from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer, written_by_this_task
+from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskAnswer
 from custom_messages.enums import ExecutionPlanItemStatus, ExecutionUnknownStatus, MessageMetaType, ObjectiveEventType, PlanActionStatus, PlanActionType, PlanStatus, PlanStepFailurePolicy, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
 from custom_messages.records.objectives import ObjectiveRecord
 from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStepRecord
@@ -532,12 +533,7 @@ class PlanCoordinator:
         try:
             self.plan_repository.save_plan(plan)
         except Exception as exc:
-            self._logger.error(
-                "Failed to persist plan action %s for task %s: %s",
-                action.action_id,
-                task_id,
-                exc,
-            )
+            self._logger.error("Failed to persist plan action %s for task %s: %s", action.action_id, task_id, exc)
             return None
 
         history_summary = f"Plan action `{action.action_type.value}` recorded: {action.summary}"
@@ -596,6 +592,24 @@ class PlanCoordinator:
             root_task_id,
             active_task_ids=self.task_state.tasks,
         )
+
+    def has_pending_plan_or_recovery_children(self, task_id: str) -> bool:
+        """True while ``task_id`` has an active unmerged plan-step or isolated-recovery child task."""
+        for link in self.plan_state.plan_step_task_links.values():
+            if (
+                link.root_task_id == task_id
+                and link.completed_at is None
+                and link.step_task_id in self.task_state.tasks
+            ):
+                return True
+        for rlink in self.plan_state.recovery_links.values():
+            if (
+                rlink.original_task_id == task_id
+                and rlink.merged_at is None
+                and rlink.recovery_task_id in self.task_state.tasks
+            ):
+                return True
+        return False
 
     def is_final_review_pending(self, task_id: str) -> bool:
         """Return whether a suppressed terminal response queued a bounded final review turn."""
@@ -1373,7 +1387,7 @@ class PlanCoordinator:
         root_info: TaskInfo, *, step_task_id: str, step_id: str
     ) -> bool:
         for entry in list(getattr(root_info.task, "execution_history", None) or []):
-            if not written_by_this_task(entry):
+            if not entry_written_by_this_task(entry):
                 continue
             if (
                 entry.entry_type == TaskHistoryType.PLAN_EVENT
@@ -1389,7 +1403,7 @@ class PlanCoordinator:
         original_info: TaskInfo, *, recovery_task_id: str
     ) -> bool:
         for entry in list(getattr(original_info.task, "execution_history", None) or []):
-            if not written_by_this_task(entry):
+            if not entry_written_by_this_task(entry):
                 continue
             entry_details = entry.details or {}
             if (
@@ -1644,14 +1658,41 @@ class PlanCoordinator:
         step_task_id: str,
         root_task_id: str,
         timestamp: str,
+        link_completed: bool = False,
     ) -> None:
-        """Finish syncing a follow-up step task created in snapshot state before plan save."""
+        """Finish syncing a follow-up step task created in snapshot state before plan save.
+
+        Never reverts a step from a terminal state (``COMPLETED`` / ``DROPPED``) or points
+        ``current_step_task_id`` at a follow-up task that is already finished or archived (F3).
+        """
         if step_task_id not in step.step_task_ids:
-            step.status = ExecutionPlanItemStatus.IN_PROGRESS
-            step.status_detail = "Internal manager step task is queued."
-            step.current_step_task_id = step_task_id
+            followup_info = self.operations.get_task_info(step_task_id)
+            followup_still_active = (
+                followup_info is not None
+                and followup_info.state
+                not in {
+                    ProgressState.COMPLETED,
+                    ProgressState.FAILED,
+                    ProgressState.CANCELLED,
+                    ProgressState.ABANDONED,
+                }
+                and not link_completed
+            )
+            step_already_terminal = step.status in {
+                ExecutionPlanItemStatus.COMPLETED,
+                ExecutionPlanItemStatus.DROPPED,
+            }
+            step_has_newer_task = (
+                step.current_step_task_id is not None
+                and step.current_step_task_id != step_task_id
+                and step.current_step_task_id in step.step_task_ids
+            )
             step.step_task_ids.append(step_task_id)
-            step.attempt_count = max(int(step.attempt_count or 0), 0) + 1
+            step.attempt_count = max(int(step.attempt_count or 0), len(step.step_task_ids))
+            if followup_still_active and not step_already_terminal and not step_has_newer_task:
+                step.status = ExecutionPlanItemStatus.IN_PROGRESS
+                step.status_detail = "Internal manager step task is queued."
+                step.current_step_task_id = step_task_id
             step.updated_at = timestamp
             plan.updated_at = timestamp
             plan.related_task_ids = self._related_task_ids_for_plan(plan.plan_id, plan)
@@ -1731,6 +1772,7 @@ class PlanCoordinator:
                 step_task_id=other.step_task_id,
                 root_task_id=link.root_task_id,
                 timestamp=timestamp,
+                link_completed=other.completed_at is not None,
             )
             return other.step_task_id
 
@@ -1780,6 +1822,7 @@ class PlanCoordinator:
                 step_task_id=other.step_task_id,
                 root_task_id=link.root_task_id,
                 timestamp=timestamp,
+                link_completed=other.completed_at is not None,
             )
             return other.step_task_id
 
@@ -1873,7 +1916,13 @@ class PlanCoordinator:
             target_step.status != ExecutionPlanItemStatus.COMPLETED
             or target_step.current_step_task_id == step_task_id
             or target_step.result_summary != result_summary
+            or step_task_id not in target_step.step_task_ids
         ):
+            if step_task_id not in target_step.step_task_ids:
+                target_step.step_task_ids.append(step_task_id)
+                target_step.attempt_count = max(
+                    int(target_step.attempt_count or 0), len(target_step.step_task_ids)
+                )
             target_step.status = ExecutionPlanItemStatus.COMPLETED
             target_step.status_detail = "Internal step task completed."
             target_step.result_summary = result_summary
@@ -2038,17 +2087,28 @@ class PlanCoordinator:
             target_step.current_step_task_id is not None
             and target_step.current_step_task_id != step_task_id
         )
+        step_already_terminal = target_step.status in {
+            ExecutionPlanItemStatus.COMPLETED,
+            ExecutionPlanItemStatus.DROPPED,
+        }
         if (
             existing_retry_id is None
             and existing_recovery_id is None
             and existing_resume is None
             and not step_moved_on
+            and not step_already_terminal
             and (
                 target_step.status != ExecutionPlanItemStatus.BLOCKED
                 or target_step.current_step_task_id == step_task_id
                 or target_step.last_failure_policy != selected_policy
+                or step_task_id not in target_step.step_task_ids
             )
         ):
+            if step_task_id not in target_step.step_task_ids:
+                target_step.step_task_ids.append(step_task_id)
+                target_step.attempt_count = max(
+                    int(target_step.attempt_count or 0), len(target_step.step_task_ids)
+                )
             target_step.status = ExecutionPlanItemStatus.BLOCKED
             target_step.status_detail = f"Internal step task ended in {terminal_state.value}."
             target_step.result_summary = result_summary
@@ -2460,9 +2520,7 @@ class PlanCoordinator:
         details. Prompt-visible history receives a compact semantic summary.
         """
         link = self.plan_state.recovery_links.get(recovery_task_id)
-        if link is None:
-            return None
-        if link.merged_at is not None or link.merge_status != "pending":
+        if link is None or link.merged_at is not None or link.merge_status != "pending":
             return None
 
         recovery_info = self.operations.get_task_info(recovery_task_id)

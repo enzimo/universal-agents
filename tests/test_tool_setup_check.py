@@ -31,7 +31,6 @@ from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import agent_role_resolver
-from access_control.identity import ContextVerifier
 from custom_agents import access_runtime
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import LinkOwnerKind
@@ -51,10 +50,12 @@ from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
     BROKER_ROOT,
     agent_context,
+    broker_authority_verifier,
     caller_headers,
     caller_token,
-    context_signer,
-    context_verify_keys,
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
 )
 from tests.test_account_links import _isolated_credentials, link  # noqa: F401 - autouse fixture
 
@@ -72,8 +73,8 @@ pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-aut
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """The manager's storage, the broker with its gate (authorization on), and account states."""
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
-    access_runtime._runtime_access.cache_clear()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     store = AccessRepository(storage)
     catalogs = CatalogSource(None)
@@ -86,7 +87,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     gate = BrokerAccessGate(
         catalogs=catalogs,
-        verifier=ContextVerifier.from_value(context_verify_keys()),
+        verifier=broker_authority_verifier(),
         team_id=TEAM,
         access=service,
         links=store,
@@ -194,9 +195,13 @@ def _lead(world, *, roles: tuple[str, ...] = ("owner",), enabled: bool = True, l
 
     manager = TaskManager(db_path=str(world.tmp_path / "manager.db"))
     manager.set_owner_identity("agent-TeamArchitect", "TeamArchitect", TEAM, "TeamArchitect")
-    signed = context_signer().issue(team_id=TEAM, person_id=PERSON, person_roles=roles)
-    meta = MessageMeta(conversation_id="conv-1")
-    meta.gateway_context = SimpleNamespace(task_context=signed, canonical_user_id=PERSON)
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
+    signed = signed_task_token(PERSON, team_id=TEAM, roles=roles, root_task_id="task-lead")
+    meta = MessageMeta(
+        conversation_id="conv-1",
+        gateway_context=GatewayContext(task_context=signed, canonical_user_id=PERSON),
+    )
     manager.add_task(Task(task_id="task-lead", task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id=None)
     agent = SimpleNamespace(
         id="agent-TeamArchitect",
@@ -209,6 +214,7 @@ def _lead(world, *, roles: tuple[str, ...] = ("owner",), enabled: bool = True, l
         task_manager=manager,
         instance_root=None,
         test_task_id="task-lead",
+        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,
@@ -287,3 +293,65 @@ def test_a_task_for_nobody_is_refused(world) -> None:
     result = json.loads(check_tool_setup(tool_ids=["cli:github"]))
 
     assert result["status"] == "refused"
+
+
+def test_agent_bound_person_one_time_grant_in_setup_check_and_held_level(world) -> None:
+    """Status lookups pass agent_type so an agent-bound person one-time grant shows as allowed for its agent only."""
+
+    from datetime import datetime, timezone
+
+    from access_control.entities import AgentPrincipal, PersonPrincipal
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers.access import _held_level
+    from custom_tools.tool_setup_check import ALLOWED, MISSING, _access, _side_state
+
+    owner = PersonPrincipal("owner-1", TEAM, ("owner",))
+    member = PersonPrincipal("member-1", TEAM, ("member",))
+    lead = AgentPrincipal("agent-lead", "TeamArchitect", "team_lead", TEAM, work_id="work-bound-status")
+    target = TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control")
+
+    worker_bound = world.service.grant_by_person(
+        owner,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=target,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_agent_type="WebResearchAgent",
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+            created_at_utc=datetime(2026, 11, 2, tzinfo=timezone.utc),
+        ),
+    )
+
+    # _side_state honors agent_type without spending the grant.
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None, agent_type="WebResearchAgent") == ALLOWED
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None, agent_type="TeamArchitect") == MISSING
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None) == MISSING
+
+    # _access uses worker_type when given, otherwise lead.agent_type.
+    ctx = {"service": world.service, "person": member, "principal": lead}
+    for_worker = _access(ctx, "fn:execution_control", AccessLevel.WRITE, "WebResearchAgent")
+    for_lead = _access(ctx, "fn:execution_control", AccessLevel.WRITE, "")
+    assert for_worker["person"] == ALLOWED
+    assert for_lead["person"] == MISSING
+
+    # _held_level passes agent_type to service.holds when evaluating person grants.
+    requests = SimpleNamespace(service=world.service)
+    assert _held_level(requests, member, target, lead.work_id, None, None, agent_type="WebResearchAgent") is AccessLevel.WRITE
+    assert _held_level(requests, member, target, lead.work_id, None, None, agent_type="TeamArchitect") is None
+    assert _held_level(requests, member, target, lead.work_id, None, None) is None
+
+    # Status lookups never consume the one-time grant.
+    assert world.store.get(worker_bound.grant_id).uses_remaining == 1

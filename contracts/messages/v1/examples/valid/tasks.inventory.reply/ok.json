@@ -1,0 +1,90 @@
+{
+  "protocol": "1.0",
+  "kind": "tasks.inventory.reply",
+  "message_id": "01928f3a-7b2c-7402-8000-000000000402",
+  "idempotency_key": "tasks.inventory.reply:arWXh8WhCI6HwuQ0_q8l60h9gcCV_zNBjmpuEJmZ9wE",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7401-8000-000000000401",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "roots": [
+      {
+        "root_task_id": "root_task_id_1",
+        "state": "in_progress",
+        "conversation_id": "conversation_id_1",
+        "objective_id": "objective_id_1",
+        "objective_work_session_id": "objective_work_session_id_1",
+        "plan_id": "plan_id_1",
+        "latest_activity_at": "2026-10-22T04:30:00.000Z",
+        "latest_activity": "Example latest activity",
+        "blocker": {
+          "type": "inline",
+          "text": "Example blocker"
+        },
+        "children": [
+          {
+            "task_id": "task_id_1",
+            "state": "in_progress",
+            "last_updated_at": "2026-10-22T04:30:00.000Z",
+            "agent_id": "researcher-2",
+            "agent_type": "ResearcherAgent"
+          }
+        ],
+        "children_total": 1,
+        "claims": [
+          {
+            "claim_id": "claim_10",
+            "resources": [
+              "file:team/reports/q3.md"
+            ],
+            "ends_at": "2026-10-22T04:44:00.000Z",
+            "extensions_left": 1,
+            "reason": "Updating the Q3 figures."
+          }
+        ],
+        "claims_total": 1,
+        "waiting_for": {
+          "on": {
+            "type": "request",
+            "root_task_id": "root_task_id_2",
+            "title": "Quarterly report thread"
+          },
+          "ends_by": "2026-10-22T05:05:00.000Z"
+        }
+      }
+    ],
+    "schedules": [
+      {
+        "schedule_id": "schedule_id_1",
+        "name": "Example name",
+        "action": {
+          "type": "task"
+        },
+        "next_fire_at": "2026-10-22T04:30:00.000Z",
+        "enabled": true,
+        "objective_id": "objective_research"
+      }
+    ],
+    "total": 2
+  },
+  "causation_id": "01928f3a-7b2c-7401-8000-000000000401",
+  "body_digest": "5bpu1peqVSNwcfztuFBNEzv89faifguu4z0Xdd6n1p0",
+  "signature": "P7MnaVIYfRI8bez7FHW4iuga-QTXS1qAjbWL3stx0f15TSxMDC-Ns_qjyP1b8l8i4IF6ml6vGzw0_Mmb1q5bDw"
+}

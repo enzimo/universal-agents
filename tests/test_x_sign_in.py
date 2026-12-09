@@ -350,7 +350,10 @@ async def test_a_callback_that_is_not_this_sign_in_changes_nothing(running) -> N
 # -- which X account a call uses ---------------------------------------------------------
 
 
-def test_the_gate_gives_x_only_the_teams_link_once_the_team_shares_x(tmp_path: Path) -> None:
+def test_the_gate_gives_x_only_the_teams_link_once_the_team_shares_x(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
     links = access_store(tmp_path / "access.db")
     store_account_link(links, "cli:x", "x-alice", owner_id=ALICE)
     team = store_account_link(links, "cli:x", "x-team", owner_kind=LinkOwnerKind.TEAM, owner_id=TEST_TEAM)

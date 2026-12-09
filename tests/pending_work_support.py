@@ -24,6 +24,7 @@ from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_agents.execution_lanes_runtime import ParallelLanes
@@ -138,16 +139,19 @@ class FakeTaskManager:
 
 
 class DrainAgent:
-    """Real drain, delivery and slot code around fake storage."""
+    """Real drain, deferred inbox and slot code around fake storage."""
 
-    on_nats_delivery = UniversalAgent.on_nats_delivery
     _continue_pending_work = UniversalAgent._continue_pending_work
     _can_continue_pending_work = UniversalAgent._can_continue_pending_work
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
     _dispatch_deferred_envelope = UniversalAgent._dispatch_deferred_envelope
     _execution_scope = UniversalAgent._execution_scope
-    _requires_execution_slot = UniversalAgent._requires_execution_slot
-    _should_apply_stale_broadcast_filter = UniversalAgent._should_apply_stale_broadcast_filter
+
+    async def admit_envelope(self, envelope: MessageEnvelope) -> None:
+        from custom_agents.pending_work_runtime import schedule_pending_work
+
+        await self.deferred_inbox.admit(envelope)
+        schedule_pending_work(self)
 
     def __init__(self, agent_id: str = "agent_worker") -> None:
         self.id = agent_id
@@ -156,7 +160,6 @@ class DrainAgent:
         self.is_team_lead = False
         self.named_agent_type = "WebResearchAgent"
         self.named_agent_type_queue_map: dict[str, str] = {}
-        self.max_broadcast_age_ms = 60_000
         self.nats_max_deliver = 5
         self.paused = False
         self._should_exit = asyncio.Event()
@@ -166,6 +169,7 @@ class DrainAgent:
         self._pending_work_retry: asyncio.TimerHandle | None = None
         self._pending_work_timers: set[asyncio.TimerHandle] = set()
         self._owned_tasks: set[asyncio.Task] = set()
+        self._pending_interrupt_responses: dict[str, Any] = {}
         self._execution_lanes = AgentExecutionLanes(on_release=partial(release_lane, self))
         self._parallel_lanes = ParallelLanes()
         self._running_turns: dict[Any, Any] = {}
@@ -189,9 +193,6 @@ class DrainAgent:
     def main_lane_busy(self) -> bool:
         return self._execution_lanes.main_busy
 
-    def _message_targets_other_team(self, _envelope: Any) -> bool:
-        return False
-
     async def _announce_execution_state(self) -> None:
         return None
 
@@ -202,7 +203,11 @@ class DrainAgent:
         return False
 
     async def _dispatch_message(self, *, msg_content: Any, **_kwargs: Any) -> None:
-        self.dispatched.append(getattr(msg_content, "task_id", "?"))
+        self.dispatched.append(
+            getattr(msg_content, "task_id", None)
+            or getattr(getattr(msg_content, "payload", None), "task_id", None)
+            or getattr(msg_content, "schedule_id", "?")
+        )
 
     def _runtime_resume_directive(self, *_args: Any) -> str:
         return "retry"
@@ -218,6 +223,7 @@ class Delivery:
         self.transport_subject = route
         self.redelivery_count = 0
         self.max_deliver = 5
+        self.stored_at = None
         self.acked = False
 
     async def ack(self) -> None:
@@ -232,6 +238,24 @@ def subtask_result(agent: DrainAgent, task_id: str) -> Delivery:
     envelope = MessageEnvelope(
         msg_content=Task(
             task_type=MessageMetaType.RESPONSE, task_id=task_id, parent_task_id="task_parent", answers="done"
+        ),
+        msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
+        msg_meta=MessageMeta(),
+    )
+    return Delivery(envelope, agent.id)
+
+
+def scheduled_delivery(agent: DrainAgent, task_id: str) -> Delivery:
+    """A slot-requiring legacy delivery for ``on_nats_delivery`` (Step 8 ``ScheduledMessage``)."""
+    envelope = MessageEnvelope(
+        msg_content=ScheduledMessage(
+            schedule_id=f"sched_{task_id}",
+            payload=Task(
+                task_type=MessageMetaType.REQUEST,
+                task_id=task_id,
+                parent_task_id="task_parent",
+                problem_statement="done",
+            ),
         ),
         msg_header=MessageHeader(from_agent_id="agent_other", to_routing_path=agent.id),
         msg_meta=MessageMeta(),

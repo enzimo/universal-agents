@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,7 +24,7 @@ from assistant_gateway.inbound_attachments import (
     store_inbound_attachment_bytes_with_policy,
 )
 from assistant_gateway.store import GatewayStateStore
-from assistant_gateway.upload_retention import prune_uploads
+from assistant_gateway.upload_retention import UploadRetention, prune_uploads
 from assistant_gateway.application.gateway_application import GatewayApplicationResponse
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from tests.knowledge_support import BACKENDS, knowledge_storage
@@ -215,3 +216,138 @@ async def _until(condition) -> None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("condition not reached")
+
+
+def test_sweep_orphaned_attachment_copies_removes_old_preserves_recent_and_refuses_symlinks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from assistant_gateway.attachments import (
+        ATTACHMENT_COPIES_RETENTION_DAYS,
+        sweep_orphaned_attachment_copies,
+    )
+
+    assert ATTACHMENT_COPIES_RETENTION_DAYS == 1
+    missing_dir = tmp_path / "missing_state" / "attachment_copies"
+    empty = sweep_orphaned_attachment_copies(missing_dir, now=NOW.timestamp())
+    assert (empty.files_removed, empty.skipped) == (0, 0)
+    assert not missing_dir.exists()
+
+    copies_dir = tmp_path / "state" / "attachment_copies"
+    old_copy = _aged_file(copies_dir / "attachment-old.pdf", age_days=2)
+    recent_copy = _aged_file(copies_dir / "attachment-recent.pdf", age_days=0.5)
+    outside = _aged_file(tmp_path / "outside.txt", age_days=10)
+    link_entry = copies_dir / "attachment-link.pdf"
+    link_entry.symlink_to(outside)
+    old_ts = (NOW - timedelta(days=5)).timestamp()
+    os.utime(link_entry, (old_ts, old_ts), follow_symlinks=False)
+
+    with caplog.at_level(logging.INFO):
+        result = sweep_orphaned_attachment_copies(copies_dir, now=NOW.timestamp())
+
+    assert (result.files_removed, result.skipped) == (1, 1)
+    assert not old_copy.exists()
+    assert recent_copy.exists()
+    assert copies_dir.is_dir()
+    assert link_entry.is_symlink()
+    assert outside.read_bytes() == b"left behind"
+    assert "event=attachment_copies_swept" in caplog.text
+    assert "event=attachment_copies_sweep_skipped" in caplog.text
+
+    # A symlinked attachment_copies directory itself must never be followed.
+    target_dir = tmp_path / "external_dir"
+    target_file = _aged_file(target_dir / "keep.txt", age_days=10)
+    linked_state = tmp_path / "linked_state"
+    linked_state.mkdir()
+    linked_copies = linked_state / "attachment_copies"
+    linked_copies.symlink_to(target_dir)
+
+    linked_result = sweep_orphaned_attachment_copies(linked_copies, now=NOW.timestamp())
+    assert linked_result.files_removed == 0
+    assert linked_result.skipped == 1
+    assert target_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_gateway_startup_retention_loop_sweeps_attachment_copies_even_when_upload_retention_off_or_failing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    copies_dir = tmp_path / "state" / "attachment_copies"
+    old_copy = copies_dir / "attachment-crashed.bin"
+    recent_copy = copies_dir / "attachment-live.bin"
+    copies_dir.mkdir(parents=True)
+    old_copy.write_bytes(b"old")
+    recent_copy.write_bytes(b"live")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    os.utime(old_copy, (old_ts, old_ts))
+
+    retention = UploadRetention(
+        records=_RecordingRecords(),
+        uploads_dir=tmp_path / "state" / "uploads",
+        retention_days=0,
+        interval=timedelta(hours=6),
+        attachment_copies_dir=copies_dir,
+    )
+    stop = asyncio.Event()
+    task = asyncio.create_task(retention.run(stop))
+    await _until(lambda: not old_copy.exists())
+    stop.set()
+    await asyncio.wait_for(task, timeout=5)
+    assert recent_copy.exists()
+
+    # Upload DB pruning failure must not block sweeping orphaned attachment copies.
+    old_copy2 = copies_dir / "attachment-crashed-2.bin"
+    old_copy2.write_bytes(b"old2")
+    os.utime(old_copy2, (old_ts, old_ts))
+    failing = UploadRetention(
+        records=_RecordingRecords(fail=True),
+        uploads_dir=tmp_path / "state" / "uploads",
+        retention_days=90,
+        attachment_copies_dir=copies_dir,
+    )
+    with caplog.at_level(logging.ERROR):
+        assert await failing.run_once() is None
+    assert not old_copy2.exists()
+    assert recent_copy.exists()
+    assert "event=upload_prune_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_stored_data_wires_attachment_copies_dir_into_upload_retention(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from assistant_gateway.gateway import _stored_data
+
+    config = GatewayInstanceConfig.create(
+        instance_name="gateway_retention",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_retention",
+        timezone="UTC",
+    )
+    config.interactive_apps.internal_website.attachments.retention_days = 0
+
+    copies_dir = config.layout.attachment_copies_dir
+    copies_dir.mkdir(parents=True, exist_ok=True)
+    old_copy = copies_dir / "attachment-stale.bin"
+    recent_copy = copies_dir / "attachment-fresh.bin"
+    old_copy.write_bytes(b"stale")
+    recent_copy.write_bytes(b"fresh")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=2)).timestamp()
+    os.utime(old_copy, (old_ts, old_ts))
+
+    stored = _stored_data(
+        config,
+        state_store=SimpleNamespace(delivery_repository=_RecordingRecords()),  # type: ignore[arg-type]
+        access_inbox=SimpleNamespace(
+            access_store=lambda: None,
+            send_notice_once=lambda **_kwargs: None,
+        ),  # type: ignore[arg-type]
+        person_changes=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    assert stored.uploads._attachment_copies_dir == config.layout.attachment_copies_dir
+    await stored.uploads.run_once()
+    assert not old_copy.exists()
+    assert recent_copy.exists()

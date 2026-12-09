@@ -7,13 +7,17 @@ Unknown keys belong to generic composition (identity, bootstrap, and secrets),
 and remain available to that composition rather than being discarded by a model.
 """
 
+import copy
 from typing import Any
 
 from pydantic import BaseModel
 
+from default_values import AGENT_DEFAULTS
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.agents import TOOL_LIST_FIELDS, AgentRuntimeDefaultsSettings
+from runtime_settings.common import _merge_missing_defaults
+from runtime_settings.memory import validate_agent_type_memory_config, validate_merged_memory_config
 from runtime_settings.models import InstanceEmbeddingSettings, InstanceLLMSettings
 from runtime_settings.network import NetworkSettings
 from runtime_settings.transport import TransportSettings
@@ -58,6 +62,27 @@ def validate_agent_tool_lists(sections: dict[str, Any]) -> None:
             for name, settings in _mapping_or_empty(sections.get("agent_types")).items()
         },
     })
+
+
+def validate_memory_configurations(sections: dict[str, Any]) -> None:
+    """Validate team-default and per-agent-type merged memory settings."""
+    raw_agent = _mapping_or_empty(sections.get("agent"))
+    raw_base_memory = raw_agent.get("memory")
+    if raw_base_memory is not None and not isinstance(raw_base_memory, dict):
+        raise ValueError("agent.memory must be a mapping.")
+    base_memory = _merge_missing_defaults(
+        copy.deepcopy(raw_base_memory or {}),
+        copy.deepcopy(AGENT_DEFAULTS.memory.value),
+    )
+    validate_merged_memory_config(base_memory)
+    for type_name, overrides in _mapping_or_empty(sections.get("agent_types")).items():
+        override_agent = _mapping_or_empty(_mapping_or_empty(overrides).get("agent"))
+        raw_override_memory = override_agent.get("memory")
+        if raw_override_memory is None:
+            continue
+        if not isinstance(raw_override_memory, dict):
+            raise ValueError(f"agent_types.{type_name}.agent.memory must be a mapping.")
+        validate_agent_type_memory_config(base_memory, type_name, raw_override_memory)
 
 
 def normalize_runtime_sections(sections: dict[str, Any]) -> dict[str, Any]:

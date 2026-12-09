@@ -18,10 +18,10 @@ from typing import Any
 
 import pytest
 
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from transfer_codec.container import TransferFileError, TransferReader
-from transfer_codec.crypto import TransferKeyError, decrypt, new_key_derivation
-from transfer_codec.format import MANIFEST_MEMBER
+from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
+from team_transfer.container import TransferFileError, TransferReader
+from team_transfer.crypto import TransferKeyError, decrypt, new_key_derivation
+from team_transfer.format import MANIFEST_MEMBER
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -31,11 +31,12 @@ from team_transfer.sections import (
     SectionFiles,
     encrypt_section,
 )
-from transfer_codec.errors import TransferError
-from transfer_codec.runtime_guard import require_finished_import
 from team_transfer.service import (
+    TransferError,
+    export_source,
     export_team,
     import_team,
+    require_finished_import,
 )
 from tests.pinned_memory_support import new_instance
 
@@ -279,8 +280,8 @@ def _owner_instance(tmp_path: Path) -> tuple[Path, Any]:
     AccessRepository(config.manager_storage_settings).replace_people(
         "team_old",
         [
-            TeamPersonV1(team_id="team_old", person_id="usr_owner", standing=PersonStanding.ACTIVE, roles=("owner", "admin"), changed_at_utc=now),
-            TeamPersonV1(team_id="team_old", person_id="usr_member", standing=PersonStanding.ACTIVE, roles=("member",), changed_at_utc=now),
+            TeamPersonV1(person_ref=new_person_ref(), team_id="team_old", person_id="usr_owner", standing=PersonStanding.ACTIVE, roles=("owner", "admin"), changed_at_utc=now),
+            TeamPersonV1(person_ref=new_person_ref(), team_id="team_old", person_id="usr_member", standing=PersonStanding.ACTIVE, roles=("member",), changed_at_utc=now),
         ],
         at=now,
     )
@@ -299,3 +300,102 @@ def test_cli_export_requires_an_active_owner(tmp_path: Path, owner: str, monkeyp
     with pytest.raises(SystemExit, match="is not an active owner of team team_old"):
         _run_cli("export", "--config", str(config_path), "--owner", owner, "--out", str(tmp_path / "x"), "--passphrase-file", str(secret))
     assert not (tmp_path / "x").exists()
+
+
+def test_schedules_section_v10_upgrade_and_v11_kind_defaults_roundtrip(tmp_path: Path) -> None:
+    """Phase S (A4): Previous-release schedules@10 archives upgrade cleanly to v11, and v11
+    archives carry schedule_kind_defaults across export/import while refusing unknown agent types."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_agents.schedule_store import ScheduleStore
+    from storage.gateway_state_repository import create_gateway_state_repository
+    from team_transfer.people import PeopleSection
+    from team_transfer.schedules import SchedulesSection
+    from team_transfer.settings import SettingsSection
+
+    sections = (SettingsSection(), PeopleSection(), SchedulesSection())
+
+    # 1. Seed old instance with an active owner and saved schedule kind defaults (one valid, one unknown type).
+    old_config_path, old_config = _owner_instance(tmp_path / "src")
+    gw_repo = create_gateway_state_repository(old_config.state_storage_settings)
+    gw_repo.create_gateway_user(canonical_user_id="usr_owner", display_name="Owner", timezone="UTC")
+    gw_repo.create_team_membership(
+        canonical_user_id="usr_owner", team_id="team_old", role="owner", status="active"
+    )
+    old_store = ScheduleStore(
+        storage_settings=old_config.manager_storage_settings,
+        default_cron_timezone="UTC",
+    )
+    old_store.set_kind_default(
+        team_id="team_old",
+        schedule_kind="news brief",
+        target_agent_type="TeamArchitect",
+        set_by="usr_owner",
+        set_at_utc="2026-12-07T19:00:00+00:00",
+    )
+    old_store.set_kind_default(
+        team_id="team_old",
+        schedule_kind="ghost report",
+        target_agent_type="GhostUnknownWorker",
+        set_by="usr_owner",
+        set_at_utc="2026-12-07T19:01:00+00:00",
+    )
+
+    # 2. Export as v11 and import into a fresh target -> valid kind_default travels, unknown type is refused!
+    v11_archive = tmp_path / "v11.uatransfer"
+    export_team(
+        export_source(old_config_path),
+        v11_archive,
+        PASSPHRASE,
+        owner_person_id="usr_owner",
+        sections=sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    target_v11 = tmp_path / "dst_v11"
+    with TransferReader.open(v11_archive, PASSPHRASE) as reader:
+        plan_v11 = import_team(reader, target_v11, dry_run=False, sections=sections)
+    outcomes_v11 = {r.key: r for r in plan_v11.records if r.section == "schedules"}
+    assert outcomes_v11["kind_default/news brief"].outcome is RecordOutcome.IMPORT
+    assert outcomes_v11["kind_default/ghost report"].outcome is RecordOutcome.REFUSED
+
+    new_cfg = GatewayInstanceConfig.load(target_v11 / "instance_config.yaml")
+    new_store = ScheduleStore(
+        storage_settings=new_cfg.manager_storage_settings,
+        default_cron_timezone="UTC",
+    )
+    carried = new_store.get_kind_default("team_old", "news brief")
+    assert carried is not None
+    assert (carried.target_agent_type, carried.set_by) == ("TeamArchitect", "usr_owner")
+    assert new_store.get_kind_default("team_old", "ghost report") is None
+
+    # 3. Export simulating previous release (schedules@10, without kind_default records) and
+    #    import into v11 -> upgrades cleanly without errors!
+    class SchedulesAsV10(SchedulesSection):
+        schema_version = 10
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            from dataclasses import replace as _replace_export
+
+            return _replace_export(
+                exported,
+                records=[r for r in exported.records if r.get("kind") != "kind_default"],
+            )
+
+    v10_sections = tuple(SchedulesAsV10() if s.name == "schedules" else s for s in sections)
+    v10_archive = tmp_path / "v10.uatransfer"
+    export_team(
+        export_source(old_config_path),
+        v10_archive,
+        PASSPHRASE,
+        owner_person_id="usr_owner",
+        sections=v10_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    target_v10 = tmp_path / "dst_v10"
+    with TransferReader.open(v10_archive, PASSPHRASE) as reader:
+        plan_v10 = import_team(reader, target_v10, dry_run=False, sections=sections)
+    assert not any(
+        r.section == "schedules" and r.outcome is RecordOutcome.REFUSED
+        for r in plan_v10.records
+    )

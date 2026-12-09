@@ -10,6 +10,7 @@ loaders would refuse.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_cli import build_parser
 from assistant_gateway.config import GatewayInstanceConfig
+from assistant_gateway.instance_secrets import (
+    NATS_DECISION_ENV_NAMES,
+    uses_local_nats_endpoint,
+)
 from assistant_gateway.onboarding_account_keys import read_handover
 from assistant_gateway.onboarding_engine import (
     OnboardingTemplate,
@@ -111,15 +116,18 @@ def test_environment_mode_writes_no_team_env_and_generates_nothing(
     assert seeded_envs and seeded_envs[0]["ACTIVITY_COLLECTOR_USER_TOKEN"] == PRESENT_VALUE
     missing = {item.name for item in result.missing_secrets}
     assert {
-        "ACCESS_GATEWAY_SIGNING_KEY",
-        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "SECURE_TOOL_BROKER_TOKEN",
         "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
         "WEB_CHAT_AUTH_TOKEN",
     } <= missing
+    assert not {
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+    } & missing, "signing keys left team.env in 0.10"
     # Model keys are not environment secrets: they are saved with /auth model.
     assert "OPENAI_API_KEY" not in missing
     assert "ACTIVITY_COLLECTOR_USER_TOKEN" not in missing, "present in the environment"
-    assert "ACCESS_CONTEXT_VERIFY_KEYS" not in missing, "derived from the signing keys"
     # The typed Exa key is not an environment secret: it waits for the gateway,
     # which links it for the team in the credential store at its first start.
     assert "EXA_API_KEY" not in missing
@@ -134,9 +142,9 @@ def test_missing_secrets_are_named_with_a_fix_and_never_show_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _clear_secret_env(monkeypatch)
-    secret_file = tmp_path / "gateway_key"
+    secret_file = tmp_path / "broker_token"
     secret_file.write_text(PRESENT_VALUE + "\n", encoding="utf-8")
-    monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY_FILE", str(secret_file))
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN_FILE", str(secret_file))
     caplog.set_level(logging.INFO)
 
     result = write_onboarded_instance(
@@ -146,11 +154,10 @@ def test_missing_secrets_are_named_with_a_fix_and_never_show_values(
     )
 
     by_name = {item.name: item for item in result.missing_secrets}
-    assert "ACCESS_GATEWAY_SIGNING_KEY" not in by_name, "a Docker secret file counts as present"
-    scheduler = by_name["ACCESS_SCHEDULER_SIGNING_KEY"]
-    assert "-m scripts.generate_internal_credentials --instance-name swarm" in scheduler.how_to_create
-    assert "--print" in scheduler.how_to_create
-    assert "one-line command" in scheduler.how_to_create
+    assert "SECURE_TOOL_BROKER_TOKEN" not in by_name, "a Docker secret file counts as present"
+    web_chat = by_name["WEB_CHAT_AUTH_TOKEN"]
+    assert "-m scripts.generate_internal_credentials --instance-name swarm" in web_chat.how_to_create
+    assert "--print" in web_chat.how_to_create
     rendered = repr(result.missing_secrets) + caplog.text
     assert PRESENT_VALUE not in rendered
     assert "event=onboarding_secrets_from_environment" in caplog.text
@@ -270,7 +277,8 @@ async def test_web_onboarding_in_environment_mode_saves_no_uploaded_env_and_bloc
     assert complete.status == 200
     assert payload["env_path"] is None
     assert payload["source_env_ignored"] is True
-    assert "ACCESS_GATEWAY_SIGNING_KEY" in {item["name"] for item in payload["missing_secrets"]}
+    assert "SECURE_TOOL_BROKER_TOKEN" in {item["name"] for item in payload["missing_secrets"]}
+    assert "ACCESS_GATEWAY_SIGNING_KEY" not in {item["name"] for item in payload["missing_secrets"]}
     assert "from-upload" not in str(payload)
     assert not (instance_root / "team.env").exists()
     assert (instance_root / "instance_config.yaml").exists(), "the page's remembered folder never moves the instance"
@@ -282,3 +290,31 @@ def _cli_args(tmp_path: Path, *extra: str):
     return build_parser().parse_args(
         ["onboard", "--instance-name", "swarm", "--instance-root", str(tmp_path / "instance"), "--non-interactive", *extra]
     )
+
+
+class _RecordingEnvironment(Mapping[str, str]):
+    """An empty environment that remembers every name looked up in it."""
+
+    def __init__(self) -> None:
+        self.read: list[str] = []
+
+    def __getitem__(self, name: str) -> str:
+        self.read.append(name)
+        raise KeyError(name)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+def test_the_nats_decision_reads_only_the_names_the_team_export_compares(tmp_path: Path) -> None:
+    # The team export compares this decision between the instance's
+    # environment and its own command's by these names
+    # (team_transfer.operator_secrets); a variable the rule starts to read
+    # must join them.
+    environment = _RecordingEnvironment()
+    uses_local_nats_endpoint(_environment_config(tmp_path), environment)
+
+    assert set(environment.read) == set(NATS_DECISION_ENV_NAMES)

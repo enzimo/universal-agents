@@ -32,14 +32,19 @@ from runtime_settings.security import SecurityLayerSettings
 
 BROKER_TOKEN = "SECURE_TOOL_BROKER_TOKEN"
 KEYRING_PASSWORD = "GOG_KEYRING_PASSWORD"
-SIGNING_KEYS = {"ACCESS_GATEWAY_SIGNING_KEY": "gateway-key", "ACCESS_SCHEDULER_SIGNING_KEY": "scheduler-key"}
 MODES = ("broker", "openshell")
 
 
 @pytest.fixture(autouse=True)
 def _no_host_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     # The host running the tests must not supply the names under test.
-    for name in (BROKER_TOKEN, KEYRING_PASSWORD, *SIGNING_KEYS):
+    for name in (
+        BROKER_TOKEN,
+        KEYRING_PASSWORD,
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+    ):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(f"{name}_FILE", raising=False)
     for name in ("SECURE_CLI_ENABLED", "SECURITY_LAYER_MODE"):
@@ -91,7 +96,7 @@ def test_launcher_refuses_to_start_without_the_broker_token_and_names_the_fix(tm
     config = _config(tmp_path)
     env_path = tmp_path / "instance" / "team.env"
 
-    message = missing_secret_refusal(config, env_path, dict(SIGNING_KEYS))
+    message = missing_secret_refusal(config, env_path, {})
 
     assert message is not None
     assert "No SECURE_TOOL_BROKER_TOKEN is set (reason_code=broker_token_missing)" in message
@@ -99,7 +104,7 @@ def test_launcher_refuses_to_start_without_the_broker_token_and_names_the_fix(tm
     assert (
         f"python3 -m scripts.generate_internal_credentials --instance-name tokens --env-file {env_path} --write"
     ) in message
-    assert missing_secret_refusal(config, env_path, {**SIGNING_KEYS, BROKER_TOKEN: "stb_x"}) is None
+    assert missing_secret_refusal(config, env_path, {BROKER_TOKEN: "stb_x"}) is None
 
 
 @pytest.mark.parametrize(

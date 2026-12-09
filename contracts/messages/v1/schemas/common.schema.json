@@ -1,0 +1,2503 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/common.schema.json",
+  "title": "Shared values of protocol 1",
+  "$defs": {
+    "token_id": {
+      "description": "An id that is one NATS subject token. Ids starting with an underscore are reserved for the system; runtime ids starting with x- are reserved, because that sender slot names other installations.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "installation_id": {
+      "description": "An installation: one authority and the hosts it certifies. At most 62 characters, so that x-<installation> is one subject token.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,61}$"
+    },
+    "team_id": {
+      "description": "A team: one NATS subject token of at most 24 characters. A host's credential names its team in the grants of every partition it owns and every pool it runs, so short team ids keep it within max_credential_bytes (README, \"Credential size\"). Ids starting with an underscore are reserved.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$"
+    },
+    "runtime_id": {
+      "description": "One runtime host: a supervisor process that runs agent sessions. Unique within an installation.",
+      "$ref": "#/$defs/token_id"
+    },
+    "agent_id": {
+      "description": "An agent's id: one NATS subject token of at most 32 characters (decision 98 keeps this cap). Credentials name partitions and pools, never agents, so the cap no longer bounds a credential; it bounds the subjects, consumer names and record keys that hold the id (README, \"Partitions\"). A session binds it to a host. A runtime may explicitly restore an id, but this implementation gives a new process's agents fresh ids; an id alone proves no continuity across restarts.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"
+    },
+    "durable_owner_id": {
+      "description": "The stored owner of an Objective or its work records, including manager_scope:<team>:<role>. This is data, never a routing or certificate agent id.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384
+    },
+    "agent_type": {
+      "description": "A kind of agent, which also names its worker pool: one NATS subject token of at most 24 characters, which a host's credential names in each pool's grants (README, \"Credential size\").",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$"
+    },
+    "session_id": {
+      "description": "One run of an agent on one host, named by its agent session certificate. A restart or a move starts a new session.",
+      "$ref": "#/$defs/token_id"
+    },
+    "record_id": {
+      "description": "An id that names a task, command, question or other record. It may hold colons and dots, so it is never used as a subject token.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$"
+    },
+    "message_id": {
+      "description": "A UUIDv7 in lower-case text form.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "idempotency_key": {
+      "description": "The sender's key for one logical send: the kind, a colon, and the unpadded base64url SHA-256 of the RFC 8785 array of the values the registry names (README, \"Idempotency keys\"). The same key always means the same message.",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+:[A-Za-z0-9_-]{43}$"
+    },
+    "kind": {
+      "description": "A message kind or operation name: lower-case words joined by dots. At most 84 characters, so an idempotency key (the kind, a colon and 43 digest characters) stays within 128.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$",
+      "maxLength": 84
+    },
+    "timestamp": {
+      "description": "A UTC time from 1970 to 9999 with exactly three fractional digits. Receivers also refuse dates that do not exist, such as 30 February.",
+      "type": "string",
+      "pattern": "^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "key_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "sha256_digest": {
+      "description": "A SHA-256 digest in unpadded base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "ed25519_signature": {
+      "description": "An Ed25519 signature in unpadded base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    },
+    "ed25519_public_key": {
+      "description": "An Ed25519 public key in unpadded base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "person_ref": {
+      "description": "An opaque reference to a person. It never holds a channel address, name or account id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "delivery_ref": {
+      "description": "An opaque reference to where a person is reached, which only the gateway can resolve: dr_ and at least 16 random characters, so a phone number, chat id or handle can never pass as one.",
+      "type": "string",
+      "pattern": "^dr_[A-Za-z0-9_-]{16,124}$"
+    },
+    "blob_ref": {
+      "description": "A file or long text in the object store, named by its digest.",
+      "type": "object",
+      "properties": {
+        "sha256": {
+          "$ref": "#/$defs/sha256_digest"
+        },
+        "size": {
+          "$ref": "#/$defs/count"
+        },
+        "media_type": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        }
+      },
+      "required": [
+        "sha256",
+        "size",
+        "media_type"
+      ],
+      "additionalProperties": false
+    },
+    "issuer": {
+      "description": "Who signed the frame: the host, by its certificate, and the agent session it signed for. Receivers look the certificate and the session up in their trust store; nothing here is trusted until those records confirm it.",
+      "type": "object",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/installation_id"
+        },
+        "team": {
+          "$ref": "#/$defs/scope_id"
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtime_id"
+        },
+        "agent": {
+          "$ref": "#/$defs/agent_id"
+        },
+        "session": {
+          "$ref": "#/$defs/session_id"
+        },
+        "membership_epoch": {
+          "$ref": "#/$defs/epoch"
+        },
+        "revocation_epoch": {
+          "$ref": "#/$defs/epoch"
+        },
+        "key_id": {
+          "$ref": "#/$defs/key_id"
+        }
+      },
+      "required": [
+        "installation",
+        "team",
+        "runtime",
+        "membership_epoch",
+        "revocation_epoch",
+        "key_id"
+      ],
+      "additionalProperties": false
+    },
+    "audience": {
+      "description": "Who the frame is for. Agents are named by id, never by the host that runs them. Broadcast events name their whole team (target team, id the team id); team services also use the team id. A reply to a request a host sent for no agent (sessions.*) names the host: target host, id and runtime its runtime id. No request is delivered to a host target.",
+      "type": "object",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/installation_id"
+        },
+        "team": {
+          "$ref": "#/$defs/scope_id"
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "pool",
+            "team_services",
+            "team",
+            "edge",
+            "installation_service",
+            "host"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/token_id"
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtime_id"
+        }
+      },
+      "required": [
+        "installation",
+        "team",
+        "target",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "authority_token": {
+      "description": "Proof that work acts for a person, issued by a gateway or scheduler host and bound to one root task, one command or one access request. It names the team the person asked (its audience), and only that team presents it, copied unchanged down a delegation tree. System work, which a schedule runs for no person, carries a scheduler's token that names its schedule and no person. The token names no roles: receivers read the person's current roles and standing from the team's people records. The signature covers the RFC 8785 canonical JSON of the token without its signature, after the domain prefix universal-agents/authority-token/v1 and a newline.",
+      "type": "object",
+      "properties": {
+        "token_id": {
+          "$ref": "#/$defs/message_id"
+        },
+        "issuer": {
+          "type": "object",
+          "properties": {
+            "installation": {
+              "$ref": "#/$defs/installation_id"
+            },
+            "runtime": {
+              "$ref": "#/$defs/runtime_id"
+            },
+            "membership_epoch": {
+              "$ref": "#/$defs/epoch"
+            },
+            "key_id": {
+              "$ref": "#/$defs/key_id"
+            }
+          },
+          "required": [
+            "installation",
+            "runtime",
+            "membership_epoch",
+            "key_id"
+          ],
+          "additionalProperties": false,
+          "description": "The gateway or scheduler host that signed the token, by its certificate."
+        },
+        "audience": {
+          "type": "object",
+          "properties": {
+            "installation": {
+              "$ref": "#/$defs/installation_id"
+            },
+            "team": {
+              "$ref": "#/$defs/team_id"
+            }
+          },
+          "required": [
+            "installation",
+            "team"
+          ],
+          "additionalProperties": false,
+          "description": "The team the person asked; only that team presents the token. Its installation is the issuer's."
+        },
+        "person": {
+          "description": "The person the work is for. Absent only in system work: a scheduler's token that names its schedule_id (README, \"On behalf of a person\").",
+          "$ref": "#/$defs/person_ref"
+        },
+        "bound_to": {
+          "description": "The one record the token is for. Only a root task's binding carries a request id (README, \"On behalf of a person\").",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "root_task"
+                },
+                "id": {
+                  "$ref": "#/$defs/record_id"
+                },
+                "request_id": {
+                  "description": "The person's request the root task belongs to: the id that grants for one request, the change ledger's request rows and the coordination registry are keyed by. Signers use: message_context_<sha256> for a gateway message that can bring files (access_control.ownership), schedule_run_<hex> for a vouched scheduled run (custom_agents.schedule_permits and team_services.scheduler), unvouched_run_<hex> for an unvouched scheduled run whose resolved roles are empty (team_services.scheduler), and task_context_<hex> for other root-task tokens (gateway requests without uploads and scheduler-signed system work); a stored 0.9 context converted at the first 0.10 start keeps its id (or takes unvouched_run_ when converted from a roleless 0.9 scheduler context).",
+                  "$ref": "#/$defs/record_id"
+                }
+              },
+              "required": [
+                "type",
+                "id",
+                "request_id"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "command"
+                },
+                "id": {
+                  "$ref": "#/$defs/record_id"
+                }
+              },
+              "required": [
+                "type",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "access_request"
+                },
+                "id": {
+                  "$ref": "#/$defs/record_id"
+                }
+              },
+              "required": [
+                "type",
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "schedule_id": {
+          "description": "The schedule a scheduled job's run belongs to. Only a scheduler certificate signs it, and a run's schedule comes only from here (README, \"On behalf of a person\").",
+          "$ref": "#/$defs/record_id"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "algorithm": {
+          "const": "ed25519"
+        },
+        "signature": {
+          "$ref": "#/$defs/ed25519_signature"
+        }
+      },
+      "required": [
+        "token_id",
+        "issuer",
+        "audience",
+        "bound_to",
+        "issued_at",
+        "expires_at",
+        "algorithm",
+        "signature"
+      ],
+      "additionalProperties": false
+    },
+    "host_role": {
+      "description": "A host role from the registry's host_roles.",
+      "type": "string",
+      "enum": [
+        "gateway",
+        "lead_host",
+        "worker_host",
+        "team_services",
+        "edge_adapter",
+        "installation_authority",
+        "scheduler"
+      ]
+    },
+    "agent_role": {
+      "description": "An agent's place in its team, from team-topologies.yaml.",
+      "type": "string",
+      "enum": [
+        "lead",
+        "worker"
+      ]
+    },
+    "protocol_label": {
+      "type": "string",
+      "pattern": "^1\\.(0|[1-9][0-9]{0,3})$"
+    },
+    "nats_user_key": {
+      "description": "A NATS user public key (NKey).",
+      "type": "string",
+      "pattern": "^U[A-Z2-7]{55}$"
+    },
+    "application_key": {
+      "description": "A host's or authority's Ed25519 signing key and the id that frames and records name it by.",
+      "type": "object",
+      "properties": {
+        "key_id": {
+          "$ref": "#/$defs/key_id"
+        },
+        "public_key": {
+          "$ref": "#/$defs/ed25519_public_key"
+        }
+      },
+      "required": [
+        "key_id",
+        "public_key"
+      ],
+      "additionalProperties": false
+    },
+    "software": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,6}([-+][0-9A-Za-z.-]{1,32})?$"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "additionalProperties": false
+    },
+    "state_key": {
+      "description": "A key-value key: one to four tokens joined by dots.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}(\\.[A-Za-z0-9_-]{1,64}){0,3}$"
+    },
+    "state_writer": {
+      "description": "Who signed a state record: an installation's authority key, or a host by its certificate.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "authority"
+            },
+            "installation": {
+              "$ref": "#/$defs/installation_id"
+            },
+            "key_id": {
+              "$ref": "#/$defs/key_id"
+            }
+          },
+          "required": [
+            "type",
+            "installation",
+            "key_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "host"
+            },
+            "installation": {
+              "$ref": "#/$defs/installation_id"
+            },
+            "runtime": {
+              "$ref": "#/$defs/runtime_id"
+            },
+            "membership_epoch": {
+              "$ref": "#/$defs/epoch"
+            },
+            "key_id": {
+              "$ref": "#/$defs/key_id"
+            }
+          },
+          "required": [
+            "type",
+            "installation",
+            "runtime",
+            "membership_epoch",
+            "key_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "state_sequence": {
+      "description": "The writer's counter for this key; readers keep the record with the highest one.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "short_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "note_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "long_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768
+    },
+    "time_zone": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_+-]{0,31}(/[A-Za-z0-9_+-]{1,31}){0,2}$"
+    },
+    "tool_id": {
+      "type": "string",
+      "pattern": "^(fn|cli|http|mcp|procedure|code):[a-z0-9][a-z0-9_.-]{0,95}$"
+    },
+    "tool_list": {
+      "description": "The catalog tools a host can run: what an administrator approved with its join (README, \"Access on remote hosts\"). Readers refuse a list that names a tool twice.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/tool_id"
+      },
+      "maxItems": 1024
+    },
+    "action_digest": {
+      "description": "The digest of one exact action, which a one-time approval is bound to.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "credential_key": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$"
+    },
+    "change_record_kind": {
+      "type": "string",
+      "enum": [
+        "memory_fact",
+        "knowledge_page",
+        "schedule",
+        "objective",
+        "heartbeat_item",
+        "file",
+        "staged_change"
+      ]
+    },
+    "custody_token": {
+      "description": "The custody record's revision. A holder learns it from custody.confirmed, which the team services send when they record its claim or a reassignment to it.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "connection_class": {
+      "description": "How a host is connected, approved with its join and named in its certificate: connected hosts (the main machine, servers) are expected to stay connected; intermittent hosts (edge devices, laptops) are expected to be cut off for long stretches. It decides the kind of custody window its holders get (README, \"Custody windows\").",
+      "type": "string",
+      "enum": [
+        "connected",
+        "intermittent"
+      ]
+    },
+    "custody_window": {
+      "description": "How long a holder's custody lasts without a new confirmation (README, \"Custody windows\"). Its kind matches the holder's host certificate: host_record for a connected host, reconnection for an intermittent one.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "A connected host's window: it lasts this many seconds after the holder's last host record write that the store acknowledged, so every host record write renews it. Standard: 300.",
+          "properties": {
+            "renewed_by": {
+              "const": "host_record"
+            },
+            "seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 3600
+            }
+          },
+          "required": [
+            "renewed_by",
+            "seconds"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "An intermittent host's window: it ends at a fixed time, standard 5 days after the confirmation and never more than 7 days after the frame that carries it was issued. Only a new custody.confirmed renews it, which the team services send when the host reconnects.",
+          "properties": {
+            "renewed_by": {
+              "const": "reconnection"
+            },
+            "ends_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          },
+          "required": [
+            "renewed_by",
+            "ends_at"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "task_access_list": {
+      "type": "object",
+      "description": "What one task may use on a host whose certificate names its tools, worked out by the team services with the same access decision as on the main machine and carried in their signed frame (README, \"Access on remote hosts\"). The holder keeps the list with the highest sequence for its task.",
+      "properties": {
+        "sequence": {
+          "description": "Rises with each new list for the task.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "holder": {
+          "$ref": "#/$defs/agent_id"
+        },
+        "task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "root_task_id": {
+          "description": "The person's request the task belongs to: the root task its authority token is bound to.",
+          "$ref": "#/$defs/record_id"
+        },
+        "person": {
+          "description": "The person the work is for. Absent only in system work, whose token names a schedule and no person.",
+          "$ref": "#/$defs/person_ref"
+        },
+        "runtime": {
+          "description": "The holder's host.",
+          "$ref": "#/$defs/runtime_id"
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "ends_at": {
+          "description": "When the list stops counting: the task's end, at most 7 days after issued_at.",
+          "$ref": "#/$defs/timestamp"
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "type": "object",
+            "properties": {
+              "tool_id": {
+                "$ref": "#/$defs/tool_id"
+              },
+              "level": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "write",
+                  "full"
+                ]
+              },
+              "fresh_check": {
+                "description": "The tool runs only with a block list at most 15 minutes old (block_list fresh_seconds); by default tools that spend money or publish as the person.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "tool_id",
+              "level",
+              "fresh_check"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "one_time": {
+          "description": "Approvals for one exact action each. The host uses each once and records the use durably before the action.",
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "approval_id": {
+                "$ref": "#/$defs/record_id"
+              },
+              "tool_id": {
+                "$ref": "#/$defs/tool_id"
+              },
+              "level": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "write",
+                  "full"
+                ]
+              },
+              "action_digest": {
+                "$ref": "#/$defs/action_digest"
+              }
+            },
+            "required": [
+              "approval_id",
+              "tool_id",
+              "level",
+              "action_digest"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "sequence",
+        "holder",
+        "task_id",
+        "root_task_id",
+        "runtime",
+        "issued_at",
+        "ends_at",
+        "tools",
+        "one_time"
+      ],
+      "additionalProperties": false
+    },
+    "contract_sha256": {
+      "description": "The contract digest of the compatibility record (README, \"Versions\"): lowercase hexadecimal SHA-256.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "resource_key": {
+      "description": "Something a person's requests may both change, which coordination claims, checks, notes and waits name (README, \"Coordination between a person's requests\"). The host's trusted code builds it from what the agent named; it is never free text. file:<folder target>, with the folder target grammar of access grants (team/..., agents/..., users/<folder>/... or data/<name>/...; no empty, . or .. part, no backslash and no control character): a folder always ends with a slash, a top folder too (file:team/), and covers everything under it; a file never does. record:<kind>:<id> for a knowledge page (record:knowledge_page:<space>:<page>), a memory fact (record:memory_fact:<bank>:<number>), a schedule, an Objective or a heartbeat item. account:<tool>:<owner> for the team's or the person's account of a tool. A key in a person's own space (a personal page, a usermem fact, the person's account) names the token person's own record.",
+      "type": "string",
+      "pattern": "^(?:file:(?:team|agents|users/(?:[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.\\.[^/\\\\\u0000-\u001f]+)|data/(?:[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.\\.[^/\\\\\u0000-\u001f]+))(?:/|(?:/(?:[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.[^/\\\\.\u0000-\u001f][^/\\\\\u0000-\u001f]*|\\.\\.[^/\\\\\u0000-\u001f]+))+/?)|record:knowledge_page:(?:team|personal):[a-z0-9][a-z0-9-]{0,79}|record:memory_fact:(?:coremem|usermem):[1-9][0-9]{0,15}|record:(?:schedule|objective|heartbeat_item):[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}|account:(?:fn|cli|http|mcp|procedure|code):[a-z0-9][a-z0-9_.-]{0,95}:(?:team|person))$",
+      "maxLength": 1100
+    },
+    "coordination_request_title": {
+      "description": "A request's title: its thread's subject preview, or its schedule's or Objective's name.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "coordination_claim": {
+      "description": "One of the asking person's claims, as its own requests see it.",
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/resource_key"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "ends_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "extensions_left": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "reason": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "claim_id",
+        "resources",
+        "ends_at",
+        "extensions_left",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_note": {
+      "description": "A note one of the asking person's requests left.",
+      "type": "object",
+      "properties": {
+        "note_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "resource": {
+          "$ref": "#/$defs/resource_key"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "written_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "note_id",
+        "resource",
+        "text",
+        "written_at"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_holder": {
+      "description": "Whose claim it is. The asking person's own requests are described in full; another person's request only as \"another team member's request\"; work for no person is team maintenance, the team's own work, whose reason every request sees.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "this_request"
+            },
+            "agent": {
+              "$ref": "#/$defs/agent_id"
+            },
+            "reason": {
+              "$ref": "#/$defs/short_text"
+            }
+          },
+          "required": [
+            "whose",
+            "agent",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "same_person"
+            },
+            "root_task_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "title": {
+              "$ref": "#/$defs/coordination_request_title"
+            },
+            "reason": {
+              "$ref": "#/$defs/short_text"
+            }
+          },
+          "required": [
+            "whose",
+            "root_task_id",
+            "title",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "another_member"
+            }
+          },
+          "required": [
+            "whose"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "team_maintenance"
+            },
+            "reason": {
+              "$ref": "#/$defs/short_text"
+            }
+          },
+          "required": [
+            "whose",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "coordination_seen_claim": {
+      "description": "A live claim on, above or under a resource.",
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "resource": {
+          "$ref": "#/$defs/resource_key"
+        },
+        "relation": {
+          "description": "Where the claimed resource sits: the resource asked about, a folder above it, or something under it.",
+          "type": "string",
+          "enum": [
+            "exact",
+            "above",
+            "below"
+          ]
+        },
+        "ends_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "holder": {
+          "$ref": "#/$defs/coordination_holder"
+        }
+      },
+      "required": [
+        "claim_id",
+        "resource",
+        "relation",
+        "ends_at",
+        "holder"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_own_seen_claim": {
+      "description": "One of the asking request's own live claims on, above or under a resource it asked about, as shared_work.claim lists its own (holder this_request), so the model sees which claim to use, extend or release.",
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "resource": {
+          "$ref": "#/$defs/resource_key"
+        },
+        "relation": {
+          "description": "Where the claimed resource sits: the resource asked about, a folder above it, or something under it.",
+          "type": "string",
+          "enum": [
+            "exact",
+            "above",
+            "below"
+          ]
+        },
+        "ends_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "holder": {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "this_request"
+            },
+            "agent": {
+              "$ref": "#/$defs/agent_id"
+            },
+            "reason": {
+              "$ref": "#/$defs/short_text"
+            }
+          },
+          "required": [
+            "whose",
+            "agent",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "claim_id",
+        "resource",
+        "relation",
+        "ends_at",
+        "holder"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_seen_note": {
+      "description": "A note left on a resource. Another person's note shows only that one exists; team maintenance's shows its text to every request.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "this_request"
+            },
+            "note_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "written_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          },
+          "required": [
+            "whose",
+            "note_id",
+            "text",
+            "written_at"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "same_person"
+            },
+            "note_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "root_task_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "title": {
+              "$ref": "#/$defs/coordination_request_title"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "written_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          },
+          "required": [
+            "whose",
+            "note_id",
+            "root_task_id",
+            "title",
+            "text",
+            "written_at"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "another_member"
+            }
+          },
+          "required": [
+            "whose"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "whose": {
+              "const": "team_maintenance"
+            },
+            "note_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "written_at": {
+              "$ref": "#/$defs/timestamp"
+            }
+          },
+          "required": [
+            "whose",
+            "note_id",
+            "text",
+            "written_at"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "coordination_event": {
+      "description": "Something that happened to a task's coordination that its requester may need to plan around; trusted code adds it, at most one event of each kind, each listing up to eight cases with how many there were (README, \"Coordination between a person's requests\").",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "waited_for_resource"
+            },
+            "waits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "resource": {
+                    "$ref": "#/$defs/resource_key"
+                  },
+                  "ended": {
+                    "type": "string",
+                    "enum": [
+                      "claim_granted",
+                      "record_removed",
+                      "limit_reached"
+                    ]
+                  }
+                },
+                "required": [
+                  "resource",
+                  "ended"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "waits",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "waited_for_request"
+            },
+            "waits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "other_root_task_id": {
+                    "$ref": "#/$defs/record_id"
+                  },
+                  "ended": {
+                    "type": "string",
+                    "enum": [
+                      "request_ended",
+                      "limit_reached"
+                    ]
+                  }
+                },
+                "required": [
+                  "other_root_task_id",
+                  "ended"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "waits",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "wait_refused"
+            },
+            "refusals": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "on": {
+                        "const": "resource"
+                      },
+                      "resource": {
+                        "$ref": "#/$defs/resource_key"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": [
+                          "own_request",
+                          "loop",
+                          "holds_claim"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "on",
+                      "resource",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "on": {
+                        "const": "request"
+                      },
+                      "other_root_task_id": {
+                        "$ref": "#/$defs/record_id"
+                      },
+                      "reason": {
+                        "type": "string",
+                        "enum": [
+                          "own_request",
+                          "loop"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "on",
+                      "other_root_task_id",
+                      "reason"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "refusals",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "write_refused"
+            },
+            "resources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/resource_key"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "resources",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "claim_ran_out"
+            },
+            "resources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/resource_key"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "resources",
+            "total"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "note_left"
+            },
+            "resources": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/resource_key"
+              },
+              "minItems": 1,
+              "maxItems": 8
+            },
+            "total": {
+              "description": "How many times it happened, at least as many as listed.",
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "event",
+            "resources",
+            "total"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "attachment": {
+      "type": "object",
+      "description": "A file sent with a message, held in the object store.",
+      "properties": {
+        "attachment_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "blob": {
+          "$ref": "#/$defs/blob_ref"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "image",
+            "document",
+            "audio",
+            "video",
+            "other"
+          ]
+        },
+        "caption": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      },
+      "required": [
+        "attachment_id",
+        "blob",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "replied_message": {
+      "type": "object",
+      "description": "The message the person replied to.",
+      "properties": {
+        "author": {
+          "type": "string",
+          "enum": [
+            "assistant",
+            "requester",
+            "other"
+          ]
+        },
+        "author_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "shortened": {
+          "type": "boolean"
+        },
+        "quoted_text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "sent_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "author",
+        "text",
+        "shortened"
+      ],
+      "additionalProperties": false
+    },
+    "failure": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "provider_limited"
+            },
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "model_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 240
+            },
+            "status_code": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 599
+            },
+            "attempts": {
+              "$ref": "#/$defs/count"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category",
+            "provider",
+            "model_id",
+            "attempts"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "worker_lost"
+            },
+            "attempts": {
+              "$ref": "#/$defs/count"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category",
+            "attempts"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "admission_refused"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "budget_exhausted"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "deadline_reached"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "not_allowed"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "error"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "category": {
+              "const": "outcome_unknown"
+            },
+            "attempts": {
+              "$ref": "#/$defs/count"
+            },
+            "message": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "category",
+            "attempts"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "question_choice": {
+      "type": "object",
+      "properties": {
+        "choice_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "recommended": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "choice_id",
+        "label",
+        "recommended"
+      ],
+      "additionalProperties": false
+    },
+    "assumption": {
+      "type": "object",
+      "description": "Something the work relied on that later steering may change.",
+      "properties": {
+        "assumption_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "affects": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "maxItems": 20
+        }
+      },
+      "required": [
+        "assumption_id",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "held_action": {
+      "type": "object",
+      "description": "An outward action and how far it got.",
+      "properties": {
+        "action_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "action_type": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,119}$"
+        },
+        "summary": {
+          "$ref": "#/$defs/short_text"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "held",
+            "outcome_unknown",
+            "sent",
+            "completed"
+          ]
+        }
+      },
+      "required": [
+        "action_id",
+        "action_type",
+        "summary",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "decision_ahead": {
+      "type": "object",
+      "description": "A decision the lead made in advance for one task or schedule.",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "forward_result_to_person",
+            "forward_progress_to_person",
+            "forward_steering_to_holders"
+          ]
+        }
+      },
+      "required": [
+        "decision_id",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "access_target": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "tool",
+            "tool_set",
+            "folder"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "credential_field_kind": {
+      "description": "What a credential field holds. The broker treats password, token, api_key, secret, totp and credential_file as secret whatever the field's visibility.",
+      "type": "string",
+      "enum": [
+        "username",
+        "email",
+        "login",
+        "account_id",
+        "service_label",
+        "public_key",
+        "custom",
+        "password",
+        "token",
+        "api_key",
+        "secret",
+        "totp",
+        "credential_file"
+      ]
+    },
+    "credential_visible_kind": {
+      "description": "The field kinds whose value may be shown to agents: never a secret.",
+      "type": "string",
+      "enum": [
+        "username",
+        "email",
+        "login",
+        "account_id",
+        "service_label",
+        "public_key",
+        "custom"
+      ]
+    },
+    "broker_session_id": {
+      "description": "The secure broker's form session: its unpadded base64url random id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16,128}$"
+    },
+    "answer": {
+      "description": "A task's answer: text, or a text file in the object store when it is longer than long_text allows. A result passed on as it is carries the subtask's answer itself, copied by code, and names the subtask.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "form": {
+              "const": "text"
+            },
+            "text": {
+              "$ref": "#/$defs/long_text"
+            },
+            "forwarded_from_task_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "note": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "form",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "form": {
+              "const": "file"
+            },
+            "text_file": {
+              "$ref": "#/$defs/blob_ref"
+            },
+            "forwarded_from_task_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "note": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "form",
+            "text_file"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "access_ask": {
+      "description": "What an access request asks for: access to one target, approval of a staged change, or the person's review of a change another writer made to a record this task wants to change.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "access"
+            },
+            "target": {
+              "$ref": "#/$defs/access_target"
+            },
+            "level": {
+              "type": "string",
+              "enum": [
+                "read",
+                "write",
+                "full"
+              ]
+            },
+            "lifetime": {
+              "type": "string",
+              "enum": [
+                "one_time",
+                "task",
+                "until",
+                "until_revoked"
+              ]
+            },
+            "hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2160
+            },
+            "hand_on": {
+              "type": "boolean"
+            },
+            "action_digest": {
+              "$ref": "#/$defs/action_digest"
+            }
+          },
+          "required": [
+            "type",
+            "target",
+            "level",
+            "lifetime",
+            "hand_on"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "change"
+            },
+            "change_kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "change_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "plan_digest": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            }
+          },
+          "required": [
+            "type",
+            "change_kind",
+            "change_id",
+            "plan_digest"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "A change review: the store refused this task's change because another writer changed the record (change_conflict or needs_person_decision), and the holder asks the person the request works for (README, \"Change reviews\").",
+          "properties": {
+            "type": {
+              "const": "change_review"
+            },
+            "case_id": {
+              "description": "The case the store's refusal named.",
+              "$ref": "#/$defs/record_id"
+            },
+            "question": {
+              "description": "The agent's question to the person, in its own words.",
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "type",
+            "case_id",
+            "question"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "recipient": {
+      "description": "Whom a notice or review is for: the person behind a delivery reference, or the team's administrators.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "person"
+            },
+            "delivery_ref": {
+              "$ref": "#/$defs/delivery_ref"
+            }
+          },
+          "required": [
+            "type",
+            "delivery_ref"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "administrators"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "reply_target": {
+      "description": "Where a task's results, questions, progress, claims and reports go: its requester. A delegation names the delegating agent; a task the gateway starts for a person, or a run of a person's own schedule, names the gateway route that reaches the person (README, \"Replies\").",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "target": {
+              "const": "agent"
+            },
+            "id": {
+              "$ref": "#/$defs/agent_id"
+            }
+          },
+          "required": [
+            "target",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "target": {
+              "const": "edge"
+            },
+            "id": {
+              "$ref": "#/$defs/token_id"
+            }
+          },
+          "required": [
+            "target",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "work_context": {
+      "type": "object",
+      "description": "Where a task sits in its request and how it should run.",
+      "properties": {
+        "origin": {
+          "type": "string",
+          "enum": [
+            "person_request",
+            "delegation",
+            "schedule_run",
+            "system_work",
+            "other_team",
+            "outside_agent"
+          ]
+        },
+        "reply_to": {
+          "$ref": "#/$defs/reply_target"
+        },
+        "root_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "parent_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "conversation_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "follows_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "objective_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "time_zone": {
+          "$ref": "#/$defs/time_zone"
+        },
+        "delivery_ref": {
+          "$ref": "#/$defs/delivery_ref"
+        },
+        "delivery_mode": {
+          "description": "How the gateway delivers to the person: an interactive reply, a scheduled (cron) or deferred message, a heartbeat, or one of the system schedules' modes.",
+          "type": "string",
+          "enum": [
+            "interactive",
+            "cron",
+            "deferred",
+            "heartbeat",
+            "memory_review",
+            "internal_improvement",
+            "knowledge_curation"
+          ]
+        },
+        "started_on_purpose": {
+          "type": "boolean"
+        },
+        "parallel_thread": {
+          "description": "The person started this thread with Web Chat's Run concurrently switch, so the team lead may run it in its own lane beside its other work. Scheduling only; it grants nothing.",
+          "type": "boolean"
+        },
+        "topology": {
+          "type": "string",
+          "enum": [
+            "hub_and_spoke",
+            "same_type_peers",
+            "all_peers",
+            "nested"
+          ]
+        },
+        "intent": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "$ref": "#/$defs/count"
+            },
+            "text": {
+              "$ref": "#/$defs/note_text"
+            }
+          },
+          "required": [
+            "version",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "root_request": {
+          "$ref": "#/$defs/blob_ref"
+        },
+        "deadline": {
+          "type": "object",
+          "properties": {
+            "at": {
+              "$ref": "#/$defs/timestamp"
+            },
+            "rule": {
+              "type": "string",
+              "enum": [
+                "partial_result",
+                "stop",
+                "continue"
+              ]
+            }
+          },
+          "required": [
+            "at",
+            "rule"
+          ],
+          "additionalProperties": false
+        },
+        "expected_offline_until": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decisions_ahead": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/decision_ahead"
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "origin",
+        "reply_to",
+        "root_task_id",
+        "topology"
+      ],
+      "additionalProperties": false
+    },
+    "ledger_snapshot": {
+      "type": "object",
+      "description": "A task's open work, carried by a handback so its new holder keeps the same labels.",
+      "properties": {
+        "plan": {
+          "$ref": "#/$defs/blob_ref"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/blob_ref"
+        },
+        "history_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "delegations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "$ref": "#/$defs/record_id"
+              },
+              "number": {
+                "$ref": "#/$defs/count"
+              },
+              "holder": {
+                "$ref": "#/$defs/agent_id"
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "open",
+                  "standin",
+                  "resolved",
+                  "late_work"
+                ]
+              }
+            },
+            "required": [
+              "task_id",
+              "number",
+              "state"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 200
+        },
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "question_id": {
+                "$ref": "#/$defs/record_id"
+              },
+              "number": {
+                "$ref": "#/$defs/count"
+              },
+              "purpose": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+              }
+            },
+            "required": [
+              "question_id",
+              "number",
+              "purpose"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 50
+        },
+        "assumptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assumption"
+          },
+          "maxItems": 50
+        },
+        "held_actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/held_action"
+          },
+          "maxItems": 50
+        },
+        "counters": {
+          "type": "object",
+          "properties": {
+            "subtask": {
+              "$ref": "#/$defs/count"
+            },
+            "question": {
+              "$ref": "#/$defs/count"
+            },
+            "attachment": {
+              "$ref": "#/$defs/count"
+            },
+            "report": {
+              "$ref": "#/$defs/count"
+            }
+          },
+          "required": [
+            "subtask",
+            "question",
+            "attachment",
+            "report"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "delegations",
+        "questions",
+        "assumptions",
+        "held_actions",
+        "counters"
+      ],
+      "additionalProperties": false
+    },
+    "record_version": {
+      "description": "The version of a stored record that a writer saw, as the store reports it.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "progress_state": {
+      "type": "string",
+      "enum": [
+        "abandoned",
+        "accepted",
+        "cancelled",
+        "completed",
+        "finalizing_plan",
+        "failed",
+        "in_progress",
+        "not_started",
+        "partial",
+        "paused",
+        "preparing",
+        "retrying",
+        "undefined",
+        "waiting"
+      ]
+    },
+    "schedule_action": {
+      "description": "What each run of a schedule does, with schedules.install's action types: task gives the instruction to a model turn; fixed_message sends the text as it is, without a model turn.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "task",
+            "fixed_message"
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "text_content": {
+      "description": "UTF-8 plain text, inline or held in the object store. Use a blob when the whole serialized frame would exceed its size limit.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "inline"
+            },
+            "text": {
+              "$ref": "#/$defs/long_text"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "blob"
+            },
+            "ref": {
+              "$ref": "#/$defs/blob_ref"
+            }
+          },
+          "required": [
+            "type",
+            "ref"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "knowledge_editor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "agent"
+            },
+            "agent_type": {
+              "$ref": "#/$defs/agent_type"
+            }
+          },
+          "required": [
+            "kind",
+            "agent_type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "person"
+            },
+            "person": {
+              "description": "The person, by reference. Absent when the team's people records no longer hold them, such as someone who left the team.",
+              "$ref": "#/$defs/person_ref"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "system"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "knowledge_note": {
+      "description": "An open note whose id can be passed to knowledge.resolve_note.",
+      "type": "object",
+      "properties": {
+        "note_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "content": {
+          "$ref": "#/$defs/text_content"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "created_by": {
+          "$ref": "#/$defs/knowledge_editor"
+        }
+      },
+      "required": [
+        "note_id",
+        "content",
+        "created_at",
+        "created_by"
+      ],
+      "additionalProperties": false
+    },
+    "scope_id": {
+      "description": "A team (at most 24 characters, as team_id), or _install for installation-wide traffic.",
+      "type": "string",
+      "pattern": "^(_install|[A-Za-z0-9][A-Za-z0-9_-]{0,23})$"
+    },
+    "placement_label": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}:[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+    },
+    "certificate_ref": {
+      "type": "object",
+      "properties": {
+        "certificate_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "membership_epoch": {
+          "$ref": "#/$defs/epoch"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256_digest",
+          "description": "SHA-256 of the certificate record's signing bytes (its domain prefix and canonical JSON without the signature), as TrustStore.add records it."
+        }
+      },
+      "required": [
+        "certificate_id",
+        "membership_epoch",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "description": "A host certificate record: its id, membership epoch and digest."
+    },
+    "connection_credential": {
+      "type": "object",
+      "description": "The credential a host connects to NATS with, naming the partitions it owns and the pools it runs, never its agents; it ends no later than the certificate it comes with. Never logged.",
+      "properties": {
+        "type": {
+          "const": "nats_user_jwt"
+        },
+        "jwt": {
+          "type": "string",
+          "description": "At most transport.yaml max_credential_bytes: the generator keeps the two equal.",
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$",
+          "maxLength": 65536
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "type",
+        "jwt",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_resource_notes": {
+      "description": "The notes on one resource, newest first.",
+      "type": "object",
+      "properties": {
+        "resource": {
+          "$ref": "#/$defs/resource_key"
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coordination_seen_note"
+          },
+          "maxItems": 8
+        },
+        "notes_total": {
+          "description": "How many notes there are on it in all.",
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "resource",
+        "notes",
+        "notes_total"
+      ],
+      "additionalProperties": false
+    },
+    "coordination_wait_target": {
+      "description": "What a wait of the asking person's work is for: a resource, or another of the person's requests.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "resource"
+            },
+            "resource": {
+              "$ref": "#/$defs/resource_key"
+            }
+          },
+          "required": [
+            "type",
+            "resource"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "request"
+            },
+            "root_task_id": {
+              "$ref": "#/$defs/record_id"
+            },
+            "title": {
+              "$ref": "#/$defs/coordination_request_title"
+            }
+          },
+          "required": [
+            "type",
+            "root_task_id",
+            "title"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "coordination_own_wait": {
+      "description": "One of the asking request's own waits.",
+      "type": "object",
+      "properties": {
+        "wait_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "task_id": {
+          "description": "The task that waits.",
+          "$ref": "#/$defs/record_id"
+        },
+        "on": {
+          "$ref": "#/$defs/coordination_wait_target"
+        },
+        "ends_by": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "wait_id",
+        "task_id",
+        "on",
+        "ends_by"
+      ],
+      "additionalProperties": false
+    },
+    "busy_claim": {
+      "description": "The claim that made a covered change wait (README, \"Covered changes\"): its id and resource, when it ends, whose kind of request holds it, and how many notes are on the resource. The host reads the holder's description and the notes with shared_work.check when it shows the refusal to the model.",
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "resource": {
+          "$ref": "#/$defs/resource_key"
+        },
+        "ends_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "whose": {
+          "description": "Another of the person's own requests, another team member's request, or team maintenance. A request's own claims never refuse its writes.",
+          "type": "string",
+          "enum": [
+            "same_person",
+            "another_member",
+            "team_maintenance"
+          ]
+        },
+        "notes_total": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "claim_id",
+        "resource",
+        "ends_at",
+        "whose",
+        "notes_total"
+      ],
+      "additionalProperties": false
+    },
+    "partition": {
+      "description": "One partition of a team's queued agent work: FNV-1a (32 bits) over the team id followed by the agent id, modulo the installation's partition count, which is at most transport.yaml partitions.max_count (README, \"Partitions\").",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 127
+    }
+  }
+}

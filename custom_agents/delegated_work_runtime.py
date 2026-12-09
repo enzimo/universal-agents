@@ -18,7 +18,12 @@ The same record drives:
 - automatic retry: a task taken over by another worker (its worker died or lost
   its launch lease) counts one move; after
   ``agent.worker_pools.max_retries_after_worker_loss`` moves the task fails as
-  ``worker_lost`` and its requester decides what to do;
+  ``worker_lost`` and its requester decides what to do. A worker whose process
+  runs another message contract hands its tasks back without any fault
+  (``custom_agents.contract_drain``): the lead saves each hand-back, with its
+  cause, in the team's database before it sends the task out again, so the
+  requester reads it when the next worker's claim arrives, records the move and
+  does not count it;
 - inspection, progress notes and the worker pool controller.
 
 All functions are trusted runtime code; none needs a model turn or the
@@ -28,14 +33,14 @@ execution slot.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from id_generation import new_id
 
-from custom_messages.contracts.control_v1 import ControlInstruction, Instruction
 from custom_messages.contracts.delegated_work_v1 import (
     DelegatedTaskClaimedV1,
     TaskFailureCategory,
@@ -44,7 +49,6 @@ from custom_messages.contracts.delegated_work_v1 import (
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import (
-    ControlType,
     ProgressState,
     RequesterType,
     TaskHistoryImportance,
@@ -54,9 +58,9 @@ from storage.delegated_task_repository import (
     DELEGATED_CANCELLED,
     DELEGATED_FAILED,
     DELEGATED_FINISHED,
-    DELEGATED_QUEUED,
     DelegatedTaskRecordV1,
     DelegatedTaskRepository,
+    DelegationWaitV1,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,6 +150,51 @@ def delegation_holder(agent: Any, subtask_id: str) -> Optional[str]:
     return record.holder_agent_id if record is not None else None
 
 
+def pending_delegation_parents(agent: Any) -> set[str]:
+    """Parents this runtime still waits for, independent of its agent id before recovery. Task lane."""
+
+    manager = agent.task_manager
+    return {
+        parent for subtask in manager.get_pending_subtasks()
+        if (parent := manager.get_parent_task_id(subtask.task.task_id))
+    }
+
+
+def open_delegations_for_owned_parents(agent: Any) -> tuple[DelegatedTaskRecordV1, ...]:
+    """Read the current runtime's pending work by parent, never by a previous requester's id. Task lane."""
+
+    return delegated_tasks(agent).list_open_for_parents(str(agent.team_id), pending_delegation_parents(agent))
+
+
+def waits_for_owned_parents(agent: Any) -> tuple[DelegationWaitV1, ...]:
+    """The waits (check-back times, last progress) of the parents this runtime waits for. Task lane."""
+
+    return delegated_tasks(agent).waits_for_parents(str(agent.team_id), pending_delegation_parents(agent))
+
+
+def current_holders(agent: Any, parent_task_id: str, subtask_ids: Sequence[str]) -> dict[str, str]:
+    """The worker holding each of these delegated subtasks now, by subtask id. Task lane.
+
+    Team-wide task custody first: it names the agent whose saved work holds the
+    subtask, also before that worker's claim reached this requester and after a
+    takeover whose claim is not recorded yet. Then, for subtasks custody does not
+    name, the parent's delegated-task records looked up by team and parent, whoever
+    wrote them: a lead restarted with a new id still finds the records its earlier
+    self wrote (``requester_agent_id`` is that old id). A subtask no worker holds is
+    left out. Raises when either store cannot be read.
+    """
+
+    team_id = str(agent.team_id)
+    wanted = list(dict.fromkeys(subtask_ids))
+    custody = agent.task_manager.runtime_state_store.get_task_custody(team_id, wanted)
+    holders = {task_id: row.holder_agent_id for task_id, row in custody.items() if row.holder_agent_id}
+    if len(holders) < len(wanted):
+        for record in delegated_tasks(agent).list_for_parent(team_id, parent_task_id):
+            if record.task_id in wanted and record.task_id not in holders and record.holder_agent_id:
+                holders[record.task_id] = record.holder_agent_id
+    return holders
+
+
 class DelegatedTaskClaimPending(RuntimeError):
     """Keep a result in broker custody until its worker's claim can be recorded."""
 
@@ -160,6 +209,13 @@ def _persisted_result_holder(agent: Any, task_id: str, parent_id: str | None) ->
     custody = manager.runtime_state_store.get_task_custody(str(agent.team_id), [task_id]).get(task_id)
     if custody is not None:
         return True, custody.holder_agent_id
+    storage_settings = getattr(manager, "storage_settings", None)
+    if storage_settings is not None:
+        from storage.team_custody_repository import TeamCustodyRepository
+
+        team_custody = TeamCustodyRepository(storage_settings).get(str(agent.team_id), task_id)
+        if team_custody is not None and team_custody.holder_agent_id:
+            return True, team_custody.holder_agent_id
     archived = manager.get_task_from_db(task_id, include_all_agents=True)
     if archived is not None:
         matches = (
@@ -404,7 +460,9 @@ async def send_task_claim(
         ),
     )
     try:
-        await agent.team_comms.send_message(message=envelope, routing_key=route)
+        from custom_agents.protocol1_work import send_agent_outbound
+
+        await send_agent_outbound(agent, message=envelope, routing_key=route)
     except Exception:
         # Admitted work has transactional custody even if its announcement
         # fails. A pre-admission rejection has no such record: its claim must
@@ -440,6 +498,14 @@ async def report_held_delegated_tasks(agent: Any) -> int:
     for info in infos:
         if manager.is_terminal_state(info.state) or not info.task.parent_task_id:
             continue
+        if getattr(info.meta, "manager_escalation", None) is not None:
+            # Synthetic lead turns admitted from protocol 1 task.report / task.question have no
+            # team_services task.request custody row and must never emit task.claimed (C31).
+            continue
+        if getattr(info, "protocol1_custody", False) and getattr(info, "awaiting_custody", False):
+            # Protocol1CustodyCoordinator.rearm_awaiting_tasks_on_startup handles awaiting tasks
+            # (emitting recovered task.claimed only when remaining ack_wait > 0, else timing out).
+            continue
         if await send_task_claim(
             agent,
             task_id=info.task.task_id,
@@ -471,31 +537,27 @@ async def send_rejection_claim(
 # -- claims (requester) ------------------------------------------------------------
 
 
-async def send_worker_stop(agent: Any, *, worker_agent_id: str, task_id: str, reason: str) -> None:
-    """Send the stop control for one task straight to the worker holding it."""
+async def send_worker_stop(
+    agent: Any,
+    *,
+    worker_agent_id: Optional[str],
+    task_id: str,
+    reason: str,
+    stop_id: Optional[str] = None,
+    cascade_to_subtasks: bool = True,
+) -> None:
+    """Send a signed protocol 1 ``task.stop`` to the worker holding ``task_id`` (with ``work.team`` copy) or directly to ``work.team``."""
 
-    stop = MessageEnvelope(
-        msg_content=ControlInstruction(
-            type=ControlType.CONTROL_MSG,
-            instruction=Instruction(instruction="stop"),
-            target_task_id=task_id,
-            reason=reason,
-            cascade_to_subtasks=True,
-        ),
-        msg_meta=MessageMeta(
-            from_agent_name=getattr(agent, "name", None),
-            followup_to_task_id=task_id,
-            requester_type=RequesterType.AGENT_REQUESTER,
-            is_response_requested=False,
-        ),
-        msg_header=MessageHeader(
-            from_agent_id=agent.id,
-            to_routing_path=worker_agent_id,
-            response_routing_key=agent.id,
-            agent_signature="",
-        ),
+    from custom_agents.protocol1_control_work import send_protocol1_task_stop
+
+    await send_protocol1_task_stop(
+        agent,
+        task_id=task_id,
+        reason=reason,
+        holder_agent_id=worker_agent_id,
+        stop_id=stop_id,
+        cascade_to_subtasks=cascade_to_subtasks,
     )
-    await agent.team_comms.send_message(message=stop, routing_key=worker_agent_id)
 
 
 def max_retries_after_worker_loss(agent: Any) -> int:
@@ -565,6 +627,7 @@ async def handle_delegated_task_claimed(
             agent.id, claim.task_id, claim.worker_agent_id, holder,
         )
         return
+    handed_over_by = await run(partial(_handed_over_without_fault, agent), claim.task_id)
     outcome = await run(
         partial(
             repository.record_claim,
@@ -573,6 +636,7 @@ async def handle_delegated_task_claimed(
             worker_agent_id=claim.worker_agent_id,
             worker_agent_name=claim.worker_agent_name,
             claimed_at=claim.claimed_at_utc,
+            handed_over_by=handed_over_by,
         )
     )
     if outcome.record is None:
@@ -606,16 +670,48 @@ async def handle_delegated_task_claimed(
     record = outcome.record
     if record is None:
         return
-    await _record_claim_history(agent, claim, record, moved=outcome.moved)
-    if outcome.moved and record.interruptions > max_retries_after_worker_loss(agent):
+    await _record_claim_history(agent, claim, record, moved=outcome.moved, handed_over=outcome.handed_over)
+    if outcome.moved and not outcome.handed_over and record.interruptions > max_retries_after_worker_loss(agent):
         await fail_after_worker_losses(agent, subtask_id=claim.task_id, record=record)
 
 
+def _handed_over_without_fault(agent: Any, task_id: str) -> frozenset[str]:
+    """The workers that handed this task back because their process runs another message contract.
+
+    The lead saves every hand-back with its cause before it sends the task out again
+    (``custom_agents.worker_handback_runtime``), in the team's database, which every agent
+    of the team uses; so a hand-back is saved before the next worker can claim the task.
+    """
+
+    from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_LEASE_LOST
+    from storage.worker_handback_repository import WorkerHandbackRepository
+
+    handbacks = WorkerHandbackRepository(agent.task_manager.storage_settings).list_for_task(str(agent.team_id), task_id)
+    return frozenset(item.worker_agent_id for item in handbacks if item.evidence.cause != WIND_DOWN_LEASE_LOST)
+
+
 async def _record_claim_history(
-    agent: Any, claim: DelegatedTaskClaimedV1, record: DelegatedTaskRecordV1, *, moved: bool
+    agent: Any, claim: DelegatedTaskClaimedV1, record: DelegatedTaskRecordV1, *, moved: bool,
+    handed_over: bool = False,
 ) -> None:
     worker = claim.worker_agent_name or claim.worker_agent_id
-    if moved:
+    if moved and handed_over:
+        summary = (
+            f"Delegated task {claim.task_id} moved to worker {worker} after its previous worker handed it "
+            "back: that worker's process runs another message contract than its installation, so it takes "
+            "no new work. This move does not count toward the retries after a lost worker."
+        )
+        agent._logger.info(
+            "A delegated task moved to another worker after its worker handed it back, as its process runs "
+            "another message contract. event=delegated_task_moved agent_id=%s task_id=%s worker_agent_id=%s "
+            "handed_over=True moves=%s limit=%s",
+            agent.id,
+            claim.task_id,
+            claim.worker_agent_id,
+            record.interruptions,
+            max_retries_after_worker_loss(agent),
+        )
+    elif moved:
         summary = (
             f"Delegated task {claim.task_id} moved to worker {worker} after its previous "
             f"worker was lost ({record.interruptions} time(s))."
@@ -645,6 +741,7 @@ async def _record_claim_history(
             "worker_agent_id": claim.worker_agent_id,
             "recovered": claim.recovered,
             "moves": record.interruptions,
+            "handed_over": handed_over,
         },
     )
 
@@ -711,65 +808,92 @@ async def fail_after_worker_losses(
         resume_parent=True,
         synthetic_context=message,
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is not None:
+        from custom_agents.worker_mediation import cleanup_mediation_for_terminal_subtask
+
+        await cleanup_mediation_for_terminal_subtask(
+            bridge=bridge,
+            subtask_id=subtask_id,
+            reason="request_ended",
+            custody_repo=getattr(bridge, "team_custody_repo", None),
+        )
 
 
 # -- stops (requester) -------------------------------------------------------------
 
 
+def _lookup_stop_target(agent: Any, *, team_id: str, task_id: str) -> tuple[Optional[str], Optional[Any]]:
+    """Read authoritative team custody holder and delegated record on the task lane."""
+
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    holder_id: Optional[str] = None
+    custody_repo = get_team_custody_repository(agent)
+    if custody_repo is not None:
+        custody_row = custody_repo.get(team_id, task_id)
+        if custody_row is not None and custody_row.holder_agent_id:
+            holder_id = custody_row.holder_agent_id
+    record = delegated_tasks(agent).get(team_id, task_id)
+    if not holder_id and record is not None and record.holder_agent_id:
+        holder_id = record.holder_agent_id
+    return holder_id, record
+
+
 async def stop_delegated_task(
     agent: Any, *, parent_task_id: str, subtask_info: Any, reason: str
 ) -> bool:
-    """Stop one delegated task wherever it is.
+    """Stop one delegated task over protocol 1 (``task.stop``, decision 53 / A1).
 
-    Held by a worker (it sent a claim): the stop goes to that worker. Not taken
-    yet: the message is withdrawn from the stream. A task sent to one named
-    worker's own mailbox that worker may already have taken into its inbox, so
-    it also gets the stop. Callers record the cancellation barrier first, and a
-    worker that admits an ended task later is told to stop when it claims it
-    (``handle_delegated_task_claimed``). Nothing is published into a shared
-    queue, where a random free worker would take it.
+    - Held by a worker (or addressed to one named worker's mailbox): sends signed ``task.stop``
+      to ``work.control.<holder>`` with automatic copy-first to ``work.team``.
+    - Unclaimed (pool/queued task with no known holder): sends signed ``task.stop`` directly to
+      ``team_services`` (``work.team``) so ``team_services`` withdraws unclaimed ``task.request``
+      frames from ``UA1_POOL_WORK_<team>`` / partition streams and answers racing claimants with
+      ``custody.moved(reason='withdrawn')``. Requesters never delete directly from work streams.
     """
 
     task_id = subtask_info.task.task_id
-    record = await agent.task_manager.operations_runtime.run(
-        delegated_tasks(agent).get, str(agent.team_id), task_id
+    holder_id, record = await agent.task_manager.operations_runtime.run(
+        partial(_lookup_stop_target, agent),
+        team_id=str(agent.team_id),
+        task_id=task_id,
     )
-    if record is not None and record.holder_agent_id:
-        await send_worker_stop(
-            agent, worker_agent_id=record.holder_agent_id, task_id=task_id, reason=reason
+    if not holder_id:
+        named_worker = (getattr(record, "target_agent_name", None) if record else None) or getattr(
+            subtask_info.meta, "to_agent_name", None
         )
-        return True
-    named_worker = (getattr(record, "target_agent_name", None) if record else None) or getattr(
-        subtask_info.meta, "to_agent_name", None
+        mailbox = getattr(subtask_info.header, "to_routing_path", None)
+        if named_worker and mailbox:
+            holder_id = str(mailbox)
+
+    await send_worker_stop(
+        agent,
+        worker_agent_id=holder_id,
+        task_id=task_id,
+        reason=reason,
     )
-    withdrawn = False
-    if record is not None and record.status == DELEGATED_QUEUED and record.publish_sequence:
-        withdrawn = bool(await agent.team_comms.delete_work_message(record.publish_sequence))
+    if holder_id is None:
         agent._logger.info(
-            "Withdrew a delegated task no worker had taken yet. "
-            "event=delegated_task_withdrawn agent_id=%s task_id=%s parent_task_id=%s "
-            "sequence=%s withdrawn=%s",
+            "Requested team_services withdrawal for an unclaimed delegated task. "
+            "event=delegated_task_withdrawal_requested agent_id=%s task_id=%s parent_task_id=%s",
             agent.id,
             task_id,
             parent_task_id,
-            record.publish_sequence,
-            withdrawn,
         )
-        if withdrawn or not named_worker:
-            return True
-    mailbox = getattr(subtask_info.header, "to_routing_path", None)
-    if named_worker and mailbox:
-        await send_worker_stop(agent, worker_agent_id=str(mailbox), task_id=task_id, reason=reason)
-        return True
-    agent._logger.warning(
-        "Could not reach the worker of a delegated task to stop it; its cancellation "
-        "record still makes a worker refuse it. event=delegated_task_stop_unrouted "
-        "agent_id=%s task_id=%s parent_task_id=%s",
-        agent.id,
-        task_id,
-        parent_task_id,
-    )
-    return False
+    return True
+
+
+def register_expired_delegation_hook() -> None:
+    """Register the expired delegated ``task.request`` handler (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_expired_delegation_handler
+
+    register_expired_delegation_handler(end_unpublished_delegation)
+
+
+if "custom_agents.protocol1_work" in sys.modules:
+    register_expired_delegation_hook()
 
 
 __all__ = [
@@ -786,6 +910,7 @@ __all__ = [
     "record_publication",
     "record_publish_sequence",
     "register_delegated_task_endings",
+    "register_expired_delegation_hook",
     "report_held_delegated_tasks",
     "send_task_claim",
     "send_worker_stop",

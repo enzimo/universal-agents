@@ -52,8 +52,10 @@ publish them. For each one, oldest first:
    work the note into its page (`knowledge_write` with the page's revision), then
    `resolve_knowledge_note(merged=true)`; dismiss notes that are wrong or
    already covered.
-3. `knowledge_problems`: fix broken links, merge duplicate pages, and check
-   stale pages; archive what is no longer true. To merge, read both pages, then
+3. `knowledge_problems`: fix broken links, merge duplicate pages, check
+   stale pages (archive what is no longer true), and review `high_revision_pages`
+   (pages with 20 or more revisions; every revision is kept forever, so consider
+   stabilizing or splitting frequently edited pages). To merge, read both pages, then
    `merge_knowledge_pages` with the page to keep as `target`, the merged text
    of both as `body`, and both revisions. The other page is archived and its
    name leads to the kept page, so links to it keep working.

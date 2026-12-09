@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
+from custom_transport.unexpected_close import UnexpectedCloseHandler
 from default_values import TRANSPORT_DEFAULTS
 from id_generation import new_id
+
+
+def _process_host_runtime() -> Optional[str]:
+    """This process's message host id (``custom_agents.agent_host``), or None without the launcher."""
+
+    from custom_agents.agent_requests import process_host
+
+    host = process_host()
+    return None if host is None else host.profile.runtime
 
 
 class TeamComms(BaseModel):
@@ -33,16 +40,36 @@ class TeamComms(BaseModel):
     nats_max_deliver: int = Field(default=TRANSPORT_DEFAULTS.max_deliver.value)
     nats_duplicate_window_seconds: float = Field(default=TRANSPORT_DEFAULTS.duplicate_window_seconds.value)
     nats_work_max_age_seconds: Optional[float] = Field(default=TRANSPORT_DEFAULTS.work_max_age_seconds.value)
-    nats_presence_max_age_seconds: Optional[float] = Field(default=TRANSPORT_DEFAULTS.presence_max_age_seconds.value)
     nats_process_consumer_inactive_threshold_seconds: float = Field(
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_user: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_user.value)
-    nats_password: Optional[str] = Field(default=TRANSPORT_DEFAULTS.nats_password.value)
-    nats_credentials_file: Optional[str] = Field(default=TRANSPORT_DEFAULTS.credentials_file.value)
     nats_adapter: Optional[NatsTransportAdapter] = None
     _logger: logging.Logger = PrivateAttr(default_factory=lambda: logging.getLogger(__name__))
+    _protocol1_outbound_dispatcher: Optional[
+        Callable[[MessageEnvelope, Optional[str]], Awaitable[bool]]
+    ] = PrivateAttr(default=None)
+    # What the process does if the connection closes for good (custom_transport.unexpected_close).
+    _unexpected_close_handler: Optional[UnexpectedCloseHandler] = PrivateAttr(default=None)
+
+    def set_protocol1_outbound_dispatcher(
+        self,
+        dispatcher: Optional[Callable[[MessageEnvelope, Optional[str]], Awaitable[bool]]],
+    ) -> None:
+        """Install the shared protocol 1 outbound boundary for durable messages."""
+
+        self._protocol1_outbound_dispatcher = dispatcher
+
+    def set_unexpected_close_handler(self, handler: Optional[UnexpectedCloseHandler]) -> None:
+        """Install the callback the adapter calls if NATS closes unexpectedly.
+
+        The adapter is created lazily, so the handler is kept here and given to
+        it on creation, or at once when it already exists.
+        """
+
+        self._unexpected_close_handler = handler
+        if self.nats_adapter is not None:
+            self.nats_adapter.set_unexpected_close_handler(handler)
 
     def configure_transport(
         self,
@@ -60,13 +87,9 @@ class TeamComms(BaseModel):
         nats_max_deliver: int = TRANSPORT_DEFAULTS.max_deliver.value,
         nats_duplicate_window_seconds: float = TRANSPORT_DEFAULTS.duplicate_window_seconds.value,
         nats_work_max_age_seconds: Optional[float] = TRANSPORT_DEFAULTS.work_max_age_seconds.value,
-        nats_presence_max_age_seconds: Optional[float] = TRANSPORT_DEFAULTS.presence_max_age_seconds.value,
         nats_process_consumer_inactive_threshold_seconds: float = (
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value
         ),
-        nats_user: Optional[str] = TRANSPORT_DEFAULTS.nats_user.value,
-        nats_password: Optional[str] = TRANSPORT_DEFAULTS.nats_password.value,
-        nats_credentials_file: Optional[str] = TRANSPORT_DEFAULTS.credentials_file.value,
     ) -> None:
         self.team_id = team_id
         self.named_agent_type_queue_map = dict(named_agent_type_queue_map or {})
@@ -83,22 +106,11 @@ class TeamComms(BaseModel):
             nats_duplicate_window_seconds or TRANSPORT_DEFAULTS.duplicate_window_seconds.value
         )
         self.nats_work_max_age_seconds = nats_work_max_age_seconds
-        self.nats_presence_max_age_seconds = nats_presence_max_age_seconds
         self.nats_process_consumer_inactive_threshold_seconds = float(
             nats_process_consumer_inactive_threshold_seconds
         )
-        self.nats_user = nats_user
-        self.nats_password = nats_password
-        self.nats_credentials_file = nats_credentials_file
         if self.nats_adapter is not None:
-            self.nats_adapter.mapper = self._nats_mapper(team_id)
-
-    def _nats_mapper(self, team_id: Optional[str] = None) -> NatsSubjectMapper:
-        return NatsSubjectMapper(
-            team_id=team_id or self.team_id or "NO_TEAM",
-            subject_prefix=self.nats_subject_prefix,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-        )
+            self.nats_adapter.team_id = team_id or self.team_id or "NO_TEAM"
 
     def _ensure_nats_adapter(self, team_id: Optional[str] = None) -> NatsTransportAdapter:
         if self.nats_adapter is None:
@@ -114,16 +126,16 @@ class TeamComms(BaseModel):
                     max_deliver=self.nats_max_deliver,
                     duplicate_window_seconds=self.nats_duplicate_window_seconds,
                     work_max_age_seconds=self.nats_work_max_age_seconds,
-                    presence_max_age_seconds=self.nats_presence_max_age_seconds,
                     process_consumer_inactive_threshold_seconds=(
                         self.nats_process_consumer_inactive_threshold_seconds
                     ),
-                    user=self.nats_user,
-                    password=self.nats_password,
-                    credentials_file=self.nats_credentials_file,
+                    # Protocol 1 replies to this process's host arrive under its own inbox
+                    # (_INBOX.<host>.): the host joins and opens sessions on this connection.
+                    reply_inbox_runtime=_process_host_runtime(),
                 ),
-                mapper=self._nats_mapper(team_id),
+                team_id=team_id or self.team_id or "NO_TEAM",
                 logger=self._logger,
+                on_unexpected_close=self._unexpected_close_handler,
             )
         return self.nats_adapter
 
@@ -131,63 +143,19 @@ class TeamComms(BaseModel):
         self,
         message: MessageEnvelope,
         routing_key: str | None = None,
-        message_exchange=None,
-        *,
-        team_id: Optional[str] = None,
-        ttl_seconds: Optional[float] = None,
-    ) -> Optional[int]:
-        """Publish durably; return the work stream sequence the message got, if any."""
-        _ = message_exchange
+    ) -> None:
+        """Dispatch a structured message through the agent's protocol 1 outbound boundary."""
         if not routing_key:
             routing_key = message.msg_header.to_routing_path
-        adapter = self._ensure_nats_adapter()
-        previous_mapper = adapter.mapper
-        if team_id and team_id != self.team_id:
-            adapter.mapper = self._nats_mapper(team_id)
-        try:
-            if team_id and team_id != self.team_id and self.nats_jetstream_enabled:
-                await adapter.validate_streams()
-            ack = await adapter.publish(
-                envelope=message,
-                routing_key=str(routing_key),
-                options=TransportPublishOptions(
-                    durable=True,
-                    ttl_seconds=ttl_seconds,
-                    idempotency_key=message.msg_header.idempotency_key or message.msg_header.message_id,
-                ),
+        dispatcher = self._protocol1_outbound_dispatcher
+        if dispatcher is None:
+            raise RuntimeError(
+                f"Cannot send {type(message.msg_content).__name__} to {routing_key!r}: "
+                "no protocol 1 outbound dispatcher is attached to TeamComms."
             )
-        finally:
-            adapter.mapper = previous_mapper
-        sequence = getattr(ack, "seq", None)
-        return int(sequence) if isinstance(sequence, int) else None
-
-    async def delete_work_message(self, sequence: int) -> bool:
-        """Withdraw one message from the team's work stream (a task nobody took)."""
-
-        return await self._ensure_nats_adapter().delete_work_message(sequence)
-
-    async def broadcast_message(
-        self,
-        message: MessageEnvelope,
-        team_id: str,
-        broadcast_exchange: Optional[str] = None,
-    ) -> None:
-        _ = broadcast_exchange
-        try:
-            adapter = self._ensure_nats_adapter(team_id)
-            is_presence = isinstance(message.msg_content, AgentStatus)
-            await adapter.publish(
-                envelope=message,
-                routing_key=str(message.msg_header.to_routing_path or ""),
-                options=TransportPublishOptions(
-                    durable=is_presence,
-                    broadcast=not is_presence,
-                    presence=is_presence,
-                    # Presence retention belongs to its stream. A shorter
-                    # message TTL would discard still-retained replay data.
-                    ttl_seconds=None if is_presence else 180.0,
-                    idempotency_key=message.msg_header.idempotency_key or message.msg_header.message_id,
-                ),
+        handled = await dispatcher(message, str(routing_key) if routing_key else None)
+        if not handled:
+            raise RuntimeError(
+                f"Protocol 1 outbound dispatcher declined {type(message.msg_content).__name__} "
+                f"for routing_key={routing_key!r}."
             )
-        except Exception:
-            self._logger.exception("Failed to publish NATS broadcast message.")

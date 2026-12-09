@@ -22,7 +22,6 @@ database (``storage.worker_pool_repository``), always inside the ceilings.
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -30,14 +29,6 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from default_values import AGENT_DEFAULTS
 
 _DEFAULTS = AGENT_DEFAULTS.worker_pools.value
-# Default failure-history lookback window (matching the hourly launch-rate
-# window) and upper bound on configured start-failure backoff delays. When
-# start_failure_max_backoff_seconds is configured high enough that two
-# consecutive max-backoff waits plus startup time exceed one hour, the
-# controller widens its start_history lookback dynamically
-# (``custom_agents.worker_pool_controller.start_failure_memory``).
-START_FAILURE_MEMORY_SECONDS: float = 3600.0
-START_FAILURE_MEMORY = timedelta(seconds=START_FAILURE_MEMORY_SECONDS)
 
 
 class ProviderLimitSettings(BaseModel):
@@ -97,16 +88,6 @@ class WorkerPoolsConfig(BaseModel):
         default=_DEFAULTS["scale_up_wait_seconds"], ge=0, le=3600
     )
     max_starts_per_pass: int = Field(default=_DEFAULTS["max_starts_per_pass"], ge=1, le=100)
-    start_failure_backoff_seconds: float = Field(
-        default=_DEFAULTS["start_failure_backoff_seconds"],
-        gt=0,
-        le=START_FAILURE_MEMORY_SECONDS,
-    )
-    start_failure_max_backoff_seconds: float = Field(
-        default=_DEFAULTS["start_failure_max_backoff_seconds"],
-        gt=0,
-        le=START_FAILURE_MEMORY_SECONDS,
-    )
     capacity_warning_ratio: float = Field(
         default=_DEFAULTS["capacity_warning_ratio"], ge=0.5, le=1.0
     )
@@ -136,11 +117,6 @@ class WorkerPoolsConfig(BaseModel):
             raise ValueError(
                 "agent.worker_pools.max_workers_per_type_ceiling must not exceed "
                 "max_total_workers_per_team"
-            )
-        if self.start_failure_max_backoff_seconds < self.start_failure_backoff_seconds:
-            raise ValueError(
-                "agent.worker_pools.start_failure_max_backoff_seconds must be >= "
-                "start_failure_backoff_seconds"
             )
         return self
 
@@ -232,8 +208,6 @@ def move_worker_capacity_settings(document: dict[str, Any]) -> list[str]:
 __all__ = [
     "ProgressNoticeSettings",
     "ProviderLimitSettings",
-    "START_FAILURE_MEMORY",
-    "START_FAILURE_MEMORY_SECONDS",
     "WORKER_POOLS_PATH",
     "WorkerPoolsConfig",
     "move_worker_capacity_settings",

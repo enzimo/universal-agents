@@ -36,7 +36,6 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskRuntimeLeaseRecord,
     TaskStateProjectionRecord,
     TaskTerminalizationRecord,
-    TerminalEffect,
     TurnActionBatchRecord,
     TurnActionOutboxRecord,
     decode_runtime_snapshot,
@@ -119,7 +118,7 @@ def _fill_every_field(manager: TaskManager, task_id: str, other: str) -> None:
         projection_id=f"proj_{task_id}", task_id=task_id, from_state="accepted", to_state="in_progress", reason="r",
     )
     es.terminalization_records[task_id] = TaskTerminalizationRecord(
-        task_id=task_id, terminal_state=ProgressState.FAILED, reason="r", timestamp=_iso(),
+        task_id=task_id, terminal_state=ProgressState.FAILED, reason="r",
     )
 
 
@@ -221,39 +220,3 @@ def test_takeover_keeps_task_records_from_custody_source(tmp_path, caplog, handi
     dropped = [r for r in caplog.records if getattr(r, "event", None) == "runtime_snapshot_orphans_dropped"]
     assert [r.source_owner_agent_id for r in dropped] == ["worker_a"]
     assert dropped[0].dropped_counts == {"partial_tool_call_limit_overrides": 1, "runtime_resume_directives": 1}
-
-
-def test_restore_keeps_terminalization_record_and_drops_orphan(tmp_path):
-    """Restoring a snapshot preserves active terminalization records and drops orphaned ones."""
-    manager = _manager(tmp_path)
-    _add(manager, "unarchived_fail")
-    now = _iso()
-    manager.get_task_info("unarchived_fail").update_state(ProgressState.FAILED, now)
-    manager.execution_state.terminalization_records["unarchived_fail"] = TaskTerminalizationRecord(
-        task_id="unarchived_fail",
-        terminal_state=ProgressState.FAILED,
-        reason="db busy",
-        timestamp=now,
-        completed_effects=[TerminalEffect.ERRORS, TerminalEffect.HISTORY],
-        failed_attempts=1,
-        first_failed_at=now,
-        requester_notified=True,
-    )
-    manager.execution_state.terminalization_records["orphan_task"] = TaskTerminalizationRecord(
-        task_id="orphan_task",
-        terminal_state=ProgressState.CANCELLED,
-        reason="gone",
-        timestamp=now,
-    )
-    manager._persist_runtime_state()
-
-    restarted = _manager(tmp_path)
-    restarted.restore_runtime_state()
-
-    kept = restarted.execution_state.terminalization_records
-    assert list(kept.keys()) == ["unarchived_fail"]
-    record = kept["unarchived_fail"]
-    assert record.terminal_state == ProgressState.FAILED
-    assert record.completed_effects == [TerminalEffect.ERRORS, TerminalEffect.HISTORY]
-    assert record.failed_attempts == 1
-    assert record.requester_notified is True

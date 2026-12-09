@@ -6,7 +6,11 @@ import logging
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Protocol
 
-from assistant_gateway.application.delivery_projection import DeliveryPersonMismatch, GatewayDeliveryProjection
+from assistant_gateway.application.delivery_projection import (
+    DeliveryPersonMismatch,
+    GatewayDeliveryProjection,
+    UnknownDeliveryRefError,
+)
 from assistant_gateway.application.delivery_presentation import (
     GatewayDeliveryPresentation,
 )
@@ -207,9 +211,10 @@ class GatewayUnsolicitedDeliveryApplication:
                 rendered_text=rendered_text,
                 request_record=prepared.request_record,
             )
-        except DeliveryPersonMismatch:
-            # Logged by the projection: never deliver to the wrong person. The
-            # request still ended; leaving it running would hold the thread.
+        except (DeliveryPersonMismatch, UnknownDeliveryRefError):
+            # Logged by the projection: never deliver to the wrong person or
+            # guess a target for an unknown delivery reference. The request
+            # still ended; leaving it running would hold the thread.
             if finished_task_id is not None and prepared.correlation_id and (
                 prepared.request_record is None or prepared.request_record.matches_task(finished_task_id)
             ):
@@ -239,11 +244,14 @@ class GatewayUnsolicitedDeliveryApplication:
                 isinstance(content, TaskQuery)
                 and content.query_type == MessageMetaType.REQUEST
             ):
+                header = getattr(envelope, "msg_header", None)
                 shown = self._question_event(
                     content,
                     delivery_event=delivery_event,
                     correlation_id=prepared.correlation_id,
                     rendered_text=rendered_text,
+                    asking_agent_id=getattr(header, "from_agent_id", None),
+                    asking_agent_role=getattr(header, "asking_agent_role", None),
                 )
                 if shown is None:
                     return
@@ -304,6 +312,8 @@ class GatewayUnsolicitedDeliveryApplication:
         delivery_event: GatewayDeliveryEvent,
         correlation_id: str | None,
         rendered_text: str,
+        asking_agent_id: str | None = None,
+        asking_agent_role: str | None = None,
     ) -> GatewayDeliveryEvent | None:
         """Keep an arriving question and return what the chat shows, if anything.
 
@@ -325,6 +335,8 @@ class GatewayUnsolicitedDeliveryApplication:
             conversation_id=delivery_event.conversation_id,
             query=content,
             rendered_text=rendered_text,
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
         )
         if arrival.display == QuestionDisplay.QUESTION:
             return delivery_event
@@ -433,17 +445,13 @@ class GatewayInboundMessageApplication:
         *,
         delivery: GatewayUnsolicitedDeliveryApplication,
         unmatched_credential_handler: Callable[[MessageEnvelope], Awaitable[bool]],
-        late_guidance_status_handler: Callable[[MessageEnvelope], Awaitable[bool]],
     ) -> None:
         self._delivery = delivery
         self._unmatched_credential_handler = unmatched_credential_handler
-        self._late_guidance_status_handler = late_guidance_status_handler
 
     async def handle(self, envelope: MessageEnvelope) -> None:
-        """Settle late guidance answers and unmatched credential results, otherwise deliver."""
+        """Settle unmatched credential results, otherwise deliver."""
 
-        if await self._late_guidance_status_handler(envelope):
-            return
         if await self._unmatched_credential_handler(envelope):
             return
         await self._delivery.deliver(self._delivery.prepare(envelope))

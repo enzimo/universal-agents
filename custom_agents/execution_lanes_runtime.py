@@ -40,7 +40,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.execution_lanes import MAX_PARALLEL_LANES, is_parallel_lane, lane_for_task, lanes_for_messages
+from custom_agents.execution_lanes import (
+    MAX_PARALLEL_LANES,
+    is_parallel_lane,
+    lane_for_task,
+    lanes_for_messages,
+    root_of_lane,
+)
 from custom_agents.pending_work_runtime import (
     retry_lane_after_failure,
     schedule_parallel_lanes,
@@ -92,6 +98,12 @@ async def messages_in_lane(agent: Any, lane: str) -> set[str]:
     lanes = await agent.task_manager.operations_runtime.run(partial(lanes_for_messages, agent.task_manager), contents)
     return {message_id for message_id, message_lane in lanes.items() if message_lane == lane}
 
+
+
+async def interrupt_responses_in_lane(agent: Any, lane: str) -> list[str]:
+    """Tasks of the given lane whose paused turns can resume now (an answer arrived)."""
+
+    return [task_id for task_id in list(agent._pending_interrupt_responses) if await lane_of(agent, task_id) == lane]
 
 
 async def drainable_mailbox_roots(agent: Any) -> list[str]:
@@ -160,6 +172,10 @@ async def continue_main_lane(agent: Any) -> bool:
     """
 
     while agent._can_continue_pending_work():
+        resumable = await interrupt_responses_in_lane(agent, MAIN_LANE)
+        if resumable:
+            await agent._resume_interrupted_task_turn(resumable[0])
+            continue
         drained = await drain_lane_messages(agent, MAIN_LANE, available=agent._can_continue_pending_work)
         if drained is False:
             return False
@@ -191,6 +207,8 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         if is_parallel_lane(lane) and lane not in lanes:
             lanes.append(lane)
 
+    for task_id in list(agent._pending_interrupt_responses):
+        add(await lane_of(agent, task_id))
     if agent.deferred_inbox:
         contents = [
             (envelope.msg_header.message_id, envelope.msg_content) for envelope in agent.deferred_inbox.messages
@@ -203,6 +221,20 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         add(await lane_of(agent, root_task_id))
     for lane in await run(partial(queued_parallel_lanes, agent.task_manager)):
         add(lane)
+    # Within the fixed MAX_PARALLEL_LANES cap, give priority-steered parallel
+    # lanes first claim on any freed slot ahead of ordinary parallel lanes (C01).
+    steering_coord = getattr(agent, "_lead_steering_coordinator", None)
+    is_priority = getattr(steering_coord, "is_priority_requested", None)
+    if callable(is_priority) and len(lanes) > 1:
+        priority_lanes: list[str] = []
+        other_lanes: list[str] = []
+        for lane in lanes:
+            root_id = root_of_lane(lane)
+            if root_id and is_priority(root_id):
+                priority_lanes.append(lane)
+            else:
+                other_lanes.append(lane)
+        lanes = priority_lanes + other_lanes
     return lanes
 
 
@@ -279,34 +311,52 @@ def forget_lane_worker(agent: Any, lane: str, task: asyncio.Task[Any]) -> None:
 
 
 async def run_parallel_lane(agent: Any, lane: str) -> None:
-    """Run one parallel request's waiting work, one turn at a time, beside the main lane."""
+    """Run one parallel request's waiting work, one turn at a time, beside the main lane.
+
+    Holds ``lane`` directly via ``_execution_lanes.hold(lane)`` instead of announcing ``busy``
+    up front so an idle start (zero work found) never emits spurious ``busy``/``idle`` flips;
+    each real work turn announces ``busy`` once through ``_execution_scope`` / ``mark_announced``
+    before model invocation starts (B5, C25), and ``idle`` is announced once after releasing
+    ``lane`` whenever ``busy`` was announced during the run.
+    """
 
     state: ParallelLanes = agent._parallel_lanes
+    steps = 0
+    was_announced = False
     try:
-        async with agent._execution_scope(lane):
-            agent._logger.info(
-                "A parallel request's lane started. event=parallel_lane_started agent_id=%s lane=%s",
-                agent.id,
-                lane,
-            )
-            steps = 0
-            while not (agent.paused or agent._should_exit.is_set()):
-                try:
-                    progressed = await run_lane_step(agent, lane)
-                except Exception:
-                    agent._logger.exception(
-                        "A parallel request's lane failed. event=parallel_lane_failed agent_id=%s lane=%s",
-                        agent.id,
-                        lane,
-                    )
-                    retry_lane_after_failure(agent, lane)
-                    return
-                if not progressed:
-                    break
-                steps += 1
-            _note_idle_start(agent, lane, idle=steps == 0)
+        async with agent._execution_lanes.hold(lane):
+            try:
+                agent._logger.info(
+                    "A parallel request's lane started. event=parallel_lane_started agent_id=%s lane=%s",
+                    agent.id,
+                    lane,
+                )
+                while not (agent.paused or agent._should_exit.is_set()):
+                    try:
+                        progressed = await run_lane_step(agent, lane)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        agent._logger.exception(
+                            "A parallel request's lane failed. event=parallel_lane_failed agent_id=%s lane=%s",
+                            agent.id,
+                            lane,
+                        )
+                        retry_lane_after_failure(agent, lane)
+                        return
+                    if not progressed:
+                        break
+                    steps += 1
+                _note_idle_start(agent, lane, idle=steps == 0)
+            finally:
+                is_ann = getattr(agent._execution_lanes, "is_announced", None)
+                was_announced = bool(is_ann(lane)) if callable(is_ann) else (steps > 0)
     finally:
-        # Drop the parallel lane's Strands agent when its worker finishes.
+        if was_announced:
+            announce = getattr(agent, "_announce_execution_state", None)
+            if callable(announce):
+                await announce()
+        # Its Strands agent goes with it; an interrupted session keeps its own.
         state.parts.pop(lane, None)
 
 
@@ -338,6 +388,10 @@ def _note_idle_start(agent: Any, lane: str, *, idle: bool) -> None:
 async def run_lane_step(agent: Any, lane: str) -> bool:
     """Do the lane's next piece of work in the order the main drain uses; False when none is left."""
 
+    resumable = await interrupt_responses_in_lane(agent, lane)
+    if resumable:
+        await agent._resume_interrupted_task_turn(resumable[0])
+        return True
     drained = await drain_lane_messages(
         agent, lane, available=lambda: not (agent.paused or agent._should_exit.is_set())
     )
@@ -383,11 +437,12 @@ def release_lane(agent: Any, owner: asyncio.Task[Any], lane: str) -> None:
 def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
     """The Strands agent a turn in ``lane`` calls: the agent's main one, or the parallel lane's own.
 
-    A parallel lane builds its own when it has none or when the model was
-    rebuilt since. It is dropped when the lane's worker ends
+    A parallel lane builds its own when it has none, when the model was rebuilt
+    since, or when its agent still holds an interrupt (a paused turn keeps it
+    for its resume). It is dropped when the lane's worker ends
     (``run_parallel_lane``), or when another holder releases the lane while no
-    worker runs for it (``release_lane``). The main agent is bound at a turn's
-    start instead (``task_steering_runtime.bind_turn_strands_agent``).
+    worker runs for it (``release_lane``). The main agent is rotated at a turn's start
+    instead (``task_steering_runtime.ensure_fresh_strands_agent_for_new_turn``).
     """
 
     main: StrandsParts = agent._strands_parts
@@ -395,9 +450,13 @@ def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
         return main
     state: ParallelLanes = agent._parallel_lanes
     parts = state.parts.get(lane)
-    if parts is None or parts.generation != agent._strands_generation:
-        # A rebuild after a model change keeps the request's loaded tool groups.
-        carried = parts.loaded if parts is not None else None
+    held = parts is not None and any(
+        session.strands is parts for session in agent._interrupted_turn_sessions.values()
+    )
+    if parts is None or parts.generation != agent._strands_generation or parts.replace_before_next_turn or held:
+        # A rebuild after a model change keeps the request's loaded tool groups
+        # (PR #57 review: they were dropped); a paused turn keeps its own.
+        carried = parts.loaded if parts is not None and not held else None
         parts = agent._new_strands_parts(loaded=carried)
         state.parts[lane] = parts
         agent._logger.info(
@@ -415,6 +474,7 @@ __all__ = [
     "drain_lane_messages",
     "drainable_mailbox_roots",
     "forget_lane_worker",
+    "interrupt_responses_in_lane",
     "lane_of",
     "lanes_in_use",
     "mailbox_roots_in_lane",

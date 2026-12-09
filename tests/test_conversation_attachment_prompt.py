@@ -61,12 +61,10 @@ from tests.conversation_attachment_support import (
     _lead,
 )
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
-    _gateway_meta,
     _no_background_work,
     _send,
     _upload,
     _verify_keys,
-    statuses,
 )
 
 pytestmark = pytest.mark.integration
@@ -162,7 +160,6 @@ def _photo_id(lead: Any) -> str:
     return lead._conversation_store.get_turn_by_task_id(FIRST)["attachments"][0]["attachment_id"]
 
 
-@pytest.mark.usefixtures("statuses")
 @pytest.mark.asyncio
 async def test_the_prompt_lists_earlier_and_mid_request_files_but_not_the_current_requests(
     lead: Any, layout: InstanceLayout
@@ -178,8 +175,8 @@ async def test_the_prompt_lists_earlier_and_mid_request_files_but_not_the_curren
         idempotency_key="key_page_two",
         attachments=[page_two],
     )
-    # As the gateway sends it: a context for this message and its file, naming the request.
-    await _send(lead, guidance, _gateway_meta(guidance, task_id=CURRENT))
+    # Delivered via protocol 1 task.steer with verified blob-backed attachments.
+    assert await _send(lead, guidance) == "guidance_applied"
 
     assembly = _assemble(lead)
 
@@ -249,6 +246,49 @@ async def test_a_focused_turn_lists_and_opens_its_requests_files(lead: Any, layo
     use_agent(lead, focused_id)
     for attachment_id in (page.attachment_id, _photo_id(lead)):
         assert inspect_user_attachment._tool_func(attachment_id=attachment_id)["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_task_whose_plan_step_ended_still_uses_its_requests_files_and_logs_nothing(
+    lead: Any, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#137 F12: a recovery task started on a plan step keeps finding its request after the step ends.
+
+    The plan-step and recovery links stay while their tasks run, and ``resolve_root_task_id`` follows
+    them without needing the step to be held, so no prompt or tool call warns that the request may not
+    share its files (#137 warned on every one).
+    """
+
+    page = _upload(layout, "page one.png")
+    await _admit(lead, task_id=CURRENT, text="Read this recipe for that plant.", attachments=[page])
+    manager = lead.task_manager
+    step_id = _focused_task(lead, "plan_step_task").task.task_id
+    root = manager.get_task_info(CURRENT)
+    recovery = manager.start_isolated_recovery_task(
+        step_id,
+        failure_type="tool_failure",
+        failure_summary="The page did not load.",
+        recovery_brief="Try another way.",
+        header=root.header.model_copy(deep=True),
+        meta=root.meta.model_copy(update={"conversation_id": "recov_conv_1", "msg_correlation_id": "recovery_corr_1"}),
+        notify_user=False,
+    )
+    assert recovery is not None
+    recovery_id = recovery.task.task_id
+    assert manager.remove_task(step_id) and manager.get_task_info(step_id) is None  # the step ended
+
+    with caplog.at_level(logging.INFO, logger="custom_agents.conversation_attachments"):
+        listed = [
+            _listed_ids(_section(_assemble(lead, recovery_id, isolated_recovery_task=True), CONVERSATION_ATTACHMENTS_SECTION))
+            for _ in range(3)
+        ]
+        use_agent(lead, recovery_id)
+        opened = inspect_user_attachment._tool_func(attachment_id=page.attachment_id)
+
+    assert manager.resolve_root_task_id(recovery_id) == CURRENT
+    assert all(page.attachment_id in ids for ids in listed)
+    assert opened["status"] == "success"
+    assert "step_request_files_not_usable" not in caplog.text
 
 
 @pytest.mark.asyncio

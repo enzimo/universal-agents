@@ -32,6 +32,12 @@ class AccessInboxApplication(Protocol):
         lookup, so the gateway keeps one Cedar evaluator for people's decisions
         (and the website facades stay within their size budgets)."""
 
+    @property
+    def knowledge_approval(self) -> Any:
+        """The Knowledge page's advance-approval switch
+        (``assistant_gateway.knowledge_advance_approval``): ``state(person_id)``
+        and ``set(person_id, on)``, on this Inbox's access service."""
+
     def person(self, person_id: str) -> PersonPrincipal | None:
         """The person with their current team roles; None when they are not an active member."""
 

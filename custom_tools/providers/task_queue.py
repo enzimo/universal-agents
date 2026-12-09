@@ -214,9 +214,27 @@ async def control_task_queue(task_id: str, action: str, reason: str) -> str:
         )
     # The request this turn works on, from its verified signed context.
     request_id = verified_context_id(agent)
+    from custom_agents.label_intent import LABEL_KIND_TASK, LabelIntentError, resolve_target_reference
+
+    try:
+        resolved_task_id = resolve_target_reference(
+            agent,
+            task_id,
+            expected_kind=LABEL_KIND_TASK,
+            require_open=True,
+        )
+    except LabelIntentError as exc:
+        return json.dumps(
+            {
+                "error": str(exc),
+                "code": exc.code,
+                "task_id": task_id,
+                "valid_labels": list(exc.valid_labels),
+            }
+        )
     try:
         info = await agent.task_manager.operations_runtime.run(
-            partial(_prepare_control, agent), task_id, owner, request_id, action, reason
+            partial(_prepare_control, agent), resolved_task_id, owner, request_id, action, reason
         )
         if action == "stop":
             result = await stop_task_execution(
@@ -229,9 +247,60 @@ async def control_task_queue(task_id: str, action: str, reason: str) -> str:
                 send_response=False,
             )
             return json.dumps(result, default=str)
-        return json.dumps({"task_id": task_id, "state": info.state.value})
+        # A4 (C04, C35): Sync lead pause/resume transitions to team_services (UA1_TEAM_VIEW_<team>).
+        payload: dict[str, Any] = {"task_id": resolved_task_id, "state": info.state.value}
+        if bool(getattr(agent, "is_team_lead", False)):
+            from custom_agents.agent_requests import process_host
+            from custom_agents.lead_request_controls import pause_own_request, resume_own_request
+
+            if process_host() is None:
+                logger.info(
+                    "Skipping team_services %s mirror because no Protocol 1 process host is active. "
+                    "event=task_queue_team_services_host_unavailable agent_id=%s task_id=%s action=%s",
+                    action,
+                    getattr(agent, "id", None),
+                    resolved_task_id,
+                    action,
+                )
+            else:
+                try:
+                    team_reply: dict[str, Any] | None = None
+                    if action == "pause":
+                        team_reply = await pause_own_request(
+                            agent, root_task_id=resolved_task_id, reason=reason
+                        )
+                    elif action == "resume":
+                        team_reply = await resume_own_request(
+                            agent, root_task_id=resolved_task_id, reason=reason
+                        )
+                    if isinstance(team_reply, dict) and team_reply.get("outcome") != "ok":
+                        outcome = str(team_reply.get("outcome") or "refused")
+                        logger.warning(
+                            "team_services refused lead %s mirror; local queue state updated. "
+                            "event=task_queue_team_services_sync_refused agent_id=%s task_id=%s "
+                            "action=%s outcome=%s message=%s",
+                            action,
+                            getattr(agent, "id", None),
+                            resolved_task_id,
+                            action,
+                            outcome,
+                            team_reply.get("message"),
+                        )
+                        payload["team_view_note"] = f"team record not updated: {outcome}"
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to mirror lead %s to team_services svc.team; local queue state updated. "
+                        "event=task_queue_team_services_sync_failed agent_id=%s task_id=%s action=%s error=%s",
+                        action,
+                        getattr(agent, "id", None),
+                        resolved_task_id,
+                        action,
+                        exc,
+                    )
+                    payload["team_view_note"] = "team record not updated: sync_failed"
+        return json.dumps(payload)
     except (ValueError, PermissionError) as exc:
-        return json.dumps({"error": str(exc), "task_id": task_id})
+        return json.dumps({"error": str(exc), "task_id": resolved_task_id})
 
 
 PROVIDER = ToolProvider(name="task_queue", tools=(list_task_queue, control_task_queue))

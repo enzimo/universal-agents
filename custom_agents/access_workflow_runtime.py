@@ -28,10 +28,10 @@ A short preview of each held answer stays in the task's history
 (``attempted_answer_preview``), so a held answer can be recovered.
 
 Waiting for people is not handled here. Every access or change request pauses
-its own task durably (``custom_agents.durable_wait_runtime`` and
-``custom_agents.access_request_runtime``) until a person decides, so a workflow
-never parks a task itself. A request still waiting when the task tries to finish
-is unexpected; it is logged and included in the continuation.
+its own task with a local Strands interrupt until a person decides
+(``custom_agents.access_request_runtime``), so a workflow never parks a task
+itself. A request still waiting when the task tries to finish is unexpected;
+it is logged and included in the continuation.
 """
 
 from __future__ import annotations

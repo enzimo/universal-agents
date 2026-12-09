@@ -1,0 +1,32 @@
+{
+  "protocol": "1.0",
+  "kind": "team.delete_person_data.reply",
+  "message_id": "01928f3a-7b2c-7e14-8000-000000000e14",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7e10-8000-000000000e10",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "runtime_error",
+    "message": "The team services could not finish deleting the departed person's team-held data."
+  },
+  "causation_id": "01928f3a-7b2c-7e10-8000-000000000e10",
+  "idempotency_key": "team.delete_person_data.reply:GrfBFilVVnigSJW3BQFsiHstQCnWuqjjH7tkavGqP4Y",
+  "body_digest": "ldUNclkFVIbcFgBmFg4iaN67FisKbl83PCVG1Q4NFLg",
+  "signature": "XbLbqmF8dGoQibx7FFXgQiBnmh1Hq_DEKIvCs9iTwjjgbR-gdtVqbmrK4QVR1bLNe7Rg5N95VIri8gI3CZJaDw"
+}

@@ -21,6 +21,8 @@ Scheduled memory review has two scopes:
 
 from __future__ import annotations
 
+import hmac
+import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -28,9 +30,13 @@ from typing import Any, Optional
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
 from custom_agents.memory_plugins.base import ReviewJobRef
 from custom_agents.memory_plugins.config import (
+    bank_agent_write_tools_enabled,
     bank_automatic_creation_enabled,
+    fact_summary_min_chars,
+    memory_bank_settings,
     memory_notification_delivery_target,
     normalize_memory_config,
+    plugin_settings,
 )
 from custom_agents.pinned_memory_runtime import public_pinned_memory_fact
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
@@ -47,10 +53,105 @@ from custom_messages.system_schedules import (
     USERMEM_AUDIT_SCHEDULE_NAME_PREFIX,
 )
 from id_generation import new_id
+from storage.conversation_repository import MEMORY_REVIEW_PROMPT_PREFIX
+from storage.memory_review_repository import (
+    REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM,
+    REVIEW_JOB_SUPERSEDED_STALE_QUEUED,
+)
+from storage.pinned_memory_repository import (
+    COREMEM_BANK,
+    USERMEM_BANK,
+    fact_text_sha256,
+    pinned_memory_record_digest,
+)
 
 CONVERSATION_WINDOW_REVIEW_KIND = "conversation_window"
 COREMEM_AUDIT_REVIEW_KIND = "coremem_audit"
 USERMEM_AUDIT_REVIEW_KIND = "usermem_audit"
+FACT_SUMMARY_REVIEW_KIND = "fact_summary"
+PINNED_MEMORY_REVIEW_PLUGIN_ID = "pinned_memory_review"
+FACT_SUMMARY_REVIEW_PLUGIN_ID = "fact_summary_review"
+DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS = frozenset(
+    {PINNED_MEMORY_REVIEW_PLUGIN_ID, FACT_SUMMARY_REVIEW_PLUGIN_ID}
+)
+MAX_FACTS_PER_SUMMARY_JOB = 10
+MAX_FACT_SUMMARY_ATTEMPTS = 3
+MAX_MEMORY_REVIEW_JOB_PICKUPS = 3
+FACT_SUMMARY_QUEUED_STALE_SECONDS = 2 * 60 * 60
+FACT_SUMMARY_CONVERSATION_PREFIX = "fact_summary"
+
+
+def fact_summary_conversation_id(*, team_id: str, bank: str, canonical_user_id: str) -> str:
+    """Synthetic conversation key bounding pending fact-summary jobs: per (team, bank) for coremem and per (team, bank, person) for usermem."""
+    if bank == COREMEM_BANK:
+        return f"{FACT_SUMMARY_CONVERSATION_PREFIX}:{team_id}:{bank}"
+    return f"{FACT_SUMMARY_CONVERSATION_PREFIX}:{team_id}:{bank}:{canonical_user_id}"
+
+
+def fact_summary_instructions() -> str:
+    """Summary writing and resolution rules carried on every fact_summary review job."""
+    return (
+        'Summarize each supplied long fact for compact prompt display using '
+        'memory(action="summarize", bank=..., memory_id=..., record_digest=..., summary_text=...). '
+        "Keep names, numbers, dates, conditions, and preferences that change behavior; add nothing that is not in the fact. "
+        "Write one or two short sentences; the summary must be shorter than the fact and within the configured "
+        "character limit (if exceeded, the refusal states the limit). "
+        'If summarize is refused with changed_since_read, read the fact again with '
+        'read_memory_facts(bank=..., memory_ids=[...]): if only tags or dates changed (text unchanged), '
+        "summarize it with the current record_digest; if the fact text itself changed, leave it for the next job. "
+        "If a fact cannot be summarized safely without dropping essential details (or is no longer long), "
+        "leave it unsummarized and resolve the job as completed (or skipped if none were summarized) so that "
+        "fact version is marked declined and not queued again. "
+        "If summarize could not be attempted or kept being refused for a reason other than changed_since_read "
+        "(such as access denial or a tool or store error), resolve the job as failed so the facts are retried "
+        "within the retry cap instead of being marked declined. "
+        "Do not call notify_user for routine fact summaries; resolve the job with resolve_memory_review_job when done."
+    )
+
+
+def memory_review_dispatch_conversation(
+    review_job: Any,
+    payload: dict[str, Any],
+) -> tuple[str | None, str | None, bool]:
+    """Return ``(conversation_id, followup_to_task_id, can_dispatch)`` for a post-turn review send.
+
+    Fact-summary jobs always run outside the person's conversation (``None, None``)
+    so MemReviewAgent never reads, compacts, or alters the person's thread, and
+    retention prunes the ephemeral single-turn review thread.
+    """
+    if payload.get("review_kind") == FACT_SUMMARY_REVIEW_KIND:
+        return None, None, True
+    dispatch_conv = str(getattr(review_job, "dispatch_conversation_id", "") or "").strip() or None
+    dispatch_followup = str(getattr(review_job, "dispatch_followup_to_task_id", "") or "").strip() or None
+    conv_id = dispatch_conv or (str(payload.get("conversation_id") or "").strip() or None)
+    followup_id = dispatch_followup or (str(payload.get("task_id") or "").strip() or None)
+    return conv_id, followup_id, True
+
+
+def memory_review_task_problem_statement(
+    payload: dict[str, Any],
+    *,
+    memory_config: dict[str, Any] | None,
+) -> str:
+    """Render the MemReviewAgent task prompt for a dispatched memory review job."""
+    serialized = json.dumps(payload, indent=2, sort_keys=True)
+    if payload.get("review_kind") == FACT_SUMMARY_REVIEW_KIND:
+        return (
+            f"{MEMORY_REVIEW_PROMPT_PREFIX} "
+            "This is a fact_summary job; follow its instructions field and resolve it when done.\n\n"
+            f"Memory review job:\n{serialized}"
+        )
+    notification_instruction = memory_review_notification_instruction(memory_config)
+    return (
+        f"{MEMORY_REVIEW_PROMPT_PREFIX} For conversation_window jobs, inspect the sliding "
+        "window, use overlap turns only as context, create or replace coremem/usermem only for "
+        "durable facts, and add per-turn topic tags with topic_tags(action='tag_turn') when useful. For coremem_audit "
+        "or usermem_audit jobs, inspect all supplied facts for validity, conflicts, and overlap; "
+        "replace or delete outdated facts through the memory tools so the event archive preserves "
+        f"the prior fact text and UTC validity dates. {notification_instruction} "
+        "Mark the review job complete, skipped, or failed when done.\n\n"
+        f"Memory review job:\n{serialized}"
+    )
 
 def memory_review_notification_instruction(
     memory_config: dict[str, Any] | None,
@@ -550,7 +651,9 @@ def enqueue_pinned_memory_audit_job(
         "canonical_user_id": canonical_user_id,
         "facts": facts_payload,
         "instructions": (
-            f"Review active {normalized_bank} facts for validity, overlap, and conflicts. "
+            f"Review active {normalized_bank} facts for validity, overlap, conflicts, and summary accuracy "
+            "(facts with a current summary carry it in summary_text; if a summary misstates an otherwise "
+            "valid fact, report it via notify_user because summarize is only available during fact_summary jobs). "
             "If a fact is outdated or invalid, use replace/delete tools so the pinned-memory event archive "
             "permanently records the fact text plus valid_from_utc and invalid_after_utc dates. "
             "Pass each fact's record_digest from these facts; a change refused as changed_since_read means "
@@ -570,3 +673,569 @@ def enqueue_pinned_memory_audit_job(
     if logger is not None:
         logger.info("Enqueued %s memory audit review job %s.", normalized_bank, job.review_job_id)
     return ReviewJobRef(job_id=job.review_job_id, plugin_id="pinned_memory_review", payload=payload | {"review_job_id": job.review_job_id})
+
+
+def _parse_utc_datetime(value: str | None) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def expected_fact_summary_hashes(facts: Any) -> dict[int, str]:
+    expected: dict[int, str] = {}
+    if not isinstance(facts, list):
+        return expected
+    for item in facts:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("memory_id")
+        if raw_id is None or isinstance(raw_id, bool):
+            continue
+        if item.get("fact_text") is not None:
+            expected[int(raw_id)] = fact_text_sha256(str(item["fact_text"]))
+    return expected
+
+
+def record_failed_fact_summary_job_outcome(
+    *,
+    pinned_memory_repository: Any,
+    bank: str,
+    team_id: str,
+    canonical_user_id: str,
+    review_job_id: str,
+    expected_hashes: dict[int, str],
+    reason: str = "job_failed",
+    count_as_failure: bool = True,
+    logger: logging.Logger | None = None,
+) -> tuple[list[int], list[int]]:
+    """Record an ended unsuccessful fact-summary job on its listed facts and log cap-reached once."""
+    active_logger = logger or logging.getLogger(__name__)
+    if count_as_failure:
+        active_logger.warning(
+            "Fact summary review job failed. event=fact_summary_job_failed "
+            "bank=%s review_job_id=%s reason=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            reason,
+            sorted(expected_hashes),
+        )
+    if pinned_memory_repository is None or not expected_hashes:
+        return [], []
+    recorded_ids, capped_ids = pinned_memory_repository.record_summary_attempt_failure(
+        bank=bank,
+        team_id=team_id if bank == COREMEM_BANK else "",
+        canonical_user_id=canonical_user_id if bank == USERMEM_BANK else "",
+        expected_hashes=expected_hashes,
+        review_job_id=review_job_id,
+        max_attempts=MAX_FACT_SUMMARY_ATTEMPTS,
+        count_as_failure=count_as_failure,
+    )
+    if capped_ids:
+        active_logger.warning(
+            "Fact summary retries reached maximum attempts for current version. "
+            "event=fact_summary_retry_cap_reached bank=%s review_job_id=%s reason=%s "
+            "max_attempts=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            reason,
+            MAX_FACT_SUMMARY_ATTEMPTS,
+            capped_ids,
+        )
+    return recorded_ids, capped_ids
+
+
+def handle_failed_memory_review_job(
+    job: Any,
+    *,
+    conversation_store: Any = None,
+    pinned_memory_repository: Any = None,
+    reason: str = "job_failed",
+    count_as_failure: bool = True,
+    logger: logging.Logger | None = None,
+) -> None:
+    """Apply failed-job side effects for any memory review kind (conversation_window or fact_summary)."""
+    if job is None:
+        return
+    source_payload = dict(getattr(job, "source_payload", None) or {})
+    review_kind = source_payload.get("review_kind")
+    review_job_id = str(getattr(job, "review_job_id", "") or "")
+    if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        range_payload = source_payload.get("reviewed_turn_range")
+        if isinstance(range_payload, dict) and conversation_store is not None:
+            start_turn = int(range_payload.get("start") or 0)
+            end_turn = int(range_payload.get("end") or 0)
+            if start_turn > 0 and end_turn >= start_turn:
+                conversation_store.mark_turns_memory_review_failed(
+                    conversation_id=str(getattr(job, "conversation_id", "") or ""),
+                    start_turn=start_turn,
+                    end_turn=end_turn,
+                    review_job_id=review_job_id,
+                )
+        return
+    if review_kind == FACT_SUMMARY_REVIEW_KIND:
+        bank = str(source_payload.get("bank") or "").strip().lower()
+        if bank not in {COREMEM_BANK, USERMEM_BANK}:
+            return
+        expected_hashes = expected_fact_summary_hashes(source_payload.get("facts"))
+        record_failed_fact_summary_job_outcome(
+            pinned_memory_repository=pinned_memory_repository,
+            bank=bank,
+            team_id=str(getattr(job, "owner_team_id", "") or ""),
+            canonical_user_id=str(source_payload.get("canonical_user_id") or ""),
+            review_job_id=review_job_id,
+            expected_hashes=expected_hashes,
+            reason=reason,
+            count_as_failure=count_as_failure,
+            logger=logger,
+        )
+
+
+def _prior_summary_job_retry_state(prior_job: Any, *, now_dt: datetime) -> tuple[str | None, bool]:
+    """Return ``(retry_reason, counts_as_failure)`` for a prior fact-summary job, or ``(None, False)`` if active/final."""
+    if prior_job is None:
+        return "prior_job_missing", True
+    status = str(getattr(prior_job, "status", "") or "").strip().lower()
+    pickup_count = int(getattr(prior_job, "pickup_count", 0) or 0)
+    error_text = str(getattr(prior_job, "error_text", "") or "").strip()
+    if status == "failed":
+        if error_text == REVIEW_JOB_SUPERSEDED_STALE_QUEUED and pickup_count == 0:
+            return "prior_job_superseded_stale_queued", False
+        return "prior_job_failed", True
+    if status in {"expired", "archived"}:
+        return f"prior_job_{status}", True
+    if status == "claimed":
+        expires_at = _parse_utc_datetime(getattr(prior_job, "claim_expires_at", None))
+        if expires_at is not None and expires_at <= now_dt:
+            return "prior_job_claim_expired", True
+        return None, False
+    if status == "queued":
+        created_at = _parse_utc_datetime(getattr(prior_job, "created_at", None))
+        if created_at is not None and (now_dt - created_at) >= timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS):
+            return "prior_job_stale_queued", pickup_count > 0
+        return None, False
+    return None, False
+
+
+def _is_fact_summary_eligible_turn(
+    task: Task | None,
+    msg_meta: Optional[MessageMeta],
+    *,
+    task_status: str,
+) -> bool:
+    if task is None or msg_meta is None:
+        return False
+    if task.parent_task_id is not None or task.task_type != MessageMetaType.REQUEST:
+        return False
+    if task_status != "completed":
+        return False
+    requester_type = getattr(msg_meta, "requester_type", None)
+    return (
+        requester_type in {RequesterType.USER_REQUESTER, RequesterType.TIMER_REQUESTER}
+        or getattr(msg_meta, "gateway_context", None) is not None
+    )
+
+
+def _fact_summary_bank_enabled(memory_config: dict[str, Any] | None, bank: str) -> bool:
+    normalized = normalize_memory_config(memory_config)
+    bank_cfg = memory_bank_settings(normalized, bank)
+    hydration_cfg = plugin_settings(normalized, bank)
+    return (
+        bool(bank_cfg.get("enabled", True))
+        and bool(bank_cfg.get("hydrate_into_context", True))
+        and bool(hydration_cfg.get("enabled", True))
+        and bank_agent_write_tools_enabled(normalized, bank)
+    )
+
+
+def _fact_summary_entry(row: Any) -> dict[str, Any]:
+    return {
+        "memory_id": int(row.memory_id),
+        "record_digest": pinned_memory_record_digest(row),
+        "fact_text": str(row.fact_text or ""),
+    }
+
+
+def _lookup_prior_summary_job(
+    prior_job_id: str,
+    *,
+    memory_review_store: Any,
+    job_cache: dict[str, Any],
+) -> Any:
+    if not prior_job_id:
+        return None
+    if prior_job_id not in job_cache:
+        job_cache[prior_job_id] = memory_review_store.get_review_job(prior_job_id)
+    return job_cache[prior_job_id]
+
+
+def _classify_fact_for_summary(
+    row: Any,
+    *,
+    memory_review_store: Any,
+    job_cache: dict[str, Any],
+    min_chars: int,
+    now_dt: datetime,
+) -> tuple[str, str, str, str, bool]:
+    raw_text = str(getattr(row, "fact_text", "") or "")
+    if len(raw_text) <= min_chars or row.has_current_summary():
+        return ("skip", "", "", "", False)
+    text_hash = fact_text_sha256(raw_text)
+    declined_hash = getattr(row, "summary_declined_sha256", None)
+    if declined_hash and hmac.compare_digest(str(declined_hash), text_hash):
+        return ("skip", "", "", "", False)
+    attempt_hash = getattr(row, "summary_attempt_sha256", None)
+    if not attempt_hash or not hmac.compare_digest(str(attempt_hash), text_hash):
+        return ("select_new", text_hash, "", "", False)
+
+    attempt_count = int(getattr(row, "summary_attempt_count", 0) or 0)
+    prior_job_id = str(getattr(row, "summary_attempt_job_id", "") or "")
+    if not prior_job_id:
+        if attempt_count >= MAX_FACT_SUMMARY_ATTEMPTS:
+            return ("skip", "", "", "", False)
+        return ("select_retry", text_hash, "", "prior_attempt_failed", False)
+    prior_job = _lookup_prior_summary_job(
+        prior_job_id,
+        memory_review_store=memory_review_store,
+        job_cache=job_cache,
+    )
+    retry_reason, counts_as_failure = _prior_summary_job_retry_state(prior_job, now_dt=now_dt)
+    if retry_reason is None:
+        return ("skip", "", "", "", False)
+    effective_count = attempt_count + (1 if counts_as_failure else 0)
+    if effective_count >= MAX_FACT_SUMMARY_ATTEMPTS:
+        return ("cap_reached", text_hash, prior_job_id, retry_reason, counts_as_failure)
+    return ("select_retry", text_hash, prior_job_id, retry_reason, counts_as_failure)
+
+
+def _select_facts_for_summary(
+    rows: list[Any],
+    *,
+    memory_review_store: Any,
+    min_chars: int,
+    now_dt: datetime,
+) -> tuple[
+    list[tuple[Any, str]],
+    dict[tuple[str, str, bool], dict[int, str]],
+    dict[tuple[str, str], dict[int, str]],
+]:
+    selected: list[tuple[Any, str]] = []
+    requeue_by_job: dict[tuple[str, str, bool], dict[int, str]] = {}
+    capped_by_job: dict[tuple[str, str], dict[int, str]] = {}
+    job_cache: dict[str, Any] = {}
+    for row in rows:
+        disposition, text_hash, prior_job_id, reason, counts_as_failure = _classify_fact_for_summary(
+            row,
+            memory_review_store=memory_review_store,
+            job_cache=job_cache,
+            min_chars=min_chars,
+            now_dt=now_dt,
+        )
+        if disposition == "cap_reached":
+            capped_by_job.setdefault((prior_job_id, reason), {})[int(row.memory_id)] = text_hash
+        elif disposition in {"select_new", "select_retry"} and len(selected) < MAX_FACTS_PER_SUMMARY_JOB:
+            selected.append((row, text_hash))
+            if disposition == "select_retry":
+                requeue_by_job.setdefault((prior_job_id, reason, counts_as_failure), {})[
+                    int(row.memory_id)
+                ] = text_hash
+    return selected, requeue_by_job, capped_by_job
+
+
+def _record_capped_fact_summaries(
+    *,
+    memory_review_store: Any,
+    pinned_memory_repository: Any,
+    bank: str,
+    team_id: str,
+    canonical_user_id: str,
+    capped_by_job: dict[tuple[str, str], dict[int, str]],
+    stale_before_utc: str,
+    now_utc: str,
+    active_logger: logging.Logger,
+) -> None:
+    for (prior_job_id, reason), expected_hashes in capped_by_job.items():
+        if prior_job_id and reason in {"prior_job_claim_expired", "prior_job_stale_queued"}:
+            failed_row, fail_reason = memory_review_store.fail_stale_review_job(
+                prior_job_id,
+                owner_team_id=team_id,
+                owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+                stale_queued_before_utc=stale_before_utc,
+                now_utc=now_utc,
+            )
+            if failed_row is not None:
+                active_logger.warning(
+                    "Failed stale pending memory review job at fact summary retry cap. "
+                    "event=memory_review_job_failed_at_retry_cap review_job_id=%s bank=%s reason=%s",
+                    prior_job_id,
+                    bank,
+                    fail_reason,
+                )
+            else:
+                refreshed = memory_review_store.get_review_job(prior_job_id)
+                refreshed_status = str(getattr(refreshed, "status", "") or "").strip().lower()
+                if refreshed is not None and refreshed_status not in {"failed", "expired", "archived"}:
+                    continue
+        record_failed_fact_summary_job_outcome(
+            pinned_memory_repository=pinned_memory_repository,
+            bank=bank,
+            team_id=team_id,
+            canonical_user_id=canonical_user_id,
+            review_job_id=prior_job_id,
+            expected_hashes=expected_hashes,
+            reason=reason,
+            count_as_failure=True,
+            logger=active_logger,
+        )
+
+
+def _load_facts_for_summary_bank(
+    *,
+    pinned_memory_repository: Any,
+    bank: str,
+    team_id: str,
+    canonical_user_id: str,
+    now_utc: str,
+) -> list[Any]:
+    if bank == COREMEM_BANK:
+        return pinned_memory_repository.list_coremem(team_id=team_id, now_utc=now_utc, sort="memory_id")
+    return pinned_memory_repository.list_usermem(
+        canonical_user_id=canonical_user_id,
+        now_utc=now_utc,
+        sort="memory_id",
+    )
+
+
+def _record_enqueued_fact_summary_attempts(
+    *,
+    pinned_memory_repository: Any,
+    bank: str,
+    team_id: str,
+    canonical_user_id: str,
+    selected: list[tuple[Any, str]],
+    requeue_by_job: dict[tuple[str, str, bool], dict[int, str]],
+    superseded_jobs: list[tuple[Any, str]],
+    review_job_id: str,
+    active_logger: logging.Logger,
+) -> None:
+    for stale_job, stale_reason in superseded_jobs:
+        counts = (
+            stale_reason == REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM
+            or int(getattr(stale_job, "pickup_count", 0) or 0) > 0
+        )
+        handle_failed_memory_review_job(
+            stale_job,
+            pinned_memory_repository=pinned_memory_repository,
+            reason=stale_reason,
+            count_as_failure=counts,
+            logger=active_logger,
+        )
+    for (prior_job_id, reason, counts_as_failure), prior_hashes in requeue_by_job.items():
+        if prior_job_id:
+            record_failed_fact_summary_job_outcome(
+                pinned_memory_repository=pinned_memory_repository,
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                review_job_id=prior_job_id,
+                expected_hashes=prior_hashes,
+                reason=reason,
+                count_as_failure=counts_as_failure,
+                logger=active_logger,
+            )
+    expected_hashes = {int(row.memory_id): text_hash for row, text_hash in selected}
+    pinned_memory_repository.record_summary_attempts(
+        bank=bank,
+        team_id=team_id if bank == COREMEM_BANK else "",
+        canonical_user_id=canonical_user_id if bank == USERMEM_BANK else "",
+        expected_hashes=expected_hashes,
+        review_job_id=review_job_id,
+    )
+    for (prior_job_id, reason, _counts), prior_hashes in requeue_by_job.items():
+        active_logger.warning(
+            "Re-queued facts for summary after prior job did not complete. "
+            "event=fact_summary_requeue bank=%s review_job_id=%s prior_review_job_id=%s "
+            "reason=%s memory_ids=%s",
+            bank,
+            review_job_id,
+            prior_job_id or None,
+            reason,
+            sorted(prior_hashes),
+        )
+
+
+def _optional_stripped_str(value: Any) -> str | None:
+    text = str(value or "").strip()
+    return text or None
+
+
+def _fact_summary_enqueue_ready(
+    *,
+    is_team_lead: bool,
+    named_agent_type: str | None,
+    memory_config: dict[str, Any] | None,
+    memory_review_store: Any,
+    pinned_memory_repository: Any,
+    team_id: str,
+    canonical_user_id: str | None,
+    task: Task | None,
+    msg_meta: Optional[MessageMeta],
+    task_status: str,
+) -> bool:
+    if not is_team_lead or named_agent_type == MEM_REVIEW_AGENT_TYPE or not review_enabled(memory_config):
+        return False
+    if memory_review_store is None or pinned_memory_repository is None or not team_id or not canonical_user_id:
+        return False
+    return _is_fact_summary_eligible_turn(task, msg_meta, task_status=task_status)
+
+
+def enqueue_fact_summary_review_job(
+    *,
+    memory_review_store: Any,
+    pinned_memory_repository: Any,
+    team_id: str,
+    named_agent_type: str | None,
+    agent_id: str | None,
+    is_team_lead: bool,
+    task: Task | None,
+    msg_meta: Optional[MessageMeta],
+    canonical_user_id: str | None,
+    task_status: str,
+    memory_config: dict[str, Any] | None,
+    bank: str,
+    conversation_store: Any = None,
+    now_utc: str | None = None,
+    logger: logging.Logger | None = None,
+) -> ReviewJobRef | None:
+    """Queue a background fact-summary job for long unsummarized facts in one bank.
+
+    Trusted code runs this after a team lead's top-level completed request for a
+    verified person. At most one active pending job is allowed per ``(team, bank)``
+    for ``coremem`` and per ``(team, bank, person)`` for ``usermem``, enforced
+    atomically under the review-store write lock; stale-queued (> 2h) or expired
+    claimed jobs are superseded inside that same write transaction with a log.
+    Post-turn dispatch runs outside the person's conversation so MemReviewAgent
+    never reads, compacts, or alters the person's thread. Only ended unsuccessful
+    jobs count toward ``MAX_FACT_SUMMARY_ATTEMPTS`` (3) per exact fact text
+    version; a reviewer's decline is final for that version.
+    """
+    active_logger = logger or logging.getLogger(__name__)
+    if not _fact_summary_enqueue_ready(
+        is_team_lead=is_team_lead,
+        named_agent_type=named_agent_type,
+        memory_config=memory_config,
+        memory_review_store=memory_review_store,
+        pinned_memory_repository=pinned_memory_repository,
+        team_id=team_id,
+        canonical_user_id=canonical_user_id,
+        task=task,
+        msg_meta=msg_meta,
+        task_status=task_status,
+    ):
+        return None
+    normalized_bank = str(bank or "").strip().lower()
+    if normalized_bank not in {COREMEM_BANK, USERMEM_BANK}:
+        raise ValueError("bank must be 'coremem' or 'usermem'.")
+    if not _fact_summary_bank_enabled(memory_config, normalized_bank):
+        return None
+
+    now_dt = _parse_utc_datetime(now_utc) or datetime.now(timezone.utc)
+    rows = _load_facts_for_summary_bank(
+        pinned_memory_repository=pinned_memory_repository,
+        bank=normalized_bank,
+        team_id=team_id,
+        canonical_user_id=str(canonical_user_id),
+        now_utc=now_dt.isoformat(),
+    )
+    if not rows:
+        return None
+
+    stale_before = (now_dt - timedelta(seconds=FACT_SUMMARY_QUEUED_STALE_SECONDS)).isoformat()
+    selected, requeue_by_job, capped_by_job = _select_facts_for_summary(
+        rows,
+        memory_review_store=memory_review_store,
+        min_chars=fact_summary_min_chars(memory_config),
+        now_dt=now_dt,
+    )
+    if capped_by_job:
+        _record_capped_fact_summaries(
+            memory_review_store=memory_review_store,
+            pinned_memory_repository=pinned_memory_repository,
+            bank=normalized_bank,
+            team_id=team_id,
+            canonical_user_id=str(canonical_user_id),
+            capped_by_job=capped_by_job,
+            stale_before_utc=stale_before,
+            now_utc=now_dt.isoformat(),
+            active_logger=active_logger,
+        )
+    if not selected:
+        return None
+
+    source_task_id = _optional_stripped_str(getattr(task, "task_id", None))
+    task_id = source_task_id or new_id("fact_summary")
+    conversation_id = fact_summary_conversation_id(
+        team_id=team_id,
+        bank=normalized_bank,
+        canonical_user_id=str(canonical_user_id),
+    )
+    payload = {
+        "review_kind": FACT_SUMMARY_REVIEW_KIND,
+        "plugin_id": FACT_SUMMARY_REVIEW_PLUGIN_ID,
+        "trigger": "post_turn_fact_summary",
+        "source_owner_named_agent_type": named_agent_type,
+        "source_agent_id": agent_id,
+        "owner_team_id": team_id,
+        "canonical_user_id": canonical_user_id,
+        "bank": normalized_bank,
+        "task_id": task_id,
+        "conversation_id": conversation_id,
+        "facts": [_fact_summary_entry(row) for row, _ in selected],
+        "instructions": fact_summary_instructions(),
+        "persisted": True,
+    }
+    superseded_jobs: list[tuple[Any, str]] = []
+    # Commit the review-job insert before updating pinned-memory attempt rows
+    # (separate transactions avoid self-contention when both share SQLite).
+    job = memory_review_store.enqueue_review_job_if_no_pending(
+        owner_team_id=team_id,
+        owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        turn_index=0,
+        source_payload=payload,
+        stale_queued_before_utc=stale_before,
+        now_utc=now_dt.isoformat(),
+        superseded_out=superseded_jobs,
+    )
+    if job is None:
+        return None
+
+    _record_enqueued_fact_summary_attempts(
+        pinned_memory_repository=pinned_memory_repository,
+        bank=normalized_bank,
+        team_id=team_id,
+        canonical_user_id=str(canonical_user_id),
+        selected=selected,
+        requeue_by_job=requeue_by_job,
+        superseded_jobs=superseded_jobs,
+        review_job_id=job.review_job_id,
+        active_logger=active_logger,
+    )
+    active_logger.info(
+        "Enqueued %s fact-summary review job %s for %d fact(s).",
+        normalized_bank,
+        job.review_job_id,
+        len(selected),
+    )
+    return ReviewJobRef(
+        job_id=job.review_job_id,
+        plugin_id=FACT_SUMMARY_REVIEW_PLUGIN_ID,
+        payload=payload | {"review_job_id": job.review_job_id},
+    )

@@ -1,0 +1,159 @@
+"""Nothing leaves an agent process before what it recorded is on the disk (decision 82).
+
+``custom_transport.send_barrier`` and ``storage.sqlite_connection`` ("Flushing before
+sending"): ``custom_agents.commit_flushes`` installs the SQLite flush as the barrier
+awaited by protocol 1 publishing and ``nats_pull.return_or_end``.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from custom_agents import commit_flushes
+from custom_transport import send_barrier
+from storage import sqlite_connection
+from tests.commit_flush_support import reset_flush_state
+
+
+@pytest.fixture
+def events(monkeypatch) -> list[str]:
+    """What happened, in order: the barrier and each NATS call."""
+
+    happened: list[str] = []
+
+    async def barrier() -> None:
+        happened.append("barrier")
+
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", barrier)
+    return happened
+
+
+class _Message:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.data = b"{}"
+        self.subject = "ua.v1.team_t.work"
+        self.headers = {}
+        self.metadata = SimpleNamespace(num_delivered=1, sequence=SimpleNamespace(stream=7), num_pending=0)
+
+    async def ack(self):
+        self.events.append("msg.ack")
+
+    async def term(self, reason=None):
+        self.events.append("msg.term")
+
+    async def nak(self, delay=None):
+        self.events.append("msg.nak")
+
+
+@pytest.mark.asyncio
+async def test_without_a_barrier_the_process_sends_at_once(monkeypatch):
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", None)
+    await send_barrier.before_send()  # the gateway, the broker: commits were flushed when made
+
+
+def test_a_second_different_barrier_is_refused(monkeypatch):
+    async def first() -> None: ...
+
+    async def second() -> None: ...
+
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", None)
+    send_barrier.install_before_send(first)
+    send_barrier.install_before_send(first)
+    with pytest.raises(RuntimeError):
+        send_barrier.install_before_send(second)
+
+
+# -- An agent process switches both halves on together ------------------------------------
+
+
+@pytest.fixture
+def fresh_process(monkeypatch):
+    reset_flush_state(monkeypatch)
+
+
+def test_an_agent_process_flushes_before_sending(fresh_process):
+    commit_flushes.flush_commits_before_sending()
+
+    assert sqlite_connection.flushes_deferred()
+    assert send_barrier._BEFORE_SEND is commit_flushes._flush_before_send
+
+
+@pytest.mark.asyncio
+async def test_the_flush_runs_off_the_event_loop_and_only_when_needed(fresh_process, monkeypatch):
+    threads: list[str] = []
+    monkeypatch.setattr(
+        sqlite_connection, "flush_unflushed_commits", lambda **_: threads.append(threading.current_thread().name)
+    )
+
+    await commit_flushes._flush_before_send()
+    assert threads == [], "nothing recorded since the last send: no flush"
+
+    sqlite_connection._note_unflushed_commit("/instance/dbs/task_history.db")
+    await commit_flushes._flush_before_send()
+    # Its own thread, not asyncio's shared pool, which synchronous tools fill.
+    assert len(threads) == 1 and threads[0].startswith("sqlite-flush")
+
+
+def test_a_clean_exit_flushes_what_was_recorded_after_the_last_send(fresh_process, monkeypatch, caplog):
+    flushed: list[bool] = []
+    monkeypatch.setattr(sqlite_connection, "flush_unflushed_commits", lambda **_: flushed.append(True))
+    sqlite_connection._note_unflushed_commit("/instance/dbs/task_history.db")
+
+    commit_flushes.flush_commits_at_exit(logging.getLogger("test.exit"))
+    assert flushed == [True]
+
+    def failing(**_):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(sqlite_connection, "flush_unflushed_commits", failing)
+    with caplog.at_level(logging.WARNING, logger="test.exit"):
+        commit_flushes.flush_commits_at_exit(logging.getLogger("test.exit"))
+    assert "event=sqlite_flush_at_exit_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_after_a_failed_flush_the_process_sends_nothing_more(fresh_process, monkeypatch, caplog):
+    """A retried fsync can report success for pages it never wrote, so a failure is final."""
+
+    attempts: list[bool] = []
+
+    def failing(**_):
+        attempts.append(True)
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(sqlite_connection, "flush_unflushed_commits", failing)
+    sqlite_connection._note_unflushed_commit("/instance/dbs/task_history.db")
+    with caplog.at_level(logging.CRITICAL, logger=commit_flushes.__name__):
+        with pytest.raises(OSError):
+            await commit_flushes._flush_before_send()
+    assert "event=sqlite_flush_failed_sending_stopped" in caplog.text
+
+    with pytest.raises(commit_flushes.CommitFlushFailed):
+        await commit_flushes._flush_before_send()
+    assert attempts == [True], "never retried"
+    with caplog.at_level(logging.WARNING, logger="test.exit"):
+        commit_flushes.flush_commits_at_exit(logging.getLogger("test.exit"))
+    assert "event=sqlite_flush_at_exit_skipped" in caplog.text and attempts == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_message_ends_after_its_last_failed_try_only_once_the_barrier_passed(events, monkeypatch):
+    from custom_transport.nats_pull import ENDED, RETURNED, return_or_end
+
+    message = _Message(events)
+    message.metadata.num_delivered = 5
+    assert await return_or_end(message, max_deliver=5) == ENDED
+    assert events == ["barrier", "msg.term"]
+
+    async def failing_barrier() -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(send_barrier, "_BEFORE_SEND", failing_barrier)
+    events.clear()
+    assert await return_or_end(message, max_deliver=5) == RETURNED
+    assert events == ["msg.nak"], "kept in its stream rather than ended"

@@ -8,6 +8,7 @@ from custom_agents.conversation_compaction.base import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.output_retention import with_deleted_outputs_marked
+from storage.conversation_repository import is_memory_review_turn
 
 
 class NoOpConversationCompactor(ConversationCompactor):
@@ -77,6 +78,7 @@ class NoOpConversationCompactor(ConversationCompactor):
         exclude_task_id: Optional[str] = None,
     ) -> CompactionResult:
         turns = store.get_recent_turns(conversation_id, include_pending_delivery=False)
+        turns = [turn for turn in turns if not is_memory_review_turn(turn)]
         if exclude_task_id:
             turns = [turn for turn in turns if turn["task_id"] != exclude_task_id]
         prompt_context = self._render(turns, latest_request_text)

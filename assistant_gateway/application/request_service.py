@@ -7,6 +7,7 @@ import logging
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_TASK_STEERING,
+    REQUEST_STATUS_NOT_SENT,
     RUN_STATE_FINISHED,
     HeldGuidanceRecord,
     RequestRecord,
@@ -21,6 +22,7 @@ TERMINAL_REQUEST_STATUSES = frozenset(
     {
         "completed",
         "manager_unavailable",
+        REQUEST_STATUS_NOT_SENT,
         "delivered",
         "deferred",
         "scheduled",
@@ -76,6 +78,7 @@ class GatewayRequestService:
         owner_canonical_user_id: str | None = None,
         active_task_id: str | None = None,
         run_state: str | None = None,
+        original_message_id: str | None = None,
     ) -> None:
         """Record a request row; ``run_state="running"`` may raise ``ThreadRequestRunning``."""
 
@@ -101,10 +104,36 @@ class GatewayRequestService:
             owner_canonical_user_id=owner_canonical_user_id,
             active_task_id=active_task_id,
             run_state=run_state,
+            original_message_id=original_message_id,
         )
 
     def get(self, correlation_id: str) -> RequestRecord | None:
         return self._repository.get_request(correlation_id)
+
+    def get_by_task_id(self, active_task_id: str) -> RequestRecord | None:
+        return self._repository.get_request_by_task_id(active_task_id)
+
+    def get_terminal_result_message_id(self, *, active_task_id: str) -> str | None:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id`` (C13)."""
+
+        return self._repository.get_request_terminal_result_message_id(
+            active_task_id=active_task_id,
+        )
+
+    def claim_terminal_result_delivery(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, str | None]:
+        """Atomically claim the one terminal ``task.result`` delivery for ``active_task_id``."""
+
+        return self._repository.claim_request_terminal_result(
+            active_task_id=active_task_id,
+            message_id=message_id,
+            answered_at=answered_at,
+        )
 
     def update_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)
@@ -136,11 +165,19 @@ class GatewayRequestService:
         self,
         correlation_id: str,
     ) -> RequestRecord | None:
+        return self._mark_status(correlation_id, "manager_unavailable")
+
+    def mark_not_sent(
+        self,
+        correlation_id: str,
+    ) -> RequestRecord | None:
+        """Record that the request never reached the message server (``REQUEST_STATUS_NOT_SENT``)."""
+
+        return self._mark_status(correlation_id, REQUEST_STATUS_NOT_SENT)
+
+    def _mark_status(self, correlation_id: str, status: str) -> RequestRecord | None:
         request = self._repository.get_request(correlation_id)
-        self._repository.update_request_status(
-            correlation_id,
-            "manager_unavailable",
-        )
+        self._repository.update_request_status(correlation_id, status)
         return request
 
     def list_for_session(

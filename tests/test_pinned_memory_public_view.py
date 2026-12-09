@@ -6,13 +6,15 @@ internal UUID. Manager-control replies, agent memory tools and memory reviews
 used to receive the whole row; only Pydantic silently dropping undeclared keys
 kept provenance out of the Settings reply, and agent tools returned all of it to
 the model. ``public_pinned_memory_fact`` (agents, reviews: with metadata) and
-``pinned_memory_reply`` (Settings: without) now build the views field by field.
+``team_services.memory.wire_fact`` (people's ``memory.*`` replies: without) now
+build the views field by field.
 The agent view also carries ``source_key``, the key trusted imports use to stay
 idempotent (an importer name, not a person or chat).
 """
 
 from __future__ import annotations
 
+from tests.memory_support import SYSTEM_CHANGE_WRITER
 import json
 from pathlib import Path
 
@@ -26,12 +28,12 @@ from custom_agents.pinned_memory_runtime import (
     PinnedMemoryRequestContext,
     PinnedMemoryService,
     PinnedMemorySource,
-    pinned_memory_reply,
     public_pinned_memory_fact,
 )
 from custom_messages.contracts.control_v1 import PinnedMemoryFactPayload
+from team_services.memory import wire_fact
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.pinned_memory_repository import create_pinned_memory_repository
+from storage.pinned_memory_repository import create_pinned_memory_repository, fact_text_sha256
 
 PHONE = "+15555550123"
 SESSION = "session_private_key"
@@ -47,8 +49,9 @@ PROVENANCE_VALUES = (
     SOURCE_TASK,
     SOURCE_CONVERSATION,
 )
-REPLY_FIELDS = set(PinnedMemoryFactPayload.model_fields)
-AGENT_FIELDS = REPLY_FIELDS | {"metadata", "source_key"}
+AGENT_FIELDS = set(PinnedMemoryFactPayload.model_fields) | {"metadata", "source_key"}
+# A people's reply fact (the contract's memory.* replies); "expires" and "summary_text" only when set.
+WIRE_FIELDS = {"memory_id", "fact_text", "valid_from", "tags", "created_at", "updated_at", "seen_version"}
 
 
 def _service(tmp_path: Path) -> PinnedMemoryService:
@@ -61,6 +64,7 @@ def _service(tmp_path: Path) -> PinnedMemoryService:
 
 def _context(bank: str) -> PinnedMemoryRequestContext:
     return PinnedMemoryRequestContext(
+        writer=SYSTEM_CHANGE_WRITER,
         team_id="team_view",
         canonical_user_id="person_view" if bank == USERMEM_BANK else None,
         source=PinnedMemorySource(
@@ -86,11 +90,11 @@ def _assert_public(result: dict) -> None:
         assert value not in text
     for fact in _facts(result):
         assert set(fact) == AGENT_FIELDS
-    reply = pinned_memory_reply(result).model_dump(mode="json")
-    for value in PROVENANCE_VALUES:
-        assert value not in json.dumps(reply)
-    for fact in _facts(reply):
-        assert set(fact) == REPLY_FIELDS
+    for fact in _facts(result):
+        wire = wire_fact(fact)
+        assert set(wire) - {"expires", "summary_text"} == WIRE_FIELDS
+        for value in PROVENANCE_VALUES:
+            assert value not in json.dumps(wire)
 
 
 @pytest.mark.parametrize("bank", [COREMEM_BANK, USERMEM_BANK])
@@ -124,19 +128,33 @@ def test_every_service_result_shows_only_the_public_view(
         memory_id=memory_id,
         fact_text="Onboarding guide progress: completed through step_3.",
     )
+    summarized = run(
+        "summarize",
+        memory_id=memory_id,
+        summary_text="Onboarding at step_3.",
+        expected_record_digest=replaced["fact"]["record_digest"],
+        allowed_summary_fact_text_hashes=(
+            fact_text_sha256("Onboarding guide progress: completed through step_3."),
+        ),
+    )
     shown = run("show", memory_id=memory_id)
     listed = run("list")
     undone = run("undo", event_id=replaced["event_id"])
     deleted = run("delete", memory_id=memory_id)
 
-    for result in (created, replaced, shown, listed, undone, deleted):
+    for result in (created, replaced, summarized, shown, listed, undone, deleted):
         _assert_public(result)
     assert shown["fact"]["fact_text"].endswith("step_3.")
+    assert shown["fact"]["summary_text"] == "Onboarding at step_3."
+    assert wire_fact(shown["fact"])["summary_text"] == "Onboarding at step_3."
+    assert wire_fact(listed["facts"][0])["summary_text"] == "Onboarding at step_3."
     assert undone["fact"]["fact_text"].endswith("step_2.")
+    assert undone["fact"]["summary_text"] is None
+    assert "summary_text" not in wire_fact(undone["fact"])
     assert listed["facts"][0]["record_digest"] == shown["fact"]["record_digest"]
     # Agents read back what they attached (the onboarding guide resumes from it).
     assert listed["facts"][0]["metadata"]["resume_section"] == "step_3"
-    assert "metadata" not in pinned_memory_reply(listed).model_dump()["facts"][0]
+    assert "metadata_json" not in wire_fact(listed["facts"][0])
     # Delete moves the original metadata into its undo snapshot without exposing it.
     assert run("list")["facts"] == []
     restored = run("undo", event_id=deleted["event_id"])

@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from runtime_settings.memory import validate_memory_plugin_config
+from runtime_settings.memory import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    FACT_SUMMARY_MAX_CHARS_KEY,
+    FACT_SUMMARY_MIN_CHARS_KEY,
+    validate_merged_memory_config,
+)
 
 
 MEMORY_NOTIFICATION_DELIVERY_TARGET_DEFAULT = "default"
@@ -66,6 +72,8 @@ DEFAULT_MEMORY_CONFIG: dict[str, Any] = {
         "claim_ttl_seconds": 300,
         "memreview_agent_count": 2,
         "review_task_ttl_seconds": 14400,
+        FACT_SUMMARY_MIN_CHARS_KEY: DEFAULT_FACT_SUMMARY_MIN_CHARS,
+        FACT_SUMMARY_MAX_CHARS_KEY: DEFAULT_FACT_SUMMARY_MAX_CHARS,
     },
     "notifications": {
         "quiet_hours_aware": True,
@@ -119,7 +127,7 @@ def normalize_memory_config(config: dict[str, Any] | None) -> dict[str, Any]:
     manager = dict(normalized.get("plugin_manager") or {})
     if str(manager.get("registry_mode") or "builtin") != "builtin":
         raise ValueError("agent.memory.plugin_manager.registry_mode supports only 'builtin'.")
-    validate_memory_plugin_config(normalized)
+    validate_merged_memory_config(normalized)
     notifications = dict(normalized.get("notifications") or {})
     notifications["delivery_target"] = normalize_memory_notification_delivery_target(
         notifications.get("delivery_target", MEMORY_NOTIFICATION_DELIVERY_TARGET_DEFAULT)
@@ -151,3 +159,15 @@ def bank_automatic_creation_enabled(config: dict[str, Any] | None, bank: str) ->
 
 def bank_agent_write_tools_enabled(config: dict[str, Any] | None, bank: str) -> bool:
     return bool(memory_bank_settings(config, bank).get("agent_write_tools_enabled", True))
+
+
+def fact_summary_min_chars(config: dict[str, Any] | None) -> int:
+    normalized = normalize_memory_config(config)
+    review = dict(normalized.get("review") or {})
+    return int(review.get(FACT_SUMMARY_MIN_CHARS_KEY, DEFAULT_FACT_SUMMARY_MIN_CHARS))
+
+
+def fact_summary_max_chars(config: dict[str, Any] | None) -> int:
+    normalized = normalize_memory_config(config)
+    review = dict(normalized.get("review") or {})
+    return int(review.get(FACT_SUMMARY_MAX_CHARS_KEY, DEFAULT_FACT_SUMMARY_MAX_CHARS))

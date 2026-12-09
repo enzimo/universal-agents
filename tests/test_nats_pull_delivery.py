@@ -11,65 +11,7 @@ import pytest
 
 from custom_agents.pool_intake import may_take_pool_task
 from custom_transport.base import FetchPolicy
-from custom_transport.nats_pull import (
-    CONSUMER_METADATA_SCHEMA,
-    PullRunner,
-    consumer_needs_replacement,
-    ensure_pull_consumer,
-)
-
-
-class _NotFound(Exception):
-    pass
-
-
-class _FakeJetStream:
-    def __init__(self, existing=None):
-        self.existing = existing
-        self.deleted: list[str] = []
-        self.added: list = []
-
-    async def consumer_info(self, stream, durable):
-        if self.existing is None:
-            from nats.js.errors import NotFoundError
-
-            raise NotFoundError()
-        return self.existing
-
-    async def delete_consumer(self, stream, durable):
-        self.deleted.append(durable)
-
-    async def add_consumer(self, stream, config):
-        self.added.append(config)
-
-
-def _info(*, deliver_subject=None, schema=CONSUMER_METADATA_SCHEMA):
-    return SimpleNamespace(
-        config=SimpleNamespace(
-            deliver_subject=deliver_subject,
-            metadata={"ua.managed": "true", "ua.schema": schema},
-        ),
-        num_pending=3,
-        num_ack_pending=0,
-    )
-
-
-def test_push_and_old_schema_consumers_need_replacement():
-    assert consumer_needs_replacement(_info(deliver_subject="x").config) == "push_consumer"
-    assert consumer_needs_replacement(_info(schema="consumer-lifecycle-v1").config) == "old_consumer_schema"
-    assert consumer_needs_replacement(_info().config) is None
-    assert consumer_needs_replacement(SimpleNamespace(deliver_subject=None, metadata={})) is None
-
-
-@pytest.mark.asyncio
-async def test_ensure_replaces_a_push_consumer_and_logs(caplog):
-    jetstream = _FakeJetStream(existing=_info(deliver_subject="deliver.x"))
-    config = SimpleNamespace(durable_name="workers_X")
-    with caplog.at_level(logging.WARNING):
-        await ensure_pull_consumer(jetstream, stream_name="S", config=config, logger=logging.getLogger("t"))
-    assert jetstream.deleted == ["workers_X"]
-    assert jetstream.added == [config]
-    assert "nats_consumer_replaced" in caplog.text
+from custom_transport.nats_pull import PullRunner
 
 
 class _Message:
@@ -86,6 +28,7 @@ class _Subscription:
         self.batches = list(batches)
         self.fetches = 0
         self.pending_msgs = 0
+        self.unsubscribed = False
 
     async def fetch(self, batch, timeout):
         self.fetches += 1
@@ -95,7 +38,17 @@ class _Subscription:
         raise TimeoutError()
 
     async def unsubscribe(self):
+        self.unsubscribed = True
         return None
+
+
+class _BindJetStream:
+    def __init__(self, subscription):
+        self._subscription = subscription
+
+    async def pull_subscribe_bind(self, *, durable, stream):
+        del durable, stream
+        return self._subscription
 
 
 def _runner(subscription, *, ready, policy, handled):
@@ -136,6 +89,7 @@ def _agent(**overrides):
         _pool_draining=False,
         _provider_cooldown_until=None,
         _lease_loss_wind_down=None,
+        _pending_interrupt_responses={},
         deferred_inbox=_Inbox(0, 100),
         task_manager=manager,
         get_exit_event=lambda: asyncio.Event(),
@@ -154,6 +108,7 @@ def _agent(**overrides):
         {"_pool_draining": True},
         {"_lease_loss_wind_down": object()},
         {"_provider_cooldown_until": lambda: time.monotonic() + 60},
+        {"_pending_interrupt_responses": {"t": object()}},
         {"deferred_inbox": _Inbox(1, 100)},
     ],
 )
@@ -172,50 +127,13 @@ def test_queued_local_work_or_a_full_queue_stops_asking():
     assert not may_take_pool_task(full)
 
 
-def test_an_ephemeral_push_listener_on_the_work_stream_is_refused():
-    from custom_transport.base import SubscriptionDelivery
-    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-    from custom_transport.subjects import NatsSubjectMapper
-
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(),
-        mapper=NatsSubjectMapper(team_id="team_t"),
-        logger=logging.getLogger("test"),
-    )
-    adapter._js = object()
-    work_subject = adapter.mapper.named_type_work_subject("WebResearchAgent")
-    with pytest.raises(ValueError, match="ADR-019"):
-        adapter._validate_subscription_request(
-            name="x",
-            subject=work_subject,
-            delivery=SubscriptionDelivery.JETSTREAM_EPHEMERAL,
-            durable_name=None,
-            fetch_policy=FetchPolicy.CONTINUOUS,
-            ready=None,
-        )
-    # Presence replay keeps its ephemeral listener.
-    adapter._validate_subscription_request(
-        name="presence",
-        subject=f"{adapter.mapper.prefix}.presence.*",
-        delivery=SubscriptionDelivery.JETSTREAM_EPHEMERAL,
-        durable_name=None,
-        fetch_policy=FetchPolicy.CONTINUOUS,
-        ready=None,
-    )
-
-
 # -- one message must never stop a receiver ---------------------------------------
-#
-# Reproduced 2026-10-05 with real NATS: an error that escaped a message's handling
-# (an undecodable message of a type another release added or removed was enough)
-# ended the pull loop, so the receiver never asked again, and on a shared worker
-# queue the redelivered message stopped every worker in turn.
 
 
 class _JsMessage:
     """A received JetStream message: records how it was settled."""
 
-    def __init__(self, name, *, data=b"", delivered=1, acked=False, subject="team.agent.a.work"):
+    def __init__(self, name, *, data=b"", delivered=1, acked=False, subject="ua.v1.team.work"):
         self.name = name
         self.data = data
         self.subject = subject
@@ -264,166 +182,274 @@ async def _run_briefly(runner, seconds=0.3) -> bool:
     return still_running
 
 
-def _adapter():
-    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
-    from custom_transport.subjects import NatsSubjectMapper
+@pytest.mark.asyncio
+async def test_c34_continuous_mailbox_delivers_when_ready_turns_false_mid_fetch():
+    """C34: A CONTINUOUS mailbox delivers a fetched message even if ready() turned false during
+    the open fetch, without consuming a delivery via nak or running ready() a second time."""
 
-    return NatsTransportAdapter(
-        config=NatsTransportConfig(),
-        mapper=NatsSubjectMapper(team_id="team_t"),
-        logger=logging.getLogger("test.adapter"),
-    )
+    ready_calls = 0
+    is_ready = True
 
+    def ready() -> bool:
+        nonlocal ready_calls
+        ready_calls += 1
+        return is_ready
 
-def _valid_envelope_json() -> dict:
-    import json
+    msg = _Message("m1")
+    handled: list[str] = []
 
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
-    from custom_messages.transport_codec import encode_envelope
+    class _FlippingSub(_Subscription):
+        async def fetch(self, batch, timeout):
+            nonlocal is_ready
+            result = await super().fetch(batch, timeout)
+            is_ready = False  # mailbox filled while fetch was open
+            return result
 
-    envelope = MessageEnvelope(
-        msg_header=MessageHeader(from_agent_id="sender", to_routing_path="agent_a"),
-        msg_meta=MessageMeta(),
-        msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="private request text"),
-    )
-    return json.loads(encode_envelope(envelope))
+    sub = _FlippingSub([[msg]])
+    runner = _runner(sub, ready=ready, policy=FetchPolicy.CONTINUOUS, handled=handled)
+    task = asyncio.create_task(runner._run())
+    try:
+        for _ in range(50):
+            if handled:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.unsubscribe()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
-
-async def _decode(adapter, message, *, jetstream=True, max_deliver=5):
-    return await adapter._decode_or_settle(
-        message,
-        subscription_name="mailbox",
-        logical_route="agent_a",
-        max_deliver=max_deliver,
-        ack_wait_seconds=30.0,
-        jetstream=jetstream,
-    )
+    assert handled == ["m1"]
+    assert msg.naked is False
+    # ready() ran before fetch (1) and on the next loop iteration (saw False), never inside _deliver.
+    assert ready_calls >= 1
 
 
 @pytest.mark.asyncio
-async def test_a_message_of_an_unknown_type_is_logged_without_content_and_returned(caplog):
-    import json
+async def test_c34_is_draining_returns_fetched_message_without_calling_ready_again():
+    """C34: is_draining returns a fetched message via nak without invoking callback or ready()."""
 
-    from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
+    ready_calls = 0
 
-    document = _valid_envelope_json()
-    document["msg_content"] = {"message_class": "FutureMessageV9", "secret_detail": "do-not-log-me"}
-    message = _JsMessage("unknown", data=json.dumps(document).encode(), delivered=2)
-    with caplog.at_level(logging.ERROR, logger="test.adapter"):
-        delivery = await _decode(_adapter(), message)
+    def ready() -> bool:
+        nonlocal ready_calls
+        ready_calls += 1
+        return True
 
-    assert delivery is None
-    assert message.nak_delays == [UNHANDLED_RETURN_DELAY_SECONDS] and not message.terminated
-    text = next(r.getMessage() for r in caplog.records if "event=nats_message_undecodable" in r.getMessage())
-    assert "message_class=FutureMessageV9" in text
-    assert f"message_id={document['msg_header']['message_id']}" in text
-    assert "msg_content: union_tag_invalid" in text and "outcome=returned" in text and "delivery=2" in text
-    assert "do-not-log-me" not in text and "private request text" not in text
+    msg = _Message("m_drain")
+    handled: list[str] = []
 
+    async def callback(message):
+        handled.append(message.name)
 
-@pytest.mark.asyncio
-async def test_an_unreadable_message_on_its_last_delivery_is_ended(caplog):
-    message = _JsMessage("garbage", data=b"{not json", delivered=5)
-    with caplog.at_level(logging.ERROR, logger="test.adapter"):
-        assert await _decode(_adapter(), message, max_deliver=5) is None
-
-    assert message.terminated and message.nak_delays == []
-    text = next(r.getMessage() for r in caplog.records if "event=nats_message_undecodable" in r.getMessage())
-    assert "outcome=ended" in text and "JSONDecodeError" in text and "message_id=None" in text
-
-
-@pytest.mark.asyncio
-async def test_a_readable_message_is_decoded_and_left_for_its_handler():
-    import json
-
-    message = _JsMessage("valid", data=json.dumps(_valid_envelope_json()).encode())
-    delivery = await _decode(_adapter(), message)
-
-    assert delivery is not None
-    assert delivery.envelope.msg_content.problem_statement == "private request text"
-    assert delivery.max_deliver == 5 and delivery.redelivery_count == 0
-    assert message.nak_delays == [] and not message.terminated
-
-
-# -- a vanished consumer: NATS's inactivity expiry or something else ------------
-# Review of 2026-11-20 (CONC-4, DATA-3): since 2026-11-19 every started worker's
-# mailbox is process-owned, so NATS removes it while the worker lives whenever
-# its deferred inbox stays full for the inactivity limit. That was logged as a
-# fault; only a removal with that evidence is now logged as expected.
-
-
-class ServiceUnavailableError(Exception):
-    """Named like nats-py's error for a fetch on a consumer that no longer exists."""
-
-
-class _RecreatingJetStream:
-    """What creating, recreating and binding the consumer asks of JetStream."""
-
-    def __init__(self, *subscriptions) -> None:
-        self.added: list[str] = []
-        self.subscriptions = list(subscriptions)
-
-    async def consumer_info(self, stream_name, durable):
-        from nats.js.errors import NotFoundError
-
-        raise NotFoundError()
-
-    async def add_consumer(self, stream_name, config):
-        self.added.append(config.durable_name)
-
-    async def pull_subscribe_bind(self, durable, stream):
-        return self.subscriptions.pop(0) if self.subscriptions else _Subscription([])
-
-
-class _GoneUntilRecreated:
-    """Short empty requests until NATS removes the consumer; then every request fails."""
-
-    pending_msgs = 0
-
-    def __init__(self, *, gone: bool = False) -> None:
-        self.gone = gone
-
-    async def fetch(self, batch, timeout):
-        if self.gone:
-            raise ServiceUnavailableError("consumer gone")
-        await asyncio.sleep(0.01)
-        return []
-
-    async def unsubscribe(self):
-        return None
-
-
-def _mailbox_runner(*, inactive_threshold, ready=lambda: True, subscription=None, jetstream=None):
     runner = PullRunner(
-        name="mailbox",
-        jetstream=jetstream or _RecreatingJetStream(),
+        name="p1:inbox",
+        jetstream=None,
         stream_name="S",
-        consumer_config=SimpleNamespace(durable_name="d", inactive_threshold=inactive_threshold),
+        consumer_config=SimpleNamespace(durable_name="agent~a1"),
         policy=FetchPolicy.CONTINUOUS,
         ready=ready,
-        callback=lambda message: None,
+        callback=callback,
         is_closing=lambda: False,
-        logger=logging.getLogger("test.pull.recreate"),
+        is_draining=lambda: True,
+        logger=logging.getLogger("test"),
     )
-    runner._subscription = subscription
-    return runner
+    await runner._deliver(msg)
+    assert msg.naked is True
+    assert handled == []
+    assert ready_calls == 0
 
 
-def _recreate_lines(caplog):
-    return [r for r in caplog.records if "event=nats_pull_" in r.getMessage()]
+@pytest.mark.asyncio
+async def test_pull_runner_start_resets_connection_closed_error_on_restart():
+    """Restarting PullRunner after ConnectionClosedError clears stale error state and keeps delivering."""
+
+    from nats.errors import ConnectionClosedError
+
+    class _FailOnceSub(_Subscription):
+        async def fetch(self, batch, timeout):
+            self.fetches += 1
+            raise ConnectionClosedError()
+
+    class _SwappingJetStream:
+        def __init__(self, subs):
+            self._subs = list(subs)
+            self.bound = 0
+
+        async def pull_subscribe_bind(self, *, durable, stream):
+            self.bound += 1
+            return self._subs.pop(0)
+
+    handled: list[str] = []
+    stopped: list[tuple[str, BaseException | None]] = []
+
+    async def callback(message):
+        handled.append(message.name)
+
+    first_sub = _FailOnceSub([])
+    second_sub = _Subscription([[_Message("m1")], [_Message("m2")]])
+    js = _SwappingJetStream([first_sub, second_sub])
+
+    runner = PullRunner(
+        name="p1:restart",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="edge~team~web"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.restart"),
+        on_stopped=lambda name, err: stopped.append((name, err)),
+    )
+
+    await runner.start()
+    assert runner.task is not None
+    await asyncio.wait_for(runner.task, timeout=2.0)
+    assert isinstance(runner._connection_closed_error, ConnectionClosedError)
+    assert len(stopped) == 1 and isinstance(stopped[0][1], ConnectionClosedError)
+
+    # Restarting the runner must clear _connection_closed_error so the loop does not exit after
+    # the first message or emit a stale on_stopped callback.
+    await runner.start()
+    assert runner._connection_closed_error is None
+    try:
+        for _ in range(100):
+            if len(handled) >= 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.unsubscribe()
+
+    assert handled == ["m1", "m2"]
+    assert js.bound == 2
+    assert len(stopped) == 1
 
 
-async def _until_logged(caplog, count: int, timeout: float = 5.0) -> None:
-    async with asyncio.timeout(timeout):
-        while len(_recreate_lines(caplog)) < count:
-            await asyncio.sleep(0.02)
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_cancels_pull_task_and_unsubscribes_when_externally_cancelled():
+    """C15: Outer cancellation while joining an in-flight handler still cancels the pull task and unsubscribes."""
+
+    in_handler = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+
+    async def slow_callback(_message):
+        in_handler.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+
+    sub = _Subscription([[_Message("m1")]])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:cancel-join",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=slow_callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.cancel_join"),
+    )
+
+    await runner.start()
+    await asyncio.wait_for(in_handler.wait(), timeout=2.0)
+    assert runner._handling is True
+    pull_task = runner.task
+    assert pull_task is not None and not pull_task.done()
+
+    # Cancel unsubscribe() externally (as detach_agent's outer wait_for timeout would).
+    unsub_task = asyncio.create_task(runner.unsubscribe(join_timeout_seconds=10.0))
+    await asyncio.sleep(0.05)
+    assert not unsub_task.done()
+    unsub_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await unsub_task
+
+    assert pull_task.done()
+    assert handler_cancelled.is_set()
+    assert sub.unsubscribed is True
 
 
-def _assert_expected(lines, threshold: float) -> None:
-    assert [r.levelno for r in lines] == [logging.INFO, logging.INFO]
-    assert "event=nats_pull_fetch_failed" in lines[0].getMessage() and "expected=true" in lines[0].getMessage()
-    assert "event=nats_pull_consumer_recreated" in lines[1].getMessage()
-    assert f"expected=true inactive_threshold_seconds={threshold}" in lines[1].getMessage()
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_cancels_and_unsubscribes_after_join_timeout():
+    """C15: When an in-flight handler exceeds join_timeout_seconds, unsubscribe cancels it and finishes cleanly."""
+
+    in_handler = asyncio.Event()
+    handler_cancelled = asyncio.Event()
+
+    async def slow_callback(_message):
+        in_handler.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+
+    sub = _Subscription([[_Message("m1")]])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:timeout-join",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=slow_callback,
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.timeout_join"),
+    )
+
+    await runner.start()
+    await asyncio.wait_for(in_handler.wait(), timeout=2.0)
+    pull_task = runner.task
+    assert pull_task is not None and not pull_task.done()
+
+    await asyncio.wait_for(runner.unsubscribe(join_timeout_seconds=0.05), timeout=2.0)
+    assert pull_task.done()
+    assert handler_cancelled.is_set()
+    assert sub.unsubscribed is True
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_unsubscribe_completes_cleanly_inside_cancelled_task_finally():
+    """C16: Calling unsubscribe() from a cancelled task's finally block does not raise spurious CancelledError."""
+
+    sub = _Subscription([])
+    js = _BindJetStream(sub)
+    runner = PullRunner(
+        name="p1:finally-cleanup",
+        jetstream=js,
+        stream_name="S",
+        consumer_config=SimpleNamespace(durable_name="agent~worker"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=lambda _msg: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger("test.pull.finally_cleanup"),
+    )
+
+    started = asyncio.Event()
+    after_unsubscribe = False
+
+    async def session() -> None:
+        nonlocal after_unsubscribe
+        await runner.start()
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await runner.unsubscribe()
+            after_unsubscribe = True
+
+    session_task = asyncio.create_task(session())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    session_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await session_task
+
+    assert after_unsubscribe is True
+    assert runner.task is not None and runner.task.done()
+    assert sub.unsubscribed is True

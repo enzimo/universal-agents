@@ -1,0 +1,46 @@
+{
+  "protocol": "1.0",
+  "kind": "task.request",
+  "message_id": "01928f3a-7b2c-7206-8000-000000000206",
+  "idempotency_key": "task.request:EFr1Z4iyku6FXnT7f05sxFXrmrXSJ7PHIdMJ0aH_2WY",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "edge",
+    "id": "a2a_partner"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.work.edge.a2a_partner",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-23T04:30:00.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "task_id": "task_out_1",
+    "target": {
+      "kind": "edge",
+      "id": "a2a_partner"
+    },
+    "work": {
+      "origin": "delegation",
+      "reply_to": {
+        "target": "agent",
+        "id": "lead"
+      },
+      "root_task_id": "task_root_1",
+      "parent_task_id": "task_root_1",
+      "topology": "hub_and_spoke"
+    },
+    "instructions": "Quote a price for printing 200 copies of the attached flyer."
+  },
+  "body_digest": "tw4sJnHpUJce5CEtRmWaY_di_RdF3jKDEEUQnDG3Efg",
+  "signature": "84MRBLkNKghtlW46V9NiZceA0uWDIgkQhUd9JZb4lZicpBt7kr0uJ6AQJUQKXZ6fRpkR0BA-siR8jDNMItSqCQ"
+}

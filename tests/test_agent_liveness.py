@@ -21,7 +21,6 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
 
 import pytest
 
@@ -30,7 +29,6 @@ from custom_agents.agent_liveness import (
     OwnerEvidence,
     gone_owner_ids,
     owner_liveness,
-    parse_utc,
     prune_departed_agent_rows,
 )
 from custom_agents.agent_state_store import AgentStateStore
@@ -39,8 +37,7 @@ from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.stuck_tasks import OwnerWork, StuckTasks, stuck_task_settings
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.control_v1 import AgentStatus, AgentStatusMap
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 from custom_messages.enums import ControlType, MessageMetaType
@@ -175,7 +172,7 @@ def exiting_agent(team, agent_id, *, is_lead):
         _pending_work_timers=set(),
         _owned_tasks=set(),
         _local_schedule_task=None,
-        _presence_task=None,
+        _self_refresh_task=None,
         _scheduler_task=None,
     )
     agent.get_self_status = lambda is_exiting=False, **_: status(agent_id, exiting=is_exiting, agent_type="TeamArchitect")
@@ -185,23 +182,68 @@ def exiting_agent(team, agent_id, *, is_lead):
     return agent
 
 
+@pytest.mark.asyncio
+async def test_the_self_refresh_loop_checks_the_catalog_and_moves_the_status_row_forward(
+    team, tmp_path, monkeypatch, caplog
+):
+    """Every SELF_REFRESH_SECONDS the agent checks its skill catalog and refreshes its own status row.
+
+    The row's time is the heartbeat the liveness rules read; with the loop broken, live agents
+    would look gone after a minute. The real loop runs here with a short interval and a real
+    store. A failed row write is logged and the next tick writes it (the catalog check catches
+    its own errors, ``repair_agent_skill_catalog``, so a failing write is the failure that matters).
+    """
+
+    import custom_agents.strands_agent as strands_agent
+
+    worker = exiting_agent(team, "agent_worker", is_lead=False)
+    worker.is_executing = False
+    worker.instance_root = str(tmp_path / "instance")  # no managed skills installed
+    catalog_scans: list[bool] = []
+    worker._refresh_skills_plugins = lambda *, force: catalog_scans.append(force)
+    stale = report(team, "agent_worker", seen_ago=timedelta(minutes=5))
+
+    reasons: list[str] = []
+    real_check = strands_agent.repair_agent_skill_catalog
+
+    async def checked(agent, *, reason):
+        reasons.append(reason)
+        return await real_check(agent, reason=reason)
+
+    store = team._agent_state_store
+    real_upsert = store.upsert
+    writes: list[str] = []
+
+    def upsert_failing_once(status):
+        writes.append(status.last_seen_at)
+        if len(writes) == 1:
+            raise OSError("database is locked")
+        return real_upsert(status)
+
+    monkeypatch.setattr(strands_agent, "repair_agent_skill_catalog", checked)
+    monkeypatch.setattr(strands_agent, "SELF_REFRESH_SECONDS", 0.01)
+    monkeypatch.setattr(store, "upsert", upsert_failing_once)
+
+    loop = asyncio.create_task(UniversalAgent._self_refresh_loop(worker))
+    try:
+        async with asyncio.timeout(10):
+            while len(writes) < 3:
+                await asyncio.sleep(0.01)
+                assert store.get_by_id("agent_worker").last_seen_at == stale.last_seen_at or len(writes) >= 2
+    finally:
+        worker.set_exit_flag()
+        await asyncio.wait_for(loop, timeout=5)
+
+    assert "event=agent_state_row_refresh_failed agent_id=agent_worker error_type=OSError" in caplog.text
+    assert "event=agent_self_refresh_failed" not in caplog.text, "the loop went on by itself"
+    assert store.get_by_id("agent_worker").last_seen_at > stale.last_seen_at
+    assert len(reasons) >= 3 and set(reasons) == {"self_refresh"}
+    assert len(catalog_scans) >= 3 and not any(catalog_scans), "the real check scanned without forcing a reload"
+
+
 async def run_exit_cleanup(agent, monkeypatch):
-    monkeypatch.setattr("custom_agents.strands_agent._publish_exit_presence", AsyncMock())
+    monkeypatch.setattr("custom_agents.strands_agent._stop_local_team_members", AsyncMock())
     await UniversalAgent._cleanup_nats_runtime_on_exit(agent, AsyncMock())
-
-
-def new_lead(team):
-    """The parts of a lead that store received presence."""
-    team.known_agents = AgentStatusMap()
-    team._agent_id_by_name = {}
-    team._resolve_pending_agent_status_probes = lambda *args: None
-    return team
-
-
-async def receive(team, received: AgentStatus):
-    await UniversalAgent.handle_agent_status_message(
-        team, agent_status=received.model_copy(), msg_header=MessageHeader(from_agent_id=received.self_id), msg_meta=MessageMeta()
-    )
 
 
 def test_prune_removes_rows_unseen_past_gone_after(team, live_process):
@@ -258,9 +300,6 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
     assert [info.task.task_id for info in rival.list_task_infos()] == ["work-1"]
 
 
-# -- the lead bounds and orders the times it stores ------------------------------
-
-
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres])])
 def status_repository(request, tmp_path):
     if request.param == "postgres":
@@ -271,25 +310,6 @@ def status_repository(request, tmp_path):
     else:
         config = {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "status.db")}}
     return create_agent_state_repository(resolve_storage_settings(config))
-
-
-def test_a_received_status_is_written_only_when_newer(status_repository):
-    """One statement on both databases, whatever form the stored time text takes."""
-    agent_id = f"agent_{uuid4().hex}"
-
-    def at(text, *, exiting=False):
-        return status(agent_id, seen_ago=None, exiting=exiting).model_copy(update={"last_seen_at": text})
-
-    try:
-        assert status_repository.upsert_if_newer(at("2026-10-17T12:00:05+00:00")) is True
-        status_repository.upsert(at("2026-10-17T12:00:10.000001+00:00", exiting=True))
-        assert status_repository.upsert_if_newer(at("2026-10-17T12:00:09.999999+00:00")) is False
-        assert status_repository.get_by_id(agent_id).is_exiting is True
-        assert status_repository.upsert_if_newer(at("2026-10-17T12:00:11Z")) is True
-        row = status_repository.get_by_id(agent_id)
-        assert parse_utc(row.last_seen_at) == datetime(2026, 10, 17, 12, 0, 11, tzinfo=timezone.utc)
-    finally:
-        status_repository.remove(agent_id)
 
 
 # -- process identity stays between agents ----------------------------------------

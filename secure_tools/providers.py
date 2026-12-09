@@ -33,9 +33,15 @@ class ToolContext:
     principal_type: str | None = None
     named_agent_type: str | None = None
     invocation_id: str | None = None
-    # Chosen by the broker's access gate, never by the request.
+    # Verified request id (signed context id), person roles, scheduled job id,
+    # and account links chosen by the broker's access gate, never by request fields.
+    work_id: str | None = None
+    person_roles: tuple[str, ...] = ()
+    schedule_id: str | None = None
     account_link: AccountLinkV1 | None = None
     gate_link: AccountLinkV1 | None = None
+    # Configured by the operator (security_layer.api_request_user_agent); never by the request.
+    api_request_user_agent: str | None = None
 
     def require_user(self) -> str:
         user_id = str(self.canonical_user_id or "").strip()
@@ -55,7 +61,9 @@ class ToolResult:
 
 class SecureToolProvider(Protocol):
     name: str
-    actions: Mapping[str, ActionSpec]
+
+    @property
+    def actions(self) -> Mapping[str, ActionSpec]: ...
 
     def validate(self, action: str, params: dict[str, Any]) -> ValidatedAction: ...
 

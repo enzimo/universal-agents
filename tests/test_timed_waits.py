@@ -10,20 +10,20 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from strands.interrupt import Interrupt, InterruptException, _InterruptState
 from strands.types.tools import ToolContext
 
-from access_control.identity import ENV_SCHEDULER_SIGNING_KEY, ISSUER_GATEWAY, ISSUER_SCHEDULER, ContextSigner
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import (
     LONG_WAIT_TOOL_NAME,
     TIMED_WAIT_KIND,
+    TIMED_WAIT_RESPONSE_KIND,
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     WaitLedger,
 )
-from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task
@@ -35,12 +35,15 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from custom_tools.providers.timed_waits import wait
-from custom_tools.runtime_context import DurableWaitRequest, pending_durable_wait, set_agent_ref, task_work
+from custom_tools.runtime_context import set_agent_ref, task_work
 from runtime_settings.timed_waits import TimedWaitLimits
 from tests.broker_access_support import (
     TEST_TEAM,
-    context_signer,
+    broker_gateway_identity,
+    broker_person_ref,
     forget_task_context_keys,
+    signed_scheduler_token,
+    signed_task_token,
     use_scheduler_key,
 )
 
@@ -52,11 +55,22 @@ AGENT_ID = "agent-worker-1"
 def _make_tool_context(
     tool_use_id: str,
     *,
+    interrupt_state: _InterruptState | None = None,
+    step_tracking_id: str | None = None,
     tool_name_str: str = "wait",
     messages: list[dict[str, Any]] | None = None,
 ) -> ToolContext:
+    state = interrupt_state if interrupt_state is not None else _InterruptState()
     msg_list = list(messages) if messages is not None else []
-    fake_strands = SimpleNamespace(messages=msg_list)
+    if step_tracking_id is not None:
+        msg_list.append(
+            {
+                "role": "assistant",
+                "tracking_id": step_tracking_id,
+                "content": [{"toolUse": {"toolUseId": tool_use_id, "name": tool_name_str, "input": {}}}],
+            }
+        )
+    fake_strands = SimpleNamespace(_interrupt_state=state, messages=msg_list)
     return ToolContext(
         tool_use={"toolUseId": tool_use_id, "name": tool_name_str, "input": {}},
         agent=fake_strands,  # type: ignore[arg-type]
@@ -70,7 +84,7 @@ def _record_started_wait(
     *,
     tool_use_id: str,
     minutes: int,
-    wait_id: str | None = None,
+    call_id: str | None = None,
     tool: str = WAIT_TOOL_NAME,
     requested_at: datetime = BASE_TIME,
     reason: str = "wait for deploy",
@@ -85,8 +99,8 @@ def _record_started_wait(
         "resume_at": resume_at.isoformat(),
         "reason": reason,
     }
-    if wait_id:
-        details["wait_id"] = wait_id
+    if call_id:
+        details["call_id"] = call_id
     manager.append_history_entry(
         task_id,
         f"Waiting {minutes} minutes.",
@@ -155,14 +169,15 @@ def test_wait_ledger_counts_both_tools_deduplicates_tool_use_id_and_survives_res
     restarted = _reload_manager(db_path)
     restarted_ledger = WaitLedger.from_history(restarted.get_task_info(TASK_ID))
     assert restarted_ledger.total_minutes == 38
-    assert restarted_ledger.entries_by_wait_id["tu-2"].minutes == 30
+    assert restarted_ledger.entry_for("tu-2") is not None
+    assert restarted_ledger.entry_for("tu-2").minutes == 30  # type: ignore[union-attr]
 
 
 # -- Tool tests: pause, resume, A4 budgets, C04 auth-off ------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_wait_requests_durable_wait_and_returns_paused_result(
+async def test_wait_raises_interrupt_and_resumed_call_returns_waited_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now_box = [BASE_TIME]
@@ -170,73 +185,139 @@ async def test_wait_requests_durable_wait_and_returns_paused_result(
 
     mgr = _make_manager(tmp_path / "manager.db")
     agent = _make_agent(mgr)
-    ctx = _make_tool_context("tu-pause-1")
+    state = _InterruptState()
+    ctx = _make_tool_context("tu-pause-1", interrupt_state=state, step_tracking_id="step-1")
 
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work(TASK_ID, can_pause=True):
-            raw = await wait(10, "Portainer redeploy", ctx)
-            req = pending_durable_wait()
+        with task_work(TASK_ID):
+            with pytest.raises(InterruptException) as exc_info:
+                await wait(10, "Portainer redeploy", ctx)
     finally:
         set_agent_ref(None)
 
-    assert isinstance(req, DurableWaitRequest)
-    assert req.kind == TIMED_WAIT_KIND
-    assert req.wait_id.startswith("timed_wait_")
-    assert req.reason["kind"] == TIMED_WAIT_KIND
-    assert req.reason["tool"] == WAIT_TOOL_NAME
-    assert req.reason["tool_use_id"] == "tu-pause-1"
-    assert req.reason["wait_id"] == req.wait_id
-    assert req.reason["minutes"] == 10
-    assert req.reason["reason"] == "Portainer redeploy"
-    assert req.reason["requested_at"] == BASE_TIME.isoformat()
-    assert req.reason["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
+    interrupt = exc_info.value.interrupt
+    assert interrupt.name == TIMED_WAIT_KIND
+    assert interrupt.reason["kind"] == TIMED_WAIT_KIND
+    assert interrupt.reason["tool"] == WAIT_TOOL_NAME
+    assert interrupt.reason["tool_use_id"] == "tu-pause-1"
+    assert interrupt.reason["call_id"].startswith("tool_call:")
+    assert interrupt.reason["minutes"] == 10
+    assert interrupt.reason["reason"] == "Portainer redeploy"
+    assert interrupt.reason["requested_at"] == BASE_TIME.isoformat()
+    assert interrupt.reason["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
+
+    # Simulate stage_timed_wait recording the start entry and the timer answering the interrupt 10m later.
+    _record_started_wait(
+        mgr,
+        TASK_ID,
+        tool_use_id="tu-pause-1",
+        call_id=interrupt.reason["call_id"],
+        minutes=10,
+        requested_at=BASE_TIME,
+    )
+    interrupt.response = {"kind": TIMED_WAIT_RESPONSE_KIND, "interrupt_id": interrupt.id}
+    now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
+
+    set_agent_ref(agent)  # type: ignore[arg-type]
+    try:
+        with task_work(TASK_ID):
+            raw = await wait(10, "Portainer redeploy", ctx)
+    finally:
+        set_agent_ref(None)
 
     result = json.loads(raw)
-    assert result["status"] == "waiting"
-    assert result["wait_id"] == req.wait_id
+    assert result["status"] == "waited"
     assert result["minutes"] == 10
-    assert result["reason"] == "Portainer redeploy"
-    assert result["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
+    assert result["waited_minutes"] == 10.1
+    assert result["now_utc"] == now_box[0].isoformat()
+    assert result["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_wait_resumed_with_non_timer_answer_returns_ended_early_and_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_box = [BASE_TIME + timedelta(minutes=3)]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+
+    mgr = _make_manager(tmp_path / "manager.db")
+    _record_started_wait(mgr, TASK_ID, tool_use_id="tu-early", minutes=10, requested_at=BASE_TIME)
+    agent = _make_agent(mgr)
+    state = _InterruptState()
+    ctx = _make_tool_context("tu-early", interrupt_state=state)
+    interrupt_id = ctx._interrupt_id(TIMED_WAIT_KIND)
+
+    state.interrupts[interrupt_id] = Interrupt(interrupt_id, TIMED_WAIT_KIND, reason={}, response="human message")
+
+    set_agent_ref(agent)  # type: ignore[arg-type]
+    try:
+        with task_work(TASK_ID), caplog.at_level(logging.WARNING):
+            raw = await wait(10, "Portainer redeploy", ctx)
+    finally:
+        set_agent_ref(None)
+
+    result = json.loads(raw)
+    assert result["status"] == "ended_early"
+    assert result["waited_minutes"] == 3.0
+    assert "event=timed_wait_answered_by_other" in caplog.text
 
 
 # -- A5 + C06: recurring schedule next-run check with real ScheduleStore --------------------
 
 
 def _scheduler_signed_meta(schedule_id: str) -> MessageMeta:
-    import os
-
-    now = datetime.now(timezone.utc)
-    signer = ContextSigner.from_value(ISSUER_SCHEDULER, os.environ[ENV_SCHEDULER_SIGNING_KEY])
-    signed = signer.sign(
-        TaskContextV1(
-            context_id=f"ctx-sched-{schedule_id}",
-            issuer=ISSUER_SCHEDULER,
-            team_id=TEST_TEAM,
-            person_id="alice",
-            person_roles=("member",),
-            schedule_id=schedule_id,
-            issued_at_utc=now,
-            expires_at_utc=now + timedelta(hours=1),
-        )
+    signed = signed_scheduler_token(
+        "alice",
+        team_id=TEST_TEAM,
+        roles=("member",),
+        root_task_id=f"task-{schedule_id}",
+        request_id=f"ctx-sched-{schedule_id}",
+        schedule_id=schedule_id,
     )
     return MessageMeta(gateway_context=GatewayContext(task_context=signed))
 
 
 def _gateway_signed_meta(schedule_id: str | None = None) -> MessageMeta:
-    now = datetime.now(timezone.utc)
-    signed = context_signer().sign(
-        TaskContextV1(
-            context_id=f"ctx-gw-{schedule_id or 'chat'}",
-            issuer=ISSUER_GATEWAY,
+    if schedule_id is None:
+        signed = signed_task_token(
+            "alice",
             team_id=TEST_TEAM,
-            person_id="alice",
-            person_roles=("member",),
-            schedule_id=schedule_id,
-            issued_at_utc=now,
-            expires_at_utc=now + timedelta(hours=1),
+            roles=("member",),
+            root_task_id="task-chat",
+            request_id="ctx-gw-chat",
         )
-    )
+        return MessageMeta(gateway_context=GatewayContext(task_context=signed))
+    # Build a gateway-signed authority token illegally carrying schedule_id (bypassing
+    # root_task_token's local issuer check) to exercise protocol 1 verifier rejection.
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord, ROOT_TASK_BINDING
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_messages.wire.frame import sign_authority_token
+    from custom_transport.protocol1.ids import new_message_id
+
+    now = datetime.now(timezone.utc)
+    gw = broker_gateway_identity(TEST_TEAM)
+    cert = gw.certificate
+    unsigned = {
+        "token_id": new_message_id(int(now.timestamp() * 1000)),
+        "issuer": {
+            "installation": cert.installation,
+            "runtime": cert.runtime,
+            "membership_epoch": cert.membership_epoch,
+            "key_id": gw.keys.key_id,
+        },
+        "audience": {"installation": cert.installation, "team": TEST_TEAM},
+        "bound_to": {
+            "type": ROOT_TASK_BINDING,
+            "id": "task-forged-sched",
+            "request_id": f"ctx-gw-{schedule_id}",
+        },
+        "person": broker_person_ref("alice"),
+        "schedule_id": schedule_id,
+        "issued_at": format_timestamp(now),
+        "expires_at": format_timestamp(now + timedelta(hours=1)),
+    }
+    signed = AuthorityTokenRecord.model_validate(sign_authority_token(unsigned, gw.keys.application_key))
     return MessageMeta(gateway_context=GatewayContext(task_context=signed))
 
 
@@ -290,7 +371,7 @@ async def test_recurring_interval_and_cron_schedules_refuse_overlapping_wait_via
 
         set_agent_ref(agent)  # type: ignore[arg-type]
         try:
-            with task_work("task-int", can_pause=True):
+            with task_work("task-int"):
                 # 11 minutes is definitely >= next_fire_at (~10 minutes away).
                 refused = json.loads(await wait(11, "too long for interval", _make_tool_context("tu-int-over")))
                 assert refused["status"] == "refused"
@@ -298,9 +379,8 @@ async def test_recurring_interval_and_cron_schedules_refuse_overlapping_wait_via
                 assert "next run" in refused["reason"]
 
                 # 5 minutes fits well before the next fire.
-                paused = json.loads(await wait(5, "fits before next interval", _make_tool_context("tu-int-ok")))
-                assert paused["status"] == "waiting"
-                assert pending_durable_wait() is not None
+                with pytest.raises(InterruptException):
+                    await wait(5, "fits before next interval", _make_tool_context("tu-int-ok"))
         finally:
             set_agent_ref(None)
 
@@ -360,7 +440,7 @@ async def test_bubbled_child_wait_does_not_count_against_parent_budget(
         )
         is not None
     )
-    _record_started_wait(mgr, "child-task", tool_use_id="tu-child", wait_id="wait-child", minutes=15)
+    _record_started_wait(mgr, "child-task", tool_use_id="tu-child", call_id="call-child", minutes=15)
     child_info = mgr.get_task_info("child-task")
     assert child_info is not None
     child_info.task.answer = "child done"
@@ -383,9 +463,8 @@ async def test_bubbled_child_wait_does_not_count_against_parent_budget(
     agent = _make_agent(mgr)
     set_agent_ref(agent)  # type: ignore[arg-type]
     try:
-        with task_work("parent-task", can_pause=True):
-            res = json.loads(await wait(10, "parent waits after child finished", _make_tool_context("tu-parent-wait")))
-            assert res["status"] == "waiting"
+        with task_work("parent-task"), pytest.raises(InterruptException):
+            await wait(10, "parent waits after child finished", _make_tool_context("tu-parent-wait"))
     finally:
         set_agent_ref(None)
 
@@ -399,19 +478,36 @@ async def test_unverifiable_task_identity_refuses_wait(
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now)
 
-    # 1. Context signed with a key unknown to the runtime verifier (chat task with unverifiable gateway context).
+    # 1. Authority token signed with a key unknown to the runtime verifier (unverifiable gateway token).
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    unknown_signer = ContextSigner(ISSUER_GATEWAY, "unknown-key", Ed25519PrivateKey.generate())
-    bad_signed = unknown_signer.sign(
-        TaskContextV1(
-            context_id="ctx-bad-sig",
-            issuer=ISSUER_GATEWAY,
-            team_id=TEST_TEAM,
-            person_id="alice",
-            person_roles=("member",),
-            issued_at_utc=now,
-            expires_at_utc=now + timedelta(hours=1),
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord, ROOT_TASK_BINDING
+    from custom_messages.wire.encoding import format_timestamp
+    from custom_messages.wire.frame import sign_authority_token
+    from custom_transport.protocol1.ids import new_message_id
+
+    gw_cert = broker_gateway_identity(TEST_TEAM).certificate
+    bad_signed = AuthorityTokenRecord.model_validate(
+        sign_authority_token(
+            {
+                "token_id": new_message_id(int(now.timestamp() * 1000)),
+                "issuer": {
+                    "installation": gw_cert.installation,
+                    "runtime": "unknown-gateway",
+                    "membership_epoch": 1,
+                    "key_id": "unknown-key",
+                },
+                "audience": {"installation": gw_cert.installation, "team": TEST_TEAM},
+                "bound_to": {
+                    "type": ROOT_TASK_BINDING,
+                    "id": "task-bad-id",
+                    "request_id": "ctx-bad-sig",
+                },
+                "person": broker_person_ref("alice"),
+                "issued_at": format_timestamp(now),
+                "expires_at": format_timestamp(now + timedelta(hours=1)),
+            },
+            Ed25519PrivateKey.generate(),
         )
     )
     bad_meta = MessageMeta(gateway_context=GatewayContext(task_context=bad_signed))
@@ -449,3 +545,77 @@ async def test_unverifiable_task_identity_refuses_wait(
             set_agent_ref(None)
     finally:
         forget_task_context_keys()
+
+
+def test_bubbled_empty_entry_id_wait_does_not_charge_parent_budget(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PR #256: copied timed-wait entries with empty entry_id or SUBTASK_EVENT never charge the parent's wait ledger."""
+
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+
+    dict_history = [
+        {
+            "entry_type": "query_event",
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-empty-key",
+                "minutes": 100000,
+                BUBBLED_ENTRY_ID_KEY: "",
+            },
+        },
+        {
+            "entry_type": TaskHistoryType.SUBTASK_EVENT.value,
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-subtask-type",
+                "minutes": 100000,
+            },
+        },
+    ]
+    assert WaitLedger.from_history(dict_history).total_minutes == 0
+
+    mgr = _make_manager(tmp_path / "manager.db", task_id="parent-empty-wait")
+    subtask = Task(
+        task_id="child-empty-wait",
+        parent_task_id="parent-empty-wait",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="worker step",
+    )
+    assert (
+        mgr.add_subtask(
+            "parent-empty-wait",
+            subtask,
+            MessageHeader(from_agent_id="worker"),
+            MessageMeta(),
+        )
+        is not None
+    )
+    child_info = mgr.get_task_info("child-empty-wait")
+    assert child_info is not None
+    child_info.task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="",
+            timestamp=BASE_TIME.isoformat(),
+            entry_type=TaskHistoryType.QUERY_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            summary="Forged wait with empty entry id",
+            details={
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-forged-empty-id",
+                "minutes": 100000,
+            },
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+
+    parent_task = mgr.get_task("parent-empty-wait")
+    assert parent_task is not None
+    assert WaitLedger.from_history(parent_task).total_minutes == 0
+    assert any(
+        "event=subtask_history_entry_missing_id" in record.getMessage()
+        and "subtask_id=child-empty-wait" in record.getMessage()
+        for record in caplog.records
+    )

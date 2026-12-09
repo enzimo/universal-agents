@@ -16,11 +16,15 @@ GitHub account, so `/link cli:github team` only says so. The GitHub API tool
 link your own token with `/link http:github`; `/link http:github team` replies
 "GitHub API uses only each person's own account."
 
-In Web Chat, the authentication notice has an **Open** button. Select it to
-open the secure broker form in a new tab or window. The long authentication URL
-is hidden behind that link; credentials entered in the form are not sent to
-the agent. The link disappears when you dismiss it or refresh Web Chat. Run the
-command again if you need a new link. The CLI prints a URL you can open instead.
+In Web Chat, the secure broker's page appears inside the chat, in the
+sign-in card; **Open in its own tab** opens it in a new tab instead. The long
+authentication URL stays hidden; credentials entered in the page are not sent
+to the chat or the agent. **Decline** ends the page without signing in. If
+GitHub had already finished signing you in at that moment, the page and the
+chat say a sign-in may remain; check with `/auth status`. The
+card disappears when the page ends or when you refresh Web Chat. Run the
+command again if you need a new page. Other chats and the CLI give you a link
+to open instead.
 
 ## Browser Auth
 
@@ -95,7 +99,18 @@ command, and each short option and its value are separate arguments
 (`-X GET`, not `-XGET`). File options (`--body-file`/`-F`, `--notes-file`,
 `--input`) accept only `-` with the text sent as standard input, and field
 values must not start with `@`, because both would read files on the broker
-host. `gh api` accepts only GET and POST for now.
+host. For `gh api`, the broker parses options in order: only documented `gh api`
+options are accepted (flags added in newer `gh` versions are refused until added
+to the table), and `-X`/`--method` may be given at most once with a non-empty
+method. Plain `GET` requests (including `-f`/`-F` query parameters) and `HEAD`
+requests without fields or `--input` to non-GraphQL endpoints require read
+access; GraphQL requests, requests with `--input`, `HEAD` requests with fields,
+and all other HTTP methods (including implicit `POST` from `-f`/`-F`/`--input`
+without `-X`) require full access. The broker allows only `GET` and `POST` for
+`gh api` for now.
+A line the broker cannot parse is refused with `cli_command_line_rejected`
+before the access check, even for full access holders; see
+[Tool access and account links](../permissions.md#tool-access-and-account-links).
 
 ## Logout
 

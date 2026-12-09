@@ -10,10 +10,13 @@ function deferred() {
 
 // `draft.parallel` is the switch's position while no chat exists yet; a chat
 // that exists keeps its own saved setting, which a message never carries.
-function harness() {
-  const creation = deferred(), saving = deferred();
-  const original = { id: "original" }, destination = { id: "destination" };
-  const draft = { content: "Research the options", hasAttachments: true, parallel: true };
+// New server threads default to parallelThread=true.
+function harness({ destinationParallel = true, draftParallel = true } = {}) {
+  const creation = deferred();
+  let saving = deferred();
+  const original = { id: "original", parallelThread: true };
+  const destination = { id: "destination", parallelThread: destinationParallel };
+  const draft = { content: "Research the options", hasAttachments: true, parallel: draftParallel };
   const state = { authenticated: true, generation: 1, thread: original };
   const files = [{ file: new Blob(["notes"]), filename: "notes.txt" }];
   const sends = [], failures = [], saves = [];
@@ -22,13 +25,23 @@ function harness() {
   const submission = createChatSubmission({
     readDraft: () => ({ ...draft }), context: () => ({ ...state }),
     createThread(options) { creations++; creationOptions.push(options); return creation.promise; },
-    setParallel(thread, value) { saves.push({ thread, value }); return saving.promise; },
+    setParallel(thread, value) {
+      saves.push({ thread, value });
+      const current = saving;
+      return current.promise.then(() => { thread.parallelThread = value; });
+    },
     takeDraft() { taken++; draft.content = ""; return files; },
     send(content, options) { sends.push({ content, ...options }); },
-    preparing(value) { busy = value; }, failed(error, retry) { failures.push({ error, retry }); },
+    preparing(value) { busy = value; },
+    failed(error, retry, stage) { failures.push({ error, retry, stage }); },
   });
-  return { submission, creation, saving, state, draft, files, original, destination, sends, failures, saves,
-    creationOptions, creations: () => creations, taken: () => taken, busy: () => busy };
+  return {
+    submission, creation,
+    get saving() { return saving; },
+    nextSaving() { saving = deferred(); return saving; },
+    state, draft, files, original, destination, sends, failures, saves,
+    creationOptions, creations: () => creations, taken: () => taken, busy: () => busy,
+  };
 }
 
 test("a reply keeps the selected conversation and carries no setting", async () => {
@@ -41,43 +54,99 @@ test("a reply keeps the selected conversation and carries no setting", async () 
   assert.deepEqual(h.saves, [], "an existing chat keeps its own saved setting");
 });
 
-test("a new chat takes the switch's position before its first message is sent", async () => {
-  const h = harness();
+test("with the switch on by default a new chat sends without a redundant PATCH and files-only works", async () => {
+  const h = harness({ destinationParallel: true, draftParallel: true });
+  h.draft.content = "";
   h.state.thread = null;
   const sending = h.submission.submit();
   await h.submission.submit();
   assert.equal(h.creations(), 1);
-  assert.equal(h.creationOptions[0], undefined, "the chat itself is created ordinary");
+  assert.equal(h.creationOptions[0], undefined);
   assert.equal(h.taken(), 0);
   assert.equal(h.busy(), true);
   h.state.thread = { id: "selected-during-creation" };
   h.creation.resolve(h.destination);
+  await sending;
+  assert.deepEqual(h.saves, [], "server already created the chat with Run concurrently on");
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].thread, h.destination);
+  assert.equal(h.sends[0].attachments, h.files);
+  assert.equal(h.sends[0].content, "");
+  assert.equal(h.busy(), false);
+});
+
+test("turning the switch off before the first message saves false before sending", async () => {
+  const h = harness({ destinationParallel: true, draftParallel: false });
+  h.state.thread = null;
+  const sending = h.submission.submit();
+  assert.equal(h.creations(), 1);
+  h.creation.resolve(h.destination);
   await Promise.resolve();
   await Promise.resolve();
-  assert.deepEqual(h.saves, [{ thread: h.destination, value: true }]);
+  assert.deepEqual(h.saves, [{ thread: h.destination, value: false }]);
   assert.equal(h.sends.length, 0, "the message waits for the setting");
   h.saving.resolve();
   await sending;
+  assert.equal(h.destination.parallelThread, false);
   assert.equal(h.sends.length, 1);
   assert.equal(h.sends[0].thread, h.destination);
   assert.equal(h.sends[0].attachments, h.files);
   assert.equal(h.busy(), false);
 });
 
-test("a refused setting keeps the draft and files and offers Retry", async () => {
-  const h = harness();
+test("C03: retrying after a failed off PATCH re-applies false on the created thread before sending", async () => {
+  const h = harness({ destinationParallel: true, draftParallel: false });
   h.state.thread = null;
-  const sending = h.submission.submit();
+  const firstAttempt = h.submission.submit();
+  // createThread succeeds and makes the new thread active with server default parallelThread=true.
+  h.state.thread = h.destination;
   h.creation.resolve(h.destination);
-  h.saving.reject(new Error("Run concurrently was not changed."));
-  await sending;
+  h.saving.reject(new Error("Server busy"));
+  await firstAttempt;
+
+  assert.equal(h.creations(), 1);
   assert.equal(h.taken(), 0);
   assert.equal(h.draft.content, "Research the options");
   assert.equal(h.sends.length, 0);
+  assert.equal(h.failures.length, 1);
+  assert.equal(h.failures[0].stage, "setParallel");
   assert.equal(typeof h.failures[0].retry, "function");
+  assert.equal(h.destination.parallelThread, true, "failed PATCH left server default on");
+
+  // Person clicks Retry while the created thread is now active.
+  const retrySave = h.nextSaving();
+  const retryAttempt = h.failures[0].retry();
+  await Promise.resolve();
+  assert.equal(h.creations(), 1, "must not create a second thread on retry");
+  assert.deepEqual(h.saves, [
+    { thread: h.destination, value: false },
+    { thread: h.destination, value: false },
+  ]);
+  assert.equal(h.sends.length, 0, "send must wait for retried PATCH to succeed");
+  retrySave.resolve();
+  await retryAttempt;
+  assert.equal(h.destination.parallelThread, false);
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].thread, h.destination);
+  assert.equal(h.busy(), false);
 });
 
-test("a failed creation preserves the draft and files and offers Retry", async () => {
+test("C03: manual switch interaction clears pendingParallel override before retry", async () => {
+  const h = harness({ destinationParallel: true, draftParallel: false });
+  h.state.thread = null;
+  const firstAttempt = h.submission.submit();
+  h.state.thread = h.destination;
+  h.creation.resolve(h.destination);
+  h.saving.reject(new Error("Server busy"));
+  await firstAttempt;
+
+  h.submission.clearPendingParallel(h.destination);
+  await h.failures[0].retry();
+  assert.equal(h.saves.length, 1, "manual override respected; no second PATCH forced");
+  assert.equal(h.sends.length, 1);
+});
+
+test("a failed creation preserves the draft and files and reports createThread stage", async () => {
   const h = harness();
   h.state.thread = null;
   const sending = h.submission.submit();
@@ -88,20 +157,8 @@ test("a failed creation preserves the draft and files and offers Retry", async (
   assert.deepEqual(h.saves, []);
   assert.equal(h.sends.length, 0);
   assert.equal(h.busy(), false);
+  assert.equal(h.failures[0].stage, "createThread");
   assert.equal(typeof h.failures[0].retry, "function");
-});
-
-test("with the switch off a new chat stays ordinary and a files-only message still starts one", async () => {
-  const h = harness();
-  h.draft.parallel = false;
-  h.draft.content = "";
-  h.state.thread = null;
-  const sending = h.submission.submit();
-  h.creation.resolve(h.destination);
-  await sending;
-  assert.deepEqual(h.saves, [], "nothing to save for an ordinary chat");
-  assert.equal(h.sends[0].thread, h.destination);
-  assert.equal(h.sends[0].content, "");
 });
 
 test("slash commands retain their existing routing even with the switch on", async () => {
@@ -115,7 +172,7 @@ test("slash commands retain their existing routing even with the switch on", asy
 });
 
 test("a creation completing after sign-out cannot consume another person's draft", async () => {
-  const h = harness();
+  const h = harness({ destinationParallel: true, draftParallel: false });
   h.state.thread = null;
   const sending = h.submission.submit();
   h.state.generation++;
@@ -126,8 +183,8 @@ test("a creation completing after sign-out cannot consume another person's draft
   assert.equal(h.sends.length, 0);
 });
 
-test("reset cancels preparation ownership even before an old creation settles", async () => {
-  const h = harness();
+test("reset cancels preparation ownership and pendingParallel even before an old creation settles", async () => {
+  const h = harness({ destinationParallel: true, draftParallel: false });
   h.state.thread = null;
   const sending = h.submission.submit();
   h.submission.reset();

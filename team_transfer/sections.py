@@ -19,12 +19,23 @@ One release back (owner's decision 2026-10-05): a version reads its own
 section versions and the ones the previous release exported. For a section
 that changed since that release, ``SECTION_UPGRADES`` maps ``(section,
 source version, target version)`` to a pure function that turns those records into this
-version's (except ``broker_credentials``, whose conversion steps live locally in
-``secure_tool_broker.credential_transfer_api.BROKER_CREDENTIALS_UPGRADES``). Steps are pruned by release, not by section: when a release ships,
+version's. Steps are pruned by release, not by section: when a release ships,
 delete every step whose source version is older than what that release
 exports (a section that did not change keeps no step). Anything older, or
 newer, is refused before anything is written, with import/export instructions
 and the guide's release-specific paths (``readable_version_problem``).
+
+A new team id (owner's decision 103): right after the version step, the records
+are renamed for the team id the import writes (``team_transfer.team_ids``),
+through the rename each section registers in ``TEAM_ID_RENAMES`` beside its
+version steps. Every section registers one, ``holds_no_team_id`` when its
+records name no team, so a new section must decide; a section without one is
+refused under a new id rather than imported with the old one. The registration
+covers records, not the files a section carries: a carried file that names the
+team is the section's own responsibility, renamed as it is written (the
+control section's specialist ``provisioning.json``, ``ImportContext.team_ids``),
+and the end-to-end tests that search every file of the new instance for the
+old id are the guard against a file kind that is missed.
 """
 
 from __future__ import annotations
@@ -32,38 +43,49 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
 from pydantic import BaseModel
 
-from transfer_codec.container import (
+from team_transfer.container import (
     TransferFileError,
     TransferReader,
     TransferWriter,
     check_member_name,
 )
-from transfer_codec.crypto import TransferKeys, canonical_json, decrypt, encrypt
-from transfer_codec.format import (
+from team_transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
+from team_transfer.errors import TransferError
+from team_transfer.format import (
+    CREDENTIALS_DIR,
     SectionDocumentV1,
-    encrypted_member,
     section_files_prefix,
 )
-from transfer_codec.versioning import (
-    RecordUpgrade as SectionUpgrade,
-    readable_version_problem as _readable_version_problem,
-    upgrade_section_records,
-)
-
-SectionRecords = list[dict[str, Any]]
+from team_transfer.team_ids import TeamIds
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
     from runtime_settings.instance_layout import InstanceLayout
 
+SectionRecords = list[dict[str, Any]]
+SectionUpgrade = Callable[[SectionRecords], SectionRecords]
+
 # (section name, source version, target version) -> one explicit conversion. Keep only the steps
 # from the previous release's versions; delete older ones. Empty while no
 # section has changed since the previous release.
 SECTION_UPGRADES: dict[tuple[str, int, int], SectionUpgrade] = {}
+
+TeamIdRename = Callable[[SectionRecords, TeamIds], SectionRecords]
+
+# section name -> how its records (at this version) name the team, applied only when the import
+# gives the team a new id. Each rename changes values through ``TeamIds`` alone (the one rename
+# rule in ``team_transfer.team_ids``) and returns new records, leaving its input as it was.
+TEAM_ID_RENAMES: dict[str, TeamIdRename] = {}
+
+
+def holds_no_team_id(records: SectionRecords, _team_ids: TeamIds) -> SectionRecords:
+    """The registered rename of a section whose records name no team: they stay as they are."""
+
+    return records
 
 
 class RecordOutcome(StrEnum):
@@ -133,12 +155,16 @@ class SectionExport:
     """A section's records and, for encrypted sections, its ciphertext.
 
     ``record_count`` is for sections whose records this process never sees
-    (the broker encrypts its credentials itself).
+    (the broker encrypts its credentials itself). ``notices`` are lines for
+    the operator who runs the export, for something the export decided that
+    they should know about (names only, never secret values); the command
+    prints them with its summary.
     """
 
     records: SectionRecords = field(default_factory=list)
     ciphertext: bytes | None = None
     record_count: int | None = None
+    notices: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -150,6 +176,10 @@ class ImportContext:
     layout: "InstanceLayout"
     # This version's section versions, by name (from the section registry).
     versions: dict[str, int]
+    # The export's team id and the one the import writes (``team_transfer.team_ids``). Given
+    # explicitly by every caller, since ``reader`` may be a ``TransferReader`` or the broker's
+    # ``CredentialBundle``.
+    team_ids: TeamIds = field(kw_only=True)
     # What a section's plan leaves for its apply (for example the validated
     # configuration), keyed by the section's own names.
     scratch: dict[str, Any] = field(default_factory=dict)
@@ -162,6 +192,12 @@ class ImportContext:
     baseline_keys: dict[str, set[str]] = field(default_factory=dict)
     baseline_files: dict[str, bytes] = field(default_factory=dict, repr=False)
     destination: DestinationChoices = field(default_factory=DestinationChoices)
+
+    @property
+    def team_id(self) -> str:
+        """The team id the import writes: the new one when the team gets one, else the export's."""
+
+        return self.team_ids.imported
 
     def accepted(self, section: str) -> set[str]:
         """Keys of the records an earlier section imports."""
@@ -183,7 +219,7 @@ class ImportContext:
             return []
         if section not in self._records:
             self._records[section] = read_section_records(
-                self.reader, section, self.versions[section]
+                self.reader, section, self.versions[section], team_ids=self.team_ids
             )
         return self._records[section]
 
@@ -221,6 +257,10 @@ class TransferSection(Protocol):
     ) -> None: ...
 
 
+def encrypted_member(section: str) -> str:
+    return f"{CREDENTIALS_DIR}/{section}.enc"
+
+
 def encrypt_section(
     section: str, schema_version: int, records: SectionRecords, keys: TransferKeys
 ) -> bytes:
@@ -237,12 +277,14 @@ def encrypt_section(
 
 
 def read_section_records(
-    reader: TransferReader, section: str, version: int
+    reader: TransferReader, section: str, version: int, *, team_ids: TeamIds
 ) -> SectionRecords:
-    """The section's records at ``version``, converting the previous release's version.
+    """The section's records at ``version``, converting the previous release's version, under ``team_ids``.
 
     An encrypted section's plaintext is a ``SectionDocumentV1`` too; it is
     decrypted here and nowhere else, only when a section asks for it.
+    ``team_ids`` is required so no reader of records forgets the team's new id;
+    ``reader.team_ids`` for an open file.
     """
 
     entry = reader.manifest.section(section)
@@ -272,9 +314,29 @@ def read_section_records(
         raise TransferFileError(
             f"The section {section!r} record count does not match its manifest entry."
         )
-    return upgrade_records(
-        document, version, exported_by=reader.manifest.application_version
+    return renamed_records(
+        section,
+        upgrade_records(document, version, exported_by=reader.manifest.application_version),
+        team_ids,
     )
+
+
+def renamed_records(section: str, records: SectionRecords, team_ids: TeamIds) -> SectionRecords:
+    """``records`` (at this version) under the team id the import writes.
+
+    Unchanged when the team keeps its id. A section that registered no rename is refused,
+    never imported under the old id.
+    """
+
+    if not team_ids.renamed:
+        return records
+    rename = TEAM_ID_RENAMES.get(section)
+    if rename is None:
+        raise TransferError(
+            f"The section {section!r} cannot be imported under a new team id: this version does not know how its "
+            "records name the team."
+        )
+    return rename(records, team_ids)
 
 
 def upgrade_records(
@@ -286,32 +348,48 @@ def upgrade_records(
     refusal when the file is too old or too new.
     """
 
-    upgrades = {
-        (source, target): converter
-        for (name, source, target), converter in SECTION_UPGRADES.items()
-        if name == document.section
-    }
-    return upgrade_section_records(
-        document, version, upgrades, exported_by=exported_by
+    stored = document.schema_version
+    problem = readable_version_problem(
+        document.section, stored, version, exported_by=exported_by
     )
+    if problem:
+        raise TransferFileError(problem)
+    if stored == version:
+        return list(document.records)
+    return SECTION_UPGRADES[(document.section, stored, version)](list(document.records))
 
 
 def readable_version_problem(
     section: str, stored: int, version: int, *, exported_by: str | None = None
 ) -> str:
-    """Why this version cannot read ``section`` at ``stored``, or empty when it can."""
+    """Why this version cannot read ``section`` at ``stored``, or empty when it can.
 
-    supported = {
-        source
-        for name, source, target in SECTION_UPGRADES
-        if name == section and target == version
-    }
-    return _readable_version_problem(
-        section,
-        stored,
-        version,
-        supported_sources=supported,
-        exported_by=exported_by,
+    It reads ``version`` and the older source versions with explicit conversion
+    steps. A release can change the same section more than once, so a previous
+    release's source version need not be numerically adjacent to this one.
+    One message for every section, plain and encrypted, so the operator always
+    learns how to continue. Older exports may need several intermediate
+    releases; the transfer guide owns the release-specific paths.
+    """
+
+    if stored == version or (stored < version and (section, stored, version) in SECTION_UPGRADES):
+        return ""
+    accepted = sorted({version, *(source for name, source, target in SECTION_UPGRADES
+                                  if name == section and source < version and target == version)})
+    readable = f"version {version} only"
+    if len(accepted) > 1:
+        readable = "versions " + ", ".join(str(source) for source in accepted[:-1]) + f" and {accepted[-1]}"
+    found = (
+        f"This file's {section} section is version {stored}, but this version of Universal Agents reads "
+        f"{readable}."
+    )
+    release = f" ({exported_by})" if exported_by else ""
+    if stored > version:
+        return f"{found} The file was exported by a newer release{release}: import it with that release or a later one."
+    return (
+        f"{found} The file was exported by an older release{release}: import it into a newer release that can read it "
+        "and export the team again there. Repeat with newer releases until this release can read the file. "
+        "See the 'Moving a team to a fresh instance' guide for the required releases."
     )
 
 
@@ -322,12 +400,17 @@ __all__ = [
     "PlannedRecord",
     "RecordOutcome",
     "SECTION_UPGRADES",
+    "TEAM_ID_RENAMES",
     "SectionExport",
     "SectionFiles",
     "SectionRecords",
+    "TeamIdRename",
     "TransferSection",
     "encrypt_section",
+    "encrypted_member",
+    "holds_no_team_id",
     "read_section_records",
+    "renamed_records",
     "readable_version_problem",
     "upgrade_records",
 ]

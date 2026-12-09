@@ -91,6 +91,7 @@ class InteractiveAppApplication(Protocol):
         conversation_id: str | None,
         correlation_id: str | None = None,
         expires_at: str | None = None,
+        local_path: str | None = None,
     ) -> None: ...
 
     async def decide_access_review(

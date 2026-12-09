@@ -4,8 +4,8 @@ import test from "node:test";
 import vm from "node:vm";
 import { localTimeFormatter } from "../assistant_gateway/onboarding_web/assets/settings_support.mjs";
 import {
-  KNOWLEDGE_API, KNOWLEDGE_COUNTS_PATH, TEXT, createKnowledgeClient, createKnowledgePage, mergedText, pendingProposals,
-  proposalCountLabel,
+  KNOWLEDGE_API, KNOWLEDGE_APPROVAL_PATH, KNOWLEDGE_COUNTS_PATH, TEXT, bulkConfirmLabel, createKnowledgeClient, createKnowledgePage, mergedText,
+  pendingProposals, proposalCountLabel,
 } from "../assistant_gateway/onboarding_web/assets/knowledge_page.mjs";
 import { describeFlag, lineDiff } from "../assistant_gateway/onboarding_web/assets/knowledge_render.mjs";
 import { createAuthentication } from "../assistant_gateway/onboarding_web/assets/chat_authentication.mjs";
@@ -420,11 +420,22 @@ const PROPOSAL = {
   current: detail({ body: "Deploy on Tuesdays." }),
 };
 
+const APPROVAL = {
+  available: true, on: false, yours: false, notice: "",
+  description: "Pages agents write for you go straight onto the team's pages.",
+};
+
+/** Answers the switch's state read that follows the first proposals list. */
+function answerApproval(f, approval = APPROVAL) {
+  return answer(f.requests, `${KNOWLEDGE_APPROVAL_PATH}?`, jsonResponse({ status: "ok", advance_approval: approval }));
+}
+
 async function openProposal(f) {
   f.page.switchTab("proposals");
   await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({
     status: "ok", contributions: [{ ...PROPOSAL, body: "", current: null }], total: 1,
   }));
+  await answerApproval(f);
   click(byClass(f.nodes["knowledge-list"], "knowledge-list-button")[0]);
   await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_contrib_1?`, jsonResponse({ status: "ok", contribution: PROPOSAL }));
 }
@@ -484,6 +495,185 @@ test("edit, then publish sends the person's version; withdraw needs a second cli
   await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({ status: "ok", contributions: [], total: 0 }));
   assert.match(f.nodes["knowledge-viewer"].textContent, /Proposal withdrawn/);
   assert.match(f.nodes["knowledge-list"].textContent, /No proposals are waiting/);
+});
+
+const proposalRow = (id, title, extra = {}) => ({
+  ...PROPOSAL, contribution_id: id, title, page: "tool-" + id, kind: "create", body: "", current: null,
+  review_flags: [], base_revision: 0, ...extra,
+});
+
+async function openProposalList(f, rows, total = rows.length, approval = APPROVAL) {
+  f.page.switchTab("proposals");
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({ status: "ok", contributions: rows, total }));
+  await answerApproval(f, approval);
+}
+
+test("the Publishing without asking switch saves at once and shows what changed", async () => {
+  const f = fixture();
+  await openProposalList(f, []);
+  const section = byClass(f.nodes["knowledge-list"], "knowledge-approval")[0];
+  assert.match(section.textContent, /Publishing without asking.*go straight onto the team's pages.*Let agents publish team pages without asking/);
+  assert.match(f.nodes["knowledge-list"].textContent, /No proposals are waiting/, "shown even with nothing waiting");
+  const input = byClass(section, "knowledge-approval-input")[0];
+  assert.equal(input.getAttribute("role"), "switch");
+  assert.equal(input.checked, false);
+
+  tick(input);
+  assert.equal(input.disabled, true, "disabled while saving");
+  const saved = await answer(f.requests, KNOWLEDGE_APPROVAL_PATH, jsonResponse({
+    status: "ok", advance_approval: { ...APPROVAL, on: true, yours: true },
+    message: "Agents working for you now publish team pages without asking.",
+  }));
+  assert.equal(saved.body.on, true);
+  assert.deepEqual([input.checked, input.disabled], [true, false]);
+  assert.match(section.textContent, /now publish team pages without asking/);
+
+  tick(input, false);
+  await answer(f.requests, KNOWLEDGE_APPROVAL_PATH, jsonResponse({ status: "refused", error: "Not allowed now." }, 409));
+  assert.equal(input.checked, true, "a refusal puts the switch back");
+  assert.match(section.textContent, /Not allowed now\./);
+});
+
+test("without access control the switch is replaced by the gateway's explanation", async () => {
+  const f = fixture();
+  await openProposalList(f, [], 0, { available: false, on: false, notice: "Access control is off on this instance." });
+  const section = byClass(f.nodes["knowledge-list"], "knowledge-approval")[0];
+  assert.match(section.textContent, /Access control is off on this instance\./);
+  assert.equal(byClass(section, "knowledge-approval-input").length, 0);
+});
+
+const rowBoxes = f => byClass(f.nodes["knowledge-list"], "knowledge-row-select");
+const toolbarButton = (f, pattern) =>
+  byTag(byClass(f.nodes["knowledge-list"], "knowledge-bulk-toolbar")[0], "button").find(node => pattern.test(node.textContent));
+
+function tick(box, checked = true) {
+  box.checked = checked;
+  box.dispatchEvent(new Event("change"));
+}
+
+test("ticked proposals are published one at a time after a confirmation that counts flagged details", async () => {
+  const f = fixture();
+  const flagged = [{ kind: "email_address", label: "an email address", field: "", line: 0, column: 0 }];
+  await openProposalList(f, [proposalRow("a", "dnd-kit"), proposalRow("b", "Sonner", { review_flags: flagged }),
+    proposalRow("c", "Radix")]);
+  const publish = toolbarButton(f, /^Publish selected/);
+  assert.equal(publish.disabled, true, "Nothing ticked: nothing to publish");
+
+  tick(rowBoxes(f)[0]);
+  tick(rowBoxes(f)[1]);
+  assert.equal(publish.textContent, "Publish selected (2)");
+  assert.equal(toolbarButton(f, /^Withdraw selected/).textContent, "Withdraw selected (2)");
+  click(publish);
+  await settle();
+  assert.equal(publish.textContent, "Confirm: publish 2, 1 with flagged details");
+  assert.equal(openRequests(f.requests).length, 0, "The first click only asks for confirmation");
+
+  click(publish);
+  const first = await answer(f.requests, `${KNOWLEDGE_API}/contributions/a/publish`,
+    jsonResponse({ status: "ok", page: detail({ revision: 1 }) }));
+  // No revision: the team services compare with the revision the proposal was made against.
+  assert.deepEqual(first.body, { session_key: "sess_1" });
+  assert.equal(rowBoxes(f)[2].disabled, true, "Ticking is off while proposals are being decided");
+  assert.match(f.nodes["knowledge-list"].textContent, /Publishing 2 of 2…/);
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/b/publish`, refusal(409, "conflict", "changed"));
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({
+    status: "ok", contributions: [proposalRow("b", "Sonner", { review_flags: flagged }), proposalRow("c", "Radix")], total: 2,
+  }));
+
+  assert.equal(f.nodes["knowledge-viewer-title"].textContent, "Published 1 of 2 proposals");
+  assert.match(f.nodes["knowledge-viewer"].textContent, /This one still waits for you:Sonner: the page changed after this was proposed/);
+  assert.deepEqual(rowBoxes(f).map(box => [box.checked, box.disabled]), [[false, false], [false, false]]);
+  assert.equal(f.nodes["knowledge-proposals-count"].textContent, "2");
+  assert.equal(toolbarButton(f, /^Publish selected/).textContent, "Publish selected", "The selection is cleared");
+});
+
+test("Select all on this page ticks every shown row and Withdraw selected withdraws them", async () => {
+  const f = fixture();
+  await openProposalList(f, [proposalRow("a", "dnd-kit"), proposalRow("b", "Sonner")]);
+  const selectPage = byClass(f.nodes["knowledge-list"], "knowledge-select-page")[0];
+  assert.match(selectPage.textContent, /Select all on this page/);
+  tick(byTag(selectPage, "input")[0]);
+  assert.deepEqual(rowBoxes(f).map(box => box.checked), [true, true]);
+  tick(rowBoxes(f)[1], false);
+  assert.equal(byTag(selectPage, "input")[0].checked, false, "One row unticked: not all are selected");
+  tick(rowBoxes(f)[1]);
+  assert.equal(byTag(selectPage, "input")[0].checked, true);
+
+  const withdraw = toolbarButton(f, /^Withdraw selected/);
+  click(withdraw);
+  assert.equal(withdraw.textContent, "Confirm: withdraw 2");
+  click(withdraw);
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/a/withdraw`, jsonResponse({ status: "ok" }));
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/b/withdraw`, jsonResponse({ status: "ok" }));
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({ status: "ok", contributions: [], total: 0 }));
+  assert.equal(f.nodes["knowledge-viewer-title"].textContent, "Withdrew 2 of 2 proposals");
+  assert.match(f.nodes["knowledge-viewer"].textContent, /Nothing changed on the team pages/);
+  assert.match(f.nodes["knowledge-list"].textContent, /No proposals are waiting/);
+});
+
+test("Publish all reads every page of waiting proposals before publishing each of them", async () => {
+  const f = fixture();
+  await openProposalList(f, [proposalRow("a", "dnd-kit"), proposalRow("b", "Sonner")], 3);
+  const publishAll = toolbarButton(f, /^Publish all/);
+  assert.equal(publishAll.textContent, "Publish all (3)");
+  click(publishAll);
+  assert.equal(publishAll.textContent, "Confirm: publish all 3");
+  click(publishAll);
+  // A reply may hold fewer rows than a page; the next read continues where it ended.
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({
+    status: "ok", contributions: [proposalRow("a", "dnd-kit"), proposalRow("b", "Sonner")], total: 3,
+  }));
+  const second = await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({
+    status: "ok", contributions: [proposalRow("c", "Radix")], total: 3,
+  }));
+  assert.equal(new URL(second.path, "http://x").searchParams.get("offset"), "2");
+  for (const id of ["a", "b", "c"]) {
+    await answer(f.requests, `${KNOWLEDGE_API}/contributions/${id}/publish`, jsonResponse({ status: "ok", page: detail() }));
+  }
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({ status: "ok", contributions: [], total: 0 }));
+  assert.equal(f.nodes["knowledge-viewer-title"].textContent, "Published 3 of 3 proposals");
+  assert.match(f.nodes["knowledge-viewer"].textContent, /Every selected proposal is now on its team page/);
+});
+
+test("a bulk decision stops at sign-out and never touches the next session", async () => {
+  const f = fixture();
+  await openProposalList(f, [proposalRow("a", "dnd-kit"), proposalRow("b", "Sonner")]);
+  tick(byTag(byClass(f.nodes["knowledge-list"], "knowledge-select-page")[0], "input")[0]);
+  const publish = toolbarButton(f, /^Publish selected/);
+  click(publish);
+  click(publish);
+  await settle();
+  f.page.clear();
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/a/publish`, jsonResponse({ status: "ok", page: detail() }));
+  await settle();
+  assert.equal(openRequests(f.requests).length, 0, "The second proposal is not sent after sign-out");
+  assert.equal(f.nodes["knowledge-viewer-title"].textContent, "Select a page");
+});
+
+test("the bulk confirmation counts flagged details and names every page for Publish all", () => {
+  const rows = [proposalRow("a", "A"), proposalRow("b", "B", { review_flags: [{ kind: "birth_date" }] })];
+  assert.equal(bulkConfirmLabel("publish", rows), "Confirm: publish 2, 1 with flagged details");
+  assert.equal(bulkConfirmLabel("publish", rows.slice(0, 1), { all: true }), "Confirm: publish all 1");
+});
+
+test("editing a proposed new page offers its proposed name, which publishing sends", async () => {
+  const f = fixture();
+  const created = proposalRow("a", "dnd-kit", { body: "Drag and drop." });
+  await openProposalList(f, [created]);
+  click(byClass(f.nodes["knowledge-list"], "knowledge-list-button")[0]);
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/a?`, jsonResponse({ status: "ok", contribution: created }));
+  assert.match(f.nodes["knowledge-viewer-meta"].textContent, /New page · team\/tool-a · From/);
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit, then publish"));
+  const editor = byClass(f.nodes["knowledge-viewer"], "knowledge-editor")[0];
+  assert.match(editor.textContent, /Page name/);
+  const nameInput = byTag(editor, "input")[1];
+  assert.equal(nameInput.value, "tool-a");
+  nameInput.value = "dnd-kit-library";
+  submit(editor);
+  const published = await answer(f.requests, `${KNOWLEDGE_API}/contributions/a/publish`,
+    jsonResponse({ status: "ok", page: detail() }));
+  assert.equal(published.body.page, "dnd-kit-library");
+  assert.equal(published.body.edited, true);
 });
 
 test("a list answer that arrives after switching tabs is ignored", async () => {
@@ -733,6 +923,7 @@ test("a conversation lookup from before Knowledge logout cannot replace the next
   try {
     for (const pending of ["list", "create", "json"]) {
       let authentication;
+      let overlaysCleared = 0;
       const f = fixture({ getSessionKey: () => authentication.ensureRuntimeControlsSession() });
       globalThis.window = {};
       globalThis.document = f.document;
@@ -763,6 +954,7 @@ test("a conversation lookup from before Knowledge logout cannot replace the next
         lifecycle: { clearInterval() {} }, requestClient: { fetch: f.browser.fetch }, operations: {
           parseApiResponse, stopLiveEvents() {}, clearOptimisticDeliveries() {},
           clearPendingAttachments() {}, setObjectivesStatus() {}, showSignIn() {},
+          clearThreadListOverlays() { overlaysCleared += 1; },
         },
       });
       parserContext.authentication = authentication;
@@ -781,6 +973,7 @@ test("a conversation lookup from before Knowledge logout cannot replace the next
       authentication.logoutChat();
       await answer(f.requests, "/api/web-chat/logout", jsonResponse({ status: "ok" }));
       assert.equal(shared.authSessionActive, false);
+      assert.equal(overlaysCleared, 1, "sign-out closes the thread menu and the hover card and forgets their text");
       // A successful later sign-in marks a fresh generation and supplies its CSRF token.
       shared.authSessionGeneration += 1;
       shared.authSessionActive = true;

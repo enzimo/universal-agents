@@ -18,7 +18,11 @@ to stop desktop alerts for this user in this browser.
 
 Reopening Settings returns to the tab you last used until you sign out or reload
 the page. **Team** lists running agents and all defined agent classes with their
-descriptions, including specialists that are not currently running.
+descriptions, including specialists that are not currently running. Each running agent
+shows whether it is Available, Busy, Paused, Not accepting work (for example while it
+starts, or when its process runs another release) or Exiting (for a minute after it
+stops). The skills column is filled when you open the tab or press **Refresh**: the
+gateway asks the agents for them then, not on a timer.
 
 **Access**, next to **Inbox**, is the access map: what each agent type can use
 and where that access came from, what each person has given, and every tool's
@@ -26,6 +30,12 @@ operations and linked accounts. You can remove access, add a block and unblock
 there, within your own authority. `/webchat?view=access` opens it directly, and
 `/webchat?view=access#agent=<type>` opens it at one agent type. See
 [The Access page](permissions.md#the-access-page).
+
+Your chats and finished tasks are kept until you ask TeamLead to delete some,
+by date or by conversation; you approve each clean-up in the Inbox, or let
+TeamLead do it without asking with a switch on the Access page, and you get a
+notice each time. See
+[Cleaning up your chat history](permissions.md#cleaning-up-your-chat-history).
 
 ### Messages while your request is running
 
@@ -44,7 +54,13 @@ message. A change approved in the Inbox in the meantime still goes ahead. To
 stop it, decline it in the Inbox or stop the request.
 
 Use **New Chat** or `/new` to start separate work. Once a request finishes,
-your next message in its chat starts another request.
+your next message in its chat starts another request. Long conversations keep a
+rolling summary capped at the newest 40 entries per category so recent goals,
+decisions, and facts stay visible without unbounded growth. The first time a
+conversation's rolling summary exceeds 40 entries and begins trimming older
+items, an inline system notice appears in that chat suggesting that you start a
+new thread with `/new` or **New Chat**, or save long-term notes to a knowledge
+page.
 
 If several tasks ask questions in one chat, the questions wait in order.
 You see one question at a time, and your plain reply answers that question.
@@ -67,13 +83,18 @@ queue positions and waiting reasons. It refreshes every 10 seconds while open an
 respond, its section reports that problem while the other sections remain usable.
 
 New tasks appear even when the agent is busy or paused. **Concurrent** marks a
-request you sent in a thread set to **Run concurrently**, and each run of a
-schedule or Objective work you set up in such a thread. The team lead
-works on these at the same time as its other work, up to four at once; a
-further one shows as queued until one of them finishes. Other work, such as
-ordinary chats, New Chat, schedules set up anywhere else and other chat apps,
-still runs one model turn at a time, and the agent can work on another task
-while a task waits for a worker, your answer, or an access decision.
+request you sent in a thread set to **Run concurrently** (on by default for new
+chats and sessions), and each run of a schedule or Objective work you set up in
+such a thread. The team lead works on these at the same time as its other work,
+up to four at once; a further one shows as queued until one of them finishes.
+Work without this setting — threads where you turned **Run concurrently** off in
+Web Chat, chats started before the upgrade until you start a new chat with
+`/new` or **New Chat**, schedules set up in sequential threads, heartbeats, and
+maintenance schedules — runs one model turn at a time, and the agent can work on
+another task while a task waits for a worker, your answer, or an access decision. When a
+concurrent request holds a live coordination claim on a shared record or folder,
+its row displays the active claim, and any other request waiting behind it shows
+**Waiting for another request** until the claim is released or expires.
 
 TeamArchitect appears first. Long descriptions, waiting reasons, and activity
 notes have compact previews; expand them to read the full available text.
@@ -151,14 +172,32 @@ memory appears at the top of the first page.
 
 In chat apps other than Web Chat, `/usermem list` shows your personal memories
 and `/coremem list` the team's; `/help` lists their add, replace and delete
-forms, and the same rules apply as in Settings. You can also just ask the
-assistant "What do you remember about me?" or "Forget that".
+forms, and the same rules apply as in Settings. A list shows at most 100
+memories at once; ask for later ones with a range such as `range=101-200`. You
+can also just ask the assistant "What do you remember about me?" or "Forget that".
+
+To keep every agent turn concise, agents see each memory in their prompt as one
+compact line with its number, text, and date. When a memory is longer than the
+configured threshold, the Memory Review Agent writes a short summary in the
+background and prompts show that summary marked `[summary]`; any agent can look
+up the full text, tags, and details whenever it needs them. **Settings →
+Memories** and `/usermem` / `/coremem` commands always show the full memory
+text, along with the current read-only short version agents see when a summary
+has been saved.
 
 The assistant changes or deletes a memory only as it last read it. If the
 memory changed in the meantime, for example from another chat or in Settings,
 the assistant's change is refused and nothing changes; the assistant reads
 the memory again before it decides. In the same way, undoing a change works
 only while it is the memory's latest change.
+
+If a memory changes while one of your requests is working (from another of
+your chats, a scheduled job, you in Settings or, for team memory, a team
+member), that request is first shown what changed. It may then still change
+the parts the other change left alone, such as the tags; a change to the same
+part, or deleting the memory, pauses for your decision on a **Change Review**
+card in **Settings → Inbox**
+([Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
 
 ### Knowledge base
 
@@ -261,11 +300,32 @@ on (`agent.knowledge.enabled`).
   cog shows how many wait for you.
   Each shows what would change, line by line, and the agent's reason.
   **Publish** publishes it as proposed, **Edit, then publish** lets you change
-  it first, and **Withdraw** drops it. Publishing an archive proposal archives
+  it first, and **Withdraw** drops it. A new page keeps the name the agent
+  proposed (shown as `team/<name>`), so links between the pages it proposed keep
+  working; if that name was taken meanwhile, choose another under **Page name**
+  in **Edit, then publish**. To decide several at once, tick their boxes (or
+  **Select all on this page**) and select **Publish selected** or **Withdraw
+  selected**; **Publish all** publishes every waiting proposal. Each asks you to
+  confirm and says how many have flagged details. Afterwards you see how many
+  were published and why any still wait, for example because the page changed
+  after it was proposed. To skip the proposals, turn on **Let agents publish
+  team pages without asking** at the top of the tab, or approve an agent's
+  request for it in the Inbox for one request or longer (see Access and
+  approval, "Publishing team knowledge pages without asking"); changes with
+  private details still wait here. Publishing an archive proposal archives
   the current page without changing its text, summary or tags. It has no edit
   option. Only you (or the knowledge curator
   working for you) can publish your proposals; a proposal with private details
   asks for a second click before it reaches the team.
+
+Web Chat shows and saves full Knowledge pages up to `agent.knowledge.limits.max_body_chars`
+(24,000 characters by default, up to 500,000) and notes up to `agent.knowledge.limits.max_note_chars`
+(up to 50,000). Text longer than 32,768 characters—or large pages with many notes, links, and
+backlinks—travels automatically through the team's temporary blob store (`UA1_BLOBS`, bounded by
+`transport.queues.max_bytes.blobs` with `agent.blob_retention_days` retention), just like
+person-request attachments, question-answer attachments, result and notice files, and long
+request or answer text, so long pages,
+revisions, notes, and proposals open and save directly in Web Chat without truncation.
 
 ### Conversations
 
@@ -308,37 +368,54 @@ appear as their own threads, **Updates** and **Memory review**, once there is
 something in them.
 
 **Run concurrently**, the switch below Send, is a setting of the selected
-thread. With it on, each request you send in that thread runs alongside your
-other work: the team lead starts on it even while it is busy with your other
-requests. With it off, the thread's requests wait their turn. The switch shows
-each thread's own setting, and the thread keeps its conversation, history,
-files and replies either way. **New Chat** and `/new` start with it off. With
-no chat yet, the chat your first message creates takes the switch's position.
+thread. **New Chat** and `/new` start with it on. With it on, each request you
+send in that thread runs alongside your other work (up to four concurrent
+requests at once): the team lead starts on it even while it is busy with your
+other requests. Turn it off for a thread whose requests should wait their turn
+one at a time. The switch shows each thread's own setting, and the thread keeps
+its conversation, history, files and replies either way. With no chat yet, the
+chat your first message creates takes the switch's position (on by default; if
+you turn it off first, the switch setting is saved before the message sends).
 While a request in the thread is still open, the switch is locked and shows
 **Available after this chat replies.** A message you send then goes to that
-request as extra instructions, where it already runs. So turn the switch on
-before you send; if you forget, it unlocks when the chat replies.
-A schedule or Objective work you set up in a thread while it is on also runs
-this way: each run starts when it is due and works beside your other work. It
+request as extra instructions, where it already runs. Change the switch before
+you send; if you forget, it unlocks when the chat replies.
+A schedule or Objective work you set up in a thread while it is on inherits
+this setting: each run starts when it is due and works beside your other work. It
 keeps that setting even if you later turn the thread's switch off, and work you
-set up while it was off stays ordinary. Its runs count toward the limit of
+set up while it was off stays sequential. Its runs count toward the limit of
 four, so a frequent schedule or long Objective work set up there can make
 another concurrent request wait, and a run can happen while you send a new
 request in the same thread. Runs of one schedule still never overlap: a run
 that comes due while the previous one is still working is skipped.
+Chats started before the upgrade keep running one request at a time until you
+turn **Run concurrently** on in Web Chat or start a new chat with `/new` or
+**New Chat**. Sessions moved by team transfer start with the concurrent default
+because team transfer does not carry per-thread UI settings. Other chat apps
+(Telegram, Discord, Slack, WhatsApp, and the command line) also start new
+sessions concurrently — messages inside one chat still run in order, and those
+apps have no per-chat off switch.
 Each thread keeps its own conversation history and summaries. Saved team facts
-and your preferences remain available across your threads. Use it only for work
-that does not change the same things as your other running requests:
-the agent does not coordinate them. If two of your requests change the same
-page of your personal knowledge, the later change is refused, unless an
-operator turned these checks off with `agent.request_conflict_checks`
-([Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
-Memory facts, schedules, heartbeat items and Objectives refuse a change only
-when it was decided from an older version of the record, so one request can
-still change what another just changed. File tool writes replace the whole
-file at once, so the later of two writes wins whole, never mixed with the
-other. Commands the agent runs in its shell or
-Python, and files it writes with its file tools, are not checked. The switch
+and your preferences remain available across your threads. Turn **Run
+concurrently** off for a chat whose work intentionally edits the same records or
+runs shell or Python commands that modify the same files as your other running
+requests. When two concurrent requests change the same personal
+knowledge page, memory fact, schedule, Objective, heartbeat item, or workspace
+file (via file tools), the second request is shown what changed before saving,
+and overlapping edits to the same fields pause for your decision in
+**Settings → Inbox** (a **Change Review** card where you can choose **Keep
+current**, **Use this change**, or **Stop request**, unless an operator turned
+these checks off with `agent.request_conflict_checks`;
+[Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
+If the record changes again while the review is open, **Use this change** is
+refused safely; unanswered reviews expire after 2 days and are withdrawn
+automatically if you send a new message in the thread or stop the request.
+Structured stores (personal and team knowledge pages, memory facts, schedules,
+Objectives, and heartbeat items) also reject changes decided from an older
+version of the record and respect live claims.
+Commands the agent runs in its shell or Python are not checked by the change
+ledger and see only a live-claims check, so turn **Run concurrently** off when
+running overlapping shell or Python edits. The switch
 never moves when you send, and slash commands keep their usual behavior.
 If the new chat cannot be created, or its Run concurrently setting cannot be
 saved, your text and files stay in the composer.
@@ -348,7 +425,7 @@ If sending fails, the thread keeps its Run concurrently setting; change it
 first if you want, then use **Retry** beside the failed message to resend the
 same request without creating another one. You can send other messages first;
 each failed message keeps its own Retry. Retry retains the original files and
-destination until that message is accepted, you sign out, archive its chat,
+destination until that message is accepted, you sign out, delete its chat,
 or close the page.
 
 It loads the active thread's newest 50 messages; other threads load when selected. Scroll
@@ -362,11 +439,11 @@ seconds. User actions still use authenticated HTTP requests.
 Messages accepted on one device reappear on another device signed in as the same
 canonical user, and Website process restarts do not erase them. The thread list
 also stays in step across devices within about two seconds: a thread renamed,
-archived or started on one device updates on the others, and the pulsing dot
-shows on every device while the agent is working on a reply. Use the thread
-row edit icon to rename a saved thread, the archive icon to hide it from the
-active list, and a message bubble copy icon to copy that message's raw markdown
-or text. Each canonical user sees only their own server sessions and durable
+deleted or started on one device updates on the others, and while the team
+works on a request, its chat's triangles pulse and the chat names who is
+working on every device. Use a message
+bubble's copy icon to copy that message's raw markdown or text. Each
+canonical user sees only their own server sessions and durable
 transcript. Use Log out, at the bottom of Settings' left column, before
 another user signs in from the same browser profile. The small triangle mesh
 above your name shows the team at work: the middle triangle glows gold while
@@ -402,6 +479,67 @@ that announcement as a card with a one-line summary, the decision buttons and
 the full details under **Details**; Telegram and Discord add decision buttons. See
 [Access requests and reviews](#access-requests-and-reviews).
 
+#### The thread list
+
+Web Chat fills the browser window, and the thread list on the left groups your
+chats into sections:
+
+- **Needs you**: chats waiting on you, such as a question, a sign-in or key
+  you enter, or a setup page to finish. These always show here, even if you
+  snoozed or dismissed the chat.
+- **Pinned**: chats you pinned. They stay at the top until you unpin them.
+- **Recent**: everything else, newest first.
+- **Snoozed** and **Dismissed**: chats you set aside. Both start collapsed;
+  select a header to open or close it. The page remembers this in your browser.
+
+Each row shows the chat's name and how long ago anything was last posted in it
+(now, 5m, 3h, 2d), and below it a short row of triangles, then what the chat is
+waiting on, who is working on it, or the latest message (**You:** or the
+assistant's name).
+
+The triangles are the chat's turns, oldest first: a grey one for each request
+you sent, followed by one for each kind of agent that worked on it, in that
+agent's color (gold for the team lead, the same colors as the activity mesh for
+the others). A row shows at most six; when the chat has older turns, the first
+one is drawn as a dotted outline. The triangles of the agents working on your
+request right now glow and pulse, and the line names them, for example
+**Web Research Agent working**. If you turned off Interface Animation or your
+system asks for reduced motion, the working triangles glow without pulsing.
+Rest the mouse on a chat to see its last messages; the bottom of that card
+shows the triangles again and names every kind of agent that worked in the
+chat. Screen readers hear who is working (for example "Working: team lead,
+Web Research Agent").
+
+Right-click a chat to open its menu. On a touch screen, press and hold the
+chat; with a keyboard, press the menu key or Shift+F10 on the chat. The menu
+has:
+
+- **Pin to top** or **Unpin**.
+- **Snooze**: hide the chat for 1 hour, until this evening, until tomorrow,
+  until next week, or until a time you pick. It comes back at that
+  time, or earlier if the team posts in it. A chat that comes back shows a
+  **Woke** mark until you open it.
+- **Dismiss**: hide the chat until something new is posted in it, by the team
+  or by you on another device. **Restore** brings a snoozed or dismissed chat
+  back right away.
+- **Rename** and **Delete**. Delete hides the chat from your list; it does
+  not erase its messages.
+
+Pinned, snoozed and dismissed chats are saved with your account, so every
+device you sign in on shows the same list. The list holds your 100 most recent
+chats, pinned ones first; snoozed and dismissed chats count toward the 100.
+Where you put a chat (pinned, snoozed or dismissed) is not carried to a new
+instance by `/upgrade`; see [Team transfer](team-transfer.md) for what is.
+
+If a change from the menu does not go through, a red line above the list says
+which chat was not moved or deleted and why. It offers **Retry** when trying
+again can help, and stays until you close it.
+
+With a mouse, rest the pointer on a chat for a moment to see its full name,
+its last four messages and how many messages it has, without opening it.
+Press Escape to close that preview. The chat you have open shows no preview;
+rest the pointer on it to see its full name.
+
 ### Web Chat Commands
 
 The guide above the Web Chat transcript is a short reference. It links each
@@ -417,7 +555,7 @@ Use `/help` for the same compact list in the transcript.
 | `/link ...` | Sign in to a tool or link its account; see [Account links](#account-links) |
 | `/accounts ...` | See whose account agents use for each service (also in **Settings → Accounts**); owners and administrators share a service's team account or keep it private, and decide whether people added from now on may use the team's model keys; see [Shared or private](permissions.md#shared-or-private) |
 | `/setup` | See what you still set up for your own work: your own model and your own accounts for the private services someone in the team uses; see [First-Time Setup](newuser/index.md#first-time-setup) |
-| `/upgrade` | Owners, in a private chat: export the whole team into one file to move it to a new version (stored sign-ins, keys and secrets encrypted; keep the file private); see [Export from chat with /upgrade](team-transfer.md#export-from-chat-with-upgrade) |
+| `/upgrade` | Owners, in a private chat: export the whole team into one file to move it to a fresh instance or another machine (stored sign-ins, keys and secrets encrypted; keep the file private); see [Export from chat with /upgrade](team-transfer.md#export-from-chat-with-upgrade). For a new version, usually install it over this instance instead ([Upgrading](upgrading.md) lists the versions that upgrade in place) |
 | `/access ...` | See, give, remove, and block agents' and people's access to tools, and list requests waiting for you; see [Access commands in chat](permissions.md#access-commands-in-chat) |
 | `/user ...` | Manage users, their roles (owner, admin, member), and Web Chat access; see [Multi-User Onboarding](newuser/index.md) |
 | `/new` | Start a new session in the current channel |
@@ -426,11 +564,18 @@ Use `/help` for the same compact list in the transcript.
 | `/mcp ...` | Review MCP connections and hosted servers; see [MCP Connections and Hosted Tools](#mcp-connections-and-hosted-tools) |
 | `/stop ...` | List or cancel active work; see [Stopping Active Work](#stopping-active-work) |
 
-Use the thread-history controls in browser Web Chat to open, rename, or archive
-saved threads. Archive does not permanently delete transcript messages. Direct
+Use the thread list in browser Web Chat to open saved threads, and its menu
+(right-click, press and hold, or Shift+F10) to pin, snooze, dismiss, rename or
+delete them. Delete does not permanently delete transcript messages. Direct
 external-platform registration and `/user link` must
 be run on the platform whose identity is being linked. Broader session, memory,
 and topic commands are kept out of the browser command list.
+
+In channels that support topic commands, `/topics` lists your tags,
+`/tag_thread <tag[,tag]> [--private]` tags the current thread, and
+`/switch_topic <tag>` continues a matching thread. Tags use at most 64
+characters after normalization, with at most 20 tags per tagging command.
+Older oversized tags are left out of lists with a warning in the team log.
 
 The local CLI also supports `/reply <message-ref> <text>` and prints local
 `[msg_n]` references for that purpose. Other chat channels show plain replies
@@ -454,6 +599,7 @@ ended; check the task history for its actual progress.
 | It asked you a question that is still unanswered | 1 day (a reminder) | — |
 | It is in progress but has shown no progress at all | 2 hours | — |
 | It stopped and is waiting for nothing, so it will not continue on its own | 2 hours | — |
+| It uses files you sent through a chat app the adapter host runs before the team was upgraded from 0.9 | At once | — |
 
 A request can stop with nothing left that could continue it: no question to
 you, no approval or setup step, no work by another agent and no retry is still
@@ -464,6 +610,13 @@ You are told only after the team lead has seen it like this on every check for
 two hours, so the short moments a request waits between its steps are never
 reported. If you stop it as told, you get no further notice about it.
 
+The notice about files sent before the upgrade asks you to send them again. It
+gets no "cleared" message: it ends when the request ends.
+
+When the team cannot tell whose request it is (for example on a team with
+gateway users off), the message still goes to the chat the request came from,
+and administrators get an Inbox notice that does not quote the request.
+
 Some of these are repaired automatically before you would be told: when the
 agent holding your request stops, the team lead starts another agent of the same
 kind that takes the work over; an agent waiting on your answer or on an access
@@ -472,6 +625,24 @@ restarted still reaches the task; a finished tool setup continues its request
 even when the agent restarted before it carried on, and a request whose setup
 finished while its agent was busy with other work is not reported; and when a
 request ends, any work it handed to other agents stops too.
+
+When an agent leaves the team for good (it stops, or its process restarts after a
+crash), work that was sent to it by name and that it never started fails at once
+with a message saying so, so the agent that asked for it can decide what to do
+next: only that piece fails, and the rest of your request goes on. This also
+happens when the asking agent was itself restarted meanwhile: once it is back, it
+checks what it was waiting for. Work it had already started is not failed: a
+restarted agent picks it up from where it was saved, and work it handed back goes
+to another agent of the same kind. An agent that only stopped answering for a
+while is not given up on; its work is checked again later and times out as usual
+if it never comes back.
+
+The team lead can pause, resume or stop other agents. Only the team lead does
+this, never another agent, and never for itself: stopping the team lead would
+end its process without the approval a restart needs. The team has one lead: the
+team lead cannot start another TeamArchitect. When an agent's answer is
+lost, the team lead says it cannot tell whether the change happened, and checks
+the agent's state before asking again.
 
 A request that involves several agents is reported once, as your request.
 Administrators' notices name the kind of agent and what to check, never the
@@ -588,24 +759,28 @@ sensitive values only through those broker forms or through configured env /
 secret files, not in normal chat. GitHub, Google and X sign-ins belong to the
 person who made them: agents use them only for that person's work.
 
-When an agent asks you to store or delete a credential, Web Chat shows a
-dismissible **Open secure credential form** action with a live expiry countdown.
-A setup page an agent asks for (see
-[When an agent needs a tool set up](#when-an-agent-needs-a-tool-set-up)) shows
-its own **Open** action the same way; the pages that open after the first one
-come back after a refresh until each ends (a gateway restart removes them).
-A credential form's action is available only in the browser response that
-starts the workflow; it stays at its original position in the chat timeline
-and disappears as soon as the form ends: the chat then shows one line saying
-how it ended, such as
+When an agent asks you to store or delete a credential, the secure form appears
+inside the chat, in its card: the reason on top, the broker's form, and a line
+with the time left and **Open in its own tab**. **Decline** at the bottom of the
+form ends it without storing or deleting anything. The keyboard works too: Tab
+moves into the form and on to **Open in its own tab**, and when the form ends
+the cursor returns to the message box. A setup page an agent asks
+for (see [When an agent needs a tool set up](#when-an-agent-needs-a-tool-set-up))
+appears the same way; the pages that open after the first one come back after a
+refresh until each ends (a gateway restart removes them). A credential form's
+card is available only in the browser response that starts the workflow; it
+stays at its original position in the chat timeline. When the form ends, the
+card shrinks to one line ("Done." or "Declined."; a form already finished in
+its own tab shows that when the card is opened again), and the chat then shows one
+line saying how it ended, such as
 "The secure form for `bifrost_virtual_key` is done: the credential was
 stored.", while the agent goes on with its task.
 If the gateway loses the form's status, it closes the card and says it cannot
 confirm whether anything was stored or changed. A delayed or failed send to
-the agent does not keep the card open. The action is intentionally absent after
-refresh and from saved transcript history. At expiry, Web Chat replaces the Open action
-and countdown with an inert expiry notice while it waits for the matching result.
-Dismiss remains available. If the form expired before submission, start the
+the agent does not keep the card open. The card is intentionally absent after
+refresh and from saved transcript history. At expiry, the form closes and the
+card keeps one line saying the link expired while it waits for the matching
+result. If the form expired before submission, start the
 credential request again. If its result is unknown, check the stored credential
 before trying again. Manual account-signup forms include
 a separate validated link to create the account before returning to store its
@@ -651,8 +826,14 @@ it lacks, and opens every page in your chat at once:
 > I need you to sign in to GitHub so I can list the repos you can access in
 > GitHub. **Sign in to GitHub**
 
-The page opens in a new tab; what you enter goes straight to the secure broker,
-never to the agent. When everything is done, the task carries on by itself,
+In Web Chat the page appears inside the chat, in its card: you fill it in
+there, and what you enter goes straight to the secure broker, never to the chat
+or the agent. **Open in its own tab** opens the same page in a new tab, which
+helps for long forms (switching to another chat thread reloads a page shown in
+the chat, so anything typed but not sent is cleared). **Decline** at the bottom
+of the page ends it without saving anything and tells the waiting task. In
+other chats (Telegram, Signal and the rest) the message holds a link that opens
+the page in a new tab. When everything is done, the task carries on by itself,
 for example "Signed in to GitHub as exampleuser. Checking your repositories now."
 You can also finish the same step yourself with `/link <tool_id>` (or
 `/auth google team_client`) while the task waits; the task hears about it the
@@ -728,25 +909,19 @@ credentials such a tool uses. Send:
 ```text
 /link cli:huggingface
 /link http:portainer team
-/link http:gitea gate
 ```
 
 `/link <tool_id>` (or `/link <tool_id> me`) links your own account;
 `/link <tool_id> team` links the team's account and needs a team owner or
-administrator; `/link <tool_id> gate` links the team's gate credential (for a
-web API tool behind an infrastructure gate such as Cloudflare Access or a
-reverse-proxy rule that declares `gate_injections`) and also needs a team owner
-or administrator. Chat shows **Open account link form** (or **Open gate link
-form** for `gate`). The broker's form shows whose account or gate credential it
-is, which agents use it, where the credential goes, and how it is sent. Pick
-one of the stored credentials that fit, or type a new one under **Add a new
-credential**; the broker saves it and links it in the same step. Then confirm.
-The broker uses your own link first, then the team's while the team shares the
-service; for a service the team keeps private, `/link <tool_id> team` is
-refused and each person links their own. A team gate credential is sent on
-every request to that tool's hosts alongside any personal or team account
-credential (even when the service is private or uses no account). `/accounts`
-shows which services are shared (see
+administrator. Web Chat shows the broker's form inside a card in the
+conversation (other chats get a link to it). The form shows
+whose account it is, which agents use it, where the credential goes, and how it
+is sent. Pick one of the stored credentials that fit, or type a new one under
+**Add a new credential**; the broker saves it and links it in the same step.
+Then confirm. The broker uses your own link first, then the team's while the
+team shares the service; for a service the team keeps private, `/link
+<tool_id> team` is refused and each person links their own. `/accounts` shows
+which services are shared (see
 [Shared or private](permissions.md#shared-or-private)). A link gives nobody
 access to the tool by itself.
 
@@ -777,8 +952,9 @@ message saying how it ended, in Web Chat, Telegram, Discord and the other chats:
   Check **Settings → Access → By Tool** (its **Accounts** row names who owns
   each linked account and who linked it) or `/auth status` for sign-ins.
 
-In Web Chat the **Open account link form** or **Open** card disappears when
-that message arrives. While the page is open, chat history keeps only a line
+In Web Chat the page itself shows inside its card, and the card disappears
+when that message arrives (it shrinks to "Done." or "Declined." as soon as the
+page ends). While the page is open, chat history keeps only a line
 such as "Account link form opened for mcp:crawl4ai (the team's account)."; the
 page's address is never saved. The card lives only in the browser tab that ran
 `/link`, so refreshing the page removes it, and the result message still
@@ -870,8 +1046,14 @@ Open **Settings → Inbox** in Web Chat to decide requests:
   for tools you approved, schedules and tasks that are stuck, the data the
   team stores for you passing another 5 GB (see
   [Storage notices](configuration.md#storage-notices)), and (for
-  administrators) MCP servers that stopped answering, after agents gave up
-  retrying them. The list opens on **Unread** notices (**All** shows read
+  administrators) MCP servers that stopped answering after agents gave up
+  retrying them, and messages that could not be handled and were set aside in
+  the team's dead-letter stream. Set-aside notices appear in administrators'
+  Inbox and are also sent to the team owner's chat; each lists the copy id,
+  reason, receiver, and original stream position (and, for older-format
+  messages from an upgrade, the person and task id with what to do) without
+  copying personal request text, and flags any copy that is missing, too large
+  to store, or failed its integrity check. The list opens on **Unread** notices (**All** shows read
   ones too), 20 to a page. Mark one read with its **Mark as read** button,
   tick several and choose **Mark selected as read**, or choose **Mark all as
   read** (it asks once more) to clear every page at once.
@@ -950,15 +1132,16 @@ skills (full access to `fn:team_skills`); then it applies them itself and
 administrators get a notice for each one. Either way, Universal Agents checks
 the tree and report again just before it installs the managed copy, and a
 modified managed tree fails its activation check.
-The runtime immediately reloads TeamArchitect's AgentSkills cache and publishes
-a typed team refresh notice. Each idle skills-enabled specialist verifies the
-immutable installation receipt, reloads its own cache, and republishes its live
-skill list. A busy specialist defers the reload until its active turn finishes.
-A presence-heartbeat fingerprint check repairs that deferred refresh or a
-missed live notice. The Team roster may lag until refreshed presence arrives,
-but a successful install does not require a manager or system restart. If the
-exact semantic name remains unavailable after the next idle presence heartbeat,
-report it as a runtime defect rather than approving a restart workaround.
+The runtime immediately reloads TeamArchitect's AgentSkills cache and sends a
+typed team refresh notice. Each idle skills-enabled specialist verifies the
+immutable installation receipt and reloads its own cache. A busy specialist
+defers the reload until its active turn finishes. Each agent's own catalog
+check, every 20 seconds, repairs that deferred refresh or a missed notice. The
+Team page shows each agent's skills as of the last time someone opened the
+Team tab or pressed Refresh, but a successful install does not require a
+manager or system restart. If the exact semantic name remains unavailable after
+the next idle check, report it as a runtime defect rather than approving a
+restart workaround.
 Installing the skill does not activate it and does not approve its tools, shell
 commands, MCP calls, credentials, or future repository updates.
 
@@ -968,7 +1151,10 @@ Restarting a supervised process is high risk because active work can be
 interrupted. Team Architect must stage an exact `manager`, `gateway`, or `all`
 plan first. The plan reports affected processes, the current task, tracked,
 runnable, and waiting counts, top-level task ids/states and delegated subtasks,
-plus team-visible active work for an `all` restart. Gateway session count is
+plus, for an `all` restart, what each other agent is running: Team Architect
+asks each one and waits a few seconds at most. If Team Architect cannot ask
+yet, for example just after it restarted, an `all` restart is refused with that
+reason; try again a minute later. Gateway session count is
 not visible to the agent, so the prompt states that connected sessions may
 need to reconnect rather than pretending the count is known.
 
@@ -978,20 +1164,30 @@ chat). The request lists the tasks the restart may interrupt or delay: every
 task Team Architect holds, whether running, queued or waiting, and for an `all`
 restart also the work other agents are running. Work an agent does on a task
 Team Architect handed it counts as that task.
-The next plan step or a recovery task for that request is covered too.
+The next plan step or a recovery task for that request is covered too. An agent
+that did not answer is listed separately as not answering: what it is doing is
+unknown, and approving the restart means interrupting whatever that is. An agent
+that runs without a message session (the Status page explains why) cannot be
+asked at all; it is listed on a line of its own with the reason, and its work is
+unknown too.
 
 Your approval covers those tasks. Applying re-reads the running state first.
 If some listed tasks finished or changed state in the meantime, the restart
 still goes ahead. If a new task arrived that the restart would interrupt, such
 as another message or a scheduled run, the restart is refused and Team
-Architect must ask you again with a fresh plan that lists it. Approving a
+Architect must ask you again with a fresh plan that lists it. The same happens
+when an agent that answered no longer answers, or when an agent that did not
+answer turns out to be running a task that was not listed. Approving a
 settings change or a skill never approves a restart.
 
 The supervisor acts only on restart requests that record their approval: your
 approved request, your agreement with authorization off, or the authenticated
 gateway configuration editor. Other JSON is discarded. `manager`, `gateway`,
 and `all` restart supervised child process scopes; none reboots the host or
-container.
+container. An `all` restart, which the configuration editor asks for, also
+restarts the installation authority and the team services, before the other
+processes, so settings they read at start take effect; the team answers again
+once the team services serve.
 
 Tools are not attached to agent types any more, and getting a new tool never
 needs a restart: with authorization on, an agent's tools follow the access it
@@ -1071,7 +1267,29 @@ approved changes (`hosted_mcp_servers` with `plan_install` or `plan_remove`, or 
 installing also lets the agent types it names use its tools. Starting and
 stopping it are ordinary tool calls. The broker owns the bearer-protected
 sidecar and its private logs. Publishing it outside the instance is not
-available.
+available. A server counts as running only when its own sidecar says, within
+20 seconds, that it is listening; otherwise the broker stops that sidecar and
+the start fails with the reason. If another program already uses the server's
+port, the start fails and says so. That program is most likely a sidecar left
+over from a broker process that crashed or was killed while its container or
+host kept running; restarting the whole container ends every process in it,
+leftovers included. Stop that process
+(`ps -ef | grep mcp_control.managed_server` shows it). If you were starting a
+stopped server, start it again.
+
+A server set to run stays set to run when its sidecar could not start. The
+broker tries again whenever it starts, and agents keep trying to load the
+server's tools on their usual schedule, for `mcp.load_retry_window_minutes`
+(see [MCP](configuration.md#mcp)): the first try after the cause is fixed
+starts the sidecar and loads its tools. Leave the server set to run while you
+fix it. The broker refuses an agent that tries while the server is stopped,
+and that agent, like one that stopped trying after the retry window, loads the
+server's tools only when it restarts; restart the container if agents still
+lack them. Meanwhile Settings → Runtime, Settings → Team, the `/mcp` list and
+the agents' list of hosted servers say "Set to run, but it could not start",
+with the reason and when the broker last tried, and the Status page lists it
+as a problem. That clears as soon as the server starts, or when someone stops
+it.
 
 Open **Settings → Runtime** to review MCP connections and hosted
 servers alongside Objectives and schedules. Only administrators see the
@@ -1216,25 +1434,45 @@ disappears once it is fixed:
 
 - **Problem**: something does not work now, for example a model provider
   rejected a key, an endpoint in the configuration has no key, an MCP server
-  is not answering, the secure tool broker does not answer, TeamLead
-  stopped reporting, or a disk the instance uses is nearly full (95% by
-  default).
+  is not answering, a hosted MCP server set to run could not start, the
+  secure tool broker does not answer, the team's records
+  show no running TeamLead, the gateway cannot see the team (the installation
+  refused its join, or it has not read the team's records), an agent cannot run its work because the team gave it
+  no session (the finding says why, for example the worker limit is reached,
+  and what to do), a disk the instance uses is nearly full (95% by
+  default), one of the team's message streams holds 80% of its size limit
+  (`transport.queues.warn_at_percent`) and will soon refuse new messages, or
+  the bundled message server started with less room than its streams set
+  aside, so it refuses new streams (and new messages once its streams store
+  more than that room) until the whole instance restarts with enough room.
 - **Warning**: something works, but not as configured, for example a
   variable in `team.env` or the container environment that overrides a saved
   setting or a key saved with `/auth model`, memory search that stopped
   working, schedules an administrator needs to check, people who may not
   use the team's model keys and have no model of their own yet, a disk the
   instance uses, or the message server's storage, nearing its limit (80% by
-  default), or people's stored-data totals that are out of date, so they get
-  no storage notices.
-- **Note**: a deliberate choice worth knowing, such as access checks turned
-  off, people whose work goes to their own model provider, or a message
-  server that sets no limit for stored messages.
+  default), the bundled message server's disk having too little free space
+  and stored messages for the room its streams need at its next start, people's
+  or team-owned stored-data totals that are out of date, or any long-term
+  storage growth threshold being crossed (a database reaching 10 GB and each
+  doubling with its top 10 largest tables in **Technical Details**, the
+  knowledge base reaching 10,000 pages or 1 GB of page and revision text,
+  `exports/` and `import/` combined reaching 5 GB, or a SQLite database still
+  in `auto_vacuum=NONE` over 10 MB with more than 30% free pages).
+- **Note**: a deliberate choice or informational summary worth knowing, such as
+  access checks turned off, people whose work goes to their own model provider,
+  a message server that sets no limit for stored messages, the latest
+  team-owned stored-data breakdown, or knowledge pages that have reached 20 or
+  more revisions (personal pages are listed only by opaque page ID).
 
-When new problems appear, administrators also get one Inbox notice that
-links to the page. Storage nearing its limit is told the same way, although
-it is only a warning, so there is time to make room: once when it reaches
-80%, and once more at 95%, not again on each check as the percentage changes.
+When new problems appear, administrators also get one silent Inbox notice that
+links to the page. Storage nearing its limit, the bundled message server's room
+warning, and the four storage growth/bloat warnings are told the same way,
+although they appear as warnings, so there is time to act: once when a
+threshold level is entered (for example at 80% disk use, 95% disk use, or
+10 GB / 20 GB / 40 GB database size), not again on each check or after a
+restart while the condition holds
+([Storage notices](configuration.md#storage-notices)).
 If space is freed and the disk fills up again later, administrators hear
 again. A disk finding's **Technical Details** list the databases and their
 sizes. The notice stays in the Inbox after the problems are
@@ -1268,29 +1506,43 @@ PVC can preserve files at `UA_DATA_DIR=/ua/data`. A managed MCP service becomes
 a pending MCP server that an administrator installs (in Settings or through an
 access proposal); each call is still checked against access to its `mcp:` tool.
 
-Brokered SSH sessions use only operator-registered hosts with pinned host keys.
-The agent can open, read, write, resize, and close a PTY by session id, but it
-cannot receive the identity key or substitute a host. A remote `tmux` name can
-preserve work on the server when the local broker restarts.
+Brokered SSH sessions use either operator-pinned targets from configuration or
+hosts that an administrator enrolled through the Inbox with a pinned Ed25519
+host key and Sealbox-backed credentials (`ssh_private_key` or
+`ssh_host_bootstrap`). Every key, passphrase, admin password, and auth key
+stays inside the secure tool broker and is scrubbed from outputs and
+transcripts; agents can never read the secret material or substitute a host.
+A remote `tmux` name can preserve work on the server when the local broker
+restarts.
 
 Who decides, with authorization on:
 
 - **Jobs and SSH sessions.** TeamLead needs write access to "Deterministic
   execution and SSH" (`fn:execution_control`), checked on every call. The
-  execution controller checks that access again before every run and every SSH
-  use, so revoking the grant stops the next run. Because a job runs later,
-  outside the chat that created it, TeamLead needs access that lasts (not
-  "for this task only") to turn a job on.
+  execution controller and secure tool broker check that access again before
+  every run and every SSH operation, so revoking the grant stops the next
+  action. Because a job runs later, outside the chat that created it, TeamLead
+  needs access that lasts (not "for this task only") to turn a job on.
 - **Jobs that run on the host.** A job whose profile runs code on the
   controller host (`backend: local`) runs outside any sandbox. It also needs
   lasting full access to **Unconfined host execution** (`code:unconfined`) for
   the agent type that turned it on and the person it works for, checked when
   the job is turned on and before every run.
-- **Managed services and typing into SSH.** TeamLead stages the exact change
-  and you (an administrator) approve it in the Inbox: creating a service,
-  starting, stopping or removing it, or letting TeamLead type into one SSH
-  session. Commands typed into a session run on that host, so each session
-  needs its own approval.
+- **Managed services, SSH host enrollment, and bounded SSH delegation.**
+  TeamLead stages the exact change and you (an administrator) approve it in
+  the Inbox: creating, starting, stopping, or removing a service; enrolling a
+  Sealbox-backed SSH host with its verified fingerprint; or delegating a
+  time-bounded SSH session (optionally to one specialist type for one task)
+  with explicit capability flags (commands, interactive typing, one-time
+  password key bootstrap, unrestricted broker `sudo`, named broker secret
+  recipes such as `tailscale_up`—approvable without unrestricted root `sudo` on
+  sessions without shell, typing, or upload access—or filtered workspace bundle
+  upload). Because shell or file writes on the same remote account can
+  compromise later broker `sudo` runs, complete recipe-only bootstrap before
+  granting shell or upload access and rotate bootstrap passwords afterward.
+  Administrators can inspect enrolled hosts and active delegated sessions (with
+  separate badges for unrestricted broker `sudo` and named secret recipes) and
+  revoke or terminate them immediately in **Settings → Tasks → Brokered SSH**.
 
 With authorization off, TeamLead asks for your agreement in the chat instead.
 
@@ -1309,7 +1561,7 @@ Specialists you may see:
 | Home & Errands Agent | Groceries, meals, repairs, warranties, contractors, and household projects | "Make a weekend repair checklist and a shopping list." |
 | Learning & Coaching Agent | Study plans, lessons, practice drills, and plain-language explanations | "Build a two-week practice plan for SQL joins." |
 | Internal Improvement Agent | Runtime housekeeping, reusable skills, templates, small automations, and system health | "Create a repeatable checklist for this monthly maintenance task." |
-| Memory Review Agent | Durable pinned memory, topic tags, and remembered preferences | "Remember that I prefer concise status updates for long tasks." |
+| Memory Review Agent | Durable pinned memory, topic tags, remembered preferences, and compact background summaries for long memories | "Remember that I prefer concise status updates for long tasks." |
 
 The Web Research Agent and Research & Comparison Agent are separate roles. Use
 Web Research when you mainly need current sourced information. Use Research &

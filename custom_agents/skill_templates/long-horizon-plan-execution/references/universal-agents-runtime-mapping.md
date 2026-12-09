@@ -2,11 +2,11 @@
 
 ## Apply Runtime Primitives
 
-Objective, work-session and work-profile tools (`fn:objectives`), solution
-variations (`fn:solution_variations`), access workflows and proposals
-(`fn:access_workflows`, `fn:access_proposals`) load on request: call
-`use_tools(tool_ids=[...])` with the groups a step needs before using their
-functions. `activate_plan_execution` and `start_isolated_recovery` are always in
+Objective, work-session and work-profile tools (`fn:objectives`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
+Solution variations (`fn:solution_variations`), access workflows and proposals
+(`fn:access_workflows`, `fn:access_proposals`) wait until a step needs them:
+call their functions through `call_tool` when they are in your tool index, or
+load them with `use_tools(tool_ids=[...])` first. `activate_plan_execution` and `start_isolated_recovery` are always in
 your tool list, and objective work sessions already have the objectives tools.
 
 Map the OODA operating model to Universal Agents without inventing identifiers,
@@ -24,12 +24,12 @@ side channels, or authority:
 | Cross-session handoff | `ObjectiveWorkCheckpoint` |
 | Current state | Execution digest |
 | Chronology | Task history |
-| Liveness and pressure | `AgentStatus`, `TaskStatus`, `get_runtime_pressure` |
+| Liveness and pressure | `AgentStatus`, protocol 1 `task.probe`, `get_runtime_pressure` |
 | Delegation | Structured `delegate_task` action |
 | Recovery event | `record_plan_action` |
 | Fresh recovery context | `start_isolated_recovery` |
 | Optional solution comparison | Solution-variation tools |
-| Durable wait | Schedules and heartbeat items |
+| Durable wait | Schedules and heartbeat items for work that continues in a later session; `wait` / `long_wait` for a bounded pause inside the current task (counts against the task's budget; refused when it would reach the schedule's next run) |
 | Lesson candidate | `AfterActionReport` |
 | Reusable knowledge for later work | Knowledge pages: `knowledge_search` before researching, `knowledge_write` or `knowledge_add_note` after (team changes made for a person are reviewed first) |
 
@@ -37,13 +37,19 @@ Keep plan, objective, digest, and history state local to the manager or agent
 that owns it. Send all inter-agent work through structured transport. Include
 the required task-local context in every delegation.
 
-A successful `TaskStatus` refresh confirms liveness, not progress or approval.
+A successful `task.probe` liveness check confirms liveness, not progress or approval.
 The runtime spaces status probes using the last successful probe; do not create
 replacement tasks just because a worker is waiting. A delegated task waits in
 its worker type's queue until a free worker takes it; the runtime starts
 workers and does not probe or time out a task that is still waiting, so do not
 start workers or delegate it again. A missing reply is a
 transport or responsiveness observation, not evidence that the task completed.
+
+When a process is draining because its message contract differs from the
+installation's, it starts no workers and refuses new delegations. Finish locally
+where possible, or tell the person the work needs the restarted team. Do not
+repeat a delegation or change pool limits to work around the drain.
+
 For a missing sign-in, account link or team sign-in app, TeamLead calls
 `set_up_tools` at once, without asking the person first. Trusted code asks for
 missing access, opens every page in the person's chat (routed to the
@@ -52,9 +58,7 @@ page for two or more things (each page shows on its step, and trusted code
 marks the step from the page result), and pauses the task until the pages end
 instead of treating tool approval as a set-up account. An expired page is
 offered again by itself, up to three pages per tool and kind; a closed page or
-a denial ends the setup, and the task resumes on a fresh turn with a note
-reporting per tool whether it is ready (or the call returns immediately if
-everything was already ready).
+a denial ends the setup, and the call returns per tool whether it is ready.
 
 A published access workflow belongs to its source Task and is a view over its
 access requests. Staging its changes or closing the local execution plan does
@@ -310,8 +314,10 @@ turn activity counts into an invented completion percentage.
 
 Finish each bounded session with a terminal `task_response` after saving its
 checkpoint. Keep unfinished work in the durable Objective and Plan for the next
-session; do not keep the current Task waiting for a future timer tick. Report a
-blocked session honestly without claiming that its remaining subgoals succeeded.
+session instead of keeping the current Task waiting for the next timer tick; a
+short `wait` for an outside process inside the session is fine when it ends well
+before the checkpoint reserve. Report a blocked session honestly without
+claiming that its remaining subgoals succeeded.
 Use a fresh interactive conversation for a repair that requires human input when
 the background Task has no external reply route. Before telling the owner to
 approve something in the Inbox, check that a real access request or staged
@@ -415,10 +421,8 @@ once. Include the refused `tool_id`, operation, and level, the exact target and
 observed state, dependent work, the resume condition, and a fresh resource
 version or digest while checkpoint reserve remains; observe the target first if
 you lack fresh state. Keep the source task non-terminal. Do not poll or retry
-while waiting. When the person decides, the runtime resumes the task on a fresh
-turn with a note stating the decision; do not call `request_access` again (a
-second call submits a new request). Retry the blocked operation only when the
-decision says `granted`. Re-observe the exact resource
+while waiting. A resumed call returns the saved decision without asking again.
+Retry only when the result says `granted`. Re-observe the exact resource
 identity, state, and digest first, because they may have changed during the
 wait, and verify the resulting state after the operation. When the path closes,
 record the access's level and lifetime from `list_my_access`. After a denial,

@@ -32,14 +32,14 @@ class _FakeTaskManager:
     def get_task_info(self, task_id: str):
         if task_id != "task_site_test":
             return None
+        from custom_messages.contracts.routing_v1 import GatewayContext
+
         return SimpleNamespace(
             meta=SimpleNamespace(
                 conversation_id="conversation_site_test",
-                gateway_context=SimpleNamespace(
-                    session_key="cli:site-test",
-                    channel_name="telegram",
-                    chat_id="chat_site_test",
-                    thread_id="topic_42",
+                gateway_context=GatewayContext(
+                    delivery_ref="dr_site_test",
+                    delivery_mode="interactive",
                 ),
             )
         )
@@ -117,7 +117,7 @@ def test_publish_single_page_site_writes_escaped_checklist_site(tmp_path: Path, 
     assert "interactive state is saved in the browser" in payload["next_step_hint"]
     assert "Do not invent or shorten generated-site URLs" in payload["next_step_hint"]
     assert "do not wrap a bare URL in Markdown emphasis" in payload["next_step_hint"]
-    assert "thread-topic_42" in payload["site_id"]
+    assert "conv-conversation_site_test" in payload["site_id"]
     assert "Z-" in payload["site_id"]
     assert ".." not in payload["site_id"]
     # New ids end with 8 random hex characters, so page links are hard to guess.
@@ -131,10 +131,10 @@ def test_publish_single_page_site_writes_escaped_checklist_site(tmp_path: Path, 
     assert record["owner_person_id"] is None
     assert record["files"] == {"index.html": hashlib.sha256(index_path.read_bytes()).hexdigest()}
     assert record["conversation_id"] == "conversation_site_test"
-    assert record["session_key"] == "cli:site-test"
-    assert record["channel_name"] == "telegram"
-    assert record["chat_id"] == "chat_site_test"
-    assert record["thread_id"] == "topic_42"
+    assert record["session_key"] is None
+    assert record["channel_name"] is None
+    assert record["chat_id"] is None
+    assert record["thread_id"] is None
     assert record["site_kind"] == "how_to"
     assert payload["site_kind"] == "how_to"
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_text

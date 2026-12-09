@@ -1,0 +1,34 @@
+{
+  "protocol": "1.0",
+  "kind": "host.renew.reply",
+  "message_id": "01928f3a-7b2c-7715-8000-000000000715",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "lead-host-1",
+    "runtime": "lead-host-1"
+  },
+  "subject": "_INBOX.lead-host-1.01928f3a-7b2c-7704-8000-000000000704",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "protocol_mismatch",
+    "accepted": "1.0",
+    "accepted_contract_sha256": "5d1f8a0c6b7e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a",
+    "install": "Install the Universal Agents release that runs protocol 1.0 with contract digest 5d1f8a0c…0f9a."
+  },
+  "causation_id": "01928f3a-7b2c-7704-8000-000000000704",
+  "idempotency_key": "host.renew.reply:bTqTsJTPsYOjxfmJ-SqfRU-DHTgE_J_PBhQ2o4Wi6iI",
+  "body_digest": "mGniduTby5LNpXTYYivgUHUcsc4pCN3KjBR-x5pqtxI",
+  "signature": "Lp0-QCO_8uv5BbyGaMSZL_AJ3oJnL6YxmzXKifcB0NDIxdR5DTpd3Rdw1yZTJ0TcY9BhQQlbwbXDyPT3WwYlAg"
+}

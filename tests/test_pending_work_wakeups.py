@@ -17,8 +17,8 @@ from custom_agents import turn_failure_runtime
 from custom_agents.pending_work_runtime import close_pending_work, schedule_pending_work
 from tests.pending_work_support import (
     DrainAgent,
+    scheduled_delivery,
     settled,
-    subtask_result,
     use_simple_queue_checks,
 )
 
@@ -37,9 +37,9 @@ async def test_message_saved_during_the_final_empty_check_is_dispatched():
     await agent.task_manager.hold.until_entered()
     assert agent.is_executing  # the drain holds the slot for its empty check
 
-    delivery = subtask_result(agent, "task_child_result")
-    await agent.on_nats_delivery(delivery)
-    assert delivery.acked and len(agent.deferred_inbox) == 1
+    delivery = scheduled_delivery(agent, "task_child_result")
+    await agent.admit_envelope(delivery.envelope)
+    assert len(agent.deferred_inbox) == 1
     assert agent._pending_work_task is draining  # merged into the running drain
 
     agent.task_manager.hold.released.set()

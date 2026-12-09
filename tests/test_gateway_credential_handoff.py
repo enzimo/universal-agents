@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from secure_tools.broker_pages import card_view_url
+
 import asyncio
 import json
 import logging
@@ -12,6 +14,7 @@ import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
+from assistant_gateway import team_view
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.application.ports import GatewaySecureBrokerRefusal
@@ -19,16 +22,19 @@ from assistant_gateway.application.request_service import request_task_ended
 from assistant_gateway.application.tool_setup import PageEnding
 from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
-from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
+from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import TaskSteering
+from custom_messages.contracts.task_v1 import TaskQuery
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
-from custom_messages.enums import ControlType, MessageMetaType, TaskSteeringType
+from custom_messages.enums import MessageMetaType
 from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
     GatewayContext,
+)
+from tests.protocol1_work_support import (
+    decode_captured_tool_setup_result,
+    gateway_protocol1_harness,
 )
 from tests.test_gateway_phase1 import (
     _build_test_config,
@@ -50,11 +56,15 @@ async def handoff(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-token")
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key
+
+    ensure_delivery_ref_key(config.layout)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     transport = _CaptureGatewayManagerTransport()
-    gateway = UserGateway(
-        config, output_sink=None, state_store=store, manager_transport=transport
-    )
+    gateway = UserGateway(config, output_sink=None, state_store=store)
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
+
+    attach_gateway_protocol1_work(gateway)
     owner = config.user.canonical_user_id
     store.create_session(
         session_key="session_binding",
@@ -136,21 +146,22 @@ async def test_resumed_setup_page_delivered_through_authenticated_polling(
     handoff, caplog, monkeypatch
 ):
     gateway, envelope, create, transport = handoff
-    # A steering status update has closed this queue before the request arrives.
-    steering_update = envelope.model_copy(deep=True)
-    steering_update.msg_content = TaskSteering(
-        steering_type=TaskSteeringType.STATUS,
-        target_task_id="task_binding",
-        status_reason="The task is waiting.",
+    # A waiting question has closed this queue before the setup request arrives.
+    question = envelope.model_copy(deep=True)
+    question.msg_content = TaskQuery(
+        query_type=MessageMetaType.REQUEST,
+        task_query_id="query_binding",
+        parent_task_id="task_binding",
+        query="The task is waiting.",
     )
     async with gateway._manager_client.response_channel("correlation_binding"):
-        await gateway._manager_client.handle_response(steering_update)
-        steering = await gateway._response_coordinator.await_terminal_response(
+        await gateway._manager_client.handle_response(question)
+        waiting = await gateway._response_coordinator.await_terminal_response(
             correlation_id="correlation_binding",
             session_key="session_binding",
             query_handler=None,
         )
-        assert steering.message_type == "task_steering"
+        assert waiting.message_type == "task_query"
     await gateway._manager_client.handle_response(envelope)
     with pytest.raises(RuntimeError, match="not registered"):
         gateway._manager_client.get_response_channel("correlation_binding")
@@ -177,6 +188,8 @@ async def test_resumed_setup_page_delivered_through_authenticated_polling(
         assert action["kind"] == "tool_setup"
         assert action["action"]["label"] == "Choose your account for Hugging Face (hf)"
         assert "link_bearer_secret" in action["action"]["url"]
+        # A broker page also carries its card view, the same address with view=card (A2).
+        assert action["action"]["frame_url"] == card_view_url(action["action"]["url"])
         # The card shows the task's own sentence and what a link does, never the page address.
         assert action["content"] == (
             "To upload the weekly model, choose your Hugging Face account.\n"
@@ -244,8 +257,9 @@ async def test_delegated_setup_without_chat_request_gets_its_own_form(handoff):
         source="task_request",
     )
     assert finished
-    result = transport.durable[-1][0].msg_content
-    assert transport.durable[-1][0].msg_meta.msg_correlation_id == "delegated_correlation"
+    assert transport.durable == []
+    frames = gateway_protocol1_harness(gateway).js.tool_setup_results()
+    result = decode_captured_tool_setup_result(frames[-1])
     assert result.parent_task_id == "delegated_task"
     assert result.status == "declined"
     assert result.message == "The form was closed without linking anything."
@@ -264,7 +278,7 @@ async def test_mismatched_lineage_never_opens_broker(handoff, field):
     elif field == "conversation":
         envelope.msg_meta.conversation_id = "another_conversation"
     elif field == "context_session":
-        envelope.msg_meta.gateway_context.session_key = "another_session"
+        envelope.msg_meta.gateway_context.delivery_ref = "dr_another_session"
     else:
         gateway.session_repository.upsert_session(
             session_key="session_binding",
@@ -300,8 +314,10 @@ async def test_broker_refusal_publishes_unavailable_and_tells_the_person_why(han
     )
     await gateway.inbound_messages.handle(envelope)
     create.assert_awaited_once()
-    assert len(transport.durable) == 1
-    result = transport.durable[0][0].msg_content
+    assert transport.durable == []
+    frames = gateway_protocol1_harness(gateway).js.tool_setup_results()
+    assert len(frames) == 1
+    result = decode_captured_tool_setup_result(frames[0])
     assert (result.status, result.owner, result.needs_administrator) == ("unavailable", "team", True)
     assert result.message == (
         "Only a team administrator or owner can link the team's account. A team administrator or "
@@ -453,33 +469,22 @@ def _thread_request(gateway: UserGateway) -> None:
 
 
 async def _lead_announces(gateway: UserGateway, lead_id: str) -> None:
-    """A team lead's presence status reaches the gateway (the way a lead comes back)."""
+    """The team's records name ``lead_id`` as the team lead, and the lead follower routes chats to it, as on
+    release/0.10 (``assistant_gateway.team_view.TeamLeadFollower``, the one caller of ``set_lead``)."""
 
-    status = AgentStatus(
-        self_id=lead_id,
-        team_id=gateway.config.manager.team_id,
-        named_agent_type=gateway.config.manager.named_agent_type,
-        is_paused=False,
-        is_executing=False,
-        has_execution_capacity=True,
-        is_busy=False,
-        is_exiting=False,
-        name="manager",
-        agent_role="manager",
-        last_seen_at=datetime.now(timezone.utc).isoformat(),
-        status_type=MessageMetaType.RESPONSE,
-        info_type=ControlType.STATUS_REQUEST_BASIC,
-    )
-    await gateway._manager_client.apply_manager_status(status, source="presence")
+    await gateway._manager_client.set_lead(lead_id, source=team_view.SOURCE)
 
 
-def _setup_results(transport) -> list[tuple[str, str, str | None]]:
-    """Each setup result sent: its page, the lead's queue and the NATS message id."""
+def _setup_results(gateway: UserGateway) -> list[tuple[str, str, str | None]]:
+    """Each protocol 1 tool.setup.result sent: its page, target lead, and Nats-Msg-Id."""
 
     return [
-        (envelope.msg_content.setup_request_id, routing_key, envelope.msg_header.idempotency_key)
-        for envelope, routing_key in transport.durable
-        if isinstance(envelope.msg_content, ToolSetupResultV1)
+        (
+            decode_captured_tool_setup_result(frame).setup_request_id,
+            str(frame.frame["audience"]["id"]),
+            frame.idempotency_key,
+        )
+        for frame in gateway_protocol1_harness(gateway).js.tool_setup_results()
     ]
 
 
@@ -487,6 +492,8 @@ def _setup_results(transport) -> list[tuple[str, str, str | None]]:
 async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_and_keeps_the_other_cards(
     handoff, caplog
 ):
+    from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+
     gateway, envelope, _create, transport = handoff
     caplog.set_level(logging.INFO)
     _thread_request(gateway)
@@ -499,8 +506,8 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
         _outside_step(envelope, "tool_setup_req_sibling", "http:registrar_two")
     )
 
-    # The team lead stops while the person's chat still waits for its reply: the
-    # liveness check clears the route, and the unavailable transition fails that wait.
+    # The team lead stops while the person's chat still waits for its reply: the lead
+    # follower clears the route, and the unavailable transition fails that wait.
     async with gateway._manager_client.response_channel(CHAT_REQUEST):
         await gateway._manager_client.mark_manager_unavailable(reason="the team lead stopped")
     request = gateway.state_store.get_request(CHAT_REQUEST)
@@ -510,7 +517,7 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
         "tool_setup_req_first", person_id=gateway.config.user.canonical_user_id, step_title="Create a key"
     )
 
-    assert _setup_results(transport) == []
+    assert _setup_results(gateway) == []
     assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_first").result_state == "unsent"
     assert gateway.state_store.get_request(CHAT_REQUEST).run_state == "running"
     assert _listed(gateway) == ["tool_setup_req_sibling"] == _on_workflow_page(gateway), "the task still runs"
@@ -518,11 +525,12 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
 
     await _lead_announces(gateway, "manager_replacement")
 
-    assert _setup_results(transport) == [
+    assert transport.durable == []
+    assert _setup_results(gateway) == [
         (
             "tool_setup_req_first",
             "manager_replacement",
-            "secure_result:tool_setup_result:tool_setup_req_first:manager_replacement",
+            wire_idempotency_key("tool.setup.result", "tool_setup_req_first", "manager_replacement"),
         )
     ]
     assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_first").result_state == "sent"
@@ -534,7 +542,7 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
 
     await _lead_announces(gateway, "manager_third")
 
-    assert len(_setup_results(transport)) == 1, "a result is sent once"
+    assert len(_setup_results(gateway)) == 1, "a result is sent once"
 
 
 def _request(*, status: str, run_state: str | None) -> RequestRecord:

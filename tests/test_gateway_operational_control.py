@@ -5,21 +5,32 @@ from types import SimpleNamespace
 
 import pytest
 
+from assistant_gateway.application.local_responses import (
+    GatewayLocalResponseFactory,
+    GatewayLocalResponseSettings,
+)
 from assistant_gateway.application.operational_control import (
+    GatewayCancellationReceiptView,
+    GatewayObjectiveControlResult,
     GatewayOperationalControlApplication,
     GatewayOperationalControlSettings,
     GatewayStopControlRequest,
+    _append_cancellation_receipts,
+    _render_objective_control_chat_text,
 )
 from assistant_gateway.application.request_context import (
     GatewayCommandPerson,
     GatewayRequesterPresentation,
     GatewayRequestRoute,
 )
+from assistant_gateway.application.team_commands import (
+    TeamServicesNoAnswer,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.domain.sessions import SessionRecord
-from custom_messages.contracts.control_v1 import ManagerRuntimeWorkCommand, RuntimeWorkSummary, SystemStatusMessage
+from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.enums import ProgressState
 
 
 class _FixedIds:
@@ -127,9 +138,6 @@ class _FakeManager:
         finally:
             self.open_channels.remove(correlation_id)
 
-    async def publish_operational(self, envelope: MessageEnvelope) -> None:
-        self.published.append(envelope)
-
 
 class _FakeResponses:
     def __init__(self) -> None:
@@ -163,30 +171,38 @@ class _FakeResponses:
         )
 
 
-class _FakeManagerCommands:
+class _FakeTeamCommands:
     def __init__(self) -> None:
-        self.requests: list[object] = []
+        self.requests: list[tuple[str, dict[str, object], str]] = []
 
-    async def request(self, request):
-        self.requests.append(request)
-        command = request.command
-        return command.model_copy(
-            update={
+    async def request(
+        self,
+        kind: str,
+        body: dict[str, object],
+        *,
+        person_id: str,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        self.requests.append((kind, dict(body), person_id))
+        if kind == "tasks.inventory":
+            return {
+                "outcome": "ok",
                 "roots": [
-                    RuntimeWorkSummary(
-                        root_task_id="task_active",
-                        state=ProgressState.IN_PROGRESS,
-                        session_key="session_control",
-                        conversation_id="conv_control",
-                    )
-                ]
+                    {
+                        "root_task_id": "task_active",
+                        "state": "in_progress",
+                        "conversation_id": "conv_control",
+                        "children": [],
+                    }
+                ],
+                "schedules": [],
             }
-        )
+        return {"outcome": "ok"}
 
 
-class _UnavailableManagerCommands:
-    async def request(self, _request):
-        raise RuntimeError("manager command route unavailable")
+class _UnavailableTeamCommands:
+    async def request(self, *_args: object, **_kwargs: object) -> dict[str, object]:
+        raise TeamServicesUnavailable("team services unavailable")
 
 
 def _application(
@@ -203,11 +219,10 @@ def _application(
     requests = _FakeRequests()
     manager = _FakeManager(manager_id)
     responses = _FakeResponses()
-    manager_commands = _FakeManagerCommands()
+    team_commands = _FakeTeamCommands()
     application = GatewayOperationalControlApplication(
         settings=GatewayOperationalControlSettings(
             response_route="gateway_response",
-            manager_named_agent_type="TeamArchitect",
             default_session_key="default",
             default_owner_canonical_user_id="usr_default",
         ),
@@ -215,9 +230,15 @@ def _application(
         request_context=_FakeRequestContext(),  # type: ignore[arg-type]
         requests=requests,  # type: ignore[arg-type]
         manager=manager,  # type: ignore[arg-type]
-        manager_commands=manager_commands,  # type: ignore[arg-type]
-        responses=responses,  # type: ignore[arg-type]
         id_generator=_FixedIds(),  # type: ignore[arg-type]
+        team_commands=team_commands,  # type: ignore[arg-type]
+        local_responses=GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(
+                instance_name="test",
+                response_route="gateway_response",
+            ),
+            id_generator=_FixedIds(),  # type: ignore[arg-type]
+        ),
     )
     return application, sessions, requests, manager, responses
 
@@ -255,37 +276,27 @@ async def test_stop_control_owns_targeting_persistence_and_operational_exchange(
         }
     ]
     assert manager.published == []
-    manager_commands = application._manager_commands
-    assert len(manager_commands.requests) == 1
-    command = manager_commands.requests[0].command
-    assert isinstance(command, ManagerRuntimeWorkCommand)
-    assert command.action == "inventory"
-    assert command.scope == "user"
-    # The command names nobody; the request carries the signed-in person for
-    # the gateway's own checks and the signed context.
-    assert manager_commands.requests[0].person.canonical_user_id == "usr_owner"
-    assert "principal" not in ManagerRuntimeWorkCommand.model_fields
+    team_commands = application._team_commands
+    assert len(team_commands.requests) == 1
+    kind, body, person_id = team_commands.requests[0]
+    assert kind == "tasks.inventory"
+    assert body["offset"] == 0
+    assert body["limit"] == 100
+    assert person_id == "usr_owner"
 
 
 @pytest.mark.asyncio
-async def test_operational_control_opens_fallback_response_channel_when_command_fails() -> None:
-    application, _sessions, _requests, manager, responses = _application()
-    application._manager_commands = _UnavailableManagerCommands()  # type: ignore[assignment]
+async def test_operational_control_reports_team_services_unavailable_cleanly() -> None:
+    application, _sessions, requests, manager, _responses = _application()
+    application._team_commands = _UnavailableTeamCommands()  # type: ignore[assignment]
 
     response = await application.stop(
         GatewayStopControlRequest(session_key="session_control")
     )
 
-    assert response.text == "control applied"
+    assert "team services unavailable" in response.text.lower()
     assert manager.open_channels == set()
-    assert responses.unavailable == ["corr_control"]
-    assert responses.awaited == [
-        {
-            "correlation_id": "corr_control",
-            "session_key": "session_control",
-            "query_handler": None,
-        }
-    ]
+    assert requests.statuses == [("corr_control", "failed")]
 
 
 @pytest.mark.asyncio
@@ -293,7 +304,9 @@ async def test_control_timeout_reports_unconfirmed_outcome_without_claiming_disc
     from unittest.mock import AsyncMock
 
     application, _sessions, requests, manager, responses = _application()
-    application._manager_commands = SimpleNamespace(request=AsyncMock(side_effect=TimeoutError()))
+    application._team_commands = SimpleNamespace(
+        request=AsyncMock(side_effect=TeamServicesNoAnswer("timed out"))
+    )
     result = await application.stop(GatewayStopControlRequest(
         session_key="session_control", action="cancel", scope="user"))
     assert "not confirmed" in result.text
@@ -302,3 +315,56 @@ async def test_control_timeout_reports_unconfirmed_outcome_without_claiming_disc
     assert responses.unavailable == []
     assert manager.manager_id == "manager_1"
     assert requests.statuses == [("corr_control", "timed_out")]
+
+
+def test_cancellation_render_exposes_missing_restart_barrier_and_c11_counts() -> None:
+    lines: list[str] = []
+    _append_cancellation_receipts(
+        lines,
+        (
+            GatewayCancellationReceiptView(
+                root_task_id="task_degraded",
+                confirmed=False,
+                cancelled_task_count=1,
+                stop_signals_sent=2,
+                unconfirmed_worker_count=2,
+                state="unconfirmed",
+                message=(
+                    "Execution graph cancelled locally, but its restart barrier "
+                    "could not be persisted."
+                ),
+            ),
+        ),
+    )
+    rendered = "\n".join(lines)
+
+    assert "task_degraded: not confirmed" in rendered
+    assert "1 task(s) withdrawn, 2 active task(s) awaiting stop confirmation" in rendered
+    assert "restart barrier could not be persisted" in rendered
+
+
+def test_c32_refused_control_with_current_status_omits_status_change_and_delete_says_was_deleted() -> None:
+    """C32: action_unavailable with current_status never prints 'is now', and completed delete says 'was deleted.'."""
+    refused_reply = {"outcome": "action_unavailable", "current_status": "satisfied"}
+    refused_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="pause",
+        status="satisfied",
+        success=False,
+        message="Objective obj-1 is satisfied, so it can't be paused. Nothing was changed.",
+    )
+    refused_rendered = _render_objective_control_chat_text(refused_result, refused_reply)
+    assert refused_rendered == "Objective obj-1 is satisfied, so it can't be paused. Nothing was changed."
+    assert "is now" not in refused_rendered
+
+    deleted_reply = {"outcome": "ok", "status": "deleted"}
+    deleted_result = GatewayObjectiveControlResult(
+        objective_id="obj-1",
+        action="delete",
+        status="deleted",
+        success=True,
+        message="Objective obj-1 was deleted.",
+    )
+    deleted_rendered = _render_objective_control_chat_text(deleted_result, deleted_reply)
+    assert deleted_rendered == "Objective obj-1 was deleted."
+    assert "is now" not in deleted_rendered

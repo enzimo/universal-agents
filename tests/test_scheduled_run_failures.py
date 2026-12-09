@@ -21,7 +21,10 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from storage.access_repository import AccessRepository
 from storage.scheduled_run_problems import ScheduledRunProblems
-from tests.broker_access_support import forget_task_context_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_token,
+)
 from tests.scheduled_run_support import ANN, SCHEDULE_ID, TEAM, build_world
 from tests.test_schedule_final_runs import start_final_run
 
@@ -36,11 +39,15 @@ def world(tmp_path, monkeypatch):
 
 
 def lead(world):
-    return SimpleNamespace(
+    from tests.protocol1_work_support import attach_agent_protocol1_work
+
+    manager = SimpleNamespace(
         id="manager", name="manager", team_id=TEAM, is_team_lead=True, instance_config_path=None,
         task_manager=world.tasks, _schedule_store=world.store, schedule_maintenance={},
         team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger("failure-test"),
     )
+    manager._p1_harness = attach_agent_protocol1_work(manager)
+    return manager
 
 
 def notices(world, person=ANN, roles=()):
@@ -51,8 +58,10 @@ def notices(world, person=ANN, roles=()):
 
 def report(world, manager=None):
     manager = manager or lead(world)
+    before = len(manager._p1_harness.js.person_notifies())
     asyncio.run(report_failing_scheduled_runs(manager))
-    return [call.kwargs["message"] for call in manager.team_comms.send_message.await_args_list]
+    manager.team_comms.send_message.assert_not_awaited()
+    return manager._p1_harness.js.person_notifies()[before:]
 
 
 def finish(world, task_id, state=ProgressState.FAILED):
@@ -76,15 +85,15 @@ def test_a_failing_recurring_job_is_reported_once_per_problem_and_once_when_it_w
     run = start_final_run(world, interval=DAILY, count=None)
     finish(world, run.task.task_id)
     [failed] = report(world)
-    assert "you will not be told again" in failed.msg_content.text
+    assert "you will not be told again" in failed.body["text"]
 
     finish(world, another_run(world, run, "task_second_failure"))
     assert report(world) == [], "a further failure of the same problem says nothing"
 
     finish(world, another_run(world, run, "task_works"), ProgressState.COMPLETED)
     [recovered] = report(world)
-    assert recovered.msg_content.reason == RECOVERED_NOTICE_REASON
-    assert recovered.msg_content.text.startswith(f'Scheduled job "{NAME}" is working again')
+    assert recovered.body["reason"] == {"source": "code", "code": RECOVERED_NOTICE_REASON}
+    assert recovered.body["text"].startswith(f'Scheduled job "{NAME}" is working again')
     assert [notice.title for notice in notices(world)] == [
         f'Scheduled job "{NAME}" is working again', f'Scheduled job "{NAME}" stopped before finishing',
     ]
@@ -98,10 +107,19 @@ def test_a_failing_recurring_job_is_reported_once_per_problem_and_once_when_it_w
 def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     """The agent's last reply reaches only the run's requester, never notices (lead's decision, 2026-11-16)."""
     run = start_final_run(world, interval=DAILY, count=None)
+    task_id = run.task.task_id
     if work == "team":
-        run.meta.gateway_context.schedule_run = None
-        run.meta.gateway_context.task_context = world.signer.issue(team_id=TEAM, person_id=None, schedule_id=SCHEDULE_ID)
-    finish(world, run.task.task_id, ProgressState.IN_PROGRESS)
+        team_meta = run.meta.model_copy(deep=True)
+        team_meta.gateway_context.schedule_run = None
+        team_meta.gateway_context.task_context = signed_scheduler_token(None, team_id=TEAM, schedule_id=SCHEDULE_ID)
+        task_id = "task_team_workflow_refusal"
+        world.tasks.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Check launches."),
+            run.header,
+            team_meta,
+            owner_person_id=None,
+        )
+    finish(world, task_id, ProgressState.IN_PROGRESS)
     reply = "The second registrar's account ID is still needed."
     worker = SimpleNamespace(
         id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
@@ -112,18 +130,18 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
         _custody_release=None,
     )
     refusal = WorkflowCompletionRefused(
-        workflow_id="access_flow_1", task_id=run.task.task_id, title="Check domain prices", attempted_answer=reply,
+        workflow_id="access_flow_1", task_id=task_id, title="Check domain prices", attempted_answer=reply,
     )
 
     asyncio.run(fail_task_after_turn_error(
-        worker, run.task.task_id, world.tasks.get_task_info(run.task.task_id), refusal,
+        worker, task_id, world.tasks.get_task_info(task_id), refusal,
     ))
 
     assert reply in worker._send_task_error_response.await_args.args[3]  # the run's own requester
     messages = report(world)
     sent_notices = notices(world, "usr_admin", roles=("admin",)) if work == "team" else notices(world)
     assert len(messages) == (1 if work == "person" else 0) and len(sent_notices) == 1
-    for text in [message.model_dump_json() for message in messages] + [sent_notices[0].model_dump_json()]:
+    for text in [str(message.raw) for message in messages] + [sent_notices[0].model_dump_json()]:
         assert "registrar" not in text and "unfinished steps" not in text
 
 

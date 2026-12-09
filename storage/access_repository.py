@@ -4,8 +4,11 @@ Grants are immutable records; only their status, use count and revocation
 fields change, and those live in their own columns so updates are atomic:
 
 - consuming a one-time grant is a guarded update (``uses_remaining > 0``) made
-  immediately before the effect inside a write transaction, so two concurrent
-  calls or repeated calls can never both succeed;
+  immediately before the effect, so two uses can never both succeed. A use
+  taken for one tool call records the call's id (``access_grant_uses``, in
+  the same transaction): Strands runs a call that paused inside its tool
+  again from its start when it resumes, and the access hook decides it again,
+  so that call keeps the use it took, and no other call can pass on it;
 - revoking a grant marks it and every grant handed down from it as revoked in
   one transaction (validity is also checked up the parent chain at every
   decision, so a stale child can never act);
@@ -82,10 +85,10 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Protocol, TypeVar
 
@@ -115,8 +118,10 @@ from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
 from id_generation import new_id
 from storage.config import StorageSettings
 from storage.postgres_connection import ACCESS_STORE_WRITE_LOCK_KEY, connect_postgres, ensure_storage_parent_dir
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
+from storage.table_columns import ensure_column, table_column_names
 
 logger = logging.getLogger(__name__)
 
@@ -124,10 +129,12 @@ logger = logging.getLogger(__name__)
 ONE_ACTIVE_LINK_INDEX = "access_account_links_one_active_purpose"
 # The pre-purpose unique index (replaced in place by ``_one_active_link_per_owner``).
 _LEGACY_ONE_ACTIVE_LINK_INDEX = "access_account_links_one_active"
+# Lookups by a person's opaque reference, unique within a team (plan decision 64).
+PERSON_REF_INDEX = "access_people_person_ref"
 # The index that finds the grants one decision stored (``GrantV1.approval_id``).
 APPROVAL_ID_INDEX = "access_grants_approval"
-# Refusal text when a conditional custody-move withdrawal finds the request already rebound.
-REQUEST_MOVED_REFUSAL = "Access request {request_id} moved to another agent and was not withdrawn."
+# Refusal message when a former holder tries to withdraw a request already rebound to a new holder.
+REQUEST_MOVED_REFUSAL = "Access request {request_id} now belongs to another agent."
 # The open write transaction that the owning thread's other store operations
 # join (see ``_joining``). A context variable travels with copied contexts
 # (``asyncio.to_thread``), so the owner's thread id is part of the record.
@@ -251,16 +258,114 @@ class AccessStoreConflict(RuntimeError):
         self.grant_id = grant_id
 
 
-class ChangeClaimConflict(AccessStoreConflict):
-    """An approved change could not be claimed (not approved or already applied)."""
-
-
 class DecisionInProgress(AccessStoreConflict):
     """Another decision holds the waiting request's claim (``claim_decision``)."""
 
 
 class DecisionClaimLost(AccessStoreConflict):
     """The decision no longer holds its claim: the request was closed, or the claim ran out and was taken."""
+
+
+class ChangeClaimConflict(AccessStoreConflict):
+    """An approved staged change could not be claimed (not approved or already applied)."""
+
+
+@dataclass(frozen=True)
+class GrantUseScope:
+    """Who and what one ``access_grant_uses`` row belongs to (for scope-checked reuse and broker claim)."""
+
+    team_id: str | None = None
+    agent_id: str | None = None
+    task_id: str | None = None
+    person_id: str | None = None
+    tool_id: str | None = None
+    operation: str | None = None
+
+
+_GRANT_USE_SCOPE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("agent_id", "TEXT"),
+    ("task_id", "TEXT"),
+    ("person_id", "TEXT"),
+    ("tool_id", "TEXT"),
+    ("operation", "TEXT"),
+    ("broker_claimed_at", "TEXT"),
+)
+
+
+@dataclass(frozen=True)
+class HeldUseMatch:
+    """Criteria for matching a recorded ``access_grant_uses`` row across decisions in one call.
+
+    - With ``broker_claim=True``: requires an unclaimed row
+      (``broker_claimed_at is None``) with a non-null ``scope`` and exact
+      matches on ``team_id``, non-null ``agent_id``, non-null ``task_id``,
+      ``person_id``, non-null ``tool_id``, and non-null ``operation`` (matching
+      ``allowed_operations`` when set, otherwise ``scope.operation``).
+    - With ``broker_claim=False`` (in-process reuse): matches any row when
+      ``scope`` is ``None``; otherwise checks ``team_id`` when
+      ``scope.team_id`` is set, and when the row records any of ``agent_id``,
+      ``task_id``, or ``person_id``, requires all three to match ``scope``
+      exactly (including person-only rows where ``agent_id`` is ``None``). A
+      row with ``agent_id``, ``task_id``, and ``person_id`` all ``None``
+      matches any scope in the same team.
+    """
+
+    scope: GrantUseScope | None = None
+    broker_claim: bool = False
+    allowed_operations: frozenset[str] | None = None
+
+    @classmethod
+    def for_scope(
+        cls,
+        scope: GrantUseScope | None,
+        *,
+        broker_claim: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> "HeldUseMatch":
+        ops = frozenset(allowed_operations) if allowed_operations is not None else None
+        return cls(scope=scope, broker_claim=broker_claim, allowed_operations=ops)
+
+    def matches_row(self, row: Any) -> bool:
+        """Whether an ``access_grant_uses`` row matches these criteria."""
+
+        row_team_id = row["team_id"]
+        row_agent_id = row["agent_id"]
+        row_task_id = row["task_id"]
+        row_person_id = row["person_id"]
+        row_tool_id = row["tool_id"]
+        row_operation = row["operation"]
+        broker_claimed_at = row["broker_claimed_at"]
+        scope = self.scope
+        if self.broker_claim:
+            if broker_claimed_at is not None or scope is None:
+                return False
+            if scope.team_id is None or row_team_id != scope.team_id:
+                return False
+            if scope.agent_id is None or row_agent_id != scope.agent_id:
+                return False
+            if scope.task_id is None or row_task_id != scope.task_id:
+                return False
+            if row_person_id != scope.person_id:
+                return False
+            if scope.tool_id is None or row_tool_id != scope.tool_id:
+                return False
+            if row_operation is None:
+                return False
+            if self.allowed_operations is not None:
+                return row_operation in self.allowed_operations
+            return scope.operation is not None and row_operation == scope.operation
+        if scope is None:
+            return True
+        if scope.team_id is not None and row_team_id != scope.team_id:
+            return False
+        if row_agent_id is not None or row_task_id is not None or row_person_id is not None:
+            if row_agent_id != scope.agent_id:
+                return False
+            if row_task_id != scope.task_id:
+                return False
+            if row_person_id != scope.person_id:
+                return False
+        return True
 
 
 def store_unavailable(error: BaseException) -> bool:
@@ -279,6 +384,14 @@ def _utc(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat() if value is not None else None
 
 
+def _as_decided(request: AccessRequestV1) -> AccessRequestV1:
+    """A decided request keeps its change's after-decision effect lines (``ChangeProposalV1.as_decided``)."""
+
+    if request.change is None or not request.change.effect_after_decision:
+        return request
+    return request.model_copy(update={"change": request.change.as_decided()})
+
+
 class AccessRepository:
     def __init__(self, settings: StorageSettings) -> None:
         self.settings = settings
@@ -287,6 +400,7 @@ class AccessRepository:
             return
         ensure_storage_parent_dir(settings.sqlite_path)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             # approval_id copies GrantV1.approval_id (the request whose
             # decision stored the grant) so a decision's grants are found by
             # index; stores from before 2026-10-17 get it from
@@ -305,6 +419,29 @@ class AccessRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS access_grants_parent ON access_grants(parent_grant_id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_grants_status "
+                "ON access_grants(status, revoked_at, created_at)"
+            )
+            # Which call took each use of a grant with a use count (consume).
+            # operation_id is the call's id from the access hook
+            # (custom_agents.access_runtime.call_operation_id). Scope columns
+            # bind each recorded use to the exact agent, task, person, tool,
+            # and operation that took it, and broker_claimed_at limits a
+            # broker-backed call to claiming that hook-held use once. Uses end
+            # with their task, like one-time grants, and never travel in a team
+            # transfer.
+            conn.execute("""CREATE TABLE IF NOT EXISTS access_grant_uses (
+                grant_id TEXT NOT NULL, operation_id TEXT NOT NULL, team_id TEXT NOT NULL,
+                used_at TEXT NOT NULL,
+                agent_id TEXT, task_id TEXT, person_id TEXT,
+                tool_id TEXT, operation TEXT, broker_claimed_at TEXT,
+                PRIMARY KEY (grant_id, operation_id)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_grant_uses_operation "
+                "ON access_grant_uses(operation_id)"
+            )
             # sequence keeps the log's order when events share a timestamp: it
             # is the team's next number, taken inside the write transaction.
             conn.execute("""CREATE TABLE IF NOT EXISTS access_events (
@@ -316,6 +453,13 @@ class AccessRepository:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS access_events_order ON access_events(team_id, sequence)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_events_recorded ON access_events(recorded_at, kind)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS access_events_kind_recorded "
+                "ON access_events(kind, recorded_at, event_id)"
             )
             conn.execute("""CREATE TABLE IF NOT EXISTS access_versions (
                 team_id TEXT PRIMARY KEY, version INTEGER NOT NULL
@@ -331,10 +475,11 @@ class AccessRepository:
                 "CREATE INDEX IF NOT EXISTS access_account_links_owner "
                 "ON access_account_links(team_id, tool_id, owner_kind, owner_id, status)"
             )
-            # announced tracks the gateway's messages (ANNOUNCE_* below).
+            # tool_use_key finds the request a resumed tool call made; announced
+            # tracks the gateway's messages (ANNOUNCE_* below).
             conn.execute("""CREATE TABLE IF NOT EXISTS access_requests (
                 request_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, status TEXT NOT NULL,
-                task_id TEXT, announced INTEGER NOT NULL DEFAULT 0,
+                task_id TEXT, tool_use_key TEXT UNIQUE, announced INTEGER NOT NULL DEFAULT 0,
                 applied INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL, created_at TEXT NOT NULL
             )""")
             conn.execute(
@@ -394,7 +539,7 @@ class AccessRepository:
             # means "not known to the gateway", not "not recorded yet".
             conn.execute("""CREATE TABLE IF NOT EXISTS access_people (
                 team_id TEXT NOT NULL, person_id TEXT NOT NULL, payload_json TEXT NOT NULL,
-                changed_at TEXT NOT NULL,
+                changed_at TEXT NOT NULL, person_ref TEXT,
                 PRIMARY KEY (team_id, person_id)
             )""")
             conn.execute("""CREATE TABLE IF NOT EXISTS access_people_synced (
@@ -418,9 +563,54 @@ class AccessRepository:
                 changed_at TEXT NOT NULL,
                 PRIMARY KEY (team_id, subject)
             )""")
+            # Local JetStream dead-letter reporting state for protocol 1 UA1_DLQ_<team> (C02, C10, F2):
+            # per-(team, issuer_runtime, copy_id) receipts and per-(team, original_stream,
+            # original_stream_sequence, raw_sha256) receipts committed atomically with access_notices,
+            # plus per-stream recovery scan cursors. All three are local to this installation's
+            # JetStream broker and never travel in a team transfer.
+            conn.execute("""CREATE TABLE IF NOT EXISTS protocol1_dlq_reported_notices (
+                team_id TEXT NOT NULL, issuer_runtime TEXT NOT NULL, copy_id TEXT NOT NULL,
+                notice_id TEXT NOT NULL, reported_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, issuer_runtime, copy_id)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS protocol1_dlq_reported_notices_reported "
+                "ON protocol1_dlq_reported_notices(team_id, reported_at)"
+            )
+            conn.execute("""CREATE TABLE IF NOT EXISTS protocol1_dlq_reported_originals (
+                team_id TEXT NOT NULL, original_stream TEXT NOT NULL,
+                original_stream_sequence BIGINT NOT NULL, raw_sha256 TEXT NOT NULL,
+                notice_id TEXT NOT NULL, reported_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, original_stream, original_stream_sequence, raw_sha256)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS protocol1_dlq_reported_originals_reported "
+                "ON protocol1_dlq_reported_originals(team_id, reported_at)"
+            )
+            conn.execute("""CREATE TABLE IF NOT EXISTS protocol1_dlq_scan_cursors (
+                team_id TEXT NOT NULL, stream_name TEXT NOT NULL,
+                last_scanned_seq BIGINT NOT NULL, stream_created TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, stream_name)
+            )""")
+            # Departed people's opaque delivery references received via team.delete_person_data (F9).
+            # Kept so background continuations, the notice watch, and periodic upkeep delete raw
+            # copies (task.result, task.question, person.notify) that name a person only by delivery_ref.
+            # Pruned once older than UA1_DLQ max_age_seconds or when the person becomes active again.
+            conn.execute("""CREATE TABLE IF NOT EXISTS protocol1_departed_delivery_refs (
+                team_id TEXT NOT NULL, person_id TEXT NOT NULL, delivery_ref TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, person_id, delivery_ref)
+            )""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS protocol1_departed_delivery_refs_recorded "
+                "ON protocol1_departed_delivery_refs(team_id, recorded_at)"
+            )
             conn.commit()
         self._approval_id_column()
+        self._grant_use_scope_columns()
         self._one_active_link_per_owner()
+        self._people_references()
         self._proposal_recovery_effects()
 
     def _connect(self) -> Any:
@@ -466,16 +656,6 @@ class AccessRepository:
             return
         action()
 
-    def _column_exists(self, conn: Any, table: str, column: str) -> bool:
-        if self.dialect is POSTGRES:
-            row = conn.execute(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
-                "AND table_name = %s AND column_name = %s",
-                (table, column),
-            ).fetchone()
-            return row is not None
-        return any(str(row[1]) == column for row in conn.execute(f"PRAGMA table_info({table})").fetchall())
-
     def _approval_id_column(self) -> None:
         """Give stores from before 2026-10-17 the indexed ``approval_id`` column, filled from each grant's record.
 
@@ -487,12 +667,12 @@ class AccessRepository:
         """
 
         with self._connect() as conn:
-            if self._column_exists(conn, "access_grants", "approval_id") and self._index_exists(conn, APPROVAL_ID_INDEX):
+            if "approval_id" in table_column_names(conn, "access_grants") and self._index_exists(conn, APPROVAL_ID_INDEX):
                 return
         with self._connect() as conn:
             conn.begin_write()
-            if not self._column_exists(conn, "access_grants", "approval_id"):
-                conn.execute("ALTER TABLE access_grants ADD COLUMN approval_id TEXT")
+            if "approval_id" not in table_column_names(conn, "access_grants"):
+                ensure_column(conn, "access_grants", "approval_id", "TEXT", logger=logger)
                 approval = (
                     "payload_json::jsonb ->> 'approval_id'"
                     if self.dialect is POSTGRES
@@ -508,6 +688,54 @@ class AccessRepository:
                 )
             conn.execute(f"CREATE INDEX IF NOT EXISTS {APPROVAL_ID_INDEX} ON access_grants(approval_id)")
             conn.commit()
+
+    def _grant_use_scope_columns(self) -> None:
+        """Add scope-binding and broker-claim columns to ``access_grant_uses`` when opening an older store."""
+
+        wanted = {name for name, _ in _GRANT_USE_SCOPE_COLUMNS}
+        with self._connect() as conn:
+            if wanted.issubset(table_column_names(conn, "access_grant_uses")):
+                return
+        with self._connect() as conn:
+            conn.begin_write()
+            existing = table_column_names(conn, "access_grant_uses")
+            for name, column_type in _GRANT_USE_SCOPE_COLUMNS:
+                if name not in existing:
+                    ensure_column(conn, "access_grant_uses", name, column_type, logger=logger)
+            conn.commit()
+
+    def _people_references(self) -> None:
+        """Give every stored person an opaque reference, and index references for lookups (plan decision 64).
+
+        Copies written before references existed have none; each gets a random one,
+        in its record and in the ``person_ref`` column, in one transaction with the
+        unique index. Later opens find the column, the index and no person without a
+        reference with reads, and take no write lock. Every later write keeps the
+        reference stored with the person (``record_person``, ``replace_people``).
+        """
+
+        with self._connect() as conn:
+            if "person_ref" in table_column_names(conn, "access_people") and self._index_exists(conn, PERSON_REF_INDEX) \
+                    and conn.execute("SELECT 1 FROM access_people WHERE person_ref IS NULL").fetchone() is None:
+                return
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            ensure_column(conn, "access_people", "person_ref", "TEXT", logger=logger)
+            rows = conn.execute("SELECT team_id, person_id, payload_json FROM access_people WHERE person_ref IS NULL").fetchall()
+            for row in rows:
+                # By position: a PostgreSQL row is a mapping, and unpacking it gives its column names.
+                team_id, person_id = row[0], row[1]
+                person = TeamPersonV1.from_earlier_record(row[2])
+                conn.execute(
+                    f"UPDATE access_people SET payload_json={p}, person_ref={p} WHERE team_id={p} AND person_id={p}",
+                    (person.model_dump_json(), person.person_ref, team_id, person_id),
+                )
+            conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {PERSON_REF_INDEX} ON access_people(team_id, person_ref)")
+            conn.commit()
+        if rows:
+            logger.info("Gave the people copy's records their opaque references. event=access_people_references_added "
+                        "people=%s", len(rows))
 
     def _proposal_recovery_effects(self) -> None:
         """Add missing ``replaced_tool_files`` and ``removed_tool_files`` keys to proposal recovery rows on open.
@@ -580,7 +808,7 @@ class AccessRepository:
         """
 
         with self._connect() as conn:
-            has_column = self._column_exists(conn, "access_account_links", "purpose")
+            has_column = "purpose" in table_column_names(conn, "access_account_links")
             has_new_index = self._index_exists(conn, ONE_ACTIVE_LINK_INDEX)
             has_legacy_index = self._index_exists(conn, _LEGACY_ONE_ACTIVE_LINK_INDEX)
             if has_column and has_new_index and not has_legacy_index:
@@ -588,16 +816,19 @@ class AccessRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            has_column = self._column_exists(conn, "access_account_links", "purpose")
+            has_column = "purpose" in table_column_names(conn, "access_account_links")
             has_new_index = self._index_exists(conn, ONE_ACTIVE_LINK_INDEX)
             has_legacy_index = self._index_exists(conn, _LEGACY_ONE_ACTIVE_LINK_INDEX)
             if has_column and has_new_index and not has_legacy_index:
                 conn.commit()
                 return
             if not has_column:
-                conn.execute(
-                    f"ALTER TABLE access_account_links ADD COLUMN purpose "
-                    f"TEXT NOT NULL DEFAULT '{LinkPurpose.ACCOUNT.value}'"
+                ensure_column(
+                    conn,
+                    "access_account_links",
+                    "purpose",
+                    f"TEXT NOT NULL DEFAULT '{LinkPurpose.ACCOUNT.value}'",
+                    logger=logger,
                 )
                 rows = conn.execute("SELECT link_id, payload_json FROM access_account_links").fetchall()
                 backfilled = 0
@@ -1087,27 +1318,52 @@ class AccessRepository:
 
     # -- people (the gateway's copy, access_control.people_directory) --------------
 
-    def record_person(self, person: TeamPersonV1) -> None:
-        """Store one person's current standing and roles (the gateway, after a change)."""
+    def record_person(self, person: TeamPersonV1) -> TeamPersonV1:
+        """Store one person's current standing and roles (the gateway, after a change); returns what was stored.
+
+        A person already stored keeps their reference (``_keeping_references``).
+        """
 
         with self._connect() as conn:
             conn.begin_write()
-            self._upsert_person(conn, person)
+            [stored] = self._keeping_references(conn, person.team_id, [person], person_id=person.person_id)
+            self._upsert_person(conn, stored)
             conn.commit()
+        return stored
 
-    def replace_people(self, team_id: str, people: Iterable[TeamPersonV1], *, at: datetime) -> None:
+    def replace_people(self, team_id: str, people: Iterable[TeamPersonV1], *, at: datetime,
+                       read_before: Collection[str] | None = None) -> list[TeamPersonV1]:
         """Store everyone the gateway knows in the team, drop anyone it no longer knows, and mark the team synced.
 
-        One transaction, so a reader never sees half a sync.
+        One transaction, so a reader never sees half a sync. Everyone still in the team
+        keeps their stored reference (``_keeping_references``); returns what was stored.
+
+        ``read_before`` names the people the writer found in this store before it read the
+        gateway's records it copies; only they can be dropped. Someone stored since and
+        missing from ``people`` was recorded by another writer after that read (the running
+        gateway adding a person while a command-line run copies everyone), so they stay,
+        with their reference, and that is logged; the next full copy drops them if they are
+        gone. ``None`` drops everyone missing from ``people``, for a writer whose list is current.
         """
 
         p = self.dialect.bind
         people = list(people)
         if any(person.team_id != team_id for person in people):
             raise ValueError("Every person must belong to the team being synced.")
+        listed = {person.person_id for person in people}
         with self._connect() as conn:
             conn.begin_write()
-            conn.execute(f"DELETE FROM access_people WHERE team_id={p}", (team_id,))
+            people = self._keeping_references(conn, team_id, people)
+            stored = [str(row[0]) for row in conn.execute(
+                f"SELECT person_id FROM access_people WHERE team_id={p}", (team_id,)).fetchall()]
+            for person_id in stored:
+                if person_id in listed:
+                    continue  # written again below
+                if read_before is None or person_id in read_before:
+                    conn.execute(f"DELETE FROM access_people WHERE team_id={p} AND person_id={p}", (team_id, person_id))
+                else:
+                    logger.info("Kept a person another write stored after this copy read the store. "
+                                "event=access_person_kept_unread team_id=%s person_id=%s", team_id, person_id)
             for person in people:
                 self._upsert_person(conn, person)
             conn.execute(
@@ -1116,14 +1372,47 @@ class AccessRepository:
                 (team_id, _utc(at)),
             )
             conn.commit()
+        return people
+
+    def _keeping_references(self, conn: Any, team_id: str, people: list[TeamPersonV1], *,
+                            person_id: str | None = None) -> list[TeamPersonV1]:
+        """``people`` with the reference already stored for each of them (plan decision 64), read under the write lock.
+
+        A person's reference never changes while they are in the team: frames and
+        records already name them by it. A writer gives a person their reference as it
+        read it before its transaction, or a new one for someone it did not find, so
+        another writer may have stored the person in between (the gateway recording
+        someone new while a command-line run copies everyone). The reference stored
+        then is the one kept, and the change is logged. ``person_id`` limits the read
+        to one person.
+        """
+
+        p = self.dialect.bind
+        query = f"SELECT person_id, person_ref FROM access_people WHERE team_id={p} AND person_ref IS NOT NULL"
+        parameters: tuple[str, ...] = (team_id,)
+        if person_id is not None:
+            query += f" AND person_id={p}"
+            parameters += (person_id,)
+        stored = {str(row[0]): str(row[1]) for row in conn.execute(query, parameters).fetchall()}
+        kept: list[TeamPersonV1] = []
+        for person in people:
+            reference = stored.get(person.person_id)
+            if reference is not None and reference != person.person_ref:
+                logger.info("Kept the reference stored with a person; the copy being written was read before "
+                            "another write stored them. event=access_person_ref_kept team_id=%s person_id=%s",
+                            team_id, person.person_id)
+                person = person.model_copy(update={"person_ref": reference})
+            kept.append(person)
+        return kept
 
     def _upsert_person(self, conn: Any, person: TeamPersonV1) -> None:
         p = self.dialect.bind
         conn.execute(
-            f"INSERT INTO access_people(team_id, person_id, payload_json, changed_at) VALUES ({p},{p},{p},{p}) "
+            f"INSERT INTO access_people(team_id, person_id, payload_json, changed_at, person_ref) "
+            f"VALUES ({p},{p},{p},{p},{p}) "
             "ON CONFLICT(team_id, person_id) DO UPDATE SET payload_json=excluded.payload_json, "
-            "changed_at=excluded.changed_at",
-            (person.team_id, person.person_id, person.model_dump_json(), _utc(person.changed_at_utc)),
+            "changed_at=excluded.changed_at, person_ref=excluded.person_ref",
+            (person.team_id, person.person_id, person.model_dump_json(), _utc(person.changed_at_utc), person.person_ref),
         )
 
     def team_person(self, team_id: str, person_id: str) -> TeamPersonV1 | None:
@@ -1131,6 +1420,21 @@ class AccessRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"SELECT payload_json FROM access_people WHERE team_id={p} AND person_id={p}", (team_id, person_id)
+            ).fetchone()
+        return TeamPersonV1.model_validate_json(row[0]) if row else None
+
+    def team_person_by_ref(self, team_id: str, person_ref: str) -> TeamPersonV1 | None:
+        """The person an opaque reference names in a team, if any (protocol 1 frames name people by it).
+
+        Returned whatever their standing: a receiver acting on a command token checks
+        that the person is active and holds the roles the operation needs before it
+        acts for them, as ``access_control.people_directory`` does for scheduled runs.
+        """
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT payload_json FROM access_people WHERE team_id={p} AND person_ref={p}", (team_id, person_ref)
             ).fetchone()
         return TeamPersonV1.model_validate_json(row[0]) if row else None
 
@@ -1340,8 +1644,16 @@ class AccessRepository:
         kind = "grant_approved" if status is GrantStatus.ACTIVE else "grant_denied"
         self._event(conn, self._new_event(grant, kind, actor, at))
 
-    def _validate_grants_in(self, conn: Any, grant_ids: tuple[str, ...]) -> list[GrantV1]:
-        """Read and verify every grant inside the write lock before any UPDATE runs.
+    def _validate_consume_in(
+        self,
+        conn: Any,
+        targets: tuple[str, ...],
+        *,
+        operation_id: str | None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> tuple[list[GrantV1], list[str], list[str]]:
+        """Read and verify every target grant inside the write lock before any UPDATE runs.
 
         Checking every grant up front ensures all-or-nothing even when this call
         joins an outer write transaction (``_JoinedWrite``) whose owner catches
@@ -1349,21 +1661,75 @@ class AccessRepository:
         """
 
         p = self.dialect.bind
-        grants: list[GrantV1] = []
-        for grant_id in grant_ids:
+        claim_broker_use = bool(held_match and held_match.broker_claim)
+        to_decrement: list[GrantV1] = []
+        kept: list[str] = []
+        to_claim_broker: list[str] = []
+        for grant_id in targets:
             row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
             if row is None:
                 raise AccessStoreConflict(f"Grant {grant_id} no longer exists.", grant_id=grant_id)
             grant = self._grant_from_row(row)
-            if grant.status is not GrantStatus.ACTIVE or grant.uses_remaining is None or grant.uses_remaining <= 0:
+            if grant.status is not GrantStatus.ACTIVE:
+                raise AccessStoreConflict(f"Grant {grant_id} is no longer active.", grant_id=grant_id)
+            if use_scopes is not None:
+                scope = use_scopes.get(grant_id)
+                grant_match = replace(held_match, scope=scope) if held_match is not None else HeldUseMatch(scope=scope)
+            else:
+                grant_match = held_match
+            if operation_id is not None and self._use_held_in(
+                conn,
+                grant_id,
+                operation_id,
+                held_match=grant_match,
+            ):
+                kept.append(grant_id)
+                if claim_broker_use:
+                    to_claim_broker.append(grant_id)
+                continue
+            if grant.uses_remaining is None or grant.uses_remaining <= 0:
                 raise AccessStoreConflict(f"Grant {grant_id} has no uses left.", grant_id=grant_id)
-            grants.append(grant)
-        return grants
+            to_decrement.append(grant)
+        return to_decrement, kept, to_claim_broker
 
-    def _apply_consume_in(self, conn: Any, grants: list[GrantV1], *, at: datetime) -> None:
-        """Apply guarded decrements, audit events, and version bumps inside an open write transaction."""
+    def _apply_consume_in(
+        self,
+        conn: Any,
+        grants: list[GrantV1],
+        *,
+        at: datetime,
+        operation_id: str | None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        held_match: HeldUseMatch | None = None,
+        to_claim_broker: Sequence[str] = (),
+    ) -> None:
+        """Apply guarded decrements, broker claims, per-operation use records, events, and version bumps."""
 
+        if not grants and not to_claim_broker:
+            return
         p = self.dialect.bind
+        timestamp = _utc(at)
+        for grant_id in to_claim_broker:
+            assert operation_id is not None
+            claimed = conn.execute(
+                f"UPDATE access_grant_uses SET broker_claimed_at={p} "
+                f"WHERE grant_id={p} AND operation_id={p} AND broker_claimed_at IS NULL",
+                (timestamp, grant_id, operation_id),
+            )
+            if getattr(claimed, "rowcount", 1) != 1:
+                raise AccessStoreConflict(
+                    f"Grant {grant_id} one-time use for this call was already claimed.",
+                    grant_id=grant_id,
+                )
+        if not grants:
+            return
+        # A broker claim that falls back to spending a fresh grant (no valid
+        # unclaimed hook-held use matched) must never record a reusable
+        # access_grant_uses row for a caller-supplied operation_id.
+        claim_broker_use = bool(held_match and held_match.broker_claim)
+        record_op_id = None if claim_broker_use else operation_id
+        detail = {"operation_id": record_op_id} if record_op_id is not None else {}
+        fallback_scope = held_match.scope if held_match is not None else None
         for grant in grants:
             updated = conn.execute(
                 f"UPDATE access_grants SET uses_remaining = uses_remaining - 1 "
@@ -1372,28 +1738,157 @@ class AccessRepository:
             )
             if getattr(updated, "rowcount", 1) != 1:
                 raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.", grant_id=grant.grant_id)
-            self._event(conn, self._new_event(grant, "grant_consumed", None, at))
+            if record_op_id is not None:
+                scope = use_scopes.get(grant.grant_id) if use_scopes is not None else fallback_scope
+                conn.execute(
+                    f"INSERT INTO access_grant_uses("
+                    f"grant_id, operation_id, team_id, used_at, "
+                    f"agent_id, task_id, person_id, tool_id, operation, broker_claimed_at"
+                    f") VALUES ({p},{p},{p},{p},{p},{p},{p},{p},{p},{p})",
+                    (
+                        grant.grant_id,
+                        record_op_id,
+                        grant.team_id,
+                        timestamp,
+                        scope.agent_id if scope is not None else None,
+                        scope.task_id if scope is not None else None,
+                        scope.person_id if scope is not None else None,
+                        scope.tool_id if scope is not None else None,
+                        scope.operation if scope is not None else None,
+                        None,
+                    ),
+                )
+            self._event(conn, self._new_event(grant, "grant_consumed", None, at, **detail))
         for team_id in dict.fromkeys(grant.team_id for grant in grants):
             self._bump(conn, team_id)
 
-    def consume_all(self, grant_ids: Iterable[str], *, at: datetime) -> tuple[str, ...]:
-        """Atomically consume one remaining use from every named active grant, or consume nothing.
+    def consume_all(
+        self,
+        grant_ids: Iterable[str],
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Atomically consume (or verify held for ``operation_id``) every named active grant, or change nothing.
 
         All grant rows are verified under the write lock before any UPDATE runs,
-        and every UPDATE is guarded by ``status = 'active' AND uses_remaining > 0``
-        in one write transaction. If any grant is missing, inactive, or out of
-        uses, nothing is changed and ``AccessStoreConflict`` is raised.
+        and every decrement is guarded by ``status = 'active' AND uses_remaining > 0``
+        in one write transaction. A grant for which ``operation_id`` already
+        holds a matching use (``access_grant_uses``) is verified active and
+        returned in ``kept_ids`` without decrementing, re-recording a use, or
+        emitting a duplicate ``grant_consumed`` event. When ``held_match`` has
+        ``broker_claim=True`` (the broker claiming a hook-held use for one
+        broker-backed tool call), the row must match ``use_scopes`` (or
+        ``held_match.scope``) and ``held_match.allowed_operations`` with
+        ``broker_claimed_at IS NULL``, and ``broker_claimed_at`` is atomically
+        stamped once; any fallback decrement records no reusable
+        ``access_grant_uses`` row. If any grant is missing, inactive, or out of
+        uses, nothing is changed and ``AccessStoreConflict`` is raised carrying
+        ``grant_id``. Returns ``(newly_consumed_ids, kept_ids)``.
         """
 
         targets = tuple(dict.fromkeys(grant_ids))
         if not targets:
-            return ()
+            return (), ()
         with self._connect() as conn:
             conn.begin_write()
-            grants = self._validate_grants_in(conn, targets)
-            self._apply_consume_in(conn, grants, at=at)
+            to_decrement, kept, to_claim_broker = self._validate_consume_in(
+                conn,
+                targets,
+                operation_id=operation_id,
+                use_scopes=use_scopes,
+                held_match=held_match,
+            )
+            self._apply_consume_in(
+                conn,
+                to_decrement,
+                at=at,
+                operation_id=operation_id,
+                use_scopes=use_scopes,
+                held_match=held_match,
+                to_claim_broker=to_claim_broker,
+            )
             conn.commit()
-        return targets
+        return tuple(grant.grant_id for grant in to_decrement), tuple(kept)
+
+    def consume(
+        self,
+        grant_id: str,
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> bool:
+        """Use one of a grant's remaining uses for one operation, or raise if none is left.
+
+        Delegates to ``consume_all`` so single- and multi-grant consumption
+        share one atomic transaction path. Returns True when a use was newly
+        taken now, or False when ``operation_id`` already held an active use.
+        """
+
+        newly_consumed, _kept = self.consume_all(
+            (grant_id,),
+            at=at,
+            operation_id=operation_id,
+            held_match=held_match,
+        )
+        return bool(newly_consumed)
+
+    def held_grant_ids(
+        self,
+        operation_id: str,
+        *,
+        held_match: HeldUseMatch | None = None,
+    ) -> frozenset[str]:
+        """Ids of grants for which ``operation_id`` already holds a matching recorded use (``consume_all``)."""
+
+        p = self.dialect.bind
+        matcher = held_match if held_match is not None else HeldUseMatch()
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT grant_id, team_id, agent_id, task_id, person_id, tool_id, operation, broker_claimed_at "
+                f"FROM access_grant_uses WHERE operation_id={p}",
+                (operation_id,),
+            ).fetchall()
+        return frozenset(str(row["grant_id"]) for row in rows if matcher.matches_row(row))
+
+    def use_held(
+        self,
+        grant_id: str,
+        operation_id: str,
+        *,
+        held_match: HeldUseMatch | None = None,
+    ) -> bool:
+        """Whether the operation (one tool call) already took a matching use of the grant (``consume``)."""
+
+        with self._connect() as conn:
+            return self._use_held_in(
+                conn,
+                grant_id,
+                operation_id,
+                held_match=held_match,
+            )
+
+    def _use_held_in(
+        self,
+        conn: Any,
+        grant_id: str,
+        operation_id: str,
+        *,
+        held_match: HeldUseMatch | None = None,
+    ) -> bool:
+        p = self.dialect.bind
+        row = conn.execute(
+            f"SELECT team_id, agent_id, task_id, person_id, tool_id, operation, broker_claimed_at "
+            f"FROM access_grant_uses WHERE grant_id={p} AND operation_id={p}",
+            (grant_id, operation_id),
+        ).fetchone()
+        if row is None:
+            return False
+        matcher = held_match if held_match is not None else HeldUseMatch()
+        return matcher.matches_row(row)
 
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
         """Revoke several grants (one entry) and what was handed down from them, in one transaction."""
@@ -1539,16 +2034,16 @@ class AccessRepository:
     @staticmethod
     def _link_from_row(row: Any) -> AccountLinkV1:
         link = AccountLinkV1.model_validate_json(row["payload_json"])
-        updates: dict[str, Any] = {
-            "status": AccountLinkStatus(row["status"]),
-            "revoked_at_utc": datetime.fromisoformat(row["revoked_at"]) if row["revoked_at"] else None,
-            "revoked_by": SubjectRefV1.model_validate_json(row["revoked_by_json"])
-            if row["revoked_by_json"]
-            else None,
-        }
-        if "purpose" in row.keys():
-            updates["purpose"] = LinkPurpose(row["purpose"])
-        return link.model_copy(update=updates)
+        return link.model_copy(
+            update={
+                "purpose": LinkPurpose(row["purpose"]),
+                "status": AccountLinkStatus(row["status"]),
+                "revoked_at_utc": datetime.fromisoformat(row["revoked_at"]) if row["revoked_at"] else None,
+                "revoked_by": SubjectRefV1.model_validate_json(row["revoked_by_json"])
+                if row["revoked_by_json"]
+                else None,
+            }
+        )
 
     def get_link(self, link_id: str) -> AccountLinkV1 | None:
         p = self.dialect.bind
@@ -1624,14 +2119,19 @@ class AccessRepository:
             recorded_at_utc=at,
         )
 
-    def _mark_link_revoked(self, conn: Any, link: AccountLinkV1, *, actor: SubjectRefV1, at: datetime, **detail: Any) -> None:
+    def _mark_link_revoked(
+        self, conn: Any, link: AccountLinkV1, *, actor: SubjectRefV1, at: datetime, **detail: Any
+    ) -> bool:
         p = self.dialect.bind
-        conn.execute(
+        cursor = conn.execute(
             f"UPDATE access_account_links SET status={p}, revoked_at={p}, revoked_by_json={p} "
             f"WHERE link_id={p} AND status={p}",
             (AccountLinkStatus.REVOKED.value, _utc(at), actor.model_dump_json(), link.link_id, AccountLinkStatus.ACTIVE.value),
         )
-        self._event(conn, self._link_event(link, "account_link_revoked", actor, at, **detail))
+        changed = int(getattr(cursor, "rowcount", 0) or 0) > 0
+        if changed:
+            self._event(conn, self._link_event(link, "account_link_revoked", actor, at, **detail))
+        return changed
 
     def create_link(self, link: AccountLinkV1) -> AccountLinkV1:
         """Store a link, revoking the owner's earlier link for the same tool and purpose.
@@ -1680,14 +2180,21 @@ class AccessRepository:
         return link
 
     def revoke_link(self, link_id: str, *, actor: SubjectRefV1, at: datetime) -> AccountLinkV1:
-        link = self.get_link(link_id)
-        if link is None:
-            raise KeyError(link_id)
-        if link.status is not AccountLinkStatus.ACTIVE:
-            return link
+        p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            self._mark_link_revoked(conn, link, actor=actor, at=at)
+            row = conn.execute(f"SELECT * FROM access_account_links WHERE link_id={p}", (link_id,)).fetchone()
+            if row is None:
+                raise KeyError(link_id)
+            link = self._link_from_row(row)
+            if link.status is not AccountLinkStatus.ACTIVE:
+                conn.commit()
+                return link
+            changed = self._mark_link_revoked(conn, link, actor=actor, at=at)
+            if not changed:
+                fresh = conn.execute(f"SELECT * FROM access_account_links WHERE link_id={p}", (link_id,)).fetchone()
+                conn.commit()
+                return self._link_from_row(fresh) if fresh is not None else link
             self._bump(conn, link.team_id)
             conn.commit()
         return link.model_copy(update={"status": AccountLinkStatus.REVOKED, "revoked_at_utc": at, "revoked_by": actor})
@@ -1750,18 +2257,25 @@ class AccessRepository:
 
     # -- access requests -----------------------------------------------------
 
+    @staticmethod
+    def tool_use_key(request: AccessRequestV1) -> str | None:
+        if not request.tool_use_id:
+            return None
+        return f"{request.team_id}:{request.requester_agent_id}:{request.task_id or ''}:{request.tool_use_id}"
+
     def create_request(self, request: AccessRequestV1) -> AccessRequestV1:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
             conn.execute(
-                "INSERT INTO access_requests(request_id, team_id, status, task_id, announced, "
-                f"payload_json, created_at) VALUES ({p},{p},{p},{p},{p},{p},{p})",
+                "INSERT INTO access_requests(request_id, team_id, status, task_id, tool_use_key, announced, "
+                f"payload_json, created_at) VALUES ({p},{p},{p},{p},{p},{p},{p},{p})",
                 (
                     request.request_id,
                     request.team_id,
                     request.status.value,
                     request.task_id,
+                    self.tool_use_key(request),
                     ANNOUNCE_NEW if request.status is AccessRequestStatus.WAITING else ANNOUNCE_DONE,
                     request.model_dump_json(),
                     _utc(request.created_at_utc),
@@ -1769,6 +2283,15 @@ class AccessRepository:
             )
             conn.commit()
         return request
+
+    def request_for_tool_use(
+        self, *, team_id: str, agent_id: str, task_id: str | None, tool_use_id: str
+    ) -> AccessRequestV1 | None:
+        p = self.dialect.bind
+        key = f"{team_id}:{agent_id}:{task_id or ''}:{tool_use_id}"
+        with self._connect() as conn:
+            row = conn.execute(f"SELECT payload_json FROM access_requests WHERE tool_use_key={p}", (key,)).fetchone()
+        return AccessRequestV1.model_validate_json(row[0]) if row else None
 
     def _validate_claim_in(self, conn: Any, request_id: str, *, at: datetime) -> AccessRequestV1:
         """Read and verify an approved, unclaimed change inside the write lock before any UPDATE runs."""
@@ -1809,26 +2332,51 @@ class AccessRepository:
         return claimed
 
     def consume_and_claim_change(
-        self, grant_ids: Iterable[str], request_id: str, *, at: datetime
-    ) -> AccessRequestV1:
-        """Atomically consume every named one-time grant and claim an approved change.
+        self,
+        grant_ids: Iterable[str],
+        request_id: str,
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> tuple[AccessRequestV1, tuple[str, ...], tuple[str, ...]]:
+        """Atomically consume (or verify held) every named one-time grant and claim an approved change.
 
         Both the approved change and every grant are verified under the write lock
         before any UPDATE runs, and both updates commit in one transaction. A
         conflict or failure between them rolls back both tables so neither a grant
-        use nor the approval claim is lost.
+        use nor the approval claim is lost. Returns ``(claimed, newly_consumed_ids, kept_ids)``.
         """
 
         targets = tuple(dict.fromkeys(grant_ids))
         with self._connect() as conn:
             conn.begin_write()
             claimed = self._validate_claim_in(conn, request_id, at=at)
-            grants = self._validate_grants_in(conn, targets) if targets else []
-            if grants:
-                self._apply_consume_in(conn, grants, at=at)
+            to_decrement: list[GrantV1] = []
+            kept: list[str] = []
+            to_claim_broker: list[str] = []
+            if targets:
+                to_decrement, kept, to_claim_broker = self._validate_consume_in(
+                    conn,
+                    targets,
+                    operation_id=operation_id,
+                    use_scopes=use_scopes,
+                    held_match=held_match,
+                )
+            if to_decrement or to_claim_broker:
+                self._apply_consume_in(
+                    conn,
+                    to_decrement,
+                    at=at,
+                    operation_id=operation_id,
+                    use_scopes=use_scopes,
+                    held_match=held_match,
+                    to_claim_broker=to_claim_broker,
+                )
             self._apply_claim_in(conn, claimed)
             conn.commit()
-        return claimed
+        return claimed, tuple(grant.grant_id for grant in to_decrement), tuple(kept)
 
     def record_change_error(self, request_id: str, error: str) -> None:
         """Keep why an approved change failed to apply (the approval stays used).
@@ -1854,34 +2402,60 @@ class AccessRepository:
             conn.commit()
 
     def rebind_requests(
-        self, team_id: str, request_ids: list[str], *, agent_type: str, to_agent_id: str
+        self,
+        team_id: str,
+        request_ids: list[str],
+        *,
+        agent_type: str,
+        to_agent_id: str,
+        task_id: str,
     ) -> list[str]:
-        """Point waiting requests at the agent that now holds their task; the ids changed.
+        """Point unapplied requests of one task at the agent that now holds it; the ids changed.
 
         An agent's id is new after every restart, and a restarted agent of the
         same type takes over its predecessor's tasks (``runtime_recovery``).
-        Decision notices are addressed to ``requester_agent_id``, so waiting
-        requests follow the task. Only ``WAITING`` requests made by the same
-        agent type move (withdrawn and already-decided rows keep their original
-        requester attribution), and each row is compare-and-set on its stored
-        status and payload so a concurrent decision or withdrawal is never
-        overwritten. Returns the ids that moved.
+        ``team_services`` prefers the claimed custody holder in
+        ``team_services_task_custody`` and falls back to ``requester_agent_id``
+        when no custody row exists, so rebinding keeps fallback routing and
+        ``apply_change`` lookups (which match ``requester_agent_id`` for
+        decided-but-unapplied change requests) aligned with the new holder.
+
+        ``WITHDRAWN`` rows and already-applied change rows (``applied != 0``)
+        never move, requests belonging to another ``task_id`` are skipped and
+        logged, and each update compare-and-sets on status, ``applied=0``,
+        ``task_id``, and stored payload so a concurrent decision, claim, or
+        withdrawal is never overwritten. Returns the ids that moved.
         """
 
         p = self.dialect.bind
         moved: list[str] = []
+        skipped_wrong_task: list[str] = []
         with self._connect() as conn:
             conn.begin_write()
             for request_id in request_ids:
                 row = conn.execute(
-                    f"SELECT status, payload_json FROM access_requests WHERE request_id={p} AND team_id={p}",
+                    f"SELECT status, applied, task_id, payload_json FROM access_requests "
+                    f"WHERE request_id={p} AND team_id={p}",
                     (request_id, team_id),
                 ).fetchone()
-                if row is None or row[0] != AccessRequestStatus.WAITING.value:
+                if row is None:
                     continue
-                request = AccessRequestV1.model_validate_json(row[1])
+                status_val = row[0]
+                applied_val = row[1]
+                row_task_id = row[2]
+                payload_json = row[3]
+                if row_task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
+                if status_val == AccessRequestStatus.WITHDRAWN.value or int(applied_val or 0) != 0:
+                    continue
+                request = AccessRequestV1.model_validate_json(payload_json)
+                if request.task_id != task_id:
+                    skipped_wrong_task.append(request_id)
+                    continue
                 if (
-                    request.status is not AccessRequestStatus.WAITING
+                    request.status is AccessRequestStatus.WITHDRAWN
+                    or request.applied_at_utc is not None
                     or request.requester_agent_type != agent_type
                     or not request.requester_agent_id
                     or request.requester_agent_id == to_agent_id
@@ -1889,13 +2463,30 @@ class AccessRepository:
                     continue
                 updated = request.model_copy(update={"requester_agent_id": to_agent_id})
                 cursor = conn.execute(
-                    f"UPDATE access_requests SET payload_json={p} "
-                    f"WHERE request_id={p} AND status={p} AND payload_json={p}",
-                    (updated.model_dump_json(), request_id, AccessRequestStatus.WAITING.value, row[1]),
+                    f"UPDATE access_requests SET payload_json={p}, tool_use_key={p} "
+                    f"WHERE request_id={p} AND team_id={p} AND task_id={p} "
+                    f"AND status<>{p} AND applied=0 AND payload_json={p}",
+                    (
+                        updated.model_dump_json(),
+                        self.tool_use_key(updated),
+                        request_id,
+                        team_id,
+                        task_id,
+                        AccessRequestStatus.WITHDRAWN.value,
+                        payload_json,
+                    ),
                 )
                 if cursor.rowcount == 1:
                     moved.append(request_id)
             conn.commit()
+        if skipped_wrong_task:
+            logger.warning(
+                "Skipped rebinding access requests belonging to another task. "
+                "event=access_request_rebind_task_mismatch task_id=%s to_agent_id=%s skipped_request_ids=%s",
+                task_id,
+                to_agent_id,
+                ",".join(skipped_wrong_task),
+            )
         return moved
 
     def _requests_for_task(
@@ -1922,7 +2513,12 @@ class AccessRepository:
             and (agent_type is None or request.requester_agent_type == agent_type)
         ]
 
-    def waiting_for_task(
+    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WAITING, agent_id=agent_id
+        )
+
+    def waiting_for_task_id(
         self,
         team_id: str,
         task_id: str,
@@ -1951,19 +2547,12 @@ class AccessRepository:
         )
 
     def change_requests_for_task(
-        self,
-        *,
-        team_id: str,
-        agent_id: str,
-        task_id: str,
-        change_id: str,
-        agent_type: str | None = None,
+        self, *, team_id: str, agent_id: str, task_id: str, change_id: str
     ) -> list[AccessRequestV1]:
-        """This agent's (or same agent type's after restart) requests in one task for one staged change, oldest first.
+        """This agent's requests in one task to apply one staged change, oldest first.
 
         ``apply_change`` uses them when a request for the change was made by
-        another call (a workflow's batch of approvals, or an earlier turn before
-        the task paused and resumed on a new process).
+        another call, such as a workflow's batch of approvals.
         """
 
         p = self.dialect.bind
@@ -1977,10 +2566,7 @@ class AccessRepository:
         return [
             request
             for request in requests
-            if (
-                request.requester_agent_id == agent_id
-                or (agent_type is not None and request.requester_agent_type == agent_type)
-            )
+            if request.requester_agent_id == agent_id
             and request.change is not None
             and request.change.change_id == change_id
         ]
@@ -2003,15 +2589,53 @@ class AccessRepository:
             conn.commit()
         return [AccessRequestV1.model_validate_json(row[1]) for row in rows]
 
+    def claim_unannounced_request(self, team_id: str, request_id: str) -> AccessRequestV1 | None:
+        """Atomically claim one waiting unannounced request for wire ``access.review`` dedup (C04).
+
+        Returns the ``AccessRequestV1`` if this call transitioned ``announced`` from ``ANNOUNCE_NEW``
+        to ``ANNOUNCE_TOLD``, or ``None`` if already claimed by ``claim_unannounced`` or a prior
+        ``access.review`` delivery.
+        """
+
+        cleaned_id = str(request_id or "").strip()
+        if not cleaned_id:
+            return None
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND request_id={p} "
+                f"AND status={p} AND announced={p}",
+                (team_id, cleaned_id, AccessRequestStatus.WAITING.value, ANNOUNCE_NEW),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            cursor = conn.execute(
+                f"UPDATE access_requests SET announced={p} "
+                f"WHERE team_id={p} AND request_id={p} AND status={p} AND announced={p}",
+                (ANNOUNCE_TOLD, team_id, cleaned_id, AccessRequestStatus.WAITING.value, ANNOUNCE_NEW),
+            )
+            conn.commit()
+            if not getattr(cursor, "rowcount", 0):
+                return None
+        return AccessRequestV1.model_validate_json(row[0])
+
     def unsent_resolutions(self, team_id: str) -> list[AccessRequestV1]:
         """Decided requests whose waiting agent was not yet told (withdrawn ones need no message)."""
 
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND status IN ({p},{p}) "
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND status IN ({p},{p},{p}) "
                 f"AND announced<>{p} ORDER BY created_at",
-                (team_id, AccessRequestStatus.GRANTED.value, AccessRequestStatus.DENIED.value, ANNOUNCE_DONE),
+                (
+                    team_id,
+                    AccessRequestStatus.GRANTED.value,
+                    AccessRequestStatus.DENIED.value,
+                    AccessRequestStatus.REFUSED.value,
+                    ANNOUNCE_DONE,
+                ),
             ).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
@@ -2053,6 +2677,394 @@ class AccessRepository:
             )
             conn.commit()
         return bool(cursor.rowcount > 0)
+
+    # -- protocol 1 dead-letter reporting receipts and scan cursors (C02, C10) ---
+    # Local JetStream reporting state only; never exported or imported by team transfer.
+
+    @staticmethod
+    def _dlq_ts(value: datetime) -> str:
+        utc = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def dlq_reported_copy_keys(
+        self, team_id: str, keys: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """Return the subset of ``(issuer_runtime, copy_id)`` already recorded as reported for ``team_id`` (batched, C20)."""
+
+        unique_keys = list(dict.fromkeys((str(runtime), str(copy_id)) for runtime, copy_id in keys))
+        if not unique_keys:
+            return set()
+        requested = set(unique_keys)
+        p = self.dialect.bind
+        found: set[tuple[str, str]] = set()
+        chunk_size = 200
+        unique_copy_ids = list(dict.fromkeys(copy_id for _, copy_id in unique_keys))
+        with self._connect() as conn:
+            for offset in range(0, len(unique_copy_ids), chunk_size):
+                chunk = unique_copy_ids[offset : offset + chunk_size]
+                placeholders = ",".join(p for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT issuer_runtime, copy_id FROM protocol1_dlq_reported_notices "
+                    f"WHERE team_id = {p} AND copy_id IN ({placeholders})",
+                    (team_id, *chunk),
+                ).fetchall()
+                for row in rows:
+                    pair = (str(row["issuer_runtime"]), str(row["copy_id"]))
+                    if pair in requested:
+                        found.add(pair)
+        return found
+
+    def dlq_reported_original_keys(
+        self, team_id: str, keys: Iterable[tuple[str, int, str]]
+    ) -> dict[tuple[str, int, str], str]:
+        """Return ``{(original_stream, original_stream_sequence, raw_sha256): notice_id}`` already reported (F2, C29)."""
+
+        unique_keys = list(
+            dict.fromkeys((str(stream), int(seq), str(sha)) for stream, seq, sha in keys if stream and sha)
+        )
+        if not unique_keys:
+            return {}
+        p = self.dialect.bind
+        found: dict[tuple[str, int, str], str] = {}
+        # Row-value VALUES subquery uses the full 4-column primary key in both SQLite and PostgreSQL;
+        # 100 rows * 4 parameters = 400 bind parameters per query, well within SQLite's 999 limit.
+        chunk_size = 100
+        row_tuple = f"({p},{p},{p},{p})"
+        with self._connect() as conn:
+            for offset in range(0, len(unique_keys), chunk_size):
+                chunk = unique_keys[offset : offset + chunk_size]
+                values_sql = ",".join(row_tuple for _ in chunk)
+                params: list[Any] = []
+                for stream, seq, sha in chunk:
+                    params.extend((team_id, stream, seq, sha))
+                rows = conn.execute(
+                    f"SELECT original_stream, original_stream_sequence, raw_sha256, notice_id "
+                    f"FROM protocol1_dlq_reported_originals "
+                    f"WHERE (team_id, original_stream, original_stream_sequence, raw_sha256) IN (VALUES {values_sql})",
+                    tuple(params),
+                ).fetchall()
+                for row in rows:
+                    triple = (
+                        str(row["original_stream"]),
+                        int(row["original_stream_sequence"]),
+                        str(row["raw_sha256"]),
+                    )
+                    found[triple] = str(row["notice_id"])
+        return found
+
+    def record_dlq_copy_aliases(
+        self,
+        team_id: str,
+        aliases: Iterable[tuple[str, str, str]],
+        *,
+        reported_at_utc: datetime,
+    ) -> int:
+        """Record copy-id receipts for cross-runtime duplicates whose original was already reported (F2)."""
+
+        unique_aliases = list(
+            dict.fromkeys((str(runtime), str(copy_id), str(notice_id)) for runtime, copy_id, notice_id in aliases)
+        )
+        if not unique_aliases:
+            return 0
+        p = self.dialect.bind
+        ts = self._dlq_ts(reported_at_utc)
+        inserted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            for runtime, copy_id, notice_id in unique_aliases:
+                rc = conn.execute(
+                    f"INSERT INTO protocol1_dlq_reported_notices("
+                    f"team_id, issuer_runtime, copy_id, notice_id, reported_at"
+                    f") VALUES ({p},{p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, issuer_runtime, copy_id) DO NOTHING",
+                    (team_id, runtime, copy_id, notice_id, ts),
+                )
+                if rc.rowcount and rc.rowcount > 0:
+                    inserted += int(rc.rowcount)
+            conn.commit()
+        return inserted
+
+    def record_dlq_notice_report(
+        self,
+        team_id: str,
+        notice: AccessNoticeV1,
+        receipts: Iterable[tuple[str, str]],
+        *,
+        original_keys: Mapping[tuple[str, str], tuple[str, int, str]] | None = None,
+        alias_receipts: Iterable[tuple[str, str]] = (),
+        reported_at_utc: datetime,
+    ) -> tuple[bool, int]:
+        """Atomically store ``notice`` and its per-copy and per-original receipts in one write transaction (C02, C10, F2).
+
+        Returns ``(notice_created, receipts_inserted)``. If every receipt in ``receipts`` was
+        already recorded by an earlier pass (either by copy key or by ``(original_stream,
+        original_stream_sequence, raw_sha256)``), no new ``access_notices`` row is written
+        (duplicate copy keys are still recorded as aliases pointing at the original ``notice_id``)
+        and ``(False, 0)`` is returned.
+        """
+
+        unique_receipts = list(dict.fromkeys((str(runtime), str(copy_id)) for runtime, copy_id in receipts))
+        unique_aliases = list(dict.fromkeys((str(runtime), str(copy_id)) for runtime, copy_id in alias_receipts))
+        if not unique_receipts:
+            return False, 0
+        orig_map = original_keys or {}
+        p = self.dialect.bind
+        ts = self._dlq_ts(reported_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            missing: list[tuple[str, str]] = []
+            missing_originals: list[tuple[str, int, str]] = []
+            seen_originals: set[tuple[str, int, str]] = set()
+            alias_rows: list[tuple[str, str, str]] = []
+            for runtime, copy_id in unique_receipts:
+                row = conn.execute(
+                    f"SELECT 1 FROM protocol1_dlq_reported_notices "
+                    f"WHERE team_id = {p} AND issuer_runtime = {p} AND copy_id = {p} LIMIT 1",
+                    (team_id, runtime, copy_id),
+                ).fetchone()
+                if row is not None:
+                    continue
+                orig = orig_map.get((runtime, copy_id))
+                if orig is not None:
+                    orig_triple = (str(orig[0]), int(orig[1]), str(orig[2]))
+                    if orig_triple in seen_originals:
+                        alias_rows.append((runtime, copy_id, notice.notice_id))
+                        continue
+                    orig_row = conn.execute(
+                        f"SELECT notice_id FROM protocol1_dlq_reported_originals "
+                        f"WHERE team_id = {p} AND original_stream = {p} "
+                        f"AND original_stream_sequence = {p} AND raw_sha256 = {p} LIMIT 1",
+                        (team_id, *orig_triple),
+                    ).fetchone()
+                    if orig_row is not None:
+                        alias_rows.append((runtime, copy_id, str(orig_row["notice_id"])))
+                        continue
+                    seen_originals.add(orig_triple)
+                    missing_originals.append(orig_triple)
+                missing.append((runtime, copy_id))
+            if not missing:
+                for runtime, copy_id, existing_notice_id in alias_rows:
+                    conn.execute(
+                        f"INSERT INTO protocol1_dlq_reported_notices("
+                        f"team_id, issuer_runtime, copy_id, notice_id, reported_at"
+                        f") VALUES ({p},{p},{p},{p},{p}) "
+                        "ON CONFLICT(team_id, issuer_runtime, copy_id) DO NOTHING",
+                        (team_id, runtime, copy_id, existing_notice_id, ts),
+                    )
+                conn.commit()
+                return False, 0
+            notice_cursor = conn.execute(
+                f"INSERT INTO access_notices(notice_id, team_id, payload_json, created_at) VALUES ({p},{p},{p},{p}) "
+                "ON CONFLICT(notice_id) DO NOTHING",
+                (notice.notice_id, notice.team_id, notice.model_dump_json(), _utc(notice.created_at_utc)),
+            )
+            receipts_inserted = 0
+            for runtime, copy_id in missing:
+                rc = conn.execute(
+                    f"INSERT INTO protocol1_dlq_reported_notices("
+                    f"team_id, issuer_runtime, copy_id, notice_id, reported_at"
+                    f") VALUES ({p},{p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, issuer_runtime, copy_id) DO NOTHING",
+                    (team_id, runtime, copy_id, notice.notice_id, ts),
+                )
+                if rc.rowcount and rc.rowcount > 0:
+                    receipts_inserted += int(rc.rowcount)
+            for runtime, copy_id in unique_aliases:
+                alias_rows.append((runtime, copy_id, notice.notice_id))
+            for runtime, copy_id, target_notice_id in alias_rows:
+                conn.execute(
+                    f"INSERT INTO protocol1_dlq_reported_notices("
+                    f"team_id, issuer_runtime, copy_id, notice_id, reported_at"
+                    f") VALUES ({p},{p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, issuer_runtime, copy_id) DO NOTHING",
+                    (team_id, runtime, copy_id, target_notice_id, ts),
+                )
+            for orig_stream, orig_seq, raw_sha in missing_originals:
+                conn.execute(
+                    f"INSERT INTO protocol1_dlq_reported_originals("
+                    f"team_id, original_stream, original_stream_sequence, raw_sha256, notice_id, reported_at"
+                    f") VALUES ({p},{p},{p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, original_stream, original_stream_sequence, raw_sha256) DO NOTHING",
+                    (team_id, orig_stream, orig_seq, raw_sha, notice.notice_id, ts),
+                )
+            conn.commit()
+        return bool(notice_cursor.rowcount and notice_cursor.rowcount > 0), receipts_inserted
+
+    def prune_dlq_reported_notices(self, team_id: str, *, before_utc: datetime) -> int:
+        """Delete reporting receipts older than ``before_utc`` (kept at least ``UA1_DLQ`` max_age_seconds)."""
+
+        p = self.dialect.bind
+        cutoff = self._dlq_ts(before_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM protocol1_dlq_reported_notices WHERE team_id = {p} AND reported_at < {p}",
+                (team_id, cutoff),
+            )
+            conn.execute(
+                f"DELETE FROM protocol1_dlq_reported_originals WHERE team_id = {p} AND reported_at < {p}",
+                (team_id, cutoff),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def get_dlq_scan_cursor(self, team_id: str, stream_name: str) -> tuple[int, str]:
+        """Read ``(last_scanned_seq, stream_created)`` for ``(team_id, stream_name)``, defaulting to ``(0, '')``."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT last_scanned_seq, stream_created FROM protocol1_dlq_scan_cursors "
+                f"WHERE team_id = {p} AND stream_name = {p}",
+                (team_id, stream_name),
+            ).fetchone()
+        if row is None:
+            return 0, ""
+        return int(row[0]), str(row[1] or "")
+
+    def set_dlq_scan_cursor(
+        self,
+        team_id: str,
+        stream_name: str,
+        last_scanned_seq: int,
+        *,
+        stream_created: str = "",
+        updated_at_utc: datetime,
+    ) -> None:
+        """Persist the highest scanned sequence for ``(team_id, stream_name)`` (C10)."""
+
+        p = self.dialect.bind
+        ts = self._dlq_ts(updated_at_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"INSERT INTO protocol1_dlq_scan_cursors("
+                f"team_id, stream_name, last_scanned_seq, stream_created, updated_at"
+                f") VALUES ({p},{p},{p},{p},{p}) "
+                "ON CONFLICT(team_id, stream_name) DO UPDATE SET "
+                "last_scanned_seq = excluded.last_scanned_seq, "
+                "stream_created = excluded.stream_created, "
+                "updated_at = excluded.updated_at",
+                (team_id, stream_name, int(last_scanned_seq), str(stream_created), ts),
+            )
+            conn.commit()
+
+    def record_departed_delivery_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Iterable[str],
+        *,
+        recorded_at_utc: datetime,
+    ) -> int:
+        """Persist opaque delivery references for a departed person so DLQ scans match ``dr_`` copies (F9)."""
+
+        unique_refs = list(dict.fromkeys(str(ref) for ref in delivery_refs if isinstance(ref, str) and ref))
+        if not unique_refs:
+            return 0
+        p = self.dialect.bind
+        ts = self._dlq_ts(recorded_at_utc)
+        upserted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            for ref in unique_refs:
+                conn.execute(
+                    f"INSERT INTO protocol1_departed_delivery_refs(team_id, person_id, delivery_ref, recorded_at) "
+                    f"VALUES ({p},{p},{p},{p}) "
+                    "ON CONFLICT(team_id, person_id, delivery_ref) DO UPDATE SET recorded_at = excluded.recorded_at",
+                    (team_id, person_id, ref, ts),
+                )
+                upserted += 1
+            conn.commit()
+        return upserted
+
+    def list_departed_delivery_refs(
+        self,
+        team_id: str,
+        *,
+        person_id: str | None = None,
+        person_ids: Iterable[str] | None = None,
+    ) -> frozenset[str]:
+        """Return stored delivery references for departed people in ``team_id`` (optionally filtered by person)."""
+
+        p = self.dialect.bind
+        if person_id is not None:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT delivery_ref FROM protocol1_departed_delivery_refs "
+                    f"WHERE team_id = {p} AND person_id = {p}",
+                    (team_id, person_id),
+                ).fetchall()
+            return frozenset(str(row[0]) for row in rows if row[0])
+        if person_ids is not None:
+            unique_ids = list(dict.fromkeys(str(pid) for pid in person_ids if pid))
+            if not unique_ids:
+                return frozenset()
+            found: set[str] = set()
+            chunk_size = 200
+            with self._connect() as conn:
+                for offset in range(0, len(unique_ids), chunk_size):
+                    chunk = unique_ids[offset : offset + chunk_size]
+                    placeholders = ",".join(p for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT delivery_ref FROM protocol1_departed_delivery_refs "
+                        f"WHERE team_id = {p} AND person_id IN ({placeholders})",
+                        (team_id, *chunk),
+                    ).fetchall()
+                    found.update(str(row[0]) for row in rows if row[0])
+            return frozenset(found)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT delivery_ref FROM protocol1_departed_delivery_refs WHERE team_id = {p}",
+                (team_id,),
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows if row[0])
+
+    def delete_departed_delivery_refs(self, team_id: str, person_id: str) -> int:
+        """Remove stored delivery references for a person (e.g. once restored/active again)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM protocol1_departed_delivery_refs WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def prune_departed_delivery_refs(
+        self,
+        team_id: str,
+        *,
+        before_utc: datetime,
+        active_person_ids: Iterable[str] = (),
+    ) -> int:
+        """Delete expired delivery references (past DLQ retention) and any belonging to active people (F9)."""
+
+        p = self.dialect.bind
+        cutoff = self._dlq_ts(before_utc)
+        active = list(dict.fromkeys(str(pid) for pid in active_person_ids if pid))
+        deleted = 0
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"DELETE FROM protocol1_departed_delivery_refs WHERE team_id = {p} AND recorded_at < {p}",
+                (team_id, cutoff),
+            )
+            deleted += int(cursor.rowcount or 0)
+            chunk_size = 200
+            for offset in range(0, len(active), chunk_size):
+                chunk = active[offset : offset + chunk_size]
+                placeholders = ",".join(p for _ in chunk)
+                cursor = conn.execute(
+                    f"DELETE FROM protocol1_departed_delivery_refs "
+                    f"WHERE team_id = {p} AND person_id IN ({placeholders})",
+                    (team_id, *chunk),
+                )
+                deleted += int(cursor.rowcount or 0)
+            conn.commit()
+        return deleted
 
     def _visible_notices(
         self, conn: Any, team_id: str, *, person_id: str, roles: tuple[str, ...]
@@ -2359,6 +3371,25 @@ class AccessRepository:
             rows = conn.execute(query + " ORDER BY created_at, request_id", tuple(params)).fetchall()
         return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
 
+    def list_waiting_requests_for_tasks(self, team_id: str, task_ids: Sequence[str]) -> list[AccessRequestV1]:
+        """Waiting requests asked from any of ``task_ids`` (index ``access_requests_task``), oldest first.
+
+        Team services show them as what a person's request waits for (``team_services.task_activity``).
+        """
+
+        wanted = sorted({str(task_id) for task_id in task_ids if task_id})
+        if not wanted:
+            return []
+        p = self.dialect.bind
+        placeholders = ", ".join(p for _ in wanted)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id IN ({placeholders}) "
+                f"AND status={p} ORDER BY created_at, request_id",
+                (team_id, *wanted, AccessRequestStatus.WAITING.value),
+            ).fetchall()
+        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
+
     def finish_request(
         self,
         updated: AccessRequestV1,
@@ -2366,15 +3397,14 @@ class AccessRepository:
         claim_id: str | None = None,
         expected_requester_agent_id: str | None = None,
     ) -> AccessRequestV1:
-        """Record a waiting request's outcome once (raises if it was already decided).
+        """Record a waiting request's outcome once (raises if it was already decided or moved).
 
         Inside ``decision_transaction`` this joins the decision's transaction,
         so its grants and its outcome are stored together. A decision with
         work outside the database passes its claim (``claim_decision``); a
-        withdrawal passes none (see ``_finish_in``). When
-        ``expected_requester_agent_id`` is set (a custody-move withdrawal from
-        the old holder), the write is refused with ``AccessStoreConflict`` if
-        the request was already rebound to another agent.
+        withdrawal passes none (see ``_finish_in``) and may pass
+        ``expected_requester_agent_id`` so a former holder never withdraws a
+        request already rebound to the task's new holder.
         """
 
         with self._connect() as conn:
@@ -2386,7 +3416,7 @@ class AccessRepository:
                 expected_requester_agent_id=expected_requester_agent_id,
             )
             conn.commit()
-        return updated
+        return _as_decided(updated)
 
     def _finish_in(
         self,
@@ -2401,20 +3431,23 @@ class AccessRepository:
         - ``claim_id`` is the deciding claim of a decision with work outside
           the database: the outcome is stored only while that claim still
           holds the request.
+        - ``expected_requester_agent_id``, when set, requires the waiting row's
+          ``requester_agent_id`` to still match (otherwise raises
+          ``AccessStoreConflict`` with ``REQUEST_MOVED_REFUSAL``).
         - A withdrawal (the task ended, or its person left) passes no claim
           and closes the request even while such a decision runs; that
           decision then fails to store its outcome and takes back its work.
-        - ``expected_requester_agent_id`` guards a custody-move withdrawal from
-          a released holder against withdrawing a request the new holder
-          already rebound to itself.
         - When the request stops waiting, its hand-downs still waiting for
           approval are denied in this transaction, except those a granted
           outcome names (approved in place). The outcome of a Deny or a
           withdrawal is a copy of the waiting request, so its ``grant_ids``
           still name the hand-downs to deny.
+        - A staged change keeps only its ``effect_after_decision`` lines from
+          now on, when it has them (``ChangeProposalV1.as_decided``).
         """
 
         p = self.dialect.bind
+        updated = _as_decided(updated)
         if claim_id is not None:
             waiting = self._require_claim_in(conn, DecisionClaim(updated.request_id, claim_id))
         else:
@@ -2729,6 +3762,7 @@ class AccessRepository:
         require_record: bool = False,
         skip_live_claim: bool | None = None,
         now: datetime | None = None,
+        release_claim: bool = True,
     ) -> Iterator[tuple[AccessRequestV1 | None, bool, DecisionRecovery | None] | None]:
         """Recheck the outcome and claim while excluding a takeover during local cleanup.
 
@@ -2739,10 +3773,13 @@ class AccessRepository:
         claimant's own failure handler passes ``require_record=True,
         skip_live_claim=False`` so it cleans up its own live failure while
         skipping undo if maintenance already reconciled its row after a stall.
+        Pass ``release_claim=False`` when the caller will immediately record a
+        terminal refusal outcome under the still-held claim.
 
         A failed read is never evidence that a commit failed. The caller must
         preserve its effects when entering this transaction fails. A successful
-        cleanup removes its recovery record and releases only its own claim.
+        cleanup removes its recovery record and releases only its own claim
+        (unless ``release_claim=False``).
         """
 
         p = self.dialect.bind
@@ -2775,7 +3812,8 @@ class AccessRepository:
                 latest = self._decision_recovery_from_row(row) if row is not None else None
                 yield current, held is not None and held[0] != claim.claim_id, latest
                 self.clear_decision_recovery(claim)
-                self.release_decision(claim.request_id, claim.claim_id)
+                if release_claim:
+                    self.release_decision(claim.request_id, claim.claim_id)
             conn.commit()
 
     # -- grants without a granted outcome --------------------------------------------
@@ -2837,6 +3875,26 @@ class AccessRepository:
         with self._connect() as reader:
             return list(reader.execute(query, params).fetchall())
 
+    def record_history_cleanup(
+        self, team_id: str, detail: dict[str, Any], *, actor: SubjectRefV1 | None, at: datetime
+    ) -> None:
+        """Log one side of a person's history clean-up (kind ``history_cleanup``): ids, approval and counts."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            self._event(
+                conn,
+                AccessEventV1(
+                    event_id=new_id("access_event"),
+                    team_id=team_id,
+                    kind="history_cleanup",
+                    actor=actor,
+                    detail=detail,
+                    recorded_at_utc=at,
+                ),
+            )
+            conn.commit()
+
     def record_decision(self, team_id: str, detail: dict[str, Any], *, at: datetime) -> None:
         with self._connect() as conn:
             conn.begin_write()
@@ -2861,5 +3919,7 @@ __all__ = [
     "AccessRepository",
     "AccessStoreConflict",
     "ChangeClaimConflict",
+    "GrantUseScope",
+    "HeldUseMatch",
     "REQUEST_MOVED_REFUSAL",
 ]

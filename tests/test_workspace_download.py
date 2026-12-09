@@ -16,12 +16,57 @@ from assistant_gateway.application.website_application import (
 from assistant_gateway.application.workspace_browser import (
     WORKSPACE_PREVIEW_MAX_BYTES,
 )
+from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
+    build_content_disposition,
+)
 from runtime_settings.instance_layout import person_folder_name
 from tests.test_gateway_website_app import (
     InternalWebsiteInteractiveApp,
     _UserTokenFakeGateway,
     _config,
 )
+
+
+def test_build_content_disposition_sanitizes_and_encodes_utf8() -> None:
+    plain = build_content_disposition("report.pdf")
+    assert plain == 'attachment; filename="report.pdf"; filename*=UTF-8\'\'report.pdf'
+
+    utf8 = build_content_disposition("café résumé (final).pdf")
+    assert utf8.startswith('attachment; filename="caf_ r_sum_ (final).pdf"; ')
+    assert "filename*=UTF-8''caf%C3%A9%20r%C3%A9sum%C3%A9%20%28final%29.pdf" in utf8
+
+    injected = build_content_disposition('evil\r\nX-Test: 1\x00/dir\\a"b.txt')
+    assert "\r" not in injected
+    assert "\n" not in injected
+    assert "\x00" not in injected
+    assert "/" not in injected
+    assert "\\" not in injected
+    assert 'filename="evilX-Test: 1dira_b.txt"' in injected
+
+    fallback = build_content_disposition("\r\n\x00")
+    assert fallback == 'attachment; filename="download"; filename*=UTF-8\'\'download'
+
+    # F4: Dot-only names and Unicode Cc/Cf control characters are neutralized in both filename and filename*.
+    for dot_only in (".", "..", ".. ", "\x01..", "...\u202e"):
+        assert (
+            build_content_disposition(dot_only)
+            == 'attachment; filename="download"; filename*=UTF-8\'\'download'
+        )
+    bidi = build_content_disposition("report\u202efdp.exe")
+    assert "\u202e" not in bidi
+    assert "%E2%80%AE" not in bidi
+    assert bidi == 'attachment; filename="reportfdp.exe"; filename*=UTF-8\'\'reportfdp.exe'
+
+    c1_and_cf = build_content_disposition("note\x85\u200b.txt")
+    assert "%C2%85" not in c1_and_cf
+    assert "%E2%80%8B" not in c1_and_cf
+    assert c1_and_cf == 'attachment; filename="note.txt"; filename*=UTF-8\'\'note.txt'
+
+    inline_plain = build_content_disposition("shot.png", disposition="inline")
+    assert inline_plain == 'inline; filename="shot.png"; filename*=UTF-8\'\'shot.png'
+    inline_injected = build_content_disposition('a\r\n"b.png', disposition="inline")
+    assert inline_injected.startswith('inline; filename="a_b.png"; ')
+    assert "\r" not in inline_injected and "\n" not in inline_injected
 
 
 def _setup_workspace_app(

@@ -1,4 +1,4 @@
-"""Pure, cycle-free path policy and folder-check rules shared by tools and the access hook.
+"""Cycle-free shared path policy and folder-check rules for tools and the access hook.
 
 Both the file-access enforcement layer (``custom_tools.path_policy`` and
 ``custom_tools.file_access``) and the pre-tool access planner
@@ -6,6 +6,10 @@ Both the file-access enforcement layer (``custom_tools.path_policy`` and
 values through this single module so the hook and the tools can never disagree
 about relative-path bases, readable skill folders, protected control areas,
 sensitive names, read-only data folders, or normalized ``FolderCheck`` targets.
+Note that ``configured_data_folders``, ``workspaces_root``, and
+``current_instance_layout`` read the runtime environment or the access store;
+path checks accept a lazy data-folder provider so in-workspace paths avoid
+hitting the access store unless a path falls outside the task's scope.
 
 This module intentionally has zero imports from ``custom_agents`` so the
 production runtime import graph remains acyclic.
@@ -18,7 +22,8 @@ import os
 import re
 import shlex
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -26,7 +31,7 @@ from typing import Any
 from access_control.data_folders import DataFolderRegistry, protected_locations
 from access_control.decisions import FolderCheck
 from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
-from access_control.sensitive_paths import sensitive_reason
+from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_tools.call_arg_rules import (
     RISKY_ATTR_CALLS,
@@ -45,7 +50,6 @@ from storage.config import StorageSettings
 WORKSPACE_PATH_DENIED = "workspace_path_denied"
 PERSON_WORKSPACE_DENIED = "person_workspace_denied"
 PROTECTED_RUNTIME_CONTROL_DENIED = "protected_runtime_control_denied"
-SENSITIVE_PATH_DENIED = "sensitive_path_denied"
 TEAM_SKILL_READ_ONLY = "team_skill_read_only"
 DATA_FOLDER_READ_ONLY = "data_folder_read_only"
 
@@ -281,16 +285,41 @@ def data_folder_of_in_folders(resolved: Path, data_folders: Sequence[DataFolder]
     return None
 
 
+DataFoldersProvider = Sequence[DataFolder] | Callable[[], Sequence[DataFolder]]
+
+
+def _resolve_data_folders(data_folders: DataFoldersProvider) -> Sequence[DataFolder]:
+    return data_folders() if callable(data_folders) else data_folders
+
+
+def lazy_data_folders(agent: Any = None) -> Callable[[], tuple[DataFolder, ...]]:
+    """Memoized lazy loader for ``configured_data_folders(agent)`` within one check sequence."""
+
+    loaded: list[tuple[DataFolder, ...]] = []
+
+    def _load() -> tuple[DataFolder, ...]:
+        if not loaded:
+            loaded.append(configured_data_folders(agent))
+        return loaded[0]
+
+    return _load
+
+
 def ensure_allowed_path_in_scope(
     path: str | Path,
     *,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
-    data_folders: Sequence[DataFolder],
+    data_folders: DataFoldersProvider,
     for_write: bool = False,
     shares_decided: bool = False,
 ) -> Path:
-    """Resolve ``path`` against ``scope`` and ``layout``, or raise ``PathPolicyError``."""
+    """Resolve ``path`` against ``scope`` and ``layout``, or raise ``PathPolicyError``.
+
+    ``data_folders`` may be a sequence or a zero-argument callable; when given
+    as a callable it is evaluated only if ``path`` falls outside the task's
+    workspace scope and is not another person's folder.
+    """
 
     resolved = resolve_in_scope(path, scope)
     if layout is not None and layout.agent_readable_skill_dir_of(resolved) is not None:
@@ -303,7 +332,7 @@ def ensure_allowed_path_in_scope(
         )
     shared_candidate = _check_other_person(resolved, scope, shares_decided=shares_decided)
     if not shared_candidate and not scope.contains(resolved):
-        data = data_folder_of_in_folders(resolved, data_folders)
+        data = data_folder_of_in_folders(resolved, _resolve_data_folders(data_folders))
         if data is None:
             raise PathPolicyError(
                 f"Path is outside this task's folders: {resolved}. Use {scope.home}, the shared "
@@ -354,26 +383,37 @@ def collect_folder_checks(
     return checks, checked_paths
 
 
-def plan_folder_checks(
+@dataclass(frozen=True)
+class PlannedFolderChecks:
+    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
+
+    checks: tuple[FolderCheck, ...] = ()
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
+
+
+def plan_folder_checks_detailed(
     raw_items: Sequence[tuple[str | Path, bool, bool | None]],
     *,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
     data_folders: tuple[DataFolder, ...],
     shares_decided: bool = True,
-) -> tuple[FolderCheck, ...]:
-    """Resolve all ``raw_items`` with path policy first, then build normalized ``FolderCheck`` values.
+) -> PlannedFolderChecks:
+    """Resolve ``raw_items`` with path policy and collect all valid normalized ``FolderCheck`` values.
 
-    Returns ``()`` if any item fails local path policy, OS/path validation
-    (such as a NUL byte), or folder-id syntax validation (such as a backslash),
-    matching ``file_access.move_file`` and ``file_access.check_readable_paths``
-    so an invalid sibling path never triggers an early access decision or
-    wastes another path's one-time grant.
+    Unlike dropping the whole list on an invalid sibling, this preserves every
+    valid path's ``FolderCheck`` (so Cedar refusals on another sibling still
+    trigger before spending) and records the first local path-policy, OS/path,
+    or folder-id validation failure so the hook refuses before spending any
+    one-time grant on a call whose path will fail.
     """
 
     if not raw_items:
-        return ()
+        return PlannedFolderChecks()
     resolved_items: list[tuple[Path, bool, bool | None]] = []
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
     for raw, for_write, is_file in raw_items:
         try:
             real = ensure_allowed_path_in_scope(
@@ -384,16 +424,25 @@ def plan_folder_checks(
                 for_write=for_write,
                 shares_decided=shares_decided,
             )
-        except (PathPolicyError, OSError, ValueError):
-            return ()
+        except PathPolicyError as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+                invalid_reason_code = exc.reason_code
+            continue
+        except (OSError, ValueError) as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+            continue
         resolved_items.append((real, for_write, is_file))
     checks, _paths = collect_folder_checks(resolved_items, scope=scope, data_folders=data_folders)
     normalized: list[FolderCheck] = []
     for check in checks:
         try:
             target_id = folder_chain(check.target_id)[0]
-        except FolderIdError:
-            return ()
+        except FolderIdError as exc:
+            if invalid_reason is None:
+                invalid_reason = str(exc)
+            continue
         normalized.append(
             FolderCheck(
                 target_id=target_id,
@@ -402,7 +451,30 @@ def plan_folder_checks(
                 hand_on_for_task=check.hand_on_for_task,
             )
         )
-    return tuple(normalized)
+    return PlannedFolderChecks(
+        checks=tuple(normalized),
+        invalid_reason=invalid_reason,
+        invalid_reason_code=invalid_reason_code,
+    )
+
+
+def plan_folder_checks(
+    raw_items: Sequence[tuple[str | Path, bool, bool | None]],
+    *,
+    scope: WorkspaceScope,
+    layout: InstanceLayout | None,
+    data_folders: tuple[DataFolder, ...],
+    shares_decided: bool = True,
+) -> tuple[FolderCheck, ...]:
+    """Resolve ``raw_items`` with path policy and return all valid normalized ``FolderCheck`` values."""
+
+    return plan_folder_checks_detailed(
+        raw_items,
+        scope=scope,
+        layout=layout,
+        data_folders=data_folders,
+        shares_decided=shares_decided,
+    ).checks
 
 
 def _private_area_literals_in_scope(layout: InstanceLayout | None) -> list[str]:
@@ -457,7 +529,7 @@ def resolve_shell_work_dir_in_scope(
     *,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
-    data_folders: Sequence[DataFolder],
+    data_folders: DataFoldersProvider,
     shares_decided: bool = False,
 ) -> str:
     """Resolve and policy-check a shell working directory against ``scope``."""
@@ -487,7 +559,7 @@ def validate_shell_command_path_tokens_in_scope(
     cwd: str,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
-    data_folders: Sequence[DataFolder],
+    data_folders: DataFoldersProvider,
     shares_decided: bool = False,
 ) -> None:
     """Apply the shell path-token and protected-control checks shared by hook and tool."""
@@ -553,7 +625,7 @@ def resolve_python_env_path_in_scope(
     default: str,
     scope: WorkspaceScope,
     layout: InstanceLayout | None,
-    data_folders: Sequence[DataFolder],
+    data_folders: DataFoldersProvider,
     for_write: bool = False,
     shares_decided: bool = False,
 ) -> Path:
@@ -672,9 +744,11 @@ def inspect_python_source_in_scope(
 
 __all__ = [
     "DATA_FOLDER_READ_ONLY",
+    "DataFoldersProvider",
     "PERSON_WORKSPACE_DENIED",
     "PROTECTED_RUNTIME_CONTROL_DENIED",
     "PathPolicyError",
+    "PlannedFolderChecks",
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",
@@ -688,7 +762,9 @@ __all__ = [
     "in_other_persons_folder",
     "inspect_python_source_in_scope",
     "is_same_or_child",
+    "lazy_data_folders",
     "plan_folder_checks",
+    "plan_folder_checks_detailed",
     "protected_agent_locations",
     "protected_runtime_control_kind_in_scope",
     "resolve_in_scope",

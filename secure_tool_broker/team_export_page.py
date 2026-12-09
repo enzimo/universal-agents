@@ -3,7 +3,7 @@
 The gateway opens this page for an owner
 (``assistant_gateway.application.team_exports``) and watches it. The owner
 types a passphrase twice. This page keeps it in the broker's memory only and
-leaves an export request for the supervisor (``transfer_codec.export_requests``;
+leaves an export request for the supervisor (``team_transfer.export_requests``;
 the request holds no secret). The supervisor's export process collects the
 passphrase once through ``TEAM_EXPORT_PASSPHRASE_ROUTE`` (operator caller
 only, ``secure_tool_broker.defaults``) with a token for that collection,
@@ -64,6 +64,10 @@ from access_control.people import team_export_refusal
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker.auth_pages import (
     SECRET_INPUT_TOGGLE_SCRIPT,
+    CARD_OUTCOME_DECLINED,
+    CARD_OUTCOME_FINISHED,
+    CardOutcome,
+    close_page_script,
     render_broker_auth_page,
     render_credential_input,
 )
@@ -76,8 +80,7 @@ from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
 from secure_tools.chat_commands import UPGRADE_COMMAND
 from size_presentation import size_words
-from transfer_codec.crypto import TransferKeyError, check_passphrase
-from transfer_codec.export_requests import (
+from team_transfer.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_CREATED,
     EXPORT_PAGE_EXPORTING,
@@ -86,6 +89,7 @@ from transfer_codec.export_requests import (
     EXPORT_PAGE_SUCCESS,
     EXPORT_PASSPHRASE_MAX_CHARS,
     NEXT_STEPS,
+    NOTICES_HEADING,
     PROCESS_ENDED_MESSAGE,
     PROCESS_ENDED_UNCOLLECTED_MESSAGE,
     RESULT_UNCONFIRMED,
@@ -101,7 +105,7 @@ from transfer_codec.export_requests import (
     supervisor_runs_exports,
     write_export_request,
 )
-from transfer_codec import section_catalog
+from team_transfer.titles import section_title
 
 LOGGER = logging.getLogger(__name__)
 
@@ -201,7 +205,6 @@ class _Exports:
             if waiting.collected:
                 raise web.HTTPConflict(text="This export's passphrase was already collected.")
             if waiting.overdue(now):
-                waiting.passphrase = ""
                 del self._by_id[request.export_id]
                 unusable = False
             else:
@@ -210,7 +213,6 @@ class _Exports:
                         passphrase=waiting.passphrase, collection_token=secrets.token_urlsafe(24)
                     )
                 except ValidationError:
-                    waiting.passphrase = ""
                     del self._by_id[request.export_id]
                     unusable = True
                 else:
@@ -242,7 +244,6 @@ class _Exports:
                     raise web.HTTPConflict(text="This result is not from the process that collected the passphrase.")
             elif result.ok or result.collection_token:
                 raise web.HTTPConflict(text="Nothing collected this export's passphrase, so it cannot have finished.")
-            waiting.passphrase = ""
             del self._by_id[result.export_id]
         waiting.session.state[_RESULT] = result.model_dump(mode="json", exclude={"collection_token"})
         waiting.session.state[_STATUS] = STATUS_SUCCESS if result.ok else STATUS_FAILED
@@ -263,7 +264,6 @@ class _Exports:
                 mismatch = True
             else:
                 mismatch = False
-                waiting.passphrase = ""
                 del self._by_id[report.export_id]
         if mismatch:
             LOGGER.warning(
@@ -303,20 +303,13 @@ class _Exports:
             waiting = self._by_id.get(export_id)
             if waiting is None or not waiting.overdue(now):
                 return
-            waiting.passphrase = ""
             del self._by_id[export_id]
         _say_not_started(export_id, waiting)
 
-    def discard_id(self, export_id: str) -> None:
-        if not export_id:
-            return
-        with self._lock:
-            waiting = self._by_id.pop(export_id, None)
-            if waiting is not None:
-                waiting.passphrase = ""
-
     def discard(self, session: Any) -> None:
-        self.discard_id(str(session.state.get(_EXPORT_ID) or ""))
+        export_id = str(session.state.get(_EXPORT_ID) or "")
+        with self._lock:
+            self._by_id.pop(export_id, None)
 
 
 def _say_unusable(export_id: str, waiting: _WaitingExport) -> None:
@@ -356,6 +349,8 @@ class TeamExportFlow:
     display_name = "Team export"
     kind = "form"
     page_seconds = TEAM_EXPORT_PAGE_SECONDS
+    # Ends with its own Close; the service's Decline is refused here (page_decline.decline_refusal).
+    declinable = False
 
     def opening_refusal(self, roles: tuple[str, ...]) -> str | None:
         """Checked when the page opens, with the roles the gateway vouched for."""
@@ -373,7 +368,8 @@ class TeamExportFlow:
             # export ended. The page offers no Close then.
             if session.state.get(_STATUS) == STATUS_EXPORTING:
                 return
-            # A closed page answers "already used" from now on; the browser tab closes itself.
+            # From now on any GET or POST shows the closed page and applies nothing
+            # (ended_pages.ended_sign_in_page); the browser tab closes itself.
             _EXPORTS.discard(session)
             session.used = True
             session.state[_STATUS] = STATUS_CLOSED
@@ -426,16 +422,13 @@ class TeamExportFlow:
         try:
             write_export_request(requests_dir, request)
         except OSError as exc:
-            _EXPORTS.discard_id(request.export_id)
+            _EXPORTS.discard(session)
             logger.error(
                 "The export request could not be written. event=team_export_request_write_failed error=%s",
                 type(exc).__name__,
             )
             session.state[_FORM_ERROR] = "The export did not start: its request could not be saved. Try again."
             return
-        except BaseException:
-            _EXPORTS.discard_id(request.export_id)
-            raise
         session.state[_EXPORT_ID] = request.export_id
         session.state[_STATUS] = STATUS_EXPORTING
 
@@ -444,7 +437,7 @@ class TeamExportFlow:
         _EXPORTS.drop_unstarted(session, datetime.now(timezone.utc))
         status = str(session.state.get(_STATUS) or STATUS_CREATED)
         if status == STATUS_CLOSED:
-            return _closed_page()
+            return _closed_page(session.state.get(_RESULT))
         if status == STATUS_EXPORTING:
             page = _intro_panel(closable=False) + _exporting_panel()
             return render_broker_auth_page(self.display_name, page, script=_WAIT_SCRIPT)
@@ -487,6 +480,8 @@ def _stop_if_restored(session: Any) -> None:
 
 def _submission_problem(session: Any, form: Mapping[str, Any]) -> str:
     """Why this submission cannot start an export, or "" when it can."""
+
+    from team_transfer.crypto import TransferKeyError, check_passphrase
 
     person = current_person(str(session.owner_canonical_user_id or ""))
     if person is not None and not person.active:
@@ -570,20 +565,25 @@ def _close_form() -> str:
 
 
 def _section_items() -> str:
-    """What the file holds, from the static section catalog (``transfer_codec.section_catalog``)."""
+    """What the file holds, from the sections the export writes (``team_transfer.registry``)."""
+
+    from team_transfer.registry import TRANSFER_SECTIONS
 
     return "".join(
-        f"<li>{_e(section.title)}{' (encrypted)' if section.encrypted else ''}</li>"
-        for section in section_catalog.TRANSFER_SECTION_CATALOG
+        f"<li>{_e(section_title(section.name))}{' (encrypted)' if section.encrypted else ''}</li>"
+        for section in TRANSFER_SECTIONS
     )
 
 
 def _intro_panel(*, closable: bool) -> str:
     return (
         f'<section class="content-panel" id="{_TOP_ID}"><p class="eyebrow">Team export</p>'
-        "<h1>Export the team for an upgrade</h1>"
-        "<p class=\"lede\">This writes one file with everything a new version needs to take over this team. "
-        "On the new instance you choose what to import; everything starts selected.</p>"
+        "<h1>Export the team to move it</h1>"
+        "<p class=\"lede\">This writes one file that moves this team to a fresh instance, on this machine or "
+        "another. On the new instance you choose what to import; everything starts selected.</p>"
+        "<p>Conversation and task history, learned memory and workspace files stay behind. To upgrade this "
+        "instance to a new version, usually install the new version over it instead: everything stays. Upgrading, "
+        "in the user guide, lists the versions that upgrade in place.</p>"
         "<p>Your passphrase encrypts the stored sign-ins, keys and secrets in the file. The rest of the team's "
         "records in it, such as people, access, knowledge pages and schedules, can be read by anyone who has the "
         "file, so keep the file private.</p>"
@@ -641,11 +641,16 @@ def _result_panel(session: Any) -> str:
     # Without parts the size and contents could not be read after writing (the note says so).
     size = f" ({_e(size_words(result.size_bytes))})" if lines else ""
     holds = f"<p>It holds:</p><ul>{''.join(f'<li>{_e(line)}</li>' for line in lines)}</ul>" if lines else ""
+    notices = (
+        f"<h2>{_e(NOTICES_HEADING)}</h2><ul>{''.join(f'<li>{_e(notice)}</li>' for notice in result.notices)}</ul>"
+        if result.notices
+        else ""
+    )
     return (
         f'<section class="content-panel" id="{_FORM_ID}"><h2>The team is exported</h2>'
         f'<p class="status" role="status">Wrote <code>exports/{_e(result.file_name)}</code> in this instance\'s '
         f"data folder{size}.</p>{note}"
-        f"{holds}<h2>Next steps</h2><ol>{steps}</ol></section>"
+        f"{holds}{notices}<h2>Next steps</h2><ol>{steps}</ol></section>"
     )
 
 
@@ -656,13 +661,30 @@ def _restarted_panel() -> str:
     )
 
 
-def _closed_page() -> str:
+def _closed_card_outcome(result: Any) -> CardOutcome:
+    """How the card reads once the page is closed.
+
+    Finished after a successful export, and after one whose outcome is not
+    known (the export process collected the passphrase and ended without
+    reporting, so a file may exist): "Done. This secure page is closed." claims
+    nothing about saving. Declined when the page closed before any export ran
+    or after a plain failure, when nothing was exported.
+    """
+
+    if isinstance(result, dict) and (result.get("ok") is True or result.get(RESULT_UNCONFIRMED) is True):
+        return CARD_OUTCOME_FINISHED
+    return CARD_OUTCOME_DECLINED
+
+
+def _closed_page(result: Any) -> str:
     body = (
         '<section class="content-panel"><p class="eyebrow">Team export</p><h1>This page is closed.</h1>'
         f"<p>If this tab stays open, close it yourself. Run {_e(UPGRADE_COMMAND)} when you need another export.</p>"
         "</section>"
     )
-    return render_broker_auth_page("Team export", body, script="<script>window.close();</script>")
+    return render_broker_auth_page(
+        "Team export", body, script=close_page_script(), card_outcome=_closed_card_outcome(result)
+    )
 
 
 # The export button says it is working and cannot be sent twice (ui/DESIGN.md, broker pages).
@@ -699,7 +721,8 @@ _WAIT_SCRIPT = """
       if (response.ok) {
         const payload = await response.json();
         if (payload.status !== "__EXPORTING__") {
-          window.location.replace(window.location.pathname);
+          // Keep the query: the card view (?view=card) must stay a card.
+          window.location.replace(window.location.pathname + window.location.search);
           return;
         }
       }

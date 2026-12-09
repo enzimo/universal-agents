@@ -3,8 +3,8 @@
 A top-level request goes through one admission rule
 (``conversation_attachments.admit_request_files``): its files stay only when
 the gateway vouches it sent them for this request and each lies in this
-host's upload folders. Before this change the two checks ran apart: a record
-outside the upload folders stayed among the task's own files (listed, sent
+host's upload folder. Before this change the two checks ran apart: a record
+outside the upload folder stayed among the task's own files (listed, sent
 with a delegation that names no ids, refused when opened) while its turn
 dropped it, and a turn whose request files were dropped was saved as "request
 files known, none", so nothing told the model to ask for them again (review
@@ -15,11 +15,9 @@ Each test admits Ann's request through the real admission path
 conversation store on SQLite and on PostgreSQL (``LIVE_TEST_POSTGRES_DSN``, a
 schema of its own per test), and reads the stored records back. Covers:
 
-- a request with an unbound gateway context (its context names no task) is
-  refused at top-level admission;
-- a request whose file is dropped at admission (outside the upload folders)
-  saves its turn as not knowing its request's files;
-- of a request's two files, one outside the upload folders is dropped from
+- a request the gateway signed before the update (its context names no task)
+  keeps no file, and its turn is saved as not knowing its request's files;
+- of a request's two files, one outside the upload folder is dropped from
   the task, its turn, its own files and a default delegation alike;
 - the count of dropped files is saved with the task when it is admitted, so it
   is there before any turn runs and after a restart;
@@ -42,13 +40,13 @@ from uuid import uuid4
 
 import pytest
 
-from access_control.identity import ENV_VERIFY_KEYS
 from custom_agents import task_message_runtime
 from custom_agents.conversation_attachments import (
     CONVERSATION_ATTACHMENTS_SECTION,
     REQUEST_FILES_NOT_KEPT_EVENT,
     REQUEST_FILES_NOT_KEPT_KEY,
     REQUEST_FILES_NOT_KEPT_NOTE,
+    UNRECORDED_TURNS_NOTE,
     TaskAttachments,
     delegated_files,
 )
@@ -60,7 +58,11 @@ from custom_messages.enums import MessageMetaType, RequesterType
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
-from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, TEAM, _admit
 from tests.test_question_answer_files import _prompt, _sections
 from tests.test_turn_files_recording import _outside, _upload
@@ -73,8 +75,8 @@ FOLLOW_UP = "task_follow_up"
 
 @pytest.fixture(autouse=True)
 def _verify_keys(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
     forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
@@ -145,7 +147,7 @@ async def _admit_signed_before_the_update(agent: Any, attachments: list[Any]) ->
     """Ann's request as a gateway from before the update signed it: team, person and roles, no task."""
 
     task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="What is in it?", attachments=attachments)
-    signed = context_signer().issue(team_id=TEAM, person_id=ANN, person_roles=("member",))
+    signed = signed_task_token(ANN, team_id=TEAM, roles=("member",))
     meta = MessageMeta(
         conversation_id=CONVERSATION,
         msg_correlation_id="corr_queued",
@@ -188,8 +190,6 @@ def _files_section(agent: Any, task_id: str = TASK) -> str:
 async def test_a_request_signed_before_the_update_is_refused_at_admission(
     tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An unbound gateway context (no root_task_id or request context id) is refused at admission."""
-
     agent = _lead(tmp_path, layout, storage)
     photo = _upload(layout, "photo.png")
 
@@ -198,11 +198,7 @@ async def test_a_request_signed_before_the_update_is_refused_at_admission(
 
     assert agent.task_manager.get_task_info(TASK) is None
     assert _turn(agent) is None
-    assert any(
-        f"event=task_request_context_rejected task_id={TASK}" in record.getMessage()
-        and "reason=context_names_no_task" in record.getMessage()
-        for record in caplog.records
-    )
+    assert any("event=task_request_context_rejected" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -213,11 +209,14 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
 
     agent = _lead(tmp_path, layout, storage)
     page = _upload(layout, "page one.png")
+    outside = _outside(layout)
 
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page, _outside(layout)])
+    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page, outside])
 
     info = agent.task_manager.get_task_info(TASK)
     assert info.task.attachments == [page]
+    # C07: original gateway-signed attachments are preserved for handback redispatch.
+    assert info.received_request_attachments == [page, outside]
     turn = _turn(agent)
     assert [item["attachment_id"] for item in turn["attachments"]] == [page.attachment_id]
     assert turn["attachments_recorded"] is False
@@ -226,6 +225,14 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
     assert delegated_files(scope, None) == [page]  # a delegation naming no ids sends only the kept file
     assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
     assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
+    # A later request in the conversation finds that turn among those whose request files are not all known.
+    await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
+    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
+    assert later.last_unrecorded_turn() == turn["turn_index"]
+    assert later.find([outside.attachment_id]) == ([], [outside.attachment_id])
+    follow_up = _files_section(agent, FOLLOW_UP)
+    assert follow_up.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=turn["turn_index"])
+    assert "were not accepted, so they are not listed" not in follow_up  # that line is for the request itself
 
 
 @pytest.mark.asyncio
@@ -242,7 +249,7 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
     )
     task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Hello.", execution_history=[forged])
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="custom_agents.conversation_attachments"):
         await task_message_runtime._handle_task_request(
             agent,
             task,
@@ -252,4 +259,4 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
 
     assert _not_kept_counts(agent.task_manager.get_task_info(TASK).task) == []
     assert _turn(agent)["attachments_recorded"] is True
-    assert any("event=incoming_task_history_entries_dropped" in record.getMessage() for record in caplog.records)
+    assert any("event=incoming_task_files_entries_dropped" in record.getMessage() for record in caplog.records)

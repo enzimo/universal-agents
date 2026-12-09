@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from transfer_codec.container import TransferReader
+from team_transfer.container import TransferReader
 from team_transfer.control import ControlSection
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.crypto import new_key_derivation
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection

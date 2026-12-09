@@ -45,15 +45,7 @@ def unexpected(name):
 
 
 def build_turn_owner(
-    *,
-    invoke,
-    guidance,
-    committed,
-    cleared,
-    task_operations=None,
-    effect_overrides=None,
-    model=None,
-    settings_overrides=None,
+    *, invoke, guidance, committed, cleared, task_operations=None, model=None, settings_overrides=None
 ):
     """A real LLMTurnExecutor whose model is ``invoke`` (or a real Strands ``model``)."""
 
@@ -75,6 +67,18 @@ def build_turn_owner(
             answer="done",
         )
 
+    async def _no_turn_context(task_id=None):
+        _ = task_id
+        return None
+
+    async def _no_shared_work_refresh(msg_meta: object = None, task_id: object = None) -> None:
+        _ = (msg_meta, task_id)
+        return None
+
+    async def _clear_steering_hold(task_id=None, **kwargs):
+        _ = (task_id, kwargs)
+        return "clear"
+
     effects = {item.name: unexpected(item.name) for item in fields(TurnRuntimeEffects)}
     effects.update(
         refresh_runtime_llm_selection=lambda: None,
@@ -82,7 +86,7 @@ def build_turn_owner(
         set_active_execution_context=lambda task_id: ToolStop(agent_id="independent", task_id=task_id),
         select_turn_model=lambda task_id: None,
         clear_active_execution_context=lambda: cleared.append(True),
-        bind_turn_strands_agent=lambda **kwargs: None,
+        ensure_fresh_strands_agent_for_new_turn=lambda **kwargs: False,
         reset_llm_conversation=lambda: None,
         refresh_skills_plugins=lambda: None,
         resolved_max_tool_calls_per_task=lambda: None,
@@ -94,9 +98,14 @@ def build_turn_owner(
         turn_decision_from_structured_output=lambda output: output,
         execute_turn_decision_outbox=publish_result,
         emit_activity_event=lambda **kwargs: None,
-        replace_corrupted_strands_agent=lambda: None,
+        mark_steering_turn_active=lambda task_id: None,
+        mark_steering_turn_ended=lambda task_id: None,
+        is_steering_hold_timed_out_locally=lambda task_id: False,
+        wait_for_steering_hold_before_commit=_clear_steering_hold,
+        build_lead_steering_context=_no_turn_context,
+        build_worker_intent_context=_no_turn_context,
+        refresh_shared_work_count=_no_shared_work_refresh,
     )
-    effects.update(effect_overrides or {})
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(
         runtime=TaskOperationRuntime(),
@@ -105,7 +114,6 @@ def build_turn_owner(
         is_plan_step_task=lambda task_id: False,
         read_runtime_resume_directive=lambda task_id: None,
         read_partial_tool_call_limit=lambda task_id: None,
-        get_human_interaction_blocker=lambda task_id: None,
     )
     tasks.update(task_operations or {})
     settings = TurnRuntimeSettings(

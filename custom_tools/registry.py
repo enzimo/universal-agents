@@ -21,16 +21,20 @@ from custom_tools.non_interactive_file_tools import (
 )
 from custom_tools.non_interactive_shell import shell
 from custom_tools.provider_contract import ToolProvider, dedupe_tools, tool_name
+from custom_tools.tool_lookup import register_trusted_tools
 from custom_tools.providers.access import PROVIDER as ACCESS_PROVIDER
 from custom_tools.providers.access_proposals import PROVIDER as ACCESS_PROPOSALS_PROVIDER
 from custom_tools.providers.access_workflows import PROVIDER as ACCESS_WORKFLOWS_PROVIDER
 from custom_tools.providers.agent_management import PROVIDER as AGENT_MANAGEMENT_PROVIDER
 from custom_tools.providers.capabilities import PROVIDER as CAPABILITIES_PROVIDER
 from custom_tools.providers.capabilities import TEAM_SKILL_PLANS_PROVIDER
+from custom_tools.providers.change_review import PROVIDER as CHANGE_REVIEW_PROVIDER
 from custom_tools.providers.changes import PROVIDER as CHANGES_PROVIDER
 from custom_tools.providers.communication import PROVIDER as COMMUNICATION_PROVIDER
 from custom_tools.providers.context_memory import CONVERSATIONS_PROVIDER, OWN_CONTEXT_PROVIDER
+from custom_tools.providers.custody import PROVIDER as CUSTODY_PROVIDER
 from custom_tools.providers.memory import PROVIDER as MEMORY_PROVIDER
+from custom_tools.providers.memory_read import PROVIDER as MEMORY_READ_PROVIDER
 from custom_tools.providers.diagnostics import PROVIDER as DIAGNOSTICS_PROVIDER
 from custom_tools.providers.execution_control import PROVIDER as EXECUTION_CONTROL_PROVIDER
 from custom_tools.providers.execution_plan import PROVIDER as EXECUTION_PLAN_PROVIDER
@@ -44,9 +48,15 @@ from custom_tools.providers.runtime_control import PROVIDER as RUNTIME_CONTROL_P
 from custom_tools.providers.runtime_settings import PROVIDER as RUNTIME_SETTINGS_PROVIDER
 from custom_tools.providers.runtime_settings import MODEL_LOOKUP_PROVIDER, RUNTIME_STATUS_PROVIDER
 from custom_tools.providers.schedules import PROVIDER as SCHEDULES_PROVIDER
-from custom_tools.providers.schedules import SCHEDULE_RUNS_PROVIDER
+from custom_tools.providers.schedules import (
+    SCHEDULE_KIND_DEFAULTS_PROVIDER,
+    SCHEDULE_RUNS_PROVIDER,
+)
+from custom_tools.providers.shared_work import PROVIDER as SHARED_WORK_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
+from custom_tools.providers.steering import PROVIDER as STEERING_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
+from custom_tools.providers.work_ledger import PROVIDER as WORK_LEDGER_PROVIDER
 from custom_tools.providers.timed_waits import LONG_WAIT_PROVIDER, WAIT_PROVIDER
 from custom_tools.providers.tool_loading import PROVIDER as TOOL_LOADING_PROVIDER
 from custom_tools.providers.tool_setup import PROVIDER as TOOL_SETUP_PROVIDER
@@ -55,6 +65,7 @@ from custom_tools.python_env_tool import python_env
 from custom_tools.secure_cli_tool import secure_cli
 from custom_tools.single_page_site_tools import publish_single_page_site
 from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
+from custom_tools.tool_scripts import PROVIDER as TOOL_SCRIPTS_PROVIDER
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_tools.web_research_artifact_tools import (
     brave_llm_context_artifact,
@@ -92,6 +103,7 @@ WEB_RESEARCH_PROVIDER = ToolProvider(
 
 TOOL_PROVIDERS = (
     TASK_QUEUE_PROVIDER,
+    WORK_LEDGER_PROVIDER,
     MEMORY_REVIEW_INSPECTION_PROVIDER,
     MEMORY_REVIEW_MAINTENANCE_PROVIDER,
     ACCESS_WORKFLOWS_PROVIDER,
@@ -102,6 +114,7 @@ TOOL_PROVIDERS = (
     COMMUNICATION_PROVIDER,
     OWN_CONTEXT_PROVIDER,
     CONVERSATIONS_PROVIDER,
+    MEMORY_READ_PROVIDER,
     MEMORY_PROVIDER,
     KNOWLEDGE_PROVIDER,
     KNOWLEDGE_CURATION_PROVIDER,
@@ -110,7 +123,9 @@ TOOL_PROVIDERS = (
     OBJECTIVES_PROVIDER,
     EXECUTION_PLAN_PROVIDER,
     ACCESS_PROVIDER,
+    CHANGE_REVIEW_PROVIDER,
     TOOL_LOADING_PROVIDER,
+    TOOL_SCRIPTS_PROVIDER,
     TOOL_SETUP_PROVIDER,
     CHANGES_PROVIDER,
     ACCESS_PROPOSALS_PROVIDER,
@@ -119,8 +134,12 @@ TOOL_PROVIDERS = (
     RUNTIME_STATUS_PROVIDER,
     MODEL_LOOKUP_PROVIDER,
     SCHEDULES_PROVIDER,
+    SCHEDULE_KIND_DEFAULTS_PROVIDER,
     SCHEDULE_RUNS_PROVIDER,
+    SHARED_WORK_PROVIDER,
     SOLUTION_VARIATIONS_PROVIDER,
+    STEERING_PROVIDER,
+    CUSTODY_PROVIDER,
     WORKER_POOLS_PROVIDER,
     FILES_PROVIDER,
     CALCULATOR_PROVIDER,
@@ -171,3 +190,5 @@ def validate_tool_registry() -> None:
 
 
 validate_tool_registry()
+# Tools that look others up by name read them here without importing this module (custom_tools.tool_lookup).
+register_trusted_tools(ALL_PROVIDER_TOOLS)

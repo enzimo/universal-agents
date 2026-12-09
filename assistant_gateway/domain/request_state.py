@@ -26,6 +26,15 @@ REQUEST_KIND_TASK_STEERING = "task_steering"
 RUN_STATE_RUNNING = "running"
 RUN_STATE_FINISHED = "finished"
 
+# The chat request waits for a credential form or setup page the person is
+# filling in (assistant_gateway.application.secure_results, tool_setup).
+REQUEST_STATUS_WAITING_FOR_CREDENTIAL = "waiting_for_credential"
+# The request was never handed to the message server: the gateway was
+# reconnecting to it for longer than a publish waits
+# (custom_transport.nats_adapter.PUBLISH_RECONNECT_WAIT_SECONDS). The person was
+# told to send it again; nothing runs it.
+REQUEST_STATUS_NOT_SENT = "not_sent"
+
 # Guidance request statuses the gateway sets itself. The lead's answers use
 # TaskSteeringStatus values (accepted, rejected, stale, expired).
 GUIDANCE_STATUS_HELD = "held"
@@ -58,6 +67,9 @@ class RequestRecord:
     # request, later the task a manager reply names.
     active_task_id: str | None = None
     run_state: str | None = None
+    # Channel message id that originated this request, kept on the gateway so
+    # protocol 1 replies can quote/reply-to it without sending chat ids to agents.
+    original_message_id: str | None = None
 
     def matches_task(self, task_id: str | None) -> bool:
         """A tracked chat request changes only for its admitted task.
@@ -76,7 +88,7 @@ class HeldGuidanceRecord:
     """Guidance the running request has not confirmed yet, kept until it does.
 
     ``steering_json`` is the person's ``TaskSteering`` (text, attachments,
-    the message replied to, proactive guidance) without its target;
+    the message replied to, guidance or interrupt answer) without its target;
     the target is read from ``target_correlation_id``'s request each time the
     gateway sends it, under the guidance's own correlation id as its
     idempotency key, so a repeat is a duplicate the lead ignores.
@@ -110,7 +122,36 @@ class CredentialCollectionRecord:
     source_item_name: str | None
     continue_task: bool
     expires_at_utc: str
+    dedupe_key: str | None = None
 
+
+@dataclass(frozen=True)
+class CredentialCollectionWaiterRecord:
+    """A waiting request attached to an already-open credential form (11A.12, B11)."""
+
+    waiter_credential_request_id: str
+    primary_credential_request_id: str
+    dedupe_key: str
+    person_id: str
+    session_key: str
+    correlation_id: str
+    conversation_id: str | None
+    parent_task_id: str | None
+    service_name: str
+    credential_key: str
+    display_name: str | None
+    flow: str
+    source: str | None
+    source_item_id: str | None
+    source_item_name: str | None
+    continue_task: bool
+    deadline_at_utc: str
+    created_at_utc: str
+
+
+# A setup page still waiting for the person; a finished record keeps its
+# result status (assistant_gateway.application.tool_setup).
+TOOL_SETUP_STATUS_WAITING = "waiting"
 
 # Where a finished setup page's result stands (``ToolSetupRecord.result_state``).
 # ``unsent``: kept until a team lead can be reached; ``sent``: accepted into the
@@ -155,6 +196,7 @@ class ToolSetupRecord:
     finished_at: str | None = None
     result_json: str | None = None
     result_state: str | None = None
+    step_id: str | None = None
 
     @property
     def result_unsent(self) -> bool:
@@ -206,6 +248,8 @@ class PendingQueryRecord:
     owner_canonical_user_id: str | None = None
     shown_at: str | None = None
     closed_at: str | None = None
+    asking_agent_id: str | None = None
+    asking_agent_role: str | None = None
 
     @property
     def is_open(self) -> bool:

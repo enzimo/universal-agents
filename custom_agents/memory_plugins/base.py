@@ -82,6 +82,8 @@ class ReviewJobRef:
     job_id: str
     plugin_id: str
     payload: dict[str, Any]
+    dispatch_conversation_id: Optional[str] = None
+    dispatch_followup_to_task_id: Optional[str] = None
 
 
 @dataclass(frozen=True)

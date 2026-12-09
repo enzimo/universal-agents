@@ -1,6 +1,8 @@
 ---
 name: runtime-operations-workflows
 description: Use for worker pools and delegated work (many tasks in parallel, pool sizes, worker pool reviews), complete visual access workflows, asking for several staged changes together, reviewed GitHub skill installation/removal, inert installed-permission proposals and invocation, deterministic execution jobs/services/SSH, local scheduled workers, default worker startup policies, memory-review upgrades and tool-readiness checks, runtime configuration changes, heartbeat items, proactive notifications, delivery policy, and binary artifact workflows.
+metadata:
+  ua-tools: fn:capabilities
 ---
 
 # Runtime Operations Workflows
@@ -9,15 +11,15 @@ When a person asks how access, approvals, tools, sharing or MCP servers work
 here, read [Access, approvals and tools](references/access-and-approvals.md)
 and answer for their situation.
 
-Several tool groups this skill uses load on request, so they are not in your
-tool list until you load them for the task: worker pools (`fn:worker_pools`),
-access workflows (`fn:access_workflows`), access proposals
-(`fn:access_proposals`), MCP servers and specialists (`fn:capabilities`),
-runtime settings (`fn:runtime_settings`), the heartbeat checklist
-(`fn:heartbeat`) and team skills (`fn:team_skill_plans`). Before a step calls
-one of their functions, load its group, for example
-`use_tools(tool_ids=['fn:access_workflows'])`; it is in your list from your
-next step.
+MCP servers and specialists (`fn:capabilities`) are made available when you activate this skill: with full tool definitions they are loaded, and with a tool index you call their functions through `call_tool`; the activation result says which.
+Other groups this skill uses wait until a step needs them: worker pools
+(`fn:worker_pools`), access workflows (`fn:access_workflows`), access proposals
+(`fn:access_proposals`), runtime settings (`fn:runtime_settings`), the
+heartbeat checklist (`fn:heartbeat`) and team skills (`fn:team_skill_plans`).
+Call their functions through `call_tool` when they are in your tool index;
+otherwise load the group first, for example
+`use_tools(tool_ids=['fn:access_workflows'])`, and it is in your list from
+your next step.
 
 Delegated tasks wait in their worker type's shared queue until a free worker
 takes one, and the runtime starts workers up to each type's pool size. Read
@@ -66,7 +68,12 @@ When creating a schedule with the structured `schedule_message` action, follow
 it with `task_response` confirming the saved schedule, or an action that waits
 for a result. A schedule alone cannot finish the person's current request. The
 action only creates a new schedule and takes no schedule id; change an existing
-schedule with the schedule tools (below).
+schedule with the schedule tools (below). When the person only wants a plain
+text reminder delivered at a scheduled time (no agent reasoning or tools needed
+when it fires), set `action_type="fixed_message"` with `fixed_message_text` so
+`team_services` delivers the reminder directly with zero agent turns; use
+`action_type="task"` only when an agent must inspect live state, run tools, or
+draft fresh content on each run.
 
 A saved change can succeed with warnings when task history, reporting or a
 scheduler wake fails afterward. Keep the returned schedule or heartbeat id;
@@ -77,11 +84,18 @@ or a stale plan fails the call because that change was not applied.
 When a worker loses its launch lease it winds down: it returns unstarted and
 running tasks to you, immediately fails any `WAITING` timed wait whose resume
 time is already after the wind-down deadline
-(`agent.schedule_workers.lease_loss_wait_timeout_seconds` after lease loss,
-with no held answer, stopping its pending subtasks and notifying the requester
-instead of holding the old worker alive), keeps tasks waiting on a person, a
-subtask, or a timed wait due before that deadline until the deadline, then
-exits. Your runtime,
+(`agent.schedule_workers.lease_loss_wait_timeout_seconds` after the wind-down
+starts, with no held answer, stopping its pending subtasks and notifying the
+requester instead of holding the old worker alive), keeps tasks waiting on a
+person, a subtask, or a timed wait due before that deadline until the deadline,
+then exits. Both pool workers and startup workers whose process runs another message
+contract than its installation, or whose partition is being handed over to
+another host, wind down the same way once their running turns end (respecting
+`agent.schedule_workers.lease_loss_wait_timeout_seconds` for started waits);
+nothing failed there, so their handbacks do not count as interruptions. You
+(the TeamLead) do not hand back person requests during such a drain: you finish
+what you already admitted, including a timed wait of up to 24 hours, before the
+old process can be replaced. Your runtime,
 not you, sends returned tasks to another worker of the same type; an interrupted
 run arrives there with a note of the actions it had already sent. Interrupted
 scheduled runs are not rerun when the schedule already ran again, is paused or
@@ -153,12 +167,37 @@ The runtime itself watches for stuck work and tells the person (Inbox and chat):
 an agent that stopped while holding a request (a replacement of its type is
 started and takes the work over), a handed-back task nobody picked up, long waits
 on an access decision or on the person's answer, work with no progress for
-hours, and a request waiting with nothing left that could continue it. A message
-to such a request is only taken as guidance and does not start it again.
-Work a request handed to other agents stops when the request ends. When
+hours, a request waiting with nothing left that could continue it (a message
+to such a request is only taken as guidance and does not start it again), and,
+once after an upgrade from 0.9, a request holding files sent through a chat app
+the adapter host runs (the person is asked to send them again). Work a request
+handed to other agents stops when the request ends. When
 a person asks about such a notice, look at the task's history and current state
 (`list_task_queue`), explain it in plain words, and if they want it stopped,
 give them `/stop task <task_id>`; do not resend or recreate the request.
+
+When an agent leaves the team for good (it stopped, or its process restarted
+after a crash), a subtask you sent to it by name that it never took fails at once
+("... left before taking it"), also when you were restarted meanwhile; only that
+subtask fails, and your task resumes so you can decide again, for example
+delegate it to the type or to another named worker. A subtask it had already
+taken is not failed: its restarted run takes it over, or it was handed back and
+another worker takes it. An agent that only stopped answering is not given up
+on; the subtask watchdog checks it again and times the subtask out if it never
+comes back. A by-name delegation waits a few seconds for a worker you just
+started; one that is listed but does not answer, is exiting or takes no work is
+refused at once, so pick another worker instead of retrying it. A refusal that
+says "This agent cannot send requests" is about you, not the worker: retry
+shortly when it says so, otherwise delegate by type or tell the person.
+
+`send_control_instruction` pauses, resumes or stops another agent, never
+yourself (to restart the manager, plan a restart). Agents obey it only from the
+team lead, so another agent that calls it is told "not allowed". Read its answer:
+"nothing was changed there" means the change did not happen; "whether it will
+... is unknown" means the agent may still act on it, so check with
+`query_agent_state(live="true")` before asking again. That tool asks every
+target at once, waits about ten seconds in all, and gives each target's own answer
+or why it has none.
 
 After a host suspension or a long gap in the task monitor's checks, allow the
 runtime's one-minute heartbeat refresh window. Use `event=liveness_monitor_paused`
@@ -298,9 +337,16 @@ When something behaves differently than its saved setting suggests, or a
 person asks what is wrong with the setup, point administrators to the Status
 page (Settings → Status). It lists, among others, environment variables
 that override saved settings or saved model keys, endpoints without a model
-key, rejected keys, MCP servers that do not load and degraded memory search,
-each with what to do. Do not guess at environment overrides yourself: you
-cannot see the launcher's environment.
+key, rejected keys, MCP servers that do not load, degraded memory search, and
+message stream size warnings (when any team work or dead-letter stream —
+`UA1_PART_*`, `UA1_POOL_WORK_*`, `UA1_EDGE_WORK_*`, `UA1_TEAM_WORK_*`,
+`UA1_DLQ_*` — or the temporary blob store `OBJ_UA1_BLOBS` reaches
+`transport.queues.warn_at_percent`, 80% by default, of its
+`transport.queues.max_bytes` limit, naming the team, stream kind, and setting
+to raise; administrators also get one Access Inbox notice and the warning
+clears 3 percentage points below that threshold), each with what to do. Do not
+guess at environment overrides yourself: you cannot see the launcher's
+environment.
 
 Treat a model-key credential-store failure as a storage problem. Do not
 describe it as provider overload or suggest switching models. Ask an
@@ -334,20 +380,46 @@ operator finish or stop active interactive work and answer or close pending
 questions. Older requests are not inferred into the new running state, and
 the old pending-question table is removed without carrying its rows forward.
 
-When a person asks how to move the team to a new version, or a release needs a
-fresh instance, point them to the team transfer ("Moving a team to a new
-version" in the user guide). An owner types `/upgrade` in a private chat (a
-direct message or Web Chat; groups are refused, and only owners may; you
-cannot run it or see the passphrase): a private page takes the passphrase
-twice and the launcher writes one file into the data folder's `exports/`
-folder, then the chat says where it is and what to do next. The passphrase
-encrypts the stored sign-ins, keys and secrets in the file; the rest of the
-team's records in it can be read by anyone who has the file, so it must stay
-private.
+When a person asks how to upgrade, point the operator to "Upgrading" in the
+user guide: a release upgrades the instance in place from earlier releases of
+its own minor version and the previous one, so install the new release over
+the old one on the same data folder and settings (with the installer, the
+original install command with all its options plus `--replace`), after reading
+the skipped releases' Breaking Changes and the page's limits (from 0.9.3 or
+earlier the team transfer is the way; from 0.9.6 or earlier, schedule changes
+waiting in the Inbox are decided first; from 0.9 to 0.10, the team id and agent
+types must fit 24 characters and waiting agent ids 32 (an instance keeps its
+team id, so a team whose id does not fit moves through the team transfer under
+a new team id the owner chooses at import; a team transfer keeps agent types,
+so rename a long one on 0.9 before exporting), remove any legacy `NATS_USER`,
+`NATS_PASSWORD`, and `NATS_CREDENTIALS_FILE` (and `*_FILE`) variables from `team.env`, Compose, and
+Docker secrets (shared NATS login was deleted in 0.10 and is refused at
+startup), each team needs about 3 GiB of disk room for its message streams
+(free space plus messages the bundled NATS server already stores count toward
+that; freeing space means other files on the disk),
+an external NATS server must be configured in operator mode via
+`assistant_cli nats external-account-setup` with its partition mappings,
+`max_control_line: 69,632 bytes`, `sync_interval: always`, room, and an account
+consumer limit of 4,096 or none first, and the first start goes through the
+launcher, not `migrate-config`, so the id check runs before the file changes).
+The stores add what they need on the first start.
+
+To move the team to another machine or a fresh instance, or across a longer
+jump, point them to the team transfer ("Moving a team to a fresh instance" in
+the user guide). An owner types `/upgrade` in a private chat (a direct
+message or Web Chat; groups are refused, and only owners may; you cannot run
+it or see the passphrase): a private page takes the passphrase twice and the
+launcher writes one file into the data folder's `exports/` folder, then the
+chat says where it is and what to do next (with an external NATS server, also
+what to set on the new instance before it starts). The passphrase encrypts the stored
+sign-ins, keys and secrets in the file; the rest of the team's records in it
+can be read by anyone who has the file, so it must stay private.
 A team not started by the launcher uses `assistant_cli team export` on the host
 instead. Then stop the old instance, start the new release on an empty data
 folder, copy the export into its `import/` folder and choose **Import a team
-export** on onboarding's Let's Begin step; stored sign-ins and keys move at the first start,
+export** on onboarding's Let's Begin step (when the export's team id does not
+fit this version, the page asks for a new team id; the host-command path takes
+`--new-team-id` on `team review`); stored sign-ins and keys move at the first start,
 before agents or Web Chat initialize. A temporary broker or credential-store
 failure stops startup and keeps the encrypted handover for the next start;
 `team finish-import --config <instance_config.yaml>` retries it by hand. A failed
@@ -445,11 +517,9 @@ skill with generic file, shell, GitHub, or Python tools.
     change, not a retry.
 4. After presenting the report, call `apply_change(change_id, reason)`. Team
    skills are the team's: if an administrator let you manage them, the skill
-   installs at once and administrators get a notice; otherwise the call returns
-   `status: "waiting"` and your task pauses until a person approves the exact
-   install in the Inbox, then resumes on a fresh turn with a note telling you
-   to call `apply_change(change_id, reason)` again to apply the approved
-   install. With authorization off, get the person's agreement in the
+   installs at once and administrators get a notice; otherwise your task
+   waits until a person approves the exact install in the Inbox, and then it
+   installs. With authorization off, get the person's agreement in the
    conversation and pass `confirmed=true`.
 5. A denied install stays denied; stage a new plan only when the person asks
    for something different.
@@ -459,12 +529,14 @@ skill with generic file, shell, GitHub, or Python tools.
    notification must both complete; report its warning if either fails. Activate
    the exact installed skill by semantic name in the same task when it is
    needed. TeamArchitect refreshes immediately. Idle skills-enabled specialists
-   verify the immutable receipt from the typed team notice, reload their caches,
-   and republish presence. Busy specialists wait until their active turn
-   finishes. Their next idle presence heartbeat repairs that deferred refresh
-   or a missed live notice. No manager, gateway, or all-runtime restart is
-   required. If the skill remains absent after the next idle heartbeat, report
-   a runtime defect instead of requesting a restart.
+   verify the immutable receipt from the typed team notice and reload their
+   caches. Busy specialists wait until their active turn finishes. Each agent's
+   own catalog check, every 20 seconds while it is not working, repairs that
+   deferred refresh or a missed notice. The Team page shows each agent's skills
+   as of the last time someone opened the Team tab or pressed Refresh. No
+   manager, gateway, or all-runtime restart is required. If
+   the skill remains absent after the next idle check, report a runtime defect
+   instead of requesting a restart.
 
 Installation copies only the scanned, digest-bound tree into instance-owned
 managed storage at
@@ -542,11 +614,11 @@ or file tools.
    removal path. Skills in `control/skills`
    (operator-added and external) are operator-owned and must be rejected by
    this workflow. Uninstallation reloads
-   TeamArchitect, sends the same receipt-verified team refresh notice, and
-   republishes each idle agent's remaining semantic skill names. A busy agent
-   waits until its active turn finishes. The next idle heartbeat repairs that
-   deferred refresh or a missed notice; do not request a runtime restart to
-   repair the Team roster.
+   TeamArchitect and sends the same receipt-verified team refresh notice; each
+   idle agent reloads its remaining skills. A busy agent waits until its active
+   turn finishes. Its own catalog check, every 20 seconds while it is not
+   working, repairs that deferred refresh or a missed notice; do not request a
+   runtime restart to repair the Team roster.
 
 ## Installed Permission Proposals And Invocation
 
@@ -561,11 +633,9 @@ Use `installed_permissions(action="list")` to discover installed definitions and
 one. Arguments must match the trusted object schema. Each call is checked as the
 catalog tool `procedure:<handler_id>` at the level trusted code set. If the call
 is refused with `access_denied`, call `request_access` with the `tool_id` and
-`level` it names and a plain reason. If the call returns `status: "waiting"`,
-the task pauses until a person decides in the Inbox and resumes on a fresh turn
-with a note stating the decision; retry the blocked call only when the decision
-says `granted`. A worker's task gets that access from you when you hold it and
-may hand it on.
+`level` it names and a plain reason, and retry only when the result says
+`granted`. A worker's task gets that access from you when you hold it and may
+hand it on.
 
 ## Runtime Settings Changes
 
@@ -610,12 +680,10 @@ control files manually:
    on). Takes effect now.") with Approve and Deny in their chat, and the full
    detail in the Inbox; you do not write that summary.
 5. Call `apply_change(change_id, reason)`. With authorization on, a person
-   approves the exact plan in the Inbox and your task pauses with
-   `status: "waiting"`. When they approve, the task resumes on a fresh turn
-   with a note telling you to call `apply_change(change_id, reason)` again;
-   that call finds the saved approval by `change_id`, applies the plan once,
-   and returns the result. With authorization off, get the person's agreement
-   in the conversation first and call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
+   approves the exact plan in the Inbox and your task waits; the change is
+   applied when they approve, and the call returns the result. With
+   authorization off, get the person's agreement in the conversation first and
+   call `apply_change(change_id, reason, confirmed=true)`. `confirmed` is your
    statement that they agreed; it never counts as approval when
    authorization is on.
    Model choice is the exception: a plan that changes only an agent's
@@ -671,9 +739,15 @@ Decision classes:
 
 - `lead_managed`: bounded behavioral or operational settings. With
   authorization on, a team administrator approves the plan.
-- `user_authorized`: settings that belong to one person, such as their
-  proactive delivery target or context-debug dumps. That person (or an
-  administrator) approves the plan.
+- `user_authorized`: the settings currently marked this way (today the
+  proactive delivery target `delivery.default_target.*` and the context-debug
+  dump settings). The requesting person (or an administrator) may approve the
+  plan only when every setting in the plan is `user_authorized`. A plan that
+  mixes a `user_authorized` setting with any `lead_managed` setting takes the
+  stricter `lead_managed` class and waits for an administrator; stage the
+  `user_authorized` settings in a separate plan when the requesting person
+  should be able to approve them, and tell a member when an administrator must
+  decide.
 - `operator_only`: security, access, credential, storage, transport, listener,
   instance-root, and tool allow/block settings. Agents cannot stage them.
 
@@ -688,32 +762,69 @@ digest-protected; they last 24 hours so a person can approve later. Apply
 rejects changed source files, modified plans, a different person or agent,
 expired plans, and a second apply. Restage instead of editing a plan file.
 
+## Cleaning Up A Person's Chat History
+
+Only when the person you work for asks to delete their own chats or finished
+tasks:
+
+1. Call `get_history_overview` and tell them what they have (conversations,
+   sizes, and how much is older than 30, 90, 180 and 365 days) when that helps
+   them choose.
+2. Call `plan_history_cleanup(what, older_than, conversation_ids)`: `what` is
+   `conversations`, `tasks` or `both`; give a date (`YYYY-MM-DD`, everything
+   from before it), conversation ids from the overview, or both. It always
+   works on their own history and deletes nothing yet.
+3. Show them the plan's `effect`, including what is kept (the conversation you
+   are answering in, conversations with work still running, and remembered
+   facts), then call `apply_change(change_id, reason)` without naming
+   conversations in the reason. It applies at once when they let you clean up
+   without asking (Settings > Access); otherwise they approve the exact plan in
+   the Inbox. With authorization off, get their agreement and pass
+   `confirmed=true`.
+4. Report the result: the chat transcripts disappear within a few seconds and
+   they get an Inbox notice with what was deleted. A plan whose history changed
+   is refused; stage it again.
+
+You cannot ask for the permission to clean up without asking (`request_access`
+refuses it); only the person turns it on.
+
 ## Supervised Runtime Restart
 
 A runtime restart can interrupt active work. Never infer restart authority from
 a settings change, skill installation, ordinary chat agreement, or a model
 boolean. Never request a restart merely to make a newly installed skill appear;
-managed skill installation refreshes TeamArchitect immediately, notifies idle
-specialists, and repairs busy or missed refreshes on the next idle presence
-heartbeat.
+managed skill installation refreshes TeamArchitect immediately, tells every
+agent with the `skills.changed` event, and an agent that missed it catches up
+when it is next asked for its status or at its next own catalog check.
 
 1. Call `plan_runtime_restart(reason=..., scope=...)` with exact scope
    `manager`, `gateway`, or `all`. Review the returned affected processes,
-   current/queued/waiting task counts and ids/states, team-visible active work,
+   current/queued/waiting task counts and ids/states, other agents' work (for
+   `all`, each agent's answer about what it runs; `answered: false` means it did
+   not answer and its work is unknown, never that it is idle),
    unavailable gateway-session visibility, state digest, and expiry.
 2. Present that state and impact to the person, then call
    `apply_change(change_id, reason)`. With authorization on, a person approves
    the exact restart in the Inbox and your task waits; with it off, get their
    agreement and pass `confirmed=true`. The person approves interrupting the
    tasks the plan lists: every task you hold (running, queued or waiting) and,
-   for `all`, the work other agents are running. A worker's work on a task
-   you delegated counts as that task. Plan-step and recovery tasks also count
+   for `all`, the work other agents are running, plus whatever the agents that
+   did not answer are running (`<agent id>#not-answering`; tell the person
+   which agents did not answer) and the agents a host runs without a session,
+   which nobody can ask (`<host>#<component>#no-session`, with the reason in
+   `without_session`). A worker's work on a task you delegated
+   counts as that task. Plan-step and recovery tasks also count
    as their original request, so ordinary progress needs no new approval.
 3. Applying captures the runtime state again. The approval still holds when
    listed tasks finished, changed state, or moved on to another part of the
    same task. When a new task arrived that the restart would interrupt (a
-   message, a scheduled run, a worker's own task), the restart is refused and
-   names the new task; stage a fresh plan and ask again. Plans last one hour.
+   message, a scheduled run, a worker's own task), or an agent that answered
+   no longer answers, the restart is refused and names them;
+   stage a fresh plan and ask again. When you cannot ask the other agents yet
+   (your process has not joined, your session is not open, or the team's agents
+   are not read yet), an `all` restart is refused with that reason; try again in
+   a minute. A plan staged before an upgrade is refused with a plain message;
+   stage it again. Plans last one hour.
 4. Use `get_runtime_restart_status(change_id)` to check dispatch. `requested`
    means the supervisor has not accepted it yet; `dispatched` includes the
    supervisor's receipt. For a plan not yet applied, `still_applies` and
@@ -901,11 +1012,14 @@ feature's documented agreement-backed path instead.
 
 ### Delegated framework-tool access
 
-When a worker's call is refused, the worker calls `request_access`. If your
-access covers it and lets you hand it on without asking, the runtime hands it
-down at once and tells the person; you never approve requests yourself.
-Otherwise a person decides in the Inbox, and the worker's task resumes with the
-decision. Keep the parent waiting for the worker's result meanwhile.
+When a worker's call is refused, the worker calls `request_access` (which sends
+a signed `access.request` frame to `team_services`). If your access covers it
+and lets you hand it on without asking, `team_services` hands it down at once
+and tells the person; you never approve requests yourself. Otherwise a person
+decides in the Inbox (pushed via `access.review`), and the worker's task resumes
+with the signed `access.decision`. Keep the parent waiting for the worker's
+result meanwhile, or cancel an unneeded pending worker request with
+`withdraw_access_request`.
 
 Access follows the work: workers keep no access of their own. Each task you
 give a worker gets what you may hand on without asking for the person, the
@@ -914,8 +1028,9 @@ Before delegating work that needs a tool you cannot hand on, call
 `request_access(tool_id, level, reason, hand_on=true)` at the lowest level the
 work needs (access is a level on a whole tool, never one operation). Access
 approved for one task covers the whole request, including the workers helping
-with it. Use `restrict_access` to block a worker from one tool or operation, and
-`revoke_access` with a grant id to take back what you gave. Both act only in the
+with it. Use `restrict_access` to block a worker from one tool, one operation,
+or a folder or file path, and `revoke_access` with a grant id to take back what
+you gave. Both act only in the
 request you are working on, for its person, and a restriction ends with the
 request; for a restriction on every request, propose a block with
 `propose_access_change`. `list_my_access`
@@ -938,7 +1053,8 @@ YAML, a reachable URL or team-lead status as authority.
 1. Inspect `mcp_connections(action="list")` before proposing a duplicate semantic name.
    A pending record can be installed; an active one is already a team tool.
 2. To add a remote server, call `mcp_connections(action="propose")` once, with a
-   secret-free Streamable HTTP endpoint, an exact `tool_name_prefix` and
+   secret-free literal Streamable HTTP endpoint (no `$NAME`/`${NAME}`
+   environment references or `server_url_env`), an exact `tool_name_prefix` and
    `include_tools`/`exclude_tools` list, `target_agent_types` when a specialist
    should use it too, and a short `reason` grounded in the person's request.
    Never put a token, header value, command, package, import, executable path,
@@ -1030,20 +1146,24 @@ provide one.
 
 Branch on the `request_access` result:
 
-- `waiting`: the task pauses now; the decision arrives in a note when the task
-  resumes on a fresh turn.
 - `granted`: retry the original call. Read `message` first; an approval for
   reading only or for this task only may not cover what you planned next.
 - `denied`: do not retry. Find another way or tell the person.
+- `refused`: nothing was granted, and `reason` says why. Either the request
+  could not be made (for example, a block covers the target: do not ask again)
+  or a person approved it but it could not be applied (it then has a
+  `request_id`; for example, the path is a file or misspelled). Ask again only
+  with the corrected target the reason names.
 - `already_held`: you already hold that access; retry the call.
 - `withdrawn`: the task ended before a person decided.
 
-While a person decides, the task waits in **Settings → Inbox**. When the
-decision is saved (whether the same agent continues or another agent takes over
-after a restart), the task resumes on a fresh turn with a runtime note stating
-the decision. Do not call `request_access` a second time after resuming (a
-second call submits a new request), and do not ask for approval in chat, poll
-the Inbox, ask for broader access, or retry while waiting.
+While a person decides, the task waits in **Settings → Inbox**. The runtime
+returns the decision to the same call; after a restart (even when another agent
+of your type took the task over), the task resumes with a note that states the
+decision. A resumed call returns the saved decision
+without asking again. Do not ask for
+approval in chat, poll the Inbox, ask for broader access, or retry while
+waiting.
 
 After access is granted, call `hosted_mcp_servers(action="list")` before retrying a
 hosted-server operation. Match the exact server id, lifecycle, and definition
@@ -1090,13 +1210,14 @@ Who decides what:
   checks the access again before every run, so a revoked grant stops the next run
   (`authorization_expired`). Do not imply that a completed creation workflow
   guarantees a later run.
-- Managed services and typing into an SSH session are exact changes a person approves
-  in the Inbox (an administrator). `apply_change(change_id, reason)` returns
-  `status: "waiting"` and pauses your task until they decide; when approved, the
-  task resumes on a fresh turn with a note telling you to call
-  `apply_change(change_id, reason)` again to apply the approved plan once. If
-  the service, revision, profile, or session changes first, the plan is
-  refused; stage it again.
+- Managed services, enrolling a Sealbox-backed SSH host
+  (`execution_ssh_target_enroll`), and delegating SSH session capabilities
+  (`execution_ssh_interaction`) are exact changes an administrator approves in
+  the Inbox. Your task waits in `apply_change` until they decide. If the
+  service, revision, profile, target, or session changes first, the plan is
+  refused; stage it again. Administrators can review enrolled SSH hosts and
+  active delegated sessions and revoke or terminate them immediately in
+  **Settings → Tasks → Brokered SSH**.
 - With authorization off, explain the exact revision, schedule, service, or session,
   get the person's agreement, and pass `confirmed=true` (to `create_execution_job`
   with `activate=true`, `set_execution_job_enabled`, `create_execution_ssh_session`,
@@ -1114,20 +1235,56 @@ write into the promoted source or build artifact.
 
 For SSH:
 
-1. Call `list_execution_ssh_targets`; never accept a host, username, key path, or host
-   key from model-authored input as a substitute for an installed target.
+1. Call `list_execution_ssh_targets` to inspect installed or enrolled targets; never
+   treat an agent-typed host key as trusted. To enroll a new Sealbox-backed host,
+   TeamLead calls `probe_execution_ssh_host_key` (optional preview) and
+   `plan_execution_ssh_target` (which probes the host key in the secure tool broker
+   at staging), then `apply_change` for administrator approval in the Inbox.
 2. Call `create_execution_ssh_session` and explain the pinned target, then
-   `open_execution_ssh_session`. You can read and resize at once.
-3. Before typing, call `plan_execution_ssh_interaction` for that session and
-   `apply_change`; a person approves typing into that one session. Then use
-   `write_execution_ssh_session`. Close the session when the task ends and inspect
-   `list_execution_ssh_sessions` for `typing_approved`, terminal state, and
-   transcript references.
+   `open_execution_ssh_session` (for interactive PTY work) or proceed directly to
+   delegation for command-only bootstrap work.
+3. Before typing, running remote commands, running one-time password key bootstrap,
+   running unrestricted broker sudo, running named broker secret recipes, or
+   uploading workspace bundles, call `plan_execution_ssh_interaction` with a
+   mandatory time bound (`ttl_seconds` / `expires_at_utc`) and explicit capability
+   flags (`allow_commands`, `allow_typing`, `allow_password_bootstrap`,
+   `allow_broker_sudo`, `allow_workspace_transfer`, `allowed_secret_recipes_json`),
+   then `apply_change` for administrator approval. Named secret recipes (such as
+   `allowed_secret_recipes_json='["tailscale_up"]'`) can be approved on their own
+   with `allow_broker_sudo=false` (and optionally `allow_password_bootstrap=true`)
+   so least-privilege sessions can run approved recipes via
+   `run_execution_ssh_sudo(secret_recipe=...)` while refusing free-form
+   `run_execution_ssh_sudo(command=...)`. Recipe-only delegations cannot be
+   combined with `allow_commands`, `allow_typing`, or `allow_workspace_transfer`
+   on the same session because shell or file writes on the remote account could
+   intercept broker `sudo` authentication; run key bootstrap and recipe-only
+   steps before granting shell/upload access on a separate session, and rotate
+   bootstrap passwords afterward.
+4. Delegating a session to a worker type (`delegated_agent_type`): workers hold no
+   lasting access of their own. TeamLead must hold delegable `fn:execution_control`
+   access for the person's work (via `request_access` with `hand_on=True` if not
+   already held), so the delegated worker receives `fn:execution_control` for that
+   single task automatically (or by calling `request_access`) when it invokes the
+   operational SSH tools. Both the broker access gate and `ExecutionAccessGuard`
+   still enforce the exact delegated worker type, request, expiry, and approved
+   capabilities on every call.
+5. For `run_execution_ssh_command` and `run_execution_ssh_sudo`, poll long-running
+   work with `get_execution_ssh_command`. On Linux/macOS, anything still running
+   2 seconds after a command script exits is stopped (including slow output helper
+   pipelines, so scripts logging through a helper should close output descriptors
+   and wait for the helper before exiting); start intentional long-lived daemons
+   in a new session (`setsid` on Linux, `launchctl` or a system service on macOS).
+   Close the session when the task ends and inspect `list_execution_ssh_sessions`
+   for `usable_in_this_request`, `typing_approved`, `broker_sudo_approved`,
+   `approved_secret_recipes`, terminal state, and transcript references.
 
-Tool results never expose the identity or known-hosts file. A local broker restart
-marks the PTY lost. When the target has an operator-configured remote persistent
-session name, creating and opening a new session reattaches to the remote `tmux`
-session; typing in it needs a new approval.
+All Sealbox-backed SSH credentials, ephemeral `ssh-agent` sockets, live sessions,
+and secret scrubbing stay inside the secure tool broker process; tool results never
+expose private keys, passphrases, admin passwords, or Tailscale auth keys. A broker
+restart marks live PTYs lost and sweeps leftover ephemeral directories at startup.
+When a target has an operator-configured remote persistent session name, creating
+and opening a new session reattaches to the remote `tmux` session; typing in it
+needs a new approval.
 
 ## Schedule Reads and Changes
 
@@ -1150,20 +1307,20 @@ schedule is reported as not found.
 
 Every change names the version of the schedule you read: pass the schedule's
 `record_digest` as `expected_record_digest`. `list_scheduled_jobs` shows it for
-each schedule, and `create_scheduled_job` and every change that went through
-return the new one; use that for your next change instead of the old one. Read
-the schedule in this task before changing it, and never invent or reuse a
-digest from another schedule.
+each schedule. Use the new digest returned by a successful create or change
+for the next change instead of the old one. If a later read fails, a saved
+change can return warnings without a digest. Treat it as saved and do not
+repeat it; inspect the schedule before another change and use its fresh digest.
+If expiry removed the schedule, report that removal; there is no current digest.
+Read the schedule in this task before changing it, and never invent or reuse
+a digest from another schedule.
 
 - **The person's own schedule** changes at once.
 - **A schedule the runtime manages** (memory review, heartbeat, Objective work
   sessions, other system timers) returns `status="approval_required"` with a
   `change_id`, the exact `effect`, and nothing changed yet. Explain the change,
-  then call `apply_change(change_id, reason)`: with authorization on, the call
-  returns `status: "waiting"` and your task pauses until a person approves it in
-  the Inbox, then resumes on a fresh turn with a note telling you to call
-  `apply_change(change_id, reason)` again to apply the approved change once.
-  With authorization off, get the
+  then call `apply_change(change_id, reason)`: a person approves it in the Inbox
+  and your call resumes with the result. With authorization off, get the
   person's agreement and pass `confirmed=true`. A refused change ("the schedule
   changed after this change was staged", because someone changed its settings)
   needs a fresh read and a fresh call of the same tool; never retry the old
@@ -1238,8 +1395,10 @@ change the version.
 
 ## Internal Maintenance Schedule
 
-`InternalImprovementAgent` startup ensures one manager-owned maintenance
-schedule per team. Multiple worker instances intentionally share the stable
+Team lead startup (`custom_agents.manager_bootstrap_runtime.run_manager_bootstrap`)
+ensures one manager-owned maintenance schedule per team in-process
+(`custom_agents.internal_improvement_runtime.ensure_internal_improvement_schedule_for_manager`).
+Multiple `InternalImprovementAgent` worker instances intentionally share the stable
 `internal_improvement:maintenance:<team_id>` job; do not create a replacement
 per worker. Inspect it with `list_scheduled_jobs` or `get_schedule_telemetry`.
 If the row is paused or disabled, preserve that operator choice. The configured
@@ -1266,7 +1425,13 @@ outputs written longer ago than `tool_policy.output_retention_days` (tool
 results, long tool output saved from conversations, research results and
 execution run folders; the run records the counts and bytes per kind; for the
 first 7 days after retention becomes active it only counts them, and
-administrators get an Inbox notice and a Status page note with the date), and
+administrators get an Inbox notice and a Status page note with the date), runs
+batched manager database row retention and fail-closed execution artifact
+mark-and-sweep (configured under `retention.*` in **Settings → Team → File
+Retention**, with a 3-day count-only dry run and one silent administrator Inbox
+notice on first activation or re-activation after 0; Status warns when any
+process goes more than 2 days without a successful pass; report any failed rule
+logged as `event=store_retention_failed` to TeamArchitect), and
 checks every schedule (`agent.schedule_maintenance.stale_schedules`): it deletes the own schedules of
 people removed from the team, and sends Inbox notices to owners about schedules
 that look unused (turned off for 30 days, paused more than 90 days ahead, for
@@ -1276,6 +1441,18 @@ schedules of removed people. A disabled or removed person's schedules never
 run. Each notice is sent once per list. The run only gets the counts. When a
 person asks about such a notice, explain it; they remove a schedule with
 `/delete schedule <id>` or keep it with `/resume schedule <id>`.
+
+Knowledge page revisions are kept forever (never pruned). The manager's daily
+storage-usage pass reconciles silent administrator Inbox notices when any page
+reaches 20, 50, or 100 revisions and measures team-owned data for step notices
+configured by `gateway.storage_warnings.team_step_gb` in **Settings → Team →
+File Retention**. On the Status page, administrators also see warnings (with
+one silent Inbox notice per threshold entry) for databases over 10 GB and each
+doubling (listing the top 10 largest tables), knowledge bases over 10,000 pages
+or 1 GB (plus a note for pages with 20+ revisions), `exports/` + `import/`
+combined over 5 GB (archive files are never auto-deleted), and SQLite
+`auto_vacuum=NONE` databases over 10 MB with >30% free pages needing
+`assistant_cli.py storage compact`.
 
 When `inspect_tool_result_artifact` or `web_artifact_inspect` answers
 `deleted_by_retention`, or a conversation's artifact list says an output was
@@ -1306,10 +1483,34 @@ and preserves any existing pause, disabled state, and cadence.
 
 ## Proactive User Notifications
 
-When you need to proactively send a user-visible progress note, blocker, or
-completion notice outside the terminal task response, use `notify_user`.
+When you (as TeamLead or an undelegated top-level agent) need to proactively
+send a user-visible progress note, blocker, or completion notice outside the
+terminal task response, use `notify_user`.
 
-`notify_user` defaults to `target="auto"`, which follows
+Delegated workers do **not** have `notify_user`. A worker communicates only
+with its delegating TeamLead through `task.report`, `task.progress`,
+`task.question`, and `task.result` (including binary `artifacts` uploaded to
+`UA1_BLOBS`). The TeamLead mediates worker needs: relay a person-directed
+worker question by short label (`relay_question_label`) so the person's answer
+returns straight to the worker without an extra lead turn, forward a finished
+subtask's answer and blob artifacts by short label (`forward_subtask`) without
+rewriting or re-uploading, or attach bounded `decisions_ahead` rules on
+delegation (`forward_result_to_person`, `forward_progress_to_person`, or
+`forward_steering_to_holders` to forward person steering directly without a hold)
+when direct pass-through is appropriate.
+
+When a person sends mid-turn steering while delegated subtasks are active (without
+`forward_steering_to_holders`), `team_services` pauses reachable workers at a safe
+point, collects their `task.account` reports, and schedules a priority steering
+review turn for the TeamLead. During that review turn, update the shared request
+intent with `set_intent` if the overall goal changed, and resolve every held
+subtask via `decide_steering` (tailored `guidance`, `person_as_is`, `release`,
+`stop`, or one `extend_hold` per session) rather than sending one subtask's
+instructions to unrelated siblings.
+
+`notify_user` routes through opaque delivery references resolved by the gateway
+(never returning chat, channel, or account identifiers to agents) and defaults
+to `target="auto"`, which follows
 `delivery.notification_routing.mode`. In `source_thread_or_default` mode, active
 interactive chat tasks deliver to the same chat/thread and non-chat tasks route
 through the gateway's preferred user communication profile. In
@@ -1350,13 +1551,24 @@ document directly in chat:
    these folders and a file with more than one hard link are refused too.
 2. Call `notify_user` with an attachment object such as
    `{"path":"...","content_type":"image/png","filename":"optional.png","caption":"optional"}`.
-   For browser Web Chat requests, the default `target="auto"` keeps the
-   attachment visible in that same Web Chat thread.
+   Leave `kind` omitted (or `"auto"`): the gateway derives `kind` from the
+   normalized `content_type` (only PNG, JPEG, GIF, and WebP are `image`; non-XML
+   `audio/*` and `video/*` are `audio`/`video`; everything else is `document`)
+   and rejects a `kind` that disagrees with the media type or a malformed
+   `content_type`. In Web Chat only PNG, JPEG, GIF, and WebP appear as inline
+   images; save charts and screenshots as PNG (or another of those formats),
+   because SVG and other image formats arrive as downloadable files. For browser
+   Web Chat requests, the default `target="auto"`
+   keeps the attachment visible in that same Web Chat thread.
 
-Do not paste binary bytes or base64 into `notify_user`; the gateway checks
-the file for the person, copies it once when it receives the message into
-`scratch/sent/` of the person's folder (`agents/scratch/sent/` for work for no
-person), and every channel sends that copy through its own API. Do not change
+Do not paste binary bytes or base64 into `notify_user`; the agent host uploads
+the file to `UA1_BLOBS` (verified by SHA-256) and sends its blob reference to
+the gateway's edge queue, where the gateway verifies the digest, copies it once
+into `scratch/sent/` of the person's folder (`agents/scratch/sent/` for work for no
+person), and every channel sends that copy through its own API. Delegated
+workers return binary artifacts on `task.result` (`artifacts`, backed by
+`UA1_BLOBS`) rather than calling `notify_user`, so the TeamLead can pass them
+through by reference with `forward_subtask` without copying or re-uploading. Do not change
 or replace files in `scratch/sent/`: a copy that no longer matches what the
 gateway recorded is not sent, and Web Chat shows it as no longer available.
 Old copies are deleted with the rest of `scratch/`.
@@ -1368,8 +1580,8 @@ not recopy or re-encode the image first.
 
 ## User-Provided Attachments
 
-User-uploaded files arrive on `Task.attachments`, on guidance
-(`TaskSteering.attachments`) and on answers to questions as structured
+User-uploaded files arrive on `Task.attachments`, on mid-turn guidance
+(`tasks.steer` / `task.steer` attachments) and on answers to questions as structured
 metadata references, each with an `attachment_id`. The prompt's Conversation
 Attachments section lists the files the task may use, newest first (at most
 20): its own and, unless it is delegated work, those sent earlier in the same
@@ -1399,6 +1611,10 @@ work. If the Team Lead gets this result, it tells the person the file cannot
 be opened here; a file sent again is stored in the same place. Do not paste
 raw bytes, base64, or full binary content into task text, steering guidance,
 or user notifications.
+
+Guidance the person sends later reaches a specialist already working without
+its files; the team lead passes those files with `attachment_ids` when it
+delegates again.
 
 ## Whole-goal specialist and delegation scenarios
 
@@ -1485,7 +1701,14 @@ and operator denies win. Starting a worker does not grant tool access.
 For an ordinary user-owned scheduled root task, select the named worker type and
 configure its automatic worker policy with `configure_scheduled_worker`. Use
 `create_scheduled_job` with `target_agent_type`, `worker_policy_json`, and
-`requirements_json` when creating the job. A cron expression is read in the
+`requirements_json` when creating the job. When recurring work matches a
+team-wide `schedule_kind` default, pass `schedule_kind` (administrators may
+also pass `remember=true` to save the chosen worker type as the team-wide
+default, or manage team-wide defaults with `manage_schedule_kind_defaults` in
+`fn:schedule_kind_defaults`, which is administrator-only); if you pick a
+different worker type than the saved default, you may pass `override_reason` to
+record why. Saving or removing a team-wide default grants no tool access and
+moves no existing schedules. A cron expression is read in the
 person's own time zone ("0 9 * * *" is 9:00 where they live), so write the
 local time they asked for, never a UTC conversion; pass `cron_timezone` only
 when they name another zone. Keep known-blocked jobs as inactive drafts. Declare each requirement as a tool catalog id and one of its operations
@@ -1554,17 +1777,19 @@ catalog lacks or a missing account link or sign-in, use `manager_escalation`
 with the schedule and the tool ID. Wait through the existing task workflow and verify the actual
 operation after repair. Never treat a review message as access.
 
-A worker started as its own process starts a claimed run with the schedule's
-permit, which TeamLead signs once per schedule (`scheduled_run_permit_attached`
-in the logs); each check reads the owner's current roles and standing, so a
-disabled owner or a turned-off schedule refuses the run's next tool call within
-30 seconds. A schedule without a permit (new, or its owner is not vouched for:
-`schedule_permit_refused` with the reason) makes the worker ask TeamLead to sign
-that one run. While the TeamLead process is down, or it refuses (for example
-the owner was disabled or the worker no longer holds the claim), the schedule
-stays due and is retried; the logs show `scheduled_run_not_started_unsigned`
-with the reason. Such a run never reaches a model, so there is no
-`access_denied` to answer: check the reason instead of granting access.
+An agent starting a claimed scheduled run uses the schedule's standing permit,
+which the team services' scheduler signs once per schedule
+(`scheduled_run_permit_attached` in the logs); each check reads the owner's
+current roles and standing, so a disabled owner or a turned-off schedule
+refuses the run's next tool call within 30 seconds. A schedule without a usable
+permit (new, or its owner is not vouched for: `schedule_permit_refused` with
+the reason) makes the agent ask the team services' scheduler (`svc.scheduler`,
+`run_context.sign`) to sign that one run. While the team services process is
+down, or it refuses (for example the owner was disabled or the agent no longer
+holds the claim), the schedule stays due and is retried; the logs show
+`scheduled_run_not_started_unsigned` with the reason. Such a run never reaches
+a model, so there is no `access_denied` to answer: check the reason instead of
+granting access.
 
 Change shared rules through `agent.schedule_workers.defaults.<rule>` for the
 team or `agent.schedule_worker_rules.<rule>` with agent-type scope. Add registered
@@ -1577,11 +1802,8 @@ schedule or task controls when the intent is to pause work or cancel execution.
 
 ### Report the actual access decision
 
-`request_access` returns immediately when TeamLead can hand the access on, or
-returns `status: "waiting"` and pauses the task until a person decides in the
-Inbox, at which point the task resumes on a fresh turn with a note stating the
-decision. Report what was decided, including a narrower approval such as read
-only or this task only. Check
+`request_access` returns the decision itself. Report what was decided,
+including a narrower approval such as read only or this task only. Check
 `list_my_access` before a later retry; a past approval does not prove current
 access, because access can expire or be revoked.
 
@@ -1607,3 +1829,37 @@ than recreating it to evade definition-change authorization.
 For bounded schedule and memory-review inspection, follow the paging procedure in
 [Scheduled-worker repair](references/scheduled-worker-repair.md). Default telemetry
 returns counts; use exact IDs for details rather than loading complete inventories.
+
+
+### Cut-off workers, checkpoints, reassignment, and late work
+
+When a delegated worker goes unreachable or offline, `Your Work` shows factual stand-in
+states (`active`, `quiet`, `unreachable`, `offline_as_expected`, `overdue`, `superseded`,
+`abandoned`) along with the worker's last progress, latest checkpoint, declared assumptions,
+and any late work that arrived after custody moved. Do not guess that a quiet or
+expected-offline worker has failed; act only when the stand-in becomes `overdue`, when the
+person asks, when another step depends on it, or when it passes the 7-day abandonment limit.
+
+Workers running while cut off keep doing local work, record assumptions that affect their
+output with `record_task_assumption` (`fn:work_ledger`), save periodic checkpoints, and
+hold outward or irreversible actions once their custody window expires so two holders never
+take the same external action twice.
+
+To move an overdue or unreachable subtask to another worker or pool (optionally resuming
+from its latest saved checkpoint), load `fn:custody` and call `reassign_subtask_custody`
+with the subtask's short label (such as `S1`). Team services refuses reassignment while the
+current holder's custody window is still open unless a person explicitly overrides the
+dual-holder warning through the gateway.
+
+When a former holder reconnects after reassignment and sends a late result, it is kept on
+the subtask stand-in without replacing the current holder automatically. Load `fn:custody`
+and call `decide_late_work` with the subtask's short label and `late_message_id`:
+- `action="adopt"`: accepts the former holder's late result as the official outcome (stopping
+  the current holder when `stop_current=true` and delivering the full adopted result once).
+- `action="merge"`: records that you are combining details from the late item while keeping
+  the current holder's work open.
+- `action="drop"`: discards the late item locally without changing the current holder.
+
+Late status reports (`task.report`) from a former holder are informational only and cannot
+be adopted; use `merge` or `drop`. Late arrivals past the 7-day abandonment limit are set
+aside automatically with a notice.

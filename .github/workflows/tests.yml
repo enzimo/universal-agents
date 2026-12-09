@@ -1,20 +1,12 @@
 name: Test Profiles
 
+# CI runs only for published release candidates (vX.Y.Z-rc.N tags) and when
+# started by hand. Pull requests and branch pushes start no CI; run the
+# relevant tests locally before pushing (docs/LOCAL_CI.md, "When CI runs").
 on:
-  pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docker-compose-setup.html'
-      - 'user_docs/**'
-      - 'mkdocs.yml'
   push:
-    branches:
-      - main
-    paths-ignore:
-      - '**/*.md'
-      - 'docker-compose-setup.html'
-      - 'user_docs/**'
-      - 'mkdocs.yml'
+    tags:
+      - 'v*.*.*-rc.*'
   workflow_dispatch:
 
 permissions:
@@ -91,8 +83,13 @@ jobs:
   fast:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
-    # Setup, the full suite, and mandatory cleanup took 63 minutes on the
-    # shared runner. Leave time for cleanup after successful verification.
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [fast, upgrade]
+    # Each profile gets its own budget: one suite plus setup and cleanup
+    # took 63 minutes on the shared runner. Never run both within that budget.
+    # Checks that do not depend on the database run once, in the fast profile.
     timeout-minutes: 75
     steps:
       - name: Require managed local runner
@@ -115,6 +112,7 @@ jobs:
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Validate the shipped access policies
+        if: matrix.profile == 'fast'
         run: >-
           target/debug/ua-cedar-authorizer validate-access
           --policy ua_definitions/access/cedar/policies.cedar
@@ -122,6 +120,7 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --require-hashes -r requirements-dev.lock.txt
       - name: Install and smoke-test isolated SkillSpector
+        if: matrix.profile == 'fast'
         run: |
           # The scanner removes LD_LIBRARY_PATH at its process boundary. The
           # provisioned system Python works without setup-python's loader path.
@@ -130,19 +129,21 @@ jobs:
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
           .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/runtime-operations-workflows --no-llm --format json >/dev/null
       - name: Run reviewed GitHub skill-installation canary
+        if: matrix.profile == 'fast'
         run: >-
           python tests/live_skill_installation_canary.py
           --scanner .ci-skillspector/bin/skillspector
           --evidence-output test_results/skill_installation_canary/evidence.json
       - name: Test runner resource lifecycle
+        if: matrix.profile == 'fast'
         run: python -m unittest discover -s .github/runner -v
       - name: Run hermetic test profile
         # Report the first failure before a later timeout can hide its details.
-        run: ./scripts/run_tests.sh fast -q -x --tb=short --durations=20
+        run: ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
       # Verification above is mandatory. Archiving its evidence is optional.
       - name: Upload reviewed skill-installation evidence
         id: canary-evidence
-        if: always()
+        if: always() && matrix.profile == 'fast'
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -172,7 +173,7 @@ jobs:
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm ci --no-audit --no-fund
       - name: Test browser page lifecycle
-        run: node --test tests/browser_lifecycle.test.mjs tests/access_inbox.test.mjs tests/access_map.test.mjs tests/chat_links.test.mjs tests/chat_delivery.test.mjs tests/workflow_page.test.mjs tests/config_editor.test.mjs tests/knowledge_page.test.mjs tests/team_transfer_review.test.mjs
+        run: node --test tests/browser_lifecycle.test.mjs tests/access_inbox.test.mjs tests/access_map.test.mjs tests/chat_links.test.mjs tests/chat_delivery.test.mjs tests/chat_attachments.test.mjs tests/workflow_page.test.mjs tests/config_editor.test.mjs tests/knowledge_page.test.mjs tests/team_transfer_review.test.mjs tests/chat_thread_list.test.mjs tests/chat_thread_menu.test.mjs tests/chat_thread_preview.test.mjs tests/chat_thread_status.test.mjs tests/agent_trail.test.mjs tests/broker_card_bridge.test.mjs tests/broker_card.test.mjs
       - name: Test Photon sidecar
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm test
@@ -203,8 +204,21 @@ jobs:
         run: cargo build --locked --workspace
       - name: Install dependencies
         run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+      - name: Write the partition mappings for the live NATS server
+        # Protocol 1 hosts subscribe to agents' live control addresses with the partition
+        # token, and the installation authority refuses a server without the mappings.
+        run: python scripts/write_nats_mapping_config.py "$RUNNER_TEMP/nats-config/server.conf"
       - name: Start NATS with JetStream
-        run: python .github/runner/start_service.py nats
+        run: python .github/runner/start_service.py nats --config "$RUNNER_TEMP/nats-config/server.conf"
+      - name: Provide the NATS server binary for isolated permission checks
+        # The alpine image keeps the server in /usr/local/bin. Its own folder keeps
+        # it from shadowing anything else, and the variable makes the live
+        # contract test fail rather than skip when the copy is missing.
+        run: |
+          mkdir -p "$RUNNER_TEMP/nats-bin"
+          docker cp "$NATS_DOCKER_CONTAINER:/usr/local/bin/nats-server" "$RUNNER_TEMP/nats-bin/nats-server"
+          chmod +x "$RUNNER_TEMP/nats-bin/nats-server"
+          echo "LIVE_TEST_NATS_SERVER=$RUNNER_TEMP/nats-bin/nats-server" >> "$GITHUB_ENV"
       - name: Wait for NATS
         run: |
           python - <<'PY'

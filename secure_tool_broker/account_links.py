@@ -56,8 +56,9 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from secure_tool_broker.auth_pages import render_credential_input, render_session_countdown
-from secure_tool_broker.credential_catalog import collect_credential, load_catalog
+from secure_tool_broker.credential_catalog import collect_credential, credential_key_lock, load_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from secure_tool_broker.credential_expiry import format_expiry_label, is_expired
 from secure_tool_broker.redaction import redact_text
 from secure_tools.auth_methods import sign_in_instead_text, tool_sign_in
 from secure_tools.chat_commands import link_command
@@ -240,16 +241,27 @@ def credential_choices(
     tool: ToolDefinitionV1,
     *,
     purpose: LinkPurpose = LinkPurpose.ACCOUNT,
+    now: datetime | None = None,
 ) -> list[dict[str, str]]:
-    """Stored credentials of the owner that have every field the tool uses."""
+    """Unexpired stored credentials of the owner that have every field the tool uses."""
 
     needed = required_fields(tool, purpose=purpose)
     catalog = load_catalog(scope=scope)
-    return [
-        {"credential_key": key, "display_name": credential.display_name, "purpose": credential.purpose}
-        for key, credential in sorted(catalog.credentials.items())
-        if needed <= set(credential.fields)
-    ]
+    choices: list[dict[str, str]] = []
+    for key, credential in sorted(catalog.credentials.items()):
+        if not (needed <= set(credential.fields)):
+            continue
+        if is_expired(credential.expires_at, now=now):
+            continue
+        entry: dict[str, str] = {
+            "credential_key": key,
+            "display_name": credential.display_name,
+            "purpose": credential.purpose,
+        }
+        if credential.expires_at is not None:
+            entry["expires_at"] = credential.expires_at
+        choices.append(entry)
+    return choices
 
 
 # -- "Used by": which agents use the linked account -------------------------------------
@@ -401,8 +413,15 @@ def _confirmation(text: str) -> str:
     )
 
 
+def _choice_option_label(item: Mapping[str, str]) -> str:
+    label = f"{item['display_name']} — {item['purpose']}"
+    expires_at = item.get("expires_at")
+    if expires_at:
+        return f"{label} (deletes {format_expiry_label(expires_at)})"
+    return label
+
+
 def _stored_credential_form(
-    action: str,
     tool: ToolDefinitionV1,
     choices: list[dict[str, str]],
     *,
@@ -415,7 +434,7 @@ def _stored_credential_form(
         return ""
     options = "".join(
         f'<option value="{html.escape(item["credential_key"], quote=True)}">'
-        f"{html.escape(item['display_name'])} — {html.escape(item['purpose'])}</option>"
+        f"{html.escape(_choice_option_label(item))}</option>"
         for item in choices
     )
     gate = purpose is LinkPurpose.GATE
@@ -432,7 +451,9 @@ def _stored_credential_form(
     )
     return (
         '<section class="content-panel"><h2>Use a stored credential</h2>'
-        f'<form method="post" action="{action}">'
+        # No action: the form posts to the page's own address, query included,
+        # so a card (?view=card) stays a card.
+        '<form method="post">'
         f"{digest_input}"
         '<label for="credential_key">Stored credential</label>'
         f'<select id="credential_key" name="credential_key" required>{options}</select>'
@@ -442,7 +463,6 @@ def _stored_credential_form(
 
 
 def _new_credential_form(
-    action: str,
     tool: ToolDefinitionV1,
     request: AccountLinkRequestV1,
     *,
@@ -489,7 +509,7 @@ def _new_credential_form(
     return (
         '<section class="content-panel"><h2>Add a new credential</h2>'
         f"<p>{intro}</p>"
-        f'<form method="post" action="{action}">'
+        '<form method="post">'
         f'<input type="hidden" name="{CREDENTIAL_SOURCE_FIELD}" value="{NEW_CREDENTIAL}">'
         f"{digest_input}"
         f"{inputs}"
@@ -499,7 +519,6 @@ def _new_credential_form(
 
 
 def render_form(
-    session_id: str,
     session: AccountLinkSession,
     tool: ToolDefinitionV1,
     choices: list[dict[str, str]],
@@ -541,7 +560,6 @@ def render_form(
             f"{html.escape(tool.display_name)} to use it, and the credential value never leaves the broker."
         )
     definition_digest = pinned_link_definition(tool, request.purpose).digest
-    action = f"/account-link/{html.escape(session_id, quote=True)}"
     return (
         f'<section class="content-panel"><p class="eyebrow">{eyebrow}</p>'
         f"<h1>{heading}</h1>"
@@ -552,8 +570,8 @@ def render_form(
         f"<p><strong>Reason:</strong> {html.escape(request.reason or 'Not given')}</p>"
         f"<p>{no_access_note}</p>"
         f"{render_session_countdown(session.expires_at, label='This form expires in')}</section>"
-        f"{_stored_credential_form(action, tool, choices, purpose=request.purpose, definition_digest=definition_digest)}"
-        f"{_new_credential_form(action, tool, request, definition_digest=definition_digest)}"
+        f"{_stored_credential_form(tool, choices, purpose=request.purpose, definition_digest=definition_digest)}"
+        f"{_new_credential_form(tool, request, definition_digest=definition_digest)}"
     )
 
 
@@ -565,26 +583,37 @@ def create_link(
     *,
     now: datetime,
 ) -> AccountLinkV1:
-    choices = {item["credential_key"] for item in credential_choices(owner_scope(request), tool, purpose=request.purpose)}
-    if credential_key not in choices:
+    if not credential_key or not CREDENTIAL_KEY_PATTERN.fullmatch(credential_key):
         raise AccountLinkRefused(
             "That credential is not one of the stored credentials offered for this tool.",
             reason_code="account_link_credential_unavailable",
         )
-    link = store.create_link(
-        AccountLinkV1(
-            link_id=new_id("account_link"),
-            team_id=request.team_id,
-            tool_id=tool.tool_id,
-            owner_kind=request.owner_kind,
-            owner_id=request.team_id if request.owner_kind is LinkOwnerKind.TEAM else request.person_id,
-            purpose=request.purpose,
-            credential_key=credential_key,
-            injections=_injections_for(tool, request.purpose),
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
-            created_at_utc=now,
+    scope = owner_scope(request)
+    # Lock on (scope, credential_key) to serialize link creation against
+    # delete_credential, collect_credential, and register_existing_source.
+    # Lock order: _NEW_CREDENTIAL_LOCK (released before create_link) ->
+    # credential_key_lock -> sealbox_record_locks -> _scope_catalog_lock.
+    with credential_key_lock(scope, credential_key):
+        choices = {item["credential_key"] for item in credential_choices(scope, tool, purpose=request.purpose)}
+        if credential_key not in choices:
+            raise AccountLinkRefused(
+                "That credential is not one of the stored credentials offered for this tool.",
+                reason_code="account_link_credential_unavailable",
+            )
+        link = store.create_link(
+            AccountLinkV1(
+                link_id=new_id("account_link"),
+                team_id=request.team_id,
+                tool_id=tool.tool_id,
+                owner_kind=request.owner_kind,
+                owner_id=request.team_id if request.owner_kind is LinkOwnerKind.TEAM else request.person_id,
+                purpose=request.purpose,
+                credential_key=credential_key,
+                injections=_injections_for(tool, request.purpose),
+                created_by=SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
+                created_at_utc=now,
+            )
         )
-    )
     logger.info(
         "Account link created. event=account_link_created link_id=%s tool_id=%s owner_kind=%s purpose=%s person_id=%s",
         link.link_id,

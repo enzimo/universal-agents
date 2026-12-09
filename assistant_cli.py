@@ -7,6 +7,7 @@ from assistant_gateway.runtime_config import build_collector_runtime_settings
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -16,7 +17,7 @@ import sys
 import webbrowser
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Optional, TextIO
+from typing import TYPE_CHECKING, Any, Callable, Optional, TextIO
 
 import yaml
 
@@ -47,6 +48,11 @@ from assistant_gateway.application.gateway_application import (
     GatewayDeliveryEvent,
 )
 from assistant_gateway.gateway import UserGateway
+from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+from custom_transport.unexpected_close import (
+    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
+    UnexpectedCloseSignal,
+)
 from assistant_gateway.application.interactive_commands import parse_reply_command
 from assistant_gateway.interactive_apps import InteractiveAppManager
 from assistant_gateway.interactive_apps.builtin_registry import (
@@ -73,6 +79,7 @@ from assistant_gateway.onboarding_engine import (
     launch_env_file_for,
     load_base_onboarding_template,
     resolve_onboarding_model_id,
+    team_id_answer,
 )
 from assistant_gateway.onboarding_web.settings_import import looks_like_instance_config
 from assistant_gateway.onboarding_reconciliation import (
@@ -113,6 +120,9 @@ from secure_tool_broker.service import (
 from secure_tool_broker.auth_pages import BROKER_APPEARANCE_ENV
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.objective_repository import create_objective_repository
+
+if TYPE_CHECKING:
+    from instance_upgrades.adapter_host_files import NamedElsewhere
 
 try:
     from dotenv import load_dotenv
@@ -962,6 +972,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Optional .env file to load before connecting"
     )
 
+    run_authority = subparsers.add_parser(
+        "run-installation-authority",
+        help="Run the installation authority, which signs the message hosts' certificates",
+    )
+    run_authority.add_argument(
+        "--config", required=False, default=None, help="Path to instance_config.yaml"
+    )
+    run_authority.add_argument(
+        "--env", default=None, help="Optional .env file to load before connecting"
+    )
+
+    run_team_services = subparsers.add_parser(
+        "run-team-services",
+        help="Run the team services, which place agents and sign their sessions",
+    )
+    run_team_services.add_argument(
+        "--config", required=False, default=None, help="Path to instance_config.yaml"
+    )
+    run_team_services.add_argument(
+        "--env", default=None, help="Optional .env file to load before connecting"
+    )
+
     run_broker = subparsers.add_parser(
         "run-secure-tool-broker", help="Run the credential-owning secure CLI broker"
     )
@@ -987,7 +1019,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     run_app = subparsers.add_parser(
-        "run-app", help="Run one configured interactive app against the live gateway"
+        "run-app",
+        help="Run the gateway service with only one configured interactive app, in place of run-gateway",
     )
     run_app.add_argument(
         "--config", required=False, default=None, help="Path to instance_config.yaml"
@@ -1460,7 +1493,7 @@ def build_parser() -> argparse.ArgumentParser:
     access_revoke.add_argument("grant_id", help="The grant to revoke")
     access_block = access_commands.add_parser(
         "block",
-        help="Stop an agent type, agent, person, role or the team from using a tool set, tool, operation or folder",
+        help="Stop an agent type, agent, person, role or the team from using a tool set, tool, operation, folder or file path",
     )
     access_block.add_argument("--config", required=True, help="Path to instance_config.yaml")
     access_block.add_argument("--by", default=None, help="The person blocking (default: the default user)")
@@ -1477,7 +1510,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tool", default=None, help="Tool id, tool#operation for one operation, or a tool set id such as internet"
     )
     access_block.add_argument("--operation", default=None, help="One operation, as tool#operation")
-    access_block.add_argument("--folder", default=None, help="Folder below team/, agents/ or data/<name>/")
+    access_block.add_argument("--folder", default=None, help="Folder or file path below team/, agents/ or data/<name>/")
     access_block.add_argument("--reason", required=True, help="Why, for the record and for the people who see it")
     access_block.add_argument(
         "--hours", type=int, default=None, help="Remove the block after this many hours (default: until removed)"
@@ -1556,6 +1589,42 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_team_parsers(subparsers)
 
+    upgrade = subparsers.add_parser(
+        "upgrade",
+        help="One-time steps for an instance upgraded in place (the launcher runs them at the first start)",
+    )
+    upgrade_commands = upgrade.add_subparsers(dest="upgrade_command", required=True)
+    adapter_host_files = upgrade_commands.add_parser(
+        "adapter-host-files",
+        help="Move files of chat apps the adapter host ran (0.9.13 and earlier) into state/uploads",
+    )
+    adapter_host_files.add_argument("--config", required=True, help="Path to instance_config.yaml")
+    adapter_host_files.add_argument(
+        "--files-gone",
+        action="store_true",
+        help="The adapter host's transfer folder is gone for good: handle every file not found as one to send again",
+    )
+    authority_tokens = upgrade_commands.add_parser(
+        "authority-tokens",
+        help="Convert stored 0.9 signed task contexts and schedule permits to protocol 1 authority tokens (one-time)",
+    )
+    authority_tokens.add_argument("--config", required=True, help="Path to instance_config.yaml")
+    authority_tokens.add_argument(
+        "--allow-unverifiable",
+        action="store_true",
+        help="Proceed even if the 0.9 signing/verify keys are missing (clears unverifiable contexts and reports them to administrators)",
+    )
+    gateway_work = upgrade_commands.add_parser(
+        "gateway-work",
+        help="Convert agent-side chat fields and legacy attachments, backfill gateway edges, and set aside old queued gateway work (one-time)",
+    )
+    gateway_work.add_argument("--config", required=True, help="Path to instance_config.yaml")
+    gateway_work.add_argument(
+        "--skip-nats",
+        action="store_true",
+        help="Only upgrade local databases and trust files without inspecting the legacy NATS work stream",
+    )
+
     migrate_config = subparsers.add_parser(
         "migrate-config",
         help="Inspect or migrate an instance_config.yaml to the latest schema",
@@ -1565,6 +1634,75 @@ def build_parser() -> argparse.ArgumentParser:
     )
     migrate_config.add_argument(
         "--yes", action="store_true", help="Apply the migration without prompting"
+    )
+
+    storage_parser = subparsers.add_parser(
+        "storage",
+        help="Operator maintenance commands for instance SQLite databases",
+    )
+    storage_commands = storage_parser.add_subparsers(dest="storage_command", required=True)
+    storage_compact = storage_commands.add_parser(
+        "compact",
+        help="Compact SQLite databases (auto_vacuum=INCREMENTAL migration, full VACUUM, or bounded incremental_vacuum)",
+    )
+    storage_compact.add_argument(
+        "--config", required=True, help="Path to instance_config.yaml"
+    )
+    storage_compact.add_argument(
+        "--db",
+        choices=("all", "manager", "gateway", "activity"),
+        default="all",
+        help="Which database to compact (default: all configured SQLite databases)",
+    )
+    storage_compact.add_argument(
+        "--full",
+        action="store_true",
+        help="Run a full VACUUM even if auto_vacuum=INCREMENTAL is already enabled (requires services to be stopped)",
+    )
+    storage_compact.add_argument(
+        "--max-pages",
+        type=int,
+        default=500,
+        help="Maximum freed pages to reclaim per database in incremental mode (default: 500)",
+    )
+
+    nats_parser = subparsers.add_parser(
+        "nats",
+        help="Configure NATS operator-mode credentials and external account settings",
+    )
+    nats_sub = nats_parser.add_subparsers(dest="nats_command", required=True)
+    nats_ext = nats_sub.add_parser(
+        "external-account-setup",
+        help=(
+            "Create or inspect the installation's NATS account signing key and print the "
+            "required account settings and partition mappings for an external operator-mode NATS server"
+        ),
+    )
+    nats_ext.add_argument(
+        "--config",
+        required=True,
+        help="Path to instance_config.yaml",
+    )
+    nats_ext.add_argument(
+        "--account-public-key",
+        default=None,
+        help=(
+            "External NATS account public key (starts with A). Required on first setup; "
+            "may be omitted to re-print settings for an already-configured external account."
+        ),
+    )
+    nats_ext.add_argument(
+        "--signing-seed-file",
+        default=None,
+        help=(
+            "Optional path to a file containing an existing account signing NKey seed (SA...). "
+            "When omitted, a new account signing key is generated under trust/authority/."
+        ),
+    )
+    nats_ext.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing bundled operator or external account signing keys.",
     )
 
     return parser
@@ -2584,6 +2722,249 @@ def _resolve_instance_config_path(config_path: str | None) -> str:
     )
 
 
+def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
+    """``upgrade authority-tokens`` (``instance_upgrades.authority_tokens``).
+
+    Converts stored 0.9 signed task contexts and schedule permits into protocol 1
+    authority tokens signed by the active ``gateway`` and ``team-services`` host
+    certificates. On a first start without the upgrade marker, removed signing-key
+    variables are accepted once (and warned about) so any stored 0.9 records can be
+    converted; once the marker exists, startup refuses them. Exits non-zero if
+    legacy records exist without 0.9 verification keys (unless
+    ``--allow-unverifiable`` is passed), or on any storage/authority error.
+    """
+
+    from instance_upgrades.authority_tokens import (
+        MissingLegacyVerifyKeysError,
+        upgrade_authority_tokens,
+    )
+
+    config = GatewayInstanceConfig.load_for_process(args.config)
+    try:
+        result = upgrade_authority_tokens(
+            config,
+            allow_unverifiable=bool(getattr(args, "allow_unverifiable", False)),
+        )
+    except (MissingLegacyVerifyKeysError, ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if result.already_done:
+        print("Stored 0.9 contexts and permits were already converted to protocol 1 authority tokens.")
+        return
+    if not result.had_legacy_records:
+        print("No legacy 0.9 signed contexts or permits found; marked authority-token upgrade complete.")
+        return
+    counts = result.counts
+    print(
+        f"Converted {counts.converted_contexts} context(s), {counts.converted_schedule_runs} schedule run(s), "
+        f"and {counts.converted_permits} permit(s) ({counts.vouched_schedules} vouched schedule(s), "
+        f"{counts.fresh_permits_issued} fresh permit(s), {counts.ledger_digests_backfilled} ledger digest(s)); "
+        f"{counts.expired} expired and {counts.unverifiable} unverifiable record(s) cleared and reported."
+    )
+    if result.removed_keys_still_set:
+        print(
+            "Remove these obsolete signing-key variables from team.env or Docker secrets before the next restart: "
+            + ", ".join(result.removed_keys_still_set)
+        )
+
+
+def _upgrade_gateway_work(args: argparse.Namespace) -> None:
+    """``upgrade gateway-work`` (``instance_upgrades.gateway_work``).
+
+    Runs once at startup after ``installation-authority`` is ready and
+    ``upgrade authority-tokens`` has succeeded. Converts stored agent-side chat fields to
+    opaque ``delivery_ref`` values, converts legacy local attachment refs to ``UA1_BLOBS``
+    refs, backfills missing gateway edges in ``expected-hosts.json``, prunes retired
+    deferred wrapper entries, sets aside every remaining message in ``<prefix>_WORK`` into
+    ``UA1_DLQ_<team>`` with reason ``upgrade_old_format``, deletes obsolete ``lead_<team>``
+    consumers, and deletes both legacy ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` streams.
+    """
+
+    from instance_upgrades.gateway_work import (
+        DeadLetterRoomInsufficientError,
+        upgrade_gateway_work,
+    )
+
+    config = GatewayInstanceConfig.load_for_process(args.config)
+    try:
+        result = upgrade_gateway_work(
+            config,
+            check_nats=not bool(getattr(args, "skip_nats", False)),
+        )
+    except (DeadLetterRoomInsufficientError, ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
+    if result.already_done:
+        from instance_upgrades.gateway_work import gateway_work_upgrade_done
+
+        if not gateway_work_upgrade_done(config):
+            print(
+                "Local gateway-work upgrade was already completed for this team; "
+                "NATS legacy stream cleanup will still run on the next normal start."
+            )
+            return
+        print("Gateway-work upgrade was already completed for this team.")
+        return
+    if not result.had_legacy_data:
+        print("No legacy agent-side chat fields, local attachment refs, old queued work, or legacy streams found; marked upgrade complete.")
+        return
+    counts = result.counts
+    print(
+        f"Converted {counts.chat_contexts_converted} chat context(s), cleared {counts.pinned_memory_rows_cleared} pinned memory row(s), "
+        f"backfilled {counts.scheduled_targets_backfilled} scheduled target(s) and {counts.expected_hosts_backfilled} gateway host edge(s), "
+        f"converted {counts.attachments_converted} legacy attachment ref(s), removed {counts.deferred_messages_removed} obsolete deferred message(s), "
+        f"set aside {counts.queued_messages_set_aside} old queued message(s), deleted {counts.obsolete_consumers_deleted} obsolete consumer(s), "
+        f"and deleted {counts.legacy_streams_deleted} legacy stream(s)."
+    )
+
+
+def _upgrade_adapter_host_files(args: argparse.Namespace) -> None:
+    """``upgrade adapter-host-files`` (``instance_upgrades.adapter_host_files``).
+
+    Exits 0 when the step finished (a file it refused keeps its records and
+    is logged; it never stops startup, and neither does a transfer folder
+    whose leftover files cannot be counted) or is waiting for a transfer folder
+    that is not here (not there, holding none of the files, or not the folder
+    an earlier run started on; startup goes on and the next start tries
+    again), and non-zero when a folder cannot be used
+    (``FolderProblem``, with a message naming it) or on another unexpected
+    error, which stops startup until a restart finishes it.
+
+    When records in another folder name files left in the transfer folder,
+    that folder was most likely at another path under 0.9.13: the step gives
+    no list and no delete command, and this says so with how to still move
+    the files a gateway record names (``_print_folder_moved``). When no
+    listed file is named there but records of receiving name other files
+    in another folder, this says so with the same steps, beside the line
+    for the listed files when there are any (DI-1 of PR #168's review, C12
+    of its fix round). When the check of the listed files did not finish,
+    this says the files were counted, that none may be deleted and how to
+    check again, rather than that they could not be counted (GEN-1 of that
+    review); when only the later count did not finish, it says how to check
+    again. A
+    ``--files-gone`` run reports them the same way; it never changes records
+    that name another folder.
+    """
+
+    from instance_upgrades.adapter_host_files import FolderProblem, upgrade_adapter_host_files
+
+    config = GatewayInstanceConfig.load_for_process(args.config)
+    try:
+        result = upgrade_adapter_host_files(config, files_gone=args.files_gone)
+    except FolderProblem as problem:
+        raise SystemExit(str(problem)) from problem
+    if result.already_done:
+        print("The adapter-host files were already moved into state/uploads.")
+    elif result.folder_missing:
+        print(
+            f"{result.waiting} file(s) wait for the adapter host's transfer folder, which is not here, holds "
+            "none of them, or is not the folder an earlier run started on. See the log; if the files are really "
+            "gone, run this command again with --files-gone."
+        )
+    else:
+        counts = result.counts
+        print(
+            f"Moved {counts.moved + counts.already_moved} file(s) into state/uploads; "
+            f"{counts.missing + counts.refused} could not be moved; the log says which, and whether their "
+            "records were kept."
+        )
+        if counts.no_record:
+            print(
+                f"{counts.no_record} file(s) have no gateway record saying which chat sent them, so they cannot be "
+                "moved and trying again does not help; the person can send them again."
+            )
+        unchecked = result.other_folders_unchecked
+        if counts.files_without_records is None and unchecked is not None:
+            print(
+                f"{unchecked} file(s) are left in the transfer folder that no record of it names. They were counted, "
+                "but the check for records naming them in another folder did not finish, so nothing is listed and "
+                "no delete command is given: do not delete any of them. To check again, delete the marker and "
+                "restart; see the log."
+            )
+        elif counts.files_without_records is None:
+            print("The files left in the transfer folder could not be counted; see the log.")
+        elif result.elsewhere.names:
+            _print_folder_moved(result.elsewhere, left=counts.files_without_records)
+        elif counts.files_without_records:
+            print(
+                f"{counts.files_without_records} file(s) are left in the transfer folder that no record names; "
+                "the team cannot open them. See the log for which may be deleted, and when."
+            )
+        if result.recorded_elsewhere.names:
+            _print_folder_moved(result.recorded_elsewhere)
+        elif counts.files_without_records is not None and unchecked is not None:
+            print(
+                "The check for records naming files of the adapter host's chat apps in another folder did not "
+                "finish, so it is not known whether some were left at another path and not moved. To check again, "
+                "delete the marker and restart; see the log."
+            )
+
+
+def _print_folder_moved(elsewhere: NamedElsewhere, *, left: int | None = None) -> None:
+    """The operator's line for files records name in another folder (``NamedElsewhere``); the log has the folder.
+
+    ``left`` is the count of files left in the transfer folder when listed
+    ones are named elsewhere; None when no listed file is named there and
+    gateway records or held guidance name other files in another folder
+    (DI-1 of PR #168's review). That line starts as the log's error does,
+    naming both kinds of record, because a held copy alone is no gateway
+    record of receiving (C14 of its fix round). Only
+    a file a gateway record of receiving it names can move, so the steps are
+    given for those alone (C05 of F7 of PR #154's review); a gateway record
+    of a copy sent to a person is not one (SEC-1 of PR #168's review), and
+    one inside the instance's workspaces or state folder is never offered
+    (C11 of its fix round). When only copies sent to people name them, the
+    line does not say the folder moved. No folder is printed: the log's
+    steps name it. A run moves only the files whose gateway records name
+    the path the folder is at, so with several such folders this says to
+    repeat the steps for each (C08).
+    """
+
+    nothing = "Nothing is listed and no delete command is given: do not delete any of them; the team cannot open them."
+    if left is None:
+        text = (
+            f"Gateway records or held guidance name {elsewhere.names} file(s) of the adapter host's chat apps in "
+            "another folder, and none of them is left in the transfer folder, so the transfer folder was most likely "
+            "at another path when 0.9 received them: they were not moved, and the team cannot open them."
+        )
+        put = "with the folder that holds them at"
+    elif elsewhere.received_elsewhere:
+        text = (
+            f"{left} file(s) are left in the transfer folder that no record of it names, and records in another "
+            f"folder name {elsewhere.names} of them, so the folder was most likely at another path under 0.9.13. "
+            f"{nothing}"
+        )
+        put = "move or mount the folder back at"
+    else:
+        text = (
+            f"{left} file(s) are left in the transfer folder that no record of it names, and copies of "
+            f"{elsewhere.names} of them were sent to people, so they are files people sent. {nothing}"
+        )
+        put = "move or mount the folder back at"
+    keep = "keep them; the people who sent them can send them again."
+    if elsewhere.by_gateway:
+        paths = len(elsewhere.gateway_folders)
+        where = f"one of the {paths} paths the log's steps name" if paths > 1 else "the path the log's steps name"
+        text += (
+            f" To move the {elsewhere.by_gateway} the gateway has a record of receiving: {put} {where} (a link does "
+            "not work), set upload_dir to that path, delete the marker and restart."
+        )
+        if paths > 1:
+            text += " That run moves only the files whose gateway records name that path, so do this for each path."
+    if elsewhere.by_instance_folders:
+        text += (
+            f" {elsewhere.by_instance_folders} of them have gateway records of receiving only inside this "
+            "instance's workspaces or state folder, which the upgrade does not offer: keep them; see upgrading.md "
+            "if the transfer folder really was there under 0.9.13."
+        )
+    without = elsewhere.without_gateway_record
+    if without and (elsewhere.by_gateway or elsewhere.by_instance_folders):
+        text += f" For the other {without} the gateway has no record of receiving them, so they cannot be moved: {keep}"
+    elif without:
+        text += f" The gateway has no record of receiving them, so they cannot be moved: {keep}"
+    if left is None:
+        text += " If those files are gone, nothing more is needed."
+    print(f"{text} See event=adapter_host_files_folder_moved in the log.")
+
+
 def _ensure_instance_config_ready(config_path: str | None) -> str:
     resolved = _resolve_instance_config_path(config_path)
     _migrate_instance_config_interactive(resolved)
@@ -2596,6 +2977,16 @@ def _prompt_text(prompt: str, *, default: Optional[str] = None) -> str:
     if raw:
         return raw
     return default or ""
+
+
+def _prompt_team_id(*, default: str, assistant_name: str) -> str:
+    """Ask for the team id until protocol 1 can carry it (``onboarding_engine.team_id_answer``)."""
+
+    while True:
+        try:
+            return team_id_answer(_prompt_text("Team id", default=default), assistant_name)
+        except ValueError as exc:
+            print(exc)
 
 
 def _prompt_bool(prompt: str, *, default: bool) -> bool:
@@ -2688,17 +3079,22 @@ def _collect_onboarding_answers(
             template_provider=template.model_provider,
             template_model_id=template.model_id,
         )
+        assistant_name = _value_or_default(
+            args.assistant_name, GATEWAY_DEFAULTS.assistant_display_name.value
+        )
+        try:
+            team_id = team_id_answer(args.team_id or template.team_id, assistant_name)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         return {
             "instance_name": args.instance_name,
             "instance_root": instance_root,
-            "team_id": args.team_id or template.team_id,
+            "team_id": team_id,
             "timezone": _value_or_default(args.timezone, template.timezone),
             "user_display_name": _value_or_default(
                 args.display_name, GATEWAY_DEFAULTS.user_display_name.value
             ),
-            "assistant_name": _value_or_default(
-                args.assistant_name, GATEWAY_DEFAULTS.assistant_display_name.value
-            ),
+            "assistant_name": assistant_name,
             "assistant_purpose": args.assistant_purpose,
             "assistant_response_style": args.assistant_response_style,
             "assistant_autonomy": args.assistant_autonomy,
@@ -2943,7 +3339,7 @@ def _collect_onboarding_answers(
     instance_root = _prompt_text(
         "Instance root directory", default=str(instance_root_default)
     )
-    team_id = _prompt_text("Team id", default=args.team_id or template.team_id)
+    team_id = _prompt_team_id(default=args.team_id or template.team_id, assistant_name=assistant_name)
     default_delivery_channel = _prompt_text(
         "Default delivery channel",
         default=_value_or_default(
@@ -3843,7 +4239,24 @@ async def _run_gateway_services(
     async def output_sink(text: str) -> None:
         print(f"\n{text}\n")
 
-    gateway = UserGateway(config, output_sink=output_sink)
+    # If the gateway's NATS connection closes for good, the service stops and exits
+    # with code 1 so its supervisor restarts it (custom_transport.unexpected_close).
+    stop_event = asyncio.Event()
+    unexpected_close = UnexpectedCloseSignal(
+        force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS
+    )
+    # The gateway service is the one process that runs the gateway's protocol 1 host
+    # (assistant_gateway.message_host); command-line runs open gateways without one.
+    gateway = UserGateway(
+        config,
+        output_sink=output_sink,
+        manager_runtime=NatsGatewayManagerRuntime.for_gateway_service(
+            config,
+            on_unexpected_close=unexpected_close.make_handler(
+                logger, event="gateway_nats_close", stop=stop_event.set
+            ),
+        ),
+    )
     app_manager = InteractiveAppManager(
         config,
         gateway.application,
@@ -3911,7 +4324,7 @@ async def _run_gateway_services(
         for startup_notice in startup_notices:
             await gateway.proactive_delivery.emit_notice(startup_notice)
         try:
-            await asyncio.Event().wait()
+            await stop_event.wait()
         except asyncio.CancelledError:
             logger.info("Gateway services interrupted; shutting down")
     finally:
@@ -3919,6 +4332,7 @@ async def _run_gateway_services(
         if adapter_host is not None:
             await adapter_host.stop()
         await gateway.close()
+    unexpected_close.exit_if_triggered()
 
 
 async def _run_adapter_host_service(
@@ -3950,6 +4364,20 @@ async def _run_activity_collector_service(
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     await run_activity_collector(build_collector_runtime_settings(config))
+
+
+async def _run_installation_authority_service(
+    config_path: str, *, env_path: str | None = None
+) -> None:
+    from installation_authority.process import run_installation_authority
+
+    await run_installation_authority(_load_gateway_instance_config(config_path, env_path=env_path))
+
+
+async def _run_team_services_service(config_path: str, *, env_path: str | None = None) -> None:
+    from team_services.process import run_team_services
+
+    await run_team_services(_load_gateway_instance_config(config_path, env_path=env_path))
 
 
 async def _run_secure_tool_broker_service(
@@ -4023,6 +4451,12 @@ async def _run_secure_tool_broker_service(
                 "SECURE_TOOL_BROKER_SECRET_CACHE_TTL_SECONDS",
                 str(config.security_layer.credential_catalog.secret_cache_ttl_seconds),
             )
+            os.environ.setdefault(
+                "SECURE_TOOL_BROKER_NOTIFY_ON_AGENT_CAPTURE",
+                "true"
+                if config.security_layer.credential_catalog.notify_on_agent_capture
+                else "false",
+            )
         materialize_secret_file_envs()
         internal_base_url = resolve_secure_tool_broker_internal_base_url(
             config.security_layer.broker_internal_base_url
@@ -4068,27 +4502,104 @@ async def _run_secure_tool_broker_service(
             mcp_profiles=config.mcp_profiles,
             mcp=config.mcp,
         )
+        from custom_transport.nats_adapter import NatsTransportAdapter
+        from custom_transport.protocol1.trust_reader import (
+            TrustReader,
+            build_file_trust_reader_credential_source,
+            trust_reader_transport_config,
+        )
         from runtime_settings.services import web_service_urls
         from secure_tool_broker.access_gate import build_broker_access_gate
+        from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig
+        from secure_tool_broker.page_view import web_chat_origin
 
-        access_gate = build_broker_access_gate(
-            instance_root=config.instance_root_path,
-            team_id=config.manager.team_id,
-            authorization_enabled=config.authorization.enabled,
+        execution_ssh_config = BrokerExecutionSSHConfig.from_runtime_settings(
+            instance_root_path=str(config.instance_root_path),
+            instance_name=config.instance_name,
             storage_settings=config.manager_storage_settings,
-            cedar_binary=config.authorization.cedar_binary_path,
+            ssh=config.execution_control.ssh,
+            execution_enabled=config.execution_control.enabled,
             lead_agent_type=config.manager.named_agent_type,
-            # The Crawl4AI web tool (http:crawl4ai) matches this exact address.
-            service_urls=web_service_urls(config.web_services),
+            config_path=str(config.config_path),
+            config_source_revision=config.source_revision,
         )
-        await run_secure_tool_broker(
-            host=resolved_host,
-            port=resolved_port,
-            token=token,
-            access_gate=access_gate,
-            mcp_config=mcp_config,
-            tool_setup_recheck_days=config.security_layer.tool_setup_recheck_days,
-        )
+        trust_adapter: NatsTransportAdapter | None = None
+        trust_reader: TrustReader | None = None
+        if config.layout.trust_bootstrap_path.exists():
+            trust_logger = logging.getLogger("secure_tool_broker.trust_reader")
+            trust_cred_source = build_file_trust_reader_credential_source(
+                config.layout, "secure-tool-broker"
+            )
+            trust_adapter = NatsTransportAdapter(
+                config=trust_reader_transport_config(
+                    config,
+                    reader_id="secure-tool-broker",
+                    credential_source=trust_cred_source,
+                ),
+                team_id=config.manager.team_id,
+                logger=trust_logger,
+            )
+
+            async def _connect_trust_nats() -> Any:
+                assert trust_adapter is not None
+                await trust_adapter.close()
+                refreshed_source = build_file_trust_reader_credential_source(
+                    config.layout, "secure-tool-broker"
+                )
+                if refreshed_source is None:
+                    raise RuntimeError(
+                        "Operator-mode NATS credentials for trust reader 'secure-tool-broker' are missing; "
+                        "refusing unauthenticated NATS connection."
+                    )
+                trust_adapter.set_credential_source(refreshed_source)
+                await trust_adapter.connect()
+                return trust_adapter.nats_connection
+
+            # Open offline so broker HTTP serving starts immediately even if NATS is down;
+            # run_secure_tool_broker starts TrustReader.watch_and_refresh to connect, rotate
+            # credentials on authority refreshes, and sync UA1_CERTS in the background (C18).
+            trust_reader = TrustReader.open(
+                config.layout,
+                "secure-tool-broker",
+                None,
+                connect=_connect_trust_nats,
+                logger=trust_logger,
+                adapter=trust_adapter,
+            )
+        try:
+            access_gate = build_broker_access_gate(
+                instance_root=config.instance_root_path,
+                team_id=config.manager.team_id,
+                authorization_enabled=config.authorization.enabled,
+                storage_settings=config.manager_storage_settings,
+                cedar_binary=config.authorization.cedar_binary_path,
+                trust=trust_reader,
+                lead_agent_type=config.manager.named_agent_type,
+                # The Crawl4AI web tool (http:crawl4ai) matches this exact address.
+                service_urls=web_service_urls(config.web_services),
+            )
+            await run_secure_tool_broker(
+                host=resolved_host,
+                port=resolved_port,
+                token=token,
+                access_gate=access_gate,
+                mcp_config=mcp_config,
+                execution_ssh_config=execution_ssh_config,
+                tool_setup_recheck_days=config.security_layer.tool_setup_recheck_days,
+                api_request_user_agent=config.security_layer.api_request_user_agent,
+                trust_reader=trust_reader,
+                # Web Chat may show the broker's pages as cards only from its own address.
+                web_chat_origin=(
+                    web_chat_origin(config.internal_website_base_url)
+                    if config.interactive_apps.internal_website.enabled
+                    and config.interactive_apps.internal_website.web_chat_enabled
+                    else None
+                ),
+            )
+        finally:
+            if trust_adapter is not None:
+                with contextlib.suppress(Exception):
+                    await trust_adapter.close()
     finally:
         for key, original_value in original_broker_state_env.items():
             if original_value is None:
@@ -4474,6 +4985,7 @@ def _acting_person(args: argparse.Namespace, config: Any) -> Any:
 
 
 def _access_grant(args: argparse.Namespace, config: Any, service: Any) -> None:
+    from access_control.decisions import HandDownRefused
     from access_control.operator_commands import GrantRequest, build_grant_spec, describe_grant
 
     person = _acting_person(args, config)
@@ -4494,6 +5006,9 @@ def _access_grant(args: argparse.Namespace, config: Any, service: Any) -> None:
         by=person.person_id,
         now=service.clock(),
     )
+    refusal = service.grant_refusal(person, spec)
+    if refusal:
+        raise HandDownRefused(refusal)
     cover = service.covering_grant(spec)
     if cover is not None:
         print("Already given; nothing changed: " + describe_grant(cover))
@@ -4553,6 +5068,7 @@ _ACCESS_SERVICE_COMMANDS: dict[str, Callable[[argparse.Namespace, Any, Any], Non
 def _access_command(args: argparse.Namespace) -> None:
     """Give, revoke or list grants and the other ``access`` subcommands (access_control.operator_commands)."""
 
+    from access_control.data_folders import protected_locations
     from access_control.decisions import HandDownRefused
     from access_control.operator_commands import OperatorCommandError, open_access_service
 
@@ -4569,6 +5085,11 @@ def _access_command(args: argparse.Namespace) -> None:
         storage_settings=config.manager_storage_settings,
         cedar_binary=config.authorization.cedar_binary_path,
         lead_agent_type=config.manager.named_agent_type,
+        protected=protected_locations(
+            config.instance_root_path,
+            instance_config=Path(args.config).expanduser().resolve(),
+            broker_credentials=getattr(config, "broker_credentials_path", None),
+        ),
     )
     if not config.authorization.enabled:
         print("Authorization is off, so grants are recorded but not enforced until it is turned on.")
@@ -5293,6 +5814,211 @@ async def _onboard_web(args: argparse.Namespace) -> None:
     await run_onboarding_web(settings, extensions=(create_team_import_extension,))
 
 
+def _storage_compact(args: argparse.Namespace) -> None:
+    """Compact configured SQLite instance databases safely from the operator CLI."""
+
+    from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
+    from storage.backends import STORAGE_BACKEND_SQLITE
+    from storage.sqlite_connection import compact_sqlite_database
+
+    config_path = _ensure_instance_config_ready(args.config)
+    config = GatewayInstanceConfig.load_for_process(config_path)
+    selected = str(getattr(args, "db", "all") or "all")
+    full = bool(getattr(args, "full", False))
+    max_pages = max(1, int(getattr(args, "max_pages", 500) or 500))
+
+    raw_targets: list[tuple[str, str, Callable[[], str | None]]] = []
+    if selected in {"all", "manager"}:
+        raw_targets.append(
+            ("manager", config.state.storage.backend, lambda: config.manager_storage_settings.sqlite_path)
+        )
+    if selected in {"all", "gateway"}:
+        raw_targets.append(
+            ("gateway", config.gateway.storage.backend, lambda: config.state_storage_settings.sqlite_path)
+        )
+    if selected in {"all", "activity"}:
+        raw_targets.append(
+            (
+                "activity",
+                config.activity_collector.storage.backend,
+                lambda: config.activity_collector_storage_settings.sqlite_path,
+            )
+        )
+
+    targets: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for label, backend, resolve_sqlite_path in raw_targets:
+        if backend != STORAGE_BACKEND_SQLITE:
+            print(f"{label}: skipped (backend is {backend}, not SQLite)")
+            continue
+        sqlite_path = resolve_sqlite_path()
+        if not sqlite_path:
+            print(f"{label}: skipped (no SQLite path configured)")
+            continue
+        resolved = Path(sqlite_path).expanduser().resolve()
+        if resolved in seen:
+            continue
+        if not resolved.is_file():
+            print(f"{label}: skipped (file does not exist: {resolved})")
+            continue
+        seen.add(resolved)
+        targets.append((label, resolved))
+
+    if not targets:
+        print("No existing SQLite databases to compact.")
+        return
+
+    run_lock = None
+    services_running = False
+    lock_unproven = False
+    try:
+        run_lock = acquire_process_run(config.layout.process_run_lock_path)
+    except ProcessRunBusy:
+        services_running = True
+        if full:
+            raise SystemExit(
+                "Cannot run full SQLite VACUUM while Universal Agents services are running. "
+                "Stop the instance first, then run `assistant_cli.py storage compact --full` again."
+            ) from None
+    else:
+        if run_lock is None or not run_lock.proven:
+            lock_unproven = True
+            if full:
+                raise SystemExit(
+                    "Cannot run full SQLite VACUUM because this filesystem cannot prove services "
+                    "are stopped via process_run.lock. Run without --full for safe incremental "
+                    "compaction instead."
+                )
+
+    can_run_full = not services_running and not lock_unproven
+    had_skipped = False
+    try:
+        checkpoint_mode = "TRUNCATE" if can_run_full else "PASSIVE"
+        for label, db_path in targets:
+            result = compact_sqlite_database(
+                str(db_path),
+                full=full,
+                allow_full=can_run_full,
+                max_pages=max_pages,
+                checkpoint_mode=checkpoint_mode,
+            )
+            if result.mode == "skipped":
+                had_skipped = True
+                if result.skipped_reason == "services_running":
+                    if lock_unproven:
+                        print(
+                            f"{label} ({db_path}): skipped (filesystem cannot prove services are stopped "
+                            "via process_run.lock; full VACUUM requires a proven exclusive lock)"
+                        )
+                    else:
+                        print(
+                            f"{label} ({db_path}): skipped (auto_vacuum=NONE needs one-time VACUUM while "
+                            "services are stopped)"
+                        )
+                else:
+                    print(
+                        f"{label} ({db_path}): skipped ({result.skipped_reason}; "
+                        f"current size {result.before_bytes} bytes)"
+                    )
+            else:
+                print(
+                    f"{label} ({db_path}): {result.mode} auto_vacuum={result.auto_vacuum_before}->{result.auto_vacuum_after} "
+                    f"bytes={result.before_bytes}->{result.after_bytes} reclaimed={result.reclaimed_bytes} "
+                    f"pages={result.pages_reclaimed} seconds={result.duration_seconds:.3f}"
+                )
+    finally:
+        if run_lock is not None and run_lock.fd is not None:
+            os.close(run_lock.fd)
+
+    if had_skipped:
+        raise SystemExit(2)
+
+
+def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, int]:
+    """Read instance layout and partition count without mutating an unmigrated 0.9 instance_config.yaml (F5-02)."""
+
+    from default_values import TRANSPORT_DEFAULTS
+    from runtime_settings.instance_layout import InstanceLayout
+
+    config_path = Path(config_arg).expanduser().resolve()
+    if not config_path.exists():
+        raise SystemExit(f"Instance config not found: {config_path}")
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"Could not read instance config {config_path}: {exc}") from None
+    if not isinstance(raw, dict):
+        raise SystemExit(f"Instance config {config_path} must contain a YAML mapping.")
+    instance_root_raw = str(raw.get("instance_root") or "").strip()
+    if instance_root_raw:
+        root_candidate = Path(instance_root_raw).expanduser()
+        if not root_candidate.is_absolute():
+            root_candidate = config_path.parent / root_candidate
+        instance_root = root_candidate.resolve()
+    else:
+        instance_root = config_path.parent.resolve()
+    transport = raw.get("transport") if isinstance(raw.get("transport"), dict) else {}
+    queues = transport.get("queues") if isinstance(transport.get("queues"), dict) else {}
+    raw_partitions = queues.get("partitions")
+    partitions = (
+        int(raw_partitions)
+        if raw_partitions is not None
+        else int(TRANSPORT_DEFAULTS.queues_partitions.value)
+    )
+    return InstanceLayout.at(instance_root), partitions
+
+
+def _nats_external_account_setup(args: argparse.Namespace) -> None:
+    from custom_transport.protocol1.nats_operator import (
+        account_signing_keys_path,
+        ensure_external_account_signing_keys,
+        load_nats_account_signing_keys,
+        render_external_nats_account_settings,
+    )
+    from custom_transport.protocol1.private_files import NotAPrivateFile, read_private_file
+
+    layout, partitions = _read_external_setup_layout_and_partitions(args.config)
+    signing_seed: Optional[str] = None
+    if args.signing_seed_file:
+        seed_path = Path(args.signing_seed_file).expanduser()
+        try:
+            signing_seed = read_private_file(seed_path).decode("utf-8").strip()
+        except NotAPrivateFile as exc:
+            raise SystemExit(
+                f"Signing seed file {seed_path} must be a regular file readable only by its owner (mode 0600): {exc}"
+            ) from None
+        except OSError as exc:
+            raise SystemExit(f"Could not read signing seed file {seed_path}: {exc}") from None
+        if not signing_seed:
+            raise SystemExit(f"Signing seed file is empty: {args.signing_seed_file}")
+
+    if args.account_public_key:
+        keys, created = ensure_external_account_signing_keys(
+            layout,
+            account_public_key=args.account_public_key.strip(),
+            signing_seed=signing_seed,
+            overwrite=bool(args.overwrite),
+        )
+        action = "Wrote" if created else "Using existing"
+        print(
+            f"# {action} account signing key at {account_signing_keys_path(layout)} (mode 0600)",
+            file=sys.stderr,
+        )
+    else:
+        if signing_seed is not None or args.overwrite:
+            raise SystemExit("--account-public-key is required with --signing-seed-file or --overwrite.")
+        keys = load_nats_account_signing_keys(layout)
+
+    print(
+        render_external_nats_account_settings(
+            keys.account_public_key,
+            keys.signing_key.public_key,
+            partitions=partitions,
+        ),
+        end="",
+    )
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -5305,6 +6031,14 @@ def main() -> None:
         return
     if args.command == "migrate-config":
         _migrate_config(args.config, assume_yes=args.yes)
+        return
+    if args.command == "storage":
+        if args.storage_command == "compact":
+            _storage_compact(args)
+        return
+    if args.command == "nats":
+        if args.nats_command == "external-account-setup":
+            _nats_external_account_setup(args)
         return
     if args.command == "access":
         _access_command(args)
@@ -5320,6 +6054,14 @@ def main() -> None:
 
         _load_cli_env_file(getattr(args, "env", None))
         run_team_command(args)
+        return
+    if args.command == "upgrade":
+        if args.upgrade_command == "authority-tokens":
+            _upgrade_authority_tokens(args)
+        elif args.upgrade_command == "gateway-work":
+            _upgrade_gateway_work(args)
+        else:
+            _upgrade_adapter_host_files(args)
         return
     if args.command == "mcp-operation-levels":
         _mcp_operation_levels(args)
@@ -5381,6 +6123,22 @@ def main() -> None:
     if args.command == "run-activity-collector":
         asyncio.run(
             _run_activity_collector_service(
+                _ensure_instance_config_ready(args.config),
+                env_path=args.env,
+            )
+        )
+        return
+    if args.command == "run-installation-authority":
+        asyncio.run(
+            _run_installation_authority_service(
+                _ensure_instance_config_ready(args.config),
+                env_path=args.env,
+            )
+        )
+        return
+    if args.command == "run-team-services":
+        asyncio.run(
+            _run_team_services_service(
                 _ensure_instance_config_ready(args.config),
                 env_path=args.env,
             )

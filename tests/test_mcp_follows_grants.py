@@ -45,8 +45,8 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestServer
 from mcp import types
+from strands.interrupt import InterruptException
 from strands.tools.registry import ToolRegistry
-from custom_tools.runtime_context import bound_task_id, get_agent_ref, task_work
 
 from access_catalog.catalog import CatalogSource, load_catalog
 from access_control.caller_tokens import CALLER_MANAGER
@@ -54,11 +54,10 @@ from access_control.cedar import CedarAccessClient
 from access_control.data_folders import DataFolderRegistry
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_role_resolver
-from access_control.identity import ContextVerifier
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.requests import AccessRequests
 from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents import access_runtime
+from custom_agents import access_request_runtime, access_runtime
 from custom_agents.tool_sync import GrantToolSync, startup_tools
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -96,7 +95,12 @@ from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository
-from tests.broker_access_support import BROKER_ROOT, caller_token, context_signer, context_verify_keys
+from tests.broker_access_support import (
+    BROKER_ROOT,
+    broker_authority_verifier,
+    caller_token,
+    signed_task_token,
+)
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context, make_agent
 from tests.test_access_request_tools import storage as access_storage
 
@@ -185,7 +189,7 @@ class World:
     def broker(self) -> SecureToolBrokerService:
         gate = BrokerAccessGate(
             catalogs=CatalogSource(self.root),
-            verifier=ContextVerifier.from_value(context_verify_keys()),
+            verifier=broker_authority_verifier(),
             team_id=TEAM,
             access=self.service if self.config.authorization.enabled else None,
             links=self.service.store,
@@ -227,14 +231,18 @@ def world(storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(BrokerMCPRuntime, "_validate_transport_policy", lambda _self, _record, _raw: ())
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", caller_token(CALLER_MANAGER))
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credentials.db"))
-    monkeypatch.setenv("UA_TEST_OWNER_TOKEN", OWNER_TOKEN)
-    monkeypatch.setenv("UA_TEST_TEAM_TOKEN", TEAM_TOKEN)
-    for scope, key, env in (
-        (CredentialOwnerScope.user(OWNER.person_id), "tickets_owner", "UA_TEST_OWNER_TOKEN"),
-        (CredentialOwnerScope.team(TEAM), "tickets_team", "UA_TEST_TEAM_TOKEN"),
+    from tests.broker_web_support import fake_sealbox
+
+    held = fake_sealbox(monkeypatch)
+    for scope, key, secret_value in (
+        (CredentialOwnerScope.user(OWNER.person_id), "tickets_owner", OWNER_TOKEN),
+        (CredentialOwnerScope.team(TEAM), "tickets_team", TEAM_TOKEN),
     ):
+        held[key] = secret_value
         field = CatalogCredentialField(
-            kind="token", visibility="secret", resolution_order=[CatalogSourceRef(source="env", env_var=env)]
+            kind="token",
+            visibility="secret",
+            resolution_order=[CatalogSourceRef(source="sealbox", item_id=key, field_ref="value")],
         )
         save_catalog(
             CredentialCatalog(credentials={key: CatalogCredential(display_name="Tickets", purpose="Tickets", fields={"api_token": field})}),
@@ -248,19 +256,17 @@ def world(storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 async def propose(context: Context, **extra: Any) -> dict[str, Any]:
-    task_id = bound_task_id() or getattr(get_agent_ref(), "test_task_id", "task-TeamArchitect")
-    with task_work(task_id, can_pause=True):
-        return json.loads(
-            await mcp_connections(
-                action="propose",
-                connection_name="tickets",
-                endpoint="https://tickets.example.test/mcp",
-                reason="The person asked me to triage their support tickets.",
-                credential_injections=[SLOT],
-                tool_context=context,
-                **extra,
-            )
+    return json.loads(
+        await mcp_connections(
+            action="propose",
+            connection_name="tickets",
+            endpoint="https://tickets.example.test/mcp",
+            reason="The person asked me to triage their support tickets.",
+            credential_injections=[SLOT],
+            tool_context=context,
+            **extra,
         )
+    )
 
 
 def model_view(agent: Any) -> tuple[ToolRegistry, Any]:
@@ -291,7 +297,7 @@ def work_for(agent: Any, person: PersonPrincipal, task_id: str) -> None:
 
     meta = MessageMeta(conversation_id=f"conv-{task_id}")
     meta.gateway_context = SimpleNamespace(
-        task_context=context_signer().issue(team_id=TEAM, person_id=person.person_id, person_roles=person.roles)
+        task_context=signed_task_token(person.person_id, team_id=TEAM, roles=person.roles, root_task_id=task_id)
     )
     agent.task_manager.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id=None)
     agent.test_task_id = task_id
@@ -301,15 +307,16 @@ def work_for(agent: Any, person: PersonPrincipal, task_id: str) -> None:
 async def install(world: World) -> Any:
     """Steps 1 and 2: one call proposes, one review installs. Returns the decided request."""
 
-    from custom_tools.providers.access_proposals import get_proposal_status
-
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
-    waiting = await propose(context)
-    assert waiting["status"] == "waiting", waiting
-    request = world.service.store.get_request(waiting["request_id"])
+    with pytest.raises(InterruptException):
+        await propose(context)
+    request = world.service.store.get_request(context.raised[0]["access_request_id"])
     decided = world.requests().decide(request.request_id, OWNER, AccessReviewChoice.APPROVE_ALL)
-    resumed = json.loads(get_proposal_status(waiting["proposal_id"]))
+    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
+        world.service.store.get_request(request.request_id)
+    )
+    resumed = await propose(context)
     assert resumed["status"] == "applied", resumed
     return decided
 
@@ -319,10 +326,10 @@ async def test_one_call_proposes_and_one_review_installs_the_server_and_its_use(
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
 
-    waiting = await propose(context)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        await propose(context)
 
-    request = world.service.store.get_request(waiting["request_id"])
+    request = world.service.store.get_request(context.raised[0]["access_request_id"])
     rows = {row.item_id: row for row in request.change.items}
     [pending] = world.mcp_store().list_records()
     assert request.status is AccessRequestStatus.WAITING and request.change.kind == ACCESS_PROPOSAL_KIND
@@ -355,11 +362,12 @@ async def test_one_call_proposes_and_one_review_installs_the_server_and_its_use(
     catalog_tool = world.catalogs.current().tools[TOOL_ID]
     assert catalog_tool.tool_sets == ("mcp_servers",)
 
-    from custom_tools.providers.access_proposals import get_proposal_status
-
-    resumed = json.loads(get_proposal_status(waiting["proposal_id"]))
+    context.responses[access_tools.ACCESS_REQUEST_INTERRUPT_NAME] = access_request_runtime.decision_response(
+        world.service.store.get_request(request.request_id)
+    )
+    resumed = await propose(context)
     assert resumed["status"] == "applied" and resumed["grant_ids"] == [grant.grant_id]
-    assert len(world.mcp_store().list_records()) == 1, "reading proposal status did not record another connection"
+    assert len(world.mcp_store().list_records()) == 1, "the resumed call did not record another connection"
 
 
 def refusal(result: dict[str, Any]) -> dict[str, Any]:
@@ -439,10 +447,16 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
         )
 
         # 5. A worker asks; TeamArchitect's row may be handed on, so nobody is asked.
+        import asyncio
+
         set_agent_ref(world.worker)
         asked = json.loads(
-            access_tools.request_access(
-                tool_id=TOOL_ID, level="full", reason="Search the tickets", tool_context=Context("tu-worker")
+            await asyncio.to_thread(
+                access_tools.request_access,
+                tool_id=TOOL_ID,
+                level="full",
+                reason="Search the tickets",
+                tool_context=Context("tu-worker"),
             )
         )
         assert asked["status"] == "granted", asked
@@ -469,9 +483,9 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
 async def test_a_failure_while_storing_leaves_the_server_pending_and_no_grants(world, monkeypatch) -> None:
     set_agent_ref(world.lead)
     context = Context("tooluse-propose-mcp")
-    waiting = await propose(context)
-    assert waiting["status"] == "waiting", waiting
-    request_id = waiting["request_id"]
+    with pytest.raises(InterruptException):
+        await propose(context)
+    request_id = context.raised[0]["access_request_id"]
 
     def broken(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError("disk full")

@@ -33,7 +33,7 @@ from secure_tool_broker import team_export_page
 from secure_tool_broker.auth_flows import BrokerAuthSession
 from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
-from transfer_codec.export_requests import (
+from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     take_export_request,
@@ -242,7 +242,7 @@ async def test_a_page_rebuilt_after_a_broker_restart_never_starts_an_export(laun
     await first.start_server()
     closed_page, open_page = await _page_path(first), await _page_path(first)
     await first.post(closed_page, data={"action": "close"})
-    assert (await first.get(closed_page)).status == 410
+    assert "This page is closed." in await (await first.get(closed_page)).text()
     await first.close()
 
     # The broker restarts with the same root secret: the signed links open again.
@@ -301,3 +301,34 @@ async def test_only_the_process_that_collected_the_passphrase_can_end_the_export
 # -- second review (2026-11-14) ------------------------------------------------------
 
 LONG_PASSPHRASE = "SECRETPASS-" + "q" * 1100
+
+
+# -- Close after a result (review finding F5) -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("result", "outcome"),
+    [
+        (None, "declined"),  # closed before any export ran
+        (_result("exp_aaaaaaaaaaaaaaaaaaaaaa", ok=True), "finished"),
+        (_result("exp_aaaaaaaaaaaaaaaaaaaaaa", ok=False), "declined"),  # nothing was exported
+        # The export process took the passphrase and ended without reporting: a file may exist.
+        ({"ok": False, "error": "ended", team_export_page.RESULT_UNCONFIRMED: True}, "finished"),
+    ],
+)
+def test_a_closed_page_tells_the_card_how_it_ended(result: dict | None, outcome: str) -> None:
+    session = _session()
+    session.state = {"status": team_export_page.STATUS_CLOSED}
+    if result is not None:
+        session.state[team_export_page._RESULT] = result
+
+    from secure_tool_broker import page_view
+
+    token = page_view._CURRENT_VIEW.set(page_view.PageView(card=True, parent_origin="http://chat.example.test"))
+    try:
+        page = team_export_page.TeamExportFlow().render(session)
+    finally:
+        page_view._CURRENT_VIEW.reset(token)
+
+    assert "This page is closed." in page
+    assert f'data-card-outcome="{outcome}"' in page

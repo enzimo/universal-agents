@@ -6,7 +6,6 @@ import base64
 import hashlib
 import json
 import logging
-import mimetypes
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -22,14 +21,22 @@ from assistant_gateway.application.transient_presentation import (
     SECURE_CREDENTIAL_COLLECTION_READY_TEXT,
     TOOL_SETUP_READY_TEXT,
 )
+from assistant_gateway.attachment_media import (
+    attachment_kind_for_content_type,
+    resolve_attachment_content_type,
+)
 from assistant_gateway.domain.message_types import (
     ACCESS_REVIEW_MESSAGE_TYPE,
     ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
+    AUTH_COMMAND_MESSAGE_TYPE,
+    COMMAND_REPLY_MESSAGE_TYPES,
+    SENSITIVE_USER_COMMAND_MESSAGE_TYPE,
     TEAM_EXPORT_COMMAND_MESSAGE_TYPE,
     LINK_RESULT_MESSAGE_TYPE,
     TOOL_SETUP_RESULT_MESSAGE_TYPE,
     SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE,
     SYSTEM_NOTIFICATION_MESSAGE_TYPE,
+    TASK_PROGRESS_STATUS_MESSAGE_TYPE,
     TOOL_SETUP_MESSAGE_TYPE,
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
@@ -43,6 +50,8 @@ from assistant_gateway.domain.transcript import (
     TRANSCRIPT_ROLE_USER,
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     TRANSCRIPT_SOURCE_CLIENT_REQUEST,
+    TRANSCRIPT_SOURCE_GATEWAY_COMMAND,
+    TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     TRANSCRIPT_SOURCE_DELIVERY_EVENT,
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
@@ -80,8 +89,6 @@ class TranscriptTaskAttachmentInput(Protocol):
 
     @property
     def caption(self) -> str | None: ...
-
-    def local_path(self) -> str | None: ...
 
 
 class TranscriptNotificationAttachmentInput(Protocol):
@@ -121,7 +128,7 @@ _CURSOR_VERSION = 1
 _SENSITIVE_RESPONSE_TEXT = {
     "secure_credential_collection": (SECURE_CREDENTIAL_COLLECTION_READY_TEXT),
     TOOL_SETUP_MESSAGE_TYPE: (TOOL_SETUP_READY_TEXT),
-    "command_auth": (
+    AUTH_COMMAND_MESSAGE_TYPE: (
         "Authentication workflow status was returned through trusted Web Chat controls."
     ),
     # A /link reply that opened a page keeps its card's own line instead
@@ -129,7 +136,7 @@ _SENSITIVE_RESPONSE_TEXT = {
     ACCOUNT_LINK_COMMAND_MESSAGE_TYPE: (
         "The /link reply was shown when it ran and is not kept in chat history."
     ),
-    "command_user_sensitive": (
+    SENSITIVE_USER_COMMAND_MESSAGE_TYPE: (
         "The requested Web Chat access operation was processed. One-time material is not "
         "stored in transcript history."
     ),
@@ -158,6 +165,7 @@ class TranscriptRequestRecord:
     run_state: str | None = None
     # Guidance for the running request, held until that request confirms it.
     held_guidance: HeldGuidanceRecord | None = None
+    original_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -326,7 +334,8 @@ class GatewayTranscriptService:
                 unit_of_work.commit()
                 return TranscriptAcceptance(message=message, created=False)
             for attachment in attachments:
-                local_path = attachment.local_path()
+                existing = unit_of_work.delivery.get_attachment(attachment.attachment_id)
+                local_path = existing.local_path if existing is not None and existing.local_path else None
                 if local_path is None:
                     raise ValueError(
                         "Web Chat attachments require a validated local storage reference."
@@ -356,6 +365,7 @@ class GatewayTranscriptService:
                     owner_canonical_user_id=owner,
                     active_task_id=request_record.active_task_id,
                     run_state=request_record.run_state,
+                    original_message_id=request_record.original_message_id,
                 )
                 if request_record.held_guidance is not None:
                     unit_of_work.request.hold_guidance(request_record.held_guidance)
@@ -369,7 +379,7 @@ class GatewayTranscriptService:
         route: GatewayRequestRoute,
         response: GatewayResponse | GatewayApplicationResponse,
         reply_to: GatewayTranscriptMessage,
-        source_kind: str = "gateway_response",
+        source_kind: str = TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     ) -> GatewayTranscriptMessage | None:
         if not self.is_web_chat_route(session, route):
             return None
@@ -463,7 +473,7 @@ class GatewayTranscriptService:
             route=route,
             response=response,
             reply_to=user_message,
-            source_kind="gateway_command",
+            source_kind=TRANSCRIPT_SOURCE_GATEWAY_COMMAND,
         )
         if reply is None:
             raise RuntimeError("Web Chat command response was not persisted.")
@@ -623,6 +633,13 @@ class GatewayTranscriptService:
             raise ValueError("Gateway delivery events require a stable source id.")
         return TRANSCRIPT_SOURCE_DELIVERY_EVENT, source_id
 
+    def count_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int:
+        """Ordinary messages (no system cards, no slash commands) in one person's thread."""
+
+        return self._repository.count_transcript_turns(
+            owner_canonical_user_id=owner_canonical_user_id, session_key=session_key
+        )
+
     def history_page(
         self,
         *,
@@ -730,19 +747,15 @@ class GatewayTranscriptService:
             SYSTEM_NOTIFICATION_MESSAGE_TYPE,
             "system_status",
             "status",
-            "task_progress_status",
+            TASK_PROGRESS_STATUS_MESSAGE_TYPE,
             ACCESS_REVIEW_MESSAGE_TYPE,
             "secure_credential_collection",
             TOOL_SETUP_MESSAGE_TYPE,
             TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
-            "command",
-            "command_auth",
-            ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
-            TEAM_EXPORT_COMMAND_MESSAGE_TYPE,
+            *COMMAND_REPLY_MESSAGE_TYPES,
             LINK_RESULT_MESSAGE_TYPE,
             TOOL_SETUP_RESULT_MESSAGE_TYPE,
             SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE,
-            "command_user_sensitive",
         }:
             return TRANSCRIPT_ROLE_SYSTEM
         return TRANSCRIPT_ROLE_ASSISTANT
@@ -811,14 +824,11 @@ class GatewayTranscriptService:
                 continue
             attachment_id = self._ids.new_transcript_attachment_id()
             filename = str(attachment.filename or path.name)
-            content_type = str(
-                attachment.content_type
-                or mimetypes.guess_type(filename)[0]
-                or "application/octet-stream"
+            content_type = resolve_attachment_content_type(
+                attachment.content_type,
+                filename=filename,
             )
-            kind = str(attachment.kind or "auto")
-            if kind == "auto":
-                kind = self._kind_for_content_type(content_type)
+            kind = attachment_kind_for_content_type(content_type)
             size_bytes = int(attachment.size_bytes or 0)
             prepared.append(
                 _PreparedNotificationAttachment(
@@ -861,14 +871,6 @@ class GatewayTranscriptService:
                 local_path=attachment.local_path,
                 owner_canonical_user_id=owner,
             )
-
-    @staticmethod
-    def _kind_for_content_type(content_type: str) -> str:
-        normalized = content_type.lower()
-        for kind in ("image", "audio", "video"):
-            if normalized.startswith(f"{kind}/"):
-                return kind
-        return "document"
 
     @staticmethod
     def _encode_payload(payload: dict[str, object]) -> str:

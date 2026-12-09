@@ -7,6 +7,7 @@ from custom_agents.task_runtime_state import RuntimeOwnerIdentity
 from custom_agents.task_runtime_state import PlanRuntimeState
 from custom_agents.task_runtime_state import TaskRuntimeState
 from collections.abc import Callable
+import contextlib
 import logging
 from storage.objective_repository import ObjectiveRepository
 from custom_agents.objective_work_config import ObjectiveWorkExecutionConfig
@@ -89,46 +90,6 @@ _TERMINAL_SESSION_STATES = {
 }
 
 
-MAX_IN_FLIGHT_EFFECTS = 20
-MAX_IN_FLIGHT_EFFECT_CHARS = 4_000
-
-
-def _bound_in_flight_effects(
-    existing: List[str], additions: List[str]
-) -> tuple[List[str], int, int]:
-    """Deduplicate and bound ``in_flight_effects`` item length and count (keeping newest).
-
-    Returns ``(bounded_items, truncated_count, dropped_count)`` so callers log
-    whenever any text is clipped or any oldest entry is dropped.
-    """
-
-    truncated_count = 0
-
-    def _clip(text: str) -> str:
-        nonlocal truncated_count
-        stripped = text.strip()
-        if len(stripped) <= MAX_IN_FLIGHT_EFFECT_CHARS:
-            return stripped
-        truncated_count += 1
-        return stripped[: MAX_IN_FLIGHT_EFFECT_CHARS - 3].rstrip() + "..."
-
-    merged: List[str] = []
-    seen: set[str] = set()
-    for raw in (*existing, *additions):
-        if not raw or not raw.strip():
-            continue
-        clipped = _clip(raw)
-        if clipped in seen:
-            continue
-        seen.add(clipped)
-        merged.append(clipped)
-    dropped_count = 0
-    if len(merged) > MAX_IN_FLIGHT_EFFECTS:
-        dropped_count = len(merged) - MAX_IN_FLIGHT_EFFECTS
-        merged = merged[-MAX_IN_FLIGHT_EFFECTS:]
-    return merged, truncated_count, dropped_count
-
-
 class ObjectiveWorkSessionCoordinator:
     """Applies opt-in work-session policy without changing ordinary task flow."""
 
@@ -159,6 +120,13 @@ class ObjectiveWorkSessionCoordinator:
     @property
     def enabled(self) -> bool:
         return self.objective_work_config is not None and self.objective_work_repository is not None
+
+    def _lifecycle_lock(self, objective_id: str) -> contextlib.AbstractContextManager[None]:
+        lock_fn = getattr(self.objective_repository, "objective_lifecycle_lock", None)
+        if not callable(lock_fn):
+            return contextlib.nullcontext()
+        team_id = str(getattr(self.identity, "team_id", "") or "").strip() or "default"
+        return cast(contextlib.AbstractContextManager[None], lock_fn(team_id, objective_id))
 
     def _require_enabled(self) -> ObjectiveWorkExecutionConfig:
         if not self.enabled:
@@ -735,6 +703,32 @@ class ObjectiveWorkSessionCoordinator:
         installed_profile_id: Optional[str] = None,
         profile_proposal_id: Optional[str] = None,
     ) -> ObjectiveWorkPolicy:
+        with self._lifecycle_lock(objective_id):
+            return self._enable_policy_locked(
+                objective_id,
+                profile_name=profile_name,
+                acceptance_summary=acceptance_summary,
+                owner_canonical_user_id=owner_canonical_user_id,
+                accepted_by_task_id=accepted_by_task_id,
+                profile_override=profile_override,
+                profile_source=profile_source,
+                installed_profile_id=installed_profile_id,
+                profile_proposal_id=profile_proposal_id,
+            )
+
+    def _enable_policy_locked(
+        self,
+        objective_id: str,
+        *,
+        profile_name: Optional[str] = None,
+        acceptance_summary: str,
+        owner_canonical_user_id: Optional[str] = None,
+        accepted_by_task_id: Optional[str] = None,
+        profile_override: Optional[Any] = None,
+        profile_source: str = "built_in",
+        installed_profile_id: Optional[str] = None,
+        profile_proposal_id: Optional[str] = None,
+    ) -> ObjectiveWorkPolicy:
         config = self._require_enabled()
         owner = self._require_owner()
         objective = self.operations.get_objective(objective_id)
@@ -816,17 +810,32 @@ class ObjectiveWorkSessionCoordinator:
         return policy
 
     def set_schedule(self, objective_id: str, *, schedule_id: str, next_run_at: Optional[str] = None) -> ObjectiveWorkPolicy:
-        owner = self._require_owner()
-        policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
-        if policy is None:
-            raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
-        policy.schedule_id = schedule_id
-        policy.next_run_at = next_run_at
-        policy.updated_at = datetime.now(timezone.utc).isoformat()
-        self.objective_work_repository.save_policy(policy)
-        return cast(ObjectiveWorkPolicy, policy)
+        with self._lifecycle_lock(objective_id):
+            owner = self._require_owner()
+            policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
+            if policy is None:
+                raise ValueError(f"No bounded execution policy exists for Objective {objective_id!r}.")
+            policy.schedule_id = schedule_id
+            policy.next_run_at = next_run_at
+            policy.updated_at = datetime.now(timezone.utc).isoformat()
+            self.objective_work_repository.save_policy(policy)
+            return cast(ObjectiveWorkPolicy, policy)
 
     def disable_policy(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: Optional[str] = None,
+        by_objective_control: bool = False,
+    ) -> ObjectiveWorkPolicy:
+        with self._lifecycle_lock(objective_id):
+            return self._disable_policy_locked(
+                objective_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+                by_objective_control=by_objective_control,
+            )
+
+    def _disable_policy_locked(
         self,
         objective_id: str,
         *,
@@ -866,6 +875,18 @@ class ObjectiveWorkSessionCoordinator:
     ) -> ObjectiveWorkPolicy:
         """Resume only a policy disabled by an Objective lifecycle control."""
 
+        with self._lifecycle_lock(objective_id):
+            return self._enable_policy_after_objective_control_locked(
+                objective_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
+
+    def _enable_policy_after_objective_control_locked(
+        self,
+        objective_id: str,
+        *,
+        owner_canonical_user_id: Optional[str] = None,
+    ) -> ObjectiveWorkPolicy:
         owner = self._require_owner()
         policy = self.objective_work_repository.get_policy(
             objective_id,
@@ -905,6 +926,20 @@ class ObjectiveWorkSessionCoordinator:
         owner_canonical_user_id: Optional[str] = None,
     ) -> ObjectiveWorkSession:
         self._require_enabled()
+        with self._lifecycle_lock(objective_id):
+            return self._start_session_locked(
+                objective_id,
+                task_id=task_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
+
+    def _start_session_locked(
+        self,
+        objective_id: str,
+        *,
+        task_id: str,
+        owner_canonical_user_id: Optional[str] = None,
+    ) -> ObjectiveWorkSession:
         owner = self._require_owner()
         policy = self.objective_work_repository.get_policy(objective_id, owner_agent_id=owner)
         if policy is None or policy.status != ObjectiveWorkPolicyStatus.ACTIVE:
@@ -1059,10 +1094,7 @@ class ObjectiveWorkSessionCoordinator:
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return False
         if self.should_yield(session):
-            self.degraded_checkpoint(
-                session,
-                reason="The configured safe work-session boundary was reached between plan steps.",
-            )
+            self.degraded_checkpoint(session, reason="The configured safe work-session boundary was reached between plan steps.")
             return False
         return True
 
@@ -1074,7 +1106,6 @@ class ObjectiveWorkSessionCoordinator:
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
     def should_yield(self, session: ObjectiveWorkSession) -> bool:
-        """Whether a session has reached its full budget, safe deadline, or is no longer running."""
         if session.status != ObjectiveWorkSessionStatus.RUNNING:
             return True
         safe_deadline = self._parse_time(session.safe_deadline_at)
@@ -1084,22 +1115,6 @@ class ObjectiveWorkSessionCoordinator:
             or session.total_tokens_used >= session.budget.total_tokens
             or session.tool_calls_used >= session.budget.tool_calls
         )
-
-    def work_allowance_exhausted_reason(self, session: ObjectiveWorkSession) -> Optional[str]:
-        """Return why no material-work allowance remains (budget minus checkpoint reserve, or safe deadline)."""
-        safe_deadline = self._parse_time(session.safe_deadline_at)
-        if safe_deadline and datetime.now(timezone.utc) >= safe_deadline:
-            return "The configured safe work-session deadline was reached."
-        work_turns = max(1, session.budget.turns - session.budget.checkpoint_reserve_turns)
-        if session.turns_used >= work_turns:
-            return f"The work-session turn allowance ({work_turns} turns) was exhausted."
-        work_tokens = max(1, session.budget.total_tokens - session.budget.checkpoint_reserve_tokens)
-        if session.total_tokens_used >= work_tokens:
-            return f"The work-session token allowance ({work_tokens} tokens) was exhausted."
-        work_tool_calls = max(1, session.budget.tool_calls - session.budget.checkpoint_reserve_tool_calls)
-        if session.tool_calls_used >= work_tool_calls:
-            return f"The work-session tool-call allowance ({work_tool_calls} tool calls) was exhausted."
-        return None
 
     def invocation_limits(self, session: ObjectiveWorkSession) -> Dict[str, int]:
         """Return material-work limits with the checkpoint budget held back."""
@@ -1184,7 +1199,6 @@ class ObjectiveWorkSessionCoordinator:
         cache_read_input_tokens: int = 0,
         cache_write_input_tokens: int = 0,
         tool_calls: int = 0,
-        force_yield_reason: Optional[str] = None,
     ) -> ObjectiveWorkSession:
         persisted = self.objective_work_repository.get_session(
             session.session_id,
@@ -1201,18 +1215,9 @@ class ObjectiveWorkSessionCoordinator:
         session.cache_write_input_tokens_used += max(0, cache_write_input_tokens)
         session.tool_calls_used += max(0, tool_calls)
         if session.status not in _TERMINAL_SESSION_STATES:
-            if str(stop_reason or "").startswith("limit_"):
+            if str(stop_reason or "").startswith("limit_") or self.should_yield(session):
                 session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
-                session.yield_reason = str(stop_reason)
-            elif force_yield_reason:
-                session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
-                session.yield_reason = force_yield_reason
-            elif self.should_yield(session):
-                session.status = ObjectiveWorkSessionStatus.YIELD_REQUESTED
-                session.yield_reason = (
-                    self.work_allowance_exhausted_reason(session)
-                    or "safe boundary reached"
-                )
+                session.yield_reason = str(stop_reason or "safe boundary reached")
             hard_deadline = self._parse_time(session.hard_deadline_at)
             if hard_deadline and datetime.now(timezone.utc) > hard_deadline:
                 session.status = ObjectiveWorkSessionStatus.OVERRUN
@@ -1301,57 +1306,7 @@ class ObjectiveWorkSessionCoordinator:
         self._emit_snapshot(session.objective_id, "Objective work session checkpointed.", task_id=session.task_id)
         return checkpoint
 
-    def record_in_flight_effects(
-        self,
-        session: ObjectiveWorkSession,
-        items: List[str],
-    ) -> Optional[ObjectiveWorkCheckpoint]:
-        """Append unread continuation notes to a session's existing checkpoint in_flight_effects.
-
-        Used when a plan step resumes after its session already has a saved
-        checkpoint (so no checkpoint-only model call runs): storing unread
-        decisions and requester guidance in ``in_flight_effects`` preserves them
-        for the next work session without leaking internal notes into the
-        person's closing message (``observe``) or inflating ``evidence_delta``.
-        """
-
-        cleaned = [item.strip() for item in items if item and item.strip()]
-        repo = self.objective_work_repository
-        if not cleaned or not session.checkpoint_id or repo is None:
-            return None
-        owner = self._require_owner()
-        checkpoint = repo.get_checkpoint(session.checkpoint_id, owner_agent_id=owner)
-        if (
-            checkpoint is None
-            or checkpoint.objective_id != session.objective_id
-            or checkpoint.session_id != session.session_id
-        ):
-            return None
-        existing = list(checkpoint.in_flight_effects)
-        bounded, truncated_count, dropped_count = _bound_in_flight_effects(existing, cleaned)
-        if truncated_count or dropped_count:
-            self._logger.warning(
-                "Bounded Objective work-session checkpoint in_flight_effects. "
-                "event=objective_work_in_flight_effects_bounded session_id=%s objective_id=%s "
-                "truncated_count=%d dropped_count=%d",
-                session.session_id,
-                session.objective_id,
-                truncated_count,
-                dropped_count,
-            )
-        if bounded == existing:
-            return checkpoint
-        updated = checkpoint.model_copy(update={"in_flight_effects": bounded})
-        repo.save_checkpoint(updated)
-        return updated
-
-    def degraded_checkpoint(
-        self,
-        session: ObjectiveWorkSession,
-        *,
-        reason: str,
-        in_flight_effects: Optional[List[str]] = None,
-    ) -> ObjectiveWorkCheckpoint:
+    def degraded_checkpoint(self, session: ObjectiveWorkSession, *, reason: str) -> ObjectiveWorkCheckpoint:
         objective = self.operations.get_objective(session.objective_id)
         plan = self.operations.get_plan(objective.current_plan_id) if objective and objective.current_plan_id else None
         completed = [
@@ -1363,19 +1318,6 @@ class ObjectiveWorkSessionCoordinator:
              if getattr(getattr(step, "status", None), "value", None) in {"planned", "in_progress", "blocked"}),
             None,
         )
-        cleaned_effects, truncated_count, dropped_count = _bound_in_flight_effects(
-            [], list(in_flight_effects or ())
-        )
-        if truncated_count or dropped_count:
-            self._logger.warning(
-                "Bounded Objective work-session degraded checkpoint in_flight_effects. "
-                "event=objective_work_in_flight_effects_bounded session_id=%s objective_id=%s "
-                "truncated_count=%d dropped_count=%d",
-                session.session_id,
-                session.objective_id,
-                truncated_count,
-                dropped_count,
-            )
         return self.checkpoint(
             session.session_id,
             health=ObjectiveHealthDisposition.NEEDS_HUMAN if self.missing_required_skills(session) else ObjectiveHealthDisposition.AT_RISK,
@@ -1385,7 +1327,6 @@ class ObjectiveWorkSessionCoordinator:
             act="Revalidate the Objective, evidence, authority, required skill, and in-flight effects before continuing.",
             completed_subgoals=completed,
             next_subgoal=next_step,
-            in_flight_effects=cleaned_effects,
             blockers=[f"Required skill not activated: {name}" for name in self.missing_required_skills(session)],
             degraded=True,
         )

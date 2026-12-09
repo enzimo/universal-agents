@@ -38,8 +38,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
 from custom_messages.contracts.common_v1 import contract_sha256, utc_now
+from env_secrets import FILE_SUFFIX, PROCESS_SECURE_BROKER, is_listed_variable, is_withheld_from
 from id_generation import new_id_suffix
 from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.security import REMOVED_TOOL_CREDENTIAL_ENV_VARS
+from runtime_settings.services import REMOVED_LINKED_KEY_ENV_VARS
 
 
 LOGGER = logging.getLogger(__name__)
@@ -68,6 +71,16 @@ class MCPConnectionSource(StrEnum):
     CONFIGURED_PROFILE = "configured_profile"
     AGENT_PROPOSAL = "agent_proposal"
     HOSTED = "hosted"
+
+
+OPERATOR_CONFIGURED_MCP_SOURCES = frozenset(
+    {
+        MCPConnectionSource.STATIC_GLOBAL,
+        MCPConnectionSource.STATIC_AGENT_TYPE,
+        MCPConnectionSource.CONFIGURED_PROFILE,
+    }
+)
+_FORBIDDEN_SERVER_URL_ENV_PREFIXES = ("SECURE_TOOL_BROKER_", "SEALBOX_")
 
 
 class MCPConnectionLifecycle(StrEnum):
@@ -158,22 +171,130 @@ def operation_permitted_by_descriptor(
     return not descriptor.include_tools or operation_name in descriptor.include_tools
 
 
-def _endpoint_from_config(config: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    env_name = str(config.get("server_url_env") or "").strip()
-    endpoint = str(config.get("server_url") or "").strip() or None
-    if env_name and not re.fullmatch(r"[A-Z][A-Z0-9_]*", env_name):
+def validate_mcp_server_url(endpoint: str) -> str:
+    """Validate a strictly literal remote MCP URL without environment variable syntax.
+
+    Error messages intentionally never echo the rejected URL so a misconfigured
+    ``server_url_env`` pointing at an unlisted secret cannot leak its value.
+    """
+
+    normalized = str(endpoint or "").strip()
+    if not normalized:
+        raise ValueError(
+            "Remote MCP server_url must be an absolute HTTP(S) or WS(S) URL."
+        )
+    if any(ord(char) < 33 or ord(char) == 127 or char.isspace() for char in normalized):
+        raise ValueError(
+            "Remote MCP server_url must not contain whitespace or control characters."
+        )
+    if "$" in normalized:
+        raise ValueError(
+            "Remote MCP server_url must be a literal URL and cannot contain '$' or "
+            "environment variable references (use %24 for a literal dollar sign, or "
+            "server_url_env in operator configuration)."
+        )
+    try:
+        parsed = urlparse(normalized)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(
+            "Remote MCP server_url must be a valid absolute HTTP(S) or WS(S) URL."
+        ) from None
+    if port is not None and port < 1:
+        raise ValueError(
+            "Remote MCP server_url must use a valid port between 1 and 65535."
+        )
+    if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
+        raise ValueError(
+            "Remote MCP server_url must be an absolute HTTP(S) or WS(S) URL."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("MCP server_url must not contain embedded credentials.")
+    return normalized
+
+
+def validate_mcp_server_url_env(
+    env_name: str,
+    *,
+    source: MCPConnectionSource | None = None,
+) -> str:
+    """Validate an operator-owned ``server_url_env`` name against source and secret rules."""
+
+    normalized = str(env_name or "").strip()
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", normalized):
         raise ValueError(
             "MCP server_url_env must be an uppercase environment variable name."
         )
-    if endpoint:
-        parsed = urlparse(endpoint)
-        if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
-            raise ValueError(
-                "Remote MCP server_url must be an absolute HTTP(S) or WS(S) URL."
-            )
-        if parsed.username or parsed.password:
-            raise ValueError("MCP server_url must not contain embedded credentials.")
-    return endpoint, env_name or None
+    if source is not None and source not in OPERATOR_CONFIGURED_MCP_SOURCES:
+        raise ValueError(
+            "Only operator-configured MCP connections may use server_url_env; "
+            "agent proposals must supply a literal server_url."
+        )
+    if (
+        is_listed_variable(normalized)
+        or is_withheld_from(PROCESS_SECURE_BROKER, normalized)
+        or normalized in REMOVED_TOOL_CREDENTIAL_ENV_VARS
+        or normalized in REMOVED_LINKED_KEY_ENV_VARS
+        or normalized.startswith(_FORBIDDEN_SERVER_URL_ENV_PREFIXES)
+        or normalized.endswith(FILE_SUFFIX)
+    ):
+        raise ValueError(
+            f"MCP server_url_env cannot reference secret or internal variable {normalized}."
+        )
+    return normalized
+
+
+def validate_mcp_descriptor_endpoint(descriptor: "MCPConnectionDescriptorV1") -> None:
+    """Validate a stored or newly built descriptor's remote endpoint fields."""
+
+    if descriptor.transport == MCPConnectionTransport.STDIO:
+        return
+    if descriptor.server_url_env:
+        validate_mcp_server_url_env(descriptor.server_url_env, source=descriptor.source)
+    if descriptor.endpoint:
+        validate_mcp_server_url(descriptor.endpoint)
+
+
+def resolve_mcp_server_url(
+    config: Mapping[str, Any],
+    *,
+    source: MCPConnectionSource | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a remote MCP endpoint literally, with ``server_url_env`` overriding ``server_url``.
+
+    Unconditionally validates ``server_url_env`` (when present) before reading
+    the environment, validates ``server_url`` (when present), fails closed when
+    a non-empty environment value is invalid without falling back to
+    ``server_url``, and never expands ``$NAME``/``${NAME}``.
+    """
+
+    env_name = str(config.get("server_url_env") or "").strip()
+    raw_literal = str(config.get("server_url") or "").strip()
+    validated_env_name = (
+        validate_mcp_server_url_env(env_name, source=source) if env_name else None
+    )
+    validated_literal = validate_mcp_server_url(raw_literal) if raw_literal else None
+    if validated_env_name:
+        env_mapping = env if env is not None else os.environ
+        env_value = str(env_mapping.get(validated_env_name) or "").strip()
+        if env_value:
+            return validate_mcp_server_url(env_value)
+    return validated_literal
+
+
+def _endpoint_from_config(
+    config: Mapping[str, Any],
+    *,
+    source: MCPConnectionSource | None = None,
+) -> tuple[str | None, str | None]:
+    env_name = str(config.get("server_url_env") or "").strip()
+    endpoint = str(config.get("server_url") or "").strip() or None
+    validated_env = (
+        validate_mcp_server_url_env(env_name, source=source) if env_name else None
+    )
+    validated_endpoint = validate_mcp_server_url(endpoint) if endpoint else None
+    return validated_endpoint, validated_env
 
 
 def _header_contract(
@@ -274,6 +395,10 @@ class MCPConnectionDescriptorV1(BaseModel):
             self.endpoint or self.server_url_env
         ):
             raise ValueError("stdio MCP connections cannot include a remote endpoint.")
+        if self.server_url_env and self.source not in OPERATOR_CONFIGURED_MCP_SOURCES:
+            raise ValueError(
+                "Only operator-configured MCP connections may use server_url_env."
+            )
         return self
 
     @property
@@ -764,7 +889,7 @@ def descriptor_from_server_config(
     if transport == MCPConnectionTransport.STDIO:
         command, args, stdio_env_names, literal_stdio_env = _stdio_contract(raw)
     else:
-        endpoint, server_url_env = _endpoint_from_config(raw)
+        endpoint, server_url_env = _endpoint_from_config(raw, source=source)
     header_names, header_env_names, literal_headers = _header_contract(raw)
     include_tools = _normalized_operation_names(raw.get("include_tools"))
     exclude_tools = _normalized_operation_names(raw.get("exclude_tools"))
@@ -898,11 +1023,14 @@ def resolve_record_source_config(
         MCPConnectionSource.HOSTED,
     }:
         descriptor = record.descriptor
+        if descriptor.server_url_env:
+            raise PermissionError(
+                "Only operator-configured MCP connections may use server_url_env."
+            )
         return {
             "name": descriptor.connection_name,
             "transport": runtime_mcp_transport(descriptor.transport),
             "server_url": descriptor.endpoint,
-            "server_url_env": descriptor.server_url_env,
             "tool_name_prefix": descriptor.tool_name_prefix,
             "include_tools": list(descriptor.include_tools),
             "exclude_tools": list(descriptor.exclude_tools),
@@ -959,15 +1087,21 @@ def _reconcile_locked(
         if grandfather
         else None
     )
-    desired: list[MCPConnectionRecordV1] = []
-    for raw, source, locator, targets in sources:
-        descriptor = descriptor_from_server_config(
-            raw,
-            source=source,
-            source_locator=locator,
-            team_id=config.manager.team_id,
-            owner_canonical_user_id=config.user.canonical_user_id,
+    planned = [
+        (
+            descriptor_from_server_config(
+                raw,
+                source=source,
+                source_locator=locator,
+                team_id=config.manager.team_id,
+                owner_canonical_user_id=config.user.canonical_user_id,
+            ),
+            targets,
         )
+        for raw, source, locator, targets in sources
+    ]
+    desired: list[MCPConnectionRecordV1] = []
+    for descriptor, targets in planned:
         existing = store.find_by_source_digest(
             descriptor.source_config_sha256,
             source=descriptor.source,
@@ -998,14 +1132,9 @@ def _reconcile_locked(
             descriptor.descriptor_sha256,
         )
     desired_connection_ids = {record.connection_id for record in desired}
-    static_sources = {
-        MCPConnectionSource.STATIC_GLOBAL,
-        MCPConnectionSource.STATIC_AGENT_TYPE,
-        MCPConnectionSource.CONFIGURED_PROFILE,
-    }
     for existing in store.list_records():
         if (
-            existing.descriptor.source in static_sources
+            existing.descriptor.source in OPERATOR_CONFIGURED_MCP_SOURCES
             and existing.connection_id not in desired_connection_ids
             and existing.lifecycle
             not in {
@@ -1107,18 +1236,21 @@ def validate_mcp_network_target(
 ) -> tuple[str, ...]:
     """Resolve and validate every address before an approved remote connection."""
 
-    parsed = urlparse(str(endpoint or "").strip())
-    if parsed.scheme not in {"http", "https", "ws", "wss"} or not parsed.hostname:
+    try:
+        normalized = validate_mcp_server_url(endpoint)
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
+    parsed = urlparse(normalized)
+    hostname = parsed.hostname
+    if not hostname:
         raise PermissionError("MCP endpoint must be an absolute HTTP(S) or WS(S) URL.")
-    if parsed.username or parsed.password:
-        raise PermissionError("MCP endpoints cannot contain embedded credentials.")
-    endpoint_host = parsed.hostname.rstrip(".").casefold()
+    endpoint_host = hostname.rstrip(".").casefold()
     private_host_allowed = endpoint_host in set(
         normalize_mcp_private_hosts(allowed_private_hosts)
     )
     try:
         results = socket.getaddrinfo(
-            parsed.hostname,
+            hostname,
             parsed.port or (443 if parsed.scheme in {"https", "wss"} else 80),
             type=socket.SOCK_STREAM,
         )
@@ -1188,6 +1320,7 @@ def normalize_mcp_private_hosts(values: Iterable[str]) -> tuple[str, ...]:
 __all__ = [
     "MCP_CONNECTION_RECORD_SCHEMA_VERSION",
     "OPERATOR_CONFIGURATION_APPROVER",
+    "OPERATOR_CONFIGURED_MCP_SOURCES",
     "MCPConnectionDescriptorV1",
     "MCPConnectionLifecycle",
     "MCPConnectionPaths",
@@ -1204,7 +1337,11 @@ __all__ = [
     "normalize_mcp_transport",
     "reconcile_instance_mcp_connections",
     "resolve_mcp_connection_paths",
+    "resolve_mcp_server_url",
     "resolve_record_source_config",
     "runtime_mcp_transport",
+    "validate_mcp_descriptor_endpoint",
     "validate_mcp_network_target",
+    "validate_mcp_server_url",
+    "validate_mcp_server_url_env",
 ]

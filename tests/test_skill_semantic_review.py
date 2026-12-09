@@ -31,13 +31,12 @@ from custom_agents.model_keys import (
     rejection_message,
 )
 from custom_agents.provider_error_runtime import ModelStreamTimeoutError
-from custom_agents import skill_installation
 from custom_agents.governance.authorized_operations import canonical_json_sha256, model_digest
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
 from custom_agents.skill_repository import build_skill_tree_manifest
 from custom_messages.contracts.model_keys_v1 import KeySource
-from custom_tools.runtime_context import current_task_work, task_work
 from custom_messages.endpoints import EndpointKind
+from custom_tools.runtime_context import current_task_work, task_work
 from model_providers.endpoints import ModelEndpoint
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
 from tests.change_approval_support import TASK_ID, agreement, use_signed_contexts
@@ -403,6 +402,7 @@ def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installa
 
 
 def test_static_rejection_never_sends_skill_contents_to_the_model(installation, monkeypatch):
+    from custom_agents import skill_installation
     from custom_agents.skill_repository import SkillScanRejected
 
     agent, service = installation

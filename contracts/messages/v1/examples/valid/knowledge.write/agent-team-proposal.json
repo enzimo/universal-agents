@@ -1,0 +1,69 @@
+{
+  "protocol": "1.0",
+  "kind": "knowledge.write",
+  "message_id": "01928f3a-7b2c-7000-8000-00000000a000",
+  "idempotency_key": "knowledge.write:0vLD-euyiTX8m9LOLuqyLYsvHBUvMpMpH1FvtqbEPhM",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7000-8000-00000000a100",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "HdKFu8zTyeF8C7hBW9riDeW3f5mt--oaSY68S1Hwalkyvfto7QnX9b6gIwj7bNyUu94chdHtvcWVAPX45PnbCQ"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "kb_propose_write",
+    "space": "team",
+    "page": "deployment-guide",
+    "seen_version": "3",
+    "title": "Deployment guide",
+    "summary": "Steps to review and deploy a release.",
+    "tags": [
+      "releases"
+    ],
+    "page_type": "how-to",
+    "change_summary": "Add the release checklist.",
+    "confirm_review": false,
+    "content": {
+      "type": "inline",
+      "text": "Review the release checklist, then run the deployment. See [[release-checklist]]."
+    }
+  },
+  "body_digest": "ZY-z0fYouC8ieYdOuAGXeg1_6466JTg9tL3Nus3-Lkc",
+  "signature": "CvS1ODgzox9WVAW3YsyFayUyDD6cBAzb3kMOBc3lcOt91hKzfg-XeL6JmLomrp6pM18pOFElK5m9Sf60zvG_BQ"
+}

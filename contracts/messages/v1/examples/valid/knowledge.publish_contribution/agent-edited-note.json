@@ -1,0 +1,60 @@
+{
+  "protocol": "1.0",
+  "kind": "knowledge.publish_contribution",
+  "message_id": "01928f3a-7b2c-7000-8000-000000008001",
+  "idempotency_key": "knowledge.publish_contribution:4A7r-qCmafuSW93FJ8ixEd8ll9n45lPhnpUefHPtDPU",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7000-8000-000000008002",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "root_task",
+      "id": "task_root_7f",
+      "request_id": "task_context_7f3a9c1e5b2d"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "NtU5dtNVqz0SZHNQ__juYvQUqebmAuPQXf7ARWSZT6d4iVIqhJ4zB_kyCmN56WwQUClN0eLrshQ5Xmj3EauzBw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "kb_command_000000008001",
+    "contribution_id": "kb_contrib_note_8a",
+    "edited": true,
+    "note": {
+      "type": "inline",
+      "text": "Check the rollback steps before the release."
+    }
+  },
+  "body_digest": "vGAlwGgIT18vNlqIfozKQrMtKHdIIIO6K90Ui2k_J6M",
+  "signature": "7UEBU5Q_P6GDJbG6_TSGN3lzBGS1dgjOkyFsbe5Fr0DdSv3tD0PxTpOnNtigqLdtE5VFQgfaprtEmT2_mhQLAA"
+}

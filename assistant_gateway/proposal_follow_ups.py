@@ -13,8 +13,9 @@ to the approving person:
 - ``snapshot`` returns a ``FollowUpSnapshot`` (``links``, ``outcomes``,
   ``settling``, ``settling_until_utc``) for a viewer: only the approving person
   ever sees their links, settling state or outcomes. Each active link includes
-  ``expires_at_utc`` when known so the browser hides the button as soon as the
-  form expires. Between ``expires_at_utc`` and
+  ``frame_url`` (its inline broker card view) and ``expires_at_utc`` when known
+  so Web Chat can restore the inline card on reload and hide the form as soon
+  as it expires. Between ``expires_at_utc`` and
   ``expires_at_utc + WATCH_GRACE + SETTLING_BACKUP_BUFFER`` the link is omitted
   from ``links`` while ``settling`` stays ``True`` so the browser keeps polling
   until ``record_ended`` reports a late completion (including from the broker
@@ -100,10 +101,13 @@ class PendingFollowUpLink:
     tool_name: str
     label: str
     url: str
+    frame_url: str = ""
     expires_at_utc: datetime | None = None
 
     def to_view(self) -> dict[str, str]:
         view: dict[str, str] = {"label": self.label, "url": self.url}
+        if self.frame_url:
+            view["frame_url"] = self.frame_url
         if self.expires_at_utc is not None:
             view["expires_at_utc"] = self.expires_at_utc.isoformat()
         return view

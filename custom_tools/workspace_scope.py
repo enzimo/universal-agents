@@ -20,11 +20,10 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from custom_tools.path_rules import (
-    _data_folder_cache,
-    _data_folder_lock,
     _env_path,
     configured_data_folders,
     current_instance_layout,
@@ -60,7 +59,7 @@ def current_workspace_scope(agent: Any = None) -> WorkspaceScope:
     return workspace_scope(workspaces_root(agent), person)
 
 
-def ensure_scope_home(scope: WorkspaceScope) -> Any:
+def ensure_scope_home(scope: WorkspaceScope) -> Path:
     """Create the task's default folder (a person's folder is made on first use)."""
 
     scope.home.mkdir(parents=True, exist_ok=True)
@@ -87,8 +86,6 @@ def runtime_layout(agent: Any = None) -> InstanceLayout:
 
 
 __all__ = [
-    "_data_folder_cache",
-    "_data_folder_lock",
     "configured_data_folders",
     "current_instance_layout",
     "current_workspace_scope",

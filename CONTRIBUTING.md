@@ -192,6 +192,17 @@ cargo build --locked --workspace
 ./scripts/run_tests.sh fast -q
 ```
 
+When a change touches stored tables, also run `./scripts/run_tests.sh upgrade -q`:
+it starts store-created databases with the previous minor version's ordinary
+tables, as an instance upgraded in place has them. The complete historical
+vector schema and a saved embedding have a dedicated test because embedding
+dimensions vary between tests. Both SQLite drivers are covered. When a test
+opens a shared store only in spawned processes, initialize it in the parent
+fixture when `tests.upgrade_schemas.connection_hooks_active` is true: spawned
+interpreters do not inherit the pytest connection hooks, and preparing it in
+the parent also includes its schema in captures. In the normal run the workers
+still create it, which checks processes setting it up at once.
+
 Use events to hold fake workers while testing concurrent requests, and release
 them in a `finally` block. Put a deadline around the whole test rather than
 letting a held worker time out: a slow status request must not end the operation
@@ -228,6 +239,36 @@ records its arguments; they do not start real sandboxes.
 Run the relevant live NATS or PostgreSQL validation when a change affects
 messaging, persistence, routing, recovery, or deployment wiring.
 
+Use a UTF-8 PostgreSQL test database and check `SHOW server_encoding` before
+running the tests. A scratch database initialized as `SQL_ASCII` makes psycopg
+return text as bytes, which can look like contract or ownership failures.
+
+Protocol 1 contract changes also run `tests/test_message_contract.py` and the
+isolated `tests/test_live_message_contract.py` with NATS 2.15.1 or later, named by
+`LIVE_TEST_NATS_SERVER` or found on PATH. The latter starts its own broker in
+NATS operator mode, signing its own account and user JWTs, so generated role
+permissions and the partition mappings can be tested without changing a team's
+users or reading its credentials. It checks durable fetch/acknowledgement and signed
+request/reply delivery, including refused access to other consumers. The NATS CI
+job sets `LIVE_TEST_NATS_SERVER`, so a missing server fails there instead of
+skipping. Regenerate the contract sources with
+`python scripts/export_message_contract.py`, which also signs the examples, trust
+records and vectors, then run its `--check` mode. Once a protocol label is
+released (no `-pre`), the digest of its wire-defining files (`registry.yaml`,
+`transport.yaml`, `team-topologies.yaml`, and `schemas/**`) is locked in
+`data/schemas/message-contract/released.json`, so further wire changes must
+bump the label (next minor for additive optional fields, or a new major) and
+record the new label's `wire_sha256` there (README, example, and signing-vector
+edits only refresh the informational full `contract_sha256`). See
+`contracts/messages/v1/README.md` for the language-neutral validation and
+signing rules.
+
+Agent-record changes need real NATS coverage in `tests/test_live_agent_records.py`
+and `tests/test_live_agent_hosts.py`: verify signed identity, watch reconnects,
+expiry, conditional removal and detach during session replacement. Scripted
+failure tests cover refused repairs and cancellation, which must not prevent
+unrelated agents refreshing their records.
+
 PostgreSQL connection strings in logs and error messages go through
 `storage.postgres_connection.redact_postgres_dsn`. It uses psycopg's libpq parser
 for both URLs and keyword settings, then writes redacted keyword settings.
@@ -260,6 +301,10 @@ It starts isolated Sealbox and broker services using `sealbox-server` and
 `SEALBOX_CLI_PATH`. It checks the first team and personal saves, onboarding
 handover consumption, signed lookup, owner isolation, restart persistence and
 damaged tenant refusal. Missing binaries are an explicit coverage gap.
+Each test's `sealbox-server` writes its output to a log file beside its token
+file; a start counts only when that log names the readiness check's
+`x-request-id`, so the binary must log request ids with
+`RUST_LOG=info,tower_http=debug`, as every Sealbox release so far does.
 Container acceptance must verify a real onboarding credential save and signed
 lookup before and after restart; service health alone does not prove storage
 works. Never include the key in logs or acceptance output.
@@ -300,6 +345,85 @@ its required instance identity fields because the two schemas have independent
 version numbers. The `external` and `full` profiles use short tracebacks and do
 not replay captured provider output. This prevents credential-bearing client
 arguments from appearing in broad test failure reports.
+
+A live test that subscribes on one NATS connection and then expects a message
+sent from another connection must wait first with
+`tests.live_nats_support.flush_fully()`, or `flush_adapter_fully()` for a
+transport adapter. Otherwise the other connection can publish before the server
+has the subscription, and the test fails now and then. One `flush()` is not
+enough in nats-py 2.16.0; the helper's docstring explains why. Durable consumers
+and messages sent on the subscribing connection itself need no wait.
+
+Live tests share one long-lived NATS server (`NATS_URL`), which must apply the
+account's partition mappings at the contract's default count, as the bundled
+server does: protocol 1 hosts subscribe to an agent's live control address with
+its partition token, and the installation authority refuses to start on a
+server without them. Write a configuration file with them and start the server
+with it:
+
+```bash
+.venv/bin/python scripts/write_nats_mapping_config.py /path/to/server.conf
+nats-server -js -c /path/to/server.conf
+```
+
+Every test marked `nats` checks this once per run and fails at once, saying
+how to fix it, when the shared server does not map agents' addresses. A test's
+own server (`tests.own_nats_server`) gets the mappings by default.
+
+Live tests share one long-lived NATS server, and a stream left there stays
+until someone deletes it (a shared test server once ran out of storage after
+about 1,500). Mark every test that creates streams, key-value buckets or object
+stores on it `nats`: a fixture in `tests/conftest.py` then deletes, when the test
+ends, passed or failed, each stream the test's own process created there. The
+server decides which streams those are: each create carries the test's random
+token in the stream's metadata, so a stream of the same name that another run
+created stays (`tests.live_nats_support.OwnedStreams` explains how). Give every
+name a random part, such as a random team id. The fixture does not delete:
+
+- names every run on the server shares by design (`shared_stream_names`), such
+  as `KV_UA1_HOSTS` or a subject prefix's streams; delete the keys your test
+  wrote in them yourself;
+- streams a child process created, such as a launched runtime's; delete those
+  by their exact name.
+
+A shared helper whose streams only the fixture deletes calls
+`require_stream_recorder`, so a test that uses it without the marker fails at
+once instead of leaving streams behind. The deletion logs in with the live
+settings. When the server is down or does not
+answer, it gives up within 30 seconds and reports an error at the test's
+teardown that names the server and the streams.
+
+A test that needs a NATS server of its own uses
+`tests.own_nats_server.own_nats_server`: the server picks its own port, and the
+test reads it from that server's log, so it never talks to another test's
+server. A test that starts nats-server, the broker or `sealbox-server` stops it
+with a helper from `tests.owned_processes`. Each one resumes a paused process,
+and kills and reaps one that does not stop within its time limit:
+
+- `stopped_at_exit` wraps the server's lifetime in a `with` block;
+- `require_graceful_stop` stops it outside such a block, as in a restart or a
+  fixture's teardown;
+- `stop_owned_process` is only for a path that is already raising an error,
+  which stays the error the test reports.
+
+Tests write only under `tmp_path`. A test that relies on a default location,
+such as an agent built without `instance_root` or a store given `"."`, writes
+into the current folder, and such files were once committed by accident. The
+run fails when tests leave a new top-level entry in the checkout that git does
+not ignore, naming it (`tests/checkout_leak_guard.py`).
+
+A server that had to be killed has a shutdown defect, and pytest shows the
+warning about it only for a failing test. So the first two fail a test that
+otherwise passed when its server had to be killed; `stopped_at_exit` keeps the
+test body's own error when the body failed.
+
+Until issue #117 is fixed, a failure late in a `tests/test_live_agent_hosts.py`
+test can leave its agent hosts running when pytest closes the event loop, and
+the run then hangs before pytest prints the failure. Stop such a run with SIGINT
+(Ctrl-C, or `timeout -s INT <seconds>` for a run nobody watches), which still
+prints the failure; SIGTERM or SIGKILL loses it. Adding
+`-o faulthandler_timeout=60` prints the stacks of a test that runs longer than a
+minute.
 
 The knowledge base privacy scenarios call the configured model many times, so
 they require `RUN_LIVE_KNOWLEDGE_PRIVACY=1`. The external and full profiles

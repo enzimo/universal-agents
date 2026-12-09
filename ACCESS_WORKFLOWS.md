@@ -14,9 +14,12 @@ Open **Inbox → Open Workflows**, or the workflow card the agent posts in chat.
 - **Steps and their order.** Arrows show what each step needs first.
 - **Each step's requests and their current status**: waiting for a decision,
   approved, approved and applied (for a change), denied, withdrawn because
-  the task moved to another agent, or withdrawn because the task ended first.
-  A waiting request has an **Open in Inbox** link to its review. A request
-  that a worker made shows the worker's name.
+  the task ended first, or withdrawn because the task moved to another agent.
+  When a task moves to another agent, its earlier withdrawn request does not
+  block the step: if the new agent asks again, its request takes over, and
+  otherwise the step explains that it is waiting to see whether the new agent
+  asks again. A waiting request has an **Open in Inbox** link to its review.
+  A request that a worker made shows the worker's name.
 - **Each step's setup pages**: the sign-ins, account links and team sign-in
   apps the step waits for, with how each one stands: waiting for you to
   finish the page, **Signed in as ...**, the page expired (a new one is
@@ -49,8 +52,10 @@ saved.
 A request that only someone else can decide is shown without choices. Access
 for the work of a person who holds it is decided only by that person. Access
 the person lacks, proposals and platform changes are decided by an
-administrator; a change to one person's own setting can also be decided by
-that person.
+administrator. A settings plan made only of the settings marked so that the
+person who asked may approve them (today the proactive delivery target and the
+context-debug dump settings) can also be decided by the person who asked; a
+plan that mixes in any other setting waits for an administrator.
 
 When you deny a request, its step is closed: it is marked **Denied: it will
 not be asked for again**, and the agent cannot ask for anything that step
@@ -186,26 +191,6 @@ omitted with `setup_superseded` so the final work step is not blocked by steps
 the replacement run no longer asks for. If the retried call matches the waiting
 setup run, it reuses that run and its open cards directly.
 
-When a task moves to another agent while waiting on an access or staged-change
-request, the previous agent withdraws its waiting request, noting that the task
-moved, so only one live card stays in the Inbox (guarded so a late release
-cannot withdraw a request already taken over by the new agent). When the new
-agent asks again for the same access or the same kind of staged change, the
-replacement request takes the old one's place on the open workflow step (or
-clears the stale card if the access is already held), including re-attaching
-open steps in `set_up_tools` and closing unneeded leftover steps when an
-earlier setup run stopped from that move. For staged changes, each new request
-(or applied held-access change) replaces at most one oldest unreplaced withdrawn
-change of that kind, so any other withdrawn change of that kind stays visible as
-moved.
-The step completes when the
-replacement is approved (and applied, for a change) and closes when it is
-denied. If the new agent never asks again, the open step shows **Withdrawn: the
-task moved to another agent** (and any earlier chat card says the task moved to
-another agent) without blocking completion. Unrelated withdrawals—such as an
-ended task or a request withdrawn by a person—keep blocking the step as before.
-A denied request closes the step.
-
 A task cannot finish while its plan has unfinished steps. Its
 first answer for each saved state of the plan is held back, and the task runs
 again at once to finish or report the steps; a message you send meanwhile is
@@ -231,26 +216,6 @@ setup.
 
 ## Changes in this release
 
-- A task that waits for a decision, a tool setup, or a timer (`request_access`,
-  `apply_change`, `request_access_workflow_approvals`, `propose_access_change`,
-  `mcp_connections(action="propose")`, `set_up_tools`, `wait`, `long_wait`) now
-  ends its turn cleanly and starts a fresh turn when the wait ends, the same way
-  as after a restart. **Before upgrading:** let every unfinished task finish or
-  cancel it, or move to a fresh instance with `team_transfer` — especially any
-  task waiting on a timer or on a tool setup, and any unfinished task that has
-  already used `set_up_tools` (even if its setup finished). **If you upgrade
-  with those tasks still open:** a task left waiting on a timer or a tool setup
-  saved by an older version ends cleanly as failed with a plain message telling
-  the person it cannot continue and to ask again, clears its wait record, stops
-  retrying, and logs one warning instead of hanging silently. For an unfinished
-  task that only carries an older finished setup record alongside a newer access
-  wait, the unreadable historical row is skipped with a warning and the current
-  access decision continues immediately. Existing databases keep the unused `access_grant_uses`
-  table and the unused nullable `access_requests.tool_use_key` column without
-  requiring a migration. To inspect and remove retired tables, run
-  `assistant_cli.py access drop-old-tables --config <instance_config.yaml>` to
-  list them and `assistant_cli.py access drop-old-tables --config <instance_config.yaml> --yes`
-  to delete them.
 - A task whose answer was held back for unfinished plan steps now runs again
   at once. Before, it could stop for good without telling you, and messages
   you sent to it were accepted but never read. A repeated answer without

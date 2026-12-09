@@ -1,10 +1,389 @@
 """Transport configuration and contracts."""
 
 from __future__ import annotations
-from typing import Optional
-from pydantic import BaseModel, Field, field_validator
+import logging
+import os
+from typing import Any, Final, Mapping, Optional
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from custom_messages.contracts.runtime_v1 import TRANSPORT_NATS
-from default_values import TRANSPORT_DEFAULTS
+from default_values import (
+    MAX_NATS_CREDENTIAL_LIFETIME_SECONDS,
+    MAX_QUEUE_MESSAGE_BYTES,
+    MAX_QUEUE_PARTITIONS,
+    MIN_NATS_CREDENTIAL_LIFETIME_SECONDS,
+    MIN_QUEUE_BYTES,
+    QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES,
+    QUEUE_SENDERS_AT_CAP,
+    TRANSPORT_DEFAULTS,
+)
+from runtime_settings.values import MAX_INT64, whole_number
+
+logger = logging.getLogger(__name__)
+
+# How long the presence stream kept agents' heartbeats. The stream was removed in message
+# contract step 7d (who is live comes from the team's signed agent records), so the setting
+# is gone: the configuration upgrade steps drop it (instance_config.yaml 12 -> 13,
+# config.yaml 10 -> 11), and the team transfer drops it from settings exported by versions
+# 5 to 9, main's version 9 included (team_transfer.settings). This is the one name for that
+# path.
+RETIRED_PRESENCE_SETTING: Final = ("transport", "presence_max_age_seconds")
+
+
+def drop_retired_presence_setting(config: dict[str, Any]) -> bool:
+    """Upgrade step: remove the presence stream's retention from a configuration being upgraded.
+
+    Removed whatever its value: nothing reads it any more. Callers pass a shallow copy of the
+    file's mapping, so the ``transport`` section is copied before it is changed. Returns
+    whether the setting was there.
+    """
+
+    section, key = RETIRED_PRESENCE_SETTING
+    transport = config.get(section)
+    if not isinstance(transport, dict) or key not in transport:
+        return False
+    config[section] = {name: value for name, value in transport.items() if name != key}
+    logger.info("Removed a setting this version no longer has from the configuration being upgraded. "
+                "event=config_retired_setting_removed setting=%s", ".".join(RETIRED_PRESENCE_SETTING))
+    return True
+
+
+def refuse_retired_presence_setting(config: Any) -> None:
+    """Refuse a current-version configuration that names the retired setting.
+
+    The upgrade step removes it from older files, so a current file holding it was edited
+    by hand; it is refused by name, like other removed settings, rather than ignored.
+    """
+
+    section, key = RETIRED_PRESENCE_SETTING
+    transport = config.get(section) if isinstance(config, dict) else None
+    if isinstance(transport, dict) and key in transport:
+        raise ValueError(
+            f"{'.'.join(RETIRED_PRESENCE_SETTING)} has been removed: the presence stream it sized is gone. "
+            "Remove the setting from the file."
+        )
+
+
+# Shared NATS user/password login and static .creds files were deleted in 0.10 (owner
+# decisions 88 and 89): every installation runs in NATS operator mode with one short-lived
+# user JWT per process.
+REMOVED_NATS_AUTH_ENV_VARS: Final[tuple[str, ...]] = (
+    "NATS_USER",
+    "NATS_PASSWORD",
+    "NATS_CREDENTIALS_FILE",
+)
+RETIRED_NATS_AUTH_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
+    ("transport", "nats_user"),
+    ("transport", "nats_password"),
+    ("transport", "credentials_file"),
+)
+_REMOVED_NATS_AUTH_GUIDANCE: Final = (
+    "Shared NATS_USER/NATS_PASSWORD and static NATS_CREDENTIALS_FILE login were removed in 0.10: "
+    "every process now logs in with its own short-lived user JWT in NATS operator mode. For the "
+    "bundled NATS server, remove NATS_USER, NATS_PASSWORD, and NATS_CREDENTIALS_FILE (and their "
+    "_FILE forms or transport.nats_user/transport.nats_password/transport.credentials_file fields) "
+    "from team.env, Docker secrets, and config files—keys are managed automatically. For an external "
+    "NATS server, configure operator mode with `assistant_cli nats external-account-setup --config "
+    "<path> --account-public-key <A...>` (see the upgrading guide at /docs/upgrading/)."
+)
+
+
+def present_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return every removed NATS_USER/NATS_PASSWORD variable (or its _FILE form) set in ``env``."""
+
+    source = os.environ if env is None else env
+    present: list[str] = []
+    for base in REMOVED_NATS_AUTH_ENV_VARS:
+        for key in (base, f"{base}_FILE"):
+            if str(source.get(key) or "").strip():
+                present.append(key)
+    return present
+
+
+def reject_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> None:
+    """Refuse to start while legacy NATS_USER or NATS_PASSWORD variables (or _FILE forms) are set."""
+
+    present = present_removed_nats_auth_env_vars(env)
+    if present:
+        names = ", ".join(present)
+        raise ValueError(f"Removed shared NATS login variable(s) are set ({names}). {_REMOVED_NATS_AUTH_GUIDANCE}")
+
+
+def drop_retired_nats_auth_settings(config: dict[str, Any]) -> list[str]:
+    """Upgrade step: drop empty/null retired transport.nats_user/nats_password; refuse non-empty values.
+
+    Older 0.9 files commonly carried ``transport.nats_user: null`` from config templates, which
+    drops cleanly. Non-empty shared login credentials stop the upgrade with operator instructions
+    so an external NATS server is migrated intentionally to operator mode (decision 89).
+    """
+
+    transport = config.get("transport")
+    if not isinstance(transport, dict):
+        return []
+    present = [key for _section, key in RETIRED_NATS_AUTH_SETTINGS if key in transport]
+    if not present:
+        return []
+    non_empty = [
+        f"transport.{key}"
+        for key in present
+        if transport.get(key) is not None and str(transport.get(key)).strip() != ""
+    ]
+    if non_empty:
+        raise ValueError(
+            f"Removed shared NATS login setting(s) are configured ({', '.join(non_empty)}). "
+            f"{_REMOVED_NATS_AUTH_GUIDANCE}"
+        )
+    config["transport"] = {k: v for k, v in transport.items() if k not in present}
+    logger.info(
+        "Removed empty retired shared NATS login setting(s) during configuration upgrade. "
+        "event=config_retired_setting_removed settings=%s",
+        ",".join(f"transport.{key}" for key in present),
+    )
+    return [f"transport.{key}" for key in present]
+
+
+def refuse_retired_nats_auth_settings(config: Any) -> None:
+    """Refuse a current-version configuration that still names transport.nats_user or transport.nats_password."""
+
+    transport = config.get("transport") if isinstance(config, dict) else None
+    if not isinstance(transport, dict):
+        return
+    present = [f"transport.{key}" for _section, key in RETIRED_NATS_AUTH_SETTINGS if key in transport]
+    if present:
+        raise ValueError(
+            f"Removed shared NATS login setting(s) are present ({', '.join(present)}). "
+            f"{_REMOVED_NATS_AUTH_GUIDANCE}"
+        )
+
+
+# The installation's partition count is fixed when the installation is created: another
+# count puts every queued message in another stream (contracts/messages/v1/README.md,
+# "Partitions"). So it does not travel with a team (team_transfer.settings), and the
+# installation authority refuses to start with a count other than the one its teams'
+# streams were created with.
+PARTITION_COUNT_SETTING: Final = ("transport", "queues", "partitions")
+# Installation-wide NATS operator-mode user JWT lifetime (contracts/messages/v1/transport.yaml
+# nats_account.credential_lifetime_setting; owner decision 100). Does not travel with a team
+# because it governs the destination installation's NATS server and authority renewal policy.
+CREDENTIAL_LIFETIME_SETTING: Final = ("transport", "nats", "credential_lifetime_seconds")
+# The size warning ends three points below its level (assistant_gateway.storage_capacity
+# RELEASE_POINTS), so a level of 3 or less could never end; below 10 it would also be
+# raised by a handful of messages.
+MIN_WARN_AT_PERCENT: Final = 10
+MAX_WARN_AT_PERCENT: Final = 99
+# JetStream's most copies of a stream (transport.replicas).
+MAX_JETSTREAM_REPLICAS: Final = 5
+
+
+def store_partition_count(config: dict[str, Any]) -> bool:
+    """Write this release's partition count into a saved file that holds none; whether it wrote it.
+
+    The instance configuration's upgrade step 14 -> 15. The count is fixed when an
+    installation is created, but a file written before the setting existed holds none, so
+    its instance would take whatever the code's default is at each start; a later release
+    with another default would then ask for another count than its streams were created
+    with, and the installation authority would refuse to start. The launcher's upgrade
+    writes the upgraded mapping rather than saving through the model, so this step is what
+    puts the count in an upgraded instance's file. A value of the wrong type is left for
+    validation to refuse by name. The caller's mapping is not changed. Logs nothing: the
+    upgrade also runs in memory at every read of an older file, so what an upgrade did is
+    reported where the file is written, from its applied steps.
+    """
+
+    section, group, key = PARTITION_COUNT_SETTING
+    transport = config.get(section)
+    transport = {} if transport is None else transport  # an empty section reads as none
+    queues = transport.get(group) if isinstance(transport, dict) else False
+    queues = {} if queues is None else queues
+    if not isinstance(queues, dict) or key in queues:
+        return False
+    count = TRANSPORT_DEFAULTS.queues_partitions.value
+    config[section] = {**transport, group: {**queues, key: count}}
+    return True
+
+
+# Releases before 0.10 read ``transport.replicas`` as a pydantic ``int``, which also takes a
+# whole float, a boolean and a numeric string ("0", "3"), and made every stream with
+# ``int(replicas or 1)`` copies, so a saved 0 meant one copy. ``TransportSettings`` takes only a
+# whole number from 1 to 5 now, so that every stream the installation authority creates has
+# the count the settings name; the upgrade steps write the count an older file meant
+# (instance configuration 14 -> 15, config.yaml 12 -> 13, and the team transfer's settings
+# section from versions before 12; DI-1 of pull request 152's review).
+REPLICAS_SETTING: Final = ("transport", "replicas")
+_OLDER_RELEASES_INT: Final = TypeAdapter(int)
+
+
+def upgraded_replicas(value: Any) -> Optional[int]:
+    """The whole number to write for a ``transport.replicas`` an older release saved, or None to leave it as it is.
+
+    None for a whole number other than 0, which needs no change, and for a value older releases
+    refused or one whose count is outside 1 to 5: validation refuses those by name.
+    """
+
+    try:
+        count = _OLDER_RELEASES_INT.validate_python(value) or 1
+    except ValidationError:
+        return None
+    if (type(value) is int and value == count) or not 1 <= count <= MAX_JETSTREAM_REPLICAS:
+        return None
+    return count
+
+
+def write_upgraded_replicas(config: dict[str, Any]) -> Optional[tuple[Any, int]]:
+    """Upgrade step: write a saved replica count as the whole number older releases read; ``(saved, written)`` if it did.
+
+    Callers pass a shallow copy of the file's mapping; the ``transport`` section is copied
+    before it is changed. Logs nothing, like ``store_partition_count``: the callers name the
+    change in the upgrade's steps.
+    """
+
+    section, key = REPLICAS_SETTING
+    transport = config.get(section)
+    if not isinstance(transport, dict) or key not in transport:
+        return None
+    written = upgraded_replicas(transport[key])
+    if written is None:
+        return None
+    config[section] = {**transport, key: written}
+    return transport[key], written
+
+
+def replicas_step(written: Optional[tuple[Any, int]]) -> str:
+    """The upgrade step's words for ``write_upgraded_replicas``'s result: nothing when it wrote nothing."""
+
+    return f"; {'.'.join(REPLICAS_SETTING)} {written[0]!r} set to {written[1]}" if written else ""
+
+
+def least_partition_bytes(per_subject_cap: int) -> int:
+    """The smallest partition byte limit at which ``per_subject_cap`` still keeps room for control messages.
+
+    The cap protects control messages only while a partition stream has room left once the
+    senders reach it: ``QUEUE_SENDERS_AT_CAP`` senders' waiting messages for one agent at the
+    cap, each a full-size message plus ``QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES`` of JetStream
+    per-message storage overhead (EA-1), plus one more sender's, so that agent's and its
+    neighbours' control messages still fit. A team can have more senders than that (one per
+    gateway, worker host and edge adapter, beside the lead host, team services and
+    scheduler); with more of them at the cap at once, the room depends on their messages
+    being smaller than the largest size (contract README, "Stream sizes").
+    """
+
+    per_message_bytes = MAX_QUEUE_MESSAGE_BYTES + QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES
+    return (QUEUE_SENDERS_AT_CAP + 1) * per_subject_cap * per_message_bytes
+
+
+def most_per_subject_cap(partition_bytes: int) -> int:
+    """The largest per-subject cap a partition byte limit leaves room for (``least_partition_bytes``)."""
+
+    return partition_bytes // least_partition_bytes(1)
+
+
+class QueueByteLimits(BaseModel):
+    """``transport.queues.max_bytes``: one byte limit per size kind of the contract's streams.
+
+    The field names are the contract's size kinds (``transport.yaml`` ``queues.size_kinds``).
+    Per-team limits apply to each stream of that kind, each team's apart: every one of a team's
+    partition streams has the ``partition`` limit; ``blobs`` bounds the installation-wide
+    ``OBJ_UA1_BLOBS`` object store stream. NATS sets the whole limit aside from its storage
+    when it creates each stream, so these are also what the installation reserves.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    partition: int = TRANSPORT_DEFAULTS.queues_max_bytes_partition.value
+    pool: int = TRANSPORT_DEFAULTS.queues_max_bytes_pool.value
+    edge: int = TRANSPORT_DEFAULTS.queues_max_bytes_edge.value
+    team_services: int = TRANSPORT_DEFAULTS.queues_max_bytes_team_services.value
+    dead_letter: int = TRANSPORT_DEFAULTS.queues_max_bytes_dead_letter.value
+    blobs: int = TRANSPORT_DEFAULTS.queues_max_bytes_blobs.value
+
+    @field_validator("partition", "pool", "edge", "team_services", "dead_letter", "blobs", mode="before")
+    @classmethod
+    def _at_least_one_frame(cls, value: Any, info: Any) -> int:
+        return whole_number(
+            value, name=f"transport.queues.max_bytes.{info.field_name}", least=MIN_QUEUE_BYTES, most=MAX_INT64
+        )
+
+
+class QueueSettings(BaseModel):
+    """``transport.queues``: the protocol 1 work and dead-letter streams of every team.
+
+    The installation authority creates the streams with these limits at every start and the
+    gateway warns administrators when one fills (contracts/messages/v1/README.md, "Stream
+    sizes"). ``partitions`` is fixed when the installation is created
+    (``PARTITION_COUNT_SETTING``). ``max_messages_per_subject`` caps one sender's waiting
+    messages for one agent's inbox or control queue in a partition stream, so one agent's
+    backlog leaves room for its own and its neighbours' control messages.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_bytes: QueueByteLimits = Field(default_factory=QueueByteLimits)
+    warn_at_percent: int = TRANSPORT_DEFAULTS.queues_warn_at_percent.value
+    partitions: int = TRANSPORT_DEFAULTS.queues_partitions.value
+    max_messages_per_subject: int = TRANSPORT_DEFAULTS.queues_max_messages_per_subject.value
+
+    @field_validator("warn_at_percent", mode="before")
+    @classmethod
+    def _warn_level(cls, value: Any) -> int:
+        return whole_number(
+            value, name="transport.queues.warn_at_percent", least=MIN_WARN_AT_PERCENT, most=MAX_WARN_AT_PERCENT
+        )
+
+    @field_validator("partitions", mode="before")
+    @classmethod
+    def _partition_count(cls, value: Any) -> int:
+        return whole_number(value, name="transport.queues.partitions", least=1, most=MAX_QUEUE_PARTITIONS)
+
+    @field_validator("max_messages_per_subject", mode="before")
+    @classmethod
+    def _per_subject_cap(cls, value: Any) -> int:
+        return whole_number(value, name="transport.queues.max_messages_per_subject", least=1, most=MAX_INT64)
+
+    @model_validator(mode="after")
+    def _cap_leaves_room_for_control_messages(self) -> "QueueSettings":
+        """Refuse a partition limit and per-subject cap that together bring back FA-3's lockout.
+
+        Lowering ``max_bytes.partition`` alone (as the storage refusal suggests) or raising the
+        cap alone can let one agent's backlog fill its partition stream before the senders
+        reach the cap; then that agent's and its neighbours' control messages are refused.
+        """
+
+        cap, partition = self.max_messages_per_subject, self.max_bytes.partition
+        least = least_partition_bytes(cap)
+        if partition >= least:
+            return self
+        most = most_per_subject_cap(partition)
+        lower_cap = f", or lower transport.queues.max_messages_per_subject to {most} or less" if most else ""
+        raise ValueError(
+            f"transport.queues.max_bytes.partition ({partition:,} bytes) is too small for "
+            f"transport.queues.max_messages_per_subject ({cap}). A partition stream must hold "
+            f"{QUEUE_SENDERS_AT_CAP + 1} senders' waiting messages for one agent at that cap, at up to "
+            f"{MAX_QUEUE_MESSAGE_BYTES:,} bytes plus {QUEUE_MESSAGE_STORAGE_OVERHEAD_BYTES} bytes of storage overhead each ({least:,} bytes), so that {QUEUE_SENDERS_AT_CAP} senders' "
+            f"backlog for one agent still leaves room for control messages. Raise transport.queues.max_bytes.partition to {least:,} or more{lower_cap}."
+        )
+
+
+class NatsAccountSettings(BaseModel):
+    """``transport.nats``: NATS operator-mode account and user credential settings.
+
+    Every issued NATS user JWT—host credentials and bootstrap users alike—expires after
+    ``credential_lifetime_seconds`` (ending no later than the host's certificate). Hosts renew
+    before expiry; on external servers without operator-mode revocation, handovers and retired
+    hosts wait out this lifetime plus ``clock_skew_seconds``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value
+
+    @field_validator("credential_lifetime_seconds", mode="before")
+    @classmethod
+    def _credential_lifetime(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="transport.nats.credential_lifetime_seconds",
+            least=MIN_NATS_CREDENTIAL_LIFETIME_SECONDS,
+            most=MAX_NATS_CREDENTIAL_LIFETIME_SECONDS,
+        )
 
 
 class TransportSettings(BaseModel):
@@ -24,16 +403,20 @@ class TransportSettings(BaseModel):
     work_max_age_seconds: Optional[float] = (
         TRANSPORT_DEFAULTS.work_max_age_seconds.value
     )
-    presence_max_age_seconds: Optional[float] = (
-        TRANSPORT_DEFAULTS.presence_max_age_seconds.value
-    )
     process_consumer_inactive_threshold_seconds: float = Field(
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
-    nats_user: Optional[str] = TRANSPORT_DEFAULTS.nats_user.value
-    nats_password: Optional[str] = TRANSPORT_DEFAULTS.nats_password.value
-    credentials_file: Optional[str] = TRANSPORT_DEFAULTS.credentials_file.value
+    nats: NatsAccountSettings = Field(default_factory=NatsAccountSettings)
+    queues: QueueSettings = Field(default_factory=QueueSettings)
+
+    @field_validator("replicas", mode="before")
+    @classmethod
+    def _replica_count(cls, value: Any) -> int:
+        """JetStream keeps 1 to 5 copies of a stream. 0 is refused rather than read as 1, so every
+        stream the installation authority creates has the count the settings name."""
+
+        return whole_number(value, name="transport.replicas", least=1, most=MAX_JETSTREAM_REPLICAS)
 
     @field_validator("type")
     @classmethod

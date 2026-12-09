@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from access_catalog.catalog import (
+    UNPARSED_COMMAND_OPERATION,
     UNREGISTERED_FUNCTION_TOOL,
     load_catalog,
 )
@@ -41,6 +42,74 @@ def test_every_registered_function_has_a_level(catalog):
     assert registered - classified == set(), "functions without a level"
     # The skills plugin registers 'skills' outside the providers.
     assert classified - registered == {"skills"}, "catalog names functions that do not exist"
+
+
+def test_memory_read_tool_has_expected_catalog_classification(catalog):
+    tool = catalog.tools["fn:memory_read"]
+    assert tool.tool_sets == ("agent_runtime",)
+    resolved = catalog.resolve_function("read_memory_facts", {"bank": "usermem", "memory_ids": [1]})
+    assert resolved.tool_id == "fn:memory_read"
+    assert resolved.level is READ
+    assert "fn:memory_read" not in catalog.on_request
+    assert "fn:memory_read" not in catalog.always_shown
+    assert "read_memory_facts" not in catalog.always_shown_functions
+
+
+def test_always_shown_and_key_inputs_metadata_match_real_tool_schemas(catalog):
+    by_name = {tool_name(tool): tool for provider in TOOL_PROVIDERS for tool in provider.tools}
+    assert catalog.always_shown_functions == {"memory", "get_known_agents", "get_available_agent_types"}
+    assert not (catalog.always_shown_functions & catalog.not_offered)
+    with_key_inputs = {name: binding for name, binding in catalog.functions.items() if binding.key_inputs}
+    assert "memory" not in with_key_inputs, "memory is always_shown so key_inputs would be unused"
+    assert "topic_tags" in with_key_inputs and "knowledge_search" in with_key_inputs
+    for name, binding in with_key_inputs.items():
+        assert name in by_name, f"key_inputs on non-provider function {name}"
+        schema = by_name[name].tool_spec["inputSchema"]["json"]
+        properties = schema.get("properties") or {}
+        required = set(schema.get("required") or ())
+        for field_name in binding.key_inputs:
+            assert field_name in properties, f"{name}.key_inputs names unknown property {field_name!r}"
+            assert field_name not in required, f"{name}.key_inputs names required property {field_name!r}"
+
+
+@pytest.mark.parametrize(
+    ("functions_yaml", "message"),
+    [
+        ("      note_read: {level: read, always_shown: 'yes'}\n", "always_shown must be a boolean"),
+        ("      note_read: {level: read, always_shown: 1}\n", "always_shown must be a boolean"),
+        ("      note_read: {level: read, pauses_task: 'true'}\n", "pauses_task must be a boolean"),
+        ("      note_read: {level: read, key_inputs: fact_text}\n", "key_inputs must be a non-empty list"),
+        ("      note_read: {level: read, key_inputs: []}\n", "key_inputs must be a non-empty list"),
+        ("      note_read: {level: read, key_inputs: [a, a]}\n", "duplicate key_inputs entry"),
+        ("      note_read: {level: read, key_inputs: ['  ']}\n", "non-empty strings without padding"),
+    ],
+)
+def test_the_loader_refuses_invalid_function_presentation_metadata(tmp_path, functions_yaml, message):
+    from access_catalog.catalog import CatalogError
+
+    with pytest.raises(CatalogError, match=message):
+        _function_tool_catalog(tmp_path, functions_yaml)
+
+
+def test_validate_refuses_function_marked_both_not_offered_and_always_shown(tmp_path):
+    from access_catalog.catalog import CatalogError, ToolCatalog
+
+    path = tmp_path / "conflict.yaml"
+    path.write_text(
+        "tools:\n"
+        "  - tool_id: fn:notes\n"
+        "    provider: notes\n"
+        "    display_name: Notes\n"
+        "    functions:\n"
+        "      note_read: {level: read, always_shown: true}\n"
+        "not_offered:\n"
+        "  - note_read\n",
+        encoding="utf-8",
+    )
+    catalog = ToolCatalog()
+    catalog.load_file(path)
+    with pytest.raises(CatalogError, match="both not_offered and always_shown"):
+        catalog.validate()
 
 
 def test_every_staged_change_kind_has_a_catalog_level(catalog):
@@ -182,6 +251,51 @@ def _function_tool_catalog(tmp_path, functions_yaml: str):
     catalog = ToolCatalog()
     catalog.load_file(path)
     return catalog
+
+
+def test_execution_ssh_tools_and_change_kinds_have_expected_catalog_levels(catalog):
+    expected_functions = {
+        "probe_execution_ssh_host_key": READ,
+        "plan_execution_ssh_target": WRITE,
+        "list_execution_ssh_targets": READ,
+        "create_execution_ssh_session": WRITE,
+        "open_execution_ssh_session": WRITE,
+        "read_execution_ssh_session": READ,
+        "plan_execution_ssh_interaction": WRITE,
+        "write_execution_ssh_session": WRITE,
+        "resize_execution_ssh_session": WRITE,
+        "close_execution_ssh_session": WRITE,
+        "list_execution_ssh_sessions": READ,
+        "run_execution_ssh_command": WRITE,
+        "get_execution_ssh_command": READ,
+        "enroll_execution_ssh_key": WRITE,
+        "run_execution_ssh_sudo": WRITE,
+        "upload_execution_ssh_bundle": WRITE,
+    }
+    for fn_name, expected_level in expected_functions.items():
+        resolved = catalog.resolve_function(fn_name)
+        assert resolved.tool_id == "fn:execution_control", fn_name
+        assert resolved.level is expected_level, (fn_name, resolved.level, expected_level)
+    expected_broker_actions = {
+        "probe_execution_ssh_host_key": READ,
+        "open_execution_ssh_session": WRITE,
+        "read_execution_ssh_session": READ,
+        "write_execution_ssh_session": WRITE,
+        "resize_execution_ssh_session": WRITE,
+        "close_execution_ssh_session": WRITE,
+        "run_execution_ssh_command": WRITE,
+        "get_execution_ssh_command": READ,
+        "enroll_execution_ssh_key": WRITE,
+        "run_execution_ssh_sudo": WRITE,
+        "upload_execution_ssh_bundle": WRITE,
+    }
+    for action_name, expected_level in expected_broker_actions.items():
+        resolved_broker = catalog.resolve_broker_action("execution_ssh", action_name, {})
+        assert resolved_broker.tool_id == "fn:execution_control", action_name
+        assert resolved_broker.operation == action_name
+        assert resolved_broker.level is expected_level, (action_name, resolved_broker.level, expected_level)
+    assert catalog.changes["execution_ssh_target_enroll"] == ("fn:execution_control", FULL)
+    assert catalog.changes["execution_ssh_interaction"] == ("fn:execution_control", FULL)
 
 
 # Gate injections, link purpose, canonical injection matching, and tool changes ----
@@ -365,23 +479,432 @@ def test_gate_injections_and_link_purpose_contract_rules():
         )
 
 
+def test_credential_capture_file_action_is_classified_at_write_and_aliases_normalize(catalog) -> None:
+    provider = get_provider("credential_catalog")
+    spec = provider.actions["credential.capture_file"]
+    assert spec.returns_secret is False
+
+    for alias in ("credential.capture_file", "credential_capture_file", "capture_file"):
+        validated = provider.validate(alias, {"path": "scratch/token.txt"})
+        assert validated.action == "credential.capture_file"
+
+    resolution = catalog.resolve_broker_action("credential_catalog", "credential.capture_file", {})
+    assert (resolution.tool_id, resolution.operation, resolution.level) == (
+        "procedure:credentials",
+        "credential.capture_file",
+        WRITE,
+    )
+
+
+# gh api method parsing and classification ----------------------------------
+
+
 @pytest.mark.parametrize(
-    "bad_host",
+    "argv",
     [
-        "127.1",
-        "127.0.1",
-        "0x7f000001",
-        "0xa9fea9fe",
-        "2130706433",
-        "0177.0.0.1",
-        "127.0.0.01",
-        "127.1.",
+        ["api", "repos/o/r", "-X", "GET", "-X", "DELETE"],
+        ["api", "repos/o/r", "--method=GET", "--method=DELETE"],
+        ["api", "graphql", "-X", "GET", "-X", "POST", "-f", "query=mutation{x}"],
+        ["api", "repos/o/r", "-X", "GET", "--method=GET"],
+        ["api", "repos/o/r", "--method=", "-f", "title=x"],
+        ["api", "graphql", "--method=", "-f", "query=mutation{x}"],
     ],
 )
-def test_validate_host_name_rejects_non_canonical_ipv4_literals(bad_host: str) -> None:
-    """F6: non-canonical IPv4 inet_aton forms cannot bypass private_host_names checks."""
+def test_gh_api_rejects_repeated_or_empty_method_flags(catalog, argv) -> None:
+    from access_catalog.cli_tables import CommandLineRejected, parse_command_line, parse_gh_api
 
-    from custom_messages.contracts.access_v2 import validate_host_name
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    with pytest.raises(CommandLineRejected):
+        parse_gh_api(parsed)
 
-    with pytest.raises(ValueError, match="canonical dotted-quad"):
-        validate_host_name(bad_host)
+    resolution = catalog.resolve_broker_action("github", "gh.exec", {"argv": argv})
+    assert resolution.tool_id == "cli:github"
+    assert resolution.operation == UNPARSED_COMMAND_OPERATION == "command:unparsed"
+    assert resolution.command_line_rejected
+    assert resolution.level is FULL
+    assert resolution.source is ClassificationSource.UNREVIEWED
+    assert resolution.detail
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_method"),
+    [
+        (["api", "repos/o/r/issues", "--template", "--method=GET", "-f", "title=x"], "POST"),
+        (["api", "repos/o/r/issues", "--jq", "--method=GET", "-f", "title=x"], "POST"),
+        (["api", "repos/o/r/issues", "-H", "--method=GET", "-f", "title=x"], "POST"),
+        (["api", "repos/o/r/issues", "-f", "--method=GET"], "POST"),
+        (["api", "repos/o/r/issues", "-F", "a=1"], "POST"),
+        (["api", "repos/o/r/issues", "--input", "-"], "POST"),
+    ],
+)
+def test_gh_api_hidden_method_in_value_flags_and_implicit_post_classify_full(
+    catalog, argv, expected_method
+) -> None:
+    from access_catalog.cli_tables import parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    assert parse_gh_api(parsed).method == expected_method
+
+    resolution = catalog.resolve_broker_action("github", "gh.exec", {"argv": argv})
+    assert resolution.tool_id == "cli:github"
+    assert resolution.operation == "command:api"
+    assert resolution.level is FULL
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_method"),
+    [
+        (["api", "repos/o/r"], "GET"),
+        (["api", "repos/o/r", "--jq", ".name"], "GET"),
+        (["api", "repos/o/r", "-q", ".name"], "GET"),
+        (["api", "repos/o/r", "-H", "Accept: application/vnd.github+json"], "GET"),
+        (["api", "repos/o/r", "--paginate"], "GET"),
+        (["api", "repos/o/r/issues", "--paginate", "--slurp"], "GET"),
+        (["api", "repos/o/r", "--allow-escape-sequences"], "GET"),
+        (["api", "repos/o/r", "--paginate=true", "--silent=false", "-i"], "GET"),
+        (["api", "repos/o/r", "--cache", "1h", "-p", "nebula", "--template", "{{.name}}"], "GET"),
+        (["api", "-X", "GET", "repos/o/r"], "GET"),
+        (["api", "--method=get", "repos/o/r"], "GET"),
+        (["api", "-X", "HEAD", "repos/o/r"], "HEAD"),
+        # Explicit GET with -f/-F sends query parameters without a request body.
+        (["api", "repos/o/r", "-X", "GET", "-f", "a=b"], "GET"),
+        (["api", "repos/o/r", "-X", "GET", "-F", "a=1"], "GET"),
+        (["api", "-X", "GET", "search/issues", "-f", "q=repo:o/r is:open"], "GET"),
+        (["api", "--method=GET", "search/issues", "--raw-field", "q=x", "-F", "per_page=5", "--paginate"], "GET"),
+        # A repo named "graphql" under repos/ is not the GraphQL endpoint.
+        (["api", "repos/o/graphql"], "GET"),
+    ],
+)
+def test_gh_api_ordinary_reads_classify_read(catalog, argv, expected_method) -> None:
+    from access_catalog.cli_tables import parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    assert parse_gh_api(parsed).method == expected_method
+
+    resolution = catalog.resolve_broker_action("github", "gh.exec", {"argv": argv})
+    assert resolution.tool_id == "cli:github"
+    assert resolution.operation == "command:api"
+    assert resolution.level is READ
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_method"),
+    [
+        (["api", "repos/o/r/issues", "-X", "POST"], "POST"),
+        (["api", "repos/o/r/issues/1", "-X", "PATCH"], "PATCH"),
+        (["api", "repos/o/r/issues/1", "-X", "PUT"], "PUT"),
+        (["api", "repos/o/r/issues/1", "-X", "DELETE"], "DELETE"),
+        (["api", "repos/o/r", "--method= GET "], " GET "),
+        # Requests that send a body on GET (--input) or HEAD (--input or -f/-F) never classify as read.
+        (["api", "repos/o/r", "-X", "GET", "--input", "-"], "GET"),
+        (["api", "repos/o/r", "-X", "HEAD", "--input", "-"], "HEAD"),
+        (["api", "repos/o/r", "-X", "HEAD", "-f", "a=b"], "HEAD"),
+        (["api", "repos/o/r", "-X", "HEAD", "-F", "a=1"], "HEAD"),
+        # GraphQL endpoint always classifies as full regardless of HTTP method.
+        (["api", "graphql"], "GET"),
+        (["api", "graphql", "-X", "GET"], "GET"),
+        (["api", "graphql", "--method=GET"], "GET"),
+        (["api", "graphql", "-X", "HEAD"], "HEAD"),
+        (["api", "graphql", "-X", "GET", "-f", "query=mutation{x}"], "GET"),
+        (["api", "graphql", "-X", "GET", "--input", "-"], "GET"),
+        (["api", "/graphql", "-X", "GET"], "GET"),
+        (["api", "//graphql", "-X", "GET"], "GET"),
+        (["api", "//graphql?query=x", "-X", "GET"], "GET"),
+        (["api", "//api/graphql", "-X", "GET"], "GET"),
+        (["api", "///GraphQL", "-X", "GET"], "GET"),
+        (["api", "https://api.github.com/graphql", "-X", "GET"], "GET"),
+        (["api", "https://api.github.com/GRAPHQL?query=x", "-X", "GET"], "GET"),
+        (["api", "repos/../graphql", "-X", "GET"], "GET"),
+        (["api", "/%67raphql", "-X", "GET"], "GET"),
+        (["api", "/api/graphql", "-X", "GET"], "GET"),
+        (["api", "https://github.enterprise.example/api/graphql", "-X", "GET"], "GET"),
+    ],
+)
+def test_gh_api_writes_read_bodies_and_graphql_classify_full(catalog, argv, expected_method) -> None:
+    from access_catalog.cli_tables import parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    assert parse_gh_api(parsed).method == expected_method
+
+    resolution = catalog.resolve_broker_action("github", "gh.exec", {"argv": argv})
+    assert resolution.tool_id == "cli:github"
+    assert resolution.operation == "command:api"
+    assert resolution.level is FULL
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["api", "repos/o/r", "--unknown-flag"],
+        ["api", "repos/o/r", "-z"],
+        ["api", "repos/o/r", "-5"],
+        ["api", "repos/o/r", "-X"],
+        ["api", "repos/o/r", "--template"],
+        ["api", "repos/o/r", "--jq"],
+        ["api", "repos/o/r", "-H"],
+        ["api", "repos/o/r", "-f"],
+        ["api", "repos/o/r", "--input"],
+        ["api", "repos/o/r", "--paginate=maybe"],
+        # Endpoint addresses urlsplit cannot read are refused, not raised as ValueError.
+        ["api", "https://[::1/graphql", "-X", "GET"],
+        ["api", "http://[x]/repos/o/r"],
+        ["api", "x://["],
+        ["api", "https://a\u2100b/repos/o/r"],
+    ],
+)
+def test_gh_api_rejects_unknown_or_malformed_flags(catalog, argv) -> None:
+    from access_catalog.cli_tables import CommandLineRejected, parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    with pytest.raises(CommandLineRejected):
+        parse_gh_api(parsed)
+
+    resolution = catalog.resolve_broker_action("github", "gh.exec", {"argv": argv})
+    assert resolution.tool_id == "cli:github"
+    assert resolution.operation == UNPARSED_COMMAND_OPERATION == "command:unparsed"
+    assert resolution.command_line_rejected
+    assert resolution.level is FULL
+    assert resolution.source is ClassificationSource.UNREVIEWED
+    assert resolution.detail
+
+
+def test_gh_api_body_flags_match_gh_yaml_and_position_blind_helpers_are_removed() -> None:
+    from access_catalog.cli_commands import ParsedCommandLine
+    from access_catalog.cli_tables import _GH_API_BODY_FLAGS
+
+    rules = load_cli_policy("gh").rules_for("api")
+    assert _GH_API_BODY_FLAGS == rules.field_flags | rules.stdin_only_flags
+    assert not hasattr(ParsedCommandLine, "flag_values")
+    assert not hasattr(ParsedCommandLine, "has_flag")
+
+
+def _closed_loopback_proxy_url() -> str:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    return f"http://127.0.0.1:{port}"
+
+
+def _run_offline_gh_api(argv: list[str], tmp_path, *, stdin_text: str = "") -> str:
+    import os
+    import subprocess
+
+    proxy = _closed_loopback_proxy_url()
+    config_dir = tmp_path / "gh-config"
+    config_dir.mkdir(exist_ok=True)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "GH_TOKEN": "dummy-token-for-offline-test",
+        "GH_HOST": "nonexistent.invalid",
+        "GH_CONFIG_DIR": str(config_dir),
+        "GH_DEBUG": "api",
+        "HTTP_PROXY": proxy,
+        "HTTPS_PROXY": proxy,
+        "NO_PROXY": "",
+    }
+    proc = subprocess.run(
+        ["gh", *argv],
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    return f"{proc.stdout}\n{proc.stderr}"
+
+
+def _extract_gh_debug_method(output: str) -> str | None:
+    import re
+
+    match = re.search(r"^> ([A-Z]+) \S+ HTTP/1\.1$", output, flags=re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _gh_debug_request_has_body(output: str) -> bool:
+    """Whether GH_DEBUG=api logged a Content-Length header or request body bytes."""
+
+    lines = output.splitlines()
+    start = next((idx for idx, line in enumerate(lines) if line.startswith("> ") and line.endswith(" HTTP/1.1")), None)
+    if start is None:
+        return False
+    idx = start + 1
+    while idx < len(lines) and lines[idx].startswith("> "):
+        if lines[idx].lower().startswith("> content-length:"):
+            return True
+        idx += 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    while idx < len(lines) and not lines[idx].startswith("* "):
+        if lines[idx].strip():
+            return True
+        idx += 1
+    return False
+
+
+@pytest.mark.parametrize(
+    ("argv", "stdin_text"),
+    [
+        (["api", "repos/o/r"], ""),
+        (["api", "repos/o/r", "-X", "GET"], ""),
+        (["api", "-X", "GET", "search/issues", "-f", "q=repo:o/r", "-F", "per_page=5"], ""),
+        (["api", "repos/o/r", "--method=HEAD"], ""),
+        (["api", "repos/o/r", "-X", "HEAD", "-f", "a=b"], ""),
+        (["api", "repos/o/r", "-X", "GET", "--input", "-"], '{"x":1}'),
+        (["api", "repos/o/r", "-X", "DELETE"], ""),
+        (["api", "repos/o/r", "--method=PATCH"], ""),
+        (["api", "repos/o/r", "--method=PUT"], ""),
+        (["api", "repos/o/r/issues", "--template", "--method=GET", "-f", "title=x"], ""),
+        (["api", "repos/o/r/issues", "--jq", "--method=GET", "-f", "title=x"], ""),
+        (["api", "repos/o/r/issues", "-H", "X-Test: --method=GET", "-f", "title=x"], ""),
+        (["api", "repos/o/r/issues", "-f", "--method=GET"], ""),
+        (["api", "repos/o/r/issues", "-F", "a=1"], ""),
+        (["api", "repos/o/r/issues", "--input", "-"], "{}"),
+        (["api", "repos/o/r", "--paginate=true"], ""),
+        (["api", "repos/o/r", "--paginate=false"], ""),
+        (["api", "repos/o/r", "--jq=.name", "--include=true"], ""),
+        (["api", "repos/o/r", "--silent=true"], ""),
+        (["api", "graphql", "-f", "query={viewer{login}}"], ""),
+        (["api", "graphql", "-X", "GET", "-f", "query=x"], ""),
+    ],
+)
+def test_gh_api_method_matches_real_gh_wire_request(tmp_path, argv, stdin_text) -> None:
+    import shutil
+
+    if shutil.which("gh") is None:
+        pytest.skip("gh binary not on PATH")
+
+    from access_catalog.cli_tables import gh_api_level, parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    call = parse_gh_api(parsed)
+    output = _run_offline_gh_api(argv, tmp_path, stdin_text=stdin_text)
+    wire_method = _extract_gh_debug_method(output)
+    assert wire_method is not None, f"expected gh to emit an HTTP request line, got:\n{output}"
+    assert call.method == wire_method
+    if gh_api_level(call) is READ:
+        assert not _gh_debug_request_has_body(output), (
+            f"read-classified gh api call emitted a Content-Length or request body:\n{output}"
+        )
+
+
+def test_gh_api_body_presence_matches_real_gh_for_get_and_head(tmp_path) -> None:
+    import shutil
+
+    if shutil.which("gh") is None:
+        pytest.skip("gh binary not on PATH")
+
+    from access_catalog.cli_tables import gh_api_level, parse_command_line, parse_gh_api
+
+    policy = load_cli_policy("gh")
+
+    get_fields = ["api", "-X", "GET", "search/issues", "-f", "q=repo:o/r", "-F", "per_page=5"]
+    get_fields_out = _run_offline_gh_api(get_fields, tmp_path)
+    assert gh_api_level(parse_gh_api(parse_command_line(get_fields, policy.table))) is READ
+    assert not _gh_debug_request_has_body(get_fields_out)
+
+    head_fields = ["api", "-X", "HEAD", "repos/o/r", "-f", "a=b"]
+    head_fields_out = _run_offline_gh_api(head_fields, tmp_path)
+    assert gh_api_level(parse_gh_api(parse_command_line(head_fields, policy.table))) is FULL
+    assert _gh_debug_request_has_body(head_fields_out)
+
+    get_input = ["api", "-X", "GET", "repos/o/r", "--input", "-"]
+    get_input_out = _run_offline_gh_api(get_input, tmp_path, stdin_text='{"x":1}')
+    assert gh_api_level(parse_gh_api(parse_command_line(get_input, policy.table))) is FULL
+    assert _gh_debug_request_has_body(get_input_out)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_wire_method"),
+    [
+        (["api", "repos/o/r", "-X", "GET", "-X", "DELETE"], "DELETE"),
+        (["api", "repos/o/r", "--method=GET", "--method=DELETE"], "DELETE"),
+        (["api", "graphql", "-X", "GET", "-X", "POST", "-f", "query=x"], "POST"),
+        (["api", "repos/o/r", "--method=", "-f", "title=x"], "GET"),
+    ],
+)
+def test_gh_api_refuses_audit_probes_that_real_gh_would_send(tmp_path, argv, expected_wire_method) -> None:
+    import shutil
+
+    if shutil.which("gh") is None:
+        pytest.skip("gh binary not on PATH")
+
+    from access_catalog.cli_tables import CommandLineRejected, parse_command_line, parse_gh_api
+
+    output = _run_offline_gh_api(argv, tmp_path)
+    assert _extract_gh_debug_method(output) == expected_wire_method
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    with pytest.raises(CommandLineRejected):
+        parse_gh_api(parsed)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["api", "repos/o/r", "--unknown-flag"],
+        ["api", "repos/o/r", "-5"],
+        ["api", "repos/o/r", "-X"],
+        ["api", "repos/o/r", "--template"],
+        ["api", "repos/o/r", "--paginate=maybe"],
+    ],
+)
+def test_gh_api_errors_send_no_request_in_real_gh(tmp_path, argv) -> None:
+    import shutil
+
+    if shutil.which("gh") is None:
+        pytest.skip("gh binary not on PATH")
+
+    from access_catalog.cli_tables import CommandLineRejected, parse_command_line, parse_gh_api
+
+    output = _run_offline_gh_api(argv, tmp_path)
+    assert _extract_gh_debug_method(output) is None
+
+    policy = load_cli_policy("gh")
+    parsed = parse_command_line(argv, policy.table)
+    with pytest.raises(CommandLineRejected):
+        parse_gh_api(parsed)
+
+
+def test_gh_api_flag_tables_cover_installed_gh_help() -> None:
+    import re
+    import shutil
+    import subprocess
+
+    if shutil.which("gh") is None:
+        pytest.skip("gh binary not on PATH")
+
+    from access_catalog.cli_tables import _GH_API_BOOL_FLAGS, _GH_API_VALUE_FLAGS
+
+    proc = subprocess.run(["gh", "api", "--help"], text=True, capture_output=True, timeout=10, check=True)
+    in_flags = False
+    seen_flags: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if line in {"FLAGS", "INHERITED FLAGS"}:
+            in_flags = True
+            continue
+        if in_flags and line and not line.startswith(" "):
+            in_flags = False
+            continue
+        if not in_flags or not line.strip():
+            continue
+        match = re.match(r"^\s+(?:(-[A-Za-z]),\s+)?(--[a-z0-9-]+)(?:\s+(\S+))?\s{2,}", line)
+        assert match is not None, f"could not parse gh api --help flag line: {line!r}"
+        short_flag, long_flag, value_type = match.groups()
+        target = _GH_API_VALUE_FLAGS if value_type else _GH_API_BOOL_FLAGS
+        assert long_flag in target, f"{long_flag} missing from expected gh api flag table"
+        seen_flags.add(long_flag)
+        if short_flag:
+            assert short_flag in target, f"{short_flag} missing from expected gh api flag table"
+            seen_flags.add(short_flag)
+    assert "--method" in seen_flags and "--paginate" in seen_flags

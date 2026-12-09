@@ -12,13 +12,15 @@ import sqlite3
 from contextvars import ContextVar, Token
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any, Optional, Protocol, Sequence, cast
+from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
 from assistant_gateway.domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
+from assistant_gateway.domain.agent_trail import trail_agent
+from assistant_gateway.domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
 from assistant_gateway.domain.identity import (
     GatewayPersonRecordsDeleted,
     GatewayTeamPersonRecord,
@@ -30,12 +32,15 @@ from assistant_gateway.domain.identity import (
     GatewayUserTeamMembershipRecord,
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
+    PendingDepartureRefsRecord,
     TeamRoleHolderRequired,
 )
 from assistant_gateway.domain.request_state import (
     RUN_STATE_FINISHED,
     RUN_STATE_RUNNING,
+    TOOL_SETUP_STATUS_WAITING,
     CredentialCollectionRecord,
+    CredentialCollectionWaiterRecord,
     HeldGuidanceRecord,
     PendingQueryAdded,
     PendingQueryRecord,
@@ -52,7 +57,11 @@ from assistant_gateway.domain.sessions import (
     SessionListRecord,
     WebChatThreadRecord,
     SessionRecord,
+    SNOOZE_SILENT_MESSAGE_TYPES,
+    SNOOZE_SILENT_SOURCE_KINDS,
     SessionSearchRecord,
+    ThreadHiddenAs,
+    ThreadPlacementRecord,
 )
 from assistant_gateway.domain.transcript import (
     TRANSCRIPT_SCHEMA_VERSION,
@@ -85,11 +94,85 @@ from .postgres_connection import (
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
+from .turn_attachments import relocate_steering_attachment
+from .gateway_agent_trails import rebuild_thread_trail, record_request_agent, would_record
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# The columns of a SessionRecord. Readers name them instead of SELECT *, so
+# list-only columns such as the thread placement never reach SessionRecord.
+_SESSION_COLUMNS = (
+    "session_key, session_alias, conversation_id, last_task_id, manager_agent_id, "
+    "channel_name, user_id, chat_id, thread_id, status, created_at, updated_at, "
+    "owner_canonical_user_id, parallel_thread"
+)
+
+def _ordinary_message_sql(alias: str, bind: str) -> str:
+    """The SQL condition for an ordinary transcript row: what the thread list counts as a turn.
+
+    Not a system row (cards, command replies, status lines), not a slash
+    command the person typed, and with text or an attachment. The thread
+    list's latest message, the hover preview's turn count and (with an
+    extra ``role = 'user'``) the thread's naming message share it, so one
+    rule decides what a turn is; the page applies the same rule
+    (``chat_thread_list.mjs`` ``isOrdinaryMessage``). Its three binds are
+    ``_ORDINARY_MESSAGE_PARAMS``: the characters trimmed (the page's, not
+    only spaces as plain LTRIM would) and the command prefix (bound because
+    PostgreSQL drivers read a literal percent sign as a placeholder).
+    """
+
+    return f"""{alias}.role <> 'system'
+              AND NOT ({alias}.role = 'user' AND LTRIM({alias}.content, {bind}) LIKE {bind})
+              AND (LTRIM({alias}.content, {bind}) <> '' OR {alias}.attachment_references_json <> '[]')"""
+
+
+# What _ordinary_message_sql trims, as the page does: space, tab, newline, return.
+_MESSAGE_WHITESPACE = " \t\n\r"
+# The bound values of one _ordinary_message_sql condition, in order.
+_ORDINARY_MESSAGE_PARAMS = (_MESSAGE_WHITESPACE, "/%", _MESSAGE_WHITESPACE)
+
+def _team_posted_after_hiding_sql(bind: str) -> str:
+    """Whether the team posted in session ``s`` after its ``hidden_at_sequence``.
+
+    One rule for the thread list and for clearing a Woke mark: a row that is
+    not the person's own and not one of the gateway's answers to them
+    (``SNOOZE_SILENT_SOURCE_KINDS``, ``SNOOZE_SILENT_MESSAGE_TYPES``). Its
+    binds are ``_TEAM_POSTED_PARAMS``. The scan reads the thread's rows after
+    the baseline through the ``(session_key, session_sequence)`` key.
+    """
+
+    sources = ", ".join([bind] * len(SNOOZE_SILENT_SOURCE_KINDS))
+    types = ", ".join([bind] * len(SNOOZE_SILENT_MESSAGE_TYPES))
+    return f"""EXISTS (
+                    SELECT 1 FROM gateway_transcript_messages tp
+                    WHERE tp.session_key = s.session_key
+                      AND tp.session_sequence > COALESCE(s.hidden_at_sequence, 0)
+                      AND tp.role <> 'user'
+                      AND tp.source_kind NOT IN ({sources})
+                      AND tp.message_type NOT IN ({types})
+                )"""
+
+
+_TEAM_POSTED_PARAMS = (*SNOOZE_SILENT_SOURCE_KINDS, *SNOOZE_SILENT_MESSAGE_TYPES)
+
+# How much of a thread's latest message the thread list reads: transcript
+# content can be a megabyte, and the page shows one shortened line of it.
+LAST_MESSAGE_SQL_CHARACTERS = 400
+
+
+# Ids per IN (...) list when deleting a person's history (delete_history_records).
+_HISTORY_BATCH = 400
+
+
+def _history_batches(values: Sequence[str]) -> list[list[str]]:
+    items = list(values)
+    return [items[start : start + _HISTORY_BATCH] for start in range(0, len(items), _HISTORY_BATCH)]
 
 
 def _holder_required(
@@ -103,6 +186,18 @@ def _holder_required(
 
 def _json_dumps(value: Optional[dict[str, Any]]) -> str:
     return json.dumps(value or {}, sort_keys=True)
+
+
+def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
+    if not value:
+        return ()
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(sorted({str(item) for item in parsed if isinstance(item, str) and item}))
 
 
 def _transcript_attachment_json(
@@ -158,7 +253,7 @@ _TRANSCRIPT_MESSAGE_COLUMNS = """
 _TOOL_SETUP_COLUMN_NAMES = (
     "setup_request_id", "parent_task_id", "person_id", "tool_id", "kind", "owner_kind",
     "session_key", "correlation_id", "conversation_id", "status", "created_at", "finished_at",
-    "result_json", "result_state",
+    "result_json", "result_state", "step_id",
 )
 _TOOL_SETUP_COLUMNS = ", ".join(_TOOL_SETUP_COLUMN_NAMES)
 
@@ -221,6 +316,12 @@ class GatewayStateRepository(
         owner_canonical_user_id: Optional[str] = None,
     ) -> list[SessionRecord]: ...
 
+    def list_unowned_sessions(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[SessionRecord]: ...
+
     def count_sessions(
         self,
         *,
@@ -240,10 +341,11 @@ class GatewayStateRepository(
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
+        owner_canonical_user_id: str,
         channel_name: str,
         chat_id: str,
         limit: int,
+        include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
     def search_sessions(
@@ -292,7 +394,6 @@ class GatewayStateRepository(
         thread_id: Optional[str] = None,
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: Optional[bool] = None,
     ) -> None: ...
 
     def upsert_session_without_switching_chat(
@@ -320,6 +421,23 @@ class GatewayStateRepository(
     def set_session_parallel(
         self, session_key: str, *, conversation_id: str, parallel_thread: bool
     ) -> ParallelSettingOutcome: ...
+
+    def set_session_pinned(self, session_key: str, *, pinned: bool) -> bool: ...
+
+    def set_session_hidden(
+        self,
+        session_key: str,
+        *,
+        hidden_as: ThreadHiddenAs,
+        hidden_until: Optional[str],
+        seen_sequence: int,
+    ) -> bool: ...
+
+    def get_session_placement(self, session_key: str) -> Optional[ThreadPlacementRecord]: ...
+
+    def clear_session_hidden(
+        self, session_key: str, *, only_if: Optional[ThreadPlacementRecord] = None
+    ) -> bool: ...
 
     def set_active_session_for_channel(
         self,
@@ -363,9 +481,26 @@ class GatewayStateRepository(
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None: ...
 
     def get_request(self, correlation_id: str) -> Optional[RequestRecord]: ...
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]: ...
+
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]: ...
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]: ...
 
     def update_request_status(self, correlation_id: str, status: str) -> None: ...
 
@@ -418,6 +553,20 @@ class GatewayStateRepository(
 
     def delete_uploads_created_before(self, cutoff: str, *, uploads_dir: str, limit: int) -> tuple[str, ...]: ...
 
+    def list_attachments_under(self, folder: str, *, after_id: str = "", limit: int) -> list[AttachmentRecord]: ...
+
+    def list_attachment_paths_containing(
+        self, text: str, *, after_id: str = "", limit: int
+    ) -> list[tuple[str, str]]: ...
+
+    def set_attachment_local_path(self, attachment_id: str, local_path: str) -> bool: ...
+
+    def relocate_held_guidance_attachment(
+        self, correlation_ids: Sequence[str], attachment_id: str, local_path: str
+    ) -> int: ...
+
+    def delete_attachment(self, attachment_id: str) -> bool: ...
+
     def update_attachment_nats_ref(
         self,
         *,
@@ -437,6 +586,8 @@ class GatewayStateRepository(
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded: ...
 
     def get_pending_query(self, task_query_id: str) -> Optional[PendingQueryRecord]: ...
@@ -473,6 +624,10 @@ class GatewayStateRepository(
     def get_scheduled_target_by_conversation_id(
         self, conversation_id: str
     ) -> Optional[ScheduledTargetRecord]: ...
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]: ...
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool: ...
 
@@ -662,7 +817,38 @@ class GatewayStateRepository(
         now_utc: str,
     ) -> GatewayUserSignInRevocation: ...
 
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]: ...
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]: ...
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]: ...
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]: ...
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]: ...
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted: ...
+
+    def delete_history_records(
+        self, scope: GatewayHistoryScope, *, removable_thread: Callable[[SessionRecord], bool]
+    ) -> GatewayHistoryDeleted: ...
+
+    def history_cleanup_order_ids(self) -> tuple[str, ...]: ...
+
+    def forget_history_cleanup_order(self, order_id: str) -> None: ...
 
     def list_team_members(
         self,
@@ -973,15 +1159,12 @@ class _RelationalGatewayStateRepository:
     """Shared record operations for gateway session and delivery state."""
 
     _dialect: SqlDialect
+    # Set by each database's constructor; the shared schema setup passes it to the logged column step.
+    _logger: logging.Logger
 
     @staticmethod
     def _is_integrity_error(exc: Exception) -> bool:
         """Whether a write was refused by a constraint (each database names it differently)."""
-
-        raise NotImplementedError
-
-    def _ensure_column(self, conn: Any, table_name: str, column_name: str, column_type: str) -> None:
-        """Add a column an existing table lacks when the store opens (each database adds it differently)."""
 
         raise NotImplementedError
 
@@ -1010,6 +1193,7 @@ class _RelationalGatewayStateRepository:
             return
         ensure_storage_parent_dir(self._db_path)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gateway_sessions (
@@ -1026,16 +1210,42 @@ class _RelationalGatewayStateRepository:
                     status TEXT NOT NULL DEFAULT 'active',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    parallel_thread INTEGER NOT NULL DEFAULT 0
+                    parallel_thread INTEGER NOT NULL DEFAULT 1,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    hidden_as TEXT,
+                    hidden_until TEXT,
+                    hidden_at_sequence INTEGER,
+                    agent_trail_json TEXT
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_sessions", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_sessions", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
             )
             # Web Chat's Run concurrently setting (SessionRecord.parallel_thread).
-            self._ensure_column(
-                conn, "gateway_sessions", "parallel_thread", "INTEGER NOT NULL DEFAULT 0"
+            # Fresh tables default to 1 (on); ensure_column keeps DEFAULT 0 so
+            # pre-0.10 upgraded rows stay sequential until a person turns the
+            # switch on or starts a new chat.
+            ensure_column(
+                conn, "gateway_sessions", "parallel_thread", "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
+            # Web Chat's thread placement (WebChatThreadRecord): pinned, and
+            # snoozed or dismissed (ThreadHiddenAs) with the snooze's wake time
+            # and the last message the person had seen. Not carried by the
+            # team transfer, like parallel_thread.
+            ensure_column(
+                conn, "gateway_sessions", "pinned", "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
+            ensure_column(conn, "gateway_sessions", "hidden_as", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_sessions", "hidden_until", "TEXT", logger=self._logger)
+            # Web Chat's agent trail: a copy rebuilt from the thread's requests whenever their agents change
+            # (storage.gateway_agent_trails). Not carried by the team transfer, like the requests themselves.
+            ensure_column(conn, "gateway_sessions", "agent_trail_json", "TEXT", logger=self._logger)
+            ensure_column(
+                conn, "gateway_sessions", "hidden_at_sequence", "INTEGER", logger=self._logger
             )
             conn.execute(
                 """
@@ -1049,8 +1259,9 @@ class _RelationalGatewayStateRepository:
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_session_conversations", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_session_conversations", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -1064,15 +1275,40 @@ class _RelationalGatewayStateRepository:
                     active_task_id TEXT,
                     owner_canonical_user_id TEXT,
                     created_at TEXT NOT NULL,
-                    status TEXT NOT NULL
+                    status TEXT NOT NULL,
+                    run_state TEXT,
+                    agent_types_json TEXT,
+                    first_agent_at TEXT,
+                    original_message_id TEXT,
+                    answered_message_id TEXT,
+                    answered_at TEXT
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_requests", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_requests", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
             )
-            self._ensure_column(conn, "gateway_requests", "active_task_id", "TEXT")
-            self._ensure_column(conn, "gateway_requests", "run_state", "TEXT")
+            ensure_column(conn, "gateway_requests", "active_task_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "run_state", "TEXT", logger=self._logger)
+            # The agent types that worked on the request, first recorded first (assistant_gateway.domain.agent_trail).
+            ensure_column(conn, "gateway_requests", "agent_types_json", "TEXT", logger=self._logger)
+            # When its first agent was recorded: orders the trail, never rewritten (continuations rewrite created_at).
+            ensure_column(conn, "gateway_requests", "first_agent_at", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "original_message_id", "TEXT", logger=self._logger)
+            # Dedicated durable marker proving at most one terminal task.result is delivered for one root task (C01).
+            ensure_column(conn, "gateway_requests", "answered_message_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "answered_at", "TEXT", logger=self._logger)
+            # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
+            # the column's ensure_column, so a store from before active_task_id opens too.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_gateway_requests_active_task ON gateway_requests(active_task_id)"
+            )
+            # Pending upload removals and original counts survive the same
+            # commit that removes their attachment/transcript records.
+            conn.execute("""CREATE TABLE IF NOT EXISTS gateway_history_cleanups (
+                order_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, result_json TEXT NOT NULL
+            )""")
             # One running request per thread (session conversation). The
             # store enforces it so two messages arriving together, or two
             # gateway processes, cannot both start a request in one thread.
@@ -1104,8 +1340,53 @@ class _RelationalGatewayStateRepository:
                 conversation_id TEXT, parent_task_id TEXT, service_name TEXT NOT NULL,
                 credential_key TEXT NOT NULL, display_name TEXT, flow TEXT NOT NULL,
                 source TEXT, source_item_id TEXT, source_item_name TEXT,
-                continue_task INTEGER NOT NULL, expires_at_utc TEXT NOT NULL
+                continue_task INTEGER NOT NULL, expires_at_utc TEXT NOT NULL,
+                dedupe_key TEXT
             )""")
+            ensure_column(
+                conn,
+                "gateway_credential_collections",
+                "dedupe_key",
+                "TEXT",
+                logger=self._logger,
+            )
+            # Waiting requests attached to an already-open credential form (11A.12, B11).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_credential_waiters (
+                    waiter_credential_request_id TEXT PRIMARY KEY,
+                    primary_credential_request_id TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    conversation_id TEXT,
+                    parent_task_id TEXT,
+                    service_name TEXT NOT NULL,
+                    credential_key TEXT NOT NULL,
+                    display_name TEXT,
+                    flow TEXT NOT NULL,
+                    source TEXT,
+                    source_item_id TEXT,
+                    source_item_name TEXT,
+                    continue_task INTEGER NOT NULL,
+                    deadline_at_utc TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_credential_waiters_primary
+                ON gateway_credential_waiters(primary_credential_request_id, created_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_credential_waiters_dedupe
+                ON gateway_credential_waiters(dedupe_key, deadline_at_utc)
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS gateway_tool_setups (
@@ -1122,14 +1403,18 @@ class _RelationalGatewayStateRepository:
                     created_at TEXT NOT NULL,
                     finished_at TEXT,
                     result_json TEXT,
-                    result_state TEXT
+                    result_state TEXT,
+                    step_id TEXT
                 )
                 """
             )
             # A finished page keeps its result until it is sent
             # (ToolSetupRecord); tables from before this have neither column.
-            self._ensure_column(conn, "gateway_tool_setups", "result_json", "TEXT")
-            self._ensure_column(conn, "gateway_tool_setups", "result_state", "TEXT")
+            # External-step records also keep step_id so protocol 1 results carry it.
+            # Added before the indexes below, one of which reads result_state.
+            ensure_column(conn, "gateway_tool_setups", "result_json", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_tool_setups", "result_state", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_tool_setups", "step_id", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_tool_setups_status
@@ -1161,8 +1446,9 @@ class _RelationalGatewayStateRepository:
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_deliveries", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_deliveries", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -1185,8 +1471,9 @@ class _RelationalGatewayStateRepository:
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_attachments", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_attachments", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -1221,10 +1508,14 @@ class _RelationalGatewayStateRepository:
                     queued_at TEXT NOT NULL,
                     shown_at TEXT,
                     status TEXT NOT NULL,
-                    closed_at TEXT
+                    closed_at TEXT,
+                    asking_agent_id TEXT,
+                    asking_agent_role TEXT
                 )
                 """
             )
+            ensure_column(conn, "gateway_questions", "asking_agent_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_questions", "asking_agent_role", "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_questions_session
@@ -1354,8 +1645,21 @@ class _RelationalGatewayStateRepository:
                 )
                 """
             )
-            self._ensure_column(
-                conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT"
+            ensure_column(
+                conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_pending_departure_refs (
+                    team_id TEXT NOT NULL,
+                    person_id TEXT NOT NULL,
+                    actor_person_id TEXT NOT NULL,
+                    delivery_refs_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (team_id, person_id)
+                )
+                """
             )
             conn.execute(
                 """
@@ -1514,6 +1818,51 @@ class _RelationalGatewayStateRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_events_created
+                ON gateway_user_events(created_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_deliveries_status_delivered
+                ON gateway_deliveries(status, delivered_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_status_closed
+                ON gateway_questions(status, closed_at, created_at)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_questions_closed_retention
+                ON gateway_questions(closed_at, created_at)
+                WHERE status != 'open'
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_status_exp
+                ON gateway_user_web_tokens(status, expires_at_utc)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_expires
+                ON gateway_user_web_tokens(expires_at_utc)
+                WHERE expires_at_utc IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_user_web_tokens_inactive
+                ON gateway_user_web_tokens(expires_at_utc, last_used_at_utc, created_at_utc)
+                WHERE status != 'active'
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_gateway_session_conversations_session
                 ON gateway_session_conversations(session_key, updated_at DESC, conversation_id ASC)
                 """
@@ -1536,6 +1885,14 @@ class _RelationalGatewayStateRepository:
                 ON gateway_deliveries(status, available_after ASC, created_at ASC)
                 """
             )
+            # A session's deliveries, for deleting a person's history
+            # (delete_history_records, forget_person_records).
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gateway_deliveries_session
+                ON gateway_deliveries(session_key, created_at)
+                """
+            )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_gateway_scheduled_targets_conversation
@@ -1548,9 +1905,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                       channel_name, user_id, chat_id, thread_id, status, created_at, updated_at,
-                       owner_canonical_user_id, parallel_thread
+                SELECT {_SESSION_COLUMNS}
                 FROM gateway_sessions
                 WHERE session_key = {self._dialect.bind}
                 """,
@@ -1576,9 +1931,7 @@ class _RelationalGatewayStateRepository:
             if mapped:
                 row = conn.execute(
                     f"""
-                    SELECT session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                           channel_name, user_id, chat_id, thread_id, status, created_at, updated_at,
-                           owner_canonical_user_id, parallel_thread
+                    SELECT {_SESSION_COLUMNS}
                     FROM gateway_sessions
                     WHERE session_key = {self._dialect.bind}
                     LIMIT 1
@@ -1589,9 +1942,7 @@ class _RelationalGatewayStateRepository:
                     return SessionRecord(**dict(row))
             row = conn.execute(
                 f"""
-                SELECT session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                       channel_name, user_id, chat_id, thread_id, status, created_at, updated_at,
-                       owner_canonical_user_id, parallel_thread
+                SELECT {_SESSION_COLUMNS}
                 FROM gateway_sessions
                 WHERE conversation_id = {self._dialect.bind}
                 ORDER BY updated_at DESC
@@ -1692,10 +2043,8 @@ class _RelationalGatewayStateRepository:
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
     ) -> list[SessionRecord]:
-        query = """
-            SELECT session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                   channel_name, user_id, chat_id, thread_id, status, created_at, updated_at,
-                   owner_canonical_user_id, parallel_thread
+        query = f"""
+            SELECT {_SESSION_COLUMNS}
             FROM gateway_sessions
         """
         params: list[Any] = []
@@ -1712,6 +2061,21 @@ class _RelationalGatewayStateRepository:
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
+        return [SessionRecord(**dict(row)) for row in rows]
+
+    def list_unowned_sessions(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[SessionRecord]:
+        query = f"""
+            SELECT {_SESSION_COLUMNS}
+            FROM gateway_sessions
+            WHERE owner_canonical_user_id IS NULL
+            ORDER BY updated_at DESC LIMIT {self._dialect.bind}
+        """
+        with self._connect() as conn:
+            rows = conn.execute(query, (limit,)).fetchall()
         return [SessionRecord(**dict(row)) for row in rows]
 
     def count_sessions(
@@ -1786,12 +2150,13 @@ class _RelationalGatewayStateRepository:
     def list_web_chat_threads(
         self,
         *,
-        owner_canonical_user_id: str | None,
+        owner_canonical_user_id: str,
         channel_name: str,
         chat_id: str,
         limit: int,
+        include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]:
-        """A person's active threads on one chat, newest first, with what names them.
+        """A person's active threads on one chat, pinned first, then by last activity.
 
         Filters by channel and chat in SQL, so threads on other channels
         never crowd Web Chat threads out of the limit. A thread is named by
@@ -1800,9 +2165,24 @@ class _RelationalGatewayStateRepository:
         never rename it. The command prefix is bound, not written into the
         SQL, because PostgreSQL drivers read a literal percent sign as a
         placeholder. Each row also carries the thread's Run concurrently
-        setting and whether a request is open in its current conversation
-        (the unique running-request index makes that lookup cheap); open
-        pages read both on every event page to show and lock the switch.
+        setting and the status of the request running in its current
+        conversation (the unique running-request index makes that lookup
+        cheap); open pages read both on every event page to show and lock
+        the switch.
+
+        Pinned threads come first so they never fall past the limit; the
+        rest follow the later of the session's own update time and its last
+        transcript row (both ``utc_now_iso`` text, so they compare as text),
+        then the session key, so the sessions route and the live read (two
+        differently shaped queries) always cut at the same threads and give
+        the same revision.
+        Every lookup added for the thread list is a primary-key or index
+        read, because live pages run this query every two seconds per open
+        tab (``web_chat_thread_states``). The latest ordinary message is the
+        exception: it can walk back past cards and commands, so only the
+        sessions route asks for it (``include_last_message``). Setup pages
+        and credential forms are read once per query for the person, not
+        once per thread.
         """
 
         bind = self._dialect.bind
@@ -1810,11 +2190,33 @@ class _RelationalGatewayStateRepository:
             FROM gateway_transcript_messages t
             WHERE t.session_key = s.session_key
               AND t.role = 'user'
-              AND LTRIM(t.content) NOT LIKE {bind}
-              AND (TRIM(t.content) <> '' OR t.attachment_references_json <> '[]')
+              AND {_ordinary_message_sql("t", bind)}
             ORDER BY t.session_sequence
             LIMIT 1
         """
+        if include_last_message:
+            last_message_columns = f"""
+                lm.role AS last_message_role,
+                SUBSTR(lm.content, 1, {LAST_MESSAGE_SQL_CHARACTERS}) AS last_message_text,
+                lm.attachment_references_json AS last_message_attachments_json,
+                lm.created_at_utc AS last_message_at,"""
+            # System rows are cards; a slash command's reply is one, so the
+            # command alone is left out too.
+            last_message_join = f"""
+            LEFT JOIN gateway_transcript_messages lm ON lm.message_id = (
+                SELECT t.message_id FROM gateway_transcript_messages t
+                WHERE t.session_key = s.session_key
+                  AND {_ordinary_message_sql("t", bind)}
+                ORDER BY t.session_sequence DESC
+                LIMIT 1
+            )"""
+        else:
+            last_message_columns = """
+                NULL AS last_message_role,
+                NULL AS last_message_text,
+                NULL AS last_message_attachments_json,
+                NULL AS last_message_at,"""
+            last_message_join = ""
         query = f"""
             SELECT
                 s.session_key,
@@ -1828,32 +2230,86 @@ class _RelationalGatewayStateRepository:
                     SELECT 1 FROM gateway_transcript_messages m WHERE m.session_key = s.session_key
                 ) AS has_messages,
                 s.parallel_thread,
-                EXISTS (
-                    SELECT 1 FROM gateway_requests r
+                (
+                    SELECT r.status FROM gateway_requests r
                     WHERE r.session_key = s.session_key
                       AND COALESCE(r.conversation_id, '') = COALESCE(s.conversation_id, '')
                       AND r.run_state = {bind}
-                ) AS has_open_request
+                    LIMIT 1
+                ) AS running_request_status,
+                (
+                    SELECT r.active_task_id FROM gateway_requests r
+                    WHERE r.session_key = s.session_key
+                      AND COALESCE(r.conversation_id, '') = COALESCE(s.conversation_id, '')
+                      AND r.run_state = {bind}
+                    LIMIT 1
+                ) AS running_task_id,
+                s.agent_trail_json,{last_message_columns}
+                q.updated_at_utc AS last_activity_at,
+                COALESCE(q.last_session_sequence, 0) AS last_sequence,
+                EXISTS (
+                    SELECT 1 FROM gateway_questions qn
+                    WHERE qn.session_key = s.session_key AND qn.status = {bind}
+                ) AS has_open_question,
+                s.session_key IN (
+                    SELECT ts.session_key FROM gateway_tool_setups ts
+                    WHERE ts.status = {bind} AND ts.person_id = {bind}
+                ) AS has_waiting_setup,
+                s.pinned,
+                s.hidden_as,
+                s.hidden_until,
+                s.hidden_at_sequence,
+                CASE WHEN s.hidden_as = {bind} THEN {_team_posted_after_hiding_sql(bind)}
+                ELSE FALSE END AS team_posted_after_hiding
             FROM gateway_sessions s
+            LEFT JOIN gateway_transcript_session_sequences q ON q.session_key = s.session_key{last_message_join}
             WHERE s.status = 'active'
               AND s.channel_name = {bind}
               AND s.chat_id = {bind}
-              {"AND s.owner_canonical_user_id = " + bind if owner_canonical_user_id is not None else ""}
-            ORDER BY s.updated_at DESC
+              AND s.owner_canonical_user_id = {bind}
+            ORDER BY
+                s.pinned DESC,
+                CASE WHEN q.updated_at_utc > s.updated_at THEN q.updated_at_utc ELSE s.updated_at END DESC,
+                s.session_key
             LIMIT {bind}
         """
-        command = "/%"
-        params: list[Any] = [command, command, RUN_STATE_RUNNING, channel_name, chat_id]
-        if owner_canonical_user_id is not None:
-            params.append(owner_canonical_user_id)
-        params.append(limit)
+        ordinary = _ORDINARY_MESSAGE_PARAMS
+        owner = owner_canonical_user_id
+        # The naming message's condition is read twice (its text and files).
+        params: list[Any] = [*ordinary, *ordinary, RUN_STATE_RUNNING, RUN_STATE_RUNNING, PendingQueryStatus.OPEN.value]
+        # The setup pages' person, bound so that subquery runs once per query
+        # (credential forms are read separately below).
+        params.extend([TOOL_SETUP_STATUS_WAITING, owner, ThreadHiddenAs.SNOOZED.value, *_TEAM_POSTED_PARAMS])
+        if include_last_message:
+            params.extend(ordinary)
+        params.extend([channel_name, chat_id, owner, limit])
         with self._connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
+            # The person's credential forms, once per query (a few at most):
+            # a form counts only until it expires, which the application
+            # decides from the parsed time (``needs_you_reason``).
+            form_rows = conn.execute(
+                f"SELECT session_key, expires_at_utc FROM gateway_credential_collections WHERE person_id = {bind}",
+                (owner,),
+            ).fetchall()
+        form_expiries: dict[str, list[str]] = {}
+        for form in form_rows:
+            form_expiries.setdefault(str(form["session_key"]), []).append(str(form["expires_at_utc"]))
         records = []
         for row in rows:
             values = dict(row)
-            for flag in ("has_messages", "parallel_thread", "has_open_request"):
+            values["credential_form_expiries"] = tuple(form_expiries.get(str(values["session_key"]), ()))
+            for flag in (
+                "has_messages",
+                "parallel_thread",
+                "has_open_question",
+                "has_waiting_setup",
+                "pinned",
+                "team_posted_after_hiding",
+            ):
                 values[flag] = bool(values[flag])
+            values["last_sequence"] = int(values["last_sequence"] or 0)
+            values["has_open_request"] = values["running_request_status"] is not None
             records.append(WebChatThreadRecord(**values))
         return records
 
@@ -1932,9 +2388,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                       channel_name, user_id, chat_id, thread_id, status, created_at, updated_at,
-                       owner_canonical_user_id, parallel_thread
+                SELECT {_SESSION_COLUMNS}
                 FROM gateway_sessions
                 WHERE lower(session_alias) = lower({self._dialect.bind})
                 LIMIT 1
@@ -2005,8 +2459,8 @@ class _RelationalGatewayStateRepository:
         status: str,
         owner_canonical_user_id: Optional[str],
     ) -> SessionRecord:
-        # A new or re-created session starts with Run concurrently off; the
-        # person turns it on with ``set_session_parallel``.
+        # A new or re-created session starts with Run concurrently on; the
+        # person can turn it off in Web Chat with ``set_session_parallel``.
         now = utc_now_iso()
         with self._connect() as conn:
             conn.execute(
@@ -2017,7 +2471,7 @@ class _RelationalGatewayStateRepository:
                     channel_name, user_id, chat_id, thread_id, owner_canonical_user_id,
                     status, created_at, updated_at, parallel_thread
                 )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 0)
+                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 1)
                 ON CONFLICT(session_key) DO UPDATE SET
                     session_alias = excluded.session_alias,
                     conversation_id = excluded.conversation_id,
@@ -2031,7 +2485,7 @@ class _RelationalGatewayStateRepository:
                     status = excluded.status,
                     created_at = excluded.created_at,
                     updated_at = excluded.updated_at,
-                    parallel_thread = 0
+                    parallel_thread = 1
                 """,
                 (
                     session_key,
@@ -2079,14 +2533,15 @@ class _RelationalGatewayStateRepository:
         thread_id: Optional[str] = None,
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: Optional[bool] = None,
     ) -> None:
         """Save a session and make it its chat's current one: for the person's own chat traffic.
 
         When the saved session has a full chat route (channel, user and chat),
         the person's next message in that chat goes to it
         (``gateway_channel_sessions``). Fields left ``None`` keep their saved
-        values. Writes that are not the person's own chat traffic use
+        values. ``parallel_thread`` is never modified on update (changed only
+        through ``set_session_parallel``); brand-new rows default to 1. Writes
+        that are not the person's own chat traffic use
         ``upsert_session_without_switching_chat``.
         """
 
@@ -2103,7 +2558,6 @@ class _RelationalGatewayStateRepository:
                 thread_id=thread_id,
                 status=status,
                 owner_canonical_user_id=owner_canonical_user_id,
-                parallel_thread=parallel_thread,
                 switch_chat=True,
             )
             transaction.commit()
@@ -2163,7 +2617,6 @@ class _RelationalGatewayStateRepository:
         status: Optional[str],
         owner_canonical_user_id: Optional[str],
         switch_chat: bool,
-        parallel_thread: Optional[bool] = None,
     ) -> None:
         existing = self.get_session(session_key)
         updated_at = utc_now_iso()
@@ -2173,6 +2626,9 @@ class _RelationalGatewayStateRepository:
             if owner_canonical_user_id is not None
             else (existing.owner_canonical_user_id if existing else None)
         )
+        # Never touch parallel_thread in DO UPDATE SET so a concurrent
+        # set_session_parallel commit between get_session and this write can
+        # never be overwritten (C05/C13); brand-new rows insert 1 (default on).
         with self._connect() as conn:
             conn.execute(
                 f"""
@@ -2182,7 +2638,7 @@ class _RelationalGatewayStateRepository:
                     channel_name, user_id, chat_id, thread_id, owner_canonical_user_id,
                     status, created_at, updated_at, parallel_thread
                 )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 1)
                 ON CONFLICT(session_key) DO UPDATE SET
                     session_alias = excluded.session_alias,
                     conversation_id = excluded.conversation_id,
@@ -2194,8 +2650,7 @@ class _RelationalGatewayStateRepository:
                     thread_id = excluded.thread_id,
                     owner_canonical_user_id = excluded.owner_canonical_user_id,
                     status = excluded.status,
-                    updated_at = excluded.updated_at,
-                    parallel_thread = excluded.parallel_thread
+                    updated_at = excluded.updated_at
                 """,
                 (
                     session_key,
@@ -2229,9 +2684,6 @@ class _RelationalGatewayStateRepository:
                     else (existing.status if existing else "active"),
                     created_at,
                     updated_at,
-                    1
-                    if (parallel_thread if parallel_thread is not None else bool(existing and existing.parallel_thread))
-                    else 0,
                 ),
             )
             conn.commit()
@@ -2345,6 +2797,141 @@ class _RelationalGatewayStateRepository:
             return ParallelSettingOutcome.CONVERSATION_CHANGED
         return ParallelSettingOutcome.REQUEST_OPEN
 
+    # Thread placement (Web Chat's Pin, Snooze, Dismiss and Restore). Each is
+    # one UPDATE of an active thread that leaves ``updated_at`` alone: the
+    # list orders threads by activity, and placing one is not activity.
+    # Pin and the snooze/dismiss columns are separate, so a pinned thread that
+    # is snoozed goes back to Pinned when it wakes, and two devices changing
+    # different things do not overwrite each other.
+
+    def set_session_pinned(self, session_key: str, *, pinned: bool) -> bool:
+        """Pin or unpin an active thread; pinning also brings it back from snooze or dismiss."""
+
+        bind = self._dialect.bind
+        clear_hidden = ", hidden_as = NULL, hidden_until = NULL, hidden_at_sequence = NULL" if pinned else ""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_sessions SET pinned = {bind}{clear_hidden}
+                WHERE session_key = {bind} AND status = 'active'
+                """,
+                (1 if pinned else 0, session_key),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def set_session_hidden(
+        self,
+        session_key: str,
+        *,
+        hidden_as: ThreadHiddenAs,
+        hidden_until: Optional[str],
+        seen_sequence: int,
+    ) -> bool:
+        """Snooze or dismiss an active thread as of the last message the person saw.
+
+        ``seen_sequence`` is the thread's last session sequence the person's
+        page showed. The store keeps the smaller of it and the thread's
+        current last sequence, in the same statement, so a message that
+        arrived while the person was choosing brings the thread straight
+        back instead of being hidden with it.
+        """
+
+        hidden_as = ThreadHiddenAs(hidden_as)
+        if hidden_as is ThreadHiddenAs.SNOOZED and not hidden_until:
+            raise ValueError("A snoozed thread needs the time it wakes.")
+        if hidden_as is ThreadHiddenAs.DISMISSED:
+            # A dismissed thread comes back on a new message, never at a time.
+            hidden_until = None
+        bind = self._dialect.bind
+        current = """COALESCE((
+            SELECT q.last_session_sequence FROM gateway_transcript_session_sequences q
+            WHERE q.session_key = gateway_sessions.session_key
+        ), 0)"""
+        seen = max(0, int(seen_sequence))
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_sessions
+                SET hidden_as = {bind},
+                    hidden_until = {bind},
+                    hidden_at_sequence = CASE WHEN {bind} < {current} THEN {bind} ELSE {current} END
+                WHERE session_key = {bind} AND status = 'active'
+                """,
+                (hidden_as.value, hidden_until, seen, seen, session_key),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def get_session_placement(self, session_key: str) -> Optional[ThreadPlacementRecord]:
+        """Where an active thread sits now, with the values the woke rule needs; ``None`` when not active."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    s.session_key,
+                    s.hidden_as,
+                    s.hidden_until,
+                    s.hidden_at_sequence,
+                    COALESCE(q.last_session_sequence, 0) AS last_sequence,
+                    CASE WHEN s.hidden_as = {bind} THEN {_team_posted_after_hiding_sql(bind)}
+                    ELSE FALSE END AS team_posted_after_hiding
+                FROM gateway_sessions s
+                LEFT JOIN gateway_transcript_session_sequences q ON q.session_key = s.session_key
+                WHERE s.session_key = {bind} AND s.status = 'active'
+                """,
+                (ThreadHiddenAs.SNOOZED.value, *_TEAM_POSTED_PARAMS, session_key),
+            ).fetchone()
+        if row is None:
+            return None
+        values = dict(row)
+        return ThreadPlacementRecord(
+            session_key=str(values["session_key"]),
+            hidden_as=values["hidden_as"],
+            hidden_until=values["hidden_until"],
+            hidden_at_sequence=values["hidden_at_sequence"],
+            last_sequence=int(values["last_sequence"] or 0),
+            team_posted_after_hiding=bool(values["team_posted_after_hiding"]),
+        )
+
+    def clear_session_hidden(self, session_key: str, *, only_if: Optional[ThreadPlacementRecord] = None) -> bool:
+        """Bring an active thread back from snooze or dismiss, which also clears its Woke mark.
+
+        With ``only_if`` it clears only while the thread's stored placement
+        still equals that read (a compare-and-set): a snooze or dismiss saved
+        since, from another device, is kept. A missing value is compared as
+        ``IS NULL`` rather than bound, so the statement is the same on SQLite
+        and PostgreSQL and a row with an empty value can still be cleared.
+        """
+
+        bind = self._dialect.bind
+        conditions = ""
+        params: list[Any] = [session_key]
+        if only_if is not None:
+            for column, value in (
+                ("hidden_as", only_if.hidden_as),
+                ("hidden_until", only_if.hidden_until),
+                ("hidden_at_sequence", only_if.hidden_at_sequence),
+            ):
+                if value is None:
+                    conditions += f" AND {column} IS NULL"
+                else:
+                    conditions += f" AND {column} = {bind}"
+                    params.append(value)
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_sessions
+                SET hidden_as = NULL, hidden_until = NULL, hidden_at_sequence = NULL
+                WHERE session_key = {bind} AND status = 'active'{conditions}
+                """,
+                tuple(params),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
     def set_active_session_for_channel(
         self,
         *,
@@ -2446,6 +3033,7 @@ class _RelationalGatewayStateRepository:
         owner_canonical_user_id: Optional[str] = None,
         active_task_id: Optional[str] = None,
         run_state: Optional[str] = None,
+        original_message_id: Optional[str] = None,
     ) -> None:
         created_at = utc_now_iso()
         owner = owner_canonical_user_id
@@ -2461,9 +3049,9 @@ class _RelationalGatewayStateRepository:
                     (
                         correlation_id, session_key, request_kind, request_text, conversation_id,
                         followup_to_task_id, owner_canonical_user_id, created_at, status,
-                        active_task_id, run_state
+                        active_task_id, run_state, original_message_id
                     )
-                    VALUES ({", ".join([bind] * 11)})
+                    VALUES ({", ".join([bind] * 12)})
                     ON CONFLICT(correlation_id) DO UPDATE SET
                         session_key = excluded.session_key,
                         request_kind = excluded.request_kind,
@@ -2474,7 +3062,8 @@ class _RelationalGatewayStateRepository:
                         created_at = excluded.created_at,
                         status = excluded.status,
                         active_task_id = COALESCE(excluded.active_task_id, gateway_requests.active_task_id),
-                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state)
+                        run_state = COALESCE(excluded.run_state, gateway_requests.run_state),
+                        original_message_id = COALESCE(excluded.original_message_id, gateway_requests.original_message_id)
                     """,
                     (
                         correlation_id,
@@ -2488,6 +3077,7 @@ class _RelationalGatewayStateRepository:
                         status,
                         active_task_id,
                         run_state,
+                        original_message_id,
                     ),
                 )
                 conn.commit()
@@ -2505,7 +3095,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE correlation_id = {self._dialect.bind}
                 """,
@@ -2514,6 +3104,133 @@ class _RelationalGatewayStateRepository:
         if not row:
             return None
         return RequestRecord(**dict(row))
+
+    def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
+        if not active_task_id:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
+                       followup_to_task_id, created_at, status, owner_canonical_user_id,
+                       active_task_id, run_state, original_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {self._dialect.bind}
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return RequestRecord(**dict(row))
+
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id`` (C13)."""
+
+        if not active_task_id:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+        if row is None or row["answered_message_id"] is None:
+            return None
+        return str(row["answered_message_id"])
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]:
+        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id`` (C01/C13/C16).
+
+        Returns ``(True, message_id)`` when this call claimed the root task's terminal answer
+        OR when ``message_id`` already holds the claim (idempotent for JetStream redelivery of
+        the same frame after a handler error or crash before replay recording; C13).
+        Returns ``(False, existing_message_id)`` when a *different* terminal ``message_id`` already
+        claimed any row for ``active_task_id`` (C16).
+        """
+
+        if not active_task_id:
+            return True, message_id
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            if not isinstance(conn, _BorrowedConnection):
+                conn.begin_write()  # type: ignore[attr-defined]
+            if self._dialect is POSTGRES:
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"gateway_request_terminal_result:{active_task_id}",),
+                )
+            existing = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+            if existing is not None and existing["answered_message_id"] is not None:
+                existing_id = str(existing["answered_message_id"])
+                conn.commit()
+                if existing_id == message_id:
+                    return True, message_id
+                return False, existing_id
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_requests
+                SET answered_message_id = {bind},
+                    answered_at = {bind}
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM gateway_requests
+                      WHERE active_task_id = {bind}
+                        AND answered_message_id IS NOT NULL
+                        AND answered_message_id != {bind}
+                  )
+                """,
+                (message_id, answered_at, active_task_id, active_task_id, message_id),
+            )
+            if cursor.rowcount > 0:
+                conn.commit()
+                return True, message_id
+            existing_after = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+            conn.commit()
+            if existing_after is None or existing_after["answered_message_id"] is None:
+                # No request row exists for active_task_id; allow delivery normally.
+                return True, message_id
+            existing_id = str(existing_after["answered_message_id"])
+            if existing_id == message_id:
+                return True, message_id
+            return False, existing_id
 
     def get_running_request(
         self,
@@ -2527,7 +3244,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {bind}
                   AND COALESCE(conversation_id, '') = {bind}
@@ -2549,6 +3266,29 @@ class _RelationalGatewayStateRepository:
             )
             conn.commit()
             return cursor.rowcount > 0
+
+    def record_request_agent(self, *, active_task_id: str, agent_type: str, lead: bool) -> Optional[str]:
+        """Record that ``agent_type`` worked on the person's request of ``active_task_id`` (Web Chat's agent trail).
+
+        The session key of the thread whose trail changed, or None when nothing changed: the type was already
+        recorded, or the id names no request of this gateway (storage.gateway_agent_trails). Raises
+        ``ValueError`` for an agent type the stored list could not be read back with, before writing. A plain read
+        decides first, so an id that changes nothing never takes the write lock (review F15).
+        """
+
+        agent = trail_agent(agent_type, lead)
+        with self._connect() as conn:
+            if not would_record(conn, self._dialect, active_task_id=active_task_id, agent=agent):
+                return None
+        with self._connect() as conn:
+            if not isinstance(conn, _BorrowedConnection):
+                conn.begin_write()  # reads then writes: take the write lock first
+            session_key = record_request_agent(
+                conn, self._dialect, active_task_id=active_task_id, agent=agent,
+                logger=self._logger, now=utc_now_iso(),
+            )
+            conn.commit()
+        return session_key
 
     def hold_guidance(self, record: HeldGuidanceRecord) -> None:
         values = asdict(record)
@@ -2656,6 +3396,78 @@ class _RelationalGatewayStateRepository:
             )
             conn.commit()
 
+    def record_credential_waiter(self, record: CredentialCollectionWaiterRecord) -> None:
+        values = asdict(record)
+        values["continue_task"] = int(record.continue_task)
+        cols = ",".join(values)
+        binds = ",".join([self._dialect.bind] * len(values))
+        with self._connect() as conn:
+            conn.execute(
+                f"INSERT INTO gateway_credential_waiters ({cols}) VALUES ({binds}) "
+                "ON CONFLICT (waiter_credential_request_id) DO UPDATE SET "
+                f"primary_credential_request_id = EXCLUDED.primary_credential_request_id, "
+                f"dedupe_key = EXCLUDED.dedupe_key, "
+                f"deadline_at_utc = EXCLUDED.deadline_at_utc",
+                tuple(values.values()),
+            )
+            conn.commit()
+
+    def get_credential_waiter(
+        self, waiter_credential_request_id: str
+    ) -> CredentialCollectionWaiterRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT * FROM gateway_credential_waiters "
+                f"WHERE waiter_credential_request_id = {self._dialect.bind}",
+                (waiter_credential_request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return CredentialCollectionWaiterRecord(
+            **{**dict(row), "continue_task": bool(row["continue_task"])}
+        )
+
+    def list_credential_waiters(
+        self, primary_credential_request_id: str | None = None
+    ) -> list[CredentialCollectionWaiterRecord]:
+        with self._connect() as conn:
+            if primary_credential_request_id is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM gateway_credential_waiters "
+                    f"WHERE primary_credential_request_id = {self._dialect.bind} "
+                    "ORDER BY created_at_utc, waiter_credential_request_id",
+                    (primary_credential_request_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gateway_credential_waiters "
+                    "ORDER BY created_at_utc, waiter_credential_request_id"
+                ).fetchall()
+        return [
+            CredentialCollectionWaiterRecord(
+                **{**dict(row), "continue_task": bool(row["continue_task"])}
+            )
+            for row in rows
+        ]
+
+    def remove_credential_waiter(self, waiter_credential_request_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM gateway_credential_waiters "
+                f"WHERE waiter_credential_request_id = {self._dialect.bind}",
+                (waiter_credential_request_id,),
+            )
+            conn.commit()
+
+    def remove_credential_waiters_for_primary(self, primary_credential_request_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                f"DELETE FROM gateway_credential_waiters "
+                f"WHERE primary_credential_request_id = {self._dialect.bind}",
+                (primary_credential_request_id,),
+            )
+            conn.commit()
+
     def record_tool_setup(self, record: ToolSetupRecord) -> None:
         # Values by column name, so the record's field order never matters.
         values = tuple(getattr(record, column) for column in _TOOL_SETUP_COLUMN_NAMES)
@@ -2684,9 +3496,9 @@ class _RelationalGatewayStateRepository:
                 f"""
                 UPDATE gateway_tool_setups
                    SET status = {bind}, finished_at = {bind}, result_json = {bind}, result_state = {bind}
-                 WHERE setup_request_id = {bind} AND status = 'waiting'
+                 WHERE setup_request_id = {bind} AND status = {bind}
                 """,
-                (status, utc_now_iso(), result_json, TOOL_SETUP_RESULT_UNSENT, setup_request_id),
+                (status, utc_now_iso(), result_json, TOOL_SETUP_RESULT_UNSENT, setup_request_id, TOOL_SETUP_STATUS_WAITING),
             )
             conn.commit()
             return cursor.rowcount > 0
@@ -2758,7 +3570,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT correlation_id, session_key, request_kind, request_text, conversation_id,
                        followup_to_task_id, created_at, status, owner_canonical_user_id,
-                       active_task_id, run_state
+                       active_task_id, run_state, original_message_id
                 FROM gateway_requests
                 WHERE session_key = {self._dialect.bind}
                 ORDER BY created_at DESC
@@ -2967,6 +3779,121 @@ class _RelationalGatewayStateRepository:
             conn.commit()
         return tuple(str(row[0] or "") for row in rows)
 
+    def list_attachments_under(self, folder: str, *, after_id: str = "", limit: int) -> list[AttachmentRecord]:
+        """Up to ``limit`` attachment records whose file path lies under ``folder``, by id after ``after_id``.
+
+        Matched with a trailing slash and a literal prefix comparison, as in
+        ``delete_uploads_created_before``. For the upgrade step that moves
+        files out of the adapter host's transfer folder
+        (``instance_upgrades.adapter_host_files``).
+        """
+
+        bind = self._dialect.bind
+        prefix = folder.rstrip("/") + "/"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT attachment_id, session_key, conversation_id, correlation_id, filename, content_type, kind,
+                       size_bytes, sha256, local_path, nats_bucket, nats_object_name, created_at, expires_at,
+                       owner_canonical_user_id
+                FROM gateway_attachments
+                WHERE substr(local_path, 1, {bind}) = {bind} AND attachment_id > {bind}
+                ORDER BY attachment_id
+                LIMIT {bind}
+                """,
+                (len(prefix), prefix, after_id, int(limit)),
+            ).fetchall()
+        return [AttachmentRecord(**dict(row)) for row in rows]
+
+    def list_attachment_paths_containing(
+        self, text: str, *, after_id: str = "", limit: int
+    ) -> list[tuple[str, str]]:
+        """Up to ``limit`` (attachment id, file path) pairs whose path holds ``text``, by id after ``after_id``.
+
+        Matched literally and with case in both databases
+        (``SqlDialect.contains``), in any folder, unlike
+        ``list_attachments_under``. For the upgrade step that moves files out
+        of the adapter host's transfer folder
+        (``instance_upgrades.adapter_host_files``): it looks for records that
+        name a transfer file under another folder, which show the folder was
+        at another path under 0.9.13. Reads only the two columns.
+        """
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT attachment_id, local_path
+                FROM gateway_attachments
+                WHERE {self._dialect.contains("local_path")} AND attachment_id > {bind}
+                ORDER BY attachment_id
+                LIMIT {bind}
+                """,
+                (text, after_id, int(limit)),
+            ).fetchall()
+        return [(str(row[0]), str(row[1])) for row in rows]
+
+    def set_attachment_local_path(self, attachment_id: str, local_path: str) -> bool:
+        """Record where an attachment's file now is; False when there is no such record."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            updated = conn.execute(
+                f"UPDATE gateway_attachments SET local_path = {bind} WHERE attachment_id = {bind}",
+                (local_path, attachment_id),
+            ).rowcount
+            conn.commit()
+        return bool(updated)
+
+    def relocate_held_guidance_attachment(
+        self, correlation_ids: Sequence[str], attachment_id: str, local_path: str
+    ) -> int:
+        """Point ``attachment_id``'s files in these held guidance copies at ``local_path``; how many changed.
+
+        For the upgrade step that moves files out of the adapter host's
+        transfer folder (``instance_upgrades.adapter_host_files``): the
+        gateway signs held guidance again from its stored copy at each send,
+        so the rewritten path is the one the team lead receives. Each copy is
+        read again (its row locked on PostgreSQL), so a copy the gateway
+        released meanwhile is skipped and one already pointing there is left
+        alone; only the matching entries' local storage references change
+        (``storage.turn_attachments.relocate_steering_attachment``). No
+        store-wide write lock is taken: apart from this step the gateway only
+        inserts and deletes held copies, so a copy that changes between the
+        read and the write (possible on SQLite, which takes no row lock) was
+        deleted, the update changes no row, and the count leaves it out.
+        """
+
+        bind = self._dialect.bind
+        row_lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
+        changed = 0
+        with self._connect() as conn:
+            for correlation_id in correlation_ids:
+                row = conn.execute(
+                    f"SELECT steering_json FROM gateway_held_guidance WHERE correlation_id = {bind}{row_lock}",
+                    (correlation_id,),
+                ).fetchone()
+                relocated = relocate_steering_attachment(row["steering_json"], attachment_id, local_path) if row else None
+                if relocated is None:
+                    continue
+                changed += conn.execute(
+                    f"UPDATE gateway_held_guidance SET steering_json = {bind} WHERE correlation_id = {bind}",
+                    (relocated, correlation_id),
+                ).rowcount
+            conn.commit()
+        return changed
+
+    def delete_attachment(self, attachment_id: str) -> bool:
+        """Delete one attachment record (its file is left alone); False when there is none."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            deleted = conn.execute(
+                f"DELETE FROM gateway_attachments WHERE attachment_id = {bind}", (attachment_id,)
+            ).rowcount
+            conn.commit()
+        return bool(deleted)
+
     def chat_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of each person's chat text kept here, by owner: transcripts, requests and deliveries.
 
@@ -3045,7 +3972,7 @@ class _RelationalGatewayStateRepository:
     _QUESTION_COLUMNS = (
         "task_query_id, session_key, correlation_id, parent_task_id, conversation_id, "
         "owner_canonical_user_id, query_text, query_payload_json, created_at, queued_at, "
-        "shown_at, status, closed_at"
+        "shown_at, status, closed_at, asking_agent_id, asking_agent_role"
     )
 
     def _question_rows(
@@ -3069,6 +3996,8 @@ class _RelationalGatewayStateRepository:
         query_text: str,
         query_payload_json: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        asking_agent_id: Optional[str] = None,
+        asking_agent_role: Optional[str] = None,
     ) -> PendingQueryAdded:
         """Keep one arriving question behind the session's earlier open ones.
 
@@ -3106,11 +4035,13 @@ class _RelationalGatewayStateRepository:
                 status=PendingQueryStatus.OPEN.value,
                 query_payload_json=query_payload_json,
                 owner_canonical_user_id=owner,
+                asking_agent_id=asking_agent_id,
+                asking_agent_role=asking_agent_role,
             )
             cursor = conn.execute(
                 f"""
                 INSERT INTO gateway_questions ({self._QUESTION_COLUMNS})
-                VALUES ({", ".join([bind] * 13)})
+                VALUES ({", ".join([bind] * 15)})
                 ON CONFLICT(task_query_id) DO NOTHING
                 """,
                 (
@@ -3127,6 +4058,8 @@ class _RelationalGatewayStateRepository:
                     record.shown_at,
                     record.status,
                     record.closed_at,
+                    record.asking_agent_id,
+                    record.asking_agent_role,
                 ),
             )
             if cursor.rowcount <= 0:
@@ -3342,6 +4275,21 @@ class _RelationalGatewayStateRepository:
         if not row:
             return None
         return ScheduledTargetRecord(**dict(row))
+
+    def list_scheduled_targets(
+        self, *, limit: int = 10_000
+    ) -> list[ScheduledTargetRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                FROM gateway_scheduled_targets
+                ORDER BY updated_at DESC
+                LIMIT {self._dialect.bind}
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [ScheduledTargetRecord(**dict(row)) for row in rows]
 
     def remove_scheduled_target(self, scheduled_job_id: str) -> bool:
         with self._connect() as conn:
@@ -3569,6 +4517,26 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             rows = conn.execute(query, tuple(params)).fetchall()
         return [_transcript_message_from_row(row) for row in reversed(rows)]
+
+    def count_transcript_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int:
+        """How many ordinary messages one person's thread holds (Web Chat's hover preview).
+
+        Ordinary is ``_ordinary_message_sql``, the rule the thread list's
+        snippet uses. Counted only when a page asks for it, since it reads
+        every row of the thread.
+        """
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT COUNT(*) FROM gateway_transcript_messages t
+                WHERE t.owner_canonical_user_id = {bind} AND t.session_key = {bind}
+                  AND {_ordinary_message_sql("t", bind)}
+                """,
+                (owner_canonical_user_id, session_key, *_ORDINARY_MESSAGE_PARAMS),
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def list_transcript_events(
         self,
@@ -4631,6 +5599,7 @@ class _RelationalGatewayStateRepository:
         "gateway_requests",
         "gateway_held_guidance",
         "gateway_credential_collections",
+        "gateway_credential_waiters",
         # Their setup pages: a kept result could never be sent without the chat.
         "gateway_tool_setups",
         "gateway_deliveries",
@@ -4651,21 +5620,173 @@ class _RelationalGatewayStateRepository:
         "gateway_user_appearance_preferences",
     )
 
+    _PERSON_SESSION_KEY_TABLES = (
+        "gateway_sessions",
+        "gateway_requests",
+        "gateway_questions",
+        "gateway_transcript_messages",
+        "gateway_attachments",
+        "gateway_scheduled_targets",
+    )
+
+    def _person_session_keys_in(self, conn: Any, canonical_user_id: str) -> tuple[str, ...]:
+        bind = self._dialect.bind
+        return tuple(
+            sorted(
+                {
+                    str(row[0])
+                    for table in self._PERSON_SESSION_KEY_TABLES
+                    for row in conn.execute(
+                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
+                        (canonical_user_id,),
+                    ).fetchall()
+                    if row[0]
+                }
+            )
+        )
+
+    def list_person_session_keys(self, canonical_user_id: str) -> tuple[str, ...]:
+        """Return all distinct gateway session keys owned by ``canonical_user_id`` (sessions + scheduled targets, F9)."""
+
+        with self._connect() as conn:
+            return self._person_session_keys_in(conn, canonical_user_id)
+
+    def _lock_pending_departure_refs(self, conn: Any, team_id: str, person_id: str) -> None:
+        """Acquire an exclusive write lock for ``(team_id, person_id)`` pending departure refs (F18 / CON-4)."""
+
+        conn.begin_write()
+        if self._dialect is POSTGRES:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"gateway_pending_departure_refs:{team_id}:{person_id}",),
+            )
+
+    def record_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        delivery_refs: Sequence[str],
+        *,
+        actor_person_id: str,
+    ) -> tuple[str, ...]:
+        """Merge and persist unconfirmed departure ``delivery_refs`` owned by the gateway (F9, C08, F18)."""
+
+        cleaned = {str(ref) for ref in delivery_refs if isinstance(ref, str) and ref}
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        with self._connect() as conn:
+            self._lock_pending_departure_refs(conn, team_id, person_id)
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+            existing = _parse_pending_delivery_refs(row[0] if row is not None else None)
+            merged = tuple(sorted(set(existing) | cleaned))
+            if not merged:
+                conn.commit()
+                return ()
+            conn.execute(
+                f"""
+                INSERT INTO gateway_pending_departure_refs (
+                    team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc
+                ) VALUES ({bind}, {bind}, {bind}, {bind}, {bind})
+                ON CONFLICT(team_id, person_id) DO UPDATE SET
+                    actor_person_id = excluded.actor_person_id,
+                    delivery_refs_json = excluded.delivery_refs_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (team_id, person_id, actor_person_id, json.dumps(list(merged)), now),
+            )
+            conn.commit()
+        return merged
+
+    def get_pending_departure_refs(self, team_id: str, person_id: str) -> tuple[str, ...]:
+        """Return unconfirmed departure ``delivery_refs`` stored by the gateway for ``(team_id, person_id)``."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+        return _parse_pending_delivery_refs(row[0] if row is not None else None)
+
+    def list_pending_departure_refs(self, team_id: str) -> list[PendingDepartureRefsRecord]:
+        """Return all unconfirmed departure delivery-ref rows for ``team_id`` (for startup/upkeep retry, C08)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT team_id, person_id, actor_person_id, delivery_refs_json, updated_at_utc "
+                f"FROM gateway_pending_departure_refs WHERE team_id = {bind} ORDER BY updated_at_utc ASC",
+                (team_id,),
+            ).fetchall()
+        records: list[PendingDepartureRefsRecord] = []
+        for row in rows:
+            refs = _parse_pending_delivery_refs(row["delivery_refs_json"])
+            if not refs:
+                continue
+            records.append(
+                PendingDepartureRefsRecord(
+                    team_id=str(row["team_id"]),
+                    person_id=str(row["person_id"]),
+                    actor_person_id=str(row["actor_person_id"]),
+                    delivery_refs=refs,
+                    updated_at_utc=str(row["updated_at_utc"]),
+                )
+            )
+        return records
+
+    def clear_pending_departure_refs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        deleted_refs: Optional[Sequence[str]] = None,
+    ) -> tuple[str, ...]:
+        """Remove confirmed departure ``delivery_refs`` (or the whole row when ``deleted_refs is None``, F9/C08/F18)."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            self._lock_pending_departure_refs(conn, team_id, person_id)
+            if deleted_refs is None:
+                conn.execute(
+                    f"DELETE FROM gateway_pending_departure_refs WHERE team_id = {bind} AND person_id = {bind}",
+                    (team_id, person_id),
+                )
+                conn.commit()
+                return ()
+            row = conn.execute(
+                f"SELECT delivery_refs_json FROM gateway_pending_departure_refs "
+                f"WHERE team_id = {bind} AND person_id = {bind}",
+                (team_id, person_id),
+            ).fetchone()
+            existing = _parse_pending_delivery_refs(row[0] if row is not None else None)
+            confirmed = {str(ref) for ref in deleted_refs if isinstance(ref, str) and ref}
+            remaining = tuple(sorted(set(existing) - confirmed))
+            if not remaining:
+                conn.execute(
+                    f"DELETE FROM gateway_pending_departure_refs WHERE team_id = {bind} AND person_id = {bind}",
+                    (team_id, person_id),
+                )
+            else:
+                conn.execute(
+                    f"UPDATE gateway_pending_departure_refs "
+                    f"SET delivery_refs_json = {bind}, updated_at_utc = {bind} "
+                    f"WHERE team_id = {bind} AND person_id = {bind}",
+                    (json.dumps(list(remaining)), utc_now_iso(), team_id, person_id),
+                )
+            conn.commit()
+        return remaining
+
     def forget_person_records(self, canonical_user_id: str) -> GatewayPersonRecordsDeleted:
         """Delete a removed person's chat sessions, transcripts, sign-ins and preferences in one transaction."""
 
         bind = self._dialect.bind
         with self._connect() as conn:
-            session_keys = sorted(
-                {
-                    str(row[0])
-                    for table in ("gateway_sessions", "gateway_transcript_messages", "gateway_attachments")
-                    for row in conn.execute(
-                        f"SELECT session_key FROM {table} WHERE owner_canonical_user_id = {bind}",
-                        (canonical_user_id,),
-                    ).fetchall()
-                }
-            )
+            session_keys = self._person_session_keys_in(conn, canonical_user_id)
             paths = tuple(
                 str(row[0])
                 for row in conn.execute(
@@ -4674,6 +5795,14 @@ class _RelationalGatewayStateRepository:
                 ).fetchall()
                 if row[0]
             )
+            paths += tuple(
+                path
+                for row in conn.execute(
+                    f"SELECT result_json FROM gateway_history_cleanups WHERE person_id = {bind}", (canonical_user_id,)
+                ).fetchall()
+                for path in json.loads(row[0]).get("attachment_paths", [])
+            )
+            conn.execute(f"DELETE FROM gateway_history_cleanups WHERE person_id = {bind}", (canonical_user_id,))
             transcript = conn.execute(
                 f"DELETE FROM gateway_transcript_messages WHERE owner_canonical_user_id = {bind}",
                 (canonical_user_id,),
@@ -4694,7 +5823,312 @@ class _RelationalGatewayStateRepository:
             transcript_messages=max(transcript, 0),
             sign_ins=sign_ins,
             attachment_paths=paths,
+            session_keys=session_keys,
         )
+
+    # -- a person's history clean-up (assistant_gateway.history_cleanup) ----------------
+
+    def delete_history_records(
+        self, scope: GatewayHistoryScope, *, removable_thread: Callable[[SessionRecord], bool]
+    ) -> GatewayHistoryDeleted:
+        """Delete the chat records of one person a clean-up covers, in one transaction.
+
+        Transcript messages, finished requests (never one still running),
+        closed questions, attachments, and delivered messages of those
+        requests; with ``scope.older_than`` also every other record of the
+        person from before it, except in ``scope.kept_conversation_ids``.
+        Nothing from after ``scope.selected_at`` is touched. With an order id,
+        deletion counts and upload paths are journaled in this transaction;
+        retries return that same result without deleting again. A session pointing at the last task of a
+        whole deleted conversation stops pointing at it (its next message
+        starts the conversation afresh), and a Web Chat thread left empty
+        is removed when ``removable_thread`` allows it. Rows are found by
+        their owner or their session's owner, as ``forget_person_records`` does.
+        """
+
+        deleted = GatewayHistoryDeleted()
+        with self._connect() as conn:
+            if not isinstance(conn, _BorrowedConnection):
+                conn.begin_write()  # reads then writes: take the write lock first
+            if scope.order_id:
+                bind = self._dialect.bind
+                # The insert also serializes concurrent PostgreSQL callers
+                # when this order has no journal row yet.
+                conn.execute(
+                    f"INSERT INTO gateway_history_cleanups (order_id, person_id, result_json) VALUES ({bind}, {bind}, '{{}}') "
+                    "ON CONFLICT(order_id) DO NOTHING", (scope.order_id, scope.person_id),
+                )
+                lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
+                saved = conn.execute(
+                    f"SELECT person_id, result_json FROM gateway_history_cleanups WHERE order_id={bind}{lock}",
+                    (scope.order_id,),
+                ).fetchone()
+                if saved["person_id"] != scope.person_id:
+                    raise PermissionError("The clean-up journal belongs to another person.")
+                result = json.loads(saved["result_json"])
+                if result:
+                    result["attachment_paths"] = tuple(result.get("attachment_paths", ()))
+                    return GatewayHistoryDeleted(**result)
+            request_ids: set[str] = set()
+            paths: list[str] = []
+            for cut in scope.conversations:
+                where, params = self._history_cut_where(scope, cut, self._history_cut_end(conn, scope, cut))
+                request_ids |= self._delete_history_rows(conn, scope, where, params, deleted, paths)
+            if scope.older_than:
+                where, params = self._history_age_where(scope)
+                request_ids |= self._delete_history_rows(conn, scope, where, params, deleted, paths)
+            self._delete_history_deliveries(conn, scope, request_ids, deleted)
+            self._restart_history_sessions(conn, scope, deleted)
+            self._remove_emptied_threads(conn, scope, removable_thread, deleted, paths)
+            self._rebuild_agent_trails(conn, scope)
+            deleted.attachment_paths = tuple(path for path in paths if path)
+            if scope.order_id:
+                conn.execute(
+                    f"UPDATE gateway_history_cleanups SET result_json={self._dialect.bind} "
+                    f"WHERE order_id={self._dialect.bind}", (json.dumps(asdict(deleted)), scope.order_id),
+                )
+            conn.commit()
+        return deleted
+
+    def history_cleanup_order_ids(self) -> tuple[str, ...]:
+        """Journal entries whose completed manager orders can be forgotten."""
+
+        with self._connect() as conn:
+            return tuple(str(row[0]) for row in conn.execute("SELECT order_id FROM gateway_history_cleanups").fetchall())
+
+    def forget_history_cleanup_order(self, order_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(f"DELETE FROM gateway_history_cleanups WHERE order_id={self._dialect.bind}", (order_id,))
+            conn.commit()
+
+    def _history_person_clause(self) -> str:
+        bind = self._dialect.bind
+        return (
+            f"(owner_canonical_user_id = {bind} OR session_key IN "
+            f"(SELECT session_key FROM gateway_sessions WHERE owner_canonical_user_id = {bind}))"
+        )
+
+    def _history_cut_end(self, conn: Any, scope: GatewayHistoryScope, cut: ConversationCut) -> str:
+        """Where a conversation's cut ends: before the first kept turn's earliest record, if any.
+
+        The gateway writes a person's message (and its request) a moment
+        before the manager starts the turn, so ``cut.until`` alone would
+        take the first kept question with it.
+        """
+
+        if not cut.keep_correlation_id:
+            return cut.until
+        bind = self._dialect.bind
+        message = conn.execute(
+            f"SELECT MIN(created_at_utc) FROM gateway_transcript_messages "
+            f"WHERE owner_canonical_user_id = {bind} AND correlation_id = {bind}",
+            (scope.person_id, cut.keep_correlation_id),
+        ).fetchone()
+        request = conn.execute(
+            f"SELECT MIN(created_at) FROM gateway_requests WHERE {self._history_person_clause()} "
+            f"AND correlation_id = {bind}",
+            (scope.person_id, scope.person_id, cut.keep_correlation_id),
+        ).fetchone()
+        found = [str(row[0]) for row in (message, request) if row is not None and row[0]]
+        return min([cut.until, *found])
+
+    def _history_cut_where(
+        self, scope: GatewayHistoryScope, cut: ConversationCut, until: str
+    ) -> tuple[str, tuple[Any, ...]]:
+        bind = self._dialect.bind
+        return (
+            f"conversation_id = {bind} AND {{time}} < {bind} AND {{time}} < {bind}",
+            (cut.conversation_id, until, scope.selected_at),
+        )
+
+    def _history_age_where(self, scope: GatewayHistoryScope) -> tuple[str, tuple[Any, ...]]:
+        bind = self._dialect.bind
+        # Each explicit cut already applied its first-kept-turn boundary.
+        # The age sweep covers only other conversations.
+        kept = tuple(sorted(set(scope.kept_conversation_ids) | {cut.conversation_id for cut in scope.conversations}))
+        keep = (
+            f" AND (conversation_id IS NULL OR conversation_id NOT IN ({', '.join(bind for _ in kept)}))" if kept else ""
+        )
+        return f"{{time}} < {bind} AND {{time}} < {bind}{keep}", (scope.older_than, scope.selected_at, *kept)
+
+    def _delete_history_rows(
+        self,
+        conn: Any,
+        scope: GatewayHistoryScope,
+        where: str,
+        params: tuple[Any, ...],
+        deleted: GatewayHistoryDeleted,
+        paths: list[str],
+    ) -> set[str]:
+        """Delete the person's rows of each chat table matching ``where``; the deleted requests' ids."""
+
+        person = self._history_person_clause()
+        owner = (scope.person_id, scope.person_id)
+        transcript = f"owner_canonical_user_id = {self._dialect.bind} AND " + where.format(time="created_at_utc")
+        chars = conn.execute(
+            f"SELECT COALESCE(SUM(LENGTH(content)), 0) FROM gateway_transcript_messages WHERE {transcript}",
+            (scope.person_id, *params),
+        ).fetchone()
+        deleted.transcript_chars += int(chars[0] or 0)
+        deleted.transcript_messages += max(
+            conn.execute(
+                f"DELETE FROM gateway_transcript_messages WHERE {transcript}", (scope.person_id, *params)
+            ).rowcount,
+            0,
+        )
+        requests = f"{person} AND COALESCE(run_state, '') <> '{RUN_STATE_RUNNING}' AND " + where.format(time="created_at")
+        request_ids = {
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT correlation_id FROM gateway_requests WHERE {requests}", (*owner, *params)
+            ).fetchall()
+        }
+        for batch in _history_batches(sorted(request_ids)):
+            marks = ", ".join(self._dialect.bind for _ in batch)
+            deleted.requests += max(
+                conn.execute(f"DELETE FROM gateway_requests WHERE correlation_id IN ({marks})", tuple(batch)).rowcount,
+                0,
+            )
+            conn.execute(f"DELETE FROM gateway_held_guidance WHERE target_correlation_id IN ({marks})", tuple(batch))
+        questions = f"{person} AND status <> {self._dialect.bind} AND " + where.format(time="created_at")
+        deleted.questions += max(
+            conn.execute(
+                f"DELETE FROM gateway_questions WHERE {questions}", (*owner, PendingQueryStatus.OPEN.value, *params)
+            ).rowcount,
+            0,
+        )
+        attachments = f"{person} AND " + where.format(time="created_at")
+        paths += [
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT local_path FROM gateway_attachments WHERE {attachments}", (*owner, *params)
+            ).fetchall()
+        ]
+        deleted.attachments += max(
+            conn.execute(f"DELETE FROM gateway_attachments WHERE {attachments}", (*owner, *params)).rowcount, 0
+        )
+        return request_ids
+
+    def _delete_history_deliveries(
+        self, conn: Any, scope: GatewayHistoryScope, request_ids: set[str], deleted: GatewayHistoryDeleted
+    ) -> None:
+        """Delivered messages of the deleted requests, and with an age, the person's other delivered ones."""
+
+        bind = self._dialect.bind
+        for batch in _history_batches(sorted(request_ids)):
+            marks = ", ".join(bind for _ in batch)
+            deleted.deliveries += max(
+                conn.execute(
+                    f"DELETE FROM gateway_deliveries WHERE status <> 'pending' AND correlation_id IN ({marks})",
+                    tuple(batch),
+                ).rowcount,
+                0,
+            )
+        if not scope.older_than:
+            return
+        kept = tuple(sorted(set(scope.kept_conversation_ids) | {cut.conversation_id for cut in scope.conversations}))
+        keep = (
+            " AND (correlation_id IS NULL OR correlation_id NOT IN (SELECT correlation_id FROM gateway_requests "
+            f"WHERE conversation_id IN ({', '.join(bind for _ in kept)})))"
+            if kept
+            else ""
+        )
+        deleted.deliveries += max(
+            conn.execute(
+                f"DELETE FROM gateway_deliveries WHERE {self._history_person_clause()} AND status <> 'pending' "
+                f"AND created_at < {bind} AND created_at < {bind}{keep}",
+                (scope.person_id, scope.person_id, scope.older_than, scope.selected_at, *kept),
+            ).rowcount,
+            0,
+        )
+
+    def _restart_history_sessions(self, conn: Any, scope: GatewayHistoryScope, deleted: GatewayHistoryDeleted) -> None:
+        """Sessions stop following up the last task of a deleted conversation; their next message starts afresh."""
+
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        for cut in scope.conversations:
+            if not cut.whole or not cut.latest_task_id:
+                continue
+            deleted.sessions_restarted += max(
+                conn.execute(
+                    f"UPDATE gateway_sessions SET last_task_id = NULL, updated_at = {bind} "
+                    f"WHERE owner_canonical_user_id = {bind} AND conversation_id = {bind} AND last_task_id = {bind}",
+                    (now, scope.person_id, cut.conversation_id, cut.latest_task_id),
+                ).rowcount,
+                0,
+            )
+            conn.execute(
+                f"UPDATE gateway_session_conversations SET last_task_id = NULL, updated_at = {bind} "
+                f"WHERE conversation_id = {bind} AND last_task_id = {bind}",
+                (now, cut.conversation_id, cut.latest_task_id),
+            )
+
+    def _rebuild_agent_trails(self, conn: Any, scope: GatewayHistoryScope) -> None:
+        """Rebuild the agent trail of each of the person's threads that has one, so deleted requests leave no
+        triangles (storage.gateway_agent_trails)."""
+
+        bind = self._dialect.bind
+        rows = conn.execute(
+            f"SELECT session_key FROM gateway_sessions WHERE owner_canonical_user_id = {bind} "
+            "AND agent_trail_json IS NOT NULL ORDER BY session_key",
+            (scope.person_id,),
+        ).fetchall()
+        for row in rows:
+            rebuild_thread_trail(conn, self._dialect, str(row["session_key"]), logger=self._logger)
+
+    def _remove_emptied_threads(
+        self,
+        conn: Any,
+        scope: GatewayHistoryScope,
+        removable_thread: Callable[[SessionRecord], bool],
+        deleted: GatewayHistoryDeleted,
+        paths: list[str],
+    ) -> None:
+        """Remove the person's threads a whole deleted conversation left empty, when the caller allows it.
+
+        Kept: a thread with any message left, a request still running, or a
+        schedule that delivers into it.
+        """
+
+        bind = self._dialect.bind
+        whole = [cut.conversation_id for cut in scope.conversations if cut.whole]
+        for batch in _history_batches(whole):
+            marks = ", ".join(bind for _ in batch)
+            rows = conn.execute(
+                f"SELECT {_SESSION_COLUMNS} FROM gateway_sessions "
+                f"WHERE owner_canonical_user_id = {bind} AND conversation_id IN ({marks})",
+                (scope.person_id, *batch),
+            ).fetchall()
+            for row in rows:
+                session = SessionRecord(**dict(row))
+                if removable_thread(session) and not self._thread_in_use(conn, session.session_key):
+                    paths += self._remove_thread(conn, session.session_key)
+                    deleted.sessions_removed += 1
+
+    def _remove_thread(self, conn: Any, session_key: str) -> list[str]:
+        """Delete one emptied thread's session rows (as ``forget_person_records`` does); its upload paths."""
+
+        bind = self._dialect.bind
+        key = (session_key,)
+        paths = [
+            str(item[0])
+            for item in conn.execute(f"SELECT local_path FROM gateway_attachments WHERE session_key = {bind}", key).fetchall()
+        ]
+        for table in self._PERSON_SESSION_TABLES:
+            conn.execute(f"DELETE FROM {table} WHERE session_key = {bind}", key)
+        conn.execute(f"DELETE FROM gateway_sessions WHERE session_key = {bind}", key)
+        return paths
+
+    def _thread_in_use(self, conn: Any, session_key: str) -> bool:
+        bind = self._dialect.bind
+        checks = (
+            f"SELECT 1 FROM gateway_transcript_messages WHERE session_key = {bind} LIMIT 1",
+            f"SELECT 1 FROM gateway_requests WHERE session_key = {bind} AND run_state = '{RUN_STATE_RUNNING}' LIMIT 1",
+            f"SELECT 1 FROM gateway_scheduled_targets WHERE session_key = {bind} LIMIT 1",
+            f"SELECT 1 FROM gateway_deliveries WHERE session_key = {bind} AND status = 'pending' LIMIT 1",
+        )
+        return any(conn.execute(sql, (session_key,)).fetchone() is not None for sql in checks)
 
     def list_team_members(
         self,
@@ -4731,7 +6165,8 @@ class _RelationalGatewayStateRepository:
                 f"""
                 SELECT membership.canonical_user_id, membership.team_id, membership.role,
                        membership.status AS membership_status,
-                       gateway_user.status AS person_status
+                       gateway_user.status AS person_status,
+                       gateway_user.display_name AS display_name
                 FROM gateway_user_team_memberships AS membership
                 INNER JOIN gateway_users AS gateway_user
                     ON gateway_user.canonical_user_id = membership.canonical_user_id
@@ -4886,9 +6321,6 @@ class SqliteGatewayStateRepository(_RelationalGatewayStateRepository):
         )
 
 
-    def _ensure_column(self, conn: Any, table_name: str, column_name: str, column_type: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, column_type, logger=self._logger)
-
     @staticmethod
     def _is_integrity_error(exc: Exception) -> bool:
         return isinstance(exc, sqlite3.IntegrityError)
@@ -4915,10 +6347,6 @@ class PostgresGatewayStateRepository(_RelationalGatewayStateRepository):
     def _open_connection(self) -> PostgresConnection:
         return connect_postgres(self._dsn)
 
-
-    def _ensure_column(self, conn: Any, table_name: str, column_name: str, column_type: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_type}')
-        return
 
     @staticmethod
     def _is_integrity_error(exc: Exception) -> bool:

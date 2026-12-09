@@ -5,9 +5,11 @@ What travels (owner's decision 2026-10-05: credentials move with the team):
 - every secret variable in ``docker/secret_env_vars.yaml`` the operator
   supplied, from ``team.env`` or the environment (chat channel tokens, model
   key overrides, password-manager and cloud settings). Internally generated
-  values (``internal_credentials.INTERNAL_ENV_KEYS``: signing keys, the broker
-  token, NATS and database credentials, collector tokens) are not carried: the
-  new instance generates its own, and its database is a new one;
+  values (``internal_credentials.INTERNAL_ENV_KEYS``: the broker token,
+  database credentials, collector tokens) and removed shared NATS logins
+  (``NATS_USER``, ``NATS_PASSWORD``) are never carried: every 0.10 instance runs
+  NATS in operator mode with per-process user JWTs, and external servers are
+  configured via ``assistant_cli nats external-account-setup``.
 - the model-provider sign-in files ``auth/openai_codex_auth.json`` and
   ``auth/xai_oauth_auth.json``. Their refresh tokens rotate, so the old
   instance must stop right after the export (the export says so).
@@ -34,8 +36,10 @@ from typing import Any, ClassVar, Mapping
 
 from pydantic import BaseModel, Field
 
-from transfer_codec.format import TransferModel
+from team_transfer.errors import TransferError
+from team_transfer.format import TransferModel
 from team_transfer.sections import (
+    TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
     PlannedRecord,
@@ -43,11 +47,18 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
+    holds_no_team_id,
 )
 
 logger = logging.getLogger(__name__)
 
 _FILE_SUFFIX = "_FILE"
+# The guide section every NATS line of the export and the import ends with; it
+# holds the details the lines leave out (user_docs_source/team-transfer.md).
+EXTERNAL_NATS_DOCS = "/docs/team-transfer/#an-external-nats-server"
+_SEE_THE_GUIDE = f'See "An external NATS server" in the team transfer guide ({EXTERNAL_NATS_DOCS}).'
+# Where the import reads the new instance's NATS decision when it takes secrets from the environment.
+IMPORT_ENVIRONMENT = "the environment this import runs in"
 
 
 class SecretKind(StrEnum):
@@ -66,16 +77,25 @@ def _generated_names(
     config: Any = None, environment: Mapping[str, str] | None = None
 ) -> frozenset[str]:
     from internal_credentials import INTERNAL_ENV_KEYS
-    from assistant_gateway.instance_secrets import (
-        should_generate_internal_nats_credentials,
-    )
+    from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 
-    names = set(INTERNAL_ENV_KEYS)
-    if config is not None and not should_generate_internal_nats_credentials(
-        config, environment or {}
-    ):
-        names.difference_update({"NATS_USER", "NATS_PASSWORD"})
-    return frozenset(names)
+    del config, environment
+    return frozenset(set(INTERNAL_ENV_KEYS) | set(REMOVED_SIGNING_KEY_ENV_VARS) | set(REMOVED_NATS_AUTH_ENV_VARS))
+
+
+def _process_environment() -> dict[str, str]:
+    """This command's process environment, without empty values.
+
+    The export reads it as the old instance's environment, and the import's
+    plan as the new instance's, only when that instance takes its secrets
+    from the environment: the command then runs where the instance runs (for
+    example inside its container, or onboarding's Import inside the new one).
+    Otherwise it may hold the operator's own variables, which the instance
+    never used.
+    """
+
+    return {key: value for key, value in os.environ.items() if value}
 
 
 def _environment(source: ExportSource) -> dict[str, str]:
@@ -90,9 +110,82 @@ def _environment(source: ExportSource) -> dict[str, str]:
     from internal_credentials import parse_env_file
 
     if source.config.launch.secrets_from_environment:
-        return {key: value for key, value in os.environ.items() if value}
+        return _process_environment()
     env_path = Path(source.config.launch.env_file_path or source.layout.team_env_path)
     return parse_env_file(env_path) if env_path.is_file() else {}
+
+
+def _saved_config(source: ExportSource) -> Any:
+    """The instance's saved settings (``instance_config.yaml``), with no environment applied.
+
+    Whether the instance targets a local or external NATS server is decided from
+    these settings plus the instance's environment (``_environment``):
+    ``uses_local_nats_endpoint`` reads ``NATS_SERVERS`` and ``NATS_URL`` ahead of
+    the saved addresses.
+    """
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    return GatewayInstanceConfig.load_saved(source.layout.instance_config_path)
+
+
+def _nats_notices(
+    source: ExportSource,
+    config: Any,
+    environment: Mapping[str, str],
+    values: Mapping[str, str],
+) -> list[str]:
+    """At most two fixed lines about NATS, each pointing to the guide; names only, as an address may hold a login."""
+
+    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+    from docker.nats_service import LOCAL_NATS_ENABLED_ENV
+
+    del values
+    instance_local = uses_local_nats_endpoint(config, environment)
+    side = "local" if instance_local else "external"
+    lines = []
+    if unused := _unused_command_nats(source, config, environment, instance_local):
+        lines.append(
+            f"NATS: with the environment this export ran in (the instance's own, under /upgrade) laid over team.env, "
+            f"the instance would use {', '.join(unused)}, which this export did not use. The export decided from "
+            f"instance_config.yaml and team.env that the NATS server is {side}. {_SEE_THE_GUIDE}"
+        )
+    if not instance_local:
+        needed = [f"{LOCAL_NATS_ENABLED_ENV}=false", *(name for name in NATS_DECISION_ENV_NAMES if environment.get(name))]
+        lines.append(
+            f"NATS: the server is external (operator mode). Configure the new instance's external NATS account signing key "
+            f"with `assistant_cli nats external-account-setup` and set these before starting; they do not travel: "
+            f"{', '.join(needed)}. {_SEE_THE_GUIDE}"
+        )
+    return lines
+
+
+def _unused_command_nats(
+    source: ExportSource,
+    config: Any,
+    environment: Mapping[str, str],
+    instance_local: bool,
+) -> list[str]:
+    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+
+    if source.config.launch.secrets_from_environment:
+        return []
+    overlay = {**environment, **{name: os.environ[name] for name in NATS_DECISION_ENV_NAMES if name in os.environ}}
+    names = [name for name in NATS_DECISION_ENV_NAMES if overlay.get(name, "") != environment.get(name, "")]
+    event = "team_transfer_nats_environment_differs"
+    try:
+        decides_otherwise = uses_local_nats_endpoint(config, overlay) != instance_local
+    except ValueError:
+        decides_otherwise, event = True, "team_transfer_nats_environment_unreadable"
+    if not decides_otherwise and (instance_local or not names):
+        return []
+    logger.warning(
+        "The export did not use NATS variables the instance would use with this command's environment; the "
+        "instance's own settings decided. event=%s team_id=%s instance_name=%s decided_by=instance_settings "
+        "command_names=%s instance_nats=%s",
+        event, source.team_id, source.instance_name, ",".join(names), "local" if instance_local else "external",
+    )
+    return names
 
 
 def _operator_values(
@@ -146,6 +239,9 @@ class OperatorSecretsSection:
         from team_transfer.sections import encrypt_section
         from team_transfer.settings import _relative_to_root
 
+        environment = _environment(source)
+        config = _saved_config(source)
+        values = _operator_values(environment, config)
         secrets = [
             OperatorSecretV1(
                 kind=SecretKind.ENVIRONMENT,
@@ -156,9 +252,7 @@ class OperatorSecretsSection:
                     else value
                 ),
             )
-            for name, value in sorted(
-                _operator_values(_environment(source), source.config).items()
-            )
+            for name, value in sorted(values.items())
         ]
         for path in _auth_files(source.layout):
             if path.is_file() and not path.is_symlink():
@@ -175,6 +269,7 @@ class OperatorSecretsSection:
             ciphertext=encrypt_section(
                 self.name, self.schema_version, records, files.keys
             ),
+            notices=_nats_notices(source, config, environment, values),
         )
 
     def plan(
@@ -189,6 +284,9 @@ class OperatorSecretsSection:
             environment_mode = bool(config.launch.secrets_from_environment)
         auth_names = {path.name for path in _auth_files(context.layout)}
         existing = _target_env(context)
+        # Where the new instance's NATS decision is read; the refusal and the error name it.
+        where = IMPORT_ENVIRONMENT if environment_mode else str(_target_env_path(context))
+        generated = _new_instance_generated(config, environment_mode, existing, where)
         planned = []
         for secret in secrets:
             key = f"{secret.kind.value}/{secret.name}"
@@ -213,16 +311,13 @@ class OperatorSecretsSection:
                         "a sign-in already exists in the new instance; it is kept",
                     )
                 )
-            elif (
-                secret.kind is SecretKind.ENVIRONMENT
-                and secret.name in _generated_names(config, existing)
-            ):
+            elif secret.kind is SecretKind.ENVIRONMENT and secret.name in generated:
                 planned.append(
                     PlannedRecord(
                         self.name,
                         key,
                         RecordOutcome.REFUSED,
-                        "the new instance generates its own",
+                        _generated_reason(secret.name, where),
                     )
                 )
             elif secret.kind is SecretKind.ENVIRONMENT and existing.get(secret.name):
@@ -289,17 +384,83 @@ class OperatorSecretsSection:
         )
 
 
+def _target_env_path(context: ImportContext) -> Path:
+    """The new instance's env file: ``launch.env_file_path`` as planned, or its ``team.env``."""
+
+    config = context.scratch.get("settings.config")
+    return Path(
+        getattr(getattr(config, "launch", None), "env_file_path", None)
+        or context.layout.team_env_path
+    )
+
+
 def _target_env(context: ImportContext) -> dict[str, str]:
     """Values the operator already put in the new instance's team.env (they win over imported ones)."""
 
     from internal_credentials import parse_env_file
 
-    config = context.scratch.get("settings.config")
-    path = Path(
-        getattr(getattr(config, "launch", None), "env_file_path", None)
-        or context.layout.team_env_path
-    )
+    path = _target_env_path(context)
     return parse_env_file(path) if path.is_file() else {}
+
+
+def _new_instance_generated(
+    config: Any, environment_mode: bool, env_file_values: Mapping[str, str], where: str
+) -> frozenset[str]:
+    """The values the new instance generates or refuses, while validating its NATS address."""
+
+    from assistant_gateway.instance_secrets import uses_local_nats_endpoint
+
+    if config is not None:
+        environment = _process_environment() if environment_mode else env_file_values
+        unreadable: list[str] = []
+        try:
+            uses_local_nats_endpoint(config, environment)
+        except ValueError:
+            unreadable = _unreadable_nats_names(config, environment)
+            if not unreadable:
+                raise
+        if unreadable:
+            logger.warning(
+                "The new instance's NATS address could not be read; the import stops. "
+                "event=team_transfer_import_nats_address_unreadable team_id=%s names=%s secrets_source=%s",
+                config.gateway.team_id,
+                ",".join(unreadable),
+                "environment" if environment_mode else "env_file",
+            )
+            raise TransferError(
+                f"The import cannot tell whether the new instance's NATS server is external, because it could not read these "
+                f"variables in {where}: {', '.join(unreadable)}. Correct or unset them, then validate again. {_SEE_THE_GUIDE}"
+            )
+    return _generated_names(config)
+
+
+def _unreadable_nats_names(config: Any, environment: Mapping[str, str]) -> list[str]:
+    """The NATS variables set in ``environment`` that the decision cannot read, each tried alone through it."""
+
+    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+
+    unreadable = []
+    for name in NATS_DECISION_ENV_NAMES:
+        try:
+            if environment.get(name):
+                uses_local_nats_endpoint(config, {name: environment[name]})
+        except ValueError:
+            unreadable.append(name)
+    return unreadable
+
+
+def _generated_reason(name: str, where: str) -> str:
+    """Why the import refuses a carried value the new instance generates or removed."""
+
+    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+
+    del where
+    if name not in REMOVED_NATS_AUTH_ENV_VARS:
+        return "the new instance generates its own"
+    return (
+        "shared NATS_USER/NATS_PASSWORD login was removed in 0.10 (replaced by NATS operator mode). "
+        f"Unselect this record; for an external NATS server, run `assistant_cli nats external-account-setup`. {_SEE_THE_GUIDE}"
+    )
 
 
 def _is_path_variable(name: str) -> bool:
@@ -315,5 +476,8 @@ def _write_private(path: Path, text: str) -> None:
         handle.write(text)
     os.chmod(path, 0o600)
 
+
+# Operator secrets are names and values that name no team.
+TEAM_ID_RENAMES[OperatorSecretsSection.name] = holds_no_team_id
 
 __all__ = ["OperatorSecretV1", "OperatorSecretsSection", "SecretKind"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,9 @@ from assistant_gateway.application.delivery_presentation import (
     GatewayDeliveryPresentation,
 )
 from assistant_gateway.application.interactive_commands import GatewayCommandRequest
+from assistant_gateway.application.operational_control import (
+    GatewayContextDebugControlRequest,
+)
 from assistant_gateway.bootstrap import bootstrap_instance
 from assistant_gateway.config import (
     DeliverySettings,
@@ -27,22 +31,18 @@ from assistant_gateway.delivery import (
     summarize_delivery_batch,
 )
 from assistant_gateway.gateway import UserGateway
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from assistant_gateway.store import GatewayStateStore
-from custom_agents.conversation_store import ConversationStore
-from custom_agents.manager_control_runtime import (
-    handle_manager_memory_command,
-    handle_manager_topic_command,
-)
-from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.control_v1 import (
     AgentStatus,
-    ManagerMemoryCommand,
+    NoOpMessage,
     PinnedMemoryCommandPayload,
     SystemStatusMessage,
 )
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
+)
+from custom_messages.contracts.delivery_v1 import (
+    UserNotification,
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -60,9 +60,9 @@ from custom_messages.enums import (
     RequesterType,
 )
 from runtime_settings.transport import TransportSettings
-from storage.pinned_memory_repository import create_pinned_memory_repository
-from storage.knowledge_repository import create_knowledge_repository
-from custom_agents.knowledge_command_runtime import handle_manager_knowledge_command
+from custom_messages.contracts.access_v2 import PERSON_REF_PATTERN
+from custom_transport.protocol1.ids import new_message_id
+from tests.team_services_support import InProcessTeamServices
 
 
 async def handle_interactive_session_command(*, gateway, **request):
@@ -78,20 +78,10 @@ class _AsyncNullContext:
         return False
 
 
-class _CaptureManagerComms:
-    def __init__(self) -> None:
-        self.messages: list[MessageEnvelope] = []
-
-    async def send_message(self, *, message: MessageEnvelope, routing_key: str) -> None:
-        self.messages.append(message)
-
-
 class _CaptureGatewayManagerTransport:
-    def __init__(self, on_durable=None, on_operational=None) -> None:
+    def __init__(self, on_durable=None) -> None:
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
         self._on_durable = on_durable
-        self._on_operational = on_operational
 
     async def publish_durable(
         self,
@@ -102,16 +92,6 @@ class _CaptureGatewayManagerTransport:
         self.durable.append((envelope, routing_key))
         if self._on_durable is not None:
             await self._on_durable(envelope, routing_key)
-
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-        if self._on_operational is not None:
-            await self._on_operational(envelope, routing_key)
 
 
 class _FixedGatewayIds:
@@ -143,108 +123,21 @@ class _FixedGatewayClock:
 
 
 @pytest.fixture
-def gateway_signed_commands(monkeypatch: pytest.MonkeyPatch):
-    """The manager reads a command's person only from its gateway-signed context."""
+def gateway_signed_commands():
+    """The manager reads a command's person only from its verified protocol 1 authority token."""
 
-    from tests.broker_access_support import context_verify_keys, forget_task_context_keys
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
 
-    monkeypatch.setenv("ACCESS_CONTEXT_VERIFY_KEYS", context_verify_keys())
     forget_task_context_keys()
+    use_broker_authority_verifier()
     yield
     forget_task_context_keys()
 
 
-def _gateway_signer():
-    from tests.broker_access_support import context_signer
-
-    return context_signer()
-
-
-def _attach_in_process_manager_control(
-    gateway: UserGateway,
-    config: GatewayInstanceConfig,
-) -> ConversationStore:
-    comms = _CaptureManagerComms()
-    conversation_store = ConversationStore(
-        db_path=config.manager_storage_settings.sqlite_path or "",
-        storage_settings=config.manager_storage_settings, artifacts_dir=Path(config.manager_storage_settings.sqlite_path or "").parent / "conversation_artifacts",
-    )
-    manager = SimpleNamespace(
-        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        id=config.manager.manager_agent_id or "manager_1234",
-        name="Manager",
-        is_team_lead=True,
-        team_id=config.manager.team_id,
-        memory_config=dict(config.agent.memory or {}),
-        _logger=logging.getLogger("test.in_process_manager"),
-        _pinned_memory_repository=create_pinned_memory_repository(
-            config.manager_storage_settings
-        ),
-        _conversation_store=conversation_store,
-        knowledge_config={},
-        _knowledge_repository=create_knowledge_repository(config.manager_storage_settings),
-        team_comms=comms,
-    )
-
-    async def request_manager(request):
-        command = request.command
-        session = request.session
-        comms.messages.clear()
-        # As the gateway sends it: the signed-in person, gateway-signed.
-        meta = MessageMeta(
-            msg_correlation_id="corr_manager_control",
-            conversation_id=session.conversation_id,
-            request_timezone=config.user.timezone,
-            gateway_context=GatewayContext(
-                canonical_user_id=request.person.canonical_user_id,
-                session_key=session.session_key,
-                task_context=_gateway_signer().issue(
-                    team_id=request.person.team_id,
-                    person_id=request.person.canonical_user_id,
-                    person_roles=request.person.roles,
-                ),
-            ),
-        )
-        header = MessageHeader(from_agent_id="gateway", response_routing_key="gateway")
-        if command.message_class == "ManagerMemoryCommand":
-            await handle_manager_memory_command(
-                manager,
-                command=command,
-                msg_header=header,
-                msg_meta=meta,
-            )
-        elif command.message_class == "ManagerKnowledgeCommand":
-            await handle_manager_knowledge_command(
-                manager,
-                command=command,
-                msg_header=header,
-                msg_meta=meta,
-            )
-        else:
-            await handle_manager_topic_command(
-                manager,
-                command=command,
-                msg_header=header,
-                msg_meta=meta,
-            )
-        return comms.messages[-1].msg_content
-
-    gateway._manager_commands.request = request_manager  # type: ignore[method-assign]
-    return conversation_store
-
-
 class _FakeGatewayManagerRuntime:
-    def __init__(
-        self,
-        *,
-        has_live_consumer: bool | None = True,
-    ) -> None:
+    def __init__(self) -> None:
         self.connected = True
-        self.has_live_consumer = has_live_consumer
-        self.probes: list[str] = []
-        self.put_calls: list[dict[str, object]] = []
         self.durable: list[tuple[MessageEnvelope, str]] = []
-        self.operational: list[tuple[MessageEnvelope, str]] = []
 
     async def connect(self, **_kwargs) -> None:
         self.connected = True
@@ -260,30 +153,39 @@ class _FakeGatewayManagerRuntime:
     ) -> None:
         self.durable.append((envelope, routing_key))
 
-    async def publish_operational(
-        self,
-        envelope: MessageEnvelope,
-        *,
-        routing_key: str,
-    ) -> None:
-        self.operational.append((envelope, routing_key))
-
     def stopped_receivers(self) -> tuple:
         return ()
 
     async def jetstream_usage(self) -> None:
         return None
 
-    async def manager_has_live_consumer(
-        self,
-        manager_id: str,
-    ) -> bool | None:
-        self.probes.append(manager_id)
-        return self.has_live_consumer
+    async def team_streams(self, team: str) -> None:
+        return None
 
-    async def put_object(self, **kwargs):
-        self.put_calls.append(dict(kwargs))
-        return SimpleNamespace(name=kwargs.get("object_name"))
+
+async def _lead_seen(gateway: UserGateway, agent_id: str) -> None:
+    """The lead appears in the team's records: the lead follower sets the route (assistant_gateway.team_view)."""
+
+    await gateway._manager_client.set_lead(agent_id, source="agent_records")
+
+
+async def _lead_left(gateway: UserGateway, agent_id: str) -> None:
+    """The lead leaves the team's records (it exited, or its host stopped reporting): the follower marks it
+    unavailable."""
+
+    await gateway._manager_client.mark_manager_unavailable(
+        expected_manager_id=agent_id, reason="the team lead is not live in the team's records", source="agent_records")
+
+
+async def _apply_lead_status(gateway: UserGateway, envelope: MessageEnvelope) -> None:
+    """These transition tests describe the lead's state as an AgentStatus: a leaving one is the follower marking
+    it unavailable, any other the follower setting the route to it."""
+
+    status = envelope.msg_content
+    if status.is_exiting:
+        await _lead_left(gateway, status.self_id)
+    else:
+        await _lead_seen(gateway, status.self_id)
 
 
 class _FakeIncomingMessage:
@@ -446,10 +348,11 @@ class _FakeLivenessChannel:
 def _fake_nats_adapter() -> SimpleNamespace:
     return SimpleNamespace(
         connect=AsyncMock(),
-        subscribe_route=AsyncMock(),
-        subscribe_subject=AsyncMock(),
-        publish=AsyncMock(),
         close=AsyncMock(),
+        is_closing=False,
+        record_stopped_receiver=lambda *_a, **_kw: None,
+        clear_stopped_receiver=lambda *_a, **_kw: None,
+        stopped_receivers=lambda: (),
     )
 
 
@@ -594,6 +497,7 @@ def _response_envelope(
             conversation_id=conversation_id,
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -630,6 +534,7 @@ def _timer_response_envelope(
             ),
         ),
         msg_header=MessageHeader(
+            message_id=new_message_id(),
             from_agent_id="manager_1234",
             to_routing_path="user_queue",
             agent_signature="",
@@ -669,15 +574,13 @@ def test_gateway_instance_config_save_strips_secret_like_env_owned_fields(
     )
     config.transport = TransportSettings(
         nats_servers=["nats://nats.example.com:4222"],
-        nats_user="team_user",
-        nats_password="super-secret",
     )
 
     config.save()
 
     saved_text = config.config_path.read_text(encoding="utf-8")
     assert "nats://nats.example.com:4222" in saved_text
-    assert "nats_user: team_user" in saved_text
+    assert "nats_user:" not in saved_text
     assert "nats_password:" not in saved_text
     assert "user_token:" not in saved_text
     assert "admin_token:" not in saved_text
@@ -686,8 +589,7 @@ def test_gateway_instance_config_save_strips_secret_like_env_owned_fields(
     assert "dsn:" not in saved_text
 
     loaded = GatewayInstanceConfig.load(config.config_path)
-    assert loaded.transport.nats_user == "team_user"
-    assert loaded.transport.nats_password is None
+    assert loaded.transport.nats_servers == ["nats://nats.example.com:4222"]
     assert loaded.gateway.storage.backend == "postgres"
     assert loaded.gateway.storage.postgres.dsn is None
     assert loaded.state.storage.backend == "postgres"
@@ -809,7 +711,9 @@ async def _watch_credential_form(
 
 
 def _credential_form_gateway(tmp_path: Path):
-    """An opened form's gateway with real SQLite state and captured chat events."""
+    """An opened form's gateway with real SQLite state, protocol 1 bridge, and captured chat events."""
+
+    from tests.protocol1_work_support import attach_gateway_protocol1_work
 
     config = _build_test_config(tmp_path)
     events: list = []
@@ -819,6 +723,7 @@ def _credential_form_gateway(tmp_path: Path):
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
     )
+    attach_gateway_protocol1_work(gateway)
     gateway.state_store.create_session(
         session_key="session_1",
         conversation_id="conv_1",
@@ -829,6 +734,25 @@ def _credential_form_gateway(tmp_path: Path):
         service_name="Bifrost", credential_key="bifrost_virtual_key", purpose="Store it.", parent_task_id="task_1"
     )
     return gateway, events, request
+
+
+@pytest.mark.asyncio
+async def test_a_declined_credential_form_closes_and_tells_the_task_declined(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The person chose Decline on the broker's form: the watch ends, the chat says so, the task hears declined."""
+
+    from tests.protocol1_work_support import decode_captured_credential_form_result, gateway_protocol1_harness
+
+    gateway, events, request = _credential_form_gateway(tmp_path)
+    p1 = gateway_protocol1_harness(gateway)
+    await _watch_credential_form(gateway, monkeypatch, request, "credential_declined")
+
+    [closing] = [event for event in events if event.message_type == "secure_credential_result"]
+    assert closing.correlation_id == request.credential_request_id
+    assert closing.text == "The secure form for `bifrost_virtual_key` was declined: nothing was stored or deleted."
+    sent = [decode_captured_credential_form_result(frame) for frame in p1.js.credential_form_results()]
+    assert [result.status for result in sent] == ["credential_declined"]
 
 
 def test_delivery_policy_quiet_hours_and_digest():
@@ -1173,13 +1097,12 @@ async def test_newuser_requires_replace_to_rebind_existing_channel_identity(
 
 
 @pytest.mark.asyncio
-async def test_settings_memory_operation_reaches_the_manager_as_the_signed_person(
+async def test_settings_memory_operation_reaches_the_team_services_as_the_signed_person(
     tmp_path: Path, gateway_signed_commands: None
 ):
-    """The Settings memory path runs end to end: the gateway checks its person,
-    signs it onto the command and computes the actions it may offer."""
+    """The Settings memory path runs end to end: the gateway names its person by reference,
+    the team services act for them, and the gateway computes the actions it may offer."""
 
-    from custom_messages.contracts.control_v1 import PinnedMemoryCommandPayload
 
     config = _build_test_config(tmp_path)
     bootstrap_instance(config)
@@ -1187,8 +1110,8 @@ async def test_settings_memory_operation_reaches_the_manager_as_the_signed_perso
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=InProcessTeamServices(config),
     )
-    _attach_in_process_manager_control(gateway, config)
     await _link_bootstrap_admin_channel(
         gateway,
         config,
@@ -1216,6 +1139,160 @@ async def test_settings_memory_operation_reaches_the_manager_as_the_signed_perso
     assert result.available_actions
 
 
+class _FailingTeamServices:
+    """A team services port that fails inside the gateway, as a defect there would."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+
+    async def command(self, kind: str, body: dict, *, person_ref: str, request_id: str) -> dict:
+        self.sent += 1
+        raise RuntimeError("socket state corrupted at 0x7f3a")
+
+
+@pytest.mark.asyncio
+async def test_a_memory_command_the_gateway_cannot_send_is_answered_in_a_plain_sentence(
+    tmp_path: Path, gateway_signed_commands: None, caplog
+):
+    config = _build_test_config(tmp_path)
+    bootstrap_instance(config)
+    failing = _FailingTeamServices()
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=failing,
+    )
+    await _link_bootstrap_admin_channel(
+        gateway, config, channel_name="telegram", user_id="tg_memory_admin", chat_id="chat_memory"
+    )
+
+    async def chat(text: str) -> str | None:
+        _, _, reply = await handle_interactive_session_command(
+            raw_text=text,
+            gateway=gateway,
+            current_session_key=None,
+            channel_name="telegram",
+            user_id="tg_memory_admin",
+            chat_id="chat_memory",
+        )
+        return reply
+
+    empty = await chat("/usermem add")
+    with caplog.at_level(logging.ERROR):
+        failed = await chat('/usermem add "Prefers short answers."')
+
+    assert empty == "The fact's text cannot be empty."
+    assert failing.sent == 1  # the empty fact never left the gateway
+    assert failed == (
+        "The memory command failed because of an error in the gateway. An administrator can find it in the "
+        "gateway log."
+    )
+    assert "0x7f3a" not in failed
+    assert "event=gateway_memory_command_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_times_a_person_writes_reach_the_team_services_in_utc_from_their_own_zone(
+    tmp_path: Path, gateway_signed_commands: None
+):
+    """The chat and the Settings page read a written time in the person's own zone, not the instance's."""
+
+    config = _build_test_config(tmp_path)
+    config.user.timezone = "UTC"  # the instance's default zone
+    config.save()
+    bootstrap_instance(config)
+    state_store = GatewayStateStore(str(tmp_path / "state.db"))
+    # The first administrator lives in Chicago; the gateway keeps a recorded person's own zone when it starts.
+    state_store.create_gateway_user(
+        canonical_user_id=config.user.canonical_user_id,
+        display_name=config.user.display_name,
+        timezone="America/Chicago",
+    )
+    team_services = InProcessTeamServices(config)
+    gateway = UserGateway(config, output_sink=None, state_store=state_store, team_services=team_services)
+    await _link_bootstrap_admin_channel(
+        gateway, config, channel_name="telegram", user_id="tg_zone_admin", chat_id="chat_zone"
+    )
+    person = gateway.state_store.get_gateway_user(config.user.canonical_user_id)
+    assert person is not None and person.timezone == "America/Chicago"
+
+    _, _, saved = await handle_interactive_session_command(
+        raw_text='/usermem add "Office closed" from=2026-11-05T09:00',
+        gateway=gateway,
+        current_session_key=None,
+        channel_name="telegram",
+        user_id="tg_zone_admin",
+        chat_id="chat_zone",
+    )
+    operations = gateway._command_operations
+    await operations.execute_pinned_memory_operation(
+        command=PinnedMemoryCommandPayload(
+            bank="usermem", action="create", fact_text="Dentist.", valid_from_utc="2026-11-05T09:00"
+        ),
+        session_key=operations._settings.default_session_key,
+        channel_name="telegram",
+        user_id="tg_zone_admin",
+        chat_id="chat_zone",
+        thread_id=None,
+        canonical_user_id=config.user.canonical_user_id,
+    )
+
+    assert saved is not None and "User memory saved" in saved
+    # 09:00 in Chicago on 5 November 2026 (standard time, UTC-6) is 15:00 UTC.
+    assert [body["valid_from"] for kind, body, _ in team_services.sent if kind == "memory.create"] == [
+        "2026-11-05T15:00:00.000Z",
+        "2026-11-05T15:00:00.000Z",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_knowledge_page_requests_reach_the_team_services_as_the_signed_person(
+    tmp_path: Path, gateway_signed_commands: None
+):
+    """The Knowledge page runs end to end through the real gateway: the route's
+    person is named by reference, the team services act for that person, and
+    the gateway names the editor before answering the browser."""
+
+    from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
+    from assistant_gateway.application.route_context import GatewayRouteContextV1
+    from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload
+
+    config = _build_test_config(tmp_path)
+    bootstrap_instance(config)
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=InProcessTeamServices(config),
+    )
+    person = config.user.canonical_user_id
+    context = GatewayRouteContextV1(
+        session_key="website:web-chat:knowledge", channel_name="website", user_id=person,
+        chat_id="web-chat", canonical_user_id=person,
+    )
+    knowledge = gateway.application.knowledge
+
+    created = await knowledge.run(
+        context,
+        KnowledgeCommandPayload(action=KnowledgeCommandAction.WRITE, space="personal", title="Travel", body="Window seats."),
+    )
+    listed = await knowledge.run(context, KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST, space="personal"))
+    with pytest.raises(GatewayKnowledgeRefused) as conflict:
+        await knowledge.run(
+            context,
+            KnowledgeCommandPayload(
+                action=KnowledgeCommandAction.WRITE, space="personal", page="travel", base_revision=5, body="Aisle."
+            ),
+        )
+
+    assert knowledge.enabled is True
+    assert created.page.body == "Window seats." and created.page.last_editor.label == "You"
+    assert person not in created.model_dump_json()
+    assert listed.total == 1
+    assert (conflict.value.code, conflict.value.current_revision) == ("conflict", 1)
+
+
 @pytest.mark.asyncio
 async def test_usermem_command_requires_registration_and_isolates_by_canonical_user(
     tmp_path: Path, gateway_signed_commands: None,
@@ -1226,8 +1303,8 @@ async def test_usermem_command_requires_registration_and_isolates_by_canonical_u
         config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=InProcessTeamServices(config),
     )
-    _attach_in_process_manager_control(gateway, config)
     await _link_bootstrap_admin_channel(
         gateway,
         config,
@@ -1303,26 +1380,72 @@ async def test_usermem_command_requires_registration_and_isolates_by_canonical_u
     assert "I prefer short answers" not in listed_b
 
 
+@pytest.mark.asyncio
+async def test_gateway_context_debug_dump_control_goes_to_the_team_services(tmp_path: Path):
+    """``/debug context_dump`` sends ``debug.dump`` for the signed-in person; the team services relay it to the lead."""
+
+    class _TeamServices:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, dict, str]] = []
+
+        async def command(self, kind, body, *, person_ref, request_id):
+            self.sent.append((kind, body, person_ref))
+            return {"outcome": "ok", "enabled": body["enabled"], "mode": body["mode"]}
+
+    config = _build_test_config(tmp_path)
+    bootstrap_instance(config)
+    team = _TeamServices()
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=GatewayStateStore(str(tmp_path / "state.db")),
+        team_services=team,
+    )
+    session = gateway.application.start_new_session()
+
+    response = await gateway._operational_controls.set_context_debug_dump(
+        GatewayContextDebugControlRequest(enabled=True, mode="always", session_key=session.session_key)
+    )
+
+    assert response.message_type == "system_status"
+    assert response.text == "Context debug dump is on (mode always)."
+    assert response.live_applied is True
+    [(kind, body, person_ref)] = team.sent
+    assert (kind, body["enabled"], body["mode"]) == ("debug.dump", True, "always")
+    # The person is named by their reference from the gateway's copy of the people, never by id.
+    assert re.fullmatch(PERSON_REF_PATTERN, person_ref) and config.user.canonical_user_id not in person_ref
+
+
 def test_delivery_presentation_rejects_manager_control_envelopes() -> None:
     envelope = MessageEnvelope(
-        msg_content=ManagerMemoryCommand(
-            command_type=MessageMetaType.RESPONSE,
-            command=PinnedMemoryCommandPayload(
-                bank="usermem",
-                action="list",
-            ),
-            success=True,
-        ),
+        msg_content=NoOpMessage(info_message="noop"),
         msg_header=MessageHeader(from_agent_id="manager_1234"),
-        msg_meta=MessageMeta(msg_correlation_id="corr_memory_response"),
+        msg_meta=MessageMeta(msg_correlation_id="corr_control_response"),
     )
 
     assert not GatewayDeliveryPresentation.supports_user_delivery(envelope.msg_content)
     with pytest.raises(
         ValueError,
-        match="Unsupported gateway delivery content type: ManagerMemoryCommand",
+        match="Unsupported gateway delivery content type: NoOpMessage",
     ):
         GatewayDeliveryPresentation.render_envelope(envelope)
+
+
+def test_conversation_summary_trimmed_notification_is_presented_as_system_notification() -> None:
+    notification = UserNotification(
+        text="This conversation's rolling summary has grown past 40 entries, so older summary items are now being trimmed.",
+        reason="conversation_summary_trimmed",
+    )
+    envelope = MessageEnvelope(
+        msg_content=notification,
+        msg_meta=MessageMeta(),
+        msg_header=MessageHeader(from_agent_id="manager", agent_signature=""),
+    )
+
+    assert (
+        GatewayDeliveryPresentation.message_type(notification) == "system_notification"
+    )
+    assert GatewayDeliveryPresentation.render_envelope(envelope) == notification.text
 
 
 @pytest.mark.asyncio
@@ -1337,7 +1460,6 @@ async def test_gateway_fails_unmatched_credential_request_closed_after_restart(
         output_sink=None,
         event_sink=lambda event: delivered_events.append(event),
         state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_transport=_CaptureGatewayManagerTransport(),
     )
     session = gateway.application.start_new_session()
     correlation_id = "correlation_unmatched_credential"
@@ -1399,44 +1521,6 @@ def _manager_status(config, manager_id: str = "manager_live_123") -> AgentStatus
 
 
 @pytest.mark.asyncio
-async def test_gateway_connect_refreshes_stale_manager_id_before_accepting_requests(
-    tmp_path: Path, monkeypatch
-):
-    config = _build_test_config(tmp_path)
-    config.manager.manager_agent_id = "agent_id_stale1234"
-    save_mock = Mock()
-
-    def fake_save(self):
-        save_mock()
-
-    monkeypatch.setattr(type(config), "save", fake_save)
-
-    fake_adapter = _fake_nats_adapter()
-    manager_runtime = NatsGatewayManagerRuntime.from_gateway_config(
-        config,
-        adapter=fake_adapter,
-    )
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_runtime=manager_runtime,
-    )
-    gateway._manager_client.discover_manager_id = AsyncMock(
-        return_value="agent_id_live5678"
-    )
-
-    await gateway.connect(start_services=False)
-
-    assert gateway.config.manager.manager_agent_id == "agent_id_live5678"
-    gateway._manager_client.discover_manager_id.assert_awaited_once()
-    save_mock.assert_called_once()
-    fake_adapter.connect.assert_awaited_once()
-    fake_adapter.subscribe_route.assert_awaited_once()
-    assert fake_adapter.subscribe_subject.await_count == 2
-
-
-@pytest.mark.asyncio
 async def test_gateway_broadcast_shutdown_nulls_manager_route_and_notifies_pending_waiters(
     tmp_path: Path, monkeypatch
 ):
@@ -1484,7 +1568,7 @@ async def test_gateway_broadcast_shutdown_nulls_manager_route_and_notifies_pendi
         ),
     )
 
-    await gateway._manager_client.handle_presence(envelope)
+    await _apply_lead_status(gateway, envelope)
 
     assert gateway.config.manager.manager_agent_id is None
     save_mock.assert_called_once()
@@ -1497,7 +1581,61 @@ async def test_gateway_broadcast_shutdown_nulls_manager_route_and_notifies_pendi
 
 
 @pytest.mark.asyncio
-async def test_gateway_liveness_probe_rediscovers_manager_and_sends_recovery_notice(
+async def test_gateway_marks_the_lead_unavailable_when_it_leaves_the_records(
+    tmp_path: Path, monkeypatch
+):
+    config = _build_test_config(tmp_path)
+    config.manager.manager_agent_id = "manager_live_4321"
+    config.delivery.default_target.channel_name = "telegram"
+    config.delivery.default_target.chat_id = "-100123"
+    config.delivery.default_target.thread_id = "42"
+    save_mock = Mock()
+    monkeypatch.setattr(type(config), "save", lambda self: save_mock())
+
+    state_store = GatewayStateStore(str(tmp_path / "state.db"))
+    delivered_events: list[gateway_module.GatewayDeliveryEvent] = []
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        event_sink=lambda event: delivered_events.append(event),
+        state_store=state_store,
+    )
+    gateway.manager_transitions.enable_notices()
+    manager_runtime = _FakeGatewayManagerRuntime()
+    gateway._manager_client.set_runtime(manager_runtime)
+    pending_queue: asyncio.Queue[MessageEnvelope] = asyncio.Queue()
+    gateway._manager_client.register_response_channel(
+        "corr_id_waiting",
+        queue=pending_queue,
+    )
+    state_store.record_request(
+        correlation_id="corr_id_waiting",
+        session_key="session_1",
+        request_kind="interactive",
+        request_text="Hello?",
+        conversation_id="conv_1",
+        followup_to_task_id=None,
+    )
+
+    await _lead_left(gateway, "manager_live_4321")
+
+    assert gateway.config.manager.manager_agent_id is None
+    save_mock.assert_called_once()
+    queued = await pending_queue.get()
+    assert isinstance(queued.msg_content, SystemStatusMessage)
+    assert queued.msg_content.system_status == _unavailable_notice(config)
+    assert len(delivered_events) == 1
+    assert delivered_events[0].text == _telegram_transition_unavailable_notice(config)
+    assert delivered_events[0].channel_name == "telegram"
+    assert delivered_events[0].chat_id == "-100123"
+    assert delivered_events[0].thread_id == "42"
+    request = state_store.get_request("corr_id_waiting")
+    assert request is not None
+    assert request.status == "manager_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_gateway_lead_returning_in_the_records_sends_the_recovery_notice(
     tmp_path: Path, monkeypatch
 ):
     config = _build_test_config(tmp_path)
@@ -1518,14 +1656,8 @@ async def test_gateway_liveness_probe_rediscovers_manager_and_sends_recovery_not
     gateway._started = True
     gateway.manager_transitions.start()
     gateway.manager_transitions.enable_notices()
-    gateway._manager_client.set_runtime(
-        _FakeGatewayManagerRuntime(has_live_consumer=None),
-        use_for_outbound=False,
-    )
+    gateway._manager_client.set_runtime(_FakeGatewayManagerRuntime())
     gateway._maintenance_schedules.ensure_all = AsyncMock()  # type: ignore[method-assign]
-    gateway._manager_client.discover_manager_id = AsyncMock(
-        return_value="manager_live_4321"
-    )
     gateway.manager_transitions.set_hooks(
         on_manager_available=lambda: events.append("hook:resume"),
     )
@@ -1536,12 +1668,9 @@ async def test_gateway_liveness_probe_rediscovers_manager_and_sends_recovery_not
         thread_id="42",
     )
 
-    await gateway._manager_client.check_manager_liveness_once()
+    await _lead_seen(gateway, "manager_live_4321")
 
     assert gateway.config.manager.manager_agent_id == "manager_live_4321"
-    gateway._manager_client.discover_manager_id.assert_awaited_once_with(
-        timeout_seconds=gateway_module.MANAGER_RECOVERY_DISCOVERY_TIMEOUT_SECONDS
-    )
     gateway._maintenance_schedules.ensure_all.assert_awaited_once()
     save_mock.assert_called_once()
     assert len(delivered_events) == 1

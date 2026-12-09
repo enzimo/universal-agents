@@ -15,7 +15,7 @@ websockets>=15.0.1
 nats-py>=2.16.0
 
 # Models and configuration
-pydantic>=2.12.5
+pydantic>=2.14.1
 typing-extensions>=4.15.0
 PyYAML>=6.0.2
 python-dotenv>=1.2.2
@@ -57,10 +57,13 @@ requests>=2.34.2
 sympy>=1.14.0
 
 # Channel integrations
-discord.py>=2.3.2
+discord.py>=2.4
 audioop-lts>=0.2.2; python_version >= "3.13"
 python-telegram-bot>=21.11
 twilio>=9.5.2
 
 # Schema validation
 jsonschema>=4.26.0
+
+# Canonical JSON (RFC 8785) for signed messages
+rfc8785>=0.1.4

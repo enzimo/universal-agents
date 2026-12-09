@@ -26,8 +26,18 @@ from assistant_gateway.application.website_application import (
     WebMCPLifecycleRequestV1,
     WebMCPLifecycleResultV1,
 )
+from mcp_control.hosting import start_failure_sentence
 
 LOGGER = logging.getLogger(__name__)
+# One reply for both refusals that raise PermissionError in the schedule branch: the
+# route names no active person (manager_principal), or the chat's conversation belongs
+# to another person (the session service's owner check). The warning log keeps which.
+SCHEDULE_CONTROL_UNVERIFIED_TEXT = (
+    "Schedules cannot be listed or changed here. Either this chat is not linked to an "
+    "active person on this team (ask an administrator to link this chat account to your "
+    "person), or this conversation belongs to another person (use your own chat). You can "
+    "also manage your schedules in Web Chat. Nothing was changed."
+)
 STOP_USAGE = (
     "Usage: /stop, /stop task <task_id>, /stop conversation, "
     "/stop session, /stop all, or /stop objective <objective_id>"
@@ -106,6 +116,9 @@ def _render_mcp_inventory(connections: Any, hosted: Any) -> str:
             f"- hosted {server.hosted_server_id}: "
             f"{server.server_name} ({server.lifecycle}; {actions})"
         )
+        failure = server.start_failure
+        if failure is not None:
+            lines.append(f"  {start_failure_sentence(failure.reason, failure.failed_at)}")
     if len(lines) == 1:
         lines.append("No MCP resources are registered.")
     return "\n".join(lines)
@@ -339,10 +352,29 @@ class GatewayManagerControlCommandService:
             return await self._execute_mcp_control(request)
         schedule_selection = _parse_schedule_control(command)
         if schedule_selection is not None:
-            return await self._execute_schedule_control(
-                request,
-                schedule_selection,
-            )
+            from assistant_gateway.application.schedule_management import ScheduleControlRefused
+            from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+
+            try:
+                return await self._execute_schedule_control(request, schedule_selection)
+            except (ScheduleControlRefused, TeamCommandRefused, TeamServicesUnavailable) as error:
+                return ManagerControlCommandResult(session_key=request.current_session_key, text=str(error))
+            except PermissionError as error:
+                # The route names no active person for this team, or the chat's session
+                # belongs to another person: nothing was sent to the manager. The reply
+                # names both causes; the log line carries the actual reason.
+                LOGGER.warning(
+                    "Schedule control refused for an unverified chat. event=schedule_control_refused_unverified "
+                    "channel_name=%s user_id=%s chat_id=%s reason=%s",
+                    request.actor.channel_name,
+                    request.actor.user_id,
+                    request.actor.chat_id,
+                    error,
+                )
+                return ManagerControlCommandResult(
+                    session_key=request.current_session_key,
+                    text=SCHEDULE_CONTROL_UNVERIFIED_TEXT,
+                )
         selection = _parse_runtime_control(command)
         if isinstance(selection, str):
             return ManagerControlCommandResult(
@@ -362,25 +394,19 @@ class GatewayManagerControlCommandService:
         )
         expected_objective_digest = None
         if selection.target_objective_id:
-            inventory = await self._controls.stop(
-                GatewayStopControlRequest(
-                    session_key=request.current_session_key,
-                    action="list_objectives",
-                    scope="objective",
-                    command_text="/objectives",
-                    route=GatewayRequestRoute(
-                        channel_name=actor.channel_name,
-                        user_id=actor.user_id,
-                        chat_id=actor.chat_id,
-                        thread_id=actor.thread_id,
-                        canonical_user_id=actor.canonical_user_id,
-                    ),
-                    reason="Resolve exact Objective state for an interactive control.",
-                )
+            route = GatewayRequestRoute(
+                channel_name=actor.channel_name,
+                user_id=actor.user_id,
+                chat_id=actor.chat_id,
+                thread_id=actor.thread_id,
+                canonical_user_id=actor.canonical_user_id,
             )
-            inventory_content = getattr(inventory.raw_envelope, "msg_content", None)
-            objectives = getattr(inventory_content, "objectives", None)
-            if not isinstance(objectives, (list, tuple)):
+            try:
+                objectives = await self._controls.list_objectives(
+                    session_key=request.current_session_key,
+                    route=route,
+                )
+            except Exception:  # noqa: BLE001 - report unavailable cleanly; apply nothing
                 return ManagerControlCommandResult(
                     session_key=request.current_session_key,
                     text="Objective inventory was unavailable; no action was applied.",
@@ -477,16 +503,23 @@ class GatewayManagerControlCommandService:
                 session_key=request.current_session_key,
                 text=target,
             )
-        result = await self._mcp_controls.control_web_chat_mcp_lifecycle(
-            WebMCPLifecycleRequestV1(
-                context=context,
-                resource_kind=target.resource_kind,
-                resource_id=target.resource_id,
-                action=target.action,
-                expected_digest=target.digest,
-                expected_lifecycle=target.lifecycle,
+        try:
+            result = await self._mcp_controls.control_web_chat_mcp_lifecycle(
+                WebMCPLifecycleRequestV1(
+                    context=context,
+                    resource_kind=target.resource_kind,
+                    resource_id=target.resource_id,
+                    action=target.action,
+                    expected_digest=target.digest,
+                    expected_lifecycle=target.lifecycle,
+                )
             )
-        )
+        except RuntimeError as exc:
+            # For example a hosted server whose sidecar could not start; Web Chat shows the same reason.
+            return ManagerControlCommandResult(
+                session_key=request.current_session_key,
+                text=f"MCP {target.resource_kind} {target.resource_id} was not changed: {exc}",
+            )
         return ManagerControlCommandResult(
             session_key=request.current_session_key,
             text=(
@@ -553,6 +586,7 @@ class GatewayManagerControlCommandService:
         method: Any = getattr(self._schedules, selection.action)
         kwargs: dict[str, Any] = {
             "session_key": request.current_session_key,
+            "route": route,
             # The digest the manager's store checks (one shared function).
             "expected_record_digest": self._schedules.listing_digest(schedule),
         }

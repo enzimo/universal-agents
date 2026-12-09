@@ -46,8 +46,8 @@ Design notes, so a later reader can map the structure to its reasons:
   read-only transaction. A SQLite database in a folder nobody can write, with no
   ``-wal`` file beside it (the instance is stopped), cannot be opened with
   ``mode=ro`` alone in WAL mode, so it is opened ``immutable``; that choice is
-  logged. The pinned memory table is unchanged since 0.1.0, so the same columns
-  are read from every version.
+  logged. Only the 23 base columns present since 0.1.0 are read; derived summary
+  columns added later are omitted so older databases without them export cleanly.
 - **Removed people.** The current version records each person's standing
   (``access_control.people_directory``) and the export leaves out people removed
   from the team. Earlier versions had no removed standing and no such records,
@@ -61,7 +61,7 @@ import logging
 import os
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
@@ -92,7 +92,34 @@ DEFAULT_DATABASE_PATH = STORAGE_DEFAULTS.task_history_db_path.value
 # The lead agent type whose per-type overrides a config.yaml applied to the
 # manager store in earlier versions.
 OLD_LEAD_AGENT_TYPE = TEAM_ARCHITECT_AGENT_TYPE
-_FACT_COLUMNS = tuple(item.name for item in fields(PinnedMemoryFactRow))
+# The 23 base columns present in pinned_memory_facts_active since 0.1.0.
+# Derived summary columns added later are omitted so read-only exports
+# against earlier databases without those columns keep working.
+_FACT_COLUMNS = (
+    "bank",
+    "team_id",
+    "canonical_user_id",
+    "memory_id",
+    "fact_uuid",
+    "fact_text",
+    "valid_from_utc",
+    "invalid_after_utc",
+    "tags_json",
+    "metadata_json",
+    "source_conversation_id",
+    "source_task_id",
+    "source_turn_index",
+    "source_gateway_session_key",
+    "source_channel_name",
+    "source_chat_id",
+    "source_thread_id",
+    "created_by_kind",
+    "created_by_id",
+    "created_by_display_name",
+    "created_at_utc",
+    "updated_at_utc",
+    "source_key",
+)
 _SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
 _SQLITE_BIND = "?"
 _POSTGRES_BIND = "%s"
@@ -446,18 +473,21 @@ class _ConnectionPeopleStore:
     conn: Any
     bind: str
 
+    # The old instance may predate people's references (0.9), so records are read as an earlier
+    # version wrote them (TeamPersonV1.from_earlier_record); the export reads only standing.
+
     def team_person(self, team_id: str, person_id: str) -> TeamPersonV1 | None:
         row = self.conn.execute(
             f"SELECT payload_json FROM {PEOPLE_TABLE} WHERE team_id={self.bind} AND person_id={self.bind}",
             (team_id, person_id),
         ).fetchone()
-        return TeamPersonV1.model_validate_json(row[0]) if row else None
+        return TeamPersonV1.from_earlier_record(row[0]) if row else None
 
     def team_people(self, team_id: str) -> list[TeamPersonV1]:
         rows = self.conn.execute(
             f"SELECT payload_json FROM {PEOPLE_TABLE} WHERE team_id={self.bind} ORDER BY person_id", (team_id,)
         ).fetchall()
-        return [TeamPersonV1.model_validate_json(row[0]) for row in rows]
+        return [TeamPersonV1.from_earlier_record(row[0]) for row in rows]
 
     def people_synced_at(self, team_id: str) -> datetime | None:
         row = self.conn.execute(

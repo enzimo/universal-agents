@@ -9,6 +9,7 @@ from access_control.ownership import (
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 
+from custom_agents.change_writers import agent_change_writer
 from custom_agents.pinned_memory_runtime import (
     AGENT_TOOL_COMMAND_ORIGIN,
     PinnedMemoryActor,
@@ -45,12 +46,10 @@ def _pinned_memory_context_for_agent(
     canonical_user_id: str = "",
 ) -> PinnedMemoryRequestContext:
     current_task_id, task_meta = _active_task_context(agent)
-    gateway_context = (
-        getattr(task_meta, "gateway_context", None) if task_meta is not None else None
-    )
     resolved_user_id = str(canonical_user_id or "").strip() or _verified_owner(agent)
     return PinnedMemoryRequestContext(
         team_id=getattr(agent, "team_id", None),
+        writer=agent_change_writer(agent),
         canonical_user_id=resolved_user_id,
         request_timezone=getattr(task_meta, "request_timezone", None)
         if task_meta is not None
@@ -60,10 +59,6 @@ def _pinned_memory_context_for_agent(
             if task_meta is not None
             else None,
             task_id=current_task_id,
-            gateway_session_key=getattr(gateway_context, "session_key", None),
-            channel_name=getattr(gateway_context, "channel_name", None),
-            chat_id=getattr(gateway_context, "chat_id", None),
-            thread_id=getattr(gateway_context, "thread_id", None),
         ),
         actor=PinnedMemoryActor(
             kind="agent",

@@ -9,8 +9,8 @@ from typing import Any
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
-from transfer_codec.container import TransferReader
-from transfer_codec.crypto import new_key_derivation
+from team_transfer.container import TransferReader
+from team_transfer.crypto import new_key_derivation
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
@@ -160,3 +160,51 @@ def test_a_redirect_is_imported_only_with_both_of_its_pages() -> None:
     problem = _import_problem(KnowledgeTable.REDIRECT, redirect, set(), set(), set(), {"p1"})
     assert problem == "its page p2 is not imported"
     assert _import_problem(KnowledgeTable.REDIRECT, redirect, set(), set(), set(), {"p1", "p2"}) == ""
+
+
+def test_knowledge_longer_than_inline_limit_travels_whole(tmp_path: Path) -> None:
+    """A team transfer carries every long page, revision, note and proposal row (> INLINE_TEXT_MAX_CHARS) exactly."""
+
+    import json
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
+    from runtime_settings.knowledge import KnowledgeWriteLimits
+    from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES
+
+    def repository(config: Path):
+        return create_knowledge_repository(GatewayInstanceConfig.load(config).manager_storage_settings)
+
+    config_path = _old_instance(tmp_path)
+    source_store = repository(config_path)
+    source = KnowledgeService(
+        source_store, settings=KnowledgeSettings(limits=KnowledgeWriteLimits(max_body_chars=500_000, max_note_chars=50_000))
+    )
+
+    def long(name: str, length: int = 100_000) -> str:
+        return (f"{name}: Ünïcode — ✓ 🚀 line\n" * length)[: length - 1] + "."
+
+    system, ana = _actor("sys_long"), _actor("w_long", "usr_ana")
+    page = source.write(system, "team/handbook", DraftInput(title="Handbook", body=long("first"))).page
+    source.write(system, "team/handbook", DraftInput(body=long("second")), base_revision=page.revision)
+    source.add_note(system, "team/handbook", long("note", 40_000))
+    source.write(ana, "personal/journal", DraftInput(title="Journal", body=long("journal")))
+    source.write(ana, "team/handbook", DraftInput(body=long("proposal")), base_revision=page.revision + 1)
+
+    def long_rows(store) -> dict[str, list[str]]:
+        """Every stored row with longer text, as exact text."""
+
+        return {
+            table: sorted(json.dumps(row, sort_keys=True, default=str) for row in store.export_rows(table)
+                          if len(str(row.get("body") or "")) > INLINE_TEXT_MAX_CHARS)
+            for table in KNOWLEDGE_TRANSFER_TABLES
+        }
+
+    exported = long_rows(source_store)
+    _plan, target = _transfer(tmp_path, config_path)
+    imported = long_rows(repository(target / "instance_config.yaml"))
+
+    assert {table: len(rows) for table, rows in exported.items() if rows} == {
+        "knowledge_pages": 2, "knowledge_revisions": 3, "knowledge_notes": 1, "knowledge_contributions": 1,
+    }
+    assert imported == exported

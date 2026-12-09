@@ -1,0 +1,1989 @@
+"""Protocol 1 codecs and validators for agent-to-agent and pool delegation, custody, reports, and questions.
+
+Covers the Step 7a wire surface between hosts and ``team_services``:
+- Delegated ``task.request`` to named agents (``work.agent.<agent>``) and worker pools
+  (``work.pool.<type>`` with ``body.target`` and Decision 43 token withholding on primaries),
+  including Step 7b ``body.reassignment`` round-tripping.
+- ``task.claimed``, ``custody.confirmed`` (with ``connection_class`` window validation),
+  ``custody.moved``, and ``task.handback`` (including unconfirmed ``not_started`` timeout
+  handbacks with omitted ``custody_token``).
+- Delegated ``task.result`` decoding back to internal ``Task(RESPONSE)``.
+- ``task.report`` (``lessons`` from ``AfterActionReport`` and ``worker_result`` escalations).
+- Agent-to-agent ``task.question`` (``TaskQuery(REQUEST)``, blocking ``ManagerEscalationContext``
+  escalations, and worker credential/signup setup requests) and ``task.answer`` builders.
+- Active ``task.progress`` and ``task.account`` codecs.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Literal, Mapping, Optional, Sequence, cast
+
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SignupAutomationRequest,
+)
+from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+from custom_messages.contracts.redispatch_v1 import (
+    DispatchedActionNoteV1,
+    TaskRedispatchNoticeV1,
+)
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    encode_replied_message,
+)
+from custom_messages.contracts.routing_v1 import (
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+    normalize_intent_text,
+)
+from custom_messages.contracts.task_v1 import (
+    AfterActionReport,
+    Task,
+    TaskAnswer,
+    TaskHistoryEntry,
+    TaskQuery,
+    TaskQueryChoiceOption,
+)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RecoverablePauseTrigger,
+    RequesterType,
+    TaskHistoryImportance,
+    TaskHistoryType,
+    TaskQueryDecision,
+    TaskQueryReason,
+)
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.models import WorkContextDeadline
+from custom_messages.wire.refusals import FrameRefused
+from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+from default_values import AGENT_DEFAULTS
+
+_LOGGER = logging.getLogger(__name__)
+
+# Contract bounds (contracts/messages/v1/schemas/common.schema.json).
+SHORT_TEXT_MAX = 500
+NOTE_TEXT_MAX = 2000
+LONG_TEXT_MAX = 32768
+EVIDENCE_ITEM_MAX = 500
+PROPOSED_CHANGE_NAME_MAX = 200
+PROPOSED_CHANGE_VALUE_MAX = 2000
+MAX_LIST_ITEMS = 20
+MAX_HELD_ACTIONS = 50
+MAX_SCHEDULER_ERRORS = 10
+MIN_CONNECTED_WINDOW_SECONDS = 60
+MAX_CONNECTED_WINDOW_SECONDS = 3600
+
+_ACTION_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,119}$")
+_CHOICE_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_TOOL_ID_RE = re.compile(r"^(fn|cli|http|mcp|procedure|code):[a-z0-9][a-z0-9_.-]{0,95}$")
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
+
+_VALID_ORIGINS = frozenset({"person_request", "delegation", "schedule_run", "system_work"})
+_VALID_TOPOLOGIES = frozenset({"hub_and_spoke", "same_type_peers", "all_peers", "nested"})
+_VALID_DELIVERY_MODES = frozenset(
+    {
+        "interactive",
+        "cron",
+        "deferred",
+        "heartbeat",
+        "memory_review",
+        "internal_improvement",
+        "knowledge_curation",
+    }
+)
+_VALID_IMPORTANCE = frozenset({"low", "normal", "high", "critical"})
+_VALID_PROGRESS_STATES = frozenset({"working", "waiting", "blocked", "holding"})
+_VALID_OUTCOME_TO_PROGRESS: dict[str, ProgressState] = {
+    "completed": ProgressState.COMPLETED,
+    "partial": ProgressState.PARTIAL,
+    "failed": ProgressState.FAILED,
+    "cancelled": ProgressState.CANCELLED,
+    "paused": ProgressState.PAUSED,
+    "yielded": ProgressState.PAUSED,
+    "rejected": ProgressState.FAILED,
+}
+_HELD_ACTION_STATE_MAP: dict[str, str] = {
+    "held": "held",
+    "held_back": "held",
+    "blocked": "held",
+    "dispatching": "outcome_unknown",
+    "dispatched": "sent",
+    "sent": "sent",
+    "completed": "completed",
+    "outcome_unknown": "outcome_unknown",
+}
+
+
+def _encode_held_action(
+    item: DispatchedActionNoteV1 | Mapping[str, Any],
+    *,
+    default_state: str = "outcome_unknown",
+) -> Optional[dict[str, Any]]:
+    """Encode one held/dispatched action into a schema-valid Protocol 1 ``held_action`` (C24).
+
+    Defaults unknown and ``dispatching`` statuses to ``outcome_unknown`` so an in-flight
+    outward action is never misreported as ``held`` (not sent). Drops items with invalid
+    ``action_id`` with a warning so one malformed entry never fails the whole frame.
+    """
+
+    if isinstance(item, DispatchedActionNoteV1):
+        action_id = str(item.action_id or "").strip()
+        raw_type = str(item.action_type or "action")
+        raw_status = str(item.status or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = (item.summary or "").strip() or f"{raw_type} ({raw_status or state})"
+    elif isinstance(item, Mapping):
+        action_id = str(item.get("action_id") or "").strip()
+        raw_type = str(item.get("action_type") or "action")
+        raw_status = str(item.get("state") or item.get("status") or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = str(item.get("summary") or "").strip() or f"{raw_type} ({raw_status or state})"
+    else:
+        return None
+    if not action_id or not _RECORD_ID_RE.fullmatch(action_id):
+        _LOGGER.warning(
+            "Dropped held_action entry with invalid Protocol 1 record_id action_id. "
+            "event=protocol1_held_action_invalid_id action_type=%s action_id_len=%d",
+            raw_type,
+            len(action_id),
+        )
+        return None
+    action_type = sanitize_action_type(raw_type)
+    return {
+        "action_id": action_id,
+        "action_type": action_type,
+        "summary": (summary or action_type)[:SHORT_TEXT_MAX],
+        "state": state,
+    }
+
+
+def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
+    raw = mapping.get(key)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def sanitize_action_type(raw: str) -> str:
+    """Normalize an action or tool name to a schema-valid Protocol 1 ``held_action.action_type``."""
+
+    cleaned = re.sub(r"[^a-z0-9_]", "_", str(raw or "").strip().lower())
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = f"action_{cleaned}" if cleaned else "action_unknown"
+    return cleaned[:120]
+
+
+def _sanitize_choice_id(raw: str, index: int) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]", "_", str(raw or "").strip().lower())
+    return cleaned[:64] if cleaned else f"choice_{index + 1}"
+
+
+def sanitize_wire_tool_id(raw: str) -> str:
+    """Normalize a tool name or catalog id into a schema-valid Protocol 1 ``tool_id``."""
+
+    candidate = str(raw or "").strip().lower()
+    if _TOOL_ID_RE.fullmatch(candidate):
+        return candidate
+    if ":" in candidate:
+        prefix, rest = candidate.split(":", 1)
+        if prefix not in {"fn", "cli", "http", "mcp", "procedure", "code"}:
+            prefix = "fn"
+            rest = candidate
+    else:
+        prefix = "fn"
+        rest = candidate
+    cleaned = re.sub(r"[^a-z0-9_.-]", "_", rest).lstrip("_.-")
+    if not cleaned:
+        cleaned = "tool"
+    return f"{prefix}:{cleaned[:96]}"
+
+
+def _require_team_services_sender(verified: VerifiedFrame, *, kind: str) -> None:
+    if verified.certificate is None or "team_services" not in verified.certificate.roles:
+        raise FrameRefused(
+            "wrong_sender",
+            f"{kind} requires a team_services host certificate",
+            at="/issuer",
+        )
+
+
+def validate_custody_window_for_connection_class(
+    custody_window: Any,
+    connection_class: str,
+) -> dict[str, Any]:
+    """Validate that ``custody_window`` matches this host certificate's ``connection_class``.
+
+    Connected hosts require ``{renewed_by: 'host_record', seconds: 60..3600}``.
+    Intermittent hosts require ``{renewed_by: 'reconnection', ends_at: <timestamp>}``.
+    """
+
+    if not isinstance(custody_window, Mapping):
+        raise FrameRefused(
+            "invalid_body",
+            "custody_window must be an object",
+            at="/body/custody_window",
+        )
+    renewed_by = custody_window.get("renewed_by")
+    if connection_class == "connected":
+        seconds = custody_window.get("seconds")
+        if (
+            renewed_by != "host_record"
+            or isinstance(seconds, bool)
+            or not isinstance(seconds, int)
+            or not (MIN_CONNECTED_WINDOW_SECONDS <= seconds <= MAX_CONNECTED_WINDOW_SECONDS)
+        ):
+            raise FrameRefused(
+                "invalid_body",
+                "connected host requires host_record custody_window with seconds in 60..3600",
+                at="/body/custody_window",
+            )
+        return {"renewed_by": "host_record", "seconds": seconds}
+    if connection_class == "intermittent":
+        ends_at = custody_window.get("ends_at")
+        if renewed_by != "reconnection" or not isinstance(ends_at, str) or not ends_at.strip():
+            raise FrameRefused(
+                "invalid_body",
+                "intermittent host requires reconnection custody_window with ends_at",
+                at="/body/custody_window",
+            )
+        try:
+            parse_timestamp(ends_at)
+        except ValueError as exc:
+            raise FrameRefused(
+                "invalid_body",
+                f"invalid custody_window ends_at timestamp: {exc}",
+                at="/body/custody_window/ends_at",
+            ) from exc
+        return {"renewed_by": "reconnection", "ends_at": ends_at}
+    raise FrameRefused(
+        "invalid_body",
+        f"unsupported host connection_class {connection_class!r}",
+        at="/body/custody_window",
+    )
+
+
+def verify_task_request_target(
+    verified: VerifiedFrame,
+    *,
+    expected_kind: str,
+    expected_id: str,
+) -> None:
+    """Verify ``body.target`` (when present) and ``frame.audience`` match the receiving agent or pool."""
+
+    audience = verified.frame.audience
+    if audience.target != expected_kind or audience.id != expected_id:
+        raise FrameRefused(
+            "wrong_audience",
+            f"task.request audience {audience.target}:{audience.id} does not match {expected_kind}:{expected_id}",
+            at="/audience",
+        )
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.request body must be an object", at="/body")
+    target = body.get("target")
+    if target is None:
+        return
+    if not isinstance(target, Mapping):
+        raise FrameRefused("invalid_body", "task.request body.target must be an object", at="/body/target")
+    if target.get("kind") != expected_kind or target.get("id") != expected_id:
+        raise FrameRefused(
+            "invalid_body",
+            f"task.request body.target {target.get('kind')}:{target.get('id')} "
+            f"does not match receiver {expected_kind}:{expected_id}",
+            at="/body/target",
+        )
+
+
+def build_reassignment_body(notice: TaskRedispatchNoticeV1) -> dict[str, Any]:
+    """Encode ``TaskRedispatchNoticeV1`` into the protocol 1 ``task.request`` ``body.reassignment`` object."""
+
+    actions: list[dict[str, Any]] = []
+    for note in notice.dispatched_actions[:MAX_HELD_ACTIONS]:
+        encoded = _encode_held_action(note)
+        if encoded is not None:
+            actions.append(encoded)
+    body: dict[str, Any] = {
+        "handback_id": notice.handback_id,
+        "prior_holder": notice.prior_worker_agent_id,
+        "prior_disposition": notice.prior_disposition,
+        "interruption_count": max(0, int(notice.interruption_count)),
+        "interrupted_at": format_timestamp(notice.interrupted_at_utc.astimezone(timezone.utc)),
+        "actions": actions,
+    }
+    if isinstance(notice.ledger_snapshot, Mapping) and notice.ledger_snapshot:
+        from custom_messages.wire.models import LedgerSnapshot
+
+        validated = LedgerSnapshot.model_validate(dict(notice.ledger_snapshot))
+        body["ledger"] = validated.model_dump(mode="json", exclude_none=True)
+    return body
+
+
+def decode_reassignment_notice(raw: Mapping[str, Any]) -> TaskRedispatchNoticeV1:
+    """Decode protocol 1 ``task.request`` ``body.reassignment`` back into ``TaskRedispatchNoticeV1``."""
+
+    prior_holder = str(raw.get("prior_holder") or "").strip()
+    prior_disposition = str(raw.get("prior_disposition") or "not_started")
+    if prior_disposition not in {"not_started", "interrupted"}:
+        raise ValueError(f"Unsupported reassignment prior_disposition: {prior_disposition!r}")
+    interrupted_raw = raw.get("interrupted_at")
+    interrupted_at = (
+        parse_timestamp(str(interrupted_raw))
+        if isinstance(interrupted_raw, str) and interrupted_raw.strip()
+        else datetime.now(timezone.utc)
+    )
+    handback_id = _optional_str(raw, "handback_id") or f"handback_{prior_holder}_{int(raw.get('interruption_count', 0))}"
+    raw_actions = raw.get("actions")
+    actions: list[DispatchedActionNoteV1] = []
+    if isinstance(raw_actions, list):
+        for item in raw_actions[:MAX_HELD_ACTIONS]:
+            if not isinstance(item, Mapping):
+                continue
+            action_id = _optional_str(item, "action_id")
+            action_type = _optional_str(item, "action_type")
+            state = _optional_str(item, "state") or "outcome_unknown"
+            summary = str(item.get("summary") or "").strip()[:SHORT_TEXT_MAX]
+            if not action_id or not action_type:
+                continue
+            actions.append(
+                DispatchedActionNoteV1(
+                    action_id=action_id,
+                    action_type=action_type,
+                    status=state,
+                    summary=summary,
+                )
+            )
+    prior_disposition_lit: Literal["not_started", "interrupted"] = (
+        "interrupted" if prior_disposition == "interrupted" else "not_started"
+    )
+    raw_ledger = raw.get("ledger")
+    ledger_snapshot: Optional[dict[str, Any]] = None
+    if isinstance(raw_ledger, Mapping):
+        from custom_messages.wire.models import LedgerSnapshot
+
+        ledger_snapshot = LedgerSnapshot.model_validate(dict(raw_ledger)).model_dump(
+            mode="json", exclude_none=True
+        )
+    return TaskRedispatchNoticeV1(
+        handback_id=handback_id,
+        prior_disposition=prior_disposition_lit,
+        prior_worker_agent_id=prior_holder,
+        interruption_count=max(0, int(raw.get("interruption_count", 0))),
+        interrupted_at_utc=interrupted_at,
+        dispatched_actions=tuple(actions),
+        ledger_snapshot=ledger_snapshot,
+    )
+
+
+def build_delegated_task_request_body(
+    *,
+    task_id: str,
+    target_kind: str,
+    target_id: str,
+    instructions: str,
+    root_task_id: str,
+    reply_target: str,
+    reply_id: str,
+    origin: str = "delegation",
+    parent_task_id: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    follows_task_id: Optional[str] = None,
+    objective_id: Optional[str] = None,
+    time_zone: Optional[str] = None,
+    delivery_ref: Optional[str] = None,
+    delivery_mode: Optional[str] = None,
+    topology: str = "hub_and_spoke",
+    root_request_blob_ref: Optional[Mapping[str, Any]] = None,
+    replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
+    reassignment: Optional[TaskRedispatchNoticeV1] = None,
+    decisions_ahead: Sequence[Mapping[str, Any]] = (),
+    intent_version: Optional[int] = None,
+    intent_text: Optional[str] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
+
+    if target_kind not in {"agent", "pool"}:
+        raise ValueError(f"Delegated task.request target_kind must be 'agent' or 'pool', got {target_kind!r}")
+    if not target_id or not target_id.strip():
+        raise ValueError("Delegated task.request requires non-empty target_id")
+    if origin not in _VALID_ORIGINS:
+        raise ValueError(f"Unsupported task.request origin {origin!r}")
+    if reply_target not in {"agent", "edge"}:
+        raise ValueError(f"Unsupported task.request reply_to target {reply_target!r}")
+    if topology not in _VALID_TOPOLOGIES:
+        raise ValueError(f"Unsupported task.request topology {topology!r}")
+
+    work: dict[str, Any] = {
+        "origin": origin,
+        "reply_to": {"target": reply_target, "id": reply_id.strip()},
+        "root_task_id": root_task_id.strip(),
+        "topology": topology,
+    }
+    if parent_task_id and parent_task_id.strip():
+        work["parent_task_id"] = parent_task_id.strip()
+    if conversation_id and conversation_id.strip():
+        work["conversation_id"] = conversation_id.strip()
+    if follows_task_id and follows_task_id.strip():
+        work["follows_task_id"] = follows_task_id.strip()
+    if objective_id and objective_id.strip():
+        work["objective_id"] = objective_id.strip()
+    if time_zone and time_zone.strip():
+        work["time_zone"] = time_zone.strip()
+    if delivery_ref and delivery_ref.strip():
+        work["delivery_ref"] = delivery_ref.strip()
+    if delivery_mode and delivery_mode in _VALID_DELIVERY_MODES:
+        work["delivery_mode"] = delivery_mode
+    if root_request_blob_ref is not None:
+        work["root_request"] = dict(root_request_blob_ref)
+    if intent_text is not None and str(intent_text).strip():
+        normalized_intent = normalize_intent_text(str(intent_text), max_chars=NOTE_TEXT_MAX)
+        if normalized_intent:
+            ver = max(0, int(intent_version)) if intent_version is not None and not isinstance(intent_version, bool) else 0
+            work["intent"] = {"version": ver, "text": normalized_intent}
+    if decisions_ahead:
+        from team_services.decisions_ahead import validate_decisions_ahead
+
+        validated_decisions = validate_decisions_ahead(
+            list(decisions_ahead),
+            sender_authorized=True,
+        )
+        if validated_decisions:
+            work["decisions_ahead"] = [entry.to_wire_dict() for entry in validated_decisions]
+    if deadline_at is not None:
+        deadline_dt = (
+            deadline_at.astimezone(timezone.utc)
+            if isinstance(deadline_at, datetime)
+            else parse_timestamp(str(deadline_at).strip())
+        )
+        resolved_rule = str(deadline_rule or AGENT_DEFAULTS.cutoff_deadline_action.value).strip()
+        validated_deadline = WorkContextDeadline.model_validate(
+            {"at": format_timestamp(deadline_dt), "rule": resolved_rule}
+        )
+        work["deadline"] = validated_deadline.model_dump(mode="json")
+    if expected_offline_until is not None:
+        offline_dt = (
+            expected_offline_until.astimezone(timezone.utc)
+            if isinstance(expected_offline_until, datetime)
+            else parse_timestamp(str(expected_offline_until).strip())
+        )
+        work["expected_offline_until"] = format_timestamp(offline_dt)
+
+    inline_instructions = str(instructions or "")
+    if len(inline_instructions) > LONG_TEXT_MAX:
+        # C05: Never silently truncate or upload oversized lead delegation instructions as
+        # work.root_request; refuse loudly so callers pass large content by reference.
+        if origin == "delegation" or root_request_blob_ref is None:
+            raise ValueError(
+                f"task.request instructions ({len(inline_instructions)} chars) exceed {LONG_TEXT_MAX}; "
+                "pass large content by reference via attachment_ids (A<n>) or blob refs instead of inline instructions."
+            )
+        inline_instructions = inline_instructions[: LONG_TEXT_MAX - 64] + "\n...[full instructions in work.root_request]"
+    if not inline_instructions.strip():
+        inline_instructions = "Execute delegated task."
+
+    body: dict[str, Any] = {
+        "task_id": task_id.strip(),
+        "target": {"kind": target_kind, "id": target_id.strip()},
+        "work": work,
+        "instructions": inline_instructions,
+    }
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        body["replied_message"] = encoded_replied
+    if attachments:
+        body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
+    if reassignment is not None:
+        body["reassignment"] = build_reassignment_body(reassignment)
+    return body
+
+
+def build_task_claimed_body(
+    *,
+    claim_id: str,
+    task_id: str,
+    parent_task_id: Optional[str] = None,
+    recovered: bool = False,
+) -> dict[str, Any]:
+    """Build a schema-valid ``task.claimed`` body."""
+
+    body: dict[str, Any] = {
+        "claim_id": claim_id.strip(),
+        "task_id": task_id.strip(),
+        "recovered": bool(recovered),
+    }
+    if parent_task_id and parent_task_id.strip():
+        body["parent_task_id"] = parent_task_id.strip()
+    return body
+
+
+@dataclass(frozen=True)
+class DecodedTaskClaimed:
+    claim_id: str
+    task_id: str
+    parent_task_id: Optional[str]
+    recovered: bool
+    claimant_agent_id: str
+    claimant_runtime_id: str
+    claimant_agent_type: Optional[str]
+
+
+def decode_task_claimed(verified: VerifiedFrame) -> DecodedTaskClaimed:
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.claimed body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    if not isinstance(issuer_agent, str) or not issuer_agent.strip():
+        raise FrameRefused("wrong_sender", "task.claimed requires an agent issuer", at="/issuer/agent")
+    claimant_agent_type = verified.session.agent_type if verified.session is not None else None
+    return DecodedTaskClaimed(
+        claim_id=str(body["claim_id"]),
+        task_id=str(body["task_id"]),
+        parent_task_id=_optional_str(body, "parent_task_id"),
+        recovered=bool(body["recovered"]),
+        claimant_agent_id=issuer_agent.strip(),
+        claimant_runtime_id=verified.frame.issuer.runtime,
+        claimant_agent_type=claimant_agent_type,
+    )
+
+
+@dataclass(frozen=True)
+class DecodedCustodyConfirmed:
+    task_id: str
+    custody_token: int
+    sequence: int
+    reason: str
+    custody_window: dict[str, Any]
+    authority_token: Any  # Optional verified AuthorityToken (from verified.authority.token)
+    authority_token_record: Optional[AuthorityTokenRecord]
+    authority_person_ref: Optional[str]
+    authority_root_task_id: Optional[str]
+    access_list: Optional[dict[str, Any]]
+
+
+def decode_custody_confirmed(
+    verified: VerifiedFrame,
+    *,
+    connection_class: str,
+) -> DecodedCustodyConfirmed:
+    """Decode and validate a ``team_services`` ``custody.confirmed`` frame."""
+
+    _require_team_services_sender(verified, kind="custody.confirmed")
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "custody.confirmed body must be an object", at="/body")
+    window = validate_custody_window_for_connection_class(body.get("custody_window"), connection_class)
+    auth_token = verified.authority.token if verified.authority is not None else None
+    raw_authority = verified.raw.get("authority") if verified.authority is not None else None
+    authority_token_record = (
+        AuthorityTokenRecord.model_validate(raw_authority)
+        if isinstance(raw_authority, Mapping)
+        else None
+    )
+    person_ref: Optional[str] = None
+    root_task_id: Optional[str] = None
+    if auth_token is not None:
+        raw_person = getattr(auth_token, "person", None)
+        if isinstance(raw_person, str) and raw_person.strip():
+            person_ref = raw_person.strip()
+        bound_to = getattr(auth_token, "bound_to", None)
+        if getattr(bound_to, "type", None) == "root_task":
+            raw_root = getattr(bound_to, "id", None)
+            if isinstance(raw_root, str) and raw_root.strip():
+                root_task_id = raw_root.strip()
+    raw_access_list = body.get("access_list")
+    return DecodedCustodyConfirmed(
+        task_id=str(body["task_id"]),
+        custody_token=int(body["custody_token"]),
+        sequence=int(body["sequence"]),
+        reason=str(body["reason"]),
+        custody_window=window,
+        authority_token=auth_token,
+        authority_token_record=authority_token_record,
+        authority_person_ref=person_ref,
+        authority_root_task_id=root_task_id,
+        access_list=dict(raw_access_list) if isinstance(raw_access_list, Mapping) else None,
+    )
+
+
+@dataclass(frozen=True)
+class DecodedCustodyMoved:
+    task_id: str
+    custody_token: int
+    sequence: int
+    reason: str
+
+
+def decode_custody_moved(verified: VerifiedFrame) -> DecodedCustodyMoved:
+    """Decode and validate a ``team_services`` ``custody.moved`` frame."""
+
+    _require_team_services_sender(verified, kind="custody.moved")
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "custody.moved body must be an object", at="/body")
+    return DecodedCustodyMoved(
+        task_id=str(body["task_id"]),
+        custody_token=int(body["custody_token"]),
+        sequence=int(body["sequence"]),
+        reason=str(body["reason"]),
+    )
+
+
+def build_task_handback_body(
+    *,
+    handback_id: str,
+    task_id: str,
+    disposition: str,
+    launch_id: str,
+    reason: str,
+    custody_token: Optional[int] = None,
+    interrupted_at: Optional[datetime] = None,
+    scheduler_errors: Sequence[str] = (),
+    actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    ledger: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid ``task.handback`` body (omitting ``custody_token`` only for unconfirmed ``not_started``)."""
+
+    if disposition not in {"not_started", "interrupted"}:
+        raise ValueError(f"Unsupported task.handback disposition: {disposition!r}")
+    if disposition == "interrupted" and (custody_token is None or int(custody_token) < 1):
+        raise ValueError("interrupted task.handback requires custody_token >= 1")
+    encoded_actions: list[dict[str, Any]] = []
+    for item in actions[:MAX_HELD_ACTIONS]:
+        encoded = _encode_held_action(item)
+        if encoded is not None:
+            encoded_actions.append(encoded)
+    body: dict[str, Any] = {
+        "handback_id": handback_id.strip(),
+        "task_id": task_id.strip(),
+        "disposition": disposition,
+        "launch_id": launch_id.strip(),
+        "reason": (reason.strip() or "handback")[:SHORT_TEXT_MAX],
+        "actions": encoded_actions,
+    }
+    if custody_token is not None:
+        if int(custody_token) < 1:
+            raise ValueError("task.handback custody_token must be >= 1 when present")
+        body["custody_token"] = int(custody_token)
+    if interrupted_at is not None:
+        body["interrupted_at"] = format_timestamp(interrupted_at.astimezone(timezone.utc))
+    cleaned_errors = [str(err).strip()[:SHORT_TEXT_MAX] for err in scheduler_errors if str(err).strip()]
+    if cleaned_errors:
+        body["scheduler_errors"] = cleaned_errors[:MAX_SCHEDULER_ERRORS]
+    if isinstance(ledger, Mapping) and ledger:
+        from custom_messages.wire.models import LedgerSnapshot
+
+        validated_ledger = LedgerSnapshot.model_validate(dict(ledger))
+        body["ledger"] = validated_ledger.model_dump(mode="json", exclude_none=True)
+    return body
+
+
+@dataclass(frozen=True)
+class DecodedTaskHandback:
+    handback_id: str
+    task_id: str
+    disposition: str
+    custody_token: Optional[int]
+    launch_id: str
+    reason: str
+    interrupted_at: Optional[datetime]
+    scheduler_errors: tuple[str, ...]
+    actions: tuple[DispatchedActionNoteV1, ...]
+    sender_agent_id: str
+    sender_runtime_id: str
+    sender_agent_type: Optional[str] = None
+    ledger: Optional[dict[str, Any]] = None
+
+
+def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.handback body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    if not isinstance(issuer_agent, str) or not issuer_agent.strip():
+        raise FrameRefused("wrong_sender", "task.handback requires an agent issuer", at="/issuer/agent")
+    raw_token = body.get("custody_token")
+    token = int(raw_token) if isinstance(raw_token, int) and not isinstance(raw_token, bool) else None
+    raw_interrupted = body.get("interrupted_at")
+    interrupted_at = (
+        parse_timestamp(str(raw_interrupted))
+        if isinstance(raw_interrupted, str) and raw_interrupted.strip()
+        else None
+    )
+    raw_errors = body.get("scheduler_errors")
+    errors = (
+        tuple(str(item) for item in raw_errors if isinstance(item, str) and item.strip())
+        if isinstance(raw_errors, list)
+        else ()
+    )
+    actions: list[DispatchedActionNoteV1] = []
+    raw_actions = body.get("actions")
+    if isinstance(raw_actions, list):
+        for item in raw_actions[:MAX_HELD_ACTIONS]:
+            if not isinstance(item, Mapping):
+                continue
+            action_id = _optional_str(item, "action_id")
+            action_type = _optional_str(item, "action_type")
+            if not action_id or not action_type:
+                continue
+            actions.append(
+                DispatchedActionNoteV1(
+                    action_id=action_id,
+                    action_type=action_type,
+                    status=_optional_str(item, "state") or "outcome_unknown",
+                    summary=str(item.get("summary") or "").strip()[:SHORT_TEXT_MAX],
+                )
+            )
+    sender_agent_type = verified.session.agent_type if verified.session is not None else None
+    raw_ledger = body.get("ledger")
+    decoded_ledger: Optional[dict[str, Any]] = None
+    if isinstance(raw_ledger, Mapping):
+        from custom_messages.wire.models import LedgerSnapshot
+
+        decoded_ledger = LedgerSnapshot.model_validate(dict(raw_ledger)).model_dump(
+            mode="json", exclude_none=True
+        )
+    return DecodedTaskHandback(
+        handback_id=str(body["handback_id"]),
+        task_id=str(body["task_id"]),
+        disposition=str(body["disposition"]),
+        custody_token=token,
+        launch_id=str(body["launch_id"]),
+        reason=str(body["reason"]),
+        interrupted_at=interrupted_at,
+        scheduler_errors=errors,
+        actions=tuple(actions),
+        sender_agent_id=issuer_agent.strip(),
+        sender_runtime_id=verified.frame.issuer.runtime,
+        sender_agent_type=sender_agent_type,
+        ledger=decoded_ledger,
+    )
+
+
+@dataclass(frozen=True)
+class DecodedDelegatedTaskResult:
+    envelope: MessageEnvelope
+    task_id: str
+    outcome_state: str
+    progress_state: ProgressState
+    custody_token: Optional[int]
+    sender_agent_id: str
+    sender_runtime_id: str
+    answer_text_file: Optional[dict[str, Any]]
+    artifact_refs: tuple[dict[str, Any], ...]
+    intent_version: Optional[int] = None
+    steering_seen: Optional[str] = None
+    coordination: tuple[dict[str, Any], ...] = ()
+
+
+def decode_task_result_body_to_envelope(
+    body: Mapping[str, Any],
+    *,
+    message_id: str,
+    idempotency_key: str,
+    sender_agent_id: str,
+    sender_runtime_id: str,
+    receiver_agent_id: str,
+    issued_at: Any,
+    answer_text_override: Optional[str] = None,
+    attachments: Sequence[UserTaskAttachment] = (),
+) -> DecodedDelegatedTaskResult:
+    """Decode a validated ``task.result`` wire body into an internal ``Task(RESPONSE)`` envelope (shared with C34)."""
+
+    outcome = body.get("outcome")
+    if not isinstance(outcome, Mapping):
+        raise FrameRefused("invalid_body", "task.result requires outcome object", at="/body/outcome")
+    outcome_state = str(outcome.get("state") or "")
+    progress_state = _VALID_OUTCOME_TO_PROGRESS.get(outcome_state)
+    if progress_state is None:
+        raise FrameRefused("invalid_body", f"unsupported task.result state {outcome_state!r}", at="/body/outcome/state")
+
+    task_id = str(body["task_id"])
+    raw_token = outcome.get("custody_token")
+    custody_token = int(raw_token) if isinstance(raw_token, int) and not isinstance(raw_token, bool) else None
+    answer_text_file: Optional[dict[str, Any]] = None
+    answer_text = ""
+    errors: Optional[list[str]] = None
+    task_failure: Optional[TaskFailureV1] = None
+
+    if outcome_state in {"completed", "partial"}:
+        ans = outcome.get("answer")
+        if isinstance(ans, Mapping):
+            if ans.get("form") == "file" and isinstance(ans.get("text_file"), Mapping):
+                answer_text_file = dict(ans["text_file"])
+            if answer_text_override is not None:
+                answer_text = answer_text_override
+            elif ans.get("form") == "text":
+                answer_text = str(ans.get("text") or "")
+            elif answer_text_file is not None:
+                answer_text = _optional_str(body, "summary") or ""
+        elif answer_text_override is not None:
+            answer_text = answer_text_override
+        if outcome_state == "partial":
+            missing_text = _optional_str(outcome, "missing")
+            if missing_text:
+                errors = [missing_text]
+    elif outcome_state == "failed":
+        failure = outcome.get("failure")
+        if isinstance(failure, Mapping):
+            raw_cat = _optional_str(failure, "category")
+            if raw_cat in {cat.value for cat in TaskFailureCategory}:
+                raw_status = failure.get("status_code")
+                raw_attempts = failure.get("attempts")
+                task_failure = TaskFailureV1(
+                    category=TaskFailureCategory(raw_cat),
+                    provider=_optional_str(failure, "provider"),
+                    model_id=_optional_str(failure, "model_id"),
+                    status_code=(
+                        int(raw_status)
+                        if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                        else None
+                    ),
+                    attempts=(
+                        int(raw_attempts)
+                        if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool)
+                        else None
+                    ),
+                )
+        failure_text = (
+            (_optional_str(failure, "message") or _optional_str(failure, "category") or "Task failed.")
+            if isinstance(failure, Mapping)
+            else "Task failed."
+        )
+        answer_text = answer_text_override if answer_text_override is not None else failure_text
+        errors = [failure_text]
+    elif outcome_state == "cancelled":
+        cancel_text = _optional_str(outcome, "reason") or "Task cancelled."
+        answer_text = answer_text_override if answer_text_override is not None else cancel_text
+        errors = [cancel_text]
+    elif outcome_state == "paused":
+        paused_text = _optional_str(outcome, "detail") or _optional_str(outcome, "trigger") or "Task paused."
+        answer_text = answer_text_override if answer_text_override is not None else paused_text
+    elif outcome_state == "yielded":
+        yielded_text = _optional_str(outcome, "reason") or _optional_str(body, "summary") or "Task yielded."
+        answer_text = answer_text_override if answer_text_override is not None else yielded_text
+    elif outcome_state == "rejected":
+        rejected_text = _optional_str(outcome, "detail") or _optional_str(outcome, "reason") or "Task rejected."
+        answer_text = answer_text_override if answer_text_override is not None else rejected_text
+        errors = [rejected_text]
+
+    raw_artifacts = outcome.get("artifacts")
+    artifact_refs = (
+        tuple(dict(item) for item in raw_artifacts if isinstance(item, Mapping))
+        if isinstance(raw_artifacts, list)
+        else ()
+    )
+    decoded_attachments = list(attachments) if attachments else decode_protocol1_attachments(artifact_refs)
+
+    raw_coordination = body.get("coordination")
+    decoded_coordination = (
+        tuple(dict(item) for item in raw_coordination if isinstance(item, Mapping))
+        if isinstance(raw_coordination, list)
+        else ()
+    )
+    sender_id = sender_agent_id or sender_runtime_id
+    timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
+
+    decoded_history: list[TaskHistoryEntry] = []
+    if decoded_coordination:
+        from custom_agents.shared_work_context import (
+            SUBTASK_COORDINATION_SUMMARY_EVENT,
+            render_coordination_events_line,
+        )
+
+        coord_line = render_coordination_events_line(decoded_coordination)
+        if coord_line:
+            decoded_history.append(
+                TaskHistoryEntry(
+                    timestamp=timestamp,
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    summary=f"Coordination: {coord_line}",
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": list(decoded_coordination),
+                    },
+                )
+            )
+
+    task = Task(
+        task_id=task_id,
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        task_state=[(progress_state, timestamp)],
+        answer=TaskAnswer(answer=answer_text, summary=_optional_str(body, "summary") or ""),
+        errors=errors,
+        failure=task_failure,
+        attachments=decoded_attachments,
+        execution_history=decoded_history,
+    )
+    envelope = MessageEnvelope(
+        msg_content=task,
+        msg_header=MessageHeader(
+            message_id=message_id,
+            idempotency_key=idempotency_key,
+            from_agent_id=sender_id,
+            to_routing_path=receiver_agent_id,
+            agent_signature="",
+            verified_issuer_kind="agent",
+        ),
+        msg_meta=MessageMeta(
+            from_agent_name=sender_id,
+            conversation_id=_optional_str(body, "conversation_id"),
+            requester_type=RequesterType.AGENT_REQUESTER,
+            is_response_requested=False,
+        ),
+    )
+    raw_intent_ver = body.get("intent_version")
+    decoded_intent_version = (
+        int(raw_intent_ver)
+        if isinstance(raw_intent_ver, int) and not isinstance(raw_intent_ver, bool) and raw_intent_ver >= 0
+        else None
+    )
+    return DecodedDelegatedTaskResult(
+        envelope=envelope,
+        task_id=task_id,
+        outcome_state=outcome_state,
+        progress_state=progress_state,
+        custody_token=custody_token,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=sender_runtime_id,
+        answer_text_file=answer_text_file,
+        artifact_refs=artifact_refs,
+        intent_version=decoded_intent_version,
+        steering_seen=_optional_str(body, "steering_seen"),
+        coordination=decoded_coordination,
+    )
+
+
+def decode_delegated_task_result(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    answer_text_override: Optional[str] = None,
+    attachments: Sequence[UserTaskAttachment] = (),
+) -> DecodedDelegatedTaskResult:
+    """Decode a worker ``task.result`` frame into an internal ``Task(RESPONSE)`` envelope."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.result body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    return decode_task_result_body_to_envelope(
+        body,
+        message_id=verified.frame.message_id,
+        idempotency_key=verified.frame.idempotency_key,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        receiver_agent_id=receiver_agent_id,
+        issued_at=verified.frame.issued_at,
+        answer_text_override=answer_text_override,
+        attachments=attachments,
+    )
+
+
+def build_lessons_report_body(
+    report: AfterActionReport,
+    *,
+    task_id: Optional[str] = None,
+    sequence: int = 1,
+) -> dict[str, Any]:
+    """Encode an internal ``AfterActionReport`` into a protocol 1 ``task.report`` (``lessons``) body."""
+
+    resolved_task_id = (task_id or report.source_task_id or "").strip()
+    if not resolved_task_id:
+        raise ValueError("lessons task.report requires task_id or report.source_task_id")
+    raw_imp = (
+        report.recommended_importance.value
+        if isinstance(report.recommended_importance, TaskHistoryImportance)
+        else str(report.recommended_importance or "normal")
+    ).lower()
+    importance = raw_imp if raw_imp in _VALID_IMPORTANCE else "normal"
+    durable = [str(item).strip()[:NOTE_TEXT_MAX] for item in report.durable_context_candidates if str(item).strip()]
+    risks = [str(item).strip()[:NOTE_TEXT_MAX] for item in report.risks_or_followups if str(item).strip()]
+    evidence = [str(item).strip()[:EVIDENCE_ITEM_MAX] for item in report.evidence_refs if str(item).strip()]
+    summary = (report.summary or "").strip()[:LONG_TEXT_MAX] or "After-action report."
+    return {
+        "report_id": report.report_id.strip(),
+        "task_id": resolved_task_id,
+        "sequence": max(1, int(sequence)),
+        "for_person": False,
+        "summary": summary,
+        "kind": {
+            "type": "lessons",
+            "durable_context": durable[:MAX_LIST_ITEMS],
+            "risks_or_followups": risks[:MAX_LIST_ITEMS],
+            "evidence": evidence[:MAX_LIST_ITEMS],
+            "importance": importance,
+        },
+    }
+
+
+def build_worker_result_report_body(
+    *,
+    report_id: str,
+    task_id: str,
+    summary: str,
+    text: str,
+    sequence: int = 1,
+    attachments: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Encode a worker ``worker_result`` escalation into a protocol 1 ``task.report`` body."""
+
+    kind_obj: dict[str, Any] = {
+        "type": "worker_result",
+        "text": (text or summary or "Worker result report.").strip()[:LONG_TEXT_MAX],
+    }
+    if attachments:
+        kind_obj["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
+    return {
+        "report_id": report_id.strip(),
+        "task_id": task_id.strip(),
+        "sequence": max(1, int(sequence)),
+        "for_person": True,
+        "summary": (summary or text or "Worker result report.").strip()[:LONG_TEXT_MAX],
+        "kind": kind_obj,
+    }
+
+
+@dataclass(frozen=True)
+class DecodedTaskReport:
+    report_id: str
+    task_id: str
+    sequence: int
+    for_person: bool
+    summary: str
+    kind_type: str
+    sender_agent_id: str
+    sender_runtime_id: str
+    sender_agent_type: Optional[str]
+    lessons_envelope: Optional[MessageEnvelope] = None
+    worker_result_text: Optional[str] = None
+    attachment_refs: tuple[dict[str, Any], ...] = ()
+    decoded_attachments: tuple[UserTaskAttachment, ...] = ()
+    notice_urgency: Optional[str] = None
+
+
+def decode_task_report(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    attachments: Sequence[UserTaskAttachment] = (),
+) -> DecodedTaskReport:
+    """Decode a protocol 1 ``task.report`` (``lessons``, ``worker_result``, or ``notice``)."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.report body must be an object", at="/body")
+    kind = body.get("kind")
+    if not isinstance(kind, Mapping):
+        raise FrameRefused("invalid_body", "task.report requires kind object", at="/body/kind")
+    kind_type = str(kind.get("type") or "")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    sender_agent_type = verified.session.agent_type if verified.session is not None else None
+
+    report_id = str(body["report_id"])
+    task_id = str(body["task_id"])
+    sequence = int(body["sequence"])
+    for_person = bool(body["for_person"])
+    summary = str(body["summary"])
+
+    if kind_type == "lessons":
+        raw_imp = str(kind.get("importance") or "normal").lower()
+        try:
+            imp = TaskHistoryImportance(raw_imp)
+        except ValueError:
+            imp = TaskHistoryImportance.NORMAL
+        aar = AfterActionReport(
+            report_id=report_id,
+            source_task_id=task_id,
+            source_agent_id=sender_agent_id or verified.frame.issuer.runtime,
+            source_agent_name=sender_agent_id or verified.frame.issuer.runtime,
+            source_named_agent_type=sender_agent_type,
+            summary=summary,
+            durable_context_candidates=[str(x) for x in (kind.get("durable_context") or [])],
+            risks_or_followups=[str(x) for x in (kind.get("risks_or_followups") or [])],
+            evidence_refs=[str(x) for x in (kind.get("evidence") or [])],
+            recommended_importance=imp,
+        )
+        envelope = MessageEnvelope(
+            msg_content=aar,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=sender_agent_id or verified.frame.issuer.runtime,
+                to_routing_path=receiver_agent_id,
+                timestamp=verified.frame.issued_at,
+                agent_signature="",
+                verified_issuer_kind="agent",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name=sender_agent_id or verified.frame.issuer.runtime,
+                requester_type=RequesterType.AGENT_REQUESTER,
+                is_response_requested=False,
+            ),
+        )
+        return DecodedTaskReport(
+            report_id=report_id,
+            task_id=task_id,
+            sequence=sequence,
+            for_person=for_person,
+            summary=summary,
+            kind_type="lessons",
+            sender_agent_id=sender_agent_id,
+            sender_runtime_id=verified.frame.issuer.runtime,
+            sender_agent_type=sender_agent_type,
+            lessons_envelope=envelope,
+        )
+
+    if kind_type in {"worker_result", "notice"}:
+        raw_atts = kind.get("attachments")
+        att_refs = (
+            tuple(dict(item) for item in raw_atts if isinstance(item, Mapping))
+            if isinstance(raw_atts, list)
+            else ()
+        )
+        decoded_atts = tuple(attachments) if attachments else tuple(decode_protocol1_attachments(att_refs))
+        return DecodedTaskReport(
+            report_id=report_id,
+            task_id=task_id,
+            sequence=sequence,
+            for_person=for_person,
+            summary=summary,
+            kind_type=kind_type,
+            sender_agent_id=sender_agent_id,
+            sender_runtime_id=verified.frame.issuer.runtime,
+            sender_agent_type=sender_agent_type,
+            worker_result_text=str(kind.get("text") or ""),
+            attachment_refs=att_refs,
+            decoded_attachments=decoded_atts,
+            notice_urgency=_optional_str(kind, "urgency") if kind_type == "notice" else None,
+        )
+
+    return DecodedTaskReport(
+        report_id=report_id,
+        task_id=task_id,
+        sequence=sequence,
+        for_person=for_person,
+        summary=summary,
+        kind_type=kind_type,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        sender_agent_type=sender_agent_type,
+    )
+
+
+def _encode_escalation_choices(choices: Sequence[TaskQueryChoiceOption]) -> list[dict[str, Any]]:
+    encoded: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, opt in enumerate(choices[:MAX_LIST_ITEMS]):
+        cid = _sanitize_choice_id(opt.option_id, idx)
+        label = (opt.label or "").strip()[:200]
+        if not label or cid in seen:
+            continue
+        seen.add(cid)
+        item: dict[str, Any] = {
+            "choice_id": cid,
+            "label": label,
+            "recommended": bool(opt.recommended),
+        }
+        if opt.description and opt.description.strip():
+            item["description"] = opt.description.strip()[:1000]
+        encoded.append(item)
+    return encoded
+
+
+MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES = frozenset(
+    {"input", "scope", "budget", "coordination", "help", "outside_help"}
+)
+
+
+def build_escalation_task_question_body(
+    *,
+    question_id: str,
+    task_id: str,
+    text: str,
+    escalation: ManagerEscalationContext,
+    sequence: int = 1,
+) -> dict[str, Any]:
+    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body (F7, C49)."""
+
+    from custom_agents.worker_mediation import build_worker_need_question_body
+
+    esc_type = escalation.escalation_type
+    purpose: dict[str, Any]
+    explicit_purpose_type = str(getattr(escalation, "question_purpose_type", None) or "").strip()
+    purpose_details = (
+        dict(getattr(escalation, "question_purpose_details", None) or {})
+        if isinstance(getattr(escalation, "question_purpose_details", None), Mapping)
+        else {}
+    )
+    target_specialist = (escalation.target_specialist_type or "").strip()
+    allow_free_text = (
+        bool(escalation.allow_free_text)
+        if getattr(escalation, "allow_free_text", None) is not None
+        else True
+    )
+    if explicit_purpose_type:
+        if "type" in purpose_details:
+            raise ValueError(
+                "question_purpose_details must not contain a 'type' key; set question_purpose_type instead."
+            )
+        if explicit_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+            raise ValueError(
+                f"Unsupported escalation question_purpose_type {explicit_purpose_type!r}; "
+                f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+            )
+        purpose = {**purpose_details, "type": explicit_purpose_type}
+        if explicit_purpose_type == "input":
+            purpose.setdefault("allow_free_text", allow_free_text)
+            encoded_choices = _encode_escalation_choices(escalation.choices)
+            if encoded_choices and "choices" not in purpose:
+                purpose["choices"] = encoded_choices
+                if escalation.choice_mode in {"single", "multiple"} and "choice_mode" not in purpose:
+                    purpose["choice_mode"] = escalation.choice_mode
+    elif esc_type == "needs_specialist_support" and target_specialist:
+        purpose = {
+            "type": "help",
+            "agent_type": target_specialist,
+        }
+    elif esc_type == "manager_review":
+        proposal = (text or "Manager review requested.").strip()[:NOTE_TEXT_MAX]
+        purpose = {"type": "scope", "proposal": proposal}
+        changes: list[dict[str, str]] = []
+        for entry in escalation.proposed_config_changes[:MAX_LIST_ITEMS]:
+            if not isinstance(entry, Mapping):
+                continue
+            name = str(entry.get("name") or entry.get("key") or entry.get("setting") or "").strip()
+            raw_val = entry.get("value")
+            val = str(raw_val if raw_val is not None else entry).strip()
+            if name and val:
+                changes.append(
+                    {
+                        "name": name[:PROPOSED_CHANGE_NAME_MAX],
+                        "value": val[:PROPOSED_CHANGE_VALUE_MAX],
+                    }
+                )
+        if changes:
+            purpose["proposed_changes"] = changes
+    else:
+        encoded_choices = _encode_escalation_choices(escalation.choices)
+        purpose = {"type": "input", "allow_free_text": allow_free_text}
+        if encoded_choices:
+            purpose["choices"] = encoded_choices
+            if escalation.choice_mode in {"single", "multiple"}:
+                purpose["choice_mode"] = escalation.choice_mode
+
+    explicit_can_answer = str(getattr(escalation, "can_answer", None) or "").strip()
+    if explicit_can_answer in {"person", "lead"}:
+        resolved_can_answer = explicit_can_answer
+    elif esc_type == "needs_user_input":
+        resolved_can_answer = "person"
+    else:
+        resolved_can_answer = "lead"
+
+    final_purpose_type = str(purpose.get("type") or "").strip()
+    if final_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+        raise ValueError(
+            f"Unsupported escalation purpose type {final_purpose_type!r}; "
+            f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+        )
+
+    return build_worker_need_question_body(
+        question_id=question_id.strip(),
+        task_id=task_id.strip(),
+        sequence=max(1, int(sequence)),
+        text=(text or "Worker requires manager guidance.").strip()[:LONG_TEXT_MAX],
+        can_answer=resolved_can_answer,
+        purpose=purpose,
+    )
+
+
+def build_setup_task_question_body(
+    request: SecureCredentialCollectionRequest | SignupAutomationRequest,
+    *,
+    task_id: str,
+    sequence: int = 1,
+) -> dict[str, Any]:
+    """Encode a worker credential or signup request routed to the lead as ``task.question`` (``purpose.type='setup'``)."""
+
+    if isinstance(request, SecureCredentialCollectionRequest):
+        question_id = request.credential_request_id
+        service = (request.service_name or request.credential_key or "service").strip()[:200]
+        need = (request.purpose or f"Credential {request.credential_key} required for {service}.").strip()[:NOTE_TEXT_MAX]
+        text = (
+            f"Worker requires credential setup for {service} (key: {request.credential_key}, flow: {request.flow}). "
+            f"Purpose: {need}"
+        ).strip()[:LONG_TEXT_MAX]
+    else:
+        question_id = request.signup_request_id
+        service = (request.service_name or request.credential_key or "service").strip()[:200]
+        need = f"Account signup at {request.signup_url} (key: {request.credential_key}).".strip()[:NOTE_TEXT_MAX]
+        text = f"Worker requires signup setup for {service} at {request.signup_url} (key: {request.credential_key})."[:LONG_TEXT_MAX]
+    return {
+        "question_id": question_id.strip(),
+        "task_id": task_id.strip(),
+        "sequence": max(1, int(sequence)),
+        "text": text,
+        "can_answer": "lead",
+        "purpose": {
+            "type": "setup",
+            "service": service,
+            "need": need,
+        },
+    }
+
+
+@dataclass(frozen=True)
+class DecodedAgentTaskQuestion:
+    question_id: str
+    task_id: str
+    sequence: int
+    text: str
+    can_answer: str
+    purpose_type: str
+    purpose: dict[str, Any]
+    sender_agent_id: str
+    sender_runtime_id: str
+    sender_agent_type: Optional[str]
+    relays_question_id: Optional[str]
+    task_query_envelope: Optional[MessageEnvelope] = None
+    escalation_context: Optional[ManagerEscalationContext] = None
+    setup_service: Optional[str] = None
+    setup_need: Optional[str] = None
+    deadline: Optional[str] = None
+    assumption: Optional[dict[str, Any]] = None
+
+
+def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:
+    raw_choices = purpose.get("choices")
+    if not isinstance(raw_choices, list):
+        return []
+    choices: list[TaskQueryChoiceOption] = []
+    for item in raw_choices:
+        if not isinstance(item, Mapping):
+            continue
+        cid = _optional_str(item, "choice_id")
+        label = _optional_str(item, "label")
+        if not cid or not label:
+            continue
+        choices.append(
+            TaskQueryChoiceOption(
+                option_id=cid,
+                label=label,
+                description=_optional_str(item, "description"),
+                recommended=bool(item.get("recommended", False)),
+            )
+        )
+    return choices
+
+
+def decode_agent_task_question(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+) -> DecodedAgentTaskQuestion:
+    """Decode an inbound agent-to-agent ``task.question`` into ``TaskQuery`` or escalation metadata."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.question body must be an object", at="/body")
+    purpose = body.get("purpose")
+    if not isinstance(purpose, Mapping):
+        raise FrameRefused("invalid_body", "task.question requires purpose object", at="/body/purpose")
+
+    question_id = str(body["question_id"])
+    task_id = str(body["task_id"])
+    sequence = int(body["sequence"])
+    text = str(body["text"])
+    can_answer = str(body["can_answer"])
+    can_answer_lit: Literal["lead", "person"] = "person" if can_answer == "person" else "lead"
+    purpose_type = str(purpose.get("type") or "")
+    relays_question_id = _optional_str(body, "relays_question_id")
+    deadline = _optional_str(body, "deadline")
+    raw_assumption = body.get("assumption")
+    assumption = dict(raw_assumption) if isinstance(raw_assumption, Mapping) else None
+    purpose_details: dict[str, Any] = {k: v for k, v in purpose.items() if k != "type"}
+    if deadline:
+        purpose_details["deadline"] = deadline
+    if assumption is not None:
+        purpose_details["assumption"] = assumption
+
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    sender_id = sender_agent_id or verified.frame.issuer.runtime
+    sender_agent_type = verified.session.agent_type if verified.session is not None else None
+
+    task_query_envelope: Optional[MessageEnvelope] = None
+    escalation_context: Optional[ManagerEscalationContext] = None
+    setup_service: Optional[str] = None
+    setup_need: Optional[str] = None
+
+    if purpose_type in {"input", "runtime_pause", "recovery_checkpoint"}:
+        choices = _decode_choices_from_purpose(purpose)
+        raw_mode = _optional_str(purpose, "choice_mode")
+        choice_mode: Optional[Literal["single", "multiple"]] = (
+            "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
+        )
+        allow_free_text = bool(purpose.get("allow_free_text", True))
+        query_reason = TaskQueryReason.CLARIFICATION
+        allowed_decisions: list[TaskQueryDecision] = []
+        pause_trigger: Optional[RecoverablePauseTrigger] = None
+        if purpose_type == "runtime_pause":
+            query_reason = TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE
+            try:
+                pause_trigger = RecoverablePauseTrigger(str(purpose.get("trigger") or ""))
+            except ValueError:
+                pause_trigger = RecoverablePauseTrigger.PROVIDER_OVERLOADED
+            for raw_dec in purpose.get("allowed_decisions") or []:
+                try:
+                    allowed_decisions.append(TaskQueryDecision(str(raw_dec)))
+                except ValueError:
+                    continue
+        elif purpose_type == "recovery_checkpoint":
+            query_reason = TaskQueryReason.RECOVERY_CHECKPOINT
+        query = TaskQuery(
+            task_query_id=question_id,
+            query_type=MessageMetaType.REQUEST,
+            message=text,
+            parent_task_id=task_id,
+            query_reason=query_reason,
+            allowed_decisions=allowed_decisions,
+            recoverable_pause_trigger=pause_trigger,
+            choice_mode=choice_mode,
+            choices=choices,
+            allow_free_text=allow_free_text,
+        )
+        task_query_envelope = MessageEnvelope(
+            msg_content=query,
+            msg_header=MessageHeader(
+                message_id=verified.frame.message_id,
+                idempotency_key=verified.frame.idempotency_key,
+                from_agent_id=sender_id,
+                to_routing_path=receiver_agent_id,
+                response_routing_key=sender_id,
+                agent_signature="",
+                verified_issuer_kind="agent",
+            ),
+            msg_meta=MessageMeta(
+                from_agent_name=sender_id,
+                conversation_id=_optional_str(body, "conversation_id"),
+                requester_type=RequesterType.AGENT_REQUESTER,
+                is_response_requested=True,
+            ),
+        )
+        if purpose_type == "input":
+            escalation_context = ManagerEscalationContext(
+                escalation_id=question_id,
+                escalation_type="needs_user_input",
+                source_task_id=task_id,
+                source_agent_id=sender_id,
+                source_agent_name=sender_id,
+                source_named_agent_type=sender_agent_type,
+                choice_mode=choice_mode,
+                choices=choices,
+                can_answer=can_answer_lit,
+                allow_free_text=allow_free_text,
+                question_purpose_type=purpose_type,
+                question_purpose_details=purpose_details,
+            )
+    elif purpose_type == "help":
+        escalation_context = ManagerEscalationContext(
+            escalation_id=question_id,
+            escalation_type="needs_specialist_support",
+            source_task_id=task_id,
+            source_agent_id=sender_id,
+            source_agent_name=sender_id,
+            source_named_agent_type=sender_agent_type,
+            target_specialist_type=_optional_str(purpose, "agent_type"),
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
+        )
+    elif purpose_type == "scope":
+        raw_changes = purpose.get("proposed_changes")
+        proposed = (
+            [dict(item) for item in raw_changes if isinstance(item, Mapping)]
+            if isinstance(raw_changes, list)
+            else []
+        )
+        escalation_context = ManagerEscalationContext(
+            escalation_id=question_id,
+            escalation_type="manager_review",
+            source_task_id=task_id,
+            source_agent_id=sender_id,
+            source_agent_name=sender_id,
+            source_named_agent_type=sender_agent_type,
+            proposed_config_changes=proposed,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
+        )
+    elif purpose_type == "setup":
+        setup_service = _optional_str(purpose, "service")
+        setup_need = _optional_str(purpose, "need")
+        escalation_context = ManagerEscalationContext(
+            escalation_id=question_id,
+            escalation_type="needs_user_input",
+            source_task_id=task_id,
+            source_agent_id=sender_id,
+            source_agent_name=sender_id,
+            source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
+        )
+    else:
+        escalation_context = ManagerEscalationContext(
+            escalation_id=question_id,
+            escalation_type="manager_review",
+            source_task_id=task_id,
+            source_agent_id=sender_id,
+            source_agent_name=sender_id,
+            source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
+        )
+
+    return DecodedAgentTaskQuestion(
+        question_id=question_id,
+        task_id=task_id,
+        sequence=sequence,
+        text=text,
+        can_answer=can_answer,
+        purpose_type=purpose_type,
+        purpose=dict(purpose),
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        sender_agent_type=sender_agent_type,
+        relays_question_id=relays_question_id,
+        task_query_envelope=task_query_envelope,
+        escalation_context=escalation_context,
+        setup_service=setup_service,
+        setup_need=setup_need,
+        deadline=deadline,
+        assumption=assumption,
+    )
+
+
+def build_task_answer_body(
+    *,
+    question_id: str,
+    task_id: str,
+    text: Optional[str] = None,
+    text_file: Optional[Mapping[str, Any]] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
+    selected_choice_ids: Sequence[str] = (),
+    decision: Optional[str] = None,
+    passed_on_from: Optional[str] = None,
+    passed_on_message_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid ``task.answer`` body for lead -> worker replies."""
+
+    body: dict[str, Any] = {
+        "question_id": question_id.strip(),
+        "task_id": task_id.strip(),
+    }
+    if text_file is not None:
+        body["text_file"] = dict(text_file)
+    elif text is not None and text != "":
+        if len(text) > LONG_TEXT_MAX:
+            raise ValueError(f"task.answer text exceeds {LONG_TEXT_MAX} chars; supply text_file blob ref instead")
+        body["text"] = text
+    if attachments:
+        body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
+    cleaned_choices = [
+        cid.strip()
+        for cid in selected_choice_ids
+        if isinstance(cid, str) and _CHOICE_ID_RE.match(cid.strip())
+    ]
+    if cleaned_choices:
+        body["selected_choice_ids"] = cleaned_choices[:MAX_LIST_ITEMS]
+    if decision and decision.strip():
+        body["decision"] = decision.strip()
+    if passed_on_from in {"person", "lead"} and passed_on_message_id and passed_on_message_id.strip():
+        body["passed_on"] = {
+            "from": passed_on_from,
+            "original_message_id": passed_on_message_id.strip(),
+        }
+    if not any(field in body for field in ("text", "text_file", "selected_choice_ids", "decision", "attachments")):
+        raise ValueError(
+            "task.answer body requires at least one of text, text_file, selected_choice_ids, decision, or attachments"
+        )
+    return body
+
+
+def encode_wire_assumptions(
+    assumptions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sanitize and bound a list of assumption dicts to ``common.$defs.assumption``."""
+
+    encoded: list[dict[str, Any]] = []
+    for idx, item in enumerate(assumptions[:MAX_LIST_ITEMS]):
+        if not isinstance(item, Mapping):
+            continue
+        raw_aid = str(item.get("assumption_id") or f"asm_{idx + 1}").strip()
+        aid = raw_aid if _RECORD_ID_RE.fullmatch(raw_aid) else f"asm_{idx + 1}"
+        text = str(item.get("text") or "").strip()[:1000]
+        if not text:
+            continue
+        entry: dict[str, Any] = {"assumption_id": aid, "text": text}
+        raw_affects = item.get("affects")
+        if isinstance(raw_affects, Sequence) and not isinstance(raw_affects, (str, bytes)):
+            affects = [
+                str(a).strip()[:200] for a in raw_affects if str(a or "").strip()
+            ][:MAX_LIST_ITEMS]
+            if affects:
+                entry["affects"] = affects
+        encoded.append(entry)
+    return encoded
+
+
+def encode_wire_held_actions(
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sanitize and bound held actions to ``common.$defs.held_action``."""
+
+    encoded: list[dict[str, Any]] = []
+    for item in held_actions[:MAX_HELD_ACTIONS]:
+        action = _encode_held_action(item)
+        if action is not None:
+            encoded.append(action)
+    return encoded
+
+
+def build_task_progress_body(
+    *,
+    task_id: str,
+    sequence: int,
+    custody_token: int,
+    status: str,
+    state: str = "working",
+    checkpoint: Optional[Mapping[str, Any]] = None,
+    assumptions: Sequence[Mapping[str, Any]] = (),
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    expected_finish: Optional[datetime | str] = None,
+    steering_seen: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a schema-valid ``task.progress`` body."""
+
+    if state not in _VALID_PROGRESS_STATES:
+        raise ValueError(f"Unsupported task.progress state {state!r}")
+    if int(custody_token) < 1:
+        raise ValueError("task.progress requires custody_token >= 1")
+    body: dict[str, Any] = {
+        "task_id": task_id.strip(),
+        "sequence": max(1, int(sequence)),
+        "custody_token": int(custody_token),
+        "status": (status.strip() or state)[:SHORT_TEXT_MAX],
+        "state": state,
+    }
+    if isinstance(checkpoint, Mapping) and checkpoint:
+        body["checkpoint"] = dict(checkpoint)
+    encoded_assumptions = encode_wire_assumptions(assumptions)
+    if encoded_assumptions:
+        body["assumptions"] = encoded_assumptions
+    encoded_held = encode_wire_held_actions(held_actions)
+    if encoded_held:
+        body["held_actions"] = encoded_held
+    if expected_finish is not None:
+        ef_dt = (
+            expected_finish.astimezone(timezone.utc)
+            if isinstance(expected_finish, datetime)
+            else parse_timestamp(str(expected_finish).strip())
+        )
+        body["expected_finish"] = format_timestamp(ef_dt)
+    if steering_seen and steering_seen.strip():
+        body["steering_seen"] = steering_seen.strip()
+    adapter, _ = body_model("task.progress")
+    validated = adapter.validate_python(body)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
+
+
+@dataclass(frozen=True)
+class DecodedTaskProgress:
+    task_id: str
+    sequence: int
+    custody_token: int
+    status: str
+    state: str
+    sender_agent_id: str
+    sender_runtime_id: str
+    steering_seen: Optional[str] = None
+    checkpoint: Optional[dict[str, Any]] = None
+    assumptions: tuple[dict[str, Any], ...] = ()
+    held_actions: tuple[dict[str, Any], ...] = ()
+    expected_finish: Optional[str] = None
+
+
+def decode_task_progress(verified: VerifiedFrame) -> DecodedTaskProgress:
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.progress body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    raw_checkpoint = body.get("checkpoint")
+    checkpoint = dict(raw_checkpoint) if isinstance(raw_checkpoint, Mapping) else None
+    raw_assumptions = body.get("assumptions")
+    assumptions = (
+        tuple(dict(item) for item in raw_assumptions if isinstance(item, Mapping))
+        if isinstance(raw_assumptions, list)
+        else ()
+    )
+    raw_held = body.get("held_actions")
+    held_actions = (
+        tuple(dict(item) for item in raw_held if isinstance(item, Mapping))
+        if isinstance(raw_held, list)
+        else ()
+    )
+    return DecodedTaskProgress(
+        task_id=str(body["task_id"]),
+        sequence=int(body["sequence"]),
+        custody_token=int(body["custody_token"]),
+        status=str(body["status"]),
+        state=str(body["state"]),
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        steering_seen=_optional_str(body, "steering_seen"),
+        checkpoint=checkpoint,
+        assumptions=assumptions,
+        held_actions=held_actions,
+        expected_finish=_optional_str(body, "expected_finish"),
+    )
+
+
+def build_task_account_body(
+    *,
+    task_id: str,
+    steer_id: str,
+    sequence: int,
+    stage_type: Literal["immediate", "safe_point"],
+    current_step: Optional[str] = None,
+    checkpoint: Optional[Mapping[str, Any]] = None,
+    tools_in_progress: Sequence[str] = (),
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    assumptions: Sequence[Mapping[str, Any]] = (),
+    note: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build and schema-validate a Protocol 1 ``task.account`` body (``immediate`` or ``safe_point``)."""
+
+    if stage_type == "immediate":
+        seen_tools: set[str] = set()
+        encoded_tools: list[str] = []
+        for raw_tool in tools_in_progress:
+            if not str(raw_tool or "").strip():
+                continue
+            tool_id = sanitize_wire_tool_id(str(raw_tool))
+            if tool_id not in seen_tools:
+                seen_tools.add(tool_id)
+                encoded_tools.append(tool_id)
+            if len(encoded_tools) >= MAX_LIST_ITEMS:
+                break
+
+        encoded_held = encode_wire_held_actions(held_actions)
+        encoded_assumptions = encode_wire_assumptions(assumptions)
+
+        stage: dict[str, Any] = {
+            "type": "immediate",
+            "tools_in_progress": encoded_tools,
+            "held_actions": encoded_held,
+            "assumptions": encoded_assumptions,
+        }
+        if current_step and str(current_step).strip():
+            stage["current_step"] = str(current_step).strip()[:SHORT_TEXT_MAX]
+        if isinstance(checkpoint, Mapping) and checkpoint:
+            stage["checkpoint"] = dict(checkpoint)
+    elif stage_type == "safe_point":
+        cleaned_note = str(note or "").strip()[:NOTE_TEXT_MAX]
+        if not cleaned_note:
+            cleaned_note = "Paused at safe point awaiting steering decision."
+        stage = {"type": "safe_point", "note": cleaned_note}
+    else:
+        raise ValueError(f"Unsupported task.account stage_type {stage_type!r}")
+
+    body: dict[str, Any] = {
+        "task_id": task_id.strip(),
+        "steer_id": steer_id.strip(),
+        "sequence": max(1, int(sequence)),
+        "stage": stage,
+    }
+    adapter, _ = body_model("task.account")
+    validated = adapter.validate_python(body)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
+
+
+@dataclass(frozen=True)
+class DecodedTaskAccount:
+    task_id: str
+    steer_id: str
+    sequence: int
+    stage_type: str
+    stage: dict[str, Any]
+    sender_agent_id: str
+    sender_runtime_id: str
+
+
+def decode_task_account(verified: VerifiedFrame) -> DecodedTaskAccount:
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.account body must be an object", at="/body")
+    stage = body.get("stage")
+    if not isinstance(stage, Mapping):
+        raise FrameRefused("invalid_body", "task.account requires stage object", at="/body/stage")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    return DecodedTaskAccount(
+        task_id=str(body["task_id"]),
+        steer_id=str(body["steer_id"]),
+        sequence=int(body["sequence"]),
+        stage_type=str(stage.get("type") or ""),
+        stage=dict(stage),
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+    )
+
+
+QUESTION_CLOSED_REASONS = frozenset(
+    {
+        "answered_elsewhere",
+        "expired",
+        "withdrawn_by_guidance",
+        "request_ended",
+        "replaced",
+        "case_closed",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DecodedQuestionClosed:
+    """Decoded agent-side representation of a verified protocol 1 ``question.closed`` frame (A2)."""
+
+    question_id: str
+    task_id: str
+    reason: str
+    sender_kind: str  # "gateway" | "team_services" | "lead_host"
+    sender_agent_id: Optional[str]
+    sender_runtime_id: str
+
+
+def build_question_closed_body(
+    *,
+    question_id: str,
+    task_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Build and schema-validate a protocol 1 ``question.closed`` body across all 6 contract reasons."""
+
+    cleaned_qid = str(question_id or "").strip()
+    cleaned_tid = str(task_id or "").strip()
+    cleaned_reason = str(reason or "").strip()
+    if cleaned_reason not in QUESTION_CLOSED_REASONS:
+        raise ValueError(
+            f"Unsupported question.closed reason {reason!r}; expected one of {sorted(QUESTION_CLOSED_REASONS)}"
+        )
+    raw = {
+        "question_id": cleaned_qid,
+        "task_id": cleaned_tid,
+        "reason": cleaned_reason,
+    }
+    adapter, _ = body_model("question.closed")
+    validated = adapter.validate_python(raw)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
+
+
+def decode_question_closed(verified: VerifiedFrame) -> DecodedQuestionClosed:
+    """Decode and verify sender + schema for a protocol 1 ``question.closed`` frame (A2)."""
+
+    cert = verified.certificate
+    cert_roles = set(cert.roles) if cert is not None else set()
+    session = verified.session
+    raw_agent = verified.frame.issuer.agent
+    sender_agent_id = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else None
+    if "gateway" in cert_roles and sender_agent_id is None and session is None:
+        sender_kind = "gateway"
+    elif "team_services" in cert_roles and sender_agent_id is None and session is None:
+        sender_kind = "team_services"
+    elif "lead_host" in cert_roles and session is not None and getattr(session, "agent_role", None) == "lead":
+        sender_kind = "lead_host"
+    else:
+        raise FrameRefused(
+            "wrong_sender",
+            "question.closed must be sent by gateway, team_services, or a verified lead_host lead session",
+            at="/issuer",
+        )
+    raw_body = verified.raw.get("body")
+    if not isinstance(raw_body, Mapping):
+        raise FrameRefused("invalid_body", "question.closed body must be an object", at="/body")
+    try:
+        adapter, _ = body_model("question.closed")
+        validated = adapter.validate_python(dict(raw_body))
+        normalized = validated.model_dump(mode="json", exclude_none=True)
+    except Exception as exc:
+        raise FrameRefused("invalid_body", f"Invalid question.closed body: {exc}", at="/body") from exc
+    return DecodedQuestionClosed(
+        question_id=str(normalized["question_id"]),
+        task_id=str(normalized["task_id"]),
+        reason=str(normalized["reason"]),
+        sender_kind=sender_kind,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+    )
+
+
+__all__ = [
+    "DecodedAgentTaskQuestion",
+    "DecodedCustodyConfirmed",
+    "DecodedCustodyMoved",
+    "DecodedDelegatedTaskResult",
+    "DecodedQuestionClosed",
+    "DecodedTaskAccount",
+    "DecodedTaskClaimed",
+    "DecodedTaskHandback",
+    "DecodedTaskProgress",
+    "DecodedTaskReport",
+    "QUESTION_CLOSED_REASONS",
+    "build_delegated_task_request_body",
+    "build_escalation_task_question_body",
+    "build_lessons_report_body",
+    "build_question_closed_body",
+    "build_reassignment_body",
+    "build_setup_task_question_body",
+    "build_task_account_body",
+    "build_task_answer_body",
+    "build_task_claimed_body",
+    "build_task_handback_body",
+    "build_task_progress_body",
+    "build_worker_result_report_body",
+    "decode_agent_task_question",
+    "decode_custody_confirmed",
+    "decode_custody_moved",
+    "decode_delegated_task_result",
+    "decode_question_closed",
+    "decode_reassignment_notice",
+    "decode_task_account",
+    "decode_task_claimed",
+    "decode_task_handback",
+    "decode_task_progress",
+    "decode_task_report",
+    "sanitize_wire_tool_id",
+    "validate_custody_window_for_connection_class",
+    "verify_task_request_target",
+]

@@ -1,10 +1,12 @@
-"""Shared argument normalization and input-validation helpers for multi-decision tools.
+"""Cycle-free shared argument normalization and input-validation rules for multi-decision tools.
 
 Both the tool implementations and ``custom_agents.call_access_checks`` call
-these pure leaf helpers so the pre-tool access hook and the tools agree on
-case/whitespace normalization, boolean coercion, and input-only rejection
+these cycle-free shared helpers so the pre-tool access hook and the tools agree
+on case/whitespace normalization, boolean coercion, and input-only rejection
 guards (preventing missed secondary checks or unnecessary grant consumption on
-invalid inputs).
+invalid inputs). ``lookup_pending_aar_review_for_lesson`` reads the task
+manager's review record synchronously so both sides apply the same review
+eligibility checks.
 
 This module intentionally has zero imports from ``custom_agents`` or other
 ``custom_tools`` modules so the production runtime import graph remains acyclic.
@@ -13,6 +15,7 @@ This module intentionally has zero imports from ``custom_agents`` or other
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 from collections.abc import Iterable, Mapping
@@ -27,6 +30,7 @@ from access_control.sensitive_paths import (
     SENSITIVE_SUFFIXES,
     is_sensitive_path,
 )
+from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.enums import AfterActionReportReviewStatus
 from python_env_lifecycle import request_environment_name
 
@@ -123,6 +127,26 @@ SAFE_SHELL_DEVICE_PATHS = frozenset({Path("/dev/null")})
 # (Vite), Deno.env, Bun.env.
 _CODE_ENV_OBJECTS = frozenset({"process", "import.meta", "deno", "bun"})
 
+# Shared broker-reachability constants and endpoints for fn:web_research and fn:tool_setup.
+EXA_API_BASE_URL = "https://api.exa.ai"
+EXA_SEARCH_PATH = "/search"
+EXA_CONTENTS_PATH = "/contents"
+EXA_SEARCH_URL = f"{EXA_API_BASE_URL}{EXA_SEARCH_PATH}"
+EXA_CONTENTS_URL = f"{EXA_API_BASE_URL}{EXA_CONTENTS_PATH}"
+BRAVE_SEARCH_BASE_URL = "https://api.search.brave.com/res/v1"
+BRAVE_WEB_SEARCH_PATH = "/web/search"
+BRAVE_LLM_CONTEXT_PATH = "/llm/context"
+BRAVE_WEB_SEARCH_URL = f"{BRAVE_SEARCH_BASE_URL}{BRAVE_WEB_SEARCH_PATH}"
+BRAVE_LLM_CONTEXT_URL = f"{BRAVE_SEARCH_BASE_URL}{BRAVE_LLM_CONTEXT_PATH}"
+CRAWL4AI_CRAWL_PATH = "/crawl"
+TOOL_SETUP_BROKER_PROVIDER = "tool_setup"
+TOOL_SETUP_BROKER_ACTION = "status"
+BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
+BRAVE_CONTEXT_THRESHOLD_MODES = frozenset({"disabled", "strict", "balanced", "lenient"})
+MIN_SCREENSHOT_VIEWPORT_PX = 1
+MAX_SCREENSHOT_VIEWPORT_PX = 4000
+TOOL_SETUP_MAX_TOOLS = 12
+
 
 def parse_bool_arg(value: Any, *, default: bool = False) -> bool:
     """Coerce a tool boolean argument the same way Strands / Pydantic schemas do.
@@ -184,12 +208,17 @@ def resolve_python_env_slug(env_name: Any, *, context_id: str | None) -> str:
     return slug
 
 
+def normalize_site_kind(value: Any) -> str:
+    """Normalize a single-page site kind string, defaulting empty values to ``'article'``."""
+
+    text = str(value).strip() if value is not None else ""
+    return text.lower().replace("-", "_").replace(" ", "_") or "article"
+
+
 def is_report_site_kind(site_kind: Any) -> bool:
     """Whether ``site_kind`` normalizes to the coder-critic ``report`` kind."""
 
-    text = str(site_kind).strip() if site_kind is not None else ""
-    normalized = text.lower().replace("-", "_").replace(" ", "_") or "article"
-    return normalized == _REPORT_SITE_KIND
+    return normalize_site_kind(site_kind) == _REPORT_SITE_KIND
 
 
 def parse_after_action_report_review_status(
@@ -233,6 +262,12 @@ def lesson_problem(saving: bool, lesson: KnowledgeLesson) -> str:
     return ""
 
 
+def aar_review_matches_person(review: Any, person_id: str | None) -> bool:
+    """Whether ``review`` belongs to the same person's work as ``person_id``."""
+
+    return (person_id or "") == (getattr(review, "person_id", None) or "")
+
+
 def lookup_pending_aar_review_for_lesson(
     agent: Any,
     *,
@@ -243,10 +278,12 @@ def lookup_pending_aar_review_for_lesson(
     """Look up a pending review eligible to save a lesson for ``person_id``.
 
     Shared by ``custom_tools.providers.context_memory._save_lesson`` and
-    ``custom_agents.call_access_checks._aar_review_extra_ops`` so the pre-tool
-    hook skips ``fn:knowledge`` when the tool will stop before
-    ``save_review_lesson`` (missing review, already resolved, or belonging to
-    another person's work).
+    ``custom_agents.call_access_checks._aar_review_extra_ops`` so both check
+    missing and already-resolved reviews identically. The person-mismatch check
+    stays in ``custom_agents.after_action_report_knowledge.save_review_lesson``
+    (using ``aar_review_matches_person``) so the tool path preserves its
+    ``event=aar_knowledge_person_mismatch`` warning log with review, report,
+    and task ids, while the hook calls ``aar_review_matches_person`` directly.
     """
 
     tasks = getattr(agent, "task_manager", None)
@@ -269,11 +306,6 @@ def lookup_pending_aar_review_for_lesson(
     if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
         return None, {
             "error": f"This review is already resolved ({review.status.value}); a lesson is saved once."
-        }
-    if (person_id or "") != (review.person_id or ""):
-        return None, {
-            "error": "This review is about other work than the work this task does, so its lesson was not saved.",
-            "error_code": "review_person_mismatch",
         }
     return review, None
 
@@ -512,13 +544,154 @@ def parse_python_env_command(command: str) -> tuple[list[str], int]:
     return tokens, script_index
 
 
+def parse_json_string_list(value: Any, *, field_name: str = "paths_json") -> tuple[str, ...]:
+    """Parse a JSON-encoded list of strings, shared by SSH bundle tools and the access planner."""
+
+    if not str(value or "").strip():
+        return ()
+    parsed = json.loads(str(value))
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        raise ValueError(f"{field_name} must be a JSON list of strings.")
+    return tuple(parsed)
+
+
+def exa_search_input_error(query: Any, num_results: Any) -> str | None:
+    """Return the input-validation error preventing ``exa_search`` from reaching the broker, or None."""
+
+    if not str(query or "").strip():
+        return "query must not be empty."
+    if num_results is not None:
+        try:
+            in_range = 1 <= num_results <= 100
+        except TypeError:
+            return "num_results must be between 1 and 100."
+        if not in_range:
+            return "num_results must be between 1 and 100."
+    return None
+
+
+def normalize_exa_urls(urls: Any) -> list[str]:
+    """Return non-empty trimmed URLs for ``exa_get_contents`` (empty stops before the broker)."""
+
+    if not urls or isinstance(urls, (str, bytes, Mapping)):
+        return []
+    try:
+        return [str(url).strip() for url in urls if str(url).strip()]
+    except TypeError:
+        return []
+
+
+def brave_web_search_reaches_broker(query: Any, safesearch: Any = "moderate") -> bool:
+    """Whether ``brave_web_search_artifact`` arguments pass input checks and reach the broker."""
+
+    return bool(str(query or "").strip()) and safesearch in BRAVE_SAFESEARCH_VALUES
+
+
+def brave_llm_context_reaches_broker(query: Any, context_threshold_mode: Any = "balanced") -> bool:
+    """Whether ``brave_llm_context_artifact`` arguments pass input checks and reach the broker."""
+
+    return bool(str(query or "").strip()) and context_threshold_mode in BRAVE_CONTEXT_THRESHOLD_MODES
+
+
+def strict_screenshot_viewport_dimension(value: Any, *, field_name: str) -> int:
+    """Validate an integer Crawl4AI screenshot viewport dimension in pixels."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer number of pixels")
+    if not MIN_SCREENSHOT_VIEWPORT_PX <= value <= MAX_SCREENSHOT_VIEWPORT_PX:
+        raise ValueError(
+            f"{field_name} must be between {MIN_SCREENSHOT_VIEWPORT_PX} and "
+            f"{MAX_SCREENSHOT_VIEWPORT_PX} pixels"
+        )
+    return value
+
+
+def parse_screenshot_wait_seconds(wait_seconds: Any) -> float:
+    """Validate ``capture_web_screenshot(wait_seconds=...)`` and return the finite delay in seconds."""
+
+    if isinstance(wait_seconds, bool):
+        raise ValueError("wait_seconds must be a finite number between 0 and 60")
+    try:
+        parsed = float(wait_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("wait_seconds must be a finite number between 0 and 60") from exc
+    if not math.isfinite(parsed) or not 0.0 <= parsed <= 60.0:
+        raise ValueError("wait_seconds must be a finite number between 0 and 60")
+    return parsed
+
+
+def screenshot_reaches_broker(
+    *,
+    url: Any,
+    width_px: Any = 1280,
+    height_px: Any = 720,
+    wait_seconds: Any = 2.0,
+    wait_for_images: Any = False,
+) -> bool:
+    """Whether ``capture_web_screenshot`` arguments pass input checks and reach the broker."""
+
+    try:
+        parsed_url = urlparse(str(url or "").strip())
+        if (
+            parsed_url.scheme not in {"http", "https"}
+            or not parsed_url.netloc
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+        ):
+            return False
+    except ValueError:
+        return False
+    try:
+        strict_screenshot_viewport_dimension(width_px, field_name="width_px")
+        strict_screenshot_viewport_dimension(height_px, field_name="height_px")
+        parse_screenshot_wait_seconds(wait_seconds)
+    except ValueError:
+        return False
+    return isinstance(wait_for_images, bool)
+
+
+def normalize_tool_setup_ids(tool_ids: Any) -> list[str]:
+    """Deduplicate and trim ``set_up_tools(tool_ids=...)`` entries, returning ``[]`` if unusable."""
+
+    if not tool_ids or isinstance(tool_ids, (str, bytes, Mapping)):
+        return []
+    try:
+        return list(dict.fromkeys(str(item or "").strip() for item in tool_ids if str(item or "").strip()))
+    except TypeError:
+        return []
+
+
+def parse_tool_setup_level(level: Any) -> AccessLevel:
+    """Validate ``set_up_tools(level=...)`` (empty/None defaults to ``read``)."""
+
+    try:
+        return AccessLevel(str(level or "read").strip().lower())
+    except ValueError as exc:
+        raise ValueError("level is read, write or full.") from exc
+
+
 __all__ = [
     "ANY_URL_RE",
     "BLOCKED_CREDENTIAL_COMMANDS",
+    "BRAVE_CONTEXT_THRESHOLD_MODES",
+    "BRAVE_LLM_CONTEXT_PATH",
+    "BRAVE_LLM_CONTEXT_URL",
+    "BRAVE_SAFESEARCH_VALUES",
+    "BRAVE_SEARCH_BASE_URL",
+    "BRAVE_WEB_SEARCH_PATH",
+    "BRAVE_WEB_SEARCH_URL",
+    "CRAWL4AI_CRAWL_PATH",
     "DEFAULT_PYTHON_CODE_PATH",
+    "EXA_API_BASE_URL",
+    "EXA_CONTENTS_PATH",
+    "EXA_CONTENTS_URL",
+    "EXA_SEARCH_PATH",
+    "EXA_SEARCH_URL",
     "KnowledgeLesson",
     "LOOPBACK_HOSTS",
     "LOOPBACK_NETWORK_COMMANDS",
+    "MAX_SCREENSHOT_VIEWPORT_PX",
+    "MIN_SCREENSHOT_VIEWPORT_PX",
     "PYTHON_COMMAND_NAMES",
     "PYTHON_ENV_ACTIONS",
     "PYTHON_ENV_UNCONFINED_ACTIONS",
@@ -528,25 +701,40 @@ __all__ = [
     "RISKY_IMPORTS",
     "SAFE_SHELL_DEVICE_PATHS",
     "SECRET_LITERAL_PATTERNS",
+    "TOOL_SETUP_BROKER_ACTION",
+    "TOOL_SETUP_BROKER_PROVIDER",
+    "TOOL_SETUP_MAX_TOOLS",
     "URL_TOKEN_RE",
+    "aar_review_matches_person",
     "bare_credential_file_name",
     "blocked_credential_command",
+    "brave_llm_context_reaches_broker",
+    "brave_web_search_reaches_broker",
+    "exa_search_input_error",
     "is_python_command_name",
     "is_report_site_kind",
     "lesson_problem",
     "lookup_pending_aar_review_for_lesson",
     "looks_like_shell_path_token",
     "loopback_target",
+    "normalize_exa_urls",
     "normalize_python_env_action",
     "normalize_python_env_args",
     "normalize_python_env_packages",
     "normalize_shell_commands",
+    "normalize_site_kind",
+    "normalize_tool_setup_ids",
     "parse_after_action_report_review_status",
     "parse_bool_arg",
+    "parse_json_string_list",
     "parse_python_env_command",
+    "parse_screenshot_wait_seconds",
+    "parse_tool_setup_level",
     "resolve_python_env_slug",
     "safe_python_env_slug",
+    "screenshot_reaches_broker",
     "shell_command_program",
+    "strict_screenshot_viewport_dimension",
     "strip_redirection_prefix",
     "validate_shell_command",
 ]

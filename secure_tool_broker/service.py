@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import hmac
@@ -14,7 +15,6 @@ import os
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from enum import StrEnum
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -30,7 +30,11 @@ from custom_messages.contracts.mcp_v1 import (
     MCPInvocationResponseV1,
 )
 from secure_tool_broker.auth_pages import (
+    auth_display_name,
+    CARD_OUTCOME_DECLINED,
+    CARD_OUTCOME_FINISHED,
     SECRET_INPUT_TOGGLE_SCRIPT,
+    CardOutcome,
     render_broker_auth_page,
     render_credential_input,
     render_close_page_button,
@@ -38,6 +42,12 @@ from secure_tool_broker.auth_pages import (
     render_session_countdown,
 )
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART, SIGN_IN_PAGE_SECONDS
+from secure_tool_broker.ended_pages import (
+    BITWARDEN_RESTART_UNLOCK_STATE,
+    ended_sign_in_page,
+    google_team_client_stored_page,
+    token_sign_in_success_page,
+)
 from secure_tool_broker.x_sign_in import CALLBACK_PATH as X_CALLBACK_PATH
 from secure_tool_broker.auth_flows import (
     BrokerAuthSession,
@@ -46,6 +56,8 @@ from secure_tool_broker.auth_flows import (
 )
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.account_links import (
+    STATUS_CREATED as ACCOUNT_LINK_CREATED,
+    STATUS_DECLINED as ACCOUNT_LINK_DECLINED,
     STATUS_PENDING as ACCOUNT_LINK_PENDING,
     STATUS_UNAVAILABLE as ACCOUNT_LINK_UNAVAILABLE,
     AccountLinkRefused,
@@ -61,26 +73,78 @@ from secure_tool_broker.account_links import (
     used_by_text,
 )
 from custom_messages.contracts.access_v2 import AccountLinkRequestV1, LinkPurpose, PersonCredentialDeletionV1
+from custom_messages.contracts.credentials_v1 import CREDENTIAL_DECLINED, CREDENTIAL_DELETION_FLOWS
+from secure_tool_broker.credential_collection_form import (
+    ExpiryFormState,
+    credential_collection_owner_scope,
+    existing_credential_info,
+    normalize_proposed_expiry,
+    parse_credential_collection_submission,
+    render_credential_collection_failed_page,
+    render_credential_collection_form,
+    render_credential_collection_success_page,
+)
+from secure_tool_broker.credential_expiry import CredentialExpiryError
 from secure_tool_broker.credential_transfer_api import add_transfer_routes
+from secure_tool_broker.janitor import revoke_credential_links_before_delete
 from secure_tool_broker.team_export_page import add_team_export_routes
 from secure_tool_broker.defaults import (
+    AUTH_PAGE_STATUS_ROUTE,
+    DEFAULT_API_REQUEST_USER_AGENT,
+    EXECUTION_SSH_ROUTE_PREFIX,
+    credential_max_file_bytes,
+    is_decline,
     ONBOARDING_ACCOUNT_KEYS_ROUTE,
     PERSON_CREDENTIAL_DELETION_ROUTE,
     TRANSFER_ROUTE_PREFIX,
 )
+from secure_tool_broker.execution_ssh import (
+    BrokerExecutionSSHConfig,
+    EXECUTION_SSH_MAX_REQUEST_BYTES,
+    EXECUTION_SSH_PROVIDER,
+    build_execution_ssh_runtime,
+    execute_ssh_broker_action,
+    register_execution_ssh_app,
+)
 from secure_tool_broker.departed_person_credentials import delete_person_credentials
+from secure_tool_broker.page_decline import (
+    decline_auth_session,
+    decline_credential_collection,
+    declined_page,
+)
+from secure_tool_broker.page_view import page_view_middleware
+from secure_tool_broker.form_claims import (
+    claim_account_link_submission,
+    claim_auth_form_submission,
+    claim_credential_collection_submission,
+    finish_form_submission,
+    require_auth_form_available,
+    require_credential_collection_submission_available,
+    run_claimed_form_thread,
+)
+from secure_tools.broker_pages import (
+    BROKER_PAGE_PREFIXES,
+    SIGN_IN_FINAL_STATUSES,
+    SIGN_IN_STATUS_DECLINED,
+    SIGN_IN_STATUS_ERROR,
+    SIGN_IN_STATUS_SUCCESS,
+)
 from secure_tool_broker.onboarding_account_keys import onboarding_keys_handler
 from secure_tool_broker.bitwarden_cli import (
     bitwarden_server_url_from_env,
     ensure_bitwarden_server_configured_from_env,
     set_bitwarden_server_url,
 )
-from secure_tool_broker.credential_catalog import collect_credential, delete_credential
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from secure_tool_broker.credential_catalog import (
+    collect_credential,
+    delete_credential,
+    is_secret_credential_field,
+    warn_legacy_env_catalog_credentials,
+)
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tool_broker.credential_templates import save_approved_template_variant
 from secure_tool_broker.defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
 from secure_tool_broker.executors import (
+    BITWARDEN_RESTART_UNLOCK_ACTION,
     execute_validated_action,
     get_auth_status,
     login_bitwarden_with_api_key,
@@ -93,9 +157,14 @@ from secure_tool_broker.google_workspace import (
     store_team_client,
 )
 from access_control.people import is_administrator
-from runtime_settings.security import reject_removed_tool_credential_env_vars
+from runtime_settings.security import (
+    reject_removed_signing_key_env_vars,
+    reject_removed_tool_credential_env_vars,
+)
+from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from mcp_control.hosting import HOSTED_MCP_START_FAILED_STATUS, HostedMCPStartError
 from secure_tool_broker.mcp_config import BrokerMCPConfig
-from secure_tool_broker.tool_setup_recheck import run_rechecks
+from secure_tool_broker.janitor import run_broker_janitor
 from secure_tool_broker.tool_setup_status import TOOL_SETUP_PROVIDER, tool_setup_status
 from secure_tool_broker.tool_setup_tracking import note_broker_result
 from secure_tool_broker.redaction import redact_json, redact_text
@@ -103,10 +172,10 @@ from secure_tools.auth_methods import (
     DEFAULT_AUTH_METHODS,
     GOOGLE_AUTH_METHODS,
     GOOGLE_TEAM_CLIENT_METHOD,
-    SIGN_IN_TOOL_BY_PROVIDER,
     TEAM_CLIENT_METHOD,
     X_SIGN_IN_PROVIDER,
     normalize_auth_method,
+    page_command,
     sign_in_command,
 )
 from custom_messages.contracts.model_keys_v1 import MODEL_KEY_AUTH_PROVIDER, TEAM_MODEL_KEY_METHOD
@@ -138,6 +207,7 @@ GATEWAY_ROUTE_PREFIXES = (
     "/v1/credential-collection/",
     "/v1/account-link/",
     "/v1/people/",  # deleting a removed person's credentials
+    EXECUTION_SSH_ROUTE_PREFIX,  # immediate admin revocation of broker-held SSH sessions/targets
 )
 # Starting and stopping hosted MCP servers: the manager (after the per-call
 # access hook allowed an agent) and the gateway (after the access service
@@ -157,17 +227,6 @@ GATEWAY_DIRECT_ACTIONS = frozenset({("credential_catalog", "signup.execute_appro
 # The one provider whose actions also run in system work (a task for no
 # person): web requests, which use the team's account links.
 SYSTEM_WORK_PROVIDER = "secure_requests"
-AUTH_PROVIDER_DISPLAY_NAMES = {
-    "github": "GitHub",
-    "google": "Google",
-    "bitwarden": "Bitwarden",
-    "onepassword": "1Password",
-    "keepass": "KeePass/KeePassXC",
-    "vault": "HashiCorp Vault",
-    "sealbox": "Sealbox",
-    X_SIGN_IN_PROVIDER: "X",
-    MODEL_KEY_AUTH_PROVIDER: "model provider",
-}
 # What an administrator-only /auth method changes, for the refusal message.
 TEAM_SETTING_NAMES = {
     ("google", TEAM_CLIENT_METHOD): "the team's Google sign-in app",
@@ -231,12 +290,6 @@ FAILED_CREDENTIAL_COLLECTION_STATUSES = {
     "credential_unavailable",
     "signup_failed",
 }
-
-CREDENTIAL_DELETION_FLOWS = {
-    "credential_deletion",
-    "credential_delete",
-    "delete_credential",
-}
 # The account link result page ends with this; the waiting agent hears the
 # outcome from the gateway.
 ACCOUNT_LINK_CLOSE_TEXT = (
@@ -244,56 +297,10 @@ ACCOUNT_LINK_CLOSE_TEXT = (
 )
 
 
-class FormSubmissionClaim(StrEnum):
-    """Result of atomically claiming a short-lived broker form session."""
-
-    ACCEPTED = "accepted"
-    EXPIRED = "expired"
-    IN_PROGRESS = "in_progress"
-    RESOLVED = "resolved"
-
-
-def _claim_form_submission(
-    session: Any,
-    *,
-    now_utc: datetime | None = None,
-) -> FormSubmissionClaim:
-    """Linearize form acceptance before a handler yields to broker work."""
-
-    if session.used:
-        return FormSubmissionClaim.RESOLVED
-    if session.submission_in_progress:
-        return FormSubmissionClaim.IN_PROGRESS
-    now = now_utc or datetime.now(timezone.utc)
-    if session.expires_at <= now:
-        return FormSubmissionClaim.EXPIRED
-    session.submission_in_progress = True
-    return FormSubmissionClaim.ACCEPTED
-
-
-def _finish_form_submission(session: Any) -> None:
-    session.submission_in_progress = False
-
-
-async def _run_claimed_form_thread(
-    session: Any,
-    callback: Callable[..., Any],
-    *args: Any,
-    **kwargs: Any,
-) -> Any:
-    """Keep the claim until the worker exits, even if the request is cancelled."""
-
-    worker = asyncio.create_task(asyncio.to_thread(callback, *args, **kwargs))
-    worker.add_done_callback(lambda _worker: _finish_form_submission(session))
-    return await asyncio.shield(worker)
-
-
 def _uses_sensitive_session_material(path: str) -> bool:
     return path.startswith(
         (
-            "/auth/",
-            "/credential-collection/",
-            "/account-link/",
+            *BROKER_PAGE_PREFIXES,
             "/v1/auth/",
             "/v1/credential-collection/sessions",
             "/v1/account-link/sessions",
@@ -376,88 +383,61 @@ class CredentialCollectionSession:
     state: dict[str, Any] = field(default_factory=dict)
 
 
-def _require_auth_form_available(session: BrokerAuthSession) -> None:
-    if session.submission_in_progress:
-        raise web.HTTPConflict(
-            text="Auth session submission is already being processed."
-        )
+# Headings of a broker page that answers with an HTTP error (page_view renders it).
+_ERROR_PAGE_HEADINGS = {
+    404: "This page was not found or has expired.",
+    409: "This page is busy or was already used.",
+    410: "This page is no longer available.",
+}
 
 
-def _claim_auth_form_submission(
-    session: BrokerAuthSession,
-    *,
-    prune_expired: Callable[[], None],
-) -> None:
-    claim = _claim_form_submission(session)
-    if claim is FormSubmissionClaim.EXPIRED:
-        prune_expired()
-        raise web.HTTPGone(text="Auth session expired before submission.")
-    if claim is not FormSubmissionClaim.ACCEPTED:
-        raise web.HTTPConflict(
-            text="Auth session submission is already being processed."
-        )
+def _error_page(exc: web.HTTPException) -> web.Response:
+    """A broker page's HTTP error as a page in the broker's style, same status, plain reason."""
+
+    reason = str(exc.text or "").strip()
+    if reason.startswith(f"{exc.status}:"):
+        # aiohttp's default text ("404: Not Found") adds nothing to the heading.
+        reason = ""
+    heading = _ERROR_PAGE_HEADINGS.get(exc.status, "This page could not be shown.")
+    body = (
+        '<section class="content-panel"><p class="eyebrow">Secure page</p>'
+        f"<h1>{html.escape(heading)}</h1>"
+        + (f"<p>{html.escape(reason)}</p>" if reason else "")
+        + "</section>"
+    )
+    headers = {
+        name: value
+        for name, value in exc.headers.items()
+        if name.lower() not in {"content-type", "content-length"}
+    }
+    return web.Response(
+        text=render_broker_auth_page(heading, body),
+        content_type="text/html",
+        status=exc.status,
+        headers=headers,
+    )
 
 
-def _account_link_page(title: str, heading: str, text: str, *, status: int = 200) -> web.Response:
+# How an ended account link form ended, for the Web Chat card; other statuses
+# (refused, failed) leave the card up so the person reads why.
+_ACCOUNT_LINK_CARD_OUTCOMES: dict[str, CardOutcome] = {
+    ACCOUNT_LINK_CREATED: CARD_OUTCOME_FINISHED,
+    ACCOUNT_LINK_DECLINED: CARD_OUTCOME_DECLINED,
+}
+
+
+def _account_link_page(
+    title: str, heading: str, text: str, *, status: int = 200, card_outcome: CardOutcome | None = None
+) -> web.Response:
     """A one-message page of the account link form (result, refusal, used)."""
 
     body = (
         '<section class="content-panel"><p class="eyebrow">Account link</p>'
         f"<h1>{html.escape(heading)}</h1><p>{html.escape(text)}</p>{render_close_page_button()}</section>"
     )
-    return web.Response(text=render_broker_auth_page(title, body), content_type="text/html", status=status)
-
-
-def _claim_account_link_submission(
-    session: AccountLinkSession,
-    *,
-    prune_expired: Callable[[], None],
-) -> None:
-    if session.submission_in_progress:
-        raise web.HTTPConflict(text="This account link form is already being processed.")
-    if session.status != ACCOUNT_LINK_PENDING or session.used:
-        raise web.HTTPConflict(text="This account link form was already used.")
-    claim = _claim_form_submission(session)
-    if claim is FormSubmissionClaim.EXPIRED:
-        prune_expired()
-        raise web.HTTPGone(text="This account link form expired.")
-    if claim is not FormSubmissionClaim.ACCEPTED:
-        raise web.HTTPConflict(text="This account link form is already being processed.")
-
-
-def _require_credential_collection_submission_available(
-    session: CredentialCollectionSession,
-) -> None:
-    if session.submission_in_progress:
-        raise web.HTTPConflict(
-            text="Credential collection submission is already being processed."
-        )
-    if session.status != "pending":
-        raise web.HTTPGone(
-            text=redact_text(
-                str((session.result or {}).get("error") or "")
-                or "Credential collection session is no longer available."
-            )
-        )
-
-
-def _claim_credential_collection_submission(
-    session: CredentialCollectionSession,
-    *,
-    prune_expired: Callable[[], None],
-) -> None:
-    if session.status != "pending":
-        raise web.HTTPGone(
-            text="Credential collection session expired before submission."
-        )
-    claim = _claim_form_submission(session)
-    if claim is FormSubmissionClaim.EXPIRED:
-        prune_expired()
-        raise web.HTTPGone(text="Credential collection session expired.")
-    if claim is not FormSubmissionClaim.ACCEPTED:
-        raise web.HTTPConflict(
-            text="Credential collection submission is already being processed."
-        )
+    return web.Response(
+        text=render_broker_auth_page(title, body, card_outcome=card_outcome), content_type="text/html", status=status
+    )
 
 
 def _mcp_refusal_response(exc: Exception) -> web.Response:
@@ -475,6 +455,30 @@ def _mcp_refusal_response(exc: Exception) -> web.Response:
     else:
         payload = {"error": str(exc), "reason_code": MCP_CALL_REFUSED}
     return web.json_response(payload, status=403)
+
+
+def _hosted_start_failed(
+    logger: logging.Logger,
+    exc: HostedMCPStartError,
+    *,
+    connection_id: str = "",
+    hosted_server_id: str = "",
+) -> web.Response:
+    """A hosted server whose sidecar could not start: a 503 with the reason, never a refusal.
+
+    Tool listings, tool calls and a person's start all answer this way, and
+    both clients raise ``HostedMCPStartError`` again from it; its docstring
+    says why a start failure is tried again rather than refused.
+    """
+
+    logger.warning(
+        "Hosted MCP server did not start. event=mcp_host_sidecar_start_failed "
+        "connection_id=%s hosted_server_id=%s reason=%s",
+        connection_id,
+        hosted_server_id,
+        str(exc),
+    )
+    return web.json_response(exc.broker_answer(), status=HOSTED_MCP_START_FAILED_STATUS)
 
 
 def _auth_session_team(context_payload: dict[str, Any], team_id: str) -> str:
@@ -569,11 +573,18 @@ def _google_client_form(session: BrokerAuthSession) -> str:
     <button type="submit">Store the team's app</button>
   </form>
 </section>"""
-    return render_broker_auth_page("Google sign-in app", body)
+    return render_broker_auth_page("Google sign-in app", body, decline=True)
 
 
-async def _submit_google_form(session: BrokerAuthSession, form: Any, *, team_id: str) -> ToolResult:
-    """Store the team's app, or the person's imported sign-in."""
+async def _submit_google_form(
+    session: BrokerAuthSession,
+    form: Any,
+    *,
+    team_id: str,
+    on_result: Callable[[ToolResult], None],
+    log_ref: str,
+) -> ToolResult:
+    """Store the team's app, or the person's imported sign-in; ``on_result`` records it before the claim ends."""
 
     credentials_json = str(form.get("credentials_json") or "")
     person = session.owner_canonical_user_id
@@ -585,23 +596,34 @@ async def _submit_google_form(session: BrokerAuthSession, form: Any, *, team_id:
                 "action=team_client_submit person_id=%s",
                 person,
             )
-            _finish_form_submission(session)
-            return ToolResult(
+            refused = ToolResult(
                 status="error",
                 error="Only a team administrator or owner can set the team's Google sign-in app.",
                 content={"error_code": "google_team_client_admin_required"},
             )
-        return await _run_claimed_form_thread(
-            session, store_team_client, team_id, credentials_json, stored_by=person
+            on_result(refused)
+            finish_form_submission(session)
+            return refused
+        return await run_claimed_form_thread(
+            session, store_team_client, team_id, credentials_json, stored_by=person, on_result=on_result, log_ref=log_ref
         )
-    return await _run_claimed_form_thread(
+    return await run_claimed_form_thread(
         session,
         login_google_with_token_json,
         str(form.get("token_json") or ""),
         person_id=person,
         team_id=team_id,
         credentials_json=credentials_json,
+        on_result=on_result,
+        log_ref=log_ref,
     )
+
+
+def record_token_form_result(session: BrokerAuthSession, result: ToolResult) -> None:
+    """Record how a token form (GitHub, Google, Bitwarden) ended; the status route reports it to the gateway."""
+
+    session.used = True
+    session.state["status"] = SIGN_IN_STATUS_SUCCESS if result.status == "success" else SIGN_IN_STATUS_ERROR
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -623,6 +645,9 @@ class SecureToolBrokerService:
         access_gate: BrokerAccessGate,
         logger: logging.Logger | None = None,
         mcp_config: BrokerMCPConfig | None = None,
+        execution_ssh_config: BrokerExecutionSSHConfig | None = None,
+        web_chat_origin: str | None = None,
+        api_request_user_agent: str = DEFAULT_API_REQUEST_USER_AGENT,
     ) -> None:
         if not token:
             raise ValueError(
@@ -640,19 +665,29 @@ class SecureToolBrokerService:
         self._logger = logger or LOGGER
         self._mcp_config = mcp_config
         self._mcp_runtime: Any | None = None
+        self._execution_ssh = build_execution_ssh_runtime(
+            config=execution_ssh_config,
+            access_gate=access_gate,
+            logger=self._logger,
+        )
         self._auth_sessions: dict[str, BrokerAuthSession] = {}
         self._credential_collection_sessions: dict[
             str, CredentialCollectionSession
         ] = {}
         self._account_link_sessions: dict[str, AccountLinkSession] = {}
         self._account_link_session_by_request: dict[str, str] = {}
+        # The only address that may show these pages inside the chat (secure_tool_broker.page_view);
+        # None turns the card view off.
+        self._web_chat_origin = web_chat_origin
+        self._api_request_user_agent = api_request_user_agent or DEFAULT_API_REQUEST_USER_AGENT
 
     def build_app(self) -> web.Application:
         app = web.Application(
             middlewares=[
                 _sensitive_session_no_store_middleware,
                 self._auth_middleware,
-            ]
+                page_view_middleware(self._web_chat_origin, error_page=_error_page),
+            ],
         )
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/v1/tools", self._handle_list_tools)
@@ -686,7 +721,7 @@ class SecureToolBrokerService:
             self._handle_account_link_session_status,
         )
         app.router.add_post(PERSON_CREDENTIAL_DELETION_ROUTE, self._handle_delete_person_credentials)
-        add_transfer_routes(app, team_id=self._access_gate.team_id)
+        add_transfer_routes(app, team_id=self._access_gate.team_id, access_gate=self._access_gate)
         add_team_export_routes(app, team_id=self._access_gate.team_id)
         app.router.add_post(ONBOARDING_ACCOUNT_KEYS_ROUTE, onboarding_keys_handler(self._access_gate))
         model_keys = team_model_key_store(self._access_gate.team_id)
@@ -705,14 +740,13 @@ class SecureToolBrokerService:
             "/v1/auth/{provider}/sessions", self._handle_create_auth_session
         )
         app.cleanup_ctx.append(self._mcp_lifecycle_context)
+        register_execution_ssh_app(app, self._execution_ssh)
         app.router.add_post(
             "/v1/auth/bitwarden/server", self._handle_bitwarden_server_config
         )
         # Registered before /auth/{provider}/{session_id}, which would also match it.
         app.router.add_get(X_CALLBACK_PATH, self._handle_x_sign_in_callback)
-        app.router.add_get(
-            "/auth/{provider}/{session_id}/status", self._handle_auth_session_status
-        )
+        app.router.add_get(AUTH_PAGE_STATUS_ROUTE, self._handle_auth_session_status)
         app.router.add_get("/auth/{provider}/{session_id}", self._handle_auth_form)
         app.router.add_post(
             "/auth/{provider}/{session_id}", self._handle_submit_auth_form
@@ -748,12 +782,7 @@ class SecureToolBrokerService:
     async def _auth_middleware(
         self, request: web.Request, handler: Any
     ) -> web.StreamResponse:
-        if (
-            request.path == "/health"
-            or request.path.startswith("/auth/")
-            or request.path.startswith("/credential-collection/")
-            or request.path.startswith("/account-link/")
-        ):
+        if request.path == "/health" or request.path.startswith(BROKER_PAGE_PREFIXES):
             return await handler(request)
         caller = verify_caller_token(self._token, self._extract_token(request))
         if caller is None:
@@ -944,7 +973,7 @@ class SecureToolBrokerService:
 
     @staticmethod
     def _auth_session_lookup_failure_text(provider: str, reason: str) -> str:
-        command = sign_in_command(provider) if provider in SIGN_IN_TOOL_BY_PROVIDER else f"/auth {provider}"
+        command = page_command(provider)
         if reason == "legacy_unsigned_session_id":
             return (
                 "Auth session not found or expired. This looks like an older in-memory broker auth URL. "
@@ -1019,21 +1048,22 @@ class SecureToolBrokerService:
             raise web.HTTPForbidden(text="A trusted registered user context is required.")
         return context
 
-    def _admitted_context(
+    async def _admitted_context(
         self, caller: BrokerCaller, validated: Any, context: ToolContext, trusted_context: dict[str, Any]
     ) -> ToolContext:
         """The context executors may use, after the caller's check.
 
         The gateway runs only actions a person approved directly; every agent
-        request passes the access gate, which verifies the team and chooses the
-        account. Executors use these, never request fields.
+        request passes the access gate, which fetches any unknown issuer
+        certificate once on demand, verifies the authority token and team,
+        and chooses the account. Executors use these, never request fields.
         """
 
         if caller.is_gateway:
             if (validated.provider, validated.action) not in GATEWAY_DIRECT_ACTIONS:
                 raise web.HTTPForbidden(text="The gateway runs only actions a person approved directly.")
-            return context
-        gate = self._access_gate.check_broker_action(
+            return dataclasses.replace(context, api_request_user_agent=self._api_request_user_agent)
+        gate = await self._access_gate.check_broker_action_async(
             caller, validated.provider, validated.action, validated.params, trusted_context
         )
         if not gate.allowed:
@@ -1041,37 +1071,44 @@ class SecureToolBrokerService:
         return dataclasses.replace(
             context,
             team_id=self._access_gate.team_id,
+            work_id=gate.work_id,
+            person_roles=gate.person_roles,
+            schedule_id=gate.schedule_id,
             account_link=gate.account_link,
             gate_link=gate.gate_link,
+            api_request_user_agent=self._api_request_user_agent,
         )
 
     async def _handle_execute(self, request: web.Request) -> web.Response:
-        payload = await request.json()
-        validated = self._validated_action(request.match_info["provider"], payload)
+        provider_param = str(request.match_info["provider"] or "").strip()
+        if provider_param.lower() == EXECUTION_SSH_PROVIDER:
+            # Workspace bundle uploads base64-encode up to 16 MiB; keep all other
+            # broker routes at aiohttp's normal request size limit.
+            payload = await request.clone(
+                client_max_size=EXECUTION_SSH_MAX_REQUEST_BYTES
+            ).json()
+        else:
+            payload = await request.json()
+        validated = self._validated_action(provider_param, payload)
         trusted_context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
-        context = self._admitted_context(
+        context = await self._admitted_context(
             request[BROKER_CALLER_KEY],
             validated,
             self._request_tool_context(payload, trusted_context, provider=validated.provider),
             trusted_context,
         )
+        if validated.provider == EXECUTION_SSH_PROVIDER:
+            return web.json_response(
+                await execute_ssh_broker_action(self._execution_ssh, validated, context)
+            )
         if validated.provider == TOOL_SETUP_PROVIDER:
             # Needs the gate's account links and catalog (set_up_tools).
             return web.json_response(
                 await asyncio.to_thread(tool_setup_status, validated.params, context, self._access_gate)
             )
-        if (
-            validated.provider == "credential_catalog"
-            and validated.action == "signup.manual_fallback_session"
-        ):
-            request_payload = dict(validated.params.get("request") or validated.params)
-            return self._create_credential_collection_session_response(
-                request=request,
-                request_payload=request_payload,
-                tool_context=context,
-                session_status="manual_signup_required",
-            )
-        result = await asyncio.to_thread(execute_validated_action, validated, context)
+        result = await asyncio.to_thread(
+            execute_validated_action, validated, context, access_gate=self._access_gate
+        )
         # The person's last known tool setup state (access_control.tool_setup_states).
         await asyncio.to_thread(note_broker_result, self._access_gate, validated, context, result)
         body = {"status": result.status, "content": dict(result.content)}
@@ -1115,6 +1152,8 @@ class SecureToolBrokerService:
                 str(exc),
             )
             return _mcp_refusal_response(exc)
+        except HostedMCPStartError as exc:
+            return _hosted_start_failed(self._logger, exc, connection_id=connection_id)
         except Exception as exc:
             self._logger.exception(
                 "Brokered MCP discovery failed. event=mcp_broker_discovery_failed"
@@ -1141,6 +1180,8 @@ class SecureToolBrokerService:
                 str(exc),
             )
             return _mcp_refusal_response(exc)
+        except HostedMCPStartError as exc:
+            return _hosted_start_failed(self._logger, exc, connection_id=connection_id)
         except Exception as exc:
             self._logger.exception(
                 "Brokered MCP invocation failed. event=mcp_broker_invocation_failed"
@@ -1166,6 +1207,10 @@ class SecureToolBrokerService:
             )
         except (PermissionError, FileNotFoundError, ValueError) as exc:
             raise web.HTTPForbidden(text=str(exc)) from exc
+        except HostedMCPStartError as exc:
+            return _hosted_start_failed(
+                self._logger, exc, hosted_server_id=str(request.match_info.get("hosted_server_id") or "")
+            )
         except Exception as exc:
             self._logger.exception(
                 "Hosted MCP lifecycle failed. event=mcp_host_lifecycle_failed "
@@ -1300,7 +1345,10 @@ class SecureToolBrokerService:
         session = self._get_account_link_session(session_id)
         if session.status != ACCOUNT_LINK_PENDING:
             return _account_link_page(
-                "Account link", session.status.replace("_", " ").capitalize(), "This one-time form was already used."
+                "Account link",
+                session.status.replace("_", " ").capitalize(),
+                "This one-time form was already used.",
+                card_outcome=_ACCOUNT_LINK_CARD_OUTCOMES.get(session.status),
             )
         try:
             tool = linkable_tool(self._access_gate.catalog, session.request, self._access_gate.account_sharing())
@@ -1325,8 +1373,9 @@ class SecureToolBrokerService:
         return web.Response(
             text=render_broker_auth_page(
                 page_title,
-                render_form(session_id, session, tool, choices, used_by=used_by),
+                render_form(session, tool, choices, used_by=used_by),
                 script=SECRET_INPUT_TOGGLE_SCRIPT,
+                decline=True,
             ),
             content_type="text/html",
         )
@@ -1339,20 +1388,37 @@ class SecureToolBrokerService:
         # claim and the worker that releases it.
         store = self._account_link_store()
         catalog = self._access_gate.catalog
-        confirmed = str(form.get("confirm") or "").strip().lower() == "yes"
+        # Decline (or a form sent without its confirmation) links nothing: finish_account_link declines.
+        declined = is_decline(form)
+        confirmed = not declined and str(form.get("confirm") or "").strip().lower() == "yes"
         choice = read_choice(form)
-        _claim_account_link_submission(session, prune_expired=self._prune_account_link_sessions)
+        claim_account_link_submission(session, prune_expired=self._prune_account_link_sessions)
         session.used = True
         # Storing a new credential runs the credential store's commands, so the
         # work runs in a thread that finishes even if the browser disconnects.
-        sentence = await _run_claimed_form_thread(
+        sentence = await run_claimed_form_thread(
             session, finish_account_link, session, store, catalog, confirmed=confirmed, choice=choice
         )
         is_gate = session.request.purpose is LinkPurpose.GATE
+        if declined:
+            self._logger.info(
+                "A person declined an account link form. event=account_link_declined tool_id=%s owner_kind=%s "
+                "purpose=%s person_id=%s session_id_prefix=%s",
+                session.request.tool_id,
+                session.request.owner_kind.value,
+                session.request.purpose.value,
+                session.request.person_id,
+                session_id[:12],
+            )
+            return web.Response(
+                text=declined_page("Team gate credential" if is_gate else "Account link"),
+                content_type="text/html",
+            )
         return _account_link_page(
             "Team gate credential result" if is_gate else "Account link result",
             session.status.replace("_", " ").capitalize(),
             f"{sentence} {ACCOUNT_LINK_CLOSE_TEXT}",
+            card_outcome=_ACCOUNT_LINK_CARD_OUTCOMES.get(session.status),
         )
 
     @staticmethod
@@ -1366,18 +1432,6 @@ class SecureToolBrokerService:
             return max(60, min(int(raw), 86_400))
         except ValueError:
             return 900
-
-    @staticmethod
-    def _credential_collection_max_file_bytes() -> int:
-        raw = str(
-            os.getenv("SECURE_TOOL_BROKER_CREDENTIAL_COLLECTION_MAX_FILE_BYTES") or ""
-        ).strip()
-        if not raw:
-            return 262_144
-        try:
-            return max(1, min(int(raw), 1_048_576))
-        except ValueError:
-            return 262_144
 
     @staticmethod
     def _credential_field_specs(
@@ -1463,6 +1517,10 @@ class SecureToolBrokerService:
         if not request_payload["credential_key"]:
             raise web.HTTPBadRequest(text="credential_key is required.")
         if SecureToolBrokerService._is_credential_deletion_request(request_payload):
+            if request_payload.get("expires_at") is not None and str(request_payload.get("expires_at")).strip():
+                raise web.HTTPBadRequest(
+                    text="expires_at cannot be set on a credential deletion request."
+                )
             request_payload["flow"] = "credential_deletion"
             request_payload.setdefault(
                 "service_name",
@@ -1479,6 +1537,15 @@ class SecureToolBrokerService:
             )
             request_payload["fields"] = []
             return request_payload
+        if request_payload.get("expires_at") is not None:
+            try:
+                normalized_expiry = normalize_proposed_expiry(request_payload.get("expires_at"))
+            except CredentialExpiryError as exc:
+                raise web.HTTPBadRequest(text=exc.message) from exc
+            if normalized_expiry is None:
+                request_payload.pop("expires_at", None)
+            else:
+                request_payload["expires_at"] = normalized_expiry
         request_payload.setdefault(
             "display_name",
             request_payload.get("service_name") or request_payload["credential_key"],
@@ -1492,7 +1559,7 @@ class SecureToolBrokerService:
         )
         for field_spec in request_payload["fields"]:
             if (
-                SecureToolBrokerService._credential_form_field_is_secret(field_spec)
+                is_secret_credential_field(field_spec)
                 and str(field_spec.get("value") or "").strip()
             ):
                 raise web.HTTPBadRequest(
@@ -1567,32 +1634,6 @@ class SecureToolBrokerService:
             status="pending",
             state={"initial_status": session_status},
         )
-        if normalized_payload.get(
-            "save_template_variant_on_approval"
-        ) and normalized_payload.get("user_approved"):
-            save_result = save_approved_template_variant(
-                {
-                    "user_approved": True,
-                    "template_variant": normalized_payload.get("template_variant"),
-                    "request": normalized_payload,
-                }
-            )
-            session.state["template_variant_save_result"] = {
-                "status": save_result.status,
-                "content": dict(save_result.content or {}),
-                "error": redact_text(save_result.error or "")
-                if save_result.error
-                else None,
-            }
-            if save_result.status != "success":
-                raise web.HTTPBadRequest(
-                    text=redact_text(
-                        save_result.error or "Unable to save approved template variant."
-                    )
-                )
-            normalized_payload["approved_template_variant_id"] = (
-                save_result.content.get("template_id")
-            )
         self._credential_collection_sessions[session_id] = session
         base_url = f"{request.scheme}://{request.host}"
         form_url = f"{base_url}/credential-collection/{session_id}"
@@ -1626,9 +1667,8 @@ class SecureToolBrokerService:
     ) -> web.Response:
         payload = await self._read_json_payload(request)
         request_payload = dict(payload.get("request") or payload)
-        context_payload = (
-            payload.get("context") if isinstance(payload.get("context"), dict) else {}
-        )
+        raw_context = payload.get("context")
+        context_payload: dict[str, Any] = raw_context if isinstance(raw_context, dict) else {}
         tool_context = ToolContext(
             agent_id=str(context_payload.get("agent_id") or "") or None,
             task_id=str(context_payload.get("task_id") or "") or None,
@@ -1642,6 +1682,16 @@ class SecureToolBrokerService:
         if not tool_context.canonical_user_id or tool_context.principal_type != "user":
             raise web.HTTPForbidden(
                 text="A trusted registered user context is required."
+            )
+        person_roles = tuple(
+            str(role) for role in context_payload.get("person_roles") or () if str(role).strip()
+        )
+        owner_scope_kind = (
+            str(request_payload.get("owner_scope_kind") or "user").strip().lower()
+        )
+        if owner_scope_kind == "team" and not is_administrator(person_roles):
+            raise web.HTTPForbidden(
+                text="Only administrators can open team credential collection sessions."
             )
         return self._create_credential_collection_session_response(
             request=request,
@@ -1675,19 +1725,6 @@ class SecureToolBrokerService:
                 "result": self._credential_collection_public_result(session),
             }
         )
-
-    @staticmethod
-    def _credential_form_field_is_secret(spec: dict[str, Any]) -> bool:
-        kind = str(spec.get("kind") or "").strip().lower()
-        visibility = str(spec.get("visibility") or "").strip().lower()
-        return visibility == "secret" or kind in {
-            "password",
-            "token",
-            "api_key",
-            "secret",
-            "totp",
-            "credential_file",
-        }
 
     @staticmethod
     def _render_credential_deletion_form(session: CredentialCollectionSession) -> str:
@@ -1736,7 +1773,7 @@ class SecureToolBrokerService:
   <section class="content-panel">
     <p class="eyebrow">Secure Credential Deletion</p>
     <h1>Delete credential for {html.escape(service_name)}.</h1>
-    <p class="lede">This form will delete the selected credential from the secure broker store after you confirm below. Agents receive only redacted deletion metadata.</p>
+    <p class="lede broker-note">This form will delete the selected credential from the secure broker store after you confirm below. Agents receive only redacted deletion metadata.</p>
   </section>
   <section class="content-panel">
     <p>Credential key: <code>{html.escape(credential_key)}</code></p>
@@ -1757,11 +1794,17 @@ class SecureToolBrokerService:
     </form>
   </section>"""
         return render_broker_auth_page(
-            "Secure Credential Deletion", body, script=SECRET_INPUT_TOGGLE_SCRIPT
+            "Secure Credential Deletion", body, script=SECRET_INPUT_TOGGLE_SCRIPT, decline=True
         )
 
     @staticmethod
-    def _render_credential_collection_form(session: CredentialCollectionSession) -> str:
+    def _render_credential_collection_form(
+        session: CredentialCollectionSession,
+        *,
+        error_message: str | None = None,
+        preserved_fields: dict[str, str] | None = None,
+        expiry_state: ExpiryFormState | None = None,
+    ) -> str:
         if SecureToolBrokerService._is_credential_deletion_request(
             session.request_payload
         ):
@@ -1772,114 +1815,26 @@ class SecureToolBrokerService:
             or request_payload.get("display_name")
             or "service"
         )
-        credential_key = str(request_payload.get("credential_key") or "")
-        countdown_html = render_session_countdown(session.expires_at)
-        signup_html = _render_manual_signup_action(
+        scope = credential_collection_owner_scope(
             request_payload,
-            service_name=service_name,
+            team_id=session.tool_context.team_id,
+            canonical_user_id=session.tool_context.canonical_user_id,
         )
-        inputs: list[str] = []
-        for spec in SecureToolBrokerService._credential_field_specs(request_payload):
-            name = str(spec.get("name") or spec.get("field_ref") or "").strip()
-            if not name:
-                continue
-            kind = str(spec.get("kind") or "custom").strip()
-            label = str(spec.get("label") or name.replace("_", " ").title()).strip()
-            value = str(spec.get("value") or "")
-            value_source = str(spec.get("value_source") or "").strip().lower()
-            is_secret = SecureToolBrokerService._credential_form_field_is_secret(spec)
-            if is_secret and value_source == "store_generated_secret":
-                inputs.append(
-                    '<div class="note">'
-                    f"<strong>{html.escape(label)}</strong> will be generated inside the credential store. "
-                    "The generated value is never shown to the agent."
-                    "</div>"
-                )
-                continue
-            form_spec = spec.get("form") if isinstance(spec.get("form"), dict) else {}
-            input_control = (
-                str(
-                    form_spec.get("input_control")
-                    or ("password" if is_secret else "text")
-                )
-                .strip()
-                .lower()
-            )
-            if input_control not in {"text", "password", "textarea", "file"}:
-                input_control = "password" if is_secret else "text"
-            input_type = (
-                "password"
-                if input_control == "password" or is_secret and input_control == "text"
-                else "text"
-            )
-            autocomplete = str(
-                form_spec.get("autocomplete")
-                or ("new-password" if is_secret else "username")
-            ).strip()
-            required = " required" if bool(spec.get("required", True)) else ""
-            help_text = str(
-                form_spec.get("help_text") or spec.get("description") or ""
-            ).strip()
-            help_html = (
-                render_markdown_text(help_text, class_name="muted") if help_text else ""
-            )
-            if input_control == "textarea":
-                inputs.append(
-                    "<div>"
-                    f'<label for="field__{html.escape(name)}">{html.escape(label)}'
-                    f' <span class="muted">({html.escape(kind)})</span></label>'
-                    f'<textarea id="field__{html.escape(name)}" name="field__{html.escape(name)}" '
-                    f'autocomplete="{html.escape(autocomplete)}"{required}>{html.escape(value)}</textarea>'
-                    f"{help_html}</div>"
-                )
-                continue
-            if input_control == "file":
-                accept = ",".join(
-                    str(item)
-                    for item in form_spec.get("accept", [])
-                    if str(item).strip()
-                )
-                accept_attr = f' accept="{html.escape(accept)}"' if accept else ""
-                inputs.append(
-                    "<div>"
-                    f'<label for="field__{html.escape(name)}">{html.escape(label)}'
-                    f' <span class="muted">({html.escape(kind)})</span></label>'
-                    f'<input id="field__{html.escape(name)}" name="field__{html.escape(name)}" '
-                    f'type="file" autocomplete="off"{accept_attr}{required}>'
-                    f"{help_html}</div>"
-                )
-                continue
-            inputs.append(
-                "<div>"
-                f'<label for="field__{html.escape(name)}">{html.escape(label)}'
-                f' <span class="muted">({html.escape(kind)})</span></label>'
-                + render_credential_input(
-                    input_id=f"field__{name}",
-                    input_type=input_type,
-                    autocomplete=autocomplete,
-                    value=value,
-                    placeholder=str(spec.get("placeholder") or "").strip(),
-                    required=bool(required),
-                )
-                + f"{help_html}</div>"
-            )
-        body = f"""
-  <section class="content-panel">
-    <p class="eyebrow">Secure Credential Collection</p>
-    <h1>Submit credentials for {html.escape(service_name)}.</h1>
-    <p class="lede">This form sends sensitive fields directly to the secure broker. Agents receive only redacted completion metadata.</p>
-    {signup_html}
-  </section>
-  <section class="content-panel">
-    <p>Credential key: <code>{html.escape(credential_key)}</code></p>
-    {countdown_html}
-    <form method="post" enctype="multipart/form-data">
-      {"".join(inputs)}
-      <button type="submit">Store Credential</button>
-    </form>
-  </section>"""
-        return render_broker_auth_page(
-            "Secure Credential Collection", body, script=SECRET_INPUT_TOGGLE_SCRIPT
+        existing = existing_credential_info(
+            str(request_payload.get("credential_key") or ""),
+            scope=scope,
+        )
+        return render_credential_collection_form(
+            request_payload=request_payload,
+            session_expires_at=session.expires_at,
+            field_specs=SecureToolBrokerService._credential_field_specs(request_payload),
+            signup_html=_render_manual_signup_action(request_payload, service_name=service_name),
+            key_exists=existing.exists,
+            key_exists_uncertain=existing.lookup_failed,
+            existing_expires_at=existing.expires_at,
+            error_message=error_message,
+            preserved_fields=preserved_fields,
+            expiry_state=expiry_state,
         )
 
     async def _handle_credential_collection_form(
@@ -1889,10 +1844,10 @@ class SecureToolBrokerService:
         session = self._get_credential_collection_session(session_id)
         if session.used:
             return web.Response(
-                text=self._credential_collection_success_html(session),
+                text=credential_collection_ended_page(session),
                 content_type="text/html",
             )
-        _require_credential_collection_submission_available(session)
+        require_credential_collection_submission_available(session)
         return web.Response(
             text=self._render_credential_collection_form(session),
             content_type="text/html",
@@ -1905,34 +1860,18 @@ class SecureToolBrokerService:
         result = (
             SecureToolBrokerService._credential_collection_public_result(session) or {}
         )
-        status = str(
-            result.get("content", {}).get("status")
-            if isinstance(result.get("content"), dict)
-            else session.status
+        raw_content = result.get("content")
+        content: dict[str, Any] = raw_content if isinstance(raw_content, dict) else {}
+        status = str(content.get("status") or session.status)
+        raw_undeleted = content.get("dropped_records_not_deleted")
+        dropped_not_deleted = raw_undeleted if isinstance(raw_undeleted, list) else ()
+        return render_credential_collection_success_page(
+            status=status,
+            deletion=SecureToolBrokerService._is_credential_deletion_request(
+                session.request_payload
+            ),
+            dropped_records_not_deleted=dropped_not_deleted,
         )
-        if SecureToolBrokerService._is_credential_deletion_request(
-            session.request_payload
-        ):
-            body = (
-                '<section class="content-panel">'
-                '<p class="eyebrow">Secure Credential Deletion</p>'
-                "<h1>Credential deletion complete.</h1>"
-                f'<p class="lede">Status: <code>{html.escape(status or session.status)}</code>. '
-                "You can close this browser tab.</p>"
-                f"{render_close_page_button()}"
-                "</section>"
-            )
-            return render_broker_auth_page("Credential Deletion Complete", body)
-        body = (
-            '<section class="content-panel">'
-            '<p class="eyebrow">Secure Credential Collection</p>'
-            "<h1>Credential submission complete.</h1>"
-            f'<p class="lede">Status: <code>{html.escape(status or session.status)}</code>. '
-            "You can close this browser tab.</p>"
-            f"{render_close_page_button()}"
-            "</section>"
-        )
-        return render_broker_auth_page("Credential Submission Complete", body)
 
     async def _handle_submit_credential_collection_form(
         self, request: web.Request
@@ -1940,12 +1879,21 @@ class SecureToolBrokerService:
         session_id = str(request.match_info["session_id"] or "").strip()
         session = self._get_credential_collection_session(session_id)
         if session.used:
+            # Already stored, deleted or declined: a second answer changes nothing.
             return web.Response(
-                text=self._credential_collection_success_html(session),
+                text=credential_collection_ended_page(session),
                 content_type="text/html",
             )
-        _require_credential_collection_submission_available(session)
+        require_credential_collection_submission_available(session)
         form = await request.post()
+        if session.used:
+            # Stored or deleted while this request's form was still arriving: show that ending.
+            return web.Response(text=credential_collection_ended_page(session), content_type="text/html")
+        if is_decline(form):
+            decline_credential_collection(
+                session_id, session, prune_expired=self._prune_credential_collection_sessions, logger=self._logger
+            )
+            return web.Response(text=credential_collection_ended_page(session), content_type="text/html")
         if self._is_credential_deletion_request(session.request_payload):
             if str(form.get("confirm_delete") or "").strip().lower() not in {
                 "yes",
@@ -1967,36 +1915,39 @@ class SecureToolBrokerService:
                     content_type="text/html",
                     status=400,
                 )
-            _claim_credential_collection_submission(
+            claim_credential_collection_submission(
                 session,
                 prune_expired=self._prune_credential_collection_sessions,
             )
-            result = await _run_claimed_form_thread(
+            result = await run_claimed_form_thread(
                 session,
                 delete_credential,
                 session.request_payload,
                 context=session.tool_context,
-                scope=(
-                    CredentialOwnerScope.team(session.tool_context.team_id or "")
-                    if session.request_payload.get("owner_scope_kind") == "team"
-                    else CredentialOwnerScope.user(
-                        session.tool_context.canonical_user_id or ""
-                    )
+                scope=credential_collection_owner_scope(
+                    session.request_payload,
+                    team_id=session.tool_context.team_id,
+                    canonical_user_id=session.tool_context.canonical_user_id,
                 ),
+                **(
+                    {
+                        "before_delete_credential": lambda delete_scope, delete_key, delete_cred: (
+                            revoke_credential_links_before_delete(
+                                self._access_gate,
+                                delete_scope,
+                                delete_key,
+                                delete_cred,
+                                actor_person_id=session.tool_context.canonical_user_id,
+                            )
+                        )
+                    }
+                    if self._access_gate.links is not None
+                    else {}
+                ),
+                on_result=lambda done: record_credential_form_result(session, done, stored_status="credential_deleted"),
+                log_ref=f"credential_deletion {session_id[:12]}",
             )
             content = dict(result.content or {})
-            session.result = {"status": result.status, "content": content}
-            if result.error:
-                session.result["error"] = redact_text(result.error)
-            session.status = str(
-                content.get("status")
-                or (
-                    "credential_deleted"
-                    if result.status == "success"
-                    else "credential_unavailable"
-                )
-            )
-            session.used = result.status == "success"
             self._logger.info(
                 "Credential deletion form submitted. event=credential_deletion_submitted credential_key=%s "
                 "status=%s session_id_prefix=%s",
@@ -2031,67 +1982,50 @@ class SecureToolBrokerService:
                 text=self._credential_collection_success_html(session),
                 content_type="text/html",
             )
-        submitted_fields: dict[str, str] = {}
-        for key, value in form.items():
-            if not str(key).startswith("field__"):
-                continue
-            field_name = str(key).removeprefix("field__")
-            if isinstance(value, web.FileField):
-                raw_bytes = value.file.read()
-                if len(raw_bytes) > self._credential_collection_max_file_bytes():
-                    raise web.HTTPRequestEntityTooLarge(
-                        max_size=self._credential_collection_max_file_bytes(),
-                        actual_size=len(raw_bytes),
-                    )
-                try:
-                    submitted_fields[field_name] = raw_bytes.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise web.HTTPBadRequest(
-                        text="Uploaded credential files must be UTF-8 text."
-                    ) from exc
-            else:
-                submitted_fields[field_name] = str(value)
-        _claim_credential_collection_submission(
+        parsed = parse_credential_collection_submission(
+            form,
+            request_payload=session.request_payload,
+            max_file_bytes=credential_max_file_bytes(),
+        )
+        if parsed.expiry_error is not None:
+            self._logger.warning(
+                "Credential collection form expiry refused. event=credential_collection_expiry_refused "
+                "error_code=%s credential_key=%s session_id_prefix=%s",
+                parsed.expiry_error_code,
+                session.request_payload.get("credential_key"),
+                session_id[:12],
+            )
+            return web.Response(
+                text=self._render_credential_collection_form(
+                    session,
+                    error_message=parsed.expiry_error,
+                    preserved_fields=parsed.submitted_fields,
+                    expiry_state=parsed.expiry_state,
+                ),
+                content_type="text/html",
+                status=400,
+            )
+        claim_credential_collection_submission(
             session,
             prune_expired=self._prune_credential_collection_sessions,
         )
-        result = await _run_claimed_form_thread(
+        result = await run_claimed_form_thread(
             session,
             collect_credential,
             session.request_payload,
-            submitted_fields,
+            parsed.submitted_fields,
             context=session.tool_context,
-            scope=(
-                CredentialOwnerScope.team(session.tool_context.team_id or "")
-                if session.request_payload.get("owner_scope_kind") == "team"
-                else CredentialOwnerScope.user(
-                    session.tool_context.canonical_user_id or ""
-                )
+            scope=credential_collection_owner_scope(
+                session.request_payload,
+                team_id=session.tool_context.team_id,
+                canonical_user_id=session.tool_context.canonical_user_id,
             ),
+            expires_at=parsed.resolved_expires_at,
+            allow_expiry_change=True,
+            allow_drop_stored_records=True,
+            on_result=lambda done: record_credential_form_result(session, done, stored_status="credential_stored"),
+            log_ref=f"credential_collection {session_id[:12]}",
         )
-        content = dict(result.content or {})
-        if result.status == "success" and str(
-            session.request_payload.get("flow")
-            or session.request_payload.get("request_kind")
-            or ""
-        ).lower() in {
-            "manual_signup",
-            "signup_manual_fallback",
-            "manual_signup_fallback",
-        }:
-            content["status"] = "manual_signup_collected"
-        session.result = {"status": result.status, "content": content}
-        if result.error:
-            session.result["error"] = redact_text(result.error)
-        session.status = str(
-            content.get("status")
-            or (
-                "credential_stored"
-                if result.status == "success"
-                else "credential_unavailable"
-            )
-        )
-        session.used = result.status == "success"
         self._logger.info(
             "Credential collection form submitted. event=credential_collection_submitted credential_key=%s "
             "status=%s session_id_prefix=%s",
@@ -2101,15 +2035,11 @@ class SecureToolBrokerService:
         )
         if result.status != "success":
             details = redact_text(result.error or "Credential collection failed.")
-            body = (
-                '<section class="content-panel">'
-                '<p class="eyebrow">Secure Credential Collection</p>'
-                "<h1>Credential submission failed.</h1>"
-                f"{render_markdown_text(details, class_name='lede')}"
-                "</section>"
-            )
             return web.Response(
-                text=render_broker_auth_page("Credential Submission Failed", body),
+                text=render_credential_collection_failed_page(
+                    details,
+                    partial_write=bool((result.content or {}).get("partial_store_write")),
+                ),
                 content_type="text/html",
                 status=400,
             )
@@ -2346,14 +2276,6 @@ class SecureToolBrokerService:
         with credential_owner_context(owner_id):
             return callback(*args, **kwargs)
 
-    def _get_auth_session(self, provider: str, session_id: str) -> BrokerAuthSession:
-        """The open sign-in page; a used one-time form answers 410."""
-
-        session = self._find_auth_session(provider, session_id)
-        if session.used:
-            raise web.HTTPGone(text="Auth session has already been used.")
-        return session
-
     def _find_auth_session(self, provider: str, session_id: str) -> BrokerAuthSession:
         """The sign-in page, used or not (its status route reports how a used one ended)."""
 
@@ -2376,6 +2298,27 @@ class SecureToolBrokerService:
             )
         return session
 
+    def _auth_page_already_ended(
+        self, session_id: str, session: BrokerAuthSession, flow: Any, *, declined: bool | None
+    ) -> web.Response:
+        """A POST to a sign-in page that already ended: nothing is applied; the page shows how it ended.
+
+        A card and its own tab can both send a form (or Decline) that is no
+        longer current; answering with the ending lets the card shrink to its
+        note instead of showing an error until it expires.
+        """
+
+        self._logger.info(
+            "A form was sent to a sign-in page that already ended; nothing was applied. "
+            "event=broker_auth_form_already_ended provider=%s method=%s status=%s decline=%s session_id_prefix=%s",
+            session.provider,
+            session.method,
+            session.state.get("status") or "-",
+            "unknown" if declined is None else declined,
+            session_id[:12],
+        )
+        return web.Response(text=ended_sign_in_page(session, flow), content_type="text/html")
+
     def _ensure_flow_started(self, session: BrokerAuthSession, flow: Any) -> None:
         if session.process is not None or session.state.get("flow_started"):
             return
@@ -2392,9 +2335,12 @@ class SecureToolBrokerService:
     async def _handle_auth_form(self, request: web.Request) -> web.Response:
         provider = str(request.match_info["provider"] or "").strip().lower()
         session_id = str(request.match_info["session_id"] or "").strip()
-        session = self._get_auth_session(provider, session_id)
-        _require_auth_form_available(session)
+        session = self._find_auth_session(provider, session_id)
         flow = get_auth_flow(provider, session.method)
+        if session.used or session.state.get("status") == SIGN_IN_STATUS_DECLINED:
+            # Ended in this view or the other (card or own tab): show how (ended_pages).
+            return web.Response(text=ended_sign_in_page(session, flow), content_type="text/html")
+        require_auth_form_available(session)
         if flow is not None:
             self._ensure_flow_started(session, flow)
             return web.Response(text=flow.render(session), content_type="text/html")
@@ -2437,8 +2383,8 @@ class SecureToolBrokerService:
                 f"{html.escape(sign_in_command(X_SIGN_IN_PROVIDER))}.</p></section>"
             )
             return web.Response(text=render_broker_auth_page("X sign-in", body), content_type="text/html", status=404)
-        _claim_auth_form_submission(session, prune_expired=self._prune_auth_sessions)
-        await _run_claimed_form_thread(
+        claim_auth_form_submission(session, prune_expired=self._prune_auth_sessions)
+        await run_claimed_form_thread(
             session,
             self._run_as_owner,
             session.owner_canonical_user_id,
@@ -2468,7 +2414,7 @@ class SecureToolBrokerService:
             {
                 "provider": session.provider,
                 "method": session.method,
-                "status": status if status in {"success", "error"} else "pending",
+                "status": status if status in SIGN_IN_FINAL_STATUSES else "pending",
                 "expires_at": session.expires_at.isoformat(),
             }
         )
@@ -2480,7 +2426,7 @@ class SecureToolBrokerService:
   <section class="content-panel">
     <p class="eyebrow">GitHub</p>
     <h1>Authenticate broker-owned GitHub CLI access.</h1>
-    <p class="lede">This form submits a GitHub token directly to the secure tool broker. The token is not returned to the agent.</p>
+    <p class="lede broker-note">This form submits a GitHub token directly to the secure tool broker. The token is not returned to the agent.</p>
   </section>
   <section class="content-panel">
     <div class="note">For GitHub Projects v2 board access, the token must include <code>read:project</code> along with repository and organization scopes.</div>
@@ -2498,7 +2444,7 @@ class SecureToolBrokerService:
     </form>
   </section>"""
         return render_broker_auth_page(
-            "GitHub Broker Auth", body, script=SECRET_INPUT_TOGGLE_SCRIPT
+            "GitHub Broker Auth", body, script=SECRET_INPUT_TOGGLE_SCRIPT, decline=True
         )
 
     @staticmethod
@@ -2623,7 +2569,7 @@ class SecureToolBrokerService:
       <button type="submit">Import Google Tokens</button>
     </form>
   </section>"""
-        return render_broker_auth_page("Google Broker Auth", body)
+        return render_broker_auth_page("Google Broker Auth", body, decline=True)
 
     @staticmethod
     def _bitwarden_auth_form(session: BrokerAuthSession) -> str:
@@ -2684,15 +2630,25 @@ class SecureToolBrokerService:
     </form>
   </section>"""
         return render_broker_auth_page(
-            "Bitwarden Broker Auth", body, script=SECRET_INPUT_TOGGLE_SCRIPT
+            "Bitwarden Broker Auth", body, script=SECRET_INPUT_TOGGLE_SCRIPT, decline=True
         )
 
     async def _handle_submit_auth_form(self, request: web.Request) -> web.Response:
         provider = str(request.match_info["provider"] or "").strip().lower()
         session_id = str(request.match_info["session_id"] or "").strip()
-        session = self._get_auth_session(provider, session_id)
-        _require_auth_form_available(session)
+        session = self._find_auth_session(provider, session_id)
         flow = get_auth_flow(provider, session.method)
+        if session.used:
+            return self._auth_page_already_ended(session_id, session, flow, declined=None)
+        require_auth_form_available(session)
+        form = await request.post()
+        if session.used:
+            # Ended while this request's form was still arriving (a submission in the other view finished).
+            return self._auth_page_already_ended(session_id, session, flow, declined=is_decline(form))
+        if is_decline(form):
+            return await decline_auth_session(
+                session_id, session, flow, prune_expired=self._prune_auth_sessions, logger=self._logger
+            )
         if flow is not None:
             submit = getattr(flow, "submit", None)
             if submit is None:
@@ -2701,12 +2657,11 @@ class SecureToolBrokerService:
                     allowed_methods=("GET",),
                     text="This auth flow is completed through the external browser page.",
                 )
-            form = await request.post()
-            _claim_auth_form_submission(
+            claim_auth_form_submission(
                 session,
                 prune_expired=self._prune_auth_sessions,
             )
-            await _run_claimed_form_thread(
+            await run_claimed_form_thread(
                 session,
                 self._run_as_owner,
                 session.owner_canonical_user_id,
@@ -2718,25 +2673,33 @@ class SecureToolBrokerService:
             return web.Response(text=flow.render(session), content_type="text/html")
         if provider not in INTERACTIVE_AUTH_FORM_PROVIDERS:
             raise web.HTTPBadRequest(text=f"Unsupported auth provider: {provider}")
-        form = await request.post()
-        _claim_auth_form_submission(
+        claim_auth_form_submission(
             session,
             prune_expired=self._prune_auth_sessions,
         )
+        # Each worker's result is recorded before the claim is released (form_claims).
+        def record(done: ToolResult) -> None:
+            record_token_form_result(session, done)
+
+        log_ref = f"auth_{provider} {session_id[:12]}"
         user_timezone = str(form.get("user_timezone") or "").strip()
         if provider == "github":
             token = str(form.get("token") or "")
             hostname = str(form.get("hostname") or "").strip() or None
-            result = await _run_claimed_form_thread(
+            result = await run_claimed_form_thread(
                 session,
                 self._run_as_owner,
                 session.owner_canonical_user_id,
                 login_github_with_token,
                 token,
                 hostname=hostname,
+                on_result=record,
+                log_ref=log_ref,
             )
         elif provider == "google":
-            result = await _submit_google_form(session, form, team_id=self._access_gate.team_id)
+            result = await _submit_google_form(
+                session, form, team_id=self._access_gate.team_id, on_result=record, log_ref=log_ref
+            )
         else:
             server_url = str(form.get("server_url") or "").strip()
             master_password = str(form.get("master_password") or "")
@@ -2783,7 +2746,20 @@ class SecureToolBrokerService:
                 bitwarden_form_diagnostics["env_bw_session_present"],
             )
             if submit_mode == "defer_restart":
-                result = await _run_claimed_form_thread(
+
+                def record_restart_unlock(done: ToolResult) -> None:
+                    # What a later view shows is part of the result: recorded before the claim ends.
+                    record_token_form_result(session, done)
+                    content = dict(done.content or {})
+                    if done.status == "success" and content.get("action") == BITWARDEN_RESTART_UNLOCK_ACTION:
+                        session.state[BITWARDEN_RESTART_UNLOCK_STATE] = {
+                            "pending_file": str(content.get("pending_file") or ""),
+                            "expires_at": _format_epoch_seconds_for_display(
+                                content.get("expires_at_epoch"), user_timezone=user_timezone
+                            ),
+                        }
+
+                result = await run_claimed_form_thread(
                     session,
                     self._run_as_owner,
                     session.owner_canonical_user_id,
@@ -2792,6 +2768,8 @@ class SecureToolBrokerService:
                     client_id=client_id,
                     client_secret=client_secret,
                     server_url=server_url,
+                    on_result=record_restart_unlock,
+                    log_ref=log_ref,
                 )
                 if result.status == "success":
                     content = dict(result.content or {})
@@ -2805,7 +2783,7 @@ class SecureToolBrokerService:
                         content.get("client_secret_present", "-"),
                     )
             else:
-                result = await _run_claimed_form_thread(
+                result = await run_claimed_form_thread(
                     session,
                     self._run_as_owner,
                     session.owner_canonical_user_id,
@@ -2814,6 +2792,8 @@ class SecureToolBrokerService:
                     client_id=client_id,
                     client_secret=client_secret,
                     server_url=server_url,
+                    on_result=record,
+                    log_ref=log_ref,
                 )
             if result.status != "success":
                 content = dict(result.content or {})
@@ -2821,10 +2801,7 @@ class SecureToolBrokerService:
                 result = ToolResult(
                     status=result.status, content=content, error=result.error
                 )
-        session.used = True
-        # Read by the status route, which the gateway's /link watcher polls.
-        session.state["status"] = "success" if result.status == "success" else "error"
-        display_name = AUTH_PROVIDER_DISPLAY_NAMES.get(provider, provider.title())
+        display_name = auth_display_name(provider)
         if result.status != "success":
             details = self._auth_failure_details(result)
             self._logger.warning(
@@ -2852,58 +2829,47 @@ class SecureToolBrokerService:
                 content_type="text/html",
                 status=400,
             )
-        if (
-            provider == "bitwarden"
-            and result.status == "success"
-            and str((result.content or {}).get("action") or "")
-            == "pending_restart_unlock.saved"
-        ):
-            content = dict(result.content or {})
-            expires_at = _format_epoch_seconds_for_display(
-                content.get("expires_at_epoch"), user_timezone=user_timezone
-            )
-            body = (
-                '<section class="content-panel">'
-                '<p class="eyebrow">Bitwarden</p>'
-                "<h1>Bitwarden restart unlock saved.</h1>"
-                '<p class="lede">Restart the broker or container now. On startup, the broker will complete Bitwarden login, verify the session, write <code>BW_SESSION_FILE</code>, and delete the pending request.</p>'
-                f"<p>Pending file: <code>{html.escape(str(content.get('pending_file') or ''))}</code></p>"
-                f"<p>Expires at: <code>{html.escape(expires_at)}</code></p>"
-                "</section>"
-            )
-            return web.Response(
-                text=render_broker_auth_page("Bitwarden restart unlock saved", body),
-                content_type="text/html",
-            )
+        if provider == "bitwarden" and str((result.content or {}).get("action") or "") == BITWARDEN_RESTART_UNLOCK_ACTION:
+            # The same page every later view shows (ended_pages), from what record_restart_unlock kept.
+            return web.Response(text=ended_sign_in_page(session, flow), content_type="text/html")
         if provider == "google" and session.method == GOOGLE_TEAM_CLIENT_METHOD:
-            body = (
-                '<section class="content-panel">'
-                '<p class="eyebrow">Google</p>'
-                "<h1>The team's Google sign-in app is stored.</h1>"
-                f'<p class="lede">People who have not signed in yet run <code>{sign_in_command("google")}</code>. '
-                "A sign-in made through a different app must be made again.</p>"
-                f"{render_close_page_button()}"
-                "</section>"
-            )
-            return web.Response(
-                text=render_broker_auth_page("Google sign-in app stored", body),
-                content_type="text/html",
-            )
+            return web.Response(text=google_team_client_stored_page(), content_type="text/html")
         self._logger.info("%s broker auth form completed successfully.", provider)
-        success_body = (
-            '<section class="content-panel">'
-            f'<p class="eyebrow">{html.escape(display_name)}</p>'
-            f"<h1>{html.escape(display_name)} authentication complete.</h1>"
-            '<p class="lede">You can close this browser tab and retry the agent task.</p>'
-            f"{render_close_page_button()}"
-            "</section>"
-        )
-        return web.Response(
-            text=render_broker_auth_page(
-                f"{display_name} authentication complete", success_body
-            ),
-            content_type="text/html",
-        )
+        return web.Response(text=token_sign_in_success_page(provider), content_type="text/html")
+
+
+# A collection request of these kinds that stored the credential reports "manual_signup_collected".
+_MANUAL_SIGNUP_FLOWS = frozenset({"manual_signup", "signup_manual_fallback", "manual_signup_fallback"})
+
+
+def record_credential_form_result(
+    session: CredentialCollectionSession, result: ToolResult, *, stored_status: str
+) -> None:
+    """Record what a credential collection or deletion did (``run_claimed_form_thread(on_result=...)``).
+
+    A success ends the form (``used``); a failure leaves it open to try again.
+    """
+
+    content = dict(result.content or {})
+    flow = str(session.request_payload.get("flow") or session.request_payload.get("request_kind") or "").lower()
+    if result.status == "success" and flow in _MANUAL_SIGNUP_FLOWS:
+        content["status"] = "manual_signup_collected"
+    session.result = {"status": result.status, "content": content}
+    if result.error:
+        session.result["error"] = redact_text(result.error)
+    session.status = str(
+        content.get("status") or (stored_status if result.status == "success" else "credential_unavailable")
+    )
+    session.used = result.status == "success"
+
+
+def credential_collection_ended_page(session: CredentialCollectionSession) -> str:
+    """A used credential form's page: declined, or how it succeeded (stored or deleted)."""
+
+    if session.status == CREDENTIAL_DECLINED:
+        deletion = SecureToolBrokerService._is_credential_deletion_request(session.request_payload)
+        return declined_page("Secure Credential Deletion" if deletion else "Secure Credential Collection")
+    return SecureToolBrokerService._credential_collection_success_html(session)
 
 
 def resolve_bind_from_base_url(base_url: str | None) -> tuple[str, int]:
@@ -2923,11 +2889,21 @@ async def run_secure_tool_broker(
     token: str,
     access_gate: BrokerAccessGate,
     mcp_config: BrokerMCPConfig | None = None,
+    execution_ssh_config: BrokerExecutionSSHConfig | None = None,
     tool_setup_recheck_days: int = 0,
+    web_chat_origin: str | None = None,
+    api_request_user_agent: str = DEFAULT_API_REQUEST_USER_AGENT,
+    trust_reader: Any = None,
 ) -> None:
     # A token left in the environment would be a team-wide credential for a
-    # per-person tool; refuse to start and name the sign-in that replaces it.
+    # per-person tool, and 0.9 signing keys are private keys removed in 0.10;
+    # refuse to start and name the variables that must be unset.
     reject_removed_tool_credential_env_vars()
+    reject_removed_signing_key_env_vars()
+    reject_removed_nats_auth_env_vars()
+    # Warn once per legacy env-backed catalog entry so upgraded instances name
+    # every entry that must be re-entered or deleted without blocking startup.
+    await asyncio.to_thread(warn_legacy_env_catalog_credentials)
     bitwarden_server_url = bitwarden_server_url_from_env()
     if bitwarden_server_url:
         config_result = await asyncio.to_thread(
@@ -2986,7 +2962,20 @@ async def run_secure_tool_broker(
         token=token,
         access_gate=access_gate,
         mcp_config=mcp_config,
+        execution_ssh_config=execution_ssh_config,
+        web_chat_origin=web_chat_origin,
+        api_request_user_agent=api_request_user_agent,
     )
+    if web_chat_origin:
+        LOGGER.info(
+            "Broker pages may show inside Web Chat. event=broker_card_view_origin web_chat_origin=%s",
+            web_chat_origin,
+        )
+    else:
+        LOGGER.info(
+            "Broker pages open only in their own tab: the Web Chat is off or its address is unknown. "
+            "event=broker_card_view_off",
+        )
     hosted_site = await start_aiohttp_site(
         service.build_app(),
         host=host,
@@ -2999,9 +2988,21 @@ async def run_secure_tool_broker(
         hosted_site.base_url,
         __file__,
     )
+    trust_stop = asyncio.Event()
+    trust_task = (
+        asyncio.create_task(trust_reader.watch_and_refresh(trust_stop), name="broker-trust-reader")
+        if trust_reader is not None
+        else None
+    )
     try:
-        # Runs forever: the periodic re-check of ready tool setups
-        # (security_layer.tool_setup_recheck_days; 0 only sleeps).
-        await run_rechecks(access_gate, every_days=tool_setup_recheck_days)
+        # Runs forever: the broker's single periodic janitor (expired credentials,
+        # link revocation and notices, per-tenant Sealbox cleanup, and ready tool
+        # setup re-checks when security_layer.tool_setup_recheck_days > 0).
+        await run_broker_janitor(access_gate, tool_setup_recheck_days=tool_setup_recheck_days)
     finally:
+        trust_stop.set()
+        if trust_task is not None:
+            trust_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await trust_task
         await hosted_site.cleanup()

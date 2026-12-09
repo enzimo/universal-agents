@@ -79,8 +79,10 @@ Use this skill before calling the Universal Agents `shell` tool.
   and the shared `agents/` folder, plus any folder you were given, read-only
   where you may only read. It also gets a private temporary `HOME`/`TMPDIR`
   that is deleted after the command, and reads operating-system and
-  interpreter files. A folder with a blocked subfolder inside it is left out
-  entirely; the result's sandbox note says so.
+  interpreter files. A folder with a blocked folder or file inside it, a folder
+  whose path contains a symbolic link, a folder whose stored spelling does not
+  match the path on disk, or a path that is not a folder the
+  runtime can open is left out entirely; the result's sandbox note says so.
 - The network is open: every agent has internet access (`fn:internet`) unless
   a person blocked it for the agent type, the agent, themselves or the team.
   With a block, TCP connections and listening sockets fail with a permission
@@ -127,11 +129,9 @@ Use this skill before calling the Universal Agents `shell` tool.
   for this task, or the default `until_revoked` when the work recurs. A
   one-time `code:unconfined` grant covers one `shell` or `python_env` call (all
   commands in that call).
-- When TeamLead may hand the access on, you get it at once. Otherwise the call
-  returns `status: "waiting"` and your task pauses until a person decides in
-  the Inbox, then resumes on a fresh turn with a note stating the decision (do
-  not call `request_access` a second time). Never ask people to grant access in
-  chat.
+- When TeamLead may hand the access on, you get it at once. Otherwise your task
+  pauses until a person decides in the Inbox, and the call returns the
+  decision. Never ask people to grant access in chat.
 - Retry the exact command only when the result says `granted`. An approval for
   reading only does not cover a command that needs write access, and an
   approval for this task only ends with the task.
@@ -153,3 +153,9 @@ Use this skill before calling the Universal Agents `shell` tool.
 - Treat folder-path, credential-command, loopback-target, and environment
   validation failures as policy decisions, not commands to evade with nested
   shells or alternate executables.
+- Before running a `shell` or `python_env` command, the runtime checks for live
+  shared-work claims inside folders the command may write to. If another request
+  holds a claim there, the call returns `reason_code=claims_in_writable_folders`
+  with the active claims and notes. Review them and either call again with
+  `claims_seen=true` when the command will not collide, wait with
+  `shared_work(action="wait")`, or work in another folder.

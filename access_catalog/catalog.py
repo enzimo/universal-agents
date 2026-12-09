@@ -72,9 +72,29 @@ PROCEDURE_HANDLERS_FILE = (
 )
 INSTALLED_PROCEDURE_PREFIX = "installed_permission."
 UNREGISTERED_FUNCTION_TOOL = "fn:unregistered"
+# Operation name used when a CLI passthrough argument list fails parsing. The
+# private Rust classifier uses the same name, so it stays as it is. A listed
+# command (or command group) may also be called "unparsed", so the resolution's
+# ``command_line_rejected`` flag, not this name, marks a parse failure.
+UNPARSED_COMMAND_OPERATION = "command:unparsed"
 # The one secure_cli action of an installed CLI: run a checked argument list.
 INSTALLED_CLI_ACTION = "exec"
 UNLISTED_WEB_TOOL = "http:unlisted"
+EXECUTION_CONTROL_TOOL_ID = "fn:execution_control"
+# Broker-backed agent functions whose pre-tool hook bundles the backing broker
+# check into decide_all and forwards the call's verified call_operation_id so
+# the broker claims the hook-held one-time use once.
+FUNCTION_BACKING_BROKER_TOOLS: Mapping[str, str] = {
+    "exa_search": "http:exa",
+    "exa_get_contents": "http:exa",
+    "brave_web_search_artifact": "http:brave-search",
+    "brave_llm_context_artifact": "http:brave-search",
+    "capture_web_screenshot": "http:crawl4ai",
+    "set_up_tools": "procedure:tool_setup",
+}
+BROKER_HOOK_HANDOFF_TOOL_IDS: frozenset[str] = frozenset(
+    {EXECUTION_CONTROL_TOOL_ID, *FUNCTION_BACKING_BROKER_TOOLS.values()}
+)
 # Every installed MCP server's tool joins this set (declared in functions.yaml;
 # members hold it as a standard set, access_control.standard_grants).
 MCP_SERVERS_TOOL_SET = "mcp_servers"
@@ -120,11 +140,17 @@ class FunctionBinding:
     # model step (ChangeRecordKind); None changes no such record.
     record_kind: ChangeRecordKind | None = None  # fixed-level functions
     record_kinds: Mapping[str, ChangeRecordKind] = field(default_factory=dict)  # by argument value
-    # Whether calling this function may pause the turn on a durable wait
-    # (runs first sequentially in ChangesFirstToolExecutor so later calls in
-    # the step are skipped when the wait begins).
-    pauses_turn: bool = False  # fixed-level functions
-    pauses_turn_values: frozenset[str] = field(default_factory=frozenset)  # by argument value
+    # Whether this function keeps its full definition in tool-index setups
+    # (functions.yaml "always_shown", custom_agents.tool_presentation).
+    always_shown: bool = False
+    # Optional inputs rendered on the function's compact index line (functions.yaml
+    # "key_inputs", custom_agents.tool_index) when a model commonly needs them.
+    key_inputs: tuple[str, ...] = ()
+    # Whether this function pauses the running task with a local Strands interrupt
+    # (so it cannot run inside a tool script, custom_agents.tool_index).
+    pauses_task: bool = False
+    # For argument-dispatched functions, specific argument values that pause the task.
+    pauses_task_values: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -150,8 +176,9 @@ def _level(value: Any, *, where: str) -> AccessLevel:
 # ``record_kind: none``: the operation changes something, but no record whose
 # changes run first in a model step.
 NO_RECORD_KIND = "none"
-_FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind", "pauses_turn"})
-_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds", "pauses_turn"})
+_COMMON_FUNCTION_KEYS = frozenset({"always_shown", "key_inputs", "pauses_task"})
+_FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind"}) | _COMMON_FUNCTION_KEYS
+_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds", "pauses_task_values"}) | _COMMON_FUNCTION_KEYS
 
 
 def _record_kind(value: Any, *, where: str) -> ChangeRecordKind | None:
@@ -172,41 +199,70 @@ def _check_keys(spec: Mapping[str, Any], allowed: frozenset[str], required: set[
         raise CatalogError(f"{where}: missing keys {missing}")
 
 
+def _bool_flag(spec: Mapping[str, Any], key: str, *, where: str) -> bool:
+    if key not in spec:
+        return False
+    value = spec[key]
+    if not isinstance(value, bool):
+        raise CatalogError(f"{where}: {key} must be a boolean, not {value!r}")
+    return value
+
+
+def _key_inputs(spec: Mapping[str, Any], *, where: str) -> tuple[str, ...]:
+    if "key_inputs" not in spec:
+        return ()
+    raw = spec["key_inputs"]
+    if not isinstance(raw, list) or not raw:
+        raise CatalogError(f"{where}: key_inputs must be a non-empty list of input names")
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise CatalogError(f"{where}: key_inputs entries must be non-empty strings without padding, not {item!r}")
+        if item in seen:
+            raise CatalogError(f"{where}: duplicate key_inputs entry {item!r}")
+        seen.add(item)
+        cleaned.append(item)
+    return tuple(cleaned)
+
+
 def _function_binding(
     tool_id: str, function: str, spec: Any
 ) -> tuple[FunctionBinding, dict[str, ChangeRecordKind | None]]:
     """One function's binding, and the record kinds its operations declare (None for ``none``).
 
-    A function is ``function: level``, ``function: {level, record_kind}``, or
-    ``function: {argument, values, record_kinds}`` with a level per argument
+    A function is ``function: level``, ``function: {level, record_kind, always_shown, key_inputs, pauses_task}``, or
+    ``function: {argument, values, record_kinds, always_shown, key_inputs, pauses_task}`` with a level per argument
     value and a record kind per changing value.
     """
 
     where = f"{tool_id}.{function}"
     if not isinstance(spec, Mapping):
         return FunctionBinding(tool_id, function, level=_level(spec, where=where)), {}
+    always_shown = _bool_flag(spec, "always_shown", where=where)
+    pauses_task = _bool_flag(spec, "pauses_task", where=where)
+    key_inputs = _key_inputs(spec, where=where)
     if "argument" not in spec:
         _check_keys(spec, _FIXED_FUNCTION_KEYS, {"level"}, where=where)
-        pauses_turn = spec.get("pauses_turn", False)
-        if not isinstance(pauses_turn, bool):
-            raise CatalogError(f"{where}: pauses_turn must be a boolean")
         if "record_kind" not in spec:
-            return (
-                FunctionBinding(
-                    tool_id,
-                    function,
-                    level=_level(spec["level"], where=where),
-                    pauses_turn=pauses_turn,
-                ),
-                {},
+            binding = FunctionBinding(
+                tool_id,
+                function,
+                level=_level(spec["level"], where=where),
+                always_shown=always_shown,
+                key_inputs=key_inputs,
+                pauses_task=pauses_task,
             )
+            return binding, {}
         kind = _record_kind(spec["record_kind"], where=where)
         binding = FunctionBinding(
             tool_id,
             function,
             level=_level(spec["level"], where=where),
             record_kind=kind,
-            pauses_turn=pauses_turn,
+            always_shown=always_shown,
+            key_inputs=key_inputs,
+            pauses_task=pauses_task,
         )
         return binding, {function: kind}
     _check_keys(spec, _ARGUMENT_FUNCTION_KEYS, {"argument", "values"}, where=where)
@@ -215,20 +271,35 @@ def _function_binding(
     unknown = sorted(set(kinds) - set(values))
     if unknown:
         raise CatalogError(f"{where}: record kinds for values it does not take: {unknown}")
-    raw_pauses = spec.get("pauses_turn") or ()
-    if isinstance(raw_pauses, (str, bytes)) or not isinstance(raw_pauses, Iterable):
-        raise CatalogError(f"{where}: pauses_turn for an argument-dispatched function must be a list of values")
-    pauses_values = frozenset(str(value).strip().lower() for value in raw_pauses)
-    unknown_pauses = sorted(pauses_values - set(values))
-    if unknown_pauses:
-        raise CatalogError(f"{where}: pauses_turn for values it does not take: {unknown_pauses}")
+    raw_pause_vals = spec.get("pauses_task_values")
+    pauses_task_values: frozenset[str] = frozenset()
+    if raw_pause_vals is not None:
+        if not isinstance(raw_pause_vals, list):
+            raise CatalogError(f"{where}: pauses_task_values must be a list of strings")
+        parsed_pause: list[str] = []
+        seen_pause: set[str] = set()
+        for item in raw_pause_vals:
+            if not isinstance(item, str) or not item.strip() or item != item.strip():
+                raise CatalogError(f"{where}: pauses_task_values entries must be non-empty strings, not {item!r}")
+            low = item.lower()
+            if low in seen_pause:
+                raise CatalogError(f"{where}: duplicate pauses_task_values entry {item!r}")
+            seen_pause.add(low)
+            parsed_pause.append(low)
+        unknown_pause = sorted(seen_pause - {v.lower() for v in values})
+        if unknown_pause:
+            raise CatalogError(f"{where}: pauses_task_values for values it does not take: {unknown_pause}")
+        pauses_task_values = frozenset(parsed_pause)
     binding = FunctionBinding(
         tool_id,
         function,
         argument=str(spec["argument"]),
         values=values,
         record_kinds={value: kind for value, kind in kinds.items() if kind is not None},
-        pauses_turn_values=pauses_values,
+        always_shown=always_shown,
+        key_inputs=key_inputs,
+        pauses_task=pauses_task,
+        pauses_task_values=pauses_task_values,
     )
     return binding, {f"{function}.{value}": kind for value, kind in kinds.items()}
 
@@ -318,6 +389,12 @@ class ToolCatalog:
     # Tools whose functions load on request (functions.yaml "on_request",
     # custom_agents.tool_loading): tool id -> the functions that stay shown.
     on_request: dict[str, frozenset[str]] = field(default_factory=dict)
+    # Tools whose full definitions every agent keeps when its tools are shown
+    # through an index (functions.yaml "always_shown", custom_agents.tool_presentation).
+    always_shown: set[str] = field(default_factory=set)
+    # Individual functions that keep full definitions in tool-index setups
+    # (functions.yaml per-function "always_shown: true").
+    always_shown_functions: set[str] = field(default_factory=set)
     http_hosts: dict[str, str] = field(default_factory=dict)
     # Web API tools of services the instance runs itself: the exact origin
     # (scheme://host:port) -> tool id. Such a tool is never matched by host
@@ -359,6 +436,8 @@ class ToolCatalog:
                 raise CatalogError(f"Function {function!r} is listed twice.")
             binding, kinds = _function_binding(tool_id, str(function), spec)
             self.functions[function] = binding
+            if binding.always_shown:
+                self.always_shown_functions.add(str(function))
             declared.update(kinds)
             if binding.argument is None:
                 assert binding.level is not None
@@ -380,6 +459,26 @@ class ToolCatalog:
             level = _level(spec, where=f"{tool_id}.changes.{kind}")
             self.changes[str(kind)] = (tool_id, level)
             operations.append(OperationDefinitionV1(name=change_operation(str(kind)), level=level))
+        broker_provider = str(raw.get("broker_provider") or "").strip()
+        broker_actions = raw.get("broker_actions") or {}
+        if broker_actions and not broker_provider:
+            raise CatalogError(f"{tool_id}: broker_actions requires broker_provider.")
+        existing_ops = {op.name: op.level for op in operations}
+        for action, spec in broker_actions.items():
+            action_name = str(action)
+            key = (broker_provider, action_name)
+            if key in self.broker_actions:
+                raise CatalogError(f"Broker action {broker_provider}.{action_name} is listed twice.")
+            level = _level(spec, where=f"{tool_id}.broker_actions.{action_name}")
+            if action_name in existing_ops and existing_ops[action_name] is not level:
+                raise CatalogError(
+                    f"{tool_id}: broker action {action_name!r} level ({level.value}) does not match "
+                    f"function level ({existing_ops[action_name].value})."
+                )
+            self.broker_actions[key] = BrokerActionBinding(tool_id, broker_provider, action_name, level=level)
+            if action_name not in existing_ops:
+                existing_ops[action_name] = level
+                operations.append(OperationDefinitionV1(name=action_name, level=level))
         self.add_tool(ToolDefinitionV1(**_tool_fields(raw, operations)))
 
     def _load_broker_tool(self, raw: Mapping[str, Any]) -> None:
@@ -433,6 +532,7 @@ class ToolCatalog:
             self.not_offered.update(str(name) for name in data.get("not_offered") or ())
             for tool_id, entry in (data.get("on_request") or {}).items():
                 self.on_request[str(tool_id)] = frozenset(str(name) for name in (entry or {}).get("keep_shown") or ())
+            self.always_shown.update(str(tool_id) for tool_id in data.get("always_shown") or ())
             for raw_set in data.get("tool_sets") or ():
                 tool_set = ToolSetDefinitionV1(**raw_set)
                 self.tool_sets[tool_set.tool_set_id] = tool_set
@@ -609,6 +709,13 @@ class ToolCatalog:
                 tool.kind is ToolKind.CODE or tool.owner_scope is not OwnerScope.TEAM
             ):
                 raise CatalogError(f"{tool.tool_id}: code, platform and administrator-only tools are never standard.")
+            # A person's own tool is opened to agents only by that person
+            # (OwnerScope.PERSON): a tool set would give it by role instead.
+            if tool.owner_scope is OwnerScope.PERSON and tool.tool_sets:
+                raise CatalogError(f"{tool.tool_id}: a person's own tool belongs to no tool set.")
+        hidden_always = sorted(self.not_offered & self.always_shown_functions)
+        if hidden_always:
+            raise CatalogError(f"Functions cannot be both not_offered and always_shown: {hidden_always}")
         self._validate_prerequisites()
 
     def _validate_prerequisites(self) -> None:
@@ -690,6 +797,18 @@ class ToolCatalog:
             source=ClassificationSource.TRUSTED if level else ClassificationSource.UNREVIEWED,
         )
 
+    def single_function_group_target(self, target: str, *, exclude_groups: frozenset[str] = frozenset({"fn:skills"})) -> str:
+        """Resolve a catalog tool group id with exactly one offered function to that function; otherwise return ``target``."""
+
+        if ":" not in target or target not in self.tools or target.startswith("mcp:") or target in exclude_groups:
+            return target
+        candidates = [
+            name
+            for name, item in self.functions.items()
+            if item.tool_id == target and name not in self.not_offered
+        ]
+        return candidates[0] if len(candidates) == 1 else target
+
     def record_kind(self, function: str, arguments: Mapping[str, Any] | None = None) -> ChangeRecordKind | None:
         """The kind of record a function call changes, when its changes run first in a model step."""
 
@@ -701,16 +820,18 @@ class ToolCatalog:
         value = str((arguments or {}).get(binding.argument) or "").strip().lower()
         return binding.record_kinds.get(value)
 
-    def pauses_turn(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
-        """Whether calling ``function`` with ``arguments`` may pause the turn on a durable wait."""
+    def pauses_task(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether a function call pauses its task for a decision or wait (runs one at a time, C22)."""
 
         binding = self.functions.get(function)
         if binding is None:
             return False
-        if binding.argument is None:
-            return binding.pauses_turn
-        value = str((arguments or {}).get(binding.argument) or "").strip().lower()
-        return value in binding.pauses_turn_values
+        if binding.pauses_task:
+            return True
+        if binding.argument is not None and binding.pauses_task_values:
+            value = str((arguments or {}).get(binding.argument) or "").strip().lower()
+            return value in binding.pauses_task_values
+        return False
 
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""
@@ -763,10 +884,11 @@ class ToolCatalog:
             except ValueError as exc:
                 return OperationResolutionV1(
                     tool_id=binding.tool_id,
-                    operation="command:unparsed",
+                    operation=UNPARSED_COMMAND_OPERATION,
                     level=AccessLevel.FULL,
                     source=ClassificationSource.UNREVIEWED,
                     detail=str(exc)[:500],
+                    command_line_rejected=True,
                 )
             return self.resolve_command_line(binding.tool_id, table, argv)
         assert binding.level is not None
@@ -778,15 +900,16 @@ class ToolCatalog:
         policy = self.cli_policies.get(table) or load_cli_policy(table)
         try:
             parsed = parse_command_line(list(argv), policy.table)
+            level = classify_passthrough(policy, parsed)
         except CommandLineRejected as exc:
             return OperationResolutionV1(
                 tool_id=tool_id,
-                operation="command:unparsed",
+                operation=UNPARSED_COMMAND_OPERATION,
                 level=AccessLevel.FULL,
                 source=ClassificationSource.UNREVIEWED,
                 detail=str(exc)[:500],
+                command_line_rejected=True,
             )
-        level = classify_passthrough(policy, parsed)
         known = policy.table.level_for(parsed.command_path) is not None or parsed.command_path == ("api",)
         return OperationResolutionV1(
             tool_id=tool_id,
@@ -931,9 +1054,9 @@ class CatalogSource:
 
     Instance tool definitions, MCP connection records and confirmed MCP levels
     change while the process runs; ``current()`` reloads the catalog when any of
-    those files change (their names, device/inode numbers, sizes and modification
-    times), so a newly confirmed level or connection is decided on the next
-    request. A reload that fails keeps the previous catalog and logs the error.
+    those files change (their names, sizes and modification times), so a newly
+    confirmed level or connection is decided on the next request. A reload that
+    fails keeps the previous catalog and logs the error.
     """
 
     def __init__(
@@ -944,13 +1067,13 @@ class CatalogSource:
     ) -> None:
         self._root = Path(instance_root).expanduser().resolve() if instance_root else None
         self._service_urls = dict(service_urls or {})
-        self._fingerprint: tuple[tuple[str, int, int, int, int], ...] | None = None
+        self._fingerprint: tuple[tuple[str, int, int], ...] | None = None
         self._catalog: ToolCatalog | None = None
 
-    def _current_fingerprint(self) -> tuple[tuple[str, int, int, int, int], ...]:
+    def _current_fingerprint(self) -> tuple[tuple[str, int, int], ...]:
         if self._root is None:
             return ()
-        entries: list[tuple[str, int, int, int, int]] = []
+        entries: list[tuple[str, int, int]] = []
         for directory in _instance_paths(self._root):
             if not directory.is_dir():
                 continue
@@ -959,7 +1082,7 @@ class CatalogSource:
                     stat = path.stat()
                 except OSError:
                     continue
-                entries.append((str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
+                entries.append((str(path), stat.st_size, stat.st_mtime_ns))
         return tuple(entries)
 
     def current(self) -> ToolCatalog:
@@ -980,6 +1103,7 @@ class CatalogSource:
 
 
 __all__ = [
+    "BROKER_HOOK_HANDOFF_TOOL_IDS",
     "CHANGE_OPERATION_PREFIX",
     "CRAWL4AI_URL_SETTING",
     "DEFAULT_SERVICE_URLS",
@@ -987,10 +1111,13 @@ __all__ = [
     "CatalogError",
     "CatalogSource",
     "DEFINITIONS_DIR",
+    "EXECUTION_CONTROL_TOOL_ID",
+    "FUNCTION_BACKING_BROKER_TOOLS",
     "FunctionBinding",
     "MCP_SERVERS_TOOL_SET",
     "ToolCatalog",
     "UNLISTED_WEB_TOOL",
+    "UNPARSED_COMMAND_OPERATION",
     "UNREGISTERED_FUNCTION_TOOL",
     "builtin_tool_ids",
     "change_operation",

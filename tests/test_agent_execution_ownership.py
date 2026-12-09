@@ -103,7 +103,6 @@ def host(tmp_path, monkeypatch):
         test_task_id=None,
         _logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
-        _publish_presence_status=AsyncMock(),
         _notify_context_after_turn=AsyncMock(),
         _send_task_error_response=AsyncMock(),
         _complete_task_and_schedule_aar_review=complete,
@@ -231,57 +230,65 @@ async def test_cancelled_owner_finishes_sdk_cleanup_before_waiter_starts(host):
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
-    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message, handle_task_steering_message
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
-    from tests.broker_access_support import (
-        forget_task_context_keys,
-        signed_guidance_meta,
-        use_gateway_key,
-    )
+@pytest.mark.parametrize("drained", [False, True], ids=["direct", "queued"])
+async def test_a_turn_reports_busy_when_it_starts_and_idle_when_it_ends(host, drained):
+    """Web Chat's activity mesh hears of work as it starts and ends: the agent's record follows
+    each change at once (custom_agents.agent_host), through its own state refresh."""
 
-    use_gateway_key(monkeypatch)
-    try:
-        task = add_task(host, "guided")
-        host.task_manager.get_task_info(task.task_id).meta.conversation_id = "conv_guided"
-        host.mid_turn_steering = {"enabled": True}
-        host._pending_proactive_task_steering = {}
-        host._processed_task_steering_ids = set()
-        host._consumed_task_steering_ids = {}
-        steering = TaskSteering(
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id=task.task_id,
-            conversation_id="conv_guided",
+    seen = []
+
+    async def refresh(*, is_exiting=False):
+        seen.append((host.is_executing, is_exiting))
+
+    host._refresh_self_agent_state = refresh
+    original = Task(task_id="original", task_type=MessageMetaType.REQUEST, problem_statement="original")
+    host.provider.release.set()
+    if drained:
+        add_task(host, original.task_id)
+        assert await asyncio.wait_for(host._check_and_process_next_task(), 3)
+    else:
+        await asyncio.wait_for(host.run_turn(original, MessageHeader(), MessageMeta()), 3)
+    # A repeated report of the same state writes nothing (the host writes on change).
+    changes = [state for index, state in enumerate(seen) if index == 0 or seen[index - 1] != state]
+    assert changes == [(True, False), (False, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
+    from custom_agents import task_steering_runtime
+    from custom_agents.task_steering_runtime import apply_person_task_steer, consume_pending_proactive_guidance_message
+
+    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    task = add_task(host, "guided")
+    host.mid_turn_steering = {"enabled": True}
+    host._pending_proactive_task_steering = {}
+    host._processed_task_steering_ids = set()
+    host._consumed_task_steering_ids = {}
+    async def _no_files(*_args, **_kwargs):
+        return []
+    await apply_person_task_steer(
+        host,
+        task_info=host.task_manager.get_task_info(task.task_id),
+        decoded=SimpleNamespace(
+            steer_id="steer_budget_1",
             guidance_text="Use the revised budget.",
-        )
-        await handle_task_steering_message(
-            host,
-            steering,
-            MessageHeader(from_agent_id="gateway"),
-            signed_guidance_meta(
-                steering,
-                team_id=host.team_id,
-                task_id=task.task_id,
-                conversation_id="conv_guided",
-                person_id=None,
-                is_response_requested=False,
-            ),
-        )
-        read = []
-        async def invoke(content, _header, _meta):
-            read.append(await consume_pending_proactive_guidance_message(host, content.task_id))
-            if len(read) == 1:
-                raise RuntimeError("provider failed before recording a decision")
-            return Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE)
-        host.turn_executor.process_llm_interaction = invoke
-        with pytest.raises(RuntimeError, match="before recording a decision"):
-            await host.run_turn(task, MessageHeader(), MessageMeta())
+            attachments=(),
+            replied_message=None,
+        ),
+        keep_files=_no_files,
+    )
+    read = []
+    async def invoke(content, _header, _meta):
+        read.append(await consume_pending_proactive_guidance_message(host, content.task_id))
+        if len(read) == 1:
+            raise RuntimeError("provider failed before recording a decision")
+        return Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE)
+    host.turn_executor.process_llm_interaction = invoke
+    with pytest.raises(RuntimeError, match="before recording a decision"):
         await host.run_turn(task, MessageHeader(), MessageMeta())
-        assert len(read) == 2
-        assert all("Use the revised budget." in guidance for guidance in read)
-    finally:
-        forget_task_context_keys()
+    await host.run_turn(task, MessageHeader(), MessageMeta())
+    assert len(read) == 2
+    assert all("Use the revised budget." in guidance for guidance in read)
 
 
 @pytest.mark.asyncio

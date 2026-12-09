@@ -43,13 +43,64 @@ behaviors made that pattern block callers for seconds:
   the next write. Each connection also sets ``synchronous=NORMAL`` before the
   switch, which saves
   one of its flushes.
+- Every connection then commits with ``synchronous=FULL`` (``SQLITE_SYNCHRONOUS``):
+  a commit reaches the disk before it returns. Stores record a message before
+  it is published and admit work before its delivery is acknowledged, so a
+  commit that a power loss could undo would lose work that NATS already
+  treated as stored or delivered. ``NORMAL`` in WAL mode can lose the last
+  commits on power loss (a crashed process loses none). The setting is per
+  connection, and the task history path is a setting, so it applies to every
+  database this module opens rather than to one file name; the broker's
+  credential catalog opens its file itself and applies the same setup
+  (``configure_sqlite_connection``). On macOS a plain
+  flush can stay in the drive's cache, so connections there also set
+  ``fullfsync`` and ``checkpoint_fullfsync``.
+- Flushing before sending (decision 82, refining 75). A trivial agent task made
+  31 commits between receiving its task and publishing its reply (task
+  snapshots and history, the outbox's steps, conversation, agent status), and
+  a per-call connection's first flush also flushes the folder: about 62 disk
+  flushes, 0.3 s per task on a local container disk, and "database is locked"
+  for other writers on a disk that takes 0.6 s per flush. Only the moment
+  something leaves the process needs those records on the disk. So an agent
+  process (``defer_flushes_until_sent``, called by ``strands_main``) lets the
+  stores that opt in (``connect_sqlite(defer_flush=True)``: the agent's task
+  runtime, conversation, agent status and storage usage records) commit with
+  ``NORMAL`` and note their file; its transport calls
+  ``flush_unflushed_commits`` before every NATS publish and every
+  acknowledgement or ending of a message (``custom_transport.send_barrier``),
+  and the agent flushes once more when it exits. A pause whose every interrupt
+  waits locally (an access request, a staged tool setup run or a timed wait)
+  sends no requester message, so it is the one non-sending state that also
+  flushes: ``task_steering_runtime.send_interrupt_request_for_result`` flushes
+  once through the send barrier after ``WAITING`` is saved
+  (``custom_agents.commit_flushes.flush_local_pause_commits``), so the saved
+  wait records and ``WAITING`` state survive an immediate power loss (such a
+  pause can last hours). Flushing a database's WAL file
+  makes every commit written to it so far durable, whichever connection or
+  process wrote it, so a power loss leaves the state the agent had when it last
+  sent something: the state a crash at that moment leaves, which recovery
+  already handles. Every other process, and every other store, keeps ``FULL``.
+  Work outside NATS (a tool's web call during a turn) is not ordered after the
+  flush; a crash re-runs an interrupted turn in either mode.
+- Schema setup (``CREATE ... IF NOT EXISTS``, ``ALTER TABLE ... ADD COLUMN``)
+  run outside a transaction commits without a flush, in every process. Each
+  such statement is its own commit, stores run several when they first open,
+  and they re-run at every start: with ``FULL`` an agent's first task flushed
+  the disk about ten times for tables other stores created on first use, and
+  services starting together on a slow disk waited on each other's flushes.
+  A later flushed commit to the file makes them durable as well.
+- A commit or flush slower than ``SLOW_SQLITE_OPERATION_SECONDS`` is logged
+  (``sqlite_commit_slow``, ``sqlite_flush_slow``): with ``FULL`` the disk
+  flush happens inside the commit while the file's write lock is held, so a
+  slow disk shows here before writers start failing with "database is locked".
 - While several processes create their tables at once, a statement can fail
   with "database schema has changed": SQLite retries only once when the schema
   changes while a statement is prepared. Such a statement has not run, so it
   runs again, a bounded number of times (``_execute_with_schema_retry``).
 
-An open or statement that takes longer than ``SLOW_SQLITE_OPERATION_SECONDS``
-is logged as a warning (``sqlite_open_slow``, ``sqlite_statement_slow``) with
+An open, statement, commit or flush that takes longer than
+``SLOW_SQLITE_OPERATION_SECONDS`` is logged as a warning (``sqlite_open_slow``,
+``sqlite_statement_slow``, ``sqlite_commit_slow``, ``sqlite_flush_slow``) with
 the database, the thread, the process and the statement's first words, never
 its values. A gateway froze for over 20 seconds inside a connection open with
 no lock timeout and no NFS timeout to explain it; these lines name the slow
@@ -64,11 +115,14 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from pathlib import Path
@@ -78,6 +132,29 @@ from .read_only import repositories_are_read_only
 
 
 DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 2500
+# How every connection commits once the file is in WAL mode (module docstring):
+# a commit is on the disk before it returns.
+SQLITE_SYNCHRONOUS = "FULL"
+# How a connection that defers its flush commits ("Flushing before sending" in
+# the module docstring): written to the WAL file, flushed before the process
+# next sends to NATS.
+DEFERRED_FLUSH_SYNCHRONOUS = "NORMAL"
+# Set once by an agent process (defer_flushes_until_sent); never in the gateway,
+# the broker or any other process, whose stores keep SQLITE_SYNCHRONOUS.
+_FLUSHES_DEFERRED = False
+# Database files (real paths) with commits not yet flushed, each with a count
+# that grows with every noted commit, and the files whose folder this process
+# already flushed (a new WAL file's entry in its folder). One flush runs at a
+# time (_FLUSH_LOCK), so a sender arriving during another sender's flush waits
+# for it rather than finding nothing noted and sending first.
+_UNFLUSHED: dict[str, int] = {}
+_UNFLUSHED_LOCK = threading.Lock()
+_FLUSH_LOCK = threading.Lock()
+_FOLDER_FLUSHED: set[str] = set()
+# A statement's first word that writes nothing (module helper _writes).
+_NON_WRITING_STATEMENTS = frozenset(
+    {"SELECT", "EXPLAIN", "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}
+)
 DEFAULT_SQLITE_WAL_INIT_MAX_ATTEMPTS = 5
 DEFAULT_SQLITE_WAL_INIT_RETRY_DELAY_SECONDS = 0.05
 # Size the WAL file is cut back to after a checkpoint lets SQLite reuse it from
@@ -106,6 +183,29 @@ _LOGGER = logging.getLogger(__name__)
 # File paths already warned about a SQLite module that cannot turn off the
 # checkpoint on close (one warning per file and process, not per connection).
 _CHECKPOINT_ON_CLOSE_WARNED: set[str] = set()
+# Bounded pages reclaimed per post-prune incremental vacuum call.
+DEFAULT_INCREMENTAL_VACUUM_PAGES = 500
+# Minimum free disk headroom required before running a full SQLite VACUUM:
+# 2 * (db_bytes + wal_bytes) + 50 MiB, so compaction never exhausts the volume.
+VACUUM_HEADROOM_SIZE_MULTIPLIER = 2
+VACUUM_HEADROOM_MIN_BUFFER_BYTES = 50 * 1024 * 1024
+_ALLOWED_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
+
+
+@dataclass(frozen=True)
+class SqliteCompactionResult:
+    """Outcome of compacting or migrating one SQLite database file."""
+
+    db_path: str
+    mode: str
+    auto_vacuum_before: int
+    auto_vacuum_after: int
+    before_bytes: int
+    after_bytes: int
+    reclaimed_bytes: int
+    pages_reclaimed: int = 0
+    skipped_reason: str | None = None
+    duration_seconds: float = 0.0
 
 
 @lru_cache(maxsize=2)
@@ -121,11 +221,23 @@ def _owned_connection_type(connection_type: type) -> type:
 
         def execute(self, sql: str, parameters: Any = (), /) -> Any:
             started = time.perf_counter()
+            if _writes(sql):
+                # Noted before running: a statement that fails part way is
+                # flushed for nothing, never left out (_note_unflushed).
+                self.wrote = True
+            level = getattr(self, "synchronous_level", "")
+            unflushed_setup = bool(level) and not self.in_transaction and _is_schema_setup(sql)
             try:
+                if unflushed_setup:
+                    # Schema setup re-runs at every start, so it needs no flush
+                    # (module docstring); the next flushed commit covers it.
+                    super().execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
                 return _execute_with_schema_retry(
                     super().execute, sql, parameters, db_path=getattr(self, "slow_log_path", "")
                 )
             finally:
+                if unflushed_setup:
+                    super().execute(f"PRAGMA synchronous={level}")
                 _log_if_slow(
                     getattr(self, "slow_log_path", ""),
                     "statement",
@@ -133,10 +245,39 @@ def _owned_connection_type(connection_type: type) -> type:
                     statement=str(sql),
                 )
 
-        def __exit__(self, exc_type, exc, traceback):
+        def commit(self) -> None:
+            started = time.perf_counter()
             try:
+                super().commit()
+            finally:
+                _log_if_slow(getattr(self, "slow_log_path", ""), "commit", time.perf_counter() - started)
+            self._note_unflushed()
+
+        def close(self) -> None:
+            # Autocommitted statements (a CREATE TABLE outside a transaction)
+            # never pass through commit(), so closing notes them too, once:
+            # a closed connection cannot report its changes.
+            if not getattr(self, "closed_by_owner", False):
+                self.closed_by_owner = True
+                self._note_unflushed()
+            super().close()
+
+        def _note_unflushed(self) -> None:
+            path = getattr(self, "unflushed_path", "")
+            if path and (getattr(self, "wrote", False) or self.total_changes):
+                _note_unflushed_commit(path)
+
+        def __exit__(self, exc_type, exc, traceback):
+            started = time.perf_counter()
+            try:
+                # Commits (or rolls back) the transaction the block left open.
                 return super().__exit__(exc_type, exc, traceback)
             finally:
+                _log_if_slow(
+                    getattr(self, "slow_log_path", ""),
+                    "commit" if exc_type is None else "rollback",
+                    time.perf_counter() - started,
+                )
                 self.close()
 
         def iterate(self, query, params=(), *, batch_size=256):
@@ -158,11 +299,18 @@ def connect_sqlite(
     row_factory: Any | None = None,
     sqlite_module: Any = sqlite3,
     busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    defer_flush: bool = False,
 ) -> sqlite3.Connection:
     """Open a connection closed by its transaction context or explicit owner.
 
     Reusing a connection after leaving ``with`` is intentionally unsupported.
     Borrowed connections inside a larger unit of work must not enter this scope.
+
+    ``defer_flush`` asks for "Flushing before sending" (module docstring): in
+    an agent process its commits are flushed before the process next sends to
+    NATS rather than inside each commit. Elsewhere it changes nothing. Only a
+    store whose writes nothing outside the process relies on until the agent
+    sends a message may ask for it.
     """
 
     normalized_timeout_ms = _normalize_busy_timeout_ms(busy_timeout_ms)
@@ -198,8 +346,15 @@ def connect_sqlite(
         raise
     finally:
         _log_if_slow(db_path, "open", time.perf_counter() - started, logger=logger)
-    # Set after configuring, so the open's own statements count once, as the open.
+    conn.synchronous_level = SQLITE_SYNCHRONOUS
+    if defer_flush and _FLUSHES_DEFERRED and _should_enable_wal(db_path):
+        conn.execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
+        conn.synchronous_level = DEFERRED_FLUSH_SYNCHRONOUS
+        conn.unflushed_path = os.path.realpath(db_path)
+    # Set after configuring, so the open's own statements count once, as the
+    # open, and its PRAGMAs do not count as writes.
     conn.slow_log_path = db_path
+    conn.wrote = False
     if _should_enable_wal(db_path):
         _hold_open(db_path, sqlite_module=sqlite_module, logger=logger, busy_timeout_ms=normalized_timeout_ms)
     return conn
@@ -283,34 +438,6 @@ def _execute_with_schema_retry(
     raise AssertionError("The schema-change retry loop exited unexpectedly.")
 
 
-def sync_sqlite_commits_to_disk(db_path: str) -> str | None:
-    """Flush every commit already made to ``db_path`` to disk; return the file synced.
-
-    Connections use ``synchronous=NORMAL`` in WAL mode: a commit is written to
-    the WAL file but not flushed, so a power cut (not a process crash) can roll
-    back the last commits. That is the right trade for most writes, but a few
-    commits must survive a power cut because the work after them happens much
-    later (a timed wait's pause: losing it re-runs or fails a task that was
-    only waiting). ``fsync`` on the WAL file flushes every frame already written
-    to it, from any connection or process, so committed transactions become
-    durable without changing how other writes commit. A file without a WAL
-    holds its commits in the database file itself (a checkpoint on close
-    removed the WAL), so that file is synced instead. In-memory databases have
-    nothing to flush and return ``None``. Errors (``OSError``) reach the caller.
-    """
-
-    if not _should_enable_wal(db_path):
-        return None
-    wal_path = f"{db_path}-wal"
-    target = wal_path if os.path.exists(wal_path) else str(db_path)
-    descriptor = os.open(target, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    return target
-
-
 def held_open_databases() -> list[str]:
     """The database files this process keeps one idle connection open to, least recently used first."""
 
@@ -367,6 +494,160 @@ def _log_if_slow(
     )
 
 
+def _writes(sql: Any) -> bool:
+    """Whether a statement may change the database; anything unrecognized counts as a write."""
+
+    text = str(sql).lstrip()
+    if not text:
+        return False
+    first = text.split(None, 1)[0].upper().rstrip(";")
+    if first == "PRAGMA":
+        return "=" in text
+    return first not in _NON_WRITING_STATEMENTS
+
+
+def _is_schema_setup(sql: Any) -> bool:
+    """A repeatable schema statement: ``CREATE ... IF NOT EXISTS`` or ``ALTER TABLE ... ADD COLUMN``."""
+
+    words = str(sql).upper().split(None, 8)
+    if words[:1] == ["CREATE"]:
+        return "IF NOT EXISTS" in " ".join(words)
+    return words[:2] == ["ALTER", "TABLE"] and "ADD" in words[3:5]
+
+
+def defer_flushes_until_sent() -> None:
+    """Let this process's opted-in stores flush before it sends, not in each commit.
+
+    Only an agent process calls this (``strands_main``), after its transport
+    can call ``flush_unflushed_commits`` before every send and acknowledgement
+    (``custom_agents.commit_flushes.flush_commits_before_sending`` does both).
+    """
+
+    global _FLUSHES_DEFERRED
+    _FLUSHES_DEFERRED = True
+    _LOGGER.info(
+        "Agent records' SQLite commits are flushed to disk before each NATS send or acknowledgement. "
+        "event=sqlite_flush_before_send pid=%s",
+        os.getpid(),
+    )
+
+
+def flushes_deferred() -> bool:
+    """Whether this process defers opted-in stores' flushes (``defer_flushes_until_sent``)."""
+
+    return _FLUSHES_DEFERRED
+
+
+def _note_unflushed_commit(path: str) -> None:
+    with _UNFLUSHED_LOCK:
+        _UNFLUSHED[path] = _UNFLUSHED.get(path, 0) + 1
+
+
+def has_unflushed_commits() -> bool:
+    """Whether any commit of this process waits for ``flush_unflushed_commits``."""
+
+    return bool(_UNFLUSHED)
+
+
+def flush_unflushed_commits(*, logger: logging.Logger | None = None) -> None:
+    """Put every deferred commit of this process on the disk before the caller sends.
+
+    Flushes each noted database's WAL file, and its folder the first time, so
+    a new WAL file's entry survives too. A file stays noted until its flush
+    succeeds and no commit was noted for it while that flush ran; one flush
+    runs at a time, so a caller that arrives during another flush waits for
+    it and then flushes what it did not cover. A failed flush raises: the
+    caller must not send, so its message stays unacknowledged or its outbox
+    retries (``custom_agents.commit_flushes`` then stops all sending).
+    """
+
+    with _FLUSH_LOCK:
+        with _UNFLUSHED_LOCK:
+            pending = dict(_UNFLUSHED)
+        if not pending:
+            return
+        started = time.perf_counter()
+        path = ""
+        try:
+            for path, generation in sorted(pending.items()):
+                _flush_file(f"{path}-wal")
+                if path not in _FOLDER_FLUSHED:
+                    _flush_folder(os.path.dirname(path), logger=logger)
+                    _FOLDER_FLUSHED.add(path)
+                with _UNFLUSHED_LOCK:
+                    if _UNFLUSHED.get(path) == generation:
+                        del _UNFLUSHED[path]
+        except BaseException as error:
+            (logger or _LOGGER).error(
+                "Could not flush SQLite commits to disk; nothing is sent until they are. "
+                "event=sqlite_flush_failed database=%s error_type=%s error=%s",
+                path,
+                type(error).__name__,
+                error,
+                extra={"component": "sqlite_connection", "storage_target": path},
+            )
+            raise
+        finally:
+            _log_if_slow(
+                min(pending), "flush", time.perf_counter() - started, statement=" ".join(sorted(pending)), logger=logger
+            )
+
+
+def _on_macos() -> bool:
+    # macOS's fsync can leave data in the drive's cache; F_FULLFSYNC (and
+    # SQLite's fullfsync) flushes it.
+    return sys.platform == "darwin"
+
+
+def _flush_descriptor(fd: int) -> None:
+    if _on_macos():
+        import fcntl
+
+        try:
+            # Named only on macOS, so looked up there rather than spelled out.
+            fcntl.fcntl(fd, getattr(fcntl, "F_FULLFSYNC"))
+            return
+        except OSError:
+            # Some volumes (network shares, some external disks) refuse it;
+            # SQLite then falls back to fsync as well.
+            pass
+    os.fsync(fd)
+
+
+def _flush_file(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        # No WAL file: a checkpoint already moved the commits into the
+        # database file and flushed it.
+        return
+    try:
+        _flush_descriptor(fd)
+    finally:
+        os.close(fd)
+
+
+def _flush_folder(path: str, *, logger: logging.Logger | None = None) -> None:
+    """Flush a folder's entries once; like SQLite, a folder that cannot be flushed is only reported."""
+
+    if os.name == "nt":
+        return  # Windows cannot open a folder to flush it; its file flush covers the entry.
+    try:
+        fd = os.open(path or ".", os.O_RDONLY)
+        try:
+            _flush_descriptor(fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        (logger or _LOGGER).warning(
+            "Could not flush a database folder; the database's own flush still ran. "
+            "event=sqlite_folder_flush_failed folder=%s error=%s",
+            path,
+            error,
+            extra={"component": "sqlite_connection", "storage_target": path},
+        )
+
+
 # A subcommand such as ``run-secure-tool-broker``. Other arguments are left
 # out of log lines, because they can carry values.
 _SUBCOMMAND_PATTERN = re.compile(r"[a-z][a-z0-9-]*")
@@ -386,6 +667,18 @@ def _process_label() -> str:
     return ":".join(parts)
 
 
+def log_added_column(logger: logging.Logger | None, backend: str, table_name: str, column_name: str) -> None:
+    """Record that an upgrade added a column a table from an earlier release lacked."""
+
+    (logger or _LOGGER).info(
+        "Added a column that a table from an earlier version lacked. "
+        "event=storage_column_added backend=%s table=%s column=%s",
+        backend,
+        table_name,
+        column_name,
+    )
+
+
 def sqlite_column_names(conn: sqlite3.Connection, table_name: str) -> set[str]:
     """Return SQLite column names for a repository-owned table."""
 
@@ -401,13 +694,19 @@ def ensure_sqlite_column(
     *,
     logger: logging.Logger | None = None,
 ) -> None:
-    """Add a SQLite column, tolerating a concurrent process that added it first."""
+    """Add a SQLite column an earlier release's table lacks, tolerating a concurrent process that added it first.
+
+    Stores on either backend call ``storage.table_columns.ensure_column``,
+    which uses this for SQLite. Catch the connection's own error class:
+    pysqlite3's OperationalError does not inherit from the stdlib driver's.
+    """
 
     if column_name in sqlite_column_names(conn, table_name):
         return
     try:
         conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
-    except sqlite3.OperationalError as exc:
+        log_added_column(logger, "SQLite", table_name, column_name)
+    except conn.OperationalError as exc:
         message = str(exc).lower()
         if ("duplicate column" in message or "already exists" in message) and column_name in sqlite_column_names(
             conn,
@@ -459,21 +758,28 @@ def configure_sqlite_connection(
                 },
             )
             raise RuntimeError(message)
-    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA synchronous={SQLITE_SYNCHRONOUS}")
+    if _on_macos():
+        # macOS's fsync can leave a commit in the drive's cache (module docstring).
+        conn.execute("PRAGMA fullfsync=ON")
+        conn.execute("PRAGMA checkpoint_fullfsync=ON")
 
 
 def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = None) -> bool:
     """Prime a database's next write before several processes open it.
 
-    Switches a file that is not in WAL mode yet (including a new one) to WAL
-    and makes its first write, so the WAL exists before any service opens the
-    file (module docstring). The write sets ``user_version`` to the value it
-    already has: it writes one WAL frame and changes nothing the stores read.
-    This harmless write runs on every launch: WAL mode and even a large WAL
-    can survive an interrupted, uncommitted transaction without priming the
-    next write. SQLite decides which transactions committed; file size is not
-    evidence of that. Returns whether the file was prepared. Nothing is
-    created in read-only mode or for an in-memory path.
+    Switches a file that is not in WAL mode yet (including a new one) to WAL,
+    migrates an existing non-empty ``auto_vacuum=0`` (NONE) database to
+    ``auto_vacuum=INCREMENTAL`` via a one-time headroom-checked ``VACUUM`` +
+    ``wal_checkpoint(TRUNCATE)``, and makes its first write so the WAL exists
+    before any service opens the file (module docstring). The write sets
+    ``user_version`` to the value it already has: it writes one WAL frame and
+    changes nothing the stores read. This harmless write runs on every launch:
+    WAL mode and even a large WAL can survive an interrupted, uncommitted
+    transaction without priming the next write. SQLite decides which
+    transactions committed; file size is not evidence of that. Returns whether
+    the file was prepared. Nothing is created in read-only mode or for an
+    in-memory path.
 
     Call it only while no other process uses the file, as the headless
     launcher does before it starts the services.
@@ -490,6 +796,7 @@ def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = Non
         _keep_wal_on_close(conn, db_path=db_path, logger=logger)
         conn.execute(f"PRAGMA busy_timeout = {DEFAULT_SQLITE_BUSY_TIMEOUT_MS}")
         configure_sqlite_connection(conn, db_path=db_path, logger=logger)
+        _migrate_auto_vacuum_if_needed(conn, db_path=db_path, logger=logger)
         version = int(_first_cell(conn.execute("PRAGMA user_version").fetchone()) or 0)
         conn.execute(f"PRAGMA user_version = {version}")
         conn.commit()
@@ -501,6 +808,379 @@ def prepare_sqlite_database(db_path: str, *, logger: logging.Logger | None = Non
         extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "prepare"},
     )
     return True
+
+
+def _sqlite_file_bytes(db_path: str) -> tuple[int, int]:
+    """Return ``(db_bytes, wal_bytes)`` on disk (0 when absent)."""
+
+    db_bytes = os.path.getsize(db_path) if os.path.exists(db_path) else 0
+    wal_path = f"{db_path}-wal"
+    wal_bytes = os.path.getsize(wal_path) if os.path.exists(wal_path) else 0
+    return db_bytes, wal_bytes
+
+
+@dataclass(frozen=True)
+class _VacuumHeadroom:
+    db_bytes: int
+    wal_bytes: int
+    required_bytes: int
+    free_bytes: int
+    sufficient: bool
+    tight_path: str | None = None
+    tight_free_bytes: int | None = None
+    tight_required_bytes: int | None = None
+
+
+def _effective_sqlite_temp_dir() -> Path:
+    """Return the temporary directory SQLite uses for VACUUM rebuilds."""
+
+    configured = os.environ.get("SQLITE_TMPDIR") or os.environ.get("TMPDIR")
+    return Path(configured) if configured else Path(tempfile.gettempdir())
+
+
+def _vacuum_headroom(db_path: str) -> _VacuumHeadroom:
+    """Check free space on both the DB filesystem and any separate SQLite temp filesystem (F3)."""
+
+    db_bytes, wal_bytes = _sqlite_file_bytes(db_path)
+    total_bytes = db_bytes + wal_bytes
+    required_bytes = VACUUM_HEADROOM_SIZE_MULTIPLIER * total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
+    parent = Path(db_path).parent
+    target_dir = parent if parent.exists() else Path(".")
+    free_bytes = int(shutil.disk_usage(target_dir).free)
+    if free_bytes < required_bytes:
+        return _VacuumHeadroom(
+            db_bytes=db_bytes,
+            wal_bytes=wal_bytes,
+            required_bytes=required_bytes,
+            free_bytes=free_bytes,
+            sufficient=False,
+            tight_path=str(target_dir),
+            tight_free_bytes=free_bytes,
+            tight_required_bytes=required_bytes,
+        )
+
+    tmp_dir = _effective_sqlite_temp_dir()
+    db_dev: int | None = None
+    tmp_dev: int | None = None
+    try:
+        db_dev = os.stat(target_dir).st_dev
+        tmp_dev = os.stat(tmp_dir).st_dev
+    except OSError:
+        db_dev = None
+        tmp_dev = None
+    if db_dev is not None and tmp_dev is not None and tmp_dev != db_dev:
+        tmp_required = total_bytes + VACUUM_HEADROOM_MIN_BUFFER_BYTES
+        try:
+            tmp_free = int(shutil.disk_usage(tmp_dir).free)
+        except OSError:
+            tmp_free = 0
+        if tmp_free < tmp_required:
+            return _VacuumHeadroom(
+                db_bytes=db_bytes,
+                wal_bytes=wal_bytes,
+                required_bytes=required_bytes,
+                free_bytes=free_bytes,
+                sufficient=False,
+                tight_path=str(tmp_dir),
+                tight_free_bytes=tmp_free,
+                tight_required_bytes=tmp_required,
+            )
+
+    return _VacuumHeadroom(
+        db_bytes=db_bytes,
+        wal_bytes=wal_bytes,
+        required_bytes=required_bytes,
+        free_bytes=free_bytes,
+        sufficient=True,
+    )
+
+
+def _ensure_auto_vacuum_incremental_for_new_db(conn: sqlite3.Connection) -> None:
+    """Set ``auto_vacuum=INCREMENTAL`` on a fresh 0-page file before WAL writes page 1."""
+
+    if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 0:
+        return
+    if _first_int(conn.execute("PRAGMA page_count").fetchone()) != 0:
+        return
+    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+
+
+def _run_vacuum_and_truncate(conn: sqlite3.Connection, *, db_path: str) -> tuple[int, int]:
+    """Switch to ``auto_vacuum=INCREMENTAL``, ``VACUUM``, and truncate WAL so disk size shrinks."""
+
+    conn.commit()
+    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    conn.execute("VACUUM")
+    # In WAL mode with SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, VACUUM writes the
+    # compacted database into the WAL; TRUNCATE folds it back and shrinks .db.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    return _sqlite_file_bytes(db_path)
+
+
+def _migrate_auto_vacuum_if_needed(
+    conn: sqlite3.Connection,
+    *,
+    db_path: str,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Convert an existing non-empty ``auto_vacuum=0`` SQLite DB to INCREMENTAL once if disk headroom is safe."""
+
+    if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 0:
+        return False
+    if _first_int(conn.execute("PRAGMA page_count").fetchone()) <= 0:
+        return False
+    log = logger or _LOGGER
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
+    if not headroom.sufficient:
+        log.warning(
+            "Skipped one-time SQLite auto_vacuum=INCREMENTAL migration because free disk headroom is too tight; "
+            "the database will continue working normally. Free disk space and run `assistant_cli.py storage compact` "
+            "when ready. event=sqlite_auto_vacuum_migration_skipped reason=insufficient_disk_headroom "
+            "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+            db_path,
+            headroom.tight_path,
+            db_bytes,
+            wal_bytes,
+            headroom.tight_free_bytes,
+            headroom.tight_required_bytes,
+            extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+        )
+        return False
+    before_bytes = db_bytes + wal_bytes
+    started = time.perf_counter()
+    log.info(
+        "Starting one-time SQLite auto_vacuum=INCREMENTAL migration via VACUUM. "
+        "event=sqlite_auto_vacuum_migration_started database=%s before_bytes=%s db_bytes=%s wal_bytes=%s free_bytes=%s",
+        db_path,
+        before_bytes,
+        db_bytes,
+        wal_bytes,
+        headroom.free_bytes,
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+    )
+    try:
+        after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+    except (sqlite3.OperationalError, OSError) as exc:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        log.warning(
+            "One-time SQLite auto_vacuum=INCREMENTAL migration failed; continuing startup on current auto_vacuum mode. "
+            "Free disk space and run `assistant_cli.py storage compact` when ready. "
+            "event=sqlite_auto_vacuum_migration_failed database=%s error=%s",
+            db_path,
+            exc,
+            extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+        )
+        return False
+    after_bytes = after_db_bytes + after_wal_bytes
+    reclaimed_bytes = max(0, before_bytes - after_bytes)
+    duration = time.perf_counter() - started
+    log.info(
+        "Completed one-time SQLite auto_vacuum=INCREMENTAL migration. "
+        "event=sqlite_auto_vacuum_migration_completed database=%s duration_seconds=%.3f "
+        "before_bytes=%s after_bytes=%s reclaimed_bytes=%s auto_vacuum=%s",
+        db_path,
+        duration,
+        before_bytes,
+        after_bytes,
+        reclaimed_bytes,
+        _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()),
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "auto_vacuum_migrate"},
+    )
+    return True
+
+
+def incremental_vacuum_sqlite(
+    db_path: str,
+    *,
+    max_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    logger: logging.Logger | None = None,
+) -> int:
+    """Reclaim up to ``max_pages`` freed pages on an incremental-vacuum SQLite DB without blocking readers."""
+
+    if repositories_are_read_only() or not _should_enable_wal(db_path) or not Path(db_path).is_file():
+        return 0
+    pages = max(1, int(max_pages))
+    log = logger or _LOGGER
+    with connect_sqlite(db_path, logger=log) as conn:
+        if _first_int(conn.execute("PRAGMA auto_vacuum").fetchone()) != 2:
+            return 0
+        freelist_before = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+        if freelist_before <= 0:
+            return 0
+        conn.commit()
+        # Consuming the cursor is required: SQLite steps one page per row fetched.
+        conn.execute(f"PRAGMA incremental_vacuum({pages})").fetchall()
+        conn.commit()
+        # Non-blocking passive checkpoint folds truncated pages into .db when no reader pins them.
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        freelist_after = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+    reclaimed = max(0, freelist_before - freelist_after)
+    log.info(
+        "Reclaimed freed SQLite pages incrementally. event=sqlite_incremental_vacuum "
+        "database=%s pages_reclaimed=%s freelist_before=%s freelist_after=%s max_pages=%s",
+        db_path,
+        reclaimed,
+        freelist_before,
+        freelist_after,
+        pages,
+        extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "incremental_vacuum"},
+    )
+    return reclaimed
+
+
+def compact_sqlite_database(
+    db_path: str,
+    *,
+    full: bool = False,
+    allow_full: bool = True,
+    max_pages: int = DEFAULT_INCREMENTAL_VACUUM_PAGES,
+    checkpoint_mode: str = "TRUNCATE",
+    logger: logging.Logger | None = None,
+) -> SqliteCompactionResult:
+    """Compact one SQLite database file (full VACUUM + INCREMENTAL migration, or bounded incremental_vacuum)."""
+
+    if not _should_enable_wal(db_path):
+        raise ValueError(f"SQLite compaction requires a file database path, got {db_path!r}.")
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(f"SQLite database does not exist: {db_path}")
+    normalized_checkpoint = str(checkpoint_mode or "TRUNCATE").strip().upper()
+    if normalized_checkpoint not in _ALLOWED_CHECKPOINT_MODES:
+        raise ValueError(f"Unsupported SQLite WAL checkpoint mode: {checkpoint_mode!r}")
+    pages = max(1, int(max_pages))
+    log = logger or _LOGGER
+    started = time.perf_counter()
+    headroom = _vacuum_headroom(db_path)
+    db_bytes = headroom.db_bytes
+    wal_bytes = headroom.wal_bytes
+    before_bytes = db_bytes + wal_bytes
+    if full:
+        close_held_open_databases()
+    conn = sqlite3.connect(db_path, timeout=DEFAULT_SQLITE_BUSY_TIMEOUT_MS / 1000.0)
+    try:
+        _keep_wal_on_close(conn, db_path=db_path, logger=log)
+        conn.execute(f"PRAGMA busy_timeout = {DEFAULT_SQLITE_BUSY_TIMEOUT_MS}")
+        configure_sqlite_connection(conn, db_path=db_path, logger=log)
+        auto_vacuum_before = _first_int(conn.execute("PRAGMA auto_vacuum").fetchone())
+        page_count = _first_int(conn.execute("PRAGMA page_count").fetchone())
+        needs_full = full or (auto_vacuum_before == 0 and page_count > 0)
+        if needs_full:
+            if not allow_full:
+                return SqliteCompactionResult(
+                    db_path=db_path,
+                    mode="skipped",
+                    auto_vacuum_before=auto_vacuum_before,
+                    auto_vacuum_after=auto_vacuum_before,
+                    before_bytes=before_bytes,
+                    after_bytes=before_bytes,
+                    reclaimed_bytes=0,
+                    skipped_reason="services_running",
+                    duration_seconds=time.perf_counter() - started,
+                )
+            if not headroom.sufficient:
+                log.warning(
+                    "Skipped SQLite compaction because free disk headroom is too tight. "
+                    "event=sqlite_compact_skipped reason=insufficient_disk_headroom "
+                    "database=%s tight_path=%s db_bytes=%s wal_bytes=%s free_bytes=%s required_bytes=%s",
+                    db_path,
+                    headroom.tight_path,
+                    db_bytes,
+                    wal_bytes,
+                    headroom.tight_free_bytes,
+                    headroom.tight_required_bytes,
+                    extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+                )
+                return SqliteCompactionResult(
+                    db_path=db_path,
+                    mode="skipped",
+                    auto_vacuum_before=auto_vacuum_before,
+                    auto_vacuum_after=auto_vacuum_before,
+                    before_bytes=before_bytes,
+                    after_bytes=before_bytes,
+                    reclaimed_bytes=0,
+                    skipped_reason="insufficient_disk_headroom",
+                    duration_seconds=time.perf_counter() - started,
+                )
+            close_held_open_databases()
+            after_db_bytes, after_wal_bytes = _run_vacuum_and_truncate(conn, db_path=db_path)
+            after_bytes = after_db_bytes + after_wal_bytes
+            auto_vacuum_after = _first_int(conn.execute("PRAGMA auto_vacuum").fetchone())
+            duration = time.perf_counter() - started
+            reclaimed = max(0, before_bytes - after_bytes)
+            log.info(
+                "Compacted SQLite database with VACUUM. event=sqlite_compact_completed mode=vacuum "
+                "database=%s duration_seconds=%.3f before_bytes=%s after_bytes=%s reclaimed_bytes=%s auto_vacuum=%s",
+                db_path,
+                duration,
+                before_bytes,
+                after_bytes,
+                reclaimed,
+                auto_vacuum_after,
+                extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+            )
+            return SqliteCompactionResult(
+                db_path=db_path,
+                mode="vacuum",
+                auto_vacuum_before=auto_vacuum_before,
+                auto_vacuum_after=auto_vacuum_after,
+                before_bytes=before_bytes,
+                after_bytes=after_bytes,
+                reclaimed_bytes=reclaimed,
+                duration_seconds=duration,
+            )
+        freelist_before = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+        if auto_vacuum_before == 2 and freelist_before > 0:
+            conn.commit()
+            conn.execute(f"PRAGMA incremental_vacuum({pages})").fetchall()
+            conn.commit()
+            conn.execute(f"PRAGMA wal_checkpoint({normalized_checkpoint})").fetchall()
+            freelist_after = _first_int(conn.execute("PRAGMA freelist_count").fetchone())
+            after_db_bytes, after_wal_bytes = _sqlite_file_bytes(db_path)
+            after_bytes = after_db_bytes + after_wal_bytes
+            duration = time.perf_counter() - started
+            reclaimed = max(0, before_bytes - after_bytes)
+            pages_reclaimed = max(0, freelist_before - freelist_after)
+            log.info(
+                "Compacted SQLite database incrementally. event=sqlite_compact_completed mode=incremental "
+                "database=%s duration_seconds=%.3f pages_reclaimed=%s before_bytes=%s after_bytes=%s reclaimed_bytes=%s",
+                db_path,
+                duration,
+                pages_reclaimed,
+                before_bytes,
+                after_bytes,
+                reclaimed,
+                extra={"component": "sqlite_connection", "storage_target": db_path, "operation": "compact"},
+            )
+            return SqliteCompactionResult(
+                db_path=db_path,
+                mode="incremental",
+                auto_vacuum_before=auto_vacuum_before,
+                auto_vacuum_after=auto_vacuum_before,
+                before_bytes=before_bytes,
+                after_bytes=after_bytes,
+                reclaimed_bytes=reclaimed,
+                pages_reclaimed=pages_reclaimed,
+                duration_seconds=duration,
+            )
+        after_db_bytes, after_wal_bytes = _sqlite_file_bytes(db_path)
+        after_bytes = after_db_bytes + after_wal_bytes
+        return SqliteCompactionResult(
+            db_path=db_path,
+            mode="noop",
+            auto_vacuum_before=auto_vacuum_before,
+            auto_vacuum_after=_first_int(conn.execute("PRAGMA auto_vacuum").fetchone()),
+            before_bytes=before_bytes,
+            after_bytes=after_bytes,
+            reclaimed_bytes=max(0, before_bytes - after_bytes),
+            duration_seconds=time.perf_counter() - started,
+        )
+    finally:
+        conn.close()
 
 
 def _keep_wal_on_close(
@@ -566,6 +1246,9 @@ def _ensure_wal_mode(
         raise
     if journal_mode.lower() == "wal":
         return journal_mode
+    # Set auto_vacuum=INCREMENTAL on brand-new 0-page files before switching to
+    # WAL, because PRAGMA journal_mode=WAL writes page 1 and freezes auto_vacuum.
+    _ensure_auto_vacuum_incremental_for_new_db(conn)
     # Before the switch, so a new file's switch needs one disk flush fewer
     # while it holds the file's locks (module docstring). Not earlier: the
     # journal-mode read above is the open's first statement that waits for a
@@ -692,3 +1375,9 @@ def _first_cell(row: Any) -> str:
     if row is None:
         return ""
     return str(row[0])
+
+
+def _first_int(row: Any) -> int:
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])

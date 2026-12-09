@@ -1,26 +1,34 @@
-"""NATS-backed JetStream file-storage power-loss tests for timed waits (B5, C06).
+"""NATS-backed JetStream file-storage power-loss tests for timed waits (P4, C01, C02, F2).
 
 Each test starts an isolated ``nats-server`` subprocess with JetStream file
-storage in ``tmp_path`` on an ephemeral localhost port (never touching any
-shared NATS server or store), connects a real ``UniversalAgent`` running the
-real ``wait`` tool against a scripted Strands ``Model``, and then simulates
+storage and release/0.10 partition mappings via ``tests.own_nats_server.own_nats_server_process``
+(each server picks its own free port from its own log and shares only the
+JetStream folder across the restart), connects a real ``UniversalAgent`` running
+the real ``wait`` tool against a scripted Strands ``Model``, and then simulates
 abrupt power loss:
 
 1. The first agent runs in its own OS process
-   (``tests/live_power_loss_first_agent.py``) with its own process run id.
-   Once its task is ``WAITING``, ``SIGKILL`` ends that process and then
-   ``nats-server``: a real process death, so nothing of the first agent can run
-   or write afterwards (project review F2: an in-process stand-in left
-   background work writing the agent's status row);
-2. The saved ``WAITING`` task, its wait record and charge, and the first
+   (``tests/live_power_loss_first_agent.py``) with its own process run id,
+   connected to the mapped server, deferring its SQLite flushes until it sends
+   as ``strands_main`` does; its ready report must show no unflushed commit of
+   the task runtime store, which only the pause flush provides (SIGKILL keeps
+   the page cache, so the kill alone cannot show a missing flush). Once its task is ``WAITING`` and the worker
+   slot is free, ``SIGKILL`` ends that process and then ``nats-server``: a real
+   process death, so nothing of the first agent (turn work, heartbeat, status
+   writes) can run or write afterwards. An in-process stand-in that cancelled
+   only the agent's tasks left paused-turn work writing its rows (F2);
+2. The saved ``WAITING`` task, its wait record and single charge, and the first
    agent's status row (not exiting, still naming the killed process) are
-   checked in SQLite;
+   checked in SQLite, and the row is checked again right before the second
+   agent starts;
 3. Advance the controllable clock (``timed_waits.utc_now``);
-4. Restart ``nats-server`` on the same port and JetStream ``store_dir``, and
-   start a fresh ``UniversalAgent`` in the test process, under a new process run
-   id, on the same SQLite database.
+4. Restart ``nats-server`` via ``own_nats_server_process`` on the SAME
+   JetStream folder (picking a fresh ephemeral port), verify the prior
+   file-backed work stream and consumers loaded from disk, and start a fresh
+   ``UniversalAgent`` in the test process, under a new process run id, on the
+   same SQLite database.
 
-Covers all three B5 scenarios:
+Covers all three power-loss scenarios:
 1. Restart before ``resume_at``: stays ``WAITING``, never resumes early,
    resumes once at ``resume_at``, delivers durable note, finishes once.
 2. Restart long after ``resume_at`` (3 hours): resumes promptly on startup
@@ -39,11 +47,9 @@ import json
 import logging
 import os
 import shutil
-import socket
 import sqlite3
 import subprocess
 import sys
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -79,6 +85,7 @@ from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
 from storage import resolve_storage_settings
 from test_live_multi_agent_state_boundaries import _start_agent, _stop_agents, _wait_for
+from tests.own_nats_server import own_nats_server_process
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -86,7 +93,7 @@ BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 
 
 def _nats_server_binary() -> str:
-    """Resolve ``nats-server`` from ``LIVE_TEST_NATS_SERVER`` or ``PATH``; fail loudly if absent (C06)."""
+    """Resolve ``nats-server`` from ``LIVE_TEST_NATS_SERVER`` or ``PATH``; fail loudly if absent."""
 
     configured = os.environ.get("LIVE_TEST_NATS_SERVER")
     if configured:
@@ -99,47 +106,7 @@ def _nats_server_binary() -> str:
     return found
 
 
-def _free_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
-
-
-def _start_nats_server(tmp_path: Path, port: int) -> tuple[subprocess.Popen[bytes], str, Any]:
-    """Start an isolated ``nats-server`` with JetStream file storage in ``tmp_path / 'jetstream'``."""
-
-    store_dir = tmp_path / "jetstream"
-    store_dir.mkdir(parents=True, exist_ok=True)
-    config_path = tmp_path / "nats-power-loss.conf"
-    config_path.write_text(
-        f'host: "127.0.0.1"\nport: {port}\njetstream {{ store_dir: "{store_dir}" }}\n',
-        encoding="utf-8",
-    )
-    log_handle = (tmp_path / "nats-power-loss.log").open("ab")
-    process = subprocess.Popen(
-        [_nats_server_binary(), "-c", str(config_path)],
-        stdout=log_handle,
-        stderr=log_handle,
-    )
-    deadline = time.monotonic() + 8.0
-    while True:
-        if process.poll() is not None:
-            log_handle.close()
-            output = (tmp_path / "nats-power-loss.log").read_text(encoding="utf-8", errors="replace")
-            pytest.fail(f"Isolated nats-server exited during startup: {output}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return process, f"nats://127.0.0.1:{port}", log_handle
-        except OSError:
-            if time.monotonic() >= deadline:
-                process.kill()
-                process.wait(timeout=5)
-                log_handle.close()
-                pytest.fail(f"Isolated nats-server did not listen on 127.0.0.1:{port} within 8s")
-            time.sleep(0.02)
-
-
-def _sigkill_nats_server(process: subprocess.Popen[bytes], log_handle: Any) -> None:
+def _sigkill_nats_server(process: subprocess.Popen[bytes]) -> None:
     """Abruptly terminate ``nats-server`` with SIGKILL to simulate power loss."""
 
     try:
@@ -148,8 +115,6 @@ def _sigkill_nats_server(process: subprocess.Popen[bytes], log_handle: Any) -> N
             process.wait(timeout=5)
     finally:
         current_process_identity.cache_clear()
-        with contextlib.suppress(Exception):
-            log_handle.close()
 
 
 def _snapshot_runtime_rows(db_path: Path) -> list[tuple[str, str]]:
@@ -189,8 +154,10 @@ def _saved_agent_status(db_path: Path, agent_id: str) -> tuple[int, str | None]:
     return int(row[0]), json.loads(row[1]).get("process_identity")
 
 
-async def _start_first_agent_process(tmp_path: Path, args: dict[str, str], env: dict[str, str]) -> tuple[Any, str]:
-    """Start ``live_power_loss_first_agent.py``; return the process and its identity once its task is WAITING."""
+async def _start_first_agent_process(
+    tmp_path: Path, args: dict[str, str], env: dict[str, str]
+) -> tuple[Any, dict[str, Any]]:
+    """Start ``live_power_loss_first_agent.py``; return the process and its READY report once its task is WAITING."""
 
     project_root = Path(__file__).resolve().parents[1]
     tests_dir = Path(__file__).resolve().parent
@@ -232,7 +199,7 @@ async def _start_first_agent_process(tmp_path: Path, args: dict[str, str], env: 
                 )
             text = line.decode("utf-8", errors="replace").strip()
             if text.startswith("READY "):
-                return process, str(json.loads(text[len("READY "):])["process_identity"])
+                return process, json.loads(text[len("READY "):])
     except BaseException:
         await asyncio.shield(_sigkill_process(process))
         raise
@@ -249,20 +216,22 @@ async def _sigkill_process(process: Any) -> None:
 
 async def _assert_restarted_jetstream_loaded_store(
     team_id: str,
+    agent_id: str,
     transport_cfg: TransportSettings,
     nats_url: str,
 ) -> None:
-    """Verify the restarted nats-server loaded the prior file-backed work stream and its consumers (C19)."""
+    """Verify the restarted nats-server loaded the prior file-backed protocol 1 partition stream and its consumers."""
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.partitions import agent_partition
     from custom_transport.nats_adapter import NatsTransportAdapter
-    from custom_transport.subjects import NatsSubjectMapper
     from live_nats_client import nats_transport_config_from_env
 
     config = nats_transport_config_from_env(transport=transport_cfg, servers=[nats_url], name="pl-store-check")
-    mapper = NatsSubjectMapper(team_id=team_id, subject_prefix=config.subject_prefix)
-    adapter = NatsTransportAdapter(config=config, mapper=mapper, logger=logging.getLogger("test.pl_store"))
-    await adapter.connect(reconcile_topology=False)
+    adapter = NatsTransportAdapter(config=config, team_id=team_id, logger=logging.getLogger("test.pl_store"))
+    await adapter.connect()
     try:
-        info = await adapter._js.stream_info(mapper.work_stream_name())
+        partition = agent_partition(team_id, agent_id, DEFAULT_PARTITION_COUNT)
+        info = await adapter._js.stream_info(f"UA1_PART_{team_id}~{partition}")
         assert str(info.config.storage).lower().endswith("file")
         assert info.state.consumer_count >= 1
     finally:
@@ -399,7 +368,7 @@ def _power_loss_agent(
     agent.authorization_config = {"enabled": False}
     agent.tools = [wait]
     agent.same_role_runtime_takeover_enabled = same_role_takeover
-    agent._create_strands_agent()
+    agent._strands_parts.replace_before_next_turn = True
     return agent
 
 
@@ -419,9 +388,9 @@ def _request_envelope(task_id: str, target_id: str, reply_queue: str) -> Message
             from_agent_name="person",
             msg_correlation_id=f"corr_{task_id}",
             conversation_id="conv_power_loss",
-            requester_type=RequesterType.USER_REQUESTER,
+            requester_type=RequesterType.AGENT_REQUESTER,
             is_response_requested=True,
-            gateway_context=GatewayContext(canonical_user_id="owner", session_key="session_power_loss"),
+            gateway_context=GatewayContext(canonical_user_id="owner", delivery_ref="dr_" + "W" * 43),
         ),
     )
 
@@ -447,56 +416,64 @@ async def _run_power_loss_scenario(
     different_instance_id: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[Task, _PowerLossWaitModel, Path, str, str]:
-    """Run one complete power-loss + restart scenario against isolated file-backed JetStream."""
+    """Run one complete power-loss + restart scenario against isolated file-backed JetStream with 0.10 mappings."""
 
     now_box = [BASE_TIME]
-    port = _free_port()
+    nats_binary = _nats_server_binary()
+    nats_folder = tmp_path / "nats"
+    nats_folder.mkdir(parents=True, exist_ok=True)
     team_id = new_id("team_pl")
     named_type = "WebResearchAgent"
     first_agent_id = new_id("worker_first")
     second_agent_id = new_id("worker_second") if different_instance_id else first_agent_id
     task_id = new_id("task_pl")
-    reply_route = f"{team_id}_gateway_pl_reply_{new_id('r')}"
+    reply_route = new_id("plreply")
     db_path = tmp_path / "runtime.db"
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
+
     # The first agent's process run id; real agent_liveness later finds this process gone.
     before_run_id = f"run-before-{new_id('p')}"
 
-    proc1, nats_url, log1 = _start_nats_server(tmp_path, port)
-    proc2: subprocess.Popen[bytes] | None = None
-    log2: Any = None
     first_process: Any = None
-    transport_cfg = TransportSettings(nats_url=nats_url, nats_servers=[nats_url], storage="file")
     second_model = _PowerLossWaitModel(reason=reason, should_call_wait=False)
     second_agent_tasks: list[tuple[UniversalAgent, asyncio.Task[Any]]] = []
 
     try:
         with patch.object(timed_waits_rules, "utc_now", side_effect=lambda: now_box[0]):
-            # --- Phase 1: agent 1 in its own process calls real wait(5) and saves WAITING ---
-            first_env = dict(os.environ)
-            first_env[PROCESS_RUN_ID_ENV] = before_run_id
-            first_env[PROCESS_RUN_PROVEN_ENV] = "1"
-            first_process, first_identity = await _start_first_agent_process(
-                tmp_path,
-                {
-                    "nats_url": nats_url,
-                    "db_path": str(db_path),
-                    "workspace": str(workspace),
-                    "team_id": team_id,
-                    "named_agent_type": named_type,
-                    "agent_id": first_agent_id,
-                    "task_id": task_id,
-                    "reply_route": reply_route,
-                    "reason": reason,
-                },
-                first_env,
-            )
-            assert before_run_id in first_identity
+            # --- Phase 1: agent 1 in its own process (mapped server) calls real wait(5) and saves WAITING ---
+            with own_nats_server_process(nats_binary, nats_folder) as (nats_url_1, proc1):
+                first_env = dict(os.environ)
+                first_env[PROCESS_RUN_ID_ENV] = before_run_id
+                first_env[PROCESS_RUN_PROVEN_ENV] = "1"
+                first_process, first_ready = await _start_first_agent_process(
+                    tmp_path,
+                    {
+                        "nats_url": nats_url_1,
+                        "db_path": str(db_path),
+                        "workspace": str(workspace),
+                        "team_id": team_id,
+                        "named_agent_type": named_type,
+                        "agent_id": first_agent_id,
+                        "task_id": task_id,
+                        "reply_route": reply_route,
+                        "reason": reason,
+                    },
+                    first_env,
+                )
+                first_identity = str(first_ready["process_identity"])
+                assert before_run_id in first_identity
+                # 0.10 (review F1): the child defers flushes like strands_main, and the pause
+                # flush left no commit of the task runtime store unflushed before the kill.
+                assert first_ready["flushes_deferred"] is True
+                assert first_ready["task_runtime_commits"] > 0
+                assert first_ready["task_runtime_unflushed"] is False, (
+                    "The paused task's records were not flushed to disk before the power loss"
+                )
 
-            # --- Phase 2: power loss: SIGKILL agent 1's process, then nats-server ---
-            await _sigkill_process(first_process)
-            _sigkill_nats_server(proc1, log1)
+                # --- Phase 2: power loss: SIGKILL agent 1's process, then nats-server ---
+                await _sigkill_process(first_process)
+                _sigkill_nats_server(proc1)
             assert _saved_task(db_path, first_agent_id, task_id) == {
                 "state": ProgressState.WAITING.value,
                 "blocker_kind": "timed_wait",
@@ -506,68 +483,174 @@ async def _run_power_loss_scenario(
                 "A power loss writes nothing: agent 1 is not exiting and its row names its killed process"
             )
 
-            # --- Phase 3: advance clock, restart nats-server from SAME JetStream store_dir, start fresh agent ---
+            # --- Phase 3: advance clock, restart nats-server from SAME JetStream folder, start fresh agent ---
             now_box[0] = BASE_TIME + restart_offset
             monkeypatch.setenv(PROCESS_RUN_ID_ENV, f"run-after-{new_id('p')}")
             monkeypatch.setenv(PROCESS_RUN_PROVEN_ENV, "1")
             current_process_identity.cache_clear()
-            proc2, nats_url_2, log2 = _start_nats_server(tmp_path, port)
-            assert nats_url_2 == nats_url
-            # Prove the restarted nats-server loaded the prior file-backed work stream and consumers from disk.
-            await _assert_restarted_jetstream_loaded_store(team_id, transport_cfg, nats_url)
-            # Right before agent 2 starts, agent 1's row still names the killed process (nothing wrote since).
-            assert _saved_agent_status(db_path, first_agent_id) == (0, first_identity)
 
-            with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=second_model):
-                agent2 = _power_loss_agent(
-                    agent_id=second_agent_id,
-                    team_id=team_id,
-                    named_agent_type=named_type,
-                    db_path=db_path,
-                    workspace_dir=workspace,
-                    nats_url=nats_url,
-                    same_role_takeover=True,
-                )
-                set_agent_ref(agent2)
-                async with LiveNatsClient(team_id, transport=transport_cfg, servers=[nats_url]) as client2:
-                    replies = await client2.subscribe_route(reply_route)
-                    agent2_task = await _start_agent(agent2)
-                    second_agent_tasks.append((agent2, agent2_task))
+            with own_nats_server_process(nats_binary, nats_folder) as (nats_url_2, _proc2):
+                transport_cfg_2 = TransportSettings(nats_url=nats_url_2, nats_servers=[nats_url_2], storage="file")
+                # Prove the restarted nats-server loaded the prior file-backed work stream and consumers from disk.
+                await _assert_restarted_jetstream_loaded_store(team_id, first_agent_id, transport_cfg_2, nats_url_2)
+                # Right before agent 2 starts, agent 1's row still names the killed process (nothing wrote since).
+                assert _saved_agent_status(db_path, first_agent_id) == (0, first_identity)
 
-                    if resume_offset is not None:
-                        # Restarted BEFORE resume_at: task must stay WAITING and not answer early.
-                        await _wait_for(
-                            lambda: (info := agent2.task_manager.get_task_info(task_id)) is not None
-                            and info.state == ProgressState.WAITING
-                            and (get_human_interaction_blocker(agent2.task_manager, task_id) or {}).get("kind")
-                            == "timed_wait",
-                            timeout=10.0,
+                with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=second_model):
+                    agent2 = _power_loss_agent(
+                        agent_id=second_agent_id,
+                        team_id=team_id,
+                        named_agent_type=named_type,
+                        db_path=db_path,
+                        workspace_dir=workspace,
+                        nats_url=nats_url_2,
+                        same_role_takeover=True,
+                    )
+                    set_agent_ref(agent2)
+                    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
+
+                    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+                    from custom_messages.wire.queues import agent_consumers
+                    from custom_transport.protocol1.contract_files import transport as contract_transport
+                    from tests.live_protocol1_work_support import (
+                        ensure_live_protocol1_streams,
+                        start_live_agent_protocol1_work,
+                    )
+
+                    # Register the delegating lead peer (reply_route) in a verified TeamViewReader
+                    # snapshot before agent2 connects so Layer 2 hub_and_spoke classifies worker -> lead
+                    # frames as 'up' across both same-ID restarts and different-ID takeovers without
+                    # weakening any topology guards.
+                    from types import SimpleNamespace as _SimpleNamespace
+
+                    _lead_roster_entry = _SimpleNamespace(
+                        agent=reply_route,
+                        agent_id=reply_route,
+                        agent_type="TeamArchitect",
+                        role="lead",
+                        availability="accepting",
+                    )
+                    _lead_snapshot = _SimpleNamespace(
+                        topologies=("hub_and_spoke",),
+                        agents={reply_route: _lead_roster_entry},
+                        roster={reply_route: _lead_roster_entry},
+                    )
+
+                    class _VerifiedLeadTeamViewReader:
+                        def snapshot(self) -> Any:
+                            return _lead_snapshot
+
+                        def roster_agent(self, aid: str) -> Any:
+                            return _lead_roster_entry if aid == reply_route else None
+
+                        async def lookup_roster_agent(self, aid: str, *, refresh: bool = False) -> Any:
+                            return _lead_roster_entry if aid == reply_route else None
+
+                    lead_team_view_reader = _VerifiedLeadTeamViewReader()
+                    agent2._team_view_reader = lead_team_view_reader
+
+                    async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
+                        agent2_task = await _start_agent(agent2)
+                        second_agent_tasks.append((agent2, agent2_task))
+                        js2 = agent2._ensure_nats_transport_adapter()._js
+                        assert js2 is not None
+                        await ensure_live_protocol1_streams(
+                            js2,
+                            team_id,
+                            agent_ids=[second_agent_id, reply_route],
+                            storage=StorageType.FILE,
                         )
-                        await asyncio.sleep(0.4)
-                        assert second_model.answer_calls == 0
-                        assert agent2.task_manager.get_task_info(task_id).state == ProgressState.WAITING
-                        if different_instance_id:
-                            owners = [owner for owner, _ in _snapshot_runtime_rows(db_path)]
-                            assert first_agent_id not in owners and second_agent_id in owners
+                        p1_handle2 = await start_live_agent_protocol1_work(
+                            agent2,
+                            js=js2,
+                            tmp_path=tmp_path / "p1_second",
+                            default_edge="web",
+                            subscribe_inbox=True,
+                            subscribe_control=False,
+                        )
+                        if getattr(agent2, "_protocol1_work_bridge", None) is not None:
+                            agent2._protocol1_work_bridge._team_view_reader = lead_team_view_reader
+                        transport_p1 = contract_transport()
+                        reply_cons = next(
+                            c
+                            for c in agent_consumers(transport_p1, team_id, reply_route, DEFAULT_PARTITION_COUNT)
+                            if c.config["durable_name"].startswith("agent~")
+                        )
+                        reply_sub = await js2.pull_subscribe(
+                            reply_cons.config["filter_subject"],
+                            durable=reply_cons.config["durable_name"],
+                            stream=reply_cons.stream,
+                            config=ConsumerConfig(
+                                durable_name=reply_cons.config["durable_name"],
+                                filter_subject=reply_cons.config["filter_subject"],
+                                ack_policy=AckPolicy.EXPLICIT,
+                                deliver_policy=DeliverPolicy.ALL,
+                            ),
+                        )
 
-                        # Move clock past resume_at and wake the real scheduler loop.
-                        now_box[0] = BASE_TIME + resume_offset
-                        if agent2._scheduler_wake is not None:
-                            agent2._scheduler_wake.set()
+                        async def _fetch_p1_reply(timeout: float) -> Task:
+                            deadline = asyncio.get_running_loop().time() + timeout
+                            while True:
+                                remaining = deadline - asyncio.get_running_loop().time()
+                                if remaining <= 0:
+                                    raise asyncio.TimeoutError(f"Timed out waiting for response for {task_id}")
+                                try:
+                                    msgs = await reply_sub.fetch(1, timeout=min(0.5, remaining))
+                                except Exception:
+                                    continue
+                                for msg in msgs:
+                                    await msg.ack()
+                                    frame = json.loads(msg.data.decode("utf-8"))
+                                    body = frame.get("body") or {}
+                                    if frame.get("kind") == "task.result" and body.get("task_id") == task_id:
+                                        outcome = body.get("outcome") or {}
+                                        answer_block = outcome.get("answer") or {}
+                                        return Task(
+                                            task_id=task_id,
+                                            task_type=MessageMetaType.RESPONSE,
+                                            answer=answer_block.get("text") if isinstance(answer_block, dict) else None,
+                                        )
 
-                    reply = await _wait_for_task_reply(replies, task_id, timeout=15.0)
-                    await _wait_for(lambda: agent2.task_manager.get_task_info(task_id) is None, timeout=10.0)
-                    # Confirm no duplicate reply arrives.
-                    with pytest.raises(asyncio.TimeoutError):
-                        await replies.get(timeout=0.4)
+                        try:
+                            if resume_offset is not None:
+                                # Restarted BEFORE resume_at: task must stay WAITING and not answer early.
+                                await _wait_for(
+                                    lambda: (info := agent2.task_manager.get_task_info(task_id)) is not None
+                                    and info.state == ProgressState.WAITING
+                                    and (get_human_interaction_blocker(agent2.task_manager, task_id) or {}).get("kind")
+                                    == "timed_wait",
+                                    timeout=10.0,
+                                )
+                                await asyncio.sleep(0.4)
+                                assert second_model.answer_calls == 0
+                                assert agent2.task_manager.get_task_info(task_id).state == ProgressState.WAITING
+                                if different_instance_id:
+                                    owners = [owner for owner, _ in _snapshot_runtime_rows(db_path)]
+                                    assert first_agent_id not in owners and second_agent_id in owners
 
-                    archived = agent2.task_manager.get_task_from_db(task_id)
-                    assert archived is not None and archived["status"] == ProgressState.COMPLETED.value
-                    # Reconstruct budget from archived execution history: still charged once (5 minutes).
-                    assert WaitLedger.from_history(archived["main_task"]).total_minutes == 5
-                    assert second_model.wait_calls == 0
-                    assert second_model.answer_calls == 1
-                    return reply, second_model, db_path, first_agent_id, second_agent_id
+                                # Move clock past resume_at and wake the real scheduler loop.
+                                now_box[0] = BASE_TIME + resume_offset
+                                if agent2._scheduler_wake is not None:
+                                    agent2._scheduler_wake.set()
+
+                            reply = await _fetch_p1_reply(timeout=15.0)
+                            await _wait_for(lambda: agent2.task_manager.get_task_info(task_id) is None, timeout=10.0)
+                            # Confirm no duplicate reply arrives.
+                            with pytest.raises(asyncio.TimeoutError):
+                                await _fetch_p1_reply(timeout=0.4)
+
+                            archived = agent2.task_manager.get_task_from_db(task_id)
+                            assert archived is not None and archived["status"] == ProgressState.COMPLETED.value
+                            # Reconstruct budget from archived execution history: still charged once (5 minutes).
+                            assert WaitLedger.from_history(archived["main_task"]).total_minutes == 5
+                            assert second_model.wait_calls == 0
+                            assert second_model.answer_calls == 1
+                        finally:
+                            await p1_handle2.stop()
+                        # Stop agent2 before leaving own_nats_server_process so its graceful shutdown talks to live NATS.
+                        await _stop_agents(second_agent_tasks)
+                        second_agent_tasks.clear()
+                        return reply, second_model, db_path, first_agent_id, second_agent_id
     finally:
         current_process_identity.cache_clear()
         if first_process is not None:
@@ -576,16 +659,12 @@ async def _run_power_loss_scenario(
         with contextlib.suppress(Exception):
             await _stop_agents(second_agent_tasks)
         set_agent_ref(None)
-        if proc1.poll() is None:
-            _sigkill_nats_server(proc1, log1)
-        if proc2 is not None:
-            _sigkill_nats_server(proc2, log2)
 
 
 async def test_power_loss_restart_before_resume_at_waits_and_resumes_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B5 (1): power loss before resume_at -> restarted agent keeps task WAITING, then resumes once at resume_at."""
+    """P4 (1): power loss before resume_at -> restarted agent keeps task WAITING, then resumes once at resume_at."""
 
     reply, model, _db_path, _first_id, _second_id = await _run_power_loss_scenario(
         tmp_path,
@@ -606,7 +685,7 @@ async def test_power_loss_restart_before_resume_at_waits_and_resumes_once(
 async def test_power_loss_different_instance_id_adopts_waiting_task_and_resumes_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """B5 (3) & C06: power loss + fresh instance id -> real owner_liveness proves old process gone, adopts WAITING task, resumes once."""
+    """P4 (3) & C02: power loss + fresh instance id -> real owner_liveness proves old process gone, adopts WAITING task, resumes once."""
 
     with caplog.at_level(logging.INFO):
         reply, model, db_path, first_id, second_id = await _run_power_loss_scenario(

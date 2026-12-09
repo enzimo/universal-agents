@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,6 +29,7 @@ from custom_agents.access_workflow_runtime import (
     LAST_REPLY_LABEL,
     WORKFLOW_CONTINUATION_NOTE,
 )
+from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
@@ -44,11 +46,16 @@ from custom_messages.contracts.access_workflow_v2 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskSteeringType
+from custom_tools.tool_stop import ToolStop
+from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from custom_agents.turn_work_notes import ENDED_BY_ANSWER_HELD, turn_work_notes
 from storage.access_workflow_repository import AccessWorkflowRepository
+from tests.task_work_support import strands_parts
 from tests.test_turn_action_outbox import (
     _add_active_parent_task,
     _make_agent,
     _make_task_manager,
+    _now,
 )
 
 OWNER = "person-1"
@@ -158,6 +165,48 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
     assert manager.get_next_task_to_process() == parent.task_id
 
 
+def _resume_with_final_answer(agent, manager, parent: Task, answer: str):
+    """A turn paused for an approval resumes and gives ``answer`` (task_steering_runtime._run_resumed_turn)."""
+
+    info = manager.get_task_info(parent.task_id)
+    resumed_model = AsyncMock(return_value=SimpleNamespace(stop_reason="end_turn", structured_output=_final_answer(answer)))
+    session = task_steering_runtime.StrandsInterruptedTurnSession(
+        task_id=parent.task_id,
+        strands=strands_parts(SimpleNamespace(invoke_async=resumed_model)),
+        invoke_kwargs={},
+        callback_handler=lambda **_: None,
+        full_prompt="",
+        msg_content=parent,
+        msg_header=info.header,
+        msg_meta=info.meta,
+        created_at=_now(),
+        interrupts=[],
+    )
+    agent._interrupted_turn_sessions[parent.task_id] = session
+    steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=parent.task_id)
+    tool_stop = ToolStop(agent_id=agent.id, task_id=parent.task_id)
+    return task_steering_runtime._run_resumed_turn(agent, session, steering, info, [{"interruptResponse": {}}], tool_stop)
+
+
+def test_a_final_answer_held_in_a_resumed_turn_also_queues_the_task_to_run_again(tmp_path) -> None:
+    """The turn resumed after an approval ends through the same end-of-turn handling."""
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    agent = _make_agent(tmp_path, task_manager=manager)
+    workflow = _open_workflow(manager, parent.task_id)
+
+    result = asyncio.run(_resume_with_final_answer(agent, manager, parent, "Set up; here are the prices."))
+
+    assert isinstance(result, Task) and result.task_id == parent.task_id
+    _assert_held_to_run_again(manager, agent, parent.task_id, workflow.workflow_id)
+    [note] = turn_work_notes(manager.get_task(parent.task_id))
+    assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
+    assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]
+    assert parent.task_id not in agent._interrupted_turn_sessions
+    assert manager.get_next_task_to_process() == parent.task_id
+
+
 # -- the other holds keep their waits (A2) --
 
 
@@ -236,77 +285,61 @@ def _sent_tasks(agent) -> list[Task]:
     ]
 
 
-def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_meanwhile(tmp_path, monkeypatch) -> None:
-    from tests.broker_access_support import (
-        forget_task_context_keys,
-        signed_guidance_meta,
-        use_gateway_key,
-    )
+def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_meanwhile(tmp_path) -> None:
+    manager = _make_task_manager(tmp_path)
+    task = _queued_request(manager)
+    workflow = _open_workflow(manager, task.task_id)
+    second_turn: dict[str, str] = {}
 
-    use_gateway_key(monkeypatch)
-    try:
-        manager = _make_task_manager(tmp_path)
-        task = _queued_request(manager)
-        workflow = _open_workflow(manager, task.task_id)
-        second_turn: dict[str, str] = {}
+    async def first(_agent, _content):
+        return _final_answer("Here are the prices from the first registrar.")
 
-        async def first(_agent, _content):
-            return _final_answer("Here are the prices from the first registrar.")
+    async def second(agent, content):
+        # What every turn start reads (custom_agents.sdk.strands.turn): the note and the queued guidance.
+        second_turn["task_id"] = content.task_id
+        second_turn["note"] = manager.read_runtime_resume_directive(content.task_id) or ""
+        second_turn["guidance"] = await task_steering_runtime.consume_pending_proactive_guidance_message(
+            agent, content.task_id
+        )
+        service = AccessWorkflowService(AccessWorkflowRepository(manager.storage_settings))
+        service.progress(
+            service.repository.get(workflow.workflow_id),
+            WorkflowProgressV2(step_id="do_the_work", state=WorkflowStepState.COMPLETE, summary="Reported the prices."),
+        )
+        return _final_answer("Here are the prices from both registrars.")
 
-        async def second(agent, content):
-            # What every turn start reads (custom_agents.sdk.strands.turn): the note and the queued guidance.
-            second_turn["task_id"] = content.task_id
-            second_turn["note"] = manager.read_runtime_resume_directive(content.task_id) or ""
-            second_turn["guidance"] = await task_steering_runtime.consume_pending_proactive_guidance_message(
-                agent, content.task_id
-            )
-            service = AccessWorkflowService(AccessWorkflowRepository(manager.storage_settings))
-            service.progress(
-                service.repository.get(workflow.workflow_id),
-                WorkflowProgressV2(step_id="do_the_work", state=WorkflowStepState.COMPLETE, summary="Reported the prices."),
-            )
-            return _final_answer("Here are the prices from both registrars.")
+    agent = _queue_agent(tmp_path, manager, [first, second])
 
-        agent = _queue_agent(tmp_path, manager, [first, second])
+    async def scenario() -> None:
+        assert await agent._check_and_process_next_task()
+        _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
+        async def _no_files(*_args, **_kwargs):
+            return []
 
-        async def scenario() -> None:
-            assert await agent._check_and_process_next_task()
-            _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
-            steering = TaskSteering(
-                steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-                target_task_id=task.task_id,
-                conversation_id="conv_prices",
+        await task_steering_runtime.apply_person_task_steer(
+            agent,
+            task_info=manager.get_task_info(task.task_id),
+            decoded=SimpleNamespace(
+                steer_id="guidance_prices",
                 guidance_text="Also check the price of the .test domain.",
-                idempotency_key="guidance_prices",
-            )
-            await task_steering_runtime.handle_task_steering_message(
-                agent,
-                steering,
-                MessageHeader(from_agent_id="gateway"),
-                signed_guidance_meta(
-                    steering,
-                    team_id=agent.team_id,
-                    task_id=task.task_id,
-                    conversation_id="conv_prices",
-                    person_id=OWNER,
-                    msg_correlation_id="corr_prices",
-                ),
-            )
-            assert await agent._check_and_process_next_task()  # the same task, at once
-            assert not await agent._check_and_process_next_task()
+                attachments=(),
+                replied_message=None,
+            ),
+            keep_files=_no_files,
+        )
+        assert await agent._check_and_process_next_task()  # the same task, at once
+        assert not await agent._check_and_process_next_task()
 
-        asyncio.run(scenario())
+    asyncio.run(scenario())
 
-        assert second_turn["task_id"] == task.task_id
-        assert WORKFLOW_CONTINUATION_NOTE in second_turn["note"] and workflow.workflow_id in second_turn["note"]
-        assert "Also check the price of the .test domain." in second_turn["guidance"]
-        answers = [item for item in _sent_tasks(agent) if item.task_type == MessageMetaType.RESPONSE]
-        assert [item.answer for item in answers] == ["Here are the prices from both registrars."]
-        assert manager.get_task_info(task.task_id) is None  # finished and archived
-        saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)
-        assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
-    finally:
-        forget_task_context_keys()
+    assert second_turn["task_id"] == task.task_id
+    assert WORKFLOW_CONTINUATION_NOTE in second_turn["note"] and workflow.workflow_id in second_turn["note"]
+    assert "Also check the price of the .test domain." in second_turn["guidance"]
+    answers = [item for item in _sent_tasks(agent) if item.task_type == MessageMetaType.RESPONSE]
+    assert [item.answer for item in answers] == ["Here are the prices from both registrars."]
+    assert manager.get_task_info(task.task_id) is None  # finished and archived
+    saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)
+    assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
 
 
 # -- a repeated answer without progress fails the task and tells the person (A4) --
@@ -428,3 +461,28 @@ def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bo
 
 
 # -- the turn that runs again knows what the held turn did and answered (project review F3) --
+
+
+def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(tmp_path) -> None:
+    """The fault right after the hold (project review F2) stops the outbox before it returns, so the note is
+    saved where the outbox raised; the retry then holds the answer again and the task runs again."""
+
+    manager = _make_task_manager(tmp_path)
+    parent = _add_active_parent_task(manager)
+    agent = _make_agent(tmp_path, task_manager=manager, turn_action_outbox=RETRY_AT_ONCE)
+    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the retry timer is not part of this test
+    _open_workflow(manager, parent.task_id)
+    _fail_once_after_the_hold(manager, parent.task_id, "held_back_save")
+
+    async def scenario() -> None:
+        try:
+            with pytest.raises(TurnActionRecoveryScheduled):
+                await _resume_with_final_answer(agent, manager, parent, "Set up; here are the prices.")
+        finally:
+            await close_pending_work(agent)
+
+    asyncio.run(scenario())
+
+    [note] = turn_work_notes(manager.get_task(parent.task_id))
+    assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
+    assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]

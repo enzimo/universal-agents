@@ -12,7 +12,7 @@ HTTP routes through the real website app (sign-in, CSRF, assets, download).
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,9 +30,12 @@ from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.access_workflows_page import GatewayAccessWorkflowPage
 from assistant_gateway.application.access_workflows import WorkflowDecisionsV2
 from custom_agents.access_workflows import AccessWorkflowService, WorkflowRequester, WorkflowRequestWatcher
+from assistant_gateway.domain.protocol1_ports import (
+    AccessDecisionPersonRefMissing,
+    GatewayAccessResolvedDispatch,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessRequestResolvedV1,
     ChangeProposalV1,
     TargetKind,
     TargetRefV1,
@@ -65,19 +68,28 @@ class Identity:
 
 
 @dataclass
-class Manager:
-    connected: bool = True
-    published: list[tuple[str, Any]] = field(default_factory=list)
+class FakeProtocol1Work:
+    dispatches: list[GatewayAccessResolvedDispatch] = field(default_factory=list)
 
-    async def publish_durable(self, envelope: Any, *, routing_key: str) -> None:
-        self.published.append((routing_key, envelope))
+    async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+        if dispatch.person_ref is None and dispatch.person_ref_resolver is not None:
+            resolved = await asyncio.to_thread(dispatch.person_ref_resolver)
+            if not resolved:
+                raise AccessDecisionPersonRefMissing("deciding person has no recorded person_ref")
+            dispatch = replace(dispatch, person_ref=resolved)
+        self.dispatches.append(dispatch)
+        return SimpleNamespace(published=True, status="published", reason=None)
+
+
+OWNER_REF = "p-Owner00000000000000001"
+MEMBER_REF = "p-Member0000000000000001"
 
 
 @dataclass
 class Harness:
     page: GatewayAccessWorkflowPage
     agents: AccessRequests
-    manager: Manager
+    protocol1: FakeProtocol1Work
     workflow_id: str
     change_request: Any
     worker_request: Any
@@ -97,7 +109,7 @@ def change(change_id: str = "generated_agent_crawler") -> ChangeProposalV1:
 @pytest.fixture
 def harness(tmp_path: Path):
     storage = storage_settings(tmp_path)
-    manager = Manager()
+    protocol1 = FakeProtocol1Work()
 
     async def emit(_event: Any) -> None:
         return None
@@ -106,7 +118,6 @@ def harness(tmp_path: Path):
         settings=GatewayAccessInboxSettings(
             team_id=TEAM,
             instance_name="test",
-            response_route="gateway-route",
             lead_agent_type="TeamArchitect",
             inbox_url="/webchat",
             instance_root=None,
@@ -115,10 +126,11 @@ def harness(tmp_path: Path):
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(Identity({"owner-1": "owner", "member-1": "member"})),
-        manager_client=manager,
         session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
         proactive_session=lambda: None,
         emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver={"owner-1": OWNER_REF, "member-1": MEMBER_REF}.get,
     )
     workflows = AccessWorkflowService(AccessWorkflowRepository(storage))
     record = workflows.submit(
@@ -153,7 +165,7 @@ def harness(tmp_path: Path):
     ).request
     page = GatewayAccessWorkflowPage(service=AccessWorkflowService(AccessWorkflowRepository(storage)), access_inbox=inbox,
                                      team_id=TEAM)
-    yield Harness(page, agents, manager, record.workflow_id, change_request, worker_request)
+    yield Harness(page, agents, protocol1, record.workflow_id, change_request, worker_request)
     inbox.close()
     service.cedar.close()
 
@@ -178,8 +190,7 @@ def test_decisions_go_through_the_access_inbox_and_a_denial_closes_its_step(harn
 
     assert result["all_saved"] is True
     assert {item["review"]["status"] for item in result["results"]} == {"granted", "denied"}
-    told = {envelope.msg_content.request_id for _route, envelope in harness.manager.published
-            if isinstance(envelope.msg_content, AccessRequestResolvedV1)}
+    told = {dispatch.request_id for dispatch in harness.protocol1.dispatches}
     assert told == {harness.change_request.request_id, harness.worker_request.request_id}
     payload = read(harness)
     assert step(payload, "research")["blocked_by_person"] is True
@@ -298,220 +309,77 @@ async def test_workflow_routes_need_sign_in_and_csrf_and_serve_their_assets(tmp_
         await gateway.close()
 
 
-def test_workflow_prepare_redacts_other_peoples_tool_removal_details_for_non_admin_owner(tmp_path: Path) -> None:
-    """F1: GatewayAccessWorkflowPage.prepare() passes viewer_id so non-admin owners never see other people's removal rows."""
+def test_an_approval_refused_when_applied_is_saved_with_its_reason_and_keeps_the_step_open(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 / C07: the page saves the approval, shows why applying was refused, and the agent may ask again.
 
-    from datetime import datetime, timezone
+    The folder check is made to refuse here; the real file-path and spelling
+    refusals are covered in tests/test_access_request_apply_refusal.py.
+    """
 
-    from access_catalog.instance_tools import write_instance_tool
-    from access_control.proposals import ACCESS_PROPOSAL_KIND, proposal_summary, with_tool_removal_baselines
-    from custom_messages.contracts.access_v2 import (
-        AccessProposalV1,
-        AccountLinkStatus,
-        AccountLinkV1,
-        GrantKind,
-        GrantLifetime,
-        GrantStatus,
-        GrantV1,
-        LinkOwnerKind,
-        LinkPurpose,
-        ProposedHttpToolV1,
-        ProposedToolRemovalV1,
-        SubjectKind,
-        SubjectRefV1,
-    )
+    from access_control.decisions import FolderTargetRefused
 
-    instance_root = tmp_path / "instance"
-    write_instance_tool(
-        instance_root,
-        ProposedHttpToolV1(
-            tool_id="http:gitea",
-            display_name="Gitea",
-            hosts=("gitea.example.com",),
-            uses_credential=True,
-        ),
-    )
-    storage = storage_settings(tmp_path)
-    manager = Manager()
+    reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
 
-    async def emit(_event: Any) -> None:
-        return None
+    def _refuse(self: AccessService, target: TargetRefV1, *, for_block: bool = False) -> None:
+        raise FolderTargetRefused(reason)
 
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="test",
-            response_route="gateway-route",
-            lead_agent_type="TeamArchitect",
-            inbox_url="/webchat",
-            instance_root=instance_root,
-            storage_settings=storage,
-            cedar_binary=str(BINARY),
-            authorization_enabled=True,
-        ),
-        memberships=MembershipRoles(Identity({"owner-1": "owner", "member-1": "member", "member-2": "member"})),
-        manager_client=manager,
-        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _id: None),
-        proactive_session=lambda: None,
-        emit_delivery_event=emit,
-    )
-    workflows = AccessWorkflowService(AccessWorkflowRepository(storage))
-    service = AccessService(
-        store=AccessRepository(storage),
-        catalog=load_catalog(instance_root),
-        cedar=CedarAccessClient(binary=str(BINARY)),
-        team_id=TEAM,
-        agent_role_of=agent_role_resolver("TeamArchitect"),
-    )
-    try:
-        member_ctx = "task_context_member_removal"
-        record = workflows.submit(
-            WorkflowProposalV2.model_validate(proposal()),
-            requester=WorkflowRequester("agent-lead", "TeamArchitect", TEAM, MEMBER.person_id, context_id=member_ctx),
-            task_id="task-member-lead",
-            idempotency_key="member-removal",
-            catalog=service.catalog,
-        )
-        agents = AccessRequests(
-            service=service,
-            inbox=StoredAccessInbox(service.store),
-            lead_agent_type="TeamArchitect",
-            watcher=WorkflowRequestWatcher(lambda: workflows, lambda: member_ctx),
-        )
-        now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
-        owner_ref = SubjectRefV1(kind=SubjectKind.USER, id="owner-1")
-        for grant in (
-            GrantV1(
-                grant_id="g_wf_member1",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="member-1",
-            ),
-            GrantV1(
-                grant_id="g_wf_teamwide",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id=None,
-            ),
-            GrantV1(
-                grant_id="g_wf_member2_secret",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.FULL,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="member-2",
-            ),
-            GrantV1(
-                grant_id="b_wf_member2_private",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.FULL,
-                lifetime=GrantLifetime.TASK,
-                task_id="task-m2",
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="member-2",
-            ),
-        ):
-            service.store.create(grant)
-        for link in (
-            AccountLinkV1(
-                link_id="l_wf_member1",
-                team_id=TEAM,
-                tool_id="http:gitea",
-                owner_kind=LinkOwnerKind.PERSON,
-                owner_id="member-1",
-                purpose=LinkPurpose.ACCOUNT,
-                credential_key="cred_wf_m1",
-                status=AccountLinkStatus.ACTIVE,
-                created_by=SubjectRefV1(kind=SubjectKind.USER, id="member-1"),
-                created_at_utc=now,
-            ),
-            AccountLinkV1(
-                link_id="l_wf_member2_secret",
-                team_id=TEAM,
-                tool_id="http:gitea",
-                owner_kind=LinkOwnerKind.PERSON,
-                owner_id="member-2",
-                purpose=LinkPurpose.ACCOUNT,
-                credential_key="cred_wf_m2",
-                status=AccountLinkStatus.ACTIVE,
-                created_by=SubjectRefV1(kind=SubjectKind.USER, id="member-2"),
-                created_at_utc=now,
-            ),
-        ):
-            service.store.create_link(link)
+    monkeypatch.setattr(AccessService, "check_folder_target", _refuse)
+    result = decide(harness, (harness.worker_request.request_id, "approve"))
 
-        removal_proposal = with_tool_removal_baselines(
-            AccessProposalV1(
-                title="Remove Gitea",
-                reason="Retired.",
-                tool_removals=(ProposedToolRemovalV1(tool_id="http:gitea"),),
-            ),
-            instance_root=instance_root,
-            catalog=service.catalog,
-        )
-        compiled = inbox.proposals.compiler(inbox.requests()).compile(
-            removal_proposal, person=MEMBER, task_id="task-member-lead"
-        )
-        service.store.save_plan(
-            TEAM, "chg_wf_rm", ACCESS_PROPOSAL_KIND, compiled.digest, removal_proposal.model_dump(mode="json"), at=now
-        )
-        agents.submit_change(
-            requester=LEAD,
-            person=MEMBER,
-            proposal=ChangeProposalV1(
-                kind=ACCESS_PROPOSAL_KIND,
-                change_id="chg_wf_rm",
-                plan_digest=compiled.digest,
-                title=removal_proposal.title,
-                summary=proposal_summary(compiled.rows),
-                effect=tuple(row.text[:1000] for row in compiled.rows[:40]),
-                items=compiled.rows,
-            ),
-            reason=removal_proposal.reason,
-            task_id="task-member-lead",
-        )
+    assert result["all_saved"] is True
+    [saved] = result["results"]
+    assert saved["saved"] is True
+    assert saved["review"]["status"] == "refused" and saved["review"]["apply_error"] == reason
+    told = [dispatch.request_id for dispatch in harness.protocol1.dispatches]
+    assert told == [harness.worker_request.request_id]
+    research = step(read(harness), "research")
+    assert research["blocked_by_person"] is False
+    assert research["requests"][0]["outcome"] == "apply_failed"
+    assert research["requests"][0]["apply_error"] == reason
+    # Not a denial: a corrected request for the step is accepted.
+    again = harness.agents.submit(
+        requester=WORKER, person=OWNER, target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.READ, reason="Ask again", task_id="task-worker",
+    ).request
+    assert again is not None and again.status.value == "waiting"
 
-        page = GatewayAccessWorkflowPage(
-            service=AccessWorkflowService(AccessWorkflowRepository(storage)),
-            access_inbox=inbox,
-            team_id=TEAM,
-        )
-        prepared = asyncio.run(page.prepare(record.workflow_id, owner_id=MEMBER.person_id))
-        assert len(prepared["reviews"]) == 1
-        review = prepared["reviews"][0]
-        assert review["can_decide"] is False
-        rows_text = "\n".join(row["text"] for row in review["rows"])
-        effect_text = "\n".join(review["effect"])
-        assert "Remove web API tool Gitea (http:gitea)" in rows_text
-        for visible_id in ("g_wf_member1", "g_wf_teamwide", "l_wf_member1"):
-            assert visible_id in rows_text and visible_id in effect_text
-        for hidden_id in ("g_wf_member2_secret", "b_wf_member2_private", "l_wf_member2_secret", "member-2"):
-            assert hidden_id not in rows_text
-            assert hidden_id not in effect_text
-    finally:
-        inbox.close()
-        service.cedar.close()
+
+def test_workflow_page_lists_only_new_holders_request_as_live_after_custody_move(harness: Harness) -> None:
+    """After a custody-move withdrawal, the workflow page counts only R2 as live and shows R1 as task_moved."""
+
+    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
+
+    r1_id = harness.worker_request.request_id
+    harness.agents.withdraw(r1_id, why=CUSTODY_MOVE_WITHDRAWAL_REASON)
+
+    # Unreplaced: shows task_moved reason, no review_url, and not counted as waiting.
+    before_r2 = read(harness)
+    research_before = step(before_r2, "research")
+    assert research_before["reason_code"] == "task_moved_to_another_agent"
+    assert research_before["review_status"] == "The task moved to another agent; waiting to see if the new agent asks again"
+    assert [r["outcome"] for r in research_before["requests"]] == ["task_moved"]
+    assert "review_url" not in research_before["requests"][0]
+    assert before_r2["waiting_request_count"] == 1  # only the lead's staged change request waits
+
+    # New holder asks again (R2): only R2 is live and has a review_url; R1 stays non-live task_moved.
+    worker_new = AgentPrincipal("agent-web-2", "WebResearchAgent", "worker", TEAM, work_id="request-1")
+    r2 = harness.agents.submit(
+        requester=worker_new,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.READ,
+        reason="New holder asks again",
+        task_id="task-worker",
+    ).request
+    assert r2 is not None
+    after_r2 = read(harness)
+    research_after = step(after_r2, "research")
+    assert research_after["review_status"] == "Waiting for 1 decision(s); 0 of 1 approved"
+    live = [r for r in research_after["requests"] if r["outcome"] == "pending"]
+    assert [r["request_id"] for r in live] == [r2.request_id]
+    assert "review_url" in live[0]
+    moved = [r for r in research_after["requests"] if r["request_id"] == r1_id]
+    assert moved[0]["outcome"] == "task_moved" and "review_url" not in moved[0]
+    assert after_r2["waiting_request_count"] == 2

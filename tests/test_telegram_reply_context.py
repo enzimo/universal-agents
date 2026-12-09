@@ -26,9 +26,10 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
+from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.application_test_doubles import application_from as GatewayApplicationFacade
 from tests.test_gateway_telegram_app import (
     TelegramInteractiveApp,
@@ -203,30 +204,35 @@ class _ManagerTransport:
     def __init__(self) -> None:
         self.gateway: UserGateway | None = None
         self.durable: list[MessageEnvelope] = []
+        self.protocol1_frames: list[CapturedProtocol1Frame] = []
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        del routing_key
-        if isinstance(envelope.msg_content, TaskStatus):
-            assert self.gateway is not None
-            await self.gateway._manager_client.handle_response(
-                envelope.model_copy(update={
-                    "msg_content": envelope.msg_content.model_copy(update={
-                        "status_type": MessageMetaType.RESPONSE, "is_known_task": True,
-                    }),
-                    "msg_header": MessageHeader(from_agent_id="manager_agent_1"),
-                })
-            )
-
-    async def publish_durable(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        del routing_key
-        self.durable.append(envelope)
-        task = envelope.msg_content
-        assert self.gateway is not None and isinstance(task, (Task, TaskQuery))
-        task_id = task.task_id if isinstance(task, Task) else task.parent_task_id
+    async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+        if captured.kind not in ("task.request", "task.answer"):
+            return
+        self.protocol1_frames.append(captured)
+        assert self.gateway is not None
+        body = captured.body
+        task_id = str(body["task_id"])
+        if captured.kind == "task.request":
+            req = self.gateway.state_store.get_request_by_task_id(task_id)
+            corr_id = req.correlation_id if req is not None else None
+            work = body.get("work") or {}
+            conv_id = work.get("conversation_id")
+            dref = work.get("delivery_ref")
+        else:
+            pending = self.gateway.state_store.get_pending_query(str(body["question_id"]))
+            corr_id = pending.correlation_id if pending is not None else None
+            conv_id = pending.conversation_id if pending is not None else None
+            dref = None
         await self.gateway._manager_client.handle_response(
             MessageEnvelope(
                 msg_content=Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer="Noted."),
                 msg_header=MessageHeader(from_agent_id="manager_agent_1", to_routing_path="reply_gateway", agent_signature=""),
-                msg_meta=envelope.msg_meta.model_copy(update={"requester_type": RequesterType.USER_REQUESTER}),
+                msg_meta=MessageMeta(
+                    msg_correlation_id=corr_id,
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(delivery_ref=dref, delivery_mode="interactive") if dref else None,
+                ),
             )
         )

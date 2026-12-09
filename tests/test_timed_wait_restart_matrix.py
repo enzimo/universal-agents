@@ -11,7 +11,9 @@ recovery/schedule storage uses wall-clock UTC).
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import logging
 from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -20,6 +22,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from strands import Agent
 
 from custom_agents import (
     paused_wait_resume,
@@ -28,10 +31,14 @@ from custom_agents import (
     timed_waits as timed_waits_rules,
 )
 from custom_agents.task_human_interaction_blockers import (
+    TIMED_WAIT_BLOCKER,
+    answer_held,
     get_human_interaction_blocker,
+    mark_answer_held,
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
 from custom_agents.timed_waits import (
     TIMED_WAIT_STARTED_EVENT,
@@ -40,10 +47,14 @@ from custom_agents.timed_waits import (
     timed_wait_record,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+from custom_tools.providers.timed_waits import wait
+from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
 from tests.test_runtime_owner_boundaries import build_turn_owner
 from tests.test_schedule_worker_service import lead as _lead_fixture  # noqa: F401
+from tests.test_schedule_worker_transactions import make_launch
 from tests.test_timed_wait_runtime import (
     AGENT_ID,
     BASE_TIME,
@@ -52,7 +63,6 @@ from tests.test_timed_wait_runtime import (
     _ScriptedWaitModel,
     _invoke_and_pause,
     _make_runtime_agent,
-    _make_strands_agent,
     _run_real_scheduler_pass,
 )
 
@@ -152,7 +162,8 @@ def _seed_waiting_timed_wait(
     started_at: datetime,
     meta: MessageMeta | None = None,
     owner_person_id: str | None = None,
-    wait_id: str = "wait-matrix",
+    interrupt_id: str = "int-matrix",
+    call_id: str = "call-matrix",
 ) -> dict[str, Any]:
     """Persist a WAITING task with one charged timed-wait history entry and blocker record."""
     mgr = _new_manager(db_path, agent_id=agent_id, team_id=team_id, agent_type=agent_type)
@@ -166,7 +177,8 @@ def _seed_waiting_timed_wait(
     mgr.update_main_task_state(task_id, ProgressState.IN_PROGRESS, started_at.isoformat())
     resume_at = started_at + timedelta(minutes=minutes)
     record = timed_wait_record(
-        wait_id=wait_id,
+        interrupt_id=interrupt_id,
+        call_id=call_id,
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-matrix",
         minutes=minutes,
@@ -182,9 +194,10 @@ def _seed_waiting_timed_wait(
         timestamp=started_at.isoformat(),
         details={
             "event": TIMED_WAIT_STARTED_EVENT,
-            "wait_id": wait_id,
+            "call_id": call_id,
             "tool": WAIT_TOOL_NAME,
             "tool_use_id": "tu-matrix",
+            "interrupt_id": interrupt_id,
             "minutes": minutes,
             "reason": reason,
             "requested_at": started_at.isoformat(),
@@ -211,9 +224,9 @@ async def test_matrix_a_restart_before_resume_at_waits_and_resumes_once_at_due_t
     db_path = tmp_path / "matrix_a.db"
     first = _make_runtime_agent(db_path)
     model = _ScriptedWaitModel([[("tu-a", "wait", {"minutes": 10, "reason": "Portainer redeploy"})]])
-    strands_agent = _make_strands_agent(model)
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
     result, _parts = await _invoke_and_pause(first, strands_agent)
-    assert result.stop_reason == "end_turn"
+    assert result.stop_reason == "interrupt"
     saved_blocker = get_human_interaction_blocker(first.task_manager, TASK_ID)
     assert saved_blocker is not None
 
@@ -282,10 +295,8 @@ async def _run_scheduler_pass_with_claiming(
     monkeypatch.setattr(scheduled_runtime, "report_stuck_schedules", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "report_failing_scheduled_runs", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "report_stuck_tasks", AsyncMock())
-    monkeypatch.setattr(scheduled_runtime, "report_dead_letters", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "keep_storage_usage_measured", lambda _a: None)
     monkeypatch.setattr(scheduled_runtime, "release_orphaned_slot_when_idle", AsyncMock())
-    monkeypatch.setattr(scheduled_runtime, "maybe_renew_schedule_permits", AsyncMock())
     monkeypatch.setattr("custom_agents.delegation_wake.send_progress_notes", AsyncMock())
     monkeypatch.setattr(
         "custom_agents.agent_instantiation_service.renew_runtime_launch",
@@ -302,32 +313,40 @@ async def _run_scheduler_pass_with_claiming(
 async def test_matrix_c_crash_during_resume_handover_all_three_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Matrix (c) & C01: crashes (1) after blocker write before WAITING (with wait due at restart), (2) during
-    atomic note-resume write, and (3) after queued ACCEPTED before turn runs all resume once without double-charging."""
+    """Matrix (c) & C01: crashes (1) after live-answer clear before IN_PROGRESS, (2) during note-resume write,
+    and (3) after queued ACCEPTED before turn runs all resume exactly once without double-charging."""
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
 
-    # Window (c1): crash after stage_timed_wait saved charge+blocker, before ProgressState.WAITING committed,
-    # and restart happens AFTER resume_at.
+    # Window (c1): live answer cleared the blocker (atomically writing the resume note) then crashed before IN_PROGRESS.
     db_c1 = tmp_path / "matrix_c1.db"
     now_c1 = [BASE_TIME]
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_c1[0])
     agent_c1 = _make_runtime_agent(db_c1)
     model_c1 = _ScriptedWaitModel([[("tu-c1", "wait", {"minutes": 10, "reason": "window c1"})]])
-    orig_update = agent_c1.task_manager.update_main_task_state
-
-    def crash_before_waiting(tid: str, new_state: ProgressState, *args: Any, **kwargs: Any) -> bool:
-        if new_state == ProgressState.WAITING:
-            raise RuntimeError("simulated kill between stage_timed_wait and WAITING")
-        return orig_update(tid, new_state, *args, **kwargs)
-
-    monkeypatch.setattr(agent_c1.task_manager, "update_main_task_state", crash_before_waiting)
-    with pytest.raises(RuntimeError, match="simulated kill"):
-        await _invoke_and_pause(agent_c1, _make_strands_agent(model_c1))
+    strands_c1 = Agent(model=model_c1, tools=[wait], callback_handler=None)
+    res_c1, _ = await _invoke_and_pause(agent_c1, strands_c1)
+    assert res_c1.stop_reason == "interrupt"
     blocker_c1 = get_human_interaction_blocker(agent_c1.task_manager, TASK_ID)
     assert blocker_c1 is not None
 
-    # Restart after resume_at: recovery moves IN_PROGRESS+blocker to WAITING, then resumes due wait from note.
     now_c1[0] = BASE_TIME + timedelta(minutes=10, seconds=5)
+    assert await resume_due_timed_waits(agent_c1) == 1
+    assert TASK_ID in agent_c1._pending_interrupt_responses
+
+    # Inject crash right when resume_interrupted_task_turn tries to persist ProgressState.IN_PROGRESS.
+    orig_update = agent_c1.task_manager.update_main_task_state
+    orig_run = agent_c1.task_manager.operations_runtime.run
+
+    async def crash_on_in_progress(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn == orig_update and len(args) >= 2 and args[1] == ProgressState.IN_PROGRESS:
+            raise asyncio.CancelledError("simulated kill after clear_answered_blocker before IN_PROGRESS")
+        return await orig_run(fn, *args, **kwargs)
+
+    monkeypatch.setattr(agent_c1.task_manager.operations_runtime, "run", crash_on_in_progress)
+    with pytest.raises(asyncio.CancelledError):
+        await resume_interrupted_task_turn(agent_c1, TASK_ID)
+
+    # Restart: disk has WAITING, no blocker, AND the durable resume note saved atomically at clear time!
     restarted_c1 = _restarted_agent(db_c1)
     await runtime_recovery.recover_runtime_after_restart(restarted_c1)
     mgr_c1 = restarted_c1.task_manager
@@ -403,4 +422,102 @@ async def test_matrix_c_crash_during_resume_handover_all_three_windows(
 # -- (e) dead pool worker replaced by lead takeover + new instance resumes ------------------
 
 
-# -- (f) same-id restart and new-id takeover across due and future timed waits --------------
+# -- (f) answer_held marks cleared across same-id and new-id restarts -----------------------
+
+
+@pytest.mark.parametrize(
+    ("same_id", "due_on_restart"),
+    [
+        (True, True),
+        (True, False),
+        (False, True),
+        (False, False),
+    ],
+    ids=["same_id_due", "same_id_not_due", "new_id_due", "new_id_not_due"],
+)
+@pytest.mark.asyncio
+async def test_matrix_f_answer_held_marks_cleared_on_restart_and_task_resumes_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    same_id: bool,
+    due_on_restart: bool,
+) -> None:
+    """Matrix (f): answer_held marks left on timed-wait blockers are cleared on startup for both same-id
+    restarts and new-id takeovers, whether due on restart or still in the future."""
+    db_path = tmp_path / "matrix_f.db"
+    old_id = "worker-old"
+    new_id = old_id if same_id else "worker-new"
+    saved_blocker = _seed_waiting_timed_wait(
+        db_path,
+        agent_id=old_id,
+        minutes=10,
+        reason="held before crash",
+        started_at=BASE_TIME,
+        interrupt_id="int-held",
+    )
+    old_mgr = _new_manager(db_path, agent_id=old_id)
+    old_mgr.restore_runtime_state()
+    assert mark_answer_held(
+        old_mgr,
+        TASK_ID,
+        TIMED_WAIT_BLOCKER,
+        "int-held",
+        holder_id=old_id,
+        at=(BASE_TIME + timedelta(minutes=10)).isoformat(),
+    )
+    assert answer_held(get_human_interaction_blocker(old_mgr, TASK_ID), old_id)
+
+    if not same_id:
+        # Mark old_id as gone via its launch record so startup takeover adopts its row.
+        launches = AgentLaunchRepository(old_mgr.storage_settings)
+        reserved, _ = launches.reserve(
+            make_launch(agent_id=old_id, team_id=TEST_TEAM, named_agent_type="Worker"),
+            LaunchCapacity.defaults(),
+            join=False,
+        )
+        starting = launches.update(reserved, state=AgentLaunchState.STARTING)
+        launches.update(starting, state=AgentLaunchState.FAILED)
+
+    restart_time = BASE_TIME + (timedelta(minutes=15) if due_on_restart else timedelta(minutes=4))
+    now_box = [restart_time]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    restarted = _restarted_agent(
+        db_path,
+        agent_id=new_id,
+        same_role_takeover=not same_id,
+    )
+    with caplog.at_level(logging.INFO):
+        await runtime_recovery.recover_runtime_after_restart(restarted)
+
+    assert "event=wait_answer_marks_cleared" in caplog.text
+    mgr = restarted.task_manager
+
+    if due_on_restart:
+        assert mgr.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
+        assert list(mgr.task_state.task_queue) == [TASK_ID]
+        assert get_human_interaction_blocker(mgr, TASK_ID) is None
+        resumed_at = restart_time
+    else:
+        assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+        assert list(mgr.task_state.task_queue) == []
+        blocker_after = get_human_interaction_blocker(mgr, TASK_ID)
+        assert blocker_after is not None and not answer_held(blocker_after)
+        # Advance past resume_at and let the scheduler pass resume it once.
+        resumed_at = BASE_TIME + timedelta(minutes=10, seconds=5)
+        now_box[0] = resumed_at
+        await _run_real_scheduler_pass(restarted, monkeypatch)
+        assert mgr.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
+        assert list(mgr.task_state.task_queue) == [TASK_ID]
+        assert get_human_interaction_blocker(mgr, TASK_ID) is None
+
+    expected_note = timed_waits_rules.resume_note(saved_blocker, now=resumed_at)
+    assert mgr.read_runtime_resume_directive(TASK_ID) == expected_note
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 10
+    response, prompts = await _run_queued_task_to_completion(
+        mgr, answer="matrix f complete", now_iso=resumed_at.isoformat()
+    )
+    assert response.answer == "matrix f complete"
+    assert len(prompts) == 1 and expected_note in prompts[0]

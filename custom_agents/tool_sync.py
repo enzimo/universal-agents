@@ -72,6 +72,7 @@ from custom_agents.access_runtime import agent_principal, authorization_enabled,
 from custom_agents.mcp_server_tools import MCPServerTools
 from custom_agents.providers.mcp_connections import CONFIGURED_CONNECTION_IDS, shown_without_authorization
 from custom_agents.tool_loading import LoadedTools, offered, shown_names, work_key, work_preloaded
+from custom_agents.tool_presentation import withheld_functions
 from custom_messages.contracts.access_v2 import GrantKind
 from custom_tools.provider_contract import tool_name
 from storage.access_repository import AccessRepository
@@ -216,6 +217,10 @@ class GrantToolSync:
         self.functions = _DynamicFunctions(agent, catalog_names)
         self.servers = MCPServerTools(agent)
         self.access_version = 0
+        # Every catalog function the grants valid now make usable, shown or not
+        # (the tool index lists those not shown, custom_agents.tool_index);
+        # None until the first comparison.
+        self.held_functions: frozenset[str] | None = None
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeModelCallEvent, self.before_model_call, order=TOOL_SYNC_HOOK_ORDER)
@@ -251,6 +256,7 @@ class GrantToolSync:
         # Access for one task is bound to the request it works on (work_id).
         work_id = principal.work_id
         loaded = self.parts.loaded
+        withheld = withheld_functions(self.agent, catalog)
         key = (
             access.service.store.version(access.team_id),
             work_id,
@@ -259,6 +265,7 @@ class GrantToolSync:
             id(catalog),
             loaded.version,
             frozenset(work_preloaded(self.agent)),
+            withheld,
         )
         self.access_version = key[0]
         if key == self._key and (self._expires_at is None or access.service.clock() < self._expires_at):
@@ -272,6 +279,7 @@ class GrantToolSync:
             # A block on the person stops their agents too.
             grants += [g for g in access.service.valid_grants(person.subjects(), task_id=work_id) if g.kind is GrantKind.BLOCK]
         held_tools = tool_ids_of_grants(catalog, grants)
+        self.held_functions = frozenset(functions_of_tools(catalog, held_tools))
         view = ToolView(
             functions=shown_names(self.agent, catalog, functions_of_tools(catalog, held_tools), loaded=loaded)
             - self.static_names,
@@ -296,12 +304,18 @@ class MCPServerSync:
         self.agent = agent
         # The Strands agent's own tool state (custom_agents.strands_parts).
         self.parts = parts
-        self.static_names = frozenset(static_names)
+        startup_names = frozenset(static_names)
+        # Catalog functions obey task-scoped topology withholding (e.g., notify_user in delegated work)
+        # even with authorization off; keep only non-catalog plugins static.
+        catalog_names = startup_names & provider_tools().keys()
+        self.static_names = startup_names - catalog_names
         self.servers = MCPServerTools(
             agent,
             shows=lambda record: shown_without_authorization(record, agent_type=agent_type, configured_ids=configured),
         )
-        self.functions = _DynamicFunctions(agent)
+        self.functions = _DynamicFunctions(agent, catalog_names)
+        # With authorization off the agent holds its definition's tools (decision D8); the tool index lists those not shown.
+        self.held_functions: frozenset[str] = frozenset(tool_name(tool) for tool in getattr(agent, "tools", ()) or ())
         self._key: tuple[int, int] | None = None
         self._loaded_key: tuple[Any, ...] | None = None
         self._store: AccessRepository | None = None
@@ -328,7 +342,8 @@ class MCPServerSync:
 
         catalog = runtime_access(self.agent).catalog
         loaded = self.parts.loaded
-        loaded_key = (loaded.version, frozenset(work_preloaded(self.agent)), id(catalog))
+        withheld = withheld_functions(self.agent, catalog)
+        loaded_key = (loaded.version, frozenset(work_preloaded(self.agent)), id(catalog), withheld)
         if loaded_key == self._loaded_key:
             return
         self._loaded_key = loaded_key

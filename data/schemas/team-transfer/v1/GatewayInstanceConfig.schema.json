@@ -326,6 +326,23 @@
           "title": "Agent Definition Paths",
           "type": "array"
         },
+        "allowed_topologies": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Topologies",
+          "type": "array"
+        },
+        "blob_retention_days": {
+          "default": 7,
+          "title": "Blob Retention Days",
+          "type": "integer"
+        },
+        "checkpoint_interval_seconds": {
+          "default": 300,
+          "title": "Checkpoint Interval Seconds",
+          "type": "integer"
+        },
         "context_engine": {
           "additionalProperties": true,
           "title": "Context Engine",
@@ -339,6 +356,16 @@
         "conversation_summary_generator_type": {
           "default": "heuristic",
           "title": "Conversation Summary Generator Type",
+          "type": "string"
+        },
+        "cutoff_deadline_action": {
+          "default": "partial_result",
+          "enum": [
+            "partial_result",
+            "stop",
+            "continue"
+          ],
+          "title": "Cutoff Deadline Action",
           "type": "string"
         },
         "debug": {
@@ -409,18 +436,21 @@
         },
         "max_wait_minutes_with_approval": {
           "default": 1440,
+          "maximum": 1440,
           "minimum": 1,
           "title": "Max Wait Minutes With Approval",
           "type": "integer"
         },
         "max_wait_minutes_without_approval": {
           "default": 20,
+          "maximum": 1440,
           "minimum": 1,
           "title": "Max Wait Minutes Without Approval",
           "type": "integer"
         },
         "memory": {
           "additionalProperties": true,
+          "description": "Memory plugin, pinned-memory, domain-topic, and review settings, including review.fact_summary_min_chars (default 400, min 50) and review.fact_summary_max_chars (default 240, min 20, max 4000, strictly less than min_chars).",
           "title": "Memory",
           "type": "object"
         },
@@ -499,6 +529,21 @@
         "schedule_workers": {
           "$ref": "#/$defs/ScheduleWorkersConfig"
         },
+        "steering_account_wait_seconds": {
+          "default": 15,
+          "title": "Steering Account Wait Seconds",
+          "type": "integer"
+        },
+        "steering_hold_margin_seconds": {
+          "default": 30,
+          "title": "Steering Hold Margin Seconds",
+          "type": "integer"
+        },
+        "steering_hold_seconds": {
+          "default": 300,
+          "title": "Steering Hold Seconds",
+          "type": "integer"
+        },
         "structured_output_failure_threshold": {
           "anyOf": [
             {
@@ -560,10 +605,20 @@
           "title": "Tool Blocklist",
           "type": "array"
         },
+        "tool_presentation": {
+          "default": "index_and_scripts",
+          "title": "Tool Presentation",
+          "type": "string"
+        },
         "turn_action_outbox": {
           "additionalProperties": true,
           "title": "Turn Action Outbox",
           "type": "object"
+        },
+        "unreachable_overdue_seconds": {
+          "default": 86400,
+          "title": "Unreachable Overdue Seconds",
+          "type": "integer"
         },
         "worker_pools": {
           "$ref": "#/$defs/WorkerPoolsConfig"
@@ -960,6 +1015,18 @@
           ],
           "default": null,
           "title": "Tool Blocklist"
+        },
+        "tool_presentation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool Presentation"
         },
         "turn_action_outbox": {
           "anyOf": [
@@ -1480,6 +1547,11 @@
           "title": "Enabled",
           "type": "boolean"
         },
+        "notify_on_agent_capture": {
+          "default": true,
+          "title": "Notify On Agent Capture",
+          "type": "boolean"
+        },
         "openshell_binding_ttl_seconds": {
           "default": 900,
           "title": "Openshell Binding Ttl Seconds",
@@ -1984,6 +2056,32 @@
     },
     "ExecutionSSHSettings": {
       "properties": {
+        "allow_password_bootstrap": {
+          "default": false,
+          "title": "Allow Password Bootstrap",
+          "type": "boolean"
+        },
+        "allowed_cidrs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Cidrs",
+          "type": "array"
+        },
+        "allowed_domains": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Domains",
+          "type": "array"
+        },
+        "denied_cidrs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Denied Cidrs",
+          "type": "array"
+        },
         "enabled": {
           "default": false,
           "title": "Enabled",
@@ -1992,6 +2090,11 @@
         "lease_ttl_seconds": {
           "default": 300,
           "title": "Lease Ttl Seconds",
+          "type": "integer"
+        },
+        "max_delegation_ttl_seconds": {
+          "default": 7200,
+          "title": "Max Delegation Ttl Seconds",
           "type": "integer"
         },
         "ssh_executable": {
@@ -2738,7 +2841,7 @@
           "type": "integer"
         },
         "new_pages_per_work": {
-          "default": 10,
+          "default": 20,
           "maximum": 1000,
           "minimum": 1,
           "title": "New Pages Per Work",
@@ -3060,6 +3163,19 @@
         "share"
       ],
       "title": "MetallicAccentSettings",
+      "type": "object"
+    },
+    "NatsAccountSettings": {
+      "additionalProperties": false,
+      "description": "``transport.nats``: NATS operator-mode account and user credential settings.\n\nEvery issued NATS user JWT—host credentials and bootstrap users alike—expires after\n``credential_lifetime_seconds`` (ending no later than the host's certificate). Hosts renew\nbefore expiry; on external servers without operator-mode revocation, handovers and retired\nhosts wait out this lifetime plus ``clock_skew_seconds``.",
+      "properties": {
+        "credential_lifetime_seconds": {
+          "default": 900,
+          "title": "Credential Lifetime Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "NatsAccountSettings",
       "type": "object"
     },
     "NetworkSettings": {
@@ -3530,6 +3646,70 @@
       "title": "ProviderLimitSettings",
       "type": "object"
     },
+    "QueueByteLimits": {
+      "additionalProperties": false,
+      "description": "``transport.queues.max_bytes``: one byte limit per size kind of the contract's streams.\n\nThe field names are the contract's size kinds (``transport.yaml`` ``queues.size_kinds``).\nPer-team limits apply to each stream of that kind, each team's apart: every one of a team's\npartition streams has the ``partition`` limit; ``blobs`` bounds the installation-wide\n``OBJ_UA1_BLOBS`` object store stream. NATS sets the whole limit aside from its storage\nwhen it creates each stream, so these are also what the installation reserves.",
+      "properties": {
+        "blobs": {
+          "default": 536870912,
+          "title": "Blobs",
+          "type": "integer"
+        },
+        "dead_letter": {
+          "default": 134217728,
+          "title": "Dead Letter",
+          "type": "integer"
+        },
+        "edge": {
+          "default": 134217728,
+          "title": "Edge",
+          "type": "integer"
+        },
+        "partition": {
+          "default": 16777216,
+          "title": "Partition",
+          "type": "integer"
+        },
+        "pool": {
+          "default": 134217728,
+          "title": "Pool",
+          "type": "integer"
+        },
+        "team_services": {
+          "default": 268435456,
+          "title": "Team Services",
+          "type": "integer"
+        }
+      },
+      "title": "QueueByteLimits",
+      "type": "object"
+    },
+    "QueueSettings": {
+      "additionalProperties": false,
+      "description": "``transport.queues``: the protocol 1 work and dead-letter streams of every team.\n\nThe installation authority creates the streams with these limits at every start and the\ngateway warns administrators when one fills (contracts/messages/v1/README.md, \"Stream\nsizes\"). ``partitions`` is fixed when the installation is created\n(``PARTITION_COUNT_SETTING``). ``max_messages_per_subject`` caps one sender's waiting\nmessages for one agent's inbox or control queue in a partition stream, so one agent's\nbacklog leaves room for its own and its neighbours' control messages.",
+      "properties": {
+        "max_bytes": {
+          "$ref": "#/$defs/QueueByteLimits"
+        },
+        "max_messages_per_subject": {
+          "default": 8,
+          "title": "Max Messages Per Subject",
+          "type": "integer"
+        },
+        "partitions": {
+          "default": 96,
+          "title": "Partitions",
+          "type": "integer"
+        },
+        "warn_at_percent": {
+          "default": 80,
+          "title": "Warn At Percent",
+          "type": "integer"
+        }
+      },
+      "title": "QueueSettings",
+      "type": "object"
+    },
     "QuietHoursSettings": {
       "properties": {
         "allow_urgent_delivery": {
@@ -3612,6 +3792,41 @@
         }
       },
       "title": "ResourceLimitsV1",
+      "type": "object"
+    },
+    "RowRetentionSettings": {
+      "description": "Grouped database row retention periods in days; 0 keeps a group forever.",
+      "properties": {
+        "activity_events_days": {
+          "default": 45,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Activity Events Days",
+          "type": "integer"
+        },
+        "audit_history_days": {
+          "default": 90,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Audit History Days",
+          "type": "integer"
+        },
+        "execution_records_days": {
+          "default": 60,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Execution Records Days",
+          "type": "integer"
+        },
+        "quiet_scheduled_runs_days": {
+          "default": 14,
+          "maximum": 3650,
+          "minimum": 0,
+          "title": "Quiet Scheduled Runs Days",
+          "type": "integer"
+        }
+      },
+      "title": "RowRetentionSettings",
       "type": "object"
     },
     "ScheduleWorkerRulesV1": {
@@ -3715,7 +3930,7 @@
         },
         "lease_loss_wait_timeout_seconds": {
           "default": 1800.0,
-          "description": "After a worker loses its launch lease, how long it keeps tasks that wait on a person or subtask before failing them and exiting.",
+          "description": "After a worker loses its launch lease, or a pool worker drains for another message contract, how long it keeps tasks that wait on a person, a subtask or a timed wait that ends within this time; a timed wait that ends later fails at once. Tasks still waiting when the time is up fail, and the worker exits once it holds none.",
           "maximum": 86400,
           "minimum": 60,
           "title": "Lease Loss Wait Timeout Seconds",
@@ -3787,9 +4002,10 @@
           "type": "number"
         },
         "retention_days": {
-          "default": 30,
-          "maximum": 365,
-          "minimum": 1,
+          "default": 14,
+          "description": "Days finished schedule run receipts (for both live and deleted schedules) and terminal worker launch records are kept before hourly pruning removes them; 0 keeps them forever. Unfinished receipts, each live schedule's current next_fire_at replay receipt, and each live schedule's newest finished receipt are always kept; unfinished receipts older than 7 days are closed as expired.",
+          "maximum": 3650,
+          "minimum": 0,
           "title": "Retention Days",
           "type": "integer"
         },
@@ -3901,6 +4117,11 @@
     },
     "SecurityLayerSettings": {
       "properties": {
+        "api_request_user_agent": {
+          "default": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+          "title": "Api Request User Agent",
+          "type": "string"
+        },
         "bitwarden_server_url": {
           "anyOf": [
             {
@@ -4124,7 +4345,7 @@
       "type": "object"
     },
     "StorageWarningSettings": {
-      "description": "When people hear that the data the team stores for them has grown (``assistant_gateway.storage_usage``).",
+      "description": "When people and administrators hear that stored data has grown (``assistant_gateway.storage_usage``).",
       "properties": {
         "nearing_limit_percent": {
           "default": 80,
@@ -4139,6 +4360,11 @@
         "person_step_gb": {
           "default": 5,
           "title": "Person Step Gb",
+          "type": "integer"
+        },
+        "team_step_gb": {
+          "default": 5,
+          "title": "Team Step Gb",
           "type": "integer"
         }
       },
@@ -4172,18 +4398,6 @@
           "title": "Ack Wait Seconds",
           "type": "number"
         },
-        "credentials_file": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Credentials File"
-        },
         "duplicate_window_seconds": {
           "default": 600.0,
           "title": "Duplicate Window Seconds",
@@ -4199,6 +4413,9 @@
           "title": "Max Deliver",
           "type": "integer"
         },
+        "nats": {
+          "$ref": "#/$defs/NatsAccountSettings"
+        },
         "nats_name": {
           "anyOf": [
             {
@@ -4210,18 +4427,6 @@
           ],
           "default": null,
           "title": "Nats Name"
-        },
-        "nats_password": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Nats Password"
         },
         "nats_servers": {
           "items": {
@@ -4235,35 +4440,14 @@
           "title": "Nats Url",
           "type": "string"
         },
-        "nats_user": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Nats User"
-        },
-        "presence_max_age_seconds": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": 600.0,
-          "title": "Presence Max Age Seconds"
-        },
         "process_consumer_inactive_threshold_seconds": {
           "default": 300.0,
           "exclusiveMinimum": 0,
           "title": "Process Consumer Inactive Threshold Seconds",
           "type": "number"
+        },
+        "queues": {
+          "$ref": "#/$defs/QueueSettings"
         },
         "replicas": {
           "default": 1,
@@ -4543,20 +4727,6 @@
           "minimum": 0,
           "title": "Scale Up Wait Seconds",
           "type": "number"
-        },
-        "start_failure_backoff_seconds": {
-          "default": 10.0,
-          "exclusiveMinimum": 0,
-          "maximum": 3600.0,
-          "title": "Start Failure Backoff Seconds",
-          "type": "number"
-        },
-        "start_failure_max_backoff_seconds": {
-          "default": 600.0,
-          "exclusiveMinimum": 0,
-          "maximum": 3600.0,
-          "title": "Start Failure Max Backoff Seconds",
-          "type": "number"
         }
       },
       "title": "WorkerPoolsConfig",
@@ -4740,8 +4910,11 @@
     "otel": {
       "$ref": "#/$defs/OTelSettings"
     },
+    "retention": {
+      "$ref": "#/$defs/RowRetentionSettings"
+    },
     "schema_version": {
-      "default": 12,
+      "default": 17,
       "title": "Schema Version",
       "type": "integer"
     },

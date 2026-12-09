@@ -83,10 +83,10 @@ class RuntimeSettingDefinition:
             ],
             "decision_class": self.decision_class.value,
             "requires_agreement": self.agreement_required,
-            "requires_authorization": self.decision_class
-            == SettingDecisionClass.USER_AUTHORIZED,
-            "requires_authenticated_authorization_when_enabled": (
-                self.decision_class == SettingDecisionClass.USER_AUTHORIZED
+            "approver_when_authorization_enabled": (
+                "requester_or_administrator"
+                if self.decision_class == SettingDecisionClass.USER_AUTHORIZED
+                else "administrator"
             ),
             "available_when_authorization_disabled": True,
             "restart_scope": self.restart_scope,
@@ -1019,5 +1019,30 @@ OPERATOR_ONLY_RUNTIME_SETTINGS: dict[str, str] = {
     "agent.request_conflict_checks": (
         "Checks between a person's separate requests protect their records from one request overwriting "
         "another's change; only the operator turns them off."
+    ),
+    "agent.blob_retention_days": (
+        "Blob retention controls when team services delete expired files and long text from OBJ_UA1_BLOBS; "
+        "only the operator changes it."
+    ),
+    "agent.allowed_topologies": (
+        "Team communication topologies govern which agents may talk to whom; only the operator changes them."
+    ),
+    "agent.steering_account_wait_seconds": (
+        "Team steering account-wait timeout governs when the lead steering turn begins; only the operator changes it."
+    ),
+    "agent.steering_hold_seconds": (
+        "Team steering hold timeout governs when held workers release automatically; only the operator changes it."
+    ),
+    "agent.steering_hold_margin_seconds": (
+        "Team steering hold margin governs held workers' local fallback deadline; only the operator changes it."
+    ),
+    "agent.unreachable_overdue_seconds": (
+        "Team waiting rule for marking unreachable delegated work overdue (capped at 7 days); only the operator changes it."
+    ),
+    "agent.checkpoint_interval_seconds": (
+        "Team checkpoint cadence for periodic task.progress checkpoints (<= 5 minutes); only the operator changes it."
+    ),
+    "agent.cutoff_deadline_action": (
+        "Default action a cut-off holder follows when a task deadline expires; only the operator changes it."
     ),
 }

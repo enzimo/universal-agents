@@ -4,7 +4,6 @@ from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.routing_v1 import MessageHeader
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
 from custom_messages.enums import ScheduleManagementClass
 from custom_messages.enums import SystemScheduleKind
 from datetime import datetime
@@ -27,149 +26,6 @@ from zoneinfo import ZoneInfoNotFoundError
 # approves each exact change (custom_agents.system_schedule_changes); in the
 # gateway, the people who could approve one may make it directly.
 SYSTEM_SCHEDULE_CHANGE_KIND = "system_schedule"
-# ManagerScheduleCommand.message when the person may not change a schedule the
-# runtime manages (custom_agents.manager_control_runtime decides it with the
-# command's verified signed person).
-SYSTEM_SCHEDULE_CHANGE_NOT_ALLOWED = "system_schedule_change_not_allowed"
-# ManagerScheduleCommand.message when the schedule changed after it was listed
-# (expected_record_digest), checked in the store's write transaction.
-SCHEDULE_CHANGED_SINCE_LISTED = "schedule_changed"
-# ManagerScheduleCommand.message when the store refused a change to a schedule
-# the runtime manages for lack of an exact permit (team, owner or state mismatch).
-SYSTEM_SCHEDULE_CHANGE_REFUSED = "system_schedule_change_refused"
-
-
-class AutomationEnvelopeSnapshot(BaseModel):
-    """
-    Durable structured snapshot of the envelope that triggered an automation hook.
-
-    The snapshot intentionally stores the original content as raw structured JSON
-    so automation follow-ups stay replayable without recursively nesting the full
-    MessageEnvelope union.
-    """
-
-    message_class: Literal["AutomationEnvelopeSnapshot"] = Field(
-        default="AutomationEnvelopeSnapshot",
-        description="Automation Envelope Snapshot",
-    )
-    msg_header: Optional[MessageHeader] = Field(
-        default=None,
-        description="Original envelope header when available.",
-    )
-    msg_meta: Optional[MessageMeta] = Field(
-        default=None,
-        description="Original envelope metadata when available.",
-    )
-    msg_content: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Original structured message content serialized as JSON.",
-    )
-
-
-class AutomationDeliveryPreferenceSnapshot(BaseModel):
-    """Stable delivery-policy snapshot attached to an automation event."""
-
-    message_class: Literal["AutomationDeliveryPreferenceSnapshot"] = Field(
-        default="AutomationDeliveryPreferenceSnapshot",
-        description="Automation Delivery Preference Snapshot",
-    )
-    preferred_channel: str = Field(
-        default="", description="Configured preferred delivery channel."
-    )
-    preferred_output_chat_id: str = Field(
-        default="", description="Configured preferred output chat target."
-    )
-    preferred_channel_thread_id: str = Field(
-        default="", description="Configured preferred thread/topic target."
-    )
-    summarize_deferred: bool = Field(
-        default=True, description="Whether deferred deliveries should be summarized."
-    )
-    digest_delivery_hour_local: int = Field(
-        default=8, description="Configured local digest release hour."
-    )
-    urgent_keywords: List[str] = Field(
-        default_factory=list, description="Keywords that may bypass quiet hours."
-    )
-
-
-class AutomationQuietHoursWindow(BaseModel):
-    """Quiet-hours policy snapshot attached to an automation event."""
-
-    message_class: Literal["AutomationQuietHoursWindow"] = Field(
-        default="AutomationQuietHoursWindow",
-        description="Automation Quiet Hours Window",
-    )
-    timezone_name: Optional[str] = Field(
-        default=None,
-        description="Requester-local timezone for this quiet-hours policy.",
-    )
-    enabled: bool = Field(default=False, description="Whether quiet hours are enabled.")
-    start_hour_local: Optional[int] = Field(
-        default=None, description="Quiet-hours start hour in requester-local time."
-    )
-    end_hour_local: Optional[int] = Field(
-        default=None, description="Quiet-hours end hour in requester-local time."
-    )
-    allow_urgent_delivery: bool = Field(
-        default=True, description="Whether urgent content may bypass quiet hours."
-    )
-    currently_within_quiet_hours: Optional[bool] = Field(
-        default=None,
-        description="Whether the snapshot was taken during quiet hours.",
-    )
-
-
-class AutomationMessage(BaseModel):
-    """
-    Gateway-originated automation follow-up carrying the full source snapshot.
-
-    This is normalized into a synthetic top-level Task by the manager runtime so
-    it can reuse ordinary task history, conversation, delivery, and receipt flow.
-    """
-
-    automation_id: str = Field(
-        description=(
-            "Unique per-event automation identifier; admission derives the synthetic "
-            "task id from this value, so callers must generate a fresh automation_id "
-            "for each distinct automation event."
-        )
-    )
-    message_class: Literal["AutomationMessage"] = Field(
-        default="AutomationMessage", description="Automation Message"
-    )
-    hook_name: str = Field(
-        description="Name of the automation hook that triggered this message."
-    )
-    original_envelope_snapshot: AutomationEnvelopeSnapshot = Field(
-        description="Snapshot of the original structured envelope that led to this automation event."
-    )
-    rendered_original_user_text: str = Field(
-        description="Rendered original user-facing text associated with the triggering envelope."
-    )
-    delivery_preference_snapshot: AutomationDeliveryPreferenceSnapshot = Field(
-        description="Structured delivery-preference snapshot captured when the automation fired."
-    )
-    requester_local_time: str = Field(
-        description="Requester-local timestamp when the automation snapshot was created."
-    )
-    quiet_hours_window: AutomationQuietHoursWindow = Field(
-        description="Quiet-hours policy snapshot captured when the automation fired."
-    )
-    suggested_later_time: Optional[str] = Field(
-        default=None,
-        description="Optional suggested requester-local or UTC time for later follow-up.",
-    )
-    allowed_decisions: List[str] = Field(
-        default_factory=list,
-        description="Explicit list of decisions the automation handler may take.",
-    )
-    decision_instructions: str = Field(
-        description="Explicit instruction block describing the allowed decision surface."
-    )
-
-    def get_id(self) -> str:
-        return self.automation_id
 
 
 ScheduleNotifyMode = Literal["on_change", "always", "never"]
@@ -362,6 +218,25 @@ class ScheduledMessage(BaseModel):
         default=None,
         description="Optional exact agent id that may claim this schedule when it fires. Prefer claim_named_agent_type for same-type failover.",
     )
+    action_type: Literal["task", "fixed_message"] = Field(
+        default="task",
+        description=(
+            "Whether firing runs a model task ('task', default) or delivers fixed_message_text "
+            "directly from team_services via person.notify(reason.code='fixed_reminder') without a model turn."
+        ),
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Exact reminder text sent directly from team_services when action_type == 'fixed_message'.",
+    )
+    fixed_message_attachments: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Optional wire attachment descriptors sent with a fixed_message reminder.",
+    )
+    fixed_message_edge_id: Optional[str] = Field(
+        default=None,
+        description="Optional gateway edge id recorded when a fixed_message schedule is installed.",
+    )
     install_mode: Literal["replace", "ensure", "refresh"] = Field(
         default="replace",
         description=(
@@ -450,6 +325,15 @@ class ScheduledMessage(BaseModel):
             raise ValueError(
                 "user-managed schedules cannot declare a system schedule kind"
             )
+        if self.action_type == "fixed_message":
+            if self.management_class == ScheduleManagementClass.SYSTEM:
+                raise ValueError(
+                    "system-managed schedules cannot use action_type='fixed_message'"
+                )
+            if not str(self.fixed_message_text or "").strip():
+                raise ValueError(
+                    "fixed_message schedules require non-empty fixed_message_text"
+                )
         return self
 
     @property
@@ -491,7 +375,7 @@ def schedule_listing_digest(schedule: ScheduledMessage) -> str:
     changes when a writer explicitly changes timing, so a delayed retime
     cannot replace another retime while normal runs leave the digest valid.
     The gateway lists
-    schedules with it and the manager's store checks it in the write
+    schedules with it and the schedule store checks it in the write
     transaction (``custom_agents.schedule_store``).
     """
 
@@ -527,24 +411,3 @@ class ScheduleWorkerAssignmentV1(BaseModel):
     not_running_explanation: str | None = None
 
 
-class ManagerScheduleCommand(BaseModel):
-    """Durable gateway-to-manager schedule query or mutation."""
-
-    message_class: Literal["ManagerScheduleCommand"] = "ManagerScheduleCommand"
-    command_id: str = Field(default_factory=lambda: new_id("mgr_sched"))
-    command_type: MessageMetaType = MessageMetaType.REQUEST
-    action: Literal["list", "pause", "resume", "disable", "remove"]
-    schedule_id: Optional[str] = None
-    session_key: Optional[str] = None
-    paused_until: Optional[str] = None
-    expected_record_digest: Optional[str] = Field(
-        default=None,
-        pattern=r"^[0-9a-f]{64}$",
-    )
-    success: Optional[bool] = None
-    schedules: List[ScheduledMessage] = Field(default_factory=list)
-    worker_assignments: Dict[str, ScheduleWorkerAssignmentV1] = Field(default_factory=dict)
-    message: str = ""
-
-    def get_id(self) -> str:
-        return self.command_id

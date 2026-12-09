@@ -17,10 +17,9 @@ the access model replaces.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import re
-import socket
+import secrets
 from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
@@ -29,9 +28,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from custom_messages.contracts.cli_tool_v1 import CLI_NAME_PATTERN, InstalledCliV1
-from custom_messages.endpoints import EndpointKind, endpoint_address
-from custom_messages.enums import TaskSteeringStatus, TaskSteeringStatusCode
 from custom_messages.contracts.tool_setup_spec_v1 import ToolSetupSpecV1
+from custom_messages.endpoints import EndpointKind, endpoint_address
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 
 
 ACCESS_CONTRACT_SCHEMA_VERSION: Literal[2] = 2
@@ -96,19 +95,6 @@ def validate_host_name(raw: str) -> str:
             "Hosts are exact ASCII names (letters, digits, hyphens, underscores inside labels, dots; "
             f"labels up to 63 characters) without wildcards, ports, or non-ASCII characters: {raw!r}"
         )
-    # Reject non-canonical IPv4 inet_aton literals (e.g. 127.1, 0x7f000001, 2130706433,
-    # 0177.0.0.1) so they cannot bypass private_host_names checks while resolving to an IPv4 address.
-    try:
-        packed_ipv4 = socket.inet_aton(host)
-    except OSError:
-        packed_ipv4 = None
-    if packed_ipv4 is not None:
-        canonical_ipv4 = str(ipaddress.IPv4Address(packed_ipv4))
-        if host != canonical_ipv4:
-            raise ValueError(
-                f"IPv4 host addresses must use canonical dotted-quad notation "
-                f"(replace {raw!r} with {canonical_ipv4!r})."
-            )
     return host
 
 
@@ -173,6 +159,15 @@ class OwnerScope(StrEnum):
     # hold or hand them on at any level (Cedar guard:admin-only-tools), and an
     # agent may hold them for an administrator's work.
     ADMINISTRATORS = "administrators"
+    # Each person's own records (clean-up of their chat history,
+    # fn:history_cleanup): the tool belongs to the person whose work or
+    # request it is, never to whoever acts. Only that person holds it (Cedar
+    # std:owner) and opens it to the team lead for their own work, never
+    # handed on; administrators neither hold it for others (std:admin skips
+    # owned targets) nor give it for everyone (AccessService.grant_refusal),
+    # and only the owner decides its reviews (AccessRequests.may_decide). It
+    # is in no tool set and no starter profile.
+    PERSON = "person"
 
 
 def contract_digest(payload: Any) -> str:
@@ -504,6 +499,11 @@ class OperationResolutionV1(AccessContractModel):
     level: AccessLevel
     source: ClassificationSource
     detail: str = Field(default="", max_length=500)
+    # True only when a command-table line could not be parsed (operation
+    # ``command:unparsed``). The broker's access gate refuses exactly these
+    # before the access decision. The operation name alone cannot say it: a
+    # listed command, or a command group, may itself be called ``unparsed``.
+    command_line_rejected: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -640,6 +640,10 @@ class GrantV1(AccessContractModel):
     # in the same request cannot spend the one-time approval meant for the
     # requester.
     for_agent_type: str | None = Field(default=None, max_length=240)
+    # C02: Optional one-time action_digest and custody_token binding verified by trusted code
+    # at tool-use time before consume_all so substituted actions or stale holders cannot spend it.
+    action_digest: str | None = Field(default=None, max_length=128)
+    custody_token: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _consistent(self) -> "GrantV1":
@@ -702,6 +706,12 @@ class AccessEventV1(AccessContractModel):
         "account_sharing_changed",
         "data_folder_registered",
         "data_folder_removed",
+        # Part of a person's chat history clean-up was carried out
+        # (custom_agents.history_cleanup, assistant_gateway.history_cleanup):
+        # one event per side, with the order id, how it was approved and the
+        # counts, never the deleted content. detail: order_id, person_id,
+        # side, approval, counts.
+        "history_cleanup",
     ]
     # The grant; the account link for link events; the folder id (data/<name>)
     # for data folder events.
@@ -777,16 +787,18 @@ class AccessDecisionV1(AccessContractModel):
 
 
 class TaskContextV1(AccessContractModel):
-    """Who an agent task works for, signed by a trusted issuer.
+    """Verified facts of whom an agent task works for (returned by ``resolve_task_identity``).
 
-    The gateway signs a context when it admits a person's task; the scheduler
-    signs one for a schedule's owner; delegated child tasks carry their root
-    context unchanged, so later hops cannot widen it.
+    Populated from a verified protocol 1 authority token (or a verified schedule permit
+    inside ``ScheduleRunIdentityV1``). ``issuer_roles`` records the signing host
+    certificate's verified roles so gateway-only and scheduler-only checks enforce the
+    certificate role directly.
     """
 
     schema_version: Literal[1] = 1
-    context_id: str = Field(min_length=1, max_length=120)
+    context_id: str = Field(min_length=1, max_length=128)
     issuer: Literal["gateway", "scheduler"]
+    issuer_roles: tuple[str, ...] = ()
     team_id: str = Field(min_length=1, max_length=120)
     person_id: str | None = Field(default=None, max_length=240)
     person_roles: tuple[str, ...] = ()
@@ -797,100 +809,29 @@ class TaskContextV1(AccessContractModel):
     expires_at_utc: datetime
 
 
-class SignedTaskContextV1(AccessContractModel):
-    context: TaskContextV1
-    key_id: str = Field(min_length=1, max_length=120)
-    signature: str = Field(min_length=1, max_length=400)
-
-
 # The prefix of a schedule run's own context id, so it can never equal the id
-# of a signed task context (``task_context_...`` or ``message_context_...``).
+# of a root-task authority token (``task_context_...`` or ``message_context_...``).
 SCHEDULE_RUN_ID_PREFIX = "schedule_run"
-# The prefix of the id of a signed context bound to one message that brings a
+# The prefix of the id of a root-task token bound to one message that brings a
 # person's files (``access_control.ownership.request_context_id``).
 MESSAGE_CONTEXT_ID_PREFIX = "message_context"
 
 
-class SchedulePermitV1(AccessContractModel):
-    """The manager's signed statement that one schedule's runs work for one person.
-
-    The scheduler signs it once per schedule and renews it before it expires
-    (``custom_agents.schedule_permits``), so a worker that holds no key can
-    start the schedule's runs without asking the manager each time. It names
-    no roles: whoever checks a run reads the person's current roles and
-    standing, and the schedule row's current owner (``access_control.task_identity``).
-    ``person_id`` None is system work for no person, only for the runtime's
-    maintenance schedule of a built-in system agent. ``record_kind`` and the
-    signature's own domain keep a permit from ever passing as a task context.
-    """
-
-    schema_version: Literal[1] = 1
-    record_kind: Literal["schedule_permit"] = "schedule_permit"
-    permit_id: str = Field(min_length=1, max_length=120)
-    issuer: Literal["scheduler"]
-    team_id: str = Field(min_length=1, max_length=120)
-    schedule_id: str = Field(min_length=1, max_length=240)
-    person_id: str | None = Field(default=None, max_length=240)
-    issued_at_utc: datetime
-    expires_at_utc: datetime
-
-
-class SignedSchedulePermitV1(AccessContractModel):
-    permit: SchedulePermitV1
-    key_id: str = Field(min_length=1, max_length=120)
-    signature: str = Field(min_length=1, max_length=400)
-
-
 class ScheduleRunIdentityV1(AccessContractModel):
-    """Who one scheduled run works for: its schedule's signed permit and this run's own fields.
+    """Who one scheduled run works for: its schedule's protocol 1 permit token and this run's own fields.
 
-    Travels in ``GatewayContext.schedule_run`` instead of a signed task
-    context when the agent that started the run holds no scheduler key.
-    ``context_id``, ``conversation_id`` and ``started_at_utc`` are not signed:
-    they tie the run's tasks together and date the run, and grant nothing.
+    Travels in ``GatewayContext.schedule_run`` on the old wrapper (Step 5) when a scheduled
+    run uses its schedule's standing scheduler-signed permit token. ``context_id``,
+    ``conversation_id`` and ``started_at_utc`` are not signed: they tie the run's tasks
+    together and date the run, and grant nothing. Steps 6–7 will replace this wrapper once
+    queued work moves onto protocol 1 ``task.request`` frames whose ``verify_frame`` binds
+    ``/body/work/root_task_id`` directly to ``token.bound_to.id``.
     """
 
-    permit: SignedSchedulePermitV1
-    context_id: str = Field(min_length=1, max_length=120, pattern=rf"^{SCHEDULE_RUN_ID_PREFIX}_")
+    permit: AuthorityTokenRecord
+    context_id: str = Field(min_length=1, max_length=128, pattern=rf"^{SCHEDULE_RUN_ID_PREFIX}_")
     conversation_id: str | None = Field(default=None, max_length=240)
     started_at_utc: datetime
-
-
-class GuidanceStatusProofV1(AccessContractModel):
-    """The team lead's signed statement of how it handled one guidance message.
-
-    Signed by the manager runtime's scheduler key (``ACCESS_SCHEDULER_SIGNING_KEY``,
-    issuer ``scheduler``) under its own signature domain and verified by the
-    gateway with ``ACCESS_CONTEXT_VERIFY_KEYS``. Binding the manager agent id,
-    correlation id, ``steering_context_id``, ``delivery_digest`` (SHA-256 of the
-    re-signed gateway task context received on that delivery), target task id,
-    and status fields prevents another process on NATS from forging, replaying
-    across messages or across delivery attempts, or mutating a
-    ``TaskSteering(STATUS)`` reply to settle a person's held guidance.
-    ``record_kind`` and the dedicated signature domain keep a status proof from
-    ever passing as a task context or schedule permit.
-    """
-
-    schema_version: Literal[1] = 1
-    record_kind: Literal["guidance_status_proof"] = "guidance_status_proof"
-    issuer: Literal["scheduler"]
-    team_id: str = Field(min_length=1, max_length=120)
-    agent_id: str = Field(min_length=1, max_length=240)
-    correlation_id: str = Field(min_length=1, max_length=240)
-    steering_context_id: str = Field(min_length=1, max_length=120)
-    delivery_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
-    target_task_id: str | None = Field(default=None, max_length=240)
-    status: TaskSteeringStatus
-    status_code: TaskSteeringStatusCode | None = None
-    status_reason: str | None = Field(default=None, max_length=2000)
-    issued_at_utc: datetime
-    expires_at_utc: datetime
-
-
-class SignedGuidanceStatusProofV1(AccessContractModel):
-    proof: GuidanceStatusProofV1
-    key_id: str = Field(min_length=1, max_length=120)
-    signature: str = Field(min_length=1, max_length=400)
 
 
 # ---------------------------------------------------------------------------
@@ -903,6 +844,7 @@ class SignedGuidanceStatusProofV1(AccessContractModel):
 # and the MCP runtime all report these values.
 REASON_ACCOUNT_LINK_MISSING = "account_link_missing"
 REASON_ACCOUNT_LINK_OUTDATED = "account_link_outdated"
+REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED = "account_link_credential_expired"
 REASON_GATE_LINK_MISSING = "gate_link_missing"
 
 
@@ -1020,6 +962,7 @@ class AccessRequestStatus(StrEnum):
     WAITING = "waiting"  # an Inbox review card waits for a person
     GRANTED = "granted"
     DENIED = "denied"
+    REFUSED = "refused"  # approved by a person, then refused when applied (e.g. file path or misspelling)
     WITHDRAWN = "withdrawn"  # the waiting task ended first
 
 
@@ -1164,8 +1107,9 @@ class ChangeProposalV1(AccessContractModel):
     # Inbox keeps ``effect`` as the full detail. Build it with ``summary_line``.
     summary: str = Field(min_length=1, max_length=CHANGE_SUMMARY_MAX_CHARS)
     effect: tuple[str, ...] = Field(min_length=1, max_length=40)
-    # A person who owns what the change affects (such as their own delivery
-    # target) may decide it besides those who could give its level.
+    # The person who may decide the change besides those who could give its
+    # level: the requester of a settings plan made only of settings marked
+    # user_authorized, or the person whose own records the change affects.
     owner_person_id: str | None = Field(default=None, max_length=240)
     # With authorization off: whether the person must agree in conversation
     # first (some bounded settings, such as adding a registered worker type to
@@ -1174,13 +1118,27 @@ class ChangeProposalV1(AccessContractModel):
     # Rows for the review card (proposals, deliveries); ``effect`` stays the
     # plain summary for chat and older views.
     items: tuple[ReviewItemV1, ...] = Field(default=(), max_length=CHANGE_ITEMS_MAX_COUNT)
+    # The effect lines the stored request keeps once it is decided (granted,
+    # denied or withdrawn) when ``effect`` names what the change deletes: a
+    # history clean-up shows the person their conversation titles while they
+    # review it, and afterwards keeps only ids, dates and counts, so a deleted
+    # conversation's title does not outlive it (owner's decision 2026-10-27).
+    # Empty: ``effect`` stays as it is.
+    effect_after_decision: tuple[str, ...] = Field(default=(), max_length=40)
 
-    @field_validator("effect")
+    @field_validator("effect", "effect_after_decision")
     @classmethod
     def _bounded_lines(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         if any(not line.strip() or len(line) > CHANGE_EFFECT_MAX_CHARS for line in value):
             raise ValueError(f"Each effect line is between 1 and {CHANGE_EFFECT_MAX_CHARS} characters.")
         return value
+
+    def as_decided(self) -> "ChangeProposalV1":
+        """The proposal as its request keeps it once decided (``effect_after_decision``)."""
+
+        if not self.effect_after_decision:
+            return self
+        return self.model_copy(update={"effect": self.effect_after_decision, "effect_after_decision": ()})
 
     @field_validator("summary")
     @classmethod
@@ -1445,7 +1403,7 @@ class AccessRequestV1(AccessContractModel):
     # access approved for it is kept for that schedule's runs only.
     schedule_id: str | None = Field(default=None, max_length=240)
     conversation_id: str | None = Field(default=None, max_length=240)
-    # The tool call that asked; kept for the record.
+    # The tool call that asked; a resumed call finds its request by it.
     tool_use_id: str | None = Field(default=None, max_length=240)
     status: AccessRequestStatus = AccessRequestStatus.WAITING
     person_lacks_access: bool = False  # the person must be given it too (dual check)
@@ -1453,19 +1411,26 @@ class AccessRequestV1(AccessContractModel):
     # without asking (set_up_tools for work a worker does; request_access
     # hand_on=True). The review card's "may hand it on" box is ticked from the start.
     hand_on: bool = False
+    # C02: Optional one-time action_digest and custody_token propagated onto approved ONE_TIME grants.
+    action_digest: str | None = Field(default=None, max_length=128)
+    custody_token: int | None = Field(default=None, ge=1)
     grant_ids: tuple[str, ...] = ()
     decided_by: SubjectRefV1 | None = None
     decision: AccessReviewChoice | None = None
     decision_note: str = Field(default="", max_length=2000)
     created_at_utc: datetime
     decided_at_utc: datetime | None = None
-    # For changes: when trusted code applied the approved change (once), and why it failed.
+    # When trusted code applied an approved change (once), or why an approved request or change was refused when applied.
     applied_at_utc: datetime | None = None
     apply_error: str = Field(default="", max_length=2000)
     # The review rows the reviewer chose to keep for later tasks, and for how
     # many hours (None: until removed).
     kept_item_ids: tuple[str, ...] = ()
     keep_hours: int | None = Field(default=None, ge=1)
+    # Reviewer keep / hand-on overrides recorded at decision time so retries
+    # rebuild the exact same protocol 1 access.resolved body for the same decision_id.
+    decision_keep: bool | None = None
+    decision_hand_on: bool | None = None
 
     @model_validator(mode="after")
     def _one_requester(self) -> "AccessRequestV1":
@@ -1500,25 +1465,6 @@ class AccessRequestV1(AccessContractModel):
         return self
 
 
-class AccessRequestResolvedV1(BaseModel):
-    """Tells the requesting agent that its waiting request was decided.
-
-    Carries only identifiers: the agent reads the decision from the access
-    store, so the message grants nothing and a forged one changes nothing.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-
-    schema_version: Literal[1] = 1
-    message_class: Literal["AccessRequestResolvedV1"] = "AccessRequestResolvedV1"
-    message_id: str = Field(min_length=1, max_length=240)
-    team_id: str = Field(min_length=1, max_length=120)
-    request_id: str = Field(min_length=1, max_length=120)
-
-    def get_id(self) -> str:
-        return self.message_id
-
-
 class AccessNoticeKind(StrEnum):
     HAND_DOWN = "hand_down"  # an agent gave access without asking anyone
     TEAM_SKILL_CHANGED = "team_skill_changed"
@@ -1536,13 +1482,21 @@ class AccessNoticeKind(StrEnum):
     WORK_STUCK = "work_stuck"  # a schedule or task is stuck, or working again (custom_agents.stuck_work)
     WORKER_POOL_CHANGED = "worker_pool_changed"  # TeamArchitect changed a worker pool size (custom_tools.providers.worker_pools)
     CREDENTIALS_IMPORTED = "credentials_imported"  # your sign-ins and keys moved here with a team transfer (team_transfer)
-    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (custom_agents.dead_letter_watch)
+    MESSAGES_SET_ASIDE = "messages_set_aside"  # messages no receiver could read or handle were set aside (team_services.dead_letters)
+    QUEUED_MESSAGE_EXPIRING = "queued_message_expiring"  # a queued work-stream message is nearing max_age without being handled (team_services.dead_letters, installation_authority)
     ACCOUNT_SHARING_CHANGED = "account_sharing_changed"  # an administrator shared a service's team account or made it private
     TOOL_LIMIT_REACHED = "tool_limit_reached"  # an agent's always-shown tools are more than its model takes in one request (custom_agents.tool_loading)
     BLOCK_WIDENED = "block_widened"  # a block named an operation an update removed, so it blocks the whole tool (access_control.stale_blocks)
+    FOLDER_TARGET_PROBLEM = "folder_target_problem"  # a stored folder grant targets a file or a stored grant/block misspells a disk path (access_control.folders)
     KNOWLEDGE_NEEDS_ATTENTION = "knowledge_needs_attention"  # pages frozen or agents refused many knowledge writes (custom_agents.knowledge_curation_runtime)
+    HISTORY_CLEANED_UP = "history_cleaned_up"  # TeamLead deleted some of your chat history or finished tasks (assistant_gateway.history_cleanup)
     SAVED_OUTPUT_RETENTION = "saved_output_retention"  # saved tool outputs will start being deleted after the grace period (custom_agents.output_retention)
+    DATABASE_ROW_RETENTION = "database_row_retention"  # expired database rows will start being pruned after the 3-day grace period (storage.retention_runner)
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
+    AUTHORITY_TOKEN_UPGRADE = "authority_token_upgrade"  # stored contexts or permits that could not be converted at the 0.10 first start (instance_upgrades.authority_tokens)
+    GATEWAY_WORK_UPGRADE = "gateway_work_upgrade"  # stored chat fields, legacy attachments, or old queued gateway work handled at the step 6a first start (instance_upgrades.gateway_work)
+    CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
+    CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
 
 
 class AccessNoticeV1(AccessContractModel):
@@ -1615,6 +1569,23 @@ class PersonStanding(StrEnum):
     REMOVED = "removed"  # taken off the team; their work and personal records are deleted or held
 
 
+# A person's opaque reference (protocol 1 ``person_ref``): "p-" and 22 random base64url characters.
+PERSON_REF_PATTERN = r"^p-[A-Za-z0-9_-]{22}$"
+
+
+def new_person_ref() -> str:
+    """A fresh opaque person reference: 128 random bits (16 bytes are 22 base64url characters), which tell
+    nothing about the person."""
+
+    return f"p-{secrets.token_urlsafe(16)}"
+
+
+def is_person_ref(value: str) -> bool:
+    """Whether ``value`` has the form of an opaque person reference, never a person's id or name."""
+
+    return re.fullmatch(PERSON_REF_PATTERN, value) is not None
+
+
 class TeamPersonV1(AccessContractModel):
     """One person's current standing and roles in a team, as the gateway last recorded them.
 
@@ -1631,8 +1602,17 @@ class TeamPersonV1(AccessContractModel):
     schema_version: Literal[1] = 1
     team_id: str = Field(min_length=1, max_length=120)
     person_id: str = Field(min_length=1, max_length=240)
+    # The person's opaque reference in protocol 1 frames (plan decision 64): random,
+    # kept for as long as the person is in the team. person_id can be a display name,
+    # which no frame may carry. Required, so no copy is ever written or read with a
+    # made-up one: the gateway gives a person their stored reference, or a new one
+    # (``new_person_ref``) the first time, and the access store keeps the one it holds
+    # (``AccessRepository.record_person``). Records written before references existed
+    # are read only through ``from_earlier_record``.
+    person_ref: str = Field(pattern=PERSON_REF_PATTERN)
     standing: PersonStanding
     roles: tuple[str, ...] = ()
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
     changed_at_utc: datetime
 
     @model_validator(mode="after")
@@ -1640,6 +1620,22 @@ class TeamPersonV1(AccessContractModel):
         if self.roles and self.standing is not PersonStanding.ACTIVE:
             raise ValueError("Only an active person holds roles.")
         return self
+
+    @classmethod
+    def from_earlier_record(cls, payload_json: str | bytes) -> "TeamPersonV1":
+        """A stored record that an earlier version may have written, given a new reference when it has none.
+
+        Records from before references existed (0.9) are read in two places only: the
+        access store's in-place upgrade step, which stores the new reference, and
+        ``memory export``, which reads an older instance's database for people's
+        standing and never uses the reference. Every other reader reads records that
+        carry one.
+        """
+
+        data = json.loads(payload_json)
+        if isinstance(data, dict) and "person_ref" not in data:
+            data["person_ref"] = new_person_ref()
+        return cls.model_validate(data)
 
 
 class AccountLinkRequestV1(AccessContractModel):
@@ -1834,7 +1830,6 @@ __all__ = [
     "AccessNoticeKind",
     "AccessRequestKind",
     "AccessNoticeV1",
-    "AccessRequestResolvedV1",
     "AccessRequestStatus",
     "OnboardingAccountKeyFailureV1",
     "OnboardingAccountKeyV1",
@@ -1847,6 +1842,7 @@ __all__ = [
     "AccessReviewChoice",
     "REASON_ACCOUNT_LINK_MISSING",
     "REASON_ACCOUNT_LINK_OUTDATED",
+    "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
     "REASON_GATE_LINK_MISSING",
     "AccountLinkRequestV1",
     "ChangeApprovalMode",
@@ -1879,20 +1875,18 @@ __all__ = [
     "GrantLifetime",
     "GrantStatus",
     "GrantV1",
-    "GuidanceStatusProofV1",
     "LIFETIME_RANK",
     "MESSAGE_CONTEXT_ID_PREFIX",
     "SignInService",
-    "SignedGuidanceStatusProofV1",
-    "SignedTaskContextV1",
     "SCHEDULE_RUN_ID_PREFIX",
-    "SchedulePermitV1",
     "ScheduleRunIdentityV1",
-    "SignedSchedulePermitV1",
+    "PERSON_REF_PATTERN",
     "PersonStanding",
     "SubjectKind",
     "SubjectRefV1",
     "TeamPersonV1",
+    "is_person_ref",
+    "new_person_ref",
     "ToolSetupState",
     "ToolSetupStateV1",
     "TargetKind",

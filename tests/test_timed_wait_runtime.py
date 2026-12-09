@@ -1,12 +1,10 @@
-"""Runtime tests for durable timed waits: A2 pause/resume, A3 restart recovery, C01/C05/C06/C08 invariants."""
+"""Runtime tests for timed waits: A2 live pause/resume, A3 restart recovery, C01/C15 multi-wait & fallbacks."""
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
-from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,55 +12,83 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from strands import Agent
+from strands import Agent, tool
 from strands.models import Model
+from strands.types.tools import ToolContext
 
-from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents import (
-    durable_wait_runtime,
     paused_wait_resume,
     runtime_recovery,
     scheduled_runtime,
     task_steering_runtime,
+    timed_wait_runtime,
     timed_waits as timed_waits_rules,
+    tool_setup_run_runtime,
 )
 from custom_agents.pool_intake import may_take_pool_task
-from custom_agents.sdk.strands.changes_first import (
-    DURABLE_WAIT_END_TURN_TEXT,
-    ChangesFirstToolExecutor,
-    DurableWaitStopHook,
-)
+from custom_agents.schedule_store import ScheduleStore
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
+    SETUP_RUN_BLOCKER,
+    TIMED_WAIT_BLOCKER,
+    answer_held,
     get_human_interaction_blocker,
+    mark_answer_held,
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_steering_runtime import (
+    _build_interrupt_response_blocks,
+    resume_interrupted_task_turn,
+    send_interrupt_request_for_result,
+)
 from custom_agents.timed_wait_runtime import (
+    finish_timed_wait,
     resume_due_timed_waits,
+    resume_without_paused_turn,
     seconds_until_next_resume,
     stage_timed_wait,
 )
 from custom_agents.timed_waits import (
     TIMED_WAIT_ENDED_EVENT,
     TIMED_WAIT_KIND,
+    TIMED_WAIT_RESPONSE_KIND,
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     WaitLedger,
     timed_wait_record,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
+from custom_agents.tool_setup_runs import (
+    TOOL_SETUP_RUN_KIND,
+    TOOL_SETUP_RUN_RESPONSE_KIND,
+    WAITING,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import (
+    ACCESS_REQUEST_ID_KEY,
+    ACCESS_REQUEST_INTERRUPT_KIND,
+    Task,
+    TaskSteering,
+)
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
+    ScheduleManagementClass,
+    TaskSteeringStatus,
+    TaskSteeringType,
 )
 from custom_tools.providers.timed_waits import wait
-from custom_tools.runtime_context import DurableWaitPaused, set_agent_ref, task_work
+from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_tools.tool_stop import ToolStop
 from runtime_settings.timed_waits import TimedWaitLimits
 from tests.broker_access_support import (
     TEST_TEAM,
+    forget_task_context_keys,
+    use_scheduler_key,
 )
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
@@ -90,6 +116,7 @@ class _ScriptedWaitModel(Model):
 
     async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
         self.step += 1
+        # Capture any toolResult blocks visible to the model on this call.
         for msg in messages or ():
             if msg.get("role") != "user":
                 continue
@@ -143,18 +170,6 @@ class _EmptyInbox:
         return False
 
 
-def _make_strands_agent(model: Model, *, tools: list[Any] | None = None) -> Agent:
-    """Build a real Strands Agent wired with ChangesFirstToolExecutor and DurableWaitStopHook."""
-    catalog = builtin_tool_catalog()
-    return Agent(
-        model=model,
-        tools=list(tools) if tools is not None else [wait],
-        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_turn_of=catalog.pauses_turn),
-        hooks=[DurableWaitStopHook()],
-        callback_handler=None,
-    )
-
-
 def _make_runtime_agent(
     db_path: Path,
     *,
@@ -188,6 +203,8 @@ def _make_runtime_agent(
         timed_wait_limits=TimedWaitLimits(),
         authorization_config={"enabled": True},
         tools=[wait],
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
         _processed_task_steering_ids=set(),
         _pending_proactive_task_steering={},
         _scheduler_wake=wake,
@@ -229,11 +246,14 @@ async def _run_real_scheduler_pass(agent: Any, monkeypatch: pytest.MonkeyPatch) 
         "custom_agents.agent_instantiation_service.renew_runtime_launch",
         lambda _a: None,
     )
+    # Run the real _scheduler_pass until it finishes the wait checks and computes sleep_seconds.
+    # Avoid invoking schedule claiming / stuck reports if unrelated fields are absent on our stub.
     monkeypatch.setattr(scheduled_runtime, "_prune_expired_schedules_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "_schedule_claim_scope", AsyncMock(return_value=(False, False)), raising=False)
     monkeypatch.setattr(scheduled_runtime, "_report_stuck_work_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "_emit_scheduled_telemetry_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "check_stuck_work", AsyncMock(), raising=False)
+    # Ensure agent has _scheduler_last_prune_at / _worker_launch None so _scheduler_pass runs cleanly.
     if not hasattr(agent, "_worker_launch"):
         agent._worker_launch = None
     if not hasattr(agent, "is_heartbeat_enabled"):
@@ -249,26 +269,70 @@ async def _invoke_and_pause(
     prompt: Any = "Wait 10 minutes for redeploy, then report time.",
     parts: StrandsParts | None = None,
 ) -> tuple[Any, StrandsParts]:
-    """Run the real Strands Agent and commit any pending durable wait via durable_wait_runtime."""
+    """Run the real Strands Agent and pass any interrupt to send_interrupt_request_for_result."""
 
     use_parts = parts or StrandsParts(agent=strands_agent, loaded=SimpleNamespace(), sync=None)  # type: ignore[arg-type]
     task_info = agent.task_manager.get_task_info(task_id)
     set_agent_ref(agent)
     try:
-        with task_work(task_id, can_pause=True) as work:
+        with task_work(task_id) as work:
             work.strands = use_parts
             result = await strands_agent.invoke_async(prompt)
-            if work.pending_wait is not None:
-                paused = await durable_wait_runtime.pause_for_durable_wait(
+            if getattr(result, "stop_reason", None) == "interrupt":
+                await send_interrupt_request_for_result(
                     agent,
+                    result=result,
                     task=task_info.task,
+                    msg_header=task_info.header,
                     msg_meta=task_info.meta,
-                    wait_request=work.pending_wait,
+                    invoke_kwargs={},
+                    callback_handler=lambda **_k: None,
+                    full_prompt=str(prompt),
                 )
-                assert isinstance(paused, DurableWaitPaused)
     finally:
         set_agent_ref(None)
     return result, use_parts
+
+
+async def _resume_live_turn(agent: Any, *, task_id: str = TASK_ID) -> Any:
+    """Execute the queued interrupt response against the real paused Strands Agent."""
+
+    session = agent._interrupted_turn_sessions[task_id]
+    steering = agent._pending_interrupt_responses[task_id]
+    blocks = _build_interrupt_response_blocks(session, steering)
+    assert blocks
+
+    captured_result: list[Any] = []
+
+    async def run_real_strands(_agent, sess, _steering, task_info, response_blocks, _tool_stop):
+        set_agent_ref(agent)
+        try:
+            res = await sess.strands.agent.invoke_async(response_blocks)
+            captured_result.append(res)
+            if getattr(res, "stop_reason", None) == "interrupt":
+                await send_interrupt_request_for_result(
+                    agent,
+                    result=res,
+                    task=task_info.task,
+                    msg_header=task_info.header,
+                    msg_meta=task_info.meta,
+                    invoke_kwargs={},
+                    callback_handler=lambda **_k: None,
+                    full_prompt=sess.full_prompt,
+                )
+            else:
+                agent._interrupted_turn_sessions.pop(task_id, None)
+            return res
+        finally:
+            set_agent_ref(None)
+
+    orig = task_steering_runtime._run_resumed_turn
+    task_steering_runtime._run_resumed_turn = run_real_strands  # type: ignore[assignment]
+    try:
+        await resume_interrupted_task_turn(agent, task_id)
+    finally:
+        task_steering_runtime._run_resumed_turn = orig  # type: ignore[assignment]
+    return captured_result[0] if captured_result else None
 
 
 # -- A2: real Strands agent + real wait tool + real scheduler pass ---------------------------
@@ -285,13 +349,11 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
 
     agent = _make_runtime_agent(tmp_path / "manager.db")
     model = _ScriptedWaitModel([[("tu-wait-1", "wait", {"minutes": 10, "reason": "Portainer redeploy"})]])
-    strands_agent = _make_strands_agent(model)
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
 
-    # 1. Model calls real wait(10, ...): hook exits turn cleanly without a second model call,
-    # frees worker slot, wakes scheduler, keeps zero sticky Strands state, sends no NATS msg.
+    # 1. Model calls real wait(10, ...): pauses locally, frees worker slot, wakes scheduler, sends no upstream NATS msg.
     result, _parts = await _invoke_and_pause(agent, strands_agent)
-    assert result.stop_reason == "end_turn"
-    assert model.step == 1
+    assert result.stop_reason == "interrupt"
     assert agent.team_comms.send_message.await_count == 0
     assert agent._scheduler_wake.count == 1
 
@@ -305,7 +367,6 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
     blocker = get_human_interaction_blocker(mgr, TASK_ID)
     assert blocker is not None
     assert blocker["kind"] == TIMED_WAIT_KIND
-    assert str(blocker["wait_id"]).startswith("timed_wait_")
     assert blocker["minutes"] == 10
     assert blocker["reason"] == "Portainer redeploy"
     assert blocker["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
@@ -318,30 +379,35 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
     # 2. Scheduler pass before due does nothing.
     now_box[0] = BASE_TIME + timedelta(minutes=9, seconds=59)
     assert await resume_due_timed_waits(agent) == 0
-    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
-    assert list(mgr.task_state.task_queue) == []
+    assert TASK_ID not in agent._pending_interrupt_responses
+    assert not answer_held(get_human_interaction_blocker(mgr, TASK_ID))
 
-    # 3. Scheduler pass after due resumes atomically via resume_from_note.
+    # 3. Scheduler pass after due hands the answer and marks the record held.
     now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
     await _run_real_scheduler_pass(agent, monkeypatch)
+    assert TASK_ID in agent._pending_interrupt_responses
     assert woken == [agent]
-    assert get_human_interaction_blocker(mgr, TASK_ID) is None
-    assert mgr.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
-    assert list(mgr.task_state.task_queue) == [TASK_ID]
+    held_blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert answer_held(held_blocker, AGENT_ID)
+    # Held live answer does not force _idle_sleep_seconds into a tight loop while lane is busy.
     assert await seconds_until_next_resume(agent) is None
 
-    note = mgr.read_runtime_resume_directive(TASK_ID) or ""
-    assert "10-minute wait (Portainer redeploy) ended" in note
-    assert "after 10.1 minutes" in note
-    assert now_box[0].isoformat() in note
-    assert DURABLE_WAIT_END_TURN_TEXT not in note
+    # 4. Resuming the turn clears the blocker and re-runs the real wait tool, returning waited_minutes & now_utc.
+    final = await _resume_live_turn(agent)
+    assert final is not None
+    assert final.stop_reason == "end_turn"
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert len(model.observed_tool_results) == 1
+    tool_res = model.observed_tool_results[0]
+    assert tool_res["status"] == "waited"
+    assert tool_res["minutes"] == 10
+    assert tool_res["waited_minutes"] == 10.1
+    assert tool_res["now_utc"] == now_box[0].isoformat()
 
-    # Both started and ended entries are in task history (and no sentinel text leaked).
-    history = mgr.get_task_info(TASK_ID).task.execution_history
-    events = [entry.details.get("event") for entry in history if entry.details]
+    # Both started and ended entries are in task history.
+    events = [entry.details.get("event") for entry in mgr.get_task_info(TASK_ID).task.execution_history if entry.details]
     assert TIMED_WAIT_STARTED_EVENT in events
     assert TIMED_WAIT_ENDED_EVENT in events
-    assert all(DURABLE_WAIT_END_TURN_TEXT not in (entry.summary or "") for entry in history)
 
 
 # -- A3: simulated restart (no live session) -------------------------------------------------
@@ -349,7 +415,7 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
 
 @pytest.mark.asyncio
 async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     now_box = [BASE_TIME]
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
@@ -357,6 +423,7 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
 
     db_path = tmp_path / "manager.db"
+    # Before restart: one future wait (with a stale held mark) and one wait that will already be due on boot.
     before = _make_runtime_agent(db_path, task_id="task-future")
     before.task_manager.add_task(
         Task(task_id="task-already-due", task_type=MessageMetaType.REQUEST, problem_statement="due during downtime"),
@@ -368,7 +435,8 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     before.task_manager.update_main_task_state("task-already-due", ProgressState.WAITING, BASE_TIME.isoformat())
 
     future_rec = timed_wait_record(
-        wait_id="wait-future",
+        interrupt_id="int-future",
+        call_id="call-future",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-future",
         minutes=10,
@@ -377,7 +445,8 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
         resume_at=(BASE_TIME + timedelta(minutes=10)).isoformat(),
     )
     due_rec = timed_wait_record(
-        wait_id="wait-due",
+        interrupt_id="int-due",
+        call_id="call-due",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-due",
         minutes=2,
@@ -386,9 +455,12 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
         resume_at=(BASE_TIME + timedelta(minutes=2)).isoformat(),
     )
     record_human_interaction_blocker(before.task_manager, "task-future", future_rec)
+    mark_answer_held(
+        before.task_manager, "task-future", TIMED_WAIT_BLOCKER, "int-future", holder_id="old-agent", at=BASE_TIME.isoformat()
+    )
     record_human_interaction_blocker(before.task_manager, "task-already-due", due_rec)
 
-    # Simulate restart at +5m: brand-new TaskManager on same SQLite.
+    # Simulate restart at +5m: brand-new TaskManager on same SQLite, empty _interrupted_turn_sessions.
     now_box[0] = BASE_TIME + timedelta(minutes=5)
     restarted_mgr = TaskManager(db_path=str(db_path))
     restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
@@ -396,7 +468,11 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     after = _make_runtime_agent(db_path, add_initial_task=False)
     after.task_manager = restarted_mgr
 
-    await runtime_recovery.recover_runtime_after_restart(after)
+    with caplog.at_level(logging.INFO):
+        await runtime_recovery.recover_runtime_after_restart(after)
+
+    assert "event=wait_answer_marks_cleared" in caplog.text
+    assert "event=tool_setup_answer_marks_cleared" not in caplog.text
 
     # task-already-due was resumed from a note during startup recovery (wake=False).
     assert restarted_mgr.get_task_info("task-already-due").state == ProgressState.ACCEPTED
@@ -405,10 +481,11 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     due_note = restarted_mgr.read_runtime_resume_directive("task-already-due") or ""
     assert "2-minute wait (short cooldown) ended" in due_note
 
-    # task-future stays WAITING (NOT re-queued early).
+    # task-future stays WAITING (stale mark cleared, NOT re-queued early).
     assert restarted_mgr.get_task_info("task-future").state == ProgressState.WAITING
     assert "task-future" not in restarted_mgr.task_state.task_queue
-    assert get_human_interaction_blocker(restarted_mgr, "task-future") is not None
+    future_blocker = get_human_interaction_blocker(restarted_mgr, "task-future")
+    assert future_blocker is not None and not answer_held(future_blocker)
 
     # Scheduler pass before +10m still leaves task-future WAITING.
     now_box[0] = BASE_TIME + timedelta(minutes=9)
@@ -433,23 +510,426 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     assert ended_entries[0]["how"] == "note"
 
 
-# -- C05: two waits in one step run sequentially and skip the second cleanly ----------------
+# -- C01 & C15: same-step multi-interrupts with advancing clock ------------------------------
 
 
-# -- C06: start-time refusal commits atomically via requeue_task_with_note -------------------
+@pytest.mark.asyncio
+async def test_c01_c15_two_waits_in_one_step_run_sequentially_from_actual_start_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    model = _ScriptedWaitModel(
+        [
+            [
+                ("tu-w1", "wait", {"minutes": 5, "reason": "first step"}),
+                ("tu-w2", "wait", {"minutes": 10, "reason": "second step"}),
+            ]
+        ]
+    )
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
+
+    with caplog.at_level(logging.INFO):
+        res1, _parts = await _invoke_and_pause(agent, strands_agent)
+    assert res1.stop_reason == "interrupt"
+    assert "event=timed_wait_deferred" in caplog.text
+
+    # Only first wait started (12:00 -> 12:05, 5m charged); second is deferred with 0 charge.
+    mgr = agent.task_manager
+    b1 = get_human_interaction_blocker(mgr, TASK_ID)
+    assert b1 is not None and b1["minutes"] == 5
+    assert b1["resume_at"] == (BASE_TIME + timedelta(minutes=5)).isoformat()
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 5
+
+    # Advance to 12:05 -> first wait ends; resuming re-runs second wait, which NOW starts 12:05 -> 12:15 (C15).
+    now_box[0] = BASE_TIME + timedelta(minutes=5)
+    assert await resume_due_timed_waits(agent) == 1
+    res2 = await _resume_live_turn(agent)
+    assert res2.stop_reason == "interrupt"
+
+    b2 = get_human_interaction_blocker(mgr, TASK_ID)
+    assert b2 is not None and b2["minutes"] == 10
+    assert b2["requested_at"] == (BASE_TIME + timedelta(minutes=5)).isoformat()
+    assert b2["resume_at"] == (BASE_TIME + timedelta(minutes=15)).isoformat()
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 15
+
+    # At 12:10 second wait is NOT due (would have been due if stale 12:00..12:10 were used).
+    now_box[0] = BASE_TIME + timedelta(minutes=10)
+    assert await resume_due_timed_waits(agent) == 0
+
+    # At 12:15 second wait ends and reports waited_minutes=10.0.
+    now_box[0] = BASE_TIME + timedelta(minutes=15)
+    assert await resume_due_timed_waits(agent) == 1
+    res3 = await _resume_live_turn(agent)
+    assert res3.stop_reason == "end_turn"
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    assert any(r["minutes"] == 10 and r["waited_minutes"] == 10.0 for r in model.observed_tool_results)
 
 
-# -- C01: early due-check race between blocker save and ProgressState.WAITING ----------------
+@pytest.mark.asyncio
+async def test_c01_c15_wait_deferred_behind_access_request_starts_at_approval_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    @tool(context=True)
+    def ask_access(tool_context: ToolContext) -> str:
+        """Stub access request tool raising a local access_request interrupt."""
+        ans = tool_context.interrupt(
+            ACCESS_REQUEST_INTERRUPT_KIND,
+            reason={"kind": ACCESS_REQUEST_INTERRUPT_KIND, ACCESS_REQUEST_ID_KEY: "req-1", "summary": "Approve"},
+        )
+        return json.dumps({"approved": ans})
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    model = _ScriptedWaitModel(
+        [
+            [
+                ("tu-acc", "ask_access", {}),
+                ("tu-wait", "wait", {"minutes": 10, "reason": "after approval"}),
+            ]
+        ]
+    )
+    strands_agent = Agent(model=model, tools=[ask_access, wait], callback_handler=None)
+
+    with caplog.at_level(logging.INFO):
+        res1, _parts = await _invoke_and_pause(agent, strands_agent)
+    assert res1.stop_reason == "interrupt"
+    assert "event=timed_wait_deferred" in caplog.text
+
+    mgr = agent.task_manager
+    blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert blocker is not None and blocker["kind"] == ACCESS_REQUEST_BLOCKER
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 0
+
+    # 30 minutes later (12:30): person approves access request.
+    now_box[0] = BASE_TIME + timedelta(minutes=30)
+    access_int_id = blocker["interrupt_id"]
+    agent._pending_interrupt_responses[TASK_ID] = TaskSteering(
+        steering_id="acc-approved",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=TASK_ID,
+        interrupt_responses=[{"interrupt_id": access_int_id, "response": {ACCESS_REQUEST_ID_KEY: "req-1", "ok": True}}],
+        status=TaskSteeringStatus.PENDING,
+    )
+    res2 = await _resume_live_turn(agent)
+    assert res2.stop_reason == "interrupt"
+
+    # C15: wait(10) starts NOW (12:30 -> 12:40), not 12:00 -> 12:10.
+    wait_blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert wait_blocker is not None and wait_blocker["kind"] == TIMED_WAIT_BLOCKER
+    assert wait_blocker["requested_at"] == (BASE_TIME + timedelta(minutes=30)).isoformat()
+    assert wait_blocker["resume_at"] == (BASE_TIME + timedelta(minutes=40)).isoformat()
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 10
+
+    # At 12:35 still waiting; at 12:40 resumes with waited_minutes=10.0.
+    now_box[0] = BASE_TIME + timedelta(minutes=35)
+    assert await resume_due_timed_waits(agent) == 0
+
+    now_box[0] = BASE_TIME + timedelta(minutes=40)
+    assert await resume_due_timed_waits(agent) == 1
+    res3 = await _resume_live_turn(agent)
+    assert res3.stop_reason == "end_turn"
+    wait_results = [r for r in model.observed_tool_results if r.get("status") == "waited"]
+    assert len(wait_results) == 1
+    assert wait_results[0]["waited_minutes"] == 10.0
+    assert wait_results[0]["now_utc"] == (BASE_TIME + timedelta(minutes=40)).isoformat()
 
 
-# -- Anomaly isolation and backoff -----------------------------------------------------------
+@pytest.mark.asyncio
+async def test_c01_c15_wait_deferred_behind_setup_run_starts_at_setup_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr(tool_setup_run_runtime, "advance", AsyncMock(return_value=False))
+
+    @tool(context=True)
+    def fake_setup(tool_context: ToolContext) -> str:
+        """Stub set_up_tools raising a local tool_setup_run interrupt."""
+        ans = tool_context.interrupt(
+            TOOL_SETUP_RUN_KIND,
+            reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-setup-1", "summary": "Setup"},
+        )
+        return json.dumps({"setup": ans})
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    tool_setup_run_runtime.run_repository(agent).create(
+        ToolSetupRunV1(
+            run_id="run-setup-1",
+            team_id=TEST_TEAM,
+            person_id="alice",
+            task_id=TASK_ID,
+            agent_id=AGENT_ID,
+            agent_type="Worker",
+            tool_ids=("fn:wait",),
+            pieces=(RunPieceV1(piece_id="p1", tool_id="fn:wait", kind="sign_in", status=WAITING, attempt=1),),
+        )
+    )
+    model = _ScriptedWaitModel(
+        [
+            [
+                ("tu-setup", "fake_setup", {}),
+                ("tu-wait", "wait", {"minutes": 10, "reason": "after setup"}),
+            ]
+        ]
+    )
+    strands_agent = Agent(model=model, tools=[fake_setup, wait], callback_handler=None)
+
+    with caplog.at_level(logging.INFO):
+        res1, _parts = await _invoke_and_pause(agent, strands_agent)
+    assert res1.stop_reason == "interrupt"
+    assert "event=timed_wait_deferred" in caplog.text
+
+    mgr = agent.task_manager
+    blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert blocker is not None and blocker["kind"] == SETUP_RUN_BLOCKER
+    assert WaitLedger.from_history(mgr.get_task_info(TASK_ID)).total_minutes == 0
+
+    # 30 minutes later (12:30): setup run finishes.
+    now_box[0] = BASE_TIME + timedelta(minutes=30)
+    setup_int_id = blocker["interrupt_id"]
+    agent._pending_interrupt_responses[TASK_ID] = TaskSteering(
+        steering_id="setup-done",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=TASK_ID,
+        interrupt_responses=[
+            {"interrupt_id": setup_int_id, "response": {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": "run-setup-1"}}
+        ],
+        status=TaskSteeringStatus.PENDING,
+    )
+    res2 = await _resume_live_turn(agent)
+    assert res2.stop_reason == "interrupt"
+
+    wait_blocker = get_human_interaction_blocker(mgr, TASK_ID)
+    assert wait_blocker is not None and wait_blocker["kind"] == TIMED_WAIT_BLOCKER
+    assert wait_blocker["requested_at"] == (BASE_TIME + timedelta(minutes=30)).isoformat()
+    assert wait_blocker["resume_at"] == (BASE_TIME + timedelta(minutes=40)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_c15_stage_timed_wait_refuses_without_charging_when_next_run_no_longer_fits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.broker_access_support import signed_scheduler_token
+
+    use_scheduler_key(monkeypatch)
+    now_box = [datetime.now(timezone.utc).replace(second=0, microsecond=0)]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(timed_wait_runtime, "schedule_pending_work", woken.append)
+    try:
+        db_path = tmp_path / "team.db"
+        store = ScheduleStore(db_path=str(db_path))
+        next_fire = now_box[0] + timedelta(minutes=11)
+        store.add(
+            ScheduledMessage(
+                schedule_id="sched-tight",
+                management_class=ScheduleManagementClass.USER,
+                payload=Task(task_id="t-tight", task_type=MessageMetaType.REQUEST, problem_statement="tight"),
+                interval_ms=11 * 60 * 1000,
+                repeat_count=None,
+                next_fire_at=next_fire.isoformat(),
+                enabled=True,
+            )
+        )
+        signed = signed_scheduler_token(
+            "alice",
+            team_id=TEST_TEAM,
+            roles=("member",),
+            root_task_id=TASK_ID,
+            request_id="ctx-tight",
+            schedule_id="sched-tight",
+        )
+        meta = MessageMeta(gateway_context=GatewayContext(task_context=signed))
+        agent = _make_runtime_agent(db_path, meta=meta, schedule_store=store)
+
+        # Tool runs at t+0 (10m fits before next_fire at t+11m) and raises interrupt.
+        model = _ScriptedWaitModel([[("tu-tight", "wait", {"minutes": 10, "reason": "tight fit"})]])
+        strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
+        parts = StrandsParts(agent=strands_agent, loaded=SimpleNamespace(), sync=None)  # type: ignore[arg-type]
+        set_agent_ref(agent)
+        try:
+            with task_work(TASK_ID) as work:
+                work.strands = parts
+                result = await strands_agent.invoke_async("wait 10m")
+                assert result.stop_reason == "interrupt"
+                # Clock advances 2 minutes before stage_timed_wait runs -> t+12m >= t+11m -> refused at start!
+                now_box[0] = now_box[0] + timedelta(minutes=2)
+                task_info = agent.task_manager.get_task_info(TASK_ID)
+                await send_interrupt_request_for_result(
+                    agent,
+                    result=result,
+                    task=task_info.task,
+                    msg_header=task_info.header,
+                    msg_meta=task_info.meta,
+                    invoke_kwargs={},
+                    callback_handler=lambda **_k: None,
+                    full_prompt="wait 10m",
+                )
+        finally:
+            set_agent_ref(None)
+
+        # Nothing charged, no blocker left, refusal response queued for immediate resume.
+        assert WaitLedger.from_history(agent.task_manager.get_task_info(TASK_ID)).total_minutes == 0
+        assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
+        assert TASK_ID in agent._pending_interrupt_responses
+        assert woken == [agent]
+
+        resumed = await _resume_live_turn(agent)
+        assert resumed.stop_reason == "end_turn"
+        assert any(r.get("status") == "refused" and "next run" in r.get("reason", "") for r in model.observed_tool_results)
+    finally:
+        forget_task_context_keys()
+
+
+# -- C01 edge cases & failure/fallback paths -------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c01_reraise_keeps_original_times_clears_held_mark_and_never_double_charges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent.task_manager.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    reason = {
+        "kind": TIMED_WAIT_KIND,
+        "call_id": "call-same",
+        "tool": WAIT_TOOL_NAME,
+        "tool_use_id": "tu-same",
+        "minutes": 10,
+        "reason": "redeploy",
+    }
+    first_decision = await stage_timed_wait(
+        agent, task_id=TASK_ID, interrupt_id="int-1", reason=reason, msg_meta=MessageMeta()
+    )
+    assert first_decision.action == "record"
+    assert await finish_timed_wait(agent, first_decision)
+    mark_answer_held(agent.task_manager, TASK_ID, TIMED_WAIT_BLOCKER, "int-1", holder_id=AGENT_ID, at=BASE_TIME.isoformat())
+
+    # 3 minutes later the same call_id re-raises -> no second charge, original resume_at kept, held mark cleared.
+    now_box[0] = BASE_TIME + timedelta(minutes=3)
+    second_decision = await stage_timed_wait(
+        agent, task_id=TASK_ID, interrupt_id="int-1", reason=reason, msg_meta=MessageMeta()
+    )
+    assert second_decision.action == "restore"
+    assert await finish_timed_wait(agent, second_decision)
+    assert WaitLedger.from_history(agent.task_manager.get_task_info(TASK_ID)).total_minutes == 10
+    blocker = get_human_interaction_blocker(agent.task_manager, TASK_ID)
+    assert blocker is not None
+    assert not answer_held(blocker)
+    assert blocker["resume_at"] == (BASE_TIME + timedelta(minutes=10)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_c01_timed_wait_does_not_replace_pending_interrupt_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent.task_manager.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    rec = timed_wait_record(
+        interrupt_id="int-tw",
+        call_id="call-tw",
+        tool=WAIT_TOOL_NAME,
+        tool_use_id="tu-tw",
+        minutes=5,
+        reason="redeploy",
+        requested_at=BASE_TIME.isoformat(),
+        resume_at=(BASE_TIME + timedelta(minutes=5)).isoformat(),
+    )
+    record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
+    agent._interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
+        task_id=TASK_ID,
+        interrupts=[SimpleNamespace(interrupt_id="int-tw")],
+        strands=SimpleNamespace(replace_before_next_turn=True),
+    )
+    other_steering = TaskSteering(
+        steering_id="other-pending",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=TASK_ID,
+        guidance_text="other answer",
+        status=TaskSteeringStatus.PENDING,
+    )
+    agent._pending_interrupt_responses[TASK_ID] = other_steering
+
+    now_box[0] = BASE_TIME + timedelta(minutes=6)
+    assert await resume_due_timed_waits(agent) == 0
+    assert agent._pending_interrupt_responses[TASK_ID] is other_steering
+    assert not answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID))
+
+    # Once the other pending answer is consumed, the next pass hands the timed-wait answer.
+    agent._pending_interrupt_responses.pop(TASK_ID)
+    assert await resume_due_timed_waits(agent) == 1
+    assert answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID), AGENT_ID)
+
+
+@pytest.mark.asyncio
+async def test_resume_without_paused_turn_drops_turn_and_resumes_from_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_box = [BASE_TIME + timedelta(minutes=5)]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    agent.task_manager.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    rec = timed_wait_record(
+        interrupt_id="int-drop",
+        call_id="call-drop",
+        tool=WAIT_TOOL_NAME,
+        tool_use_id="tu-drop",
+        minutes=5,
+        reason="redeploy",
+        requested_at=BASE_TIME.isoformat(),
+        resume_at=(BASE_TIME + timedelta(minutes=5)).isoformat(),
+    )
+    record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
+    mark_answer_held(agent.task_manager, TASK_ID, TIMED_WAIT_BLOCKER, "int-drop", holder_id=AGENT_ID, at=now_box[0].isoformat())
+    agent._interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
+        task_id=TASK_ID,
+        interrupts=[SimpleNamespace(interrupt_id="int-drop")],
+        strands=SimpleNamespace(replace_before_next_turn=False),
+    )
+    steering = TaskSteering(
+        steering_id="timed_wait_resume_int-drop",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=TASK_ID,
+        interrupt_responses=[{"interrupt_id": "int-drop", "response": {"kind": TIMED_WAIT_RESPONSE_KIND, "interrupt_id": "int-drop"}}],
+        status=TaskSteeringStatus.PENDING,
+    )
+
+    with caplog.at_level(logging.WARNING):
+        handled = await resume_without_paused_turn(agent, TASK_ID, steering, why="answer_not_converted")
+
+    assert handled is True
+    assert TASK_ID not in agent._interrupted_turn_sessions
+    assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
+    assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
+    assert TASK_ID in agent.task_manager.task_state.task_queue
+    assert woken == [agent]
+    assert "event=timed_wait_answer_not_taken" in caplog.text
+    assert "event=timed_wait_paused_turn_dropped" in caplog.text
 
 
 # -- A6: runtime work summary and stop/cancel cleanup ---------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_a6_stopping_a_waiting_task_clears_blocker_and_never_resumes(
+async def test_a6_stopping_a_waiting_task_clears_blocker_drops_turn_and_never_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now_box = [BASE_TIME]
@@ -460,12 +940,14 @@ async def test_a6_stopping_a_waiting_task_clears_blocker_and_never_resumes(
     agent = _make_runtime_agent(tmp_path / "manager.db")
     task_steering_runtime._register_terminal_task_steering_cleanup(agent)
     model = _ScriptedWaitModel([[("tu-stop", "wait", {"minutes": 10, "reason": "Portainer redeploy"})]])
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
 
-    result, _parts = await _invoke_and_pause(agent, _make_strands_agent(model))
-    assert result.stop_reason == "end_turn"
+    result, parts = await _invoke_and_pause(agent, strands_agent)
+    assert result.stop_reason == "interrupt"
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is not None
+    assert TASK_ID in agent._interrupted_turn_sessions
 
-    # Stop/cancel the waiting task: terminal cleanup removes the blocker.
+    # Stop/cancel the waiting task: terminal cleanup removes the blocker and drops the paused turn.
     now_box[0] = BASE_TIME + timedelta(minutes=2)
     cancelled = await agent.task_manager.operations_runtime.run(
         agent.task_manager.cancel_task,
@@ -475,6 +957,9 @@ async def test_a6_stopping_a_waiting_task_clears_blocker_and_never_resumes(
     )
     assert cancelled is True
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
+    assert TASK_ID not in agent._interrupted_turn_sessions
+    assert TASK_ID not in agent._pending_interrupt_responses
+    assert parts.replace_before_next_turn is True
 
     # Past the original resume time, nothing resumes or schedules a wake.
     now_box[0] = BASE_TIME + timedelta(minutes=15)
@@ -491,6 +976,9 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     """Charge and blocker persist before WAITING; a crash in that window recovers to WAITING,
     waits until due, resumes from a durable note, and delivers that note to the next model turn."""
 
+    from collections import deque
+    import dataclasses
+
     from tests.test_runtime_owner_boundaries import build_turn_owner
 
     now_box = [BASE_TIME]
@@ -500,6 +988,7 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     db_path = tmp_path / "manager.db"
     agent = _make_runtime_agent(db_path)
     model = _ScriptedWaitModel([[("tu-crash", "wait", {"minutes": 10, "reason": "Portainer redeploy"})]])
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
 
     # Simulate process crash right before ProgressState.WAITING is saved.
     orig_update = agent.task_manager.update_main_task_state
@@ -511,7 +1000,7 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
 
     monkeypatch.setattr(agent.task_manager, "update_main_task_state", crash_on_waiting)
     with pytest.raises(RuntimeError, match="simulated crash before WAITING"):
-        await _invoke_and_pause(agent, _make_strands_agent(model))
+        await _invoke_and_pause(agent, strands_agent)
 
     # Reload from SQLite in a fresh process: state is still IN_PROGRESS, but charge and blocker are durable.
     restarted_mgr = TaskManager(db_path=str(db_path))
@@ -593,7 +1082,8 @@ async def test_retried_resume_from_note_adds_only_one_note(
     agent = _make_runtime_agent(tmp_path / "manager.db")
     agent.task_manager.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
     rec = timed_wait_record(
-        wait_id="wait-retry",
+        interrupt_id="int-retry",
+        call_id="call-retry",
         tool=WAIT_TOOL_NAME,
         tool_use_id="tu-retry",
         minutes=10,
@@ -603,6 +1093,7 @@ async def test_retried_resume_from_note_adds_only_one_note(
     )
     record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
 
+    # First attempt fails during the single atomic persistence write: rolls back cleanly with no saved note.
     orig_persist = agent.task_manager._persist_runtime_state
     fail_once = [True]
 
@@ -618,6 +1109,7 @@ async def test_retried_resume_from_note_adds_only_one_note(
     assert agent.task_manager.read_runtime_resume_directive(TASK_ID) is None
     assert list(agent.task_manager.task_state.task_queue) == []
 
+    # Retry 2 minutes later succeeds in one write with the actual resume time and elapsed minutes.
     now_box[0] = BASE_TIME + timedelta(minutes=12, seconds=5)
     assert await resume_due_timed_waits(agent) == 1
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
@@ -626,6 +1118,193 @@ async def test_retried_resume_from_note_adds_only_one_note(
     directive = agent.task_manager.read_runtime_resume_directive(TASK_ID) or ""
     assert directive == timed_waits_rules.resume_note(rec, now=now_box[0])
     assert directive.count("Portainer redeploy") == 1
+
+
+# -- Contract drain (release/0.10): own due timed waits still resume; no takeover ------------
+
+
+@pytest.mark.asyncio
+async def test_draining_agent_scheduler_pass_resumes_due_timed_wait_and_caps_idle_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An agent draining for another message contract still wakes for and resumes its own due timed wait."""
+
+    from custom_agents.contract_drain_state import ContractDrain
+
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    model = _ScriptedWaitModel([[("tu-wait-drain", "wait", {"minutes": 10, "reason": "Portainer redeploy"})]])
+    strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
+
+    result, _parts = await _invoke_and_pause(agent, strands_agent)
+    assert result.stop_reason == "interrupt"
+
+    agent._contract_drain = ContractDrain(reason="another message contract", started_at=BASE_TIME)
+
+    now_box[0] = BASE_TIME + timedelta(minutes=9, seconds=55)
+    sleep_s = await scheduled_runtime._idle_sleep_seconds(agent, can_claim_scheduled_work=False)
+    assert 4.0 <= sleep_s <= 6.0
+
+    now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
+    await _run_real_scheduler_pass(agent, monkeypatch)
+    assert TASK_ID in agent._pending_interrupt_responses
+    assert woken == [agent]
+    assert answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID), AGENT_ID)
+
+
+def _save_due_timed_wait_for_owner(db_path: Path, owner_id: str, task_id: str, reason: str) -> dict[str, Any]:
+    manager = TaskManager(db_path=str(db_path))
+    manager.set_owner_identity(owner_id, owner_id, TEST_TEAM, "Worker")
+    assert manager.add_task(
+        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=reason),
+        MessageHeader(from_agent_id="scheduler"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    assert manager.get_next_task_to_process() == task_id
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, BASE_TIME.isoformat())
+    manager.update_main_task_state(task_id, ProgressState.WAITING, BASE_TIME.isoformat())
+    rec = timed_wait_record(
+        interrupt_id=f"int-{task_id}",
+        call_id=f"call-{task_id}",
+        tool=WAIT_TOOL_NAME,
+        tool_use_id=f"tu-{task_id}",
+        minutes=2,
+        reason=reason,
+        requested_at=BASE_TIME.isoformat(),
+        resume_at=(BASE_TIME + timedelta(minutes=2)).isoformat(),
+    )
+    record_human_interaction_blocker(manager, task_id, rec)
+    manager._persist_runtime_state()
+    return rec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draining", [True, False], ids=["draining", "not_draining"])
+async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adopts_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draining: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """At start, a draining agent resumes its own due timed wait from a note and takes over no gone agent's wait."""
+
+    from custom_agents.contract_drain_state import ContractDrain
+    from custom_agents.lease_loss_wind_down import may_start_next_task
+
+    own_task, gone_task = "task-own-due", "task-gone-due"
+    gone_owner = "agent-gone-worker"
+    db_path = tmp_path / "manager.db"
+
+    own_rec = _save_due_timed_wait_for_owner(db_path, AGENT_ID, own_task, "own redeploy wait")
+    gone_rec = _save_due_timed_wait_for_owner(db_path, gone_owner, gone_task, "gone worker wait")
+
+    now_box = [BASE_TIME + timedelta(minutes=5)]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    monkeypatch.setattr(
+        runtime_recovery,
+        "gone_owner_ids",
+        AsyncMock(side_effect=lambda _agent, ids, **_kw: [owner for owner in ids if owner == gone_owner]),
+    )
+    monkeypatch.setattr(runtime_recovery, "tell_task_about_its_restarts", AsyncMock())
+
+    agent = _make_runtime_agent(db_path, add_initial_task=False)
+    agent.same_role_runtime_takeover_enabled = True
+    agent._recovery_retry_deadline_seconds = lambda: None
+    agent.deferred_inbox = SimpleNamespace(
+        stored_team_id=AsyncMock(return_value=None),
+        restore_role=AsyncMock(return_value=False),
+        restore=AsyncMock(return_value=False),
+    )
+    if draining:
+        agent._contract_drain = ContractDrain(
+            reason="another message contract",
+            started_at=now_box[0],
+            holds_back_unstarted=True,
+        )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(agent)
+    # C10: Startup WorkLedger terminal reconciliation must succeed with zero pickle/reconcile warnings.
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+    mgr = agent.task_manager
+
+    if not draining:
+        # Phase 4 Step 1 C08 Option a: an agent with its own saved state restores its own work first
+        # (resuming own_task), while a fresh non-draining replacement without own saved state takes
+        # over gone_owner's saved timed wait and resumes gone_task.
+        assert list(mgr.task_state.task_queue) == [own_task]
+        assert mgr.read_runtime_resume_directive(own_task) == timed_waits_rules.resume_note(own_rec, now=now_box[0])
+        replacement = _make_runtime_agent(db_path, add_initial_task=False)
+        replacement.id = "agent-fresh-worker-tw"
+        replacement.task_manager.set_owner_identity(
+            "agent-fresh-worker-tw", "WorkerFresh", TEST_TEAM, "Worker"
+        )
+        replacement.same_role_runtime_takeover_enabled = True
+        replacement._recovery_retry_deadline_seconds = lambda: None
+        replacement.deferred_inbox = SimpleNamespace(
+            stored_team_id=AsyncMock(return_value=None),
+            restore_role=AsyncMock(return_value=False),
+            restore=AsyncMock(return_value=False),
+        )
+        with caplog.at_level(logging.WARNING):
+            await runtime_recovery.recover_runtime_after_restart(replacement)
+        assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+        assert list(replacement.task_manager.task_state.task_queue) == [gone_task]
+        assert replacement.task_manager.read_runtime_resume_directive(gone_task) == timed_waits_rules.resume_note(
+            gone_rec, now=now_box[0]
+        )
+        return
+
+    assert list(mgr.task_state.task_queue) == [own_task]
+    assert get_human_interaction_blocker(mgr, own_task) is None
+    assert mgr.get_task_info(own_task).state == ProgressState.ACCEPTED
+    assert mgr.read_runtime_resume_directive(own_task) == timed_waits_rules.resume_note(own_rec, now=now_box[0])
+    assert woken == []
+
+    # The gone worker's saved timed wait is untouched and never adopted.
+    assert mgr.get_task_info(gone_task) is None
+    saved_owners = {row.owner_agent_id for row in mgr.runtime_state_store.peek_task_runtime_by_role(TEST_TEAM, "Worker")}
+    assert gone_owner in saved_owners
+
+    # C22: A fresh draining replacement with NO saved work of its own must also refuse to adopt
+    # gone_owner's saved timed wait on startup (proving is_contract_draining blocks _take_over_saved_tasks).
+    draining_replacement = _make_runtime_agent(db_path, add_initial_task=False)
+    draining_replacement.id = "agent-fresh-draining-worker-tw"
+    draining_replacement.task_manager.set_owner_identity(
+        "agent-fresh-draining-worker-tw", "WorkerFreshDraining", TEST_TEAM, "Worker"
+    )
+    draining_replacement.same_role_runtime_takeover_enabled = True
+    draining_replacement._recovery_retry_deadline_seconds = lambda: None
+    draining_replacement.deferred_inbox = SimpleNamespace(
+        stored_team_id=AsyncMock(return_value=None),
+        restore_role=AsyncMock(return_value=False),
+        restore=AsyncMock(return_value=False),
+    )
+    draining_replacement._contract_drain = ContractDrain(
+        reason="another message contract",
+        started_at=now_box[0],
+        holds_back_unstarted=True,
+    )
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(draining_replacement)
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+    assert list(draining_replacement.task_manager.task_state.task_queue) == []
+    assert draining_replacement.task_manager.get_task_info(gone_task) is None
+    saved_after = {
+        row.owner_agent_id
+        for row in draining_replacement.task_manager.runtime_state_store.peek_task_runtime_by_role(
+            TEST_TEAM, "Worker"
+        )
+    }
+    assert gone_owner in saved_after
+
+    # Even a pool worker drain holding back unstarted tasks may start its own resumed wait.
+    assert await may_start_next_task(agent) is True
 
 
 @pytest.mark.asyncio
@@ -665,7 +1344,7 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
 
     reason = {
         "kind": TIMED_WAIT_KIND,
-        "wait_id": "wait-first-attempt",
+        "call_id": "call-first-attempt",
         "tool": WAIT_TOOL_NAME,
         "tool_use_id": "tu-1",
         "minutes": 10,
@@ -673,9 +1352,10 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
     }
     with pytest.raises(RuntimeError, match="simulated power loss during single write"):
         await stage_timed_wait(
-            agent, task_id=TASK_ID, wait_id="wait-first-attempt", reason=reason, msg_meta=MessageMeta()
+            agent, task_id=TASK_ID, interrupt_id="int-1", reason=reason, msg_meta=MessageMeta()
         )
 
+    # Exactly one write attempted (no separate history write), full in-memory rollback, nothing charged on disk.
     assert len(persist_calls) == 1
     assert history_calls == []
     assert manager._export_runtime_state() == before_snapshot
@@ -688,43 +1368,352 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
     assert WaitLedger.from_history(reloaded.get_task_info(TASK_ID)).total_minutes == 0
     assert get_human_interaction_blocker(reloaded, TASK_ID) is None
 
+    # Re-run after crash gets a brand new call_id and persists charge + blocker in one write: charged once (10 min).
     persist_calls.clear()
-    reason_retry = {**reason, "wait_id": "wait-after-restart", "tool_use_id": "tu-2"}
+    reason_retry = {**reason, "call_id": "call-after-restart", "tool_use_id": "tu-2"}
     decision = await stage_timed_wait(
-        agent, task_id=TASK_ID, wait_id="wait-after-restart", reason=reason_retry, msg_meta=MessageMeta()
+        agent, task_id=TASK_ID, interrupt_id="int-2", reason=reason_retry, msg_meta=MessageMeta()
     )
     assert decision.action == "record"
     assert len(persist_calls) == 1
     assert history_calls == []
     assert WaitLedger.from_history(manager.get_task_info(TASK_ID)).total_minutes == 10
     saved_blocker = get_human_interaction_blocker(manager, TASK_ID)
-    assert saved_blocker is not None and saved_blocker["wait_id"] == "wait-after-restart"
+    assert saved_blocker is not None and saved_blocker["call_id"] == "call-after-restart"
 
+    # C11: prove both the budget charge and the blocker record arrived on disk together.
     reloaded_after = TaskManager(db_path=str(db_path))
     reloaded_after.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
     reloaded_after.restore_runtime_state()
     assert WaitLedger.from_history(reloaded_after.get_task_info(TASK_ID)).total_minutes == 10
     reloaded_blocker = get_human_interaction_blocker(reloaded_after, TASK_ID)
-    assert reloaded_blocker is not None and reloaded_blocker["wait_id"] == "wait-after-restart"
+    assert reloaded_blocker is not None and reloaded_blocker["call_id"] == "call-after-restart"
 
 
-# -- C06 & C08: TurnExecutor durable-wait handling (no retry after wait, no sentinel leak) --
+@pytest.mark.asyncio
+async def test_f6_held_live_answer_then_crash_writes_single_timed_wait_ended_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: timed_wait_ended is written on live consumption (not when held), so crash+restart leaves exactly one entry."""
+
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+    db_path = tmp_path / "f6_single_end.db"
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+
+    agent = _make_runtime_agent(db_path)
+    model = _ScriptedWaitModel([[("tu-f6", "wait", {"minutes": 10, "reason": "f6 check"})]])
+    res, _ = await _invoke_and_pause(agent, Agent(model=model, tools=[wait], callback_handler=None))
+    assert res.stop_reason == "interrupt"
+
+    # Timer comes due and answer is held for the live paused turn: NO timed_wait_ended yet.
+    now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=5)
+    assert await resume_due_timed_waits(agent) == 1
+    info_before_crash = agent.task_manager.get_task_info(TASK_ID)
+    ended_while_held = [
+        e for e in info_before_crash.task.execution_history
+        if (e.details or {}).get("event") == TIMED_WAIT_ENDED_EVENT
+    ]
+    assert ended_while_held == []
+
+    # Crash before the lane consumes the live answer; restart recovers via note-resume.
+    restarted_mgr = TaskManager(db_path=str(db_path))
+    restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
+    restarted_mgr.restore_runtime_state()
+    restarted = _make_runtime_agent(db_path, add_initial_task=False)
+    restarted.task_manager = restarted_mgr
+
+    now_box[0] = BASE_TIME + timedelta(minutes=11)
+    await runtime_recovery.recover_runtime_after_restart(restarted)
+
+    info_after = restarted_mgr.get_task_info(TASK_ID)
+    ended_after = [
+        e.details for e in info_after.task.execution_history
+        if (e.details or {}).get("event") == TIMED_WAIT_ENDED_EVENT
+    ]
+    assert len(ended_after) == 1
+    assert ended_after[0]["how"] == "note"
+    assert WaitLedger.from_history(info_after).total_minutes == 10
 
 
-# -- Power-cut durability: the pause is flushed to disk once, after it is saved --------------
+@pytest.mark.asyncio
+async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_task_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: resuming a live paused turn through the real _run_resumed_turn + outbox releases the live-wait note."""
+
+    from unittest.mock import patch
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.structured_llm_messages import ModelAgentTurnDecision, ModelNoOpAction
+    from custom_agents.task_steering_runtime import resume_interrupted_task_turn
+    from storage.config import resolve_storage_settings
+
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", lambda _a: None)
+
+    class _WaitThenKeepOpenModel(Model):
+        def __init__(self) -> None:
+            self.waited = False
+
+        def update_config(self, **config: Any) -> None:
+            pass
+
+        def get_config(self) -> dict[str, Any]:
+            return {"model_id": "scripted-f3"}
+
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            yield {
+                "output": ModelAgentTurnDecision(
+                    actions=[ModelNoOpAction(reason="Wait ended; keeping task open for follow-up")]
+                )
+            }
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            structured_output_model=None,
+            **kwargs,
+        ):
+            if not self.waited:
+                self.waited = True
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "tu_f3", "name": "wait"}}}}
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {"toolUse": {"input": json.dumps({"minutes": 5, "reason": "redeploy"})}}
+                    }
+                }
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            decision = ModelAgentTurnDecision(
+                actions=[ModelNoOpAction(reason="Wait ended; keeping task open for follow-up")]
+            )
+            decision_tool = next(
+                (
+                    spec["name"]
+                    for spec in (tool_specs or ())
+                    if isinstance(spec, dict) and str(spec.get("name", "")).endswith("TurnDecision")
+                ),
+                None,
+            )
+            yield {"messageStart": {"role": "assistant"}}
+            if decision_tool:
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"toolUseId": "tu_f3_dec", "name": decision_tool}}
+                    }
+                }
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": decision.model_dump_json()}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": decision.model_dump_json()}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    db_path = tmp_path / "f3_release.db"
+    workspace = tmp_path / "ws"
+    workspace.mkdir(parents=True, exist_ok=True)
+    storage_settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    model = _WaitThenKeepOpenModel()
+
+    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model):
+        agent = UniversalAgent(
+            id=AGENT_ID,
+            name="Worker",
+            named_agent_type="Worker",
+            team_id=TEST_TEAM,
+            is_team_lead=False,
+            task_manager=TaskManager(db_path=str(db_path), storage_settings=storage_settings),
+            workspace_dir=str(workspace),
+            instance_root=str(workspace),
+            memory_graph_enabled=False,
+            activity_collector_base_url=None,
+            subtask_watchdog_interval_seconds=3600,
+            model_provider="openai",
+            model_id="scripted-f3",
+        )
+        agent.authorization_config = {"enabled": False}
+        agent.tools = [wait]
+        agent.team_comms = SimpleNamespace(send_message=AsyncMock())
+        agent.task_manager.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
+
+        task = Task(task_id=TASK_ID, task_type=MessageMetaType.REQUEST, problem_statement="Wait then stay open")
+        header = MessageHeader(from_agent_id="gateway", response_routing_key="gateway_chat")
+        meta = MessageMeta(conversation_id="conv-f3", msg_correlation_id="corr-f3")
+        assert agent.task_manager.add_task(task, header, meta, owner_person_id=None)
+        assert agent.task_manager.get_next_task_to_process() == TASK_ID
+        agent.task_manager.update_main_task_state(TASK_ID, ProgressState.IN_PROGRESS, BASE_TIME.isoformat())
+
+        # Step 1: Run a real turn that calls wait() and pauses in WAITING with a live session.
+        set_agent_ref(agent)
+        try:
+            with task_work(TASK_ID) as work:
+                strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
+                agent._strands_parts.agent = strands_agent
+                work.strands = agent._strands_parts
+                res = await strands_agent.invoke_async(
+                    "Wait 5 minutes for redeploy.",
+                    structured_output_model=ModelAgentTurnDecision,
+                )
+                assert res.stop_reason == "interrupt"
+                await send_interrupt_request_for_result(
+                    agent,
+                    result=res,
+                    task=task,
+                    msg_header=header,
+                    msg_meta=meta,
+                    invoke_kwargs={"structured_output_model": ModelAgentTurnDecision},
+                    callback_handler=lambda **_k: None,
+                    full_prompt="Wait 5 minutes for redeploy.",
+                )
+        finally:
+            set_agent_ref(None)
+
+        assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.WAITING
+        assert TASK_ID in agent._interrupted_turn_sessions
+
+        # Step 2: Advance clock past resume_at and hold the live answer.
+        now_box[0] = BASE_TIME + timedelta(minutes=5, seconds=5)
+        assert await resume_due_timed_waits(agent) == 1
+        assert TASK_ID in agent._pending_interrupt_responses
+
+        # Step 3: Resume through the REAL resume_interrupted_task_turn -> _run_resumed_turn ->
+        # _execute_turn_decision_outbox path with a NoOp decision that keeps the task open.
+        await resume_interrupted_task_turn(agent, TASK_ID)
+
+    # Task remains tracked/open (not archived), the live-wait note was released, and exactly 1 live_turn end entry exists.
+    info = agent.task_manager.get_task_info(TASK_ID)
+    assert info is not None
+    assert not agent.task_manager.is_terminal_state(info.state)
+    assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
+    assert agent.task_manager.read_runtime_resume_directive(TASK_ID) is None
+    ended_events = [
+        e.details for e in info.task.execution_history
+        if (e.details or {}).get("event") == TIMED_WAIT_ENDED_EVENT
+    ]
+    assert len(ended_events) == 1
+    assert ended_events[0]["how"] == "live_turn"
 
 
-def _saved_pause(db_path: Path, task_id: str) -> dict[str, Any]:
-    """Read what another process would see in the runtime store right now."""
+@pytest.mark.asyncio
+async def test_scheduler_pass_leaves_due_timed_waits_to_a_winding_down_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the agent winds down, the scheduler pass resumes no timed wait; the wind-down loop does (review F2)."""
 
-    from storage.runtime_state_repository import SqliteRuntimeStateRepository
-
-    rows = SqliteRuntimeStateRepository(str(db_path)).load_task_runtime_by_owner(AGENT_ID)
-    payload = json.loads(rows[0].runtime_state_json)
-    saved_task = next(item for item in payload["tasks"] if item["task"]["task_id"] == task_id)
-    events = [(entry.get("details") or {}).get("event") for entry in saved_task["task"]["execution_history"]]
-    return {
-        "state": saved_task["state"],
-        "blocker_kind": (payload["human_interaction_blockers"].get(task_id) or {}).get("kind"),
-        "charged": TIMED_WAIT_STARTED_EVENT in events,
+    now_box = [BASE_TIME]
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_box[0])
+    woken: list[Any] = []
+    monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
+    agent = _make_runtime_agent(tmp_path / "manager.db")
+    reason = {
+        "kind": TIMED_WAIT_KIND,
+        "call_id": "call-wind-down",
+        "tool": WAIT_TOOL_NAME,
+        "tool_use_id": "tu-wind-down",
+        "minutes": 10,
+        "reason": "redeploy",
     }
+    await stage_timed_wait(agent, task_id=TASK_ID, interrupt_id="int-wind-down", reason=reason, msg_meta=MessageMeta())
+    agent.task_manager.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
+
+    # Winding down (lease_loss_wind_down.is_winding_down): the due wait stays for the wind-down loop.
+    agent._lease_loss_wind_down = SimpleNamespace()
+    await _run_real_scheduler_pass(agent, monkeypatch)
+    assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.WAITING
+    assert get_human_interaction_blocker(agent.task_manager, TASK_ID)["kind"] == TIMED_WAIT_KIND
+    assert woken == []
+
+    # Not winding down: the same pass resumes it from its note.
+    agent._lease_loss_wind_down = None
+    await _run_real_scheduler_pass(agent, monkeypatch)
+    assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
+    assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
+    assert woken == [agent]
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_interrupt_id_fails_cleanly_and_skips_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: a timed_wait blocker missing interrupt_id never spins the scheduler and fails the task cleanly."""
+
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "missing_interrupt.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    record_human_interaction_blocker(
+        mgr,
+        TASK_ID,
+        {
+            "kind": TIMED_WAIT_KIND,
+            "tool": WAIT_TOOL_NAME,
+            "minutes": 10,
+            "reason": "legacy timed wait",
+            "requested_at": (BASE_TIME - timedelta(minutes=15)).isoformat(),
+            "resume_at": (BASE_TIME + timedelta(minutes=10)).isoformat(),
+        },
+    )
+
+    assert await seconds_until_next_resume(agent) is None
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+
+    assert get_human_interaction_blocker(mgr, TASK_ID) is None
+    archived = mgr.get_task_from_db(TASK_ID)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    agent._send_task_error_response.assert_awaited_once()
+    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+    assert "event=timed_wait_unreadable_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a2_timed_wait_missing_interrupt_id_custody_loss_is_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: if custody moved before fail_unreadable_wait_task persists FAILED, blocker and requester stay untouched."""
+
+    from unittest.mock import AsyncMock
+
+    from custom_agents import task_terminalization_runtime
+    from storage.runtime_custody import RuntimeCustodyLost
+
+    monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
+    agent = _make_runtime_agent(tmp_path / "missing_interrupt_custody.db")
+    agent._send_task_error_response = AsyncMock()
+    mgr = agent.task_manager
+    mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
+    unreadable_blocker = {
+        "kind": TIMED_WAIT_KIND,
+        "tool": WAIT_TOOL_NAME,
+        "minutes": 5,
+        "reason": "legacy wait",
+        "resume_at": (BASE_TIME - timedelta(minutes=5)).isoformat(),
+    }
+    record_human_interaction_blocker(mgr, TASK_ID, unreadable_blocker)
+
+    def _raise_custody_lost(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeCustodyLost("custody moved")
+
+    monkeypatch.setattr(mgr, "fail_task", _raise_custody_lost)
+    monkeypatch.setattr(task_terminalization_runtime, "custody_moved", lambda *_a, **_k: True)
+
+    with caplog.at_level(logging.WARNING):
+        assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
+
+    agent._send_task_error_response.assert_not_awaited()
+    assert get_human_interaction_blocker(mgr, TASK_ID) == unreadable_blocker
+    assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
+    assert "event=unreadable_wait_custody_moved" in caplog.text
+    assert "event=timed_wait_unreadable_failed" not in caplog.text

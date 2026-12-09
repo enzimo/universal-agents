@@ -37,13 +37,13 @@ from access_catalog.cli_tables import (
     CommandFileRules,
     CommandLineRejected,
     classify_passthrough,
-    gh_api_method,
+    classify_passthrough_call,
     load_cli_policy,
     parse_command_line,
     split_flag,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
-from secure_tool_broker.task_files import TaskFileRejected, TaskFileStage
+from secure_tool_broker.task_files import FolderDecider, TaskFileRejected, TaskFileStage
 
 
 # Until grants enforce levels, 'gh api' keeps its earlier limit to GET and
@@ -53,7 +53,7 @@ GH_API_INTERIM_METHODS = frozenset({"GET", "POST"})
 GOG_NO_COMMAND = "ua.no-command"
 GOG_READONLY_FLAG = "--readonly"
 _GOG_OUTPUT_FLAGS = frozenset({"--out", "--output", "-o"})
-_GOG_OUTPUT_DIRECTORY_FLAGS = frozenset({"--out-dir"})
+_GOG_OUTPUT_DIRECTORY_FLAGS = frozenset({"--out-dir", "--output-dir"})
 
 REASON_COMMAND_LINE_REJECTED = "cli_command_line_rejected"
 REASON_COMMAND_BLOCKED = "cli_command_blocked"
@@ -64,9 +64,18 @@ REASON_LOCAL_FILE_REJECTED = "cli_local_file_rejected"
 class CommandRefused(ValueError):
     """The command line was refused; nothing ran."""
 
-    def __init__(self, message: str, *, reason_code: str) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str,
+        next_step: str = "",
+        folder_id: str = "",
+    ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+        self.next_step = next_step
+        self.folder_id = folder_id
 
 
 @dataclass
@@ -197,7 +206,12 @@ def _stage_gog_files(
     except TaskFileRejected as exc:
         if stage is not None:
             stage.cleanup()
-        raise CommandRefused(str(exc), reason_code=REASON_LOCAL_FILE_REJECTED) from exc
+        raise CommandRefused(
+            str(exc),
+            reason_code=exc.reason_code or REASON_LOCAL_FILE_REJECTED,
+            next_step=exc.next_step,
+            folder_id=exc.folder_id,
+        ) from exc
     except BaseException:
         if stage is not None:
             stage.cleanup()
@@ -211,6 +225,7 @@ def check_command_line(
     *,
     instance_root: str | None,
     person_id: str | None,
+    decide_folder: FolderDecider,
 ) -> CheckedCommand:
     """Check one ``gh`` or ``gog`` argument list (without the executable)."""
 
@@ -227,13 +242,16 @@ def check_command_line(
             reason_code=REASON_COMMAND_BLOCKED,
         )
     rules = policy.rules_for(dotted)
-    level = classify_passthrough(policy, parsed)
     _refuse_blocked_flags(policy, rules, parsed.argv)
+    try:
+        level, api_call = classify_passthrough_call(policy, parsed)
+    except CommandLineRejected as exc:
+        raise CommandRefused(str(exc), reason_code=REASON_COMMAND_LINE_REJECTED) from exc
     checked_argv = list(parsed.argv)
     stage: TaskFileStage | None = None
     if cli == "gh":
         _check_gh_files(rules, parsed.argv, dotted)
-        if parsed.command_path == ("api",) and gh_api_method(parsed) not in GH_API_INTERIM_METHODS:
+        if api_call is not None and api_call.method not in GH_API_INTERIM_METHODS:
             raise CommandRefused(
                 "gh api allows only GET or POST through the broker for now.",
                 reason_code=REASON_COMMAND_BLOCKED,
@@ -243,7 +261,11 @@ def check_command_line(
             rules,
             checked_argv,
             parsed.command_index,
-            lambda: TaskFileStage.create(instance_root=instance_root, person_id=person_id),
+            lambda: TaskFileStage.create(
+                instance_root=instance_root,
+                person_id=person_id,
+                decide_folder=decide_folder,
+            ),
         )
         disabled = ",".join(sorted(policy.blocked_commands))
         # gog itself refuses anything but the one command checked here, so a
@@ -285,11 +307,15 @@ def check_installed_command_line(policy: CliPolicy, argv: Sequence[str]) -> Chec
             reason_code=REASON_COMMAND_BLOCKED,
         )
     _refuse_blocked_flags(policy, policy.rules_for(dotted), parsed.argv)
+    try:
+        level = classify_passthrough(policy, parsed)
+    except CommandLineRejected as exc:
+        raise CommandRefused(str(exc), reason_code=REASON_COMMAND_LINE_REJECTED) from exc
     return CheckedCommand(
         cli=policy.cli,
         argv=list(parsed.argv),
         command_path=dotted,
-        level=classify_passthrough(policy, parsed),
+        level=level,
     )
 
 

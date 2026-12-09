@@ -13,16 +13,17 @@ from pathlib import Path
 
 import pytest
 
+from storage.access_repository import AccessRepository
 from team_transfer import broker_credentials, credential_handover
 from team_transfer.broker_credentials import BrokerCredentialsSection, CredentialImportReport
-from transfer_codec.container import TransferReader
+from team_transfer.container import TransferReader
 from team_transfer.credential_handover import (
     import_handed_over_credentials,
     read_credential_handover,
     write_credential_handover,
 )
-from transfer_codec.crypto import new_key_derivation
-from transfer_codec.errors import TransferError
+from team_transfer.crypto import new_key_derivation
+from team_transfer.errors import TransferError
 from team_transfer.service import export_source, export_team
 from tests.pinned_memory_support import new_instance
 
@@ -110,3 +111,36 @@ def test_retry_preserves_completed_outcomes_and_only_resends_retryable_records(h
     assert all(r["imported"] for r in report.outcomes)
     assert attempts == [[KEY, completed], [KEY]]
     assert not path.exists()
+
+
+def test_f15_exhausted_retryable_handover_notice_says_next_start_retries_automatically(
+    handed_over, monkeypatch
+) -> None:
+    """F15: when retryable link/store failures exhaust the retry window, the exporter notice says the next start retries automatically."""
+
+    from secure_tool_broker.credential_transfer import EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON
+
+    config_path, config, path = handed_over
+    monkeypatch.setattr(
+        credential_handover,
+        "import_credential_bundle",
+        lambda *_args, **_kwargs: _report(
+            {
+                "key": KEY,
+                "imported": False,
+                "retryable": True,
+                "reason": EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON,
+                "owner": {"kind": "person", "owner_id": "usr_ana"},
+            }
+        ),
+    )
+
+    with pytest.raises(TransferError, match="next start tries again"):
+        import_handed_over_credentials(str(config_path), retry_delays=(0.0,), sleep=lambda _s: None)
+
+    assert path.exists()
+    [(notice, _read)] = AccessRepository(config.manager_storage_settings).notices_for(
+        TEAM, person_id="usr_ana", roles=()
+    )
+    assert "import it again" not in notice.summary.lower()
+    assert "next start retries" in notice.summary.lower()

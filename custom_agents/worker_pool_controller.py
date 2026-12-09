@@ -6,8 +6,11 @@ the team host's startup loop (``schedule_worker_controller.local_schedule_runtim
 independent of TeamArchitect's model, current task and paused state. Every pass,
 for each registered worker type, it reads:
 
-- from NATS, the type's queue: tasks waiting, idle workers asking for work,
-  tasks handed out but not yet admitted, and how long the oldest task waited;
+- from NATS, the type's protocol 1 pool consumer on ``UA1_POOL_WORK_<team>``
+  via ``CONSUMER.INFO`` only: tasks waiting, idle workers asking for work,
+  tasks handed out but not yet admitted, and how long the oldest task waited
+  (tracked across passes without ``STREAM.MSG.GET`` and combined with open
+  queued records in ``DelegatedTaskRepository``);
 - from launch records and this process's registry: workers running, starting,
   of unknown state (they hold capacity), draining or waiting out a model
   provider's limit;
@@ -21,12 +24,9 @@ and decides (``decide``):
   ``max_starts_per_pass``;
 - a worker of the type is waiting out a provider limit: start none;
 - the type's latest starts failed (``start_history``): wait
-  ``start_failure_backoff_seconds`` after the last failure, twice as long for
-  each further failure in a row, up to ``start_failure_max_backoff_seconds``
-  (capped at ``START_FAILURE_MEMORY_SECONDS``; ``start_failure_memory`` widens
-  the failure-history lookback past ``START_FAILURE_MEMORY`` when needed so
-  consecutive failures at max backoff still count toward ``start_failed``
-  incidents); then start exactly one, and none while that one is still starting
+  ``FAILED_START_RETRY_SECONDS`` after the last failure, twice as long for each
+  further failure in a row, up to ``FAILED_START_MAX_RETRY_SECONDS``; then
+  start exactly one, and none while that one is still starting
   (``_held_after_failed_starts``; a hung start, ``HUNG_START_MARGIN``, no
   longer holds);
 - more workers than the pool size (TeamArchitect lowered it): idle ones leave
@@ -42,10 +42,11 @@ in a row failed while tasks wait, or as many refusals in a row before a start
 was recorded, ``_note_refusal_before_record``; at once when the hourly start
 limit refused a start).
 
-A type whose shared queue NATS refuses to create (a refusal code, not a
-timeout or a 503 answer) is left out of the pass's observations; it is shown
-in the pool view (``pool_views``) and reported from the second pass in a row
-(``_report_unavailable_queues``).
+A type whose protocol 1 pool consumer NATS refuses to inspect (a lasting refusal
+code, not a timeout or a 503 answer) or whose consumer stays missing across
+consecutive passes is left out of the pass's observations; it is shown in the
+pool view (``pool_views``) and reported from the second unavailable pass in a
+row (``_report_unavailable_queues``).
 
 A start counts as failed when the worker never became ready for a reason that
 says something about its type: it crashed, its startup timed out, or the
@@ -79,11 +80,13 @@ from typing import Any, Iterable, Optional
 
 from custom_agents.agent_instantiation_service import (
     LAUNCHER_REJECTED_START,
+    WORKER_QUEUE_UNAVAILABLE,
     counts_as_failed_start,
     nats_refusal_in,
     queue_failure_reason,
     shown_reason,
 )
+from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.worker_pool_limits import PoolLimit, team_limit, type_limit, worker_pool_repository
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import (
@@ -93,9 +96,11 @@ from custom_messages.contracts.schedule_worker_v1 import (
     AgentLaunchState,
     AgentLaunchV1,
 )
+from custom_transport.nats_adapter import ConsumerQueueState, protocol1_pool_queue_state
 from id_generation import new_id
-from runtime_settings.worker_pools import START_FAILURE_MEMORY, WorkerPoolsConfig
+from runtime_settings.worker_pools import WorkerPoolsConfig
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
+from storage.delegated_task_repository import DELEGATED_QUEUED, DelegatedTaskRepository
 from storage.worker_pool_repository import (
     INCIDENT_CAPACITY,
     INCIDENT_PROVIDER_LIMITED,
@@ -138,6 +143,11 @@ class StartHistory:
     # no longer hold the next start (``_unfinished_starts``).
     starts_in_progress: int = 0
     hung_starts: int = 0
+
+
+# Failed starts older than this no longer count: the hourly start limit's
+# window. A type that failed last week starts again at once, without a review.
+START_FAILURE_MEMORY = timedelta(hours=1)
 
 
 def start_history(
@@ -229,7 +239,7 @@ def _ended_since_ready(
 # A hung start is named until an hour after it became unknown (start_history
 # reads the hour's records), so a start lease close to an hour shortens or
 # removes the time it is named; it still shows in workers_unknown.
-# A fixed value (not a setting).
+# A fixed value, not a setting (see FAILED_START_RETRY_SECONDS).
 HUNG_START_MARGIN = timedelta(minutes=5)
 
 
@@ -265,56 +275,32 @@ def _unfinished_starts(
     return in_progress, hung
 
 
-def start_retry_seconds(
-    failures_in_row: int,
-    *,
-    initial_seconds: float,
-    max_seconds: float,
-) -> float:
+# The wait after a failed start, doubled for each further failure in a row up
+# to the maximum: 11 tries in a type's first hour of failures instead of the
+# hourly start limit's 60. Fixed values: they bound a fault, nobody tunes them.
+# They are not settings because a new setting changes the team transfer's
+# settings section, whose next version numbers release 0.10 already uses.
+FAILED_START_RETRY_SECONDS = 10.0
+FAILED_START_MAX_RETRY_SECONDS = 600.0
+
+
+def start_retry_seconds(failures_in_row: int) -> float:
     """How long after the last failed start the next start of the type waits."""
 
     if failures_in_row <= 0:
         return 0.0
     # Bounded exponent: the wait reaches its maximum long before this.
-    doubled = initial_seconds * 2 ** min(failures_in_row - 1, 30)
-    return float(min(doubled, max_seconds))
+    doubled = FAILED_START_RETRY_SECONDS * 2 ** min(failures_in_row - 1, 30)
+    return float(min(doubled, FAILED_START_MAX_RETRY_SECONDS))
 
 
-def start_failure_memory(
-    settings: WorkerPoolsConfig, *, lease_seconds: float = 0.0
-) -> timedelta:
-    """How far back ``start_history`` reads failed starts for ``settings``.
-
-    At least ``START_FAILURE_MEMORY`` (one hour), widened when
-    ``start_failure_max_backoff_seconds`` plus startup time would otherwise let
-    an earlier failure expire before a retry fails or across consecutive
-    max-backoff waits while a ``start_failed`` incident is open.
-    """
-
-    startup_margin = max(HUNG_START_MARGIN, timedelta(seconds=max(0.0, lease_seconds)))
-    backoff_window = (
-        timedelta(seconds=2 * settings.start_failure_max_backoff_seconds) + startup_margin
-    )
-    return max(START_FAILURE_MEMORY, backoff_window)
-
-
-def start_retry_in(
-    history: StartHistory,
-    now: datetime,
-    *,
-    settings: WorkerPoolsConfig,
-) -> float:
+def start_retry_in(history: StartHistory, now: datetime) -> float:
     """Seconds until the next start of the type may begin after its failed starts (0 when it may now)."""
 
     if history.last_failure_at is None:
         return 0.0
     since_failure = (now - history.last_failure_at).total_seconds()
-    wait = start_retry_seconds(
-        history.failures_in_row,
-        initial_seconds=settings.start_failure_backoff_seconds,
-        max_seconds=settings.start_failure_max_backoff_seconds,
-    )
-    return max(0.0, wait - since_failure)
+    return max(0.0, start_retry_seconds(history.failures_in_row) - since_failure)
 
 
 # A start_failed incident (TeamArchitect's review and administrators' notice)
@@ -589,11 +575,94 @@ def _workers_by_type(launches: Any, local: Any) -> dict[str, _Workers]:
     return found
 
 
+# A protocol 1 pool consumer missing on a single pass may simply be awaiting
+# InstallationAuthority provisioning or rejoin; once it stays missing across
+# this many consecutive passes, mark it unavailable so TeamArchitect and
+# administrators are alerted.
+MISSING_CONSUMER_PASSES_BEFORE_UNAVAILABLE = 2
+
+
+def _missing_consumer_reason(team_id: str, agent_type: str) -> str:
+    """Human-readable queue-unavailable reason when a pool consumer is missing."""
+
+    try:
+        from custom_messages.wire.queues import pool_consumer, pool_stream_name
+        from custom_transport.protocol1.contract_files import transport as contract_transport
+
+        transport = contract_transport()
+        stream_name = pool_stream_name(transport, team_id)
+        consumer_name = pool_consumer(transport, team_id, agent_type).name
+    except Exception:  # noqa: BLE001
+        stream_name = f"UA1_POOL_WORK_{team_id}"
+        consumer_name = f"pool~{team_id}~{agent_type}"
+    return (
+        f"{WORKER_QUEUE_UNAVAILABLE}: protocol 1 pool consumer {consumer_name} "
+        f"is not provisioned on {stream_name}"
+    )
+
+
+def _oldest_queued_delegated_by_type(records: Iterable[Any]) -> dict[str, datetime]:
+    """Oldest queued pool delegation timestamp per agent type from ``DelegatedTaskRepository``."""
+
+    oldest: dict[str, datetime] = {}
+    for record in records:
+        if (
+            getattr(record, "status", None) != DELEGATED_QUEUED
+            or not getattr(record, "named_agent_type", None)
+            or getattr(record, "target_agent_name", None)
+        ):
+            continue
+        published = getattr(record, "published_at_utc", None)
+        if published is None:
+            continue
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        agent_type = str(record.named_agent_type)
+        existing = oldest.get(agent_type)
+        if existing is None or published < existing:
+            oldest[agent_type] = published
+    return oldest
+
+
+class _HostNotJoinedError(RuntimeError):
+    """Raised internally when a process's protocol 1 host is not connected yet."""
+
+
+def _host_is_joined(host: Any) -> bool:
+    """Whether ``host`` has completed ``host.join`` and holds a live NATS connection.
+
+    Matches ``AgentProcessHost.cannot_ask`` so startup passes before ``_joined`` is set
+    or while ``MessageHost.live`` is still ``None`` defer cleanly instead of querying
+    unprovisioned consumers or invoking ``MessageHost.identity``'s ``live is not None`` assertion.
+    """
+
+    joined_event = getattr(host, "_joined", None)
+    if joined_event is not None and not joined_event.is_set():
+        return False
+    msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
+    if msg_host is None or getattr(msg_host, "nc", None) is None:
+        return False
+    if hasattr(msg_host, "live") and msg_host.live is None:
+        return False
+    return True
+
+
+def _host_identity(msg_host: Any) -> Any:
+    """Read a joined host's identity without invoking ``MessageHost.identity`` before ``live`` exists."""
+
+    if msg_host is None:
+        return None
+    if hasattr(msg_host, "live"):
+        live = msg_host.live
+        return getattr(live, "identity", None) if live is not None else None
+    return getattr(msg_host, "identity", None)
+
+
 class WorkerPoolController:
     def __init__(self, agent: Any) -> None:
         self.agent = agent
         # The worker types of the current pass (set by observe), and those among
-        # them whose shared queue NATS refused to create (``_ensure_queue``).
+        # them whose protocol 1 pool consumer could not be inspected or stayed missing.
         self.registered_types: set[str] = set()
         self.queue_failures: dict[str, str] = {}
         self.runtime = agent.task_manager.operations_runtime
@@ -601,6 +670,30 @@ class WorkerPoolController:
 
     def _adapter(self) -> Any:
         return self.agent._ensure_nats_transport_adapter()
+
+    def _protocol1_host(self) -> Any:
+        from custom_agents.agent_requests import process_host
+
+        host = getattr(self.agent, "_protocol1_host", None)
+        if host is None:
+            candidate = process_host()
+            if candidate is not None and getattr(candidate, "team", None) == self.team_id:
+                host = candidate
+        return host
+
+    def _wait_started_at(self) -> dict[str, datetime]:
+        tracked = getattr(self.agent, "_pool_wait_started_at", None)
+        if tracked is None:
+            tracked = {}
+            setattr(self.agent, "_pool_wait_started_at", tracked)
+        return tracked
+
+    def _missing_consumers_in_row(self) -> dict[str, int]:
+        counts = getattr(self.agent, "_pool_missing_consumers_in_row", None)
+        if counts is None:
+            counts = {}
+            setattr(self.agent, "_pool_missing_consumers_in_row", counts)
+        return counts
 
     def _worker_types(self, limits: Any) -> list[str]:
         local_runtime = self.agent._local_team_runtime
@@ -611,32 +704,138 @@ class WorkerPoolController:
             if agent_type != TEAM_ARCHITECT_AGENT_TYPE and agent_type not in denied
         )
 
-    async def _ensure_queue(self, agent_type: str) -> bool:
-        ensured: set[str] = self.agent._ensured_worker_queues
-        if agent_type in ensured:
-            return True
+    async def _fetch_pool_queue_state(
+        self, host: Any, agent_type: str
+    ) -> Optional[ConsumerQueueState]:
+        if host is not None:
+            from custom_agents.agent_requests import host_loop_runner
+            from custom_transport.protocol1.durable_outbox import jetstream_for_host
+
+            runner = host_loop_runner(host)
+
+            async def _read_on_host_loop() -> Optional[ConsumerQueueState]:
+                if not _host_is_joined(host):
+                    raise _HostNotJoinedError(f"protocol 1 host for team {self.team_id} has not joined yet")
+                msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
+                js = jetstream_for_host(msg_host)
+                return await protocol1_pool_queue_state(js, self.team_id, agent_type)
+
+            if runner is not None:
+                marshaled: Optional[ConsumerQueueState] = await runner(_read_on_host_loop())
+                return marshaled
+            return await _read_on_host_loop()
+
+        adapter_state: Optional[ConsumerQueueState] = await self._adapter().protocol1_pool_queue_state(
+            agent_type
+        )
+        return adapter_state
+
+    async def _rejoin_if_uncertified_pool_type(self, host: Any, agent_type: str) -> bool:
+        """If ``agent_type`` is missing from ``host``'s certificate, proactively rejoin once (C10)."""
+
+        if not _host_is_joined(host):
+            return False
+        ensure_fn = getattr(host, "ensure_pool_type_granted", None)
+        if not callable(ensure_fn):
+            return False
+        msg_host = getattr(host, "host", None) if hasattr(host, "host") else host
+        identity = _host_identity(msg_host)
+        certificate = getattr(identity, "certificate", None)
+        certified = frozenset(getattr(certificate, "agent_types", ()) or ())
+        if agent_type in certified:
+            return False
         try:
-            await self._adapter().ensure_worker_queue(agent_type)
-        except Exception as exc:
-            logger.warning(
-                "Could not create a worker type's queue; retrying next pass. "
-                "event=worker_pool_queue_create_failed team_id=%s agent_type=%s",
+            return bool(await ensure_fn(agent_type))
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "Host rejoin check for missing pool consumer failed; continuing. "
+                "event=worker_pool_rejoin_failed team_id=%s agent_type=%s",
                 self.team_id,
                 agent_type,
                 exc_info=True,
             )
-            # Only a lasting refusal by NATS (an error code, such as 10026 at the
-            # work stream's consumer limit) is this type's problem and is
-            # reported (_report_unavailable_queues). An error without a code (a
-            # timeout, a lost connection) or a 503 answer is a connection
-            # problem: logged here every pass, not reported, so a stall right
-            # after a restart, when every type's queue is created again, opens
-            # nothing for every type.
+            return False
+
+    async def _inspect_pool_queue(
+        self, host: Any, agent_type: str
+    ) -> Optional[ConsumerQueueState]:
+        """Inspect ``agent_type``'s protocol 1 pool consumer via ``CONSUMER.INFO`` only."""
+
+        try:
+            state = await self._fetch_pool_queue_state(host, agent_type)
+            if state is None and host is not None:
+                if await self._rejoin_if_uncertified_pool_type(host, agent_type):
+                    state = await self._fetch_pool_queue_state(host, agent_type)
+        except _HostNotJoinedError:
+            logger.debug(
+                "Protocol 1 host disconnected before pool consumer inspection completed; retrying next pass. "
+                "event=worker_pool_host_not_joined team_id=%s agent_type=%s",
+                self.team_id,
+                agent_type,
+            )
+            return None
+        except ValueError as exc:
+            logger.warning(
+                "Skipping worker pool inspection for an agent type outside the protocol 1 contract. "
+                "event=worker_pool_queue_invalid_type team_id=%s agent_type=%s error=%s",
+                self.team_id,
+                agent_type,
+                exc,
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Could not inspect a worker type's protocol 1 pool queue; retrying next pass. "
+                "event=worker_pool_queue_inspect_failed team_id=%s agent_type=%s",
+                self.team_id,
+                agent_type,
+                exc_info=True,
+            )
+            # Only a lasting refusal by NATS (an error code, such as 10026 or 403)
+            # is this type's problem and is reported (_report_unavailable_queues).
+            # An error without a code (a timeout, a lost connection) or a 503 answer
+            # is a temporary connection problem: logged here every pass, not reported.
             if _lasting_queue_refusal(exc):
                 self.queue_failures[agent_type] = queue_failure_reason(exc)
-            return False
-        ensured.add(agent_type)
-        return True
+            return None
+
+        missing_counts = self._missing_consumers_in_row()
+        if state is None:
+            missing_counts[agent_type] = missing_counts.get(agent_type, 0) + 1
+            logger.warning(
+                "Protocol 1 worker pool consumer is not provisioned yet; retrying next pass. "
+                "event=worker_pool_queue_missing team_id=%s agent_type=%s consecutive_misses=%d",
+                self.team_id,
+                agent_type,
+                missing_counts[agent_type],
+            )
+            if missing_counts[agent_type] >= MISSING_CONSUMER_PASSES_BEFORE_UNAVAILABLE:
+                self.queue_failures[agent_type] = _missing_consumer_reason(self.team_id, agent_type)
+            return None
+
+        missing_counts.pop(agent_type, None)
+        return state
+
+    def _oldest_wait_seconds(
+        self,
+        agent_type: str,
+        state: ConsumerQueueState,
+        *,
+        now: datetime,
+        oldest_queued_by_type: dict[str, datetime],
+    ) -> Optional[float]:
+        """Track backlog age across passes without ``STREAM.MSG.GET`` (C05)."""
+
+        wait_started = self._wait_started_at()
+        if state.waiting == 0 and state.unacknowledged == 0:
+            wait_started.pop(agent_type, None)
+            return None
+        # Keep the first-seen timestamp until the queue empties so completing
+        # one of N queued tasks never resets the backlog's wait age.
+        first_seen = wait_started.setdefault(agent_type, now)
+        queued_oldest = oldest_queued_by_type.get(agent_type)
+        oldest_at = min(first_seen, queued_oldest) if queued_oldest is not None else first_seen
+        return max(0.0, (now - oldest_at).total_seconds())
 
     async def observe(self, settings: WorkerPoolsConfig) -> tuple[list[PoolObservation], int, PoolLimit]:
         """Every registered worker type's queue and workers, plus the team's totals.
@@ -655,32 +854,43 @@ class WorkerPoolController:
         # lane copies arguments, and the agent holds locks and running tasks.
         limits = await self.runtime.run(partial(current_worker_limits, self.agent))
         hung_before = hung_cutoff(now, limits.lease_seconds)
-        launches = await self.runtime.run(AgentLaunchRepository(self.agent.task_manager.storage_settings).list, self.team_id)
+        storage_settings = self.agent.task_manager.storage_settings
+        launches = await self.runtime.run(AgentLaunchRepository(storage_settings).list, self.team_id)
+        open_delegated = await self.runtime.run(
+            DelegatedTaskRepository(storage_settings).list_open_for_team, self.team_id
+        )
+        oldest_queued_by_type = _oldest_queued_delegated_by_type(open_delegated)
         local = self.agent._local_team_runtime.local_workers(self.team_id)
         workers = _workers_by_type(launches, local)
         team_active = sum(
             len(bucket.running | bucket.starting | bucket.unknown) for bucket in workers.values()
         )
         team = await self.runtime.run(partial(team_limit, self.agent, settings, now=now))
-        observations = []
-        adapter = self._adapter()
         self.registered_types = set(self._worker_types(limits))
+
+        host = self._protocol1_host()
+        if host is not None and not _host_is_joined(host):
+            logger.debug(
+                "Protocol 1 host has not joined yet; deferring pool queue observation. "
+                "event=worker_pool_host_not_joined team_id=%s",
+                self.team_id,
+            )
+            return [], team_active, team
+
+        observations = []
         for agent_type in sorted(self.registered_types):
-            if not await self._ensure_queue(agent_type):
-                continue
-            state = await adapter.worker_queue_state(agent_type)
+            state = await self._inspect_pool_queue(host, agent_type)
             if state is None:
-                self.agent._ensured_worker_queues.discard(agent_type)
                 continue
-            oldest_at = (
-                await adapter.oldest_worker_queue_message_at(agent_type)
-                if state.waiting or state.unacknowledged
-                else None
+            oldest_wait = self._oldest_wait_seconds(
+                agent_type,
+                state,
+                now=now,
+                oldest_queued_by_type=oldest_queued_by_type,
             )
             bucket = workers.get(agent_type, _Workers())
-            failure_window = start_failure_memory(settings, lease_seconds=limits.lease_seconds)
             history = start_history(
-                launches, agent_type, since=now - failure_window, hung_before=hung_before
+                launches, agent_type, since=now - START_FAILURE_MEMORY, hung_before=hung_before
             )
             observations.append(
                 PoolObservation(
@@ -688,7 +898,7 @@ class WorkerPoolController:
                     waiting=state.waiting,
                     asking=state.asking,
                     unacknowledged=state.unacknowledged,
-                    oldest_wait_seconds=(now - oldest_at).total_seconds() if oldest_at else None,
+                    oldest_wait_seconds=oldest_wait,
                     running=len(bucket.running),
                     starting=len(bucket.starting),
                     unknown=len(bucket.unknown),
@@ -700,7 +910,7 @@ class WorkerPoolController:
                     observed_at=now,
                     failed_starts_in_row=history.failures_in_row,
                     last_start_failure=history.last_failure_reason,
-                    start_retry_in_seconds=start_retry_in(history, now, settings=settings),
+                    start_retry_in_seconds=start_retry_in(history, now),
                     start_recovered=history.recovered,
                     starts_in_progress=history.starts_in_progress,
                     uncounted_start_ends=history.uncounted_ends,
@@ -866,7 +1076,7 @@ class WorkerPoolController:
                 incidents.queue_unavailable(agent_type, reason)
 
     def _forget_unregistered(self) -> None:
-        """End the refusal episode, and drop the refusal count, of types no longer registered.
+        """End the refusal episode, and drop tracked pool state, of types no longer registered.
 
         A type removed or denied while the hourly limit refused it would keep
         its mark for good, so its next episode's beginning was never logged
@@ -879,6 +1089,12 @@ class WorkerPoolController:
             self._rate_limit_ended(agent_type, because="no longer a worker type")
         for agent_type in set(self.agent._pool_refusals_in_row) - registered:
             del self.agent._pool_refusals_in_row[agent_type]
+        wait_started = self._wait_started_at()
+        for agent_type in set(wait_started) - registered:
+            del wait_started[agent_type]
+        missing_counts = self._missing_consumers_in_row()
+        for agent_type in set(missing_counts) - registered:
+            del missing_counts[agent_type]
 
     def _rate_limited(self, observation: PoolObservation, incidents: Any) -> None:
         """The hourly start limit refused a start: logged when it begins, reviewed at once with what ended the starts."""
@@ -953,6 +1169,8 @@ async def reconcile_worker_pools(agent: Any) -> None:
 
     if not getattr(agent, "is_team_lead", False) or agent._local_team_runtime is None:
         return
+    if is_contract_draining(agent):
+        return  # the process runs another message contract: it starts no workers (custom_agents.contract_drain)
     try:
         await WorkerPoolController(agent).reconcile()
     except Exception:
@@ -967,6 +1185,7 @@ __all__ = [
     "INCIDENT_CAPACITY",
     "INCIDENT_PROVIDER_LIMITED",
     "INCIDENT_START_FAILED",
+    "MISSING_CONSUMER_PASSES_BEFORE_UNAVAILABLE",
     "PoolDecision",
     "PoolObservation",
     "TEAM_SCOPE",
@@ -974,5 +1193,6 @@ __all__ = [
     "capacity_threshold",
     "decide",
     "pool_launch_owner",
+    "protocol1_pool_queue_state",
     "reconcile_worker_pools",
 ]

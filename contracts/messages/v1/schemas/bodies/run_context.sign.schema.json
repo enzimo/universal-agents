@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/run_context.sign.schema.json",
+  "title": "run_context.sign request",
+  "description": "A worker running a scheduled job asks the scheduler for the run's authority token.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "schedule_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "claim_token": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "claim_purpose": {
+      "description": "Why the caller asks the scheduler for a per-run authority token: a held schedule claim (default when omitted), a lead post-turn memory review, a lead maintenance owner escalation, or a lead handback redispatch of a locally started scheduled worker run.",
+      "type": "string",
+      "enum": [
+        "claim",
+        "lead_memory_review",
+        "lead_owner_escalation",
+        "lead_handback_redispatch"
+      ]
+    },
+    "root_task_id": {
+      "description": "Optional root task id to bind the issued authority token to; when omitted, the scheduler generates a fresh run_<hex> id.",
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "scheduled_job_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "conversation_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "heartbeat_item_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    }
+  },
+  "required": [
+    "request_id",
+    "schedule_id",
+    "scheduled_job_id",
+    "conversation_id"
+  ],
+  "additionalProperties": false
+}

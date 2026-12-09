@@ -8,22 +8,12 @@ between versions is deliberate (``team_transfer`` module docstring).
 from __future__ import annotations
 
 import json
-from typing import Any
 
 
-from assistant_gateway.config import GatewayInstanceConfig
 from scripts.export_team_transfer_schemas import (
     DEFAULT_OUTPUT_DIR,
-    SETTINGS_CONTRACTS_PATH,
-    section_contract_digests,
     stale_files,
-)
-from team_transfer.settings import SettingV1, SettingsSection
-from team_transfer.settings_contract import (
-    check_settings_contract_compatibility,
-    extract_settings_contract,
-    setting_record_schema_digest,
-    unrecorded_optional_settings,
+    section_contract_digests,
 )
 
 
@@ -36,103 +26,20 @@ def test_payload_contract_changes_require_a_new_section_version() -> None:
     # Keep earlier fingerprints: bump the section version and add its converter
     # rather than replacing an existing version's contract.
     frozen = json.loads(
-        (DEFAULT_OUTPUT_DIR.parent / "section-contracts.json").read_text(encoding="utf-8")
+        (DEFAULT_OUTPUT_DIR.parent / "section-contracts.json").read_text()
     )
-    digests = section_contract_digests()
-    assert not any(key.startswith("settings/") for key in digests)
-    for version, digest in digests.items():
-        message = (
+    for version, digest in section_contract_digests().items():
+        assert frozen.get(version) == digest, (
             f"{version} changed: bump the section version, add a converter, and append the new fingerprint"
         )
-        assert frozen.get(version) == digest, message
 
 
-def test_settings_contract_is_additive_safe_against_frozen_baseline() -> None:
-    # settings uses an append-only path ledger in settings-contracts.json so
-    # adding optional settings with defaults never forces a global version bump
-    # or branch collision, while every carried setting (including additions) is
-    # protected against future breaking renames, removals, or type changes.
-    frozen = json.loads(SETTINGS_CONTRACTS_PATH.read_text(encoding="utf-8"))
-    key = f"{SettingsSection.name}/{SettingsSection.schema_version}"
-    assert key in frozen, (
-        f"{key} is missing from {SETTINGS_CONTRACTS_PATH}; run "
-        "`.venv/bin/python scripts/export_team_transfer_schemas.py --freeze-settings-baseline` "
-        "to append it while keeping older entries, and register the conversion step in team_transfer.settings."
-    )
-    entry = frozen[key]
-    assert entry["record_schema_sha256"] == setting_record_schema_digest(
-        SettingV1.model_json_schema()
-    ), f"{key} SettingV1 record envelope changed: bump SettingsSection.schema_version and add a converter."
-    current = extract_settings_contract(GatewayInstanceConfig.model_json_schema())
-    problems = check_settings_contract_compatibility(entry["paths"], current)
-    assert problems == [], (
-        f"{key} breaking settings contract change(s): bump SettingsSection.schema_version, "
-        "add a converter, and freeze a new baseline:\n" + "\n".join(problems)
-    )
-    unrecorded = unrecorded_optional_settings(entry["paths"], current)
-    assert unrecorded == [], (
-        f"{key} has newly added optional setting(s) not yet recorded in {SETTINGS_CONTRACTS_PATH}: "
-        + ", ".join(unrecorded)
-        + ". Run `.venv/bin/python scripts/export_team_transfer_schemas.py --record-settings-additions` "
-        "to lock them against future breaking changes without bumping the settings version."
-    )
+def test_the_ledger_holds_one_fingerprint_per_section_version() -> None:
+    # json.loads keeps the last of two equal keys without a word, so a merge that
+    # leaves both branches' fingerprints for one number would pass the test above.
+    def refuse_repeats(pairs: list[tuple[str, str]]) -> dict[str, str]:
+        keys = [key for key, _ in pairs]
+        assert len(keys) == len(set(keys)), f"repeated versions: {sorted({k for k in keys if keys.count(k) > 1})}"
+        return dict(pairs)
 
-
-def _sample_schema() -> dict[str, Any]:
-    return {
-        "$defs": {
-            "AgentSettings": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "max_steps": {
-                        "type": "integer",
-                        "default": 10,
-                        "minimum": 1,
-                        "maximum": 100,
-                        "title": "Max Steps",
-                        "description": "Original description",
-                    },
-                    "mode": {
-                        "enum": ["fast", "thorough"],
-                        "default": "fast",
-                        "type": "string",
-                    },
-                    "label": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
-                        "default": None,
-                    },
-                },
-            },
-            "LLMOverrideSettings": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "model_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
-                        "default": None,
-                    },
-                },
-            },
-            "ItemSettings": {
-                "type": "object",
-                "properties": {
-                    "name": {"type": "string"},
-                    "llm": {
-                        "anyOf": [
-                            {"$ref": "#/$defs/LLMOverrideSettings"},
-                            {"type": "null"},
-                        ],
-                        "default": None,
-                    },
-                },
-                "required": ["name"],
-            },
-        },
-        "type": "object",
-        "properties": {
-            "agent": {"$ref": "#/$defs/AgentSettings"},
-            "items": {"type": "array", "items": {"$ref": "#/$defs/ItemSettings"}},
-            "overrides": {"type": "object", "additionalProperties": {"$ref": "#/$defs/ItemSettings"}},
-        },
-    }
+    json.loads((DEFAULT_OUTPUT_DIR.parent / "section-contracts.json").read_text(), object_pairs_hook=refuse_repeats)

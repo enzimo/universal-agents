@@ -43,6 +43,11 @@ from assistant_gateway.gateway import UserGateway
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.wire.frame import idempotency_key as wire_idempotency_key
+from tests.protocol1_work_support import (
+    attach_gateway_protocol1_work,
+    decode_captured_tool_setup_result,
+)
 from tests.test_gateway_account_links import (  # noqa: F401 - pytest fixtures
     BROKER_TOKEN,
     PUBLIC_BROKER_BASE,
@@ -109,10 +114,13 @@ async def _request_setup(gateway: UserGateway, **fields):
 
 
 async def _results(transport, count: int = 1, *, timeout: float = 5.0) -> list[ToolSetupResultV1]:
+    harness = transport._p1_test_harness
+
     async def wait() -> list[ToolSetupResultV1]:
-        while len([e for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]) < count:
+        while len(harness.js.tool_setup_results()) < count:
             await asyncio.sleep(0.01)
-        return [e.msg_content for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]
+        assert transport.durable == []
+        return [decode_captured_tool_setup_result(frame) for frame in harness.js.tool_setup_results()]
 
     return await asyncio.wait_for(wait(), timeout=timeout)
 
@@ -155,10 +163,13 @@ async def test_account_link_page_opens_for_the_task_person_and_reports_the_link(
         "Open *Choose your account for Portainer*:"
     )
     assert form_url in response.text
+    # Channels without cards (Telegram, Signal and the rest) get the full page's link, never the card view (A9).
+    assert "view=card" not in response.text
     assert form_url not in (response.transcript_text or "")
     action = response.transient_action
     assert action is not None and action.kind == "tool_setup"
     assert action.label == "Choose your account for Portainer" and action.url == form_url
+    assert action.broker_page
     assert "Linking an account gives nobody access by itself." in action.description
     assert gateway.state_store.get_request(CHAT_REQUEST).status == "waiting_for_credential"
     [waiting] = _setups(gateway).list_tool_setups(status="waiting")
@@ -172,10 +183,12 @@ async def test_account_link_page_opens_for_the_task_person_and_reports_the_link(
     assert (result.tool_id, result.kind, result.owner) == ("http:portainer", "account_link", "person")
     assert result.link_id == "account_link_portainer"
     assert result.message == "The account link for Portainer is done."
-    envelope, routing_key = transport.durable[-1]
-    assert routing_key == gateway.config.manager.manager_agent_id
-    assert envelope.msg_meta.msg_correlation_id == CHAT_REQUEST
-    assert envelope.msg_meta.gateway_context.canonical_user_id == owner
+    assert transport.durable == []
+    captured = transport._p1_test_harness.js.tool_setup_results()[-1]
+    assert captured.frame["audience"]["id"] == gateway.config.manager.manager_agent_id
+    assert captured.idempotency_key == wire_idempotency_key(
+        "tool.setup.result", "tool_setup_req_test", gateway.config.manager.manager_agent_id
+    )
     record = gateway.state_store.get_request(CHAT_REQUEST)
     assert (record.request_kind, record.followup_to_task_id) == ("tool_setup_result", TASK)
     assert _setups(gateway).get_tool_setup("tool_setup_req_test").status == "completed"
@@ -204,6 +217,7 @@ async def test_sign_in_page_opens_and_reports_the_account_signed_in_with(setup_g
     }
     assert response.transient_action.label == "Sign in to X"
     assert response.transient_action.url == f"{PUBLIC_BROKER_BASE}/auth/x/v1.signed_session"
+    assert response.transient_action.broker_page, "Web Chat shows the sign-in inside the card"
     assert "never to the agent" in response.transient_action.description
 
     broker.sign_in_status["x"] = {"status": "success", "username": "exampleuser"}
@@ -448,9 +462,9 @@ async def chat_setup_gateway(tmp_path, fake_broker):  # noqa: F811 - the importe
         output_sink=None,
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         secure_broker=client,
     )
+    transport._p1_test_harness = attach_gateway_protocol1_work(gateway)
     gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
     gateway._credential_workflow.link_results._poll_interval_seconds = 0.01
     _waiting_task(gateway, owner=gateway.config.user.canonical_user_id)
@@ -525,9 +539,6 @@ class _FlakyTransport:
             raise ConnectionError("nats: connection closed")
         self.durable.append((envelope, routing_key))
 
-    async def publish_operational(self, envelope: MessageEnvelope, *, routing_key: str) -> None:
-        self.operational.append((envelope, routing_key))
-
 
 @pytest_asyncio.fixture
 async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pytest fixture
@@ -547,9 +558,28 @@ async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pyt
         output_sink=None,
         event_sink=events.append,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=transport,
         secure_broker=client,
     )
+    harness = attach_gateway_protocol1_work(gateway)
+    real_publish = harness.js.publish
+
+    async def flaky_p1_publish(subject: str, payload: bytes, *, headers=None, timeout=None):
+        import json
+
+        parsed = json.loads(bytes(payload).decode("utf-8"))
+        hdrs = {str(k): str(v) for k, v in (headers or {}).items()}
+        if parsed.get("kind") == "tool.setup.result":
+            transport.entered.set()
+            transport.attempts.append((str(parsed["audience"]["id"]), hdrs.get("Nats-Msg-Id")))
+            if transport.release is not None:
+                await transport.release.wait()
+            if transport.failures:
+                transport.failures -= 1
+                raise ConnectionError("nats: connection closed")
+        return await real_publish(subject, payload, headers=headers, timeout=timeout)
+
+    harness.js.publish = flaky_p1_publish  # type: ignore[method-assign]
+    transport._p1_test_harness = harness
     gateway._credential_workflow._settings = replace(gateway._credential_workflow._settings, poll_interval_seconds=0.01)
     original_retry = tool_setup_module.SECURE_RESULT_RETRY_MIN_SECONDS
     tool_setup_module.SECURE_RESULT_RETRY_MIN_SECONDS = 0.01
@@ -560,12 +590,16 @@ async def flaky_gateway(tmp_path, fake_broker):  # noqa: F811 - the imported pyt
 
 
 def _setup_results(transport) -> list[tuple[ToolSetupResultV1, str, str]]:
-    """Each setup result sent: the result, the lead's queue it went to and its NATS message id."""
+    """Each protocol 1 tool.setup.result sent: the result, target lead, and Nats-Msg-Id."""
 
+    assert getattr(transport, "durable", []) == []
     return [
-        (envelope.msg_content, routing_key, envelope.msg_header.idempotency_key)
-        for envelope, routing_key in transport.durable
-        if isinstance(envelope.msg_content, ToolSetupResultV1)
+        (
+            decode_captured_tool_setup_result(frame),
+            str(frame.frame["audience"]["id"]),
+            str(frame.idempotency_key or ""),
+        )
+        for frame in transport._p1_test_harness.js.tool_setup_results()
     ]
 
 
@@ -612,9 +646,11 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
         gateway.config,
         output_sink=None,
         state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        manager_transport=after_restart,
     )
-    # Connecting found the restarted team lead (refresh_manager_id) before the start tasks run.
+    after_restart._p1_test_harness = attach_gateway_protocol1_work(restarted)
+    # This gateway has no team view, so it uses its saved route as it is and sends the kept results at start
+    # (resend_kept_results_at_start); with a team view the lead follower sends them once the records name the
+    # lead (tests/test_gateway_team_view.py).
     lead = "manager_after_restart"
     restarted._manager_client._manager_id = lead
     start_config = SimpleNamespace(
@@ -630,6 +666,8 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
         credential_workflow=restarted._credential_workflow,
         status_page=restarted.application.status,
         stop_event=asyncio.Event(),
+        # No team view: the saved route is used as it is (UserGateway.connect).
+        resend_kept_results_at_start=True,
     )
     resend = next(task for task in tasks if task.get_name() == "gateway_tool_setup_resend")
     try:
@@ -641,13 +679,51 @@ async def test_a_page_ending_without_a_team_lead_keeps_its_result_for_the_next_s
 
     [(result, queue, message_id)] = _setup_results(after_restart)
     assert (result.setup_request_id, result.reason_code) == ("tool_setup_req_old", "tool_setup_page_not_watched")
-    assert (queue, message_id) == (lead, f"secure_result:tool_setup_result:tool_setup_req_old:{lead}")
+    assert (queue, message_id) == (lead, wire_idempotency_key("tool.setup.result", "tool_setup_req_old", lead))
     assert result.broker_session_id is None
     sent = restarted.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_old")
     assert (sent.result_state, sent.result_json) == ("sent", None), "the kept copy goes once it is sent"
     assert (await restarted._credential_workflow.tool_setups.resend_kept_results()).sent == 0
     assert len(_setup_results(after_restart)) == 1, "sent once"
     await restarted._credential_workflow.close()
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_without_a_team_view_sends_kept_results_at_its_full_start(tmp_path) -> None:
+    """Review EVD-02: a gateway without a team view (no message host) uses its saved route as it is, so its own
+    start, with its start services, still sends a kept result once to that route; the records rule for a gateway
+    with a team view (GatewayManagerClient.lead_from_records) does not apply to it."""
+
+    from unittest.mock import AsyncMock
+
+    from assistant_gateway.store import GatewayStateStore
+    from tests.test_gateway_phase1 import _build_test_config, _FakeGatewayManagerRuntime
+
+    config = _build_test_config(tmp_path)
+    config.manager.manager_agent_id = "lead_saved"
+    runtime = _FakeGatewayManagerRuntime()
+    gateway = UserGateway(
+        config, output_sink=None, state_store=GatewayStateStore(str(tmp_path / "gateway.db")), manager_runtime=runtime
+    )
+    runtime._p1_test_harness = attach_gateway_protocol1_work(gateway)
+    assert gateway._team_view is None
+    _waiting_task(gateway, owner=gateway.config.user.canonical_user_id)
+    _kept_result_row(gateway, "tool_setup_req_kept")
+    gateway._maintenance_schedules.ensure_all = AsyncMock()  # type: ignore[method-assign]
+    await gateway.connect(start_services=True)
+    try:
+        assert "gateway_tool_setup_resend" in {task.get_name() for task in gateway._background_tasks}
+        await _until(lambda: _setup_results(runtime) != [])
+        await asyncio.sleep(0.1)
+        [(result, queue, message_id)] = _setup_results(runtime)
+        assert (result.setup_request_id, queue, message_id) == (
+            "tool_setup_req_kept",
+            "lead_saved",
+            wire_idempotency_key("tool.setup.result", "tool_setup_req_kept", "lead_saved"),
+        )
+        assert _setups(gateway).get_tool_setup("tool_setup_req_kept").result_state == "sent"
+    finally:
+        await gateway.close()
 
 
 def _result_json(setup_request_id: str) -> str:
@@ -674,83 +750,260 @@ def _kept_result_row(gateway: UserGateway, setup_request_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_tool_setup_states_preserve_gate_link_on_account_completion_and_clear_on_gate_completion(
-    setup_gateway, tmp_path
-) -> None:
-    """F3: account completion never overwrites missing gate_link to READY; gate completion clears STEP_GATE_LINK team-wide."""
+async def test_pre_upgrade_waiting_external_step_keeps_step_id_from_workflow_link(chat_setup_gateway) -> None:
+    """C07: pre-upgrade waiting external_step rows (step_id=NULL) preserve step_id when marked done."""
 
-    from access_control.tool_setup_states import (
-        SOURCE_SETUP_CHECK,
-        STEP_ACCOUNT_LINK,
-        STEP_GATE_LINK,
-        ToolSetupStates,
-    )
-    from custom_messages.contracts.access_v2 import ToolSetupState
-    from storage.access_repository import AccessRepository
-    from storage.config import resolve_storage_settings
-
-    gateway, _broker, _transport = setup_gateway
+    gateway, _broker, transport, _events = chat_setup_gateway
+    owner = gateway.config.user.canonical_user_id
     setups = gateway._credential_workflow.tool_setups
-    store = AccessRepository(
-        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f3_access.db")}})
+    setups.guide = _Guide()
+    _waiting_record(gateway, "http:gitea", "external_step", "person", setup_request_id="tool_setup_req_pre_upgrade")
+    assert _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade").step_id is None
+
+    # First verify step_id is persisted into result_json when kept while no lead is known.
+    gateway._manager_client._manager_id = None
+    marked = await setups.external_step_done(
+        "tool_setup_req_pre_upgrade",
+        person_id=owner,
+        step_title="Create a Gitea token",
+        step_id="create_token",
     )
-    states = ToolSetupStates(store)
-    team_id = gateway.config.manager.team_id
-    setups._states = states
-    setups._team_id = team_id
 
-    alice = "usr_alice_f3"
-    bob = "usr_bob_f3"
-    carol = "usr_carol_f3"
+    assert marked is True
+    kept = _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade")
+    assert kept is not None and kept.result_state == "unsent"
+    stored_result = ToolSetupResultV1.model_validate_json(kept.result_json or "")
+    assert stored_result.step_id == "create_token"
 
-    # Alice and Bob lack the team gate link; Carol lacks an account link.
-    states.note_needs_setup(team_id, alice, "http:gated_api", step=STEP_GATE_LINK, source=SOURCE_SETUP_CHECK)
-    states.note_needs_setup(team_id, bob, "http:gated_api", step=STEP_GATE_LINK, source=SOURCE_SETUP_CHECK)
-    states.note_needs_setup(team_id, carol, "http:gated_api", step=STEP_ACCOUNT_LINK, source=SOURCE_SETUP_CHECK)
+    # Once a lead is available, resend delivers the result with step_id intact.
+    gateway._manager_client._manager_id = "lead_1"
+    sending = await setups.resend_kept_results()
+    assert sending.sent == 1
+    stored = _setups(gateway).get_tool_setup("tool_setup_req_pre_upgrade")
+    assert stored is not None and stored.result_state == "sent"
+    [(sent_result, _route, _msg_id)] = _setup_results(transport)
+    assert sent_result.kind == "external_step"
+    assert sent_result.step_id == "create_token"
 
-    # 1. Alice completes an account link: her missing_step=gate_link must NOT be overwritten to READY.
-    await setups.person_finished(
-        person_id=alice, tool_id="http:gated_api", kind="account_link", owner="person", purpose="account"
+
+@pytest.mark.asyncio
+async def test_pre_upgrade_finished_external_step_without_step_id_is_marked_unsendable(
+    chat_setup_gateway, caplog
+) -> None:
+    """C07: already-finished pre-upgrade external_step rows lacking step_id are marked unsendable."""
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    _waiting_record(gateway, "http:gitea", "external_step", "person", setup_request_id="tool_setup_req_no_step_id")
+    legacy_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_no_step_id",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="http:gitea",
+        kind="external_step",
+        owner="person",
+        source="person_action",
+        attempt=1,
+        message="Marked done before step 6b.",
+        step_id=None,
     )
-    alice_state = states.get(team_id, alice, "http:gated_api")
-    assert alice_state is not None
-    assert alice_state.state is ToolSetupState.NEEDS_SETUP
-    assert alice_state.missing_step == STEP_GATE_LINK
-
-    # 2. Even when Carol had missing_step=account_link, if the catalog guide says the tool has gate_injections,
-    #    completing an account link marks her state UNKNOWN rather than READY.
-    class _GatedGuide:
-        def external_step(self, tool_id: str, step_id: str):
-            return None
-
-        def display_name(self, tool_id: str):
-            return "Gated API"
-
-        def workflow_url(self, task_id: str):
-            return None
-
-        def has_gate(self, tool_id: str) -> bool:
-            return tool_id == "http:gated_api"
-
-    setups.guide = _GatedGuide()
-    await setups.person_finished(
-        person_id=carol, tool_id="http:gated_api", kind="account_link", owner="person", purpose="account"
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_no_step_id",
+        status="completed",
+        result_json=legacy_result.model_dump_json(),
     )
-    carol_state = states.get(team_id, carol, "http:gated_api")
-    assert carol_state is not None
-    assert carol_state.state is ToolSetupState.UNKNOWN
 
-    # Re-mark Carol missing account_link to verify gate completion does NOT clear account_link rows.
-    states.note_needs_setup(team_id, carol, "http:gated_api", step=STEP_ACCOUNT_LINK, source=SOURCE_SETUP_CHECK)
+    with caplog.at_level("ERROR"):
+        sending = await setups.resend_kept_results()
 
-    # 3. Admin completes /link http:gated_api gate -> clears team-wide STEP_GATE_LINK rows (Alice and Bob) to UNKNOWN,
-    #    leaves Carol's STEP_ACCOUNT_LINK untouched, and ends no account-link waiting task.
-    told = await setups.person_finished(
-        person_id="usr_admin_f3", tool_id="http:gated_api", kind="account_link", owner="team", purpose="gate"
+    assert (sending.sent, sending.stopped, sending.failed) == (0, None, False)
+    assert _setup_results(transport) == []
+    stored = _setups(gateway).get_tool_setup("tool_setup_req_no_step_id")
+    assert stored is not None and stored.result_state == "unsendable"
+    assert "event=gateway_tool_setup_result_unsendable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unencodable_kept_setup_result_does_not_head_of_line_block_newer_results(
+    chat_setup_gateway, monkeypatch, caplog
+) -> None:
+    """C10: permanent payload/schema encoding errors skip the broken record instead of blocking newer kept results."""
+
+    from assistant_gateway.application import tool_setup as tool_setup_module
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    monkeypatch.setattr(tool_setup_module, "SECURE_RESULT_RETRY_MIN_SECONDS", 0.001)
+    monkeypatch.setattr(tool_setup_module, "SECURE_RESULT_RETRY_MAX_SECONDS", 0.002)
+
+    # Record 1 (older): valid ToolSetupResultV1 JSON on disk, but attempt=99 fails v1 schema (maximum: 3).
+    _waiting_record(
+        gateway,
+        "cli:github",
+        "sign_in",
+        "person",
+        setup_request_id="tool_setup_req_bad_schema",
+        created_at="2026-09-28T07:00:00+00:00",
     )
-    assert told == 0
-    assert states.get(team_id, alice, "http:gated_api").state is ToolSetupState.UNKNOWN
-    assert states.get(team_id, bob, "http:gated_api").state is ToolSetupState.UNKNOWN
-    carol_after = states.get(team_id, carol, "http:gated_api")
-    assert carol_after.state is ToolSetupState.NEEDS_SETUP
-    assert carol_after.missing_step == STEP_ACCOUNT_LINK
+    bad_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_bad_schema",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        source="task_request",
+        attempt=99,
+        message="Invalid attempt count for protocol 1 schema.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_bad_schema",
+        status="completed",
+        result_json=bad_result.model_dump_json(),
+    )
+
+    # Record 2 (newer): valid kept setup result behind it.
+    _waiting_record(
+        gateway,
+        "http:portainer",
+        "account_link",
+        "person",
+        setup_request_id="tool_setup_req_good_after_bad",
+        created_at="2026-09-28T08:00:00+00:00",
+    )
+    good_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_good_after_bad",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="http:portainer",
+        kind="account_link",
+        owner="person",
+        source="task_request",
+        attempt=1,
+        message="Portainer account linked.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_good_after_bad",
+        status="completed",
+        result_json=good_result.model_dump_json(),
+    )
+
+    with caplog.at_level("INFO"):
+        sending = await setups.resend_kept_results()
+        await _until(lambda: setups._retries.count == 0)
+
+    assert sending.sent == 1
+    assert sending.stopped is None
+    assert sending.failed is False
+    assert sending.result_failed is False
+    assert [result.setup_request_id for result, _queue, _msg_id in _setup_results(transport)] == [
+        "tool_setup_req_good_after_bad"
+    ]
+    assert _setups(gateway).get_tool_setup("tool_setup_req_good_after_bad").result_state == "sent"
+    assert _setups(gateway).get_tool_setup("tool_setup_req_bad_schema").result_state == "unsendable"
+    assert "event=gateway_tool_setup_result_unsendable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_f8_fifth_and_sixth_external_step_refusal_counts_attempt_per_step_id(
+    chat_setup_gateway,
+) -> None:
+    """F8 / DI-2: refusing the 5th and 6th external_step on a tool counts attempt per step_id (<= 3) and publishes."""
+
+    from assistant_gateway.application.tool_setup import REASON_ADMIN_REQUIRED, SetupRefused
+    from assistant_gateway.domain.request_state import TOOL_SETUP_STATUS_WAITING, ToolSetupRecord
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    session = gateway.state_store.get_session(SESSION)
+    assert session is not None
+
+    # Record 4 earlier external_step rows for distinct step_ids on the same (parent_task_id, tool_id).
+    for idx in range(1, 5):
+        _setups(gateway).record_tool_setup(
+            ToolSetupRecord(
+                setup_request_id=f"tool_setup_ext_{idx}",
+                parent_task_id=TASK,
+                person_id=session.owner_canonical_user_id or "user_link",
+                tool_id="http:custom_service",
+                kind="external_step",
+                owner_kind="person",
+                session_key=SESSION,
+                correlation_id=CHAT_REQUEST,
+                conversation_id=session.conversation_id,
+                status=TOOL_SETUP_STATUS_WAITING,
+                created_at=f"2026-09-28T07:0{idx}:00+00:00",
+                step_id=f"step_{idx}",
+            )
+        )
+    for idx in (5, 6):
+        req = ToolSetupRequestV1(
+            setup_request_id=f"tool_setup_ext_{idx}",
+            parent_task_id=TASK,
+            tool_id="http:custom_service",
+            kind="external_step",
+            owner="team",
+            reason=f"Complete external step {idx}.",
+            step_id=f"step_{idx}",
+        )
+        await setups._refuse(
+            req,
+            SetupRefused("Administrator required.", REASON_ADMIN_REQUIRED, needs_administrator=True),
+            session=session,
+            correlation_id=CHAT_REQUEST,
+            conversation_id=session.conversation_id,
+            envelope=MessageEnvelope(msg_content=req),
+        )
+
+    published = _setup_results(transport)
+    assert len(published) == 2
+    assert [(res.setup_request_id, res.step_id, res.attempt, res.reason_code) for res, _q, _mid in published] == [
+        ("tool_setup_ext_5", "step_5", 0, REASON_ADMIN_REQUIRED),
+        ("tool_setup_ext_6", "step_6", 0, REASON_ADMIN_REQUIRED),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gateway_host_unavailable_returns_publish_failed_and_keeps_result(
+    chat_setup_gateway, monkeypatch, caplog
+) -> None:
+    """C10: transient GatewayHostUnavailable during direct publish returns PUBLISH_FAILED cleanly."""
+
+    from assistant_gateway.application.secure_results import SendOutcome
+    from assistant_gateway.message_host import GatewayHostUnavailable
+
+    gateway, _broker, transport, _events = chat_setup_gateway
+    setups = gateway._credential_workflow.tool_setups
+    bridge = gateway.protocol1_work_bridge
+
+    def _host_unavailable():
+        raise GatewayHostUnavailable("gateway host has not joined yet")
+
+    monkeypatch.setattr(bridge, "_identity_provider", _host_unavailable)
+    _waiting_record(gateway, "cli:github", "sign_in", "person", setup_request_id="tool_setup_req_host_down")
+    valid_result = ToolSetupResultV1(
+        setup_request_id="tool_setup_req_host_down",
+        status="completed",
+        parent_task_id=TASK,
+        tool_id="cli:github",
+        kind="sign_in",
+        owner="person",
+        source="task_request",
+        attempt=1,
+        message="GitHub signed in.",
+    )
+    assert _setups(gateway).finish_tool_setup(
+        "tool_setup_req_host_down",
+        status="completed",
+        result_json=valid_result.model_dump_json(),
+    )
+
+    with caplog.at_level("WARNING"):
+        sending = await setups._send_pass()
+
+    assert sending.sent == 0
+    assert sending.stopped is SendOutcome.PUBLISH_FAILED
+    assert sending.failed is False
+    assert _setup_results(transport) == []
+    assert _setups(gateway).get_tool_setup("tool_setup_req_host_down").result_state == "unsent"
+    assert "reason=host_unavailable" in caplog.text

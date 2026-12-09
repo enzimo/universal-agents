@@ -5,6 +5,13 @@ The passphrase is typed at a prompt, or read from a file with
 the command line, where other processes could read it. ``export-requested``
 is the supervisor's export for an owner's ``/upgrade``: it collects the
 passphrase from the broker (``team_transfer.requested_export``).
+
+``--new-team-id`` (``review``, and ``import --dry-run`` without a review) gives a
+team whose id this version cannot carry a new one for its first import into a
+fresh root (owner's decision 103, ``team_transfer.team_id_choice``). After that the
+tool already has the id: the review folder records it for ``import --review``,
+and the first import's receipt for later batches and ``import-credentials``, so
+the option is never needed again and a different one is refused.
 """
 
 from __future__ import annotations
@@ -16,13 +23,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from transfer_codec.container import TransferFileError, TransferReader
-from transfer_codec.crypto import TransferKeyError
-from transfer_codec.errors import TransferError
-from transfer_codec.format import TransferManifestV1
+from team_transfer.container import TransferFileError, TransferReader
+from team_transfer.crypto import TransferKeyError
+from team_transfer.format import TransferManifestV1
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import (
     ImportPlan,
+    TransferError,
     default_sections,
     export_source,
     export_team,
@@ -96,6 +103,7 @@ def add_team_parsers(subparsers: Any) -> None:
     review.add_argument(
         "--env", default=None, help="Optional .env file with the new database settings"
     )
+    _new_team_id_argument(review)
     _passphrase_argument(review)
 
     load = commands.add_parser(
@@ -123,6 +131,7 @@ def add_team_parsers(subparsers: Any) -> None:
     load.add_argument(
         "--env", default=None, help="Optional .env file with the new database settings"
     )
+    _new_team_id_argument(load)
     _passphrase_argument(load)
 
     credentials = commands.add_parser(
@@ -161,6 +170,18 @@ def add_team_parsers(subparsers: Any) -> None:
     requested.add_argument("--config", required=True, help="The running instance's instance_config.yaml")
     requested.add_argument("--export-id", required=True, help="The request's export id")
     requested.add_argument("--owner", required=True, metavar="PERSON_ID", help="The owner who asked for it")
+
+
+def _new_team_id_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--new-team-id",
+        default=None,
+        metavar="ID",
+        help=(
+            "A new team id for a team whose id this version cannot carry (at most 24 letters, digits, '-' and '_'), "
+            "for the first import into a fresh root. Later steps take it from the review folder or the import receipt."
+        ),
+    )
 
 
 def _passphrase_argument(parser: argparse.ArgumentParser) -> None:
@@ -213,7 +234,11 @@ def _export(args: argparse.Namespace) -> None:
     report = export_team(
         source, args.out, passphrase, owner_person_id=args.owner, sections=sections
     )
-    lines = [f"Wrote {report.path} (mode 0600).", *manifest_summary(report.manifest)]
+    lines = [
+        f"Wrote {report.path} (mode 0600).",
+        *manifest_summary(report.manifest),
+        *report.notices,
+    ]
     lines.append(
         "Stop this instance now: chat bot tokens and model-provider sign-ins must not be used by two running "
         "instances. Keep the file and its passphrase private; it holds the team's configuration."
@@ -222,7 +247,7 @@ def _export(args: argparse.Namespace) -> None:
 
 
 def _export_requested(args: argparse.Namespace) -> None:
-    from transfer_codec.export_requests import section_lines
+    from team_transfer.export_requests import section_lines
     from team_transfer.requested_export import run_requested_export, stop_on_signal
 
     stop_on_signal()
@@ -230,7 +255,8 @@ def _export_requested(args: argparse.Namespace) -> None:
     if not result.ok:
         raise SystemExit(f"The team was not exported. {result.error}")
     note = [result.note] if result.note else []
-    print("\n".join([f"Wrote exports/{result.file_name} ({result.size_bytes} bytes).", *section_lines(result), *note]))
+    wrote = f"Wrote exports/{result.file_name} ({result.size_bytes} bytes)."
+    print("\n".join([wrote, *section_lines(result), *note, *result.notices]))
 
 
 def _inspect(args: argparse.Namespace) -> None:
@@ -248,14 +274,16 @@ def _inspect(args: argparse.Namespace) -> None:
 
 def _import(args: argparse.Namespace) -> None:
     passphrase = read_passphrase(args.passphrase_file, confirm=False)
-    with TransferReader.open(args.input_path, passphrase) as reader:
+    with TransferReader.open(args.input_path, passphrase) as opened:
         arguments = {}
         if args.review:
             from team_transfer.review import ReviewFiles
 
+            # The review folder recorded the team id; a different --new-team-id is refused.
             files = ReviewFiles.open(
-                reader, args.review, target_root=args.instance_root
+                opened, args.review, target_root=args.instance_root, team_id=args.new_team_id
             ).snapshot()
+            reader = files.reader
             choices, overrides = files.choices(require_confirmation=not args.dry_run)
             arguments = dict(
                 choices=choices,
@@ -267,6 +295,12 @@ def _import(args: argparse.Namespace) -> None:
             raise TransferError(
                 "Open `assistant_cli team review` first, then import with --review pointing to its folder."
             )
+        else:
+            from runtime_settings.instance_layout import InstanceLayout
+            from team_transfer.team_id_choice import target_team_ids
+
+            ids = target_team_ids(opened.manifest, InstanceLayout.at(args.instance_root), args.new_team_id)
+            reader = opened.with_team_ids(ids)
         plan = import_team(
             reader, args.instance_root, dry_run=bool(args.dry_run), **arguments
         )
@@ -282,12 +316,21 @@ def _import_credentials(args: argparse.Namespace) -> None:
     with TransferReader.open(args.input_path, passphrase) as reader:
         from assistant_gateway.config import GatewayInstanceConfig
         from team_transfer.review import ReviewFiles
+        from team_transfer.team_id_choice import recorded_team_ids
 
         config = GatewayInstanceConfig.load_saved(args.config)
+        # The id the first import gave the team, from its receipt; the review must be for that id.
+        recorded = recorded_team_ids(config.layout, reader.manifest)
         files = ReviewFiles.open(reader, args.review, target_root=config.layout.root)
+        if files.reader.team_ids != recorded:
+            raise TransferError(
+                f"This review was prepared to import the team as {files.reader.team_ids.imported!r}, and this "
+                f"instance's first import gave it the id {recorded.imported!r}. Prepare a new review folder for "
+                "this instance with `assistant_cli team review`; it takes the instance's id."
+            )
         choices, _overrides = files.choices(require_confirmation=False)
         report = import_credentials(
-            reader,
+            files.reader,
             args.config,
             selected_keys=sorted(choices.get("broker_credentials", ())),
         )
@@ -338,7 +381,9 @@ def _review(args: argparse.Namespace) -> None:
 
     passphrase = read_passphrase(args.passphrase_file, confirm=False)
     with TransferReader.open(args.input_path, passphrase) as reader:
-        files = prepare_review(reader, args.instance_root, args.review_dir)
+        files = prepare_review(
+            reader, args.instance_root, args.review_dir, new_team_id=args.new_team_id
+        )
         try:
             asyncio.run(serve_review(files))
         except KeyboardInterrupt:
@@ -367,6 +412,9 @@ def plan_summary(plan: ImportPlan, *, dry_run: bool) -> list[str]:
         f"{verb} {counts[RecordOutcome.IMPORT] + counts[RecordOutcome.ATTENTION]} of {len(plan.records)} record(s) "
         f"into {plan.target_root}; {counts[RecordOutcome.REFUSED]} refused.",
     ]
+    if plan.team_ids.renamed:
+        ids = plan.team_ids
+        lines.append(f"Team {ids.exported} {'would be' if dry_run else 'was'} imported as {ids.imported}.")
     for title, outcome in (
         ("Needs your attention:", RecordOutcome.ATTENTION),
         ("Refused:", RecordOutcome.REFUSED),

@@ -16,17 +16,40 @@ from id_generation import new_id
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
+    MEMORY_REVIEW_WRITE_LOCK_KEY,
     PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite, ensure_sqlite_column
+from .schema_setup import begin_schema_setup
+from .sqlite_connection import connect_sqlite
+from .table_columns import ensure_column
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc_iso(value: Optional[str]) -> Optional[datetime]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+REVIEW_JOB_PICKUP_CAP_ERROR = "exceeded_max_pickup_attempts"
+REVIEW_JOB_SUPERSEDED_STALE_QUEUED = "superseded_stale_queued"
+REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM = "superseded_expired_claim"
+STALE_QUEUED_PICKUP_WARNING_STREAK = 3
+STALE_QUEUED_STREAK_PAYLOAD_KEY = "stale_queued_replacement_streak"
 
 
 @dataclass(frozen=True)
@@ -47,6 +70,7 @@ class MemoryReviewJobRow:
     error_text: Optional[str]
     created_at: str
     updated_at: str
+    pickup_count: int = 0
 
     @property
     def source_payload(self) -> dict[str, Any]:
@@ -65,9 +89,52 @@ class MemoryReviewRepository(Protocol):
         source_payload: dict[str, Any],
     ) -> MemoryReviewJobRow: ...
 
+    def enqueue_review_job_if_no_pending(
+        self,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+        superseded_out: Optional[list[tuple[MemoryReviewJobRow, str]]] = None,
+    ) -> Optional[MemoryReviewJobRow]: ...
+
+    def record_review_job_pickup(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        max_pickups: int,
+        now_utc: Optional[str] = None,
+    ) -> tuple[str, Optional[MemoryReviewJobRow]]: ...
+
+    def fail_stale_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+    ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]: ...
+
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]: ...
 
-    def list_review_jobs(self, *, limit: int = 100, owner_team_id: str | None = None, owner_named_agent_type: str | None = None, pending_only: bool = False, offset: int = 0) -> list[MemoryReviewJobRow]: ...
+    def list_review_jobs(
+        self,
+        *,
+        limit: int = 100,
+        owner_team_id: str | None = None,
+        owner_named_agent_type: str | None = None,
+        conversation_id: str | None = None,
+        pending_only: bool = False,
+        offset: int = 0,
+    ) -> list[MemoryReviewJobRow]: ...
 
     def claim_review_jobs_for_role(
         self,
@@ -110,6 +177,7 @@ class _RelationalMemoryReviewRepository:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memory_review_jobs (
@@ -127,21 +195,73 @@ class _RelationalMemoryReviewRepository:
                     claim_owner_agent_id TEXT,
                     claim_expires_at TEXT,
                     error_text TEXT,
+                    pickup_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
-            self._ensure_column(conn, "memory_review_jobs", "owner_team_id", "TEXT")
-            self._ensure_column(conn, "memory_review_jobs", "team_subject_id", "TEXT")
+            ensure_column(conn, "memory_review_jobs", "owner_team_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "memory_review_jobs", "team_subject_id", "TEXT", logger=self._logger)
+            ensure_column(
+                conn,
+                "memory_review_jobs",
+                "pickup_count",
+                "INTEGER NOT NULL DEFAULT 0",
+                logger=self._logger,
+            )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_memory_review_jobs_role_status
                 ON memory_review_jobs(owner_team_id, owner_named_agent_type, status, created_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_memory_review_jobs_role_conversation_status
+                ON memory_review_jobs(owner_team_id, owner_named_agent_type, conversation_id, status, created_at)
+                """
+            )
             conn.commit()
 
+    def _insert_review_job(
+        self,
+        conn: Any,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+        created_at_utc: Optional[str] = None,
+    ) -> str:
+        now = created_at_utc or utc_now_iso()
+        review_job_id = new_id("memory_review")
+        b = self._dialect.bind
+        conn.execute(
+            f"""
+            INSERT INTO memory_review_jobs (
+                review_job_id, owner_team_id, owner_named_agent_type, task_id,
+                conversation_id, turn_index, agent_subject_id, user_subject_id,
+                team_subject_id, source_payload_json, status,
+                claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
+                created_at, updated_at
+            ) VALUES ({b}, {b}, {b}, {b}, {b}, {b}, NULL, NULL, NULL, {b}, 'queued', NULL, NULL, NULL, 0, {b}, {b})
+            """,
+            (
+                review_job_id,
+                owner_team_id,
+                owner_named_agent_type,
+                task_id,
+                conversation_id,
+                turn_index,
+                json.dumps(source_payload or {}, sort_keys=True),
+                now,
+                now,
+            ),
+        )
+        return review_job_id
 
     def enqueue_review_job(
         self,
@@ -153,36 +273,305 @@ class _RelationalMemoryReviewRepository:
         turn_index: int,
         source_payload: dict[str, Any],
     ) -> MemoryReviewJobRow:
-        now = utc_now_iso()
-        review_job_id = new_id("memory_review")
         with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO memory_review_jobs (
-                    review_job_id, owner_team_id, owner_named_agent_type, task_id,
-                    conversation_id, turn_index, agent_subject_id, user_subject_id,
-                    team_subject_id, source_payload_json, status,
-                    claim_owner_agent_id, claim_expires_at, error_text,
-                    created_at, updated_at
-                ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, {self._dialect.bind}, 'queued', NULL, NULL, NULL, {self._dialect.bind}, {self._dialect.bind})
-                """,
-                (
-                    review_job_id,
-                    owner_team_id,
-                    owner_named_agent_type,
-                    task_id,
-                    conversation_id,
-                    turn_index,
-                    json.dumps(source_payload or {}, sort_keys=True),
-                    now,
-                    now,
-                ),
+            review_job_id = self._insert_review_job(
+                conn,
+                owner_team_id=owner_team_id,
+                owner_named_agent_type=owner_named_agent_type,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                turn_index=turn_index,
+                source_payload=source_payload,
             )
             conn.commit()
         row = self.get_review_job(review_job_id)
         if row is None:
             raise RuntimeError(f"Review job {review_job_id} was not readable after insert.")
         return row
+
+    def enqueue_review_job_if_no_pending(
+        self,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        task_id: str,
+        conversation_id: str,
+        turn_index: int,
+        source_payload: dict[str, Any],
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+        superseded_out: Optional[list[tuple[MemoryReviewJobRow, str]]] = None,
+    ) -> Optional[MemoryReviewJobRow]:
+        """Insert a queued job when no active pending job exists for the same role and conversation_id.
+
+        Runs under ``conn.begin_write()`` (``BEGIN IMMEDIATE`` on SQLite,
+        ``MEMORY_REVIEW_WRITE_LOCK_KEY`` advisory lock on PostgreSQL) so two
+        concurrent callers cannot both observe no pending job and both insert.
+        When ``stale_queued_before_utc`` or ``now_utc`` is provided, existing
+        pending rows that are stale-queued (``created_at <= stale_queued_before_utc``)
+        or have an expired claim (``claim_expires_at <= now_utc``) are atomically
+        transitioned to ``failed`` inside the same write transaction before
+        inserting the replacement job.
+        """
+        b = self._dialect.bind
+        now_iso = now_utc or utc_now_iso()
+        now_dt = _parse_utc_iso(now_iso) or datetime.now(timezone.utc)
+        stale_before_dt = _parse_utc_iso(stale_queued_before_utc) if stale_queued_before_utc else None
+        superseded: list[tuple[MemoryReviewJobRow, str]] = []
+        with self._connect() as conn:
+            conn.begin_write()
+            existing_rows = conn.execute(
+                f"""
+                SELECT review_job_id, owner_team_id, owner_named_agent_type, task_id,
+                       conversation_id, turn_index, agent_subject_id, user_subject_id,
+                       team_subject_id, source_payload_json, status,
+                       claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
+                       created_at, updated_at
+                FROM memory_review_jobs
+                WHERE owner_team_id = {b}
+                  AND owner_named_agent_type = {b}
+                  AND conversation_id = {b}
+                  AND status IN ('queued', 'claimed')
+                ORDER BY created_at ASC, review_job_id ASC
+                """,
+                (owner_team_id, owner_named_agent_type, conversation_id),
+            ).fetchall()
+            for existing in existing_rows:
+                row_obj = self._row_to_review_job(existing)
+                if row_obj is None:
+                    continue
+                reason = self._stale_pending_reason(row_obj, now_dt=now_dt, stale_before_dt=stale_before_dt)
+                if reason is None:
+                    conn.commit()
+                    return None
+                superseded.append((row_obj, reason))
+            for stale_row, reason in superseded:
+                conn.execute(
+                    f"""
+                    UPDATE memory_review_jobs
+                    SET status = 'failed',
+                        claim_expires_at = NULL,
+                        error_text = {b},
+                        updated_at = {b}
+                    WHERE review_job_id = {b}
+                    """,
+                    (reason, now_iso, stale_row.review_job_id),
+                )
+            stale_queued_rows = [
+                stale_row for stale_row, reason in superseded if reason == REVIEW_JOB_SUPERSEDED_STALE_QUEUED
+            ]
+            stale_streak = (
+                max(
+                    (
+                        int((stale_row.source_payload or {}).get(STALE_QUEUED_STREAK_PAYLOAD_KEY) or 0)
+                        for stale_row in stale_queued_rows
+                    ),
+                    default=0,
+                )
+                + 1
+                if stale_queued_rows
+                else 0
+            )
+            payload_to_store = dict(source_payload or {})
+            if stale_streak > 0:
+                payload_to_store[STALE_QUEUED_STREAK_PAYLOAD_KEY] = stale_streak
+            review_job_id = self._insert_review_job(
+                conn,
+                owner_team_id=owner_team_id,
+                owner_named_agent_type=owner_named_agent_type,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                turn_index=turn_index,
+                source_payload=payload_to_store,
+                created_at_utc=now_iso,
+            )
+            conn.commit()
+        for stale_row, reason in superseded:
+            self._logger.warning(
+                "Superseded stale pending memory review job before enqueuing replacement. "
+                "event=memory_review_job_superseded review_job_id=%s replacement_job_id=%s "
+                "conversation_id=%s reason=%s prior_status=%s pickup_count=%s",
+                stale_row.review_job_id,
+                review_job_id,
+                conversation_id,
+                reason,
+                stale_row.status,
+                stale_row.pickup_count,
+            )
+        if stale_streak >= STALE_QUEUED_PICKUP_WARNING_STREAK:
+            self._logger.warning(
+                "Memory review queue has been replaced repeatedly without pickup. "
+                "event=memory_review_pickup_stalled conversation_id=%s bank=%s person_id=%s "
+                "replacement_job_id=%s consecutive_unpicked_replacements=%s",
+                conversation_id,
+                payload_to_store.get("bank") or "-",
+                payload_to_store.get("canonical_user_id") or "-",
+                review_job_id,
+                stale_streak,
+            )
+        if superseded_out is not None and superseded:
+            superseded_out.extend(superseded)
+        row = self.get_review_job(review_job_id)
+        if row is None:
+            raise RuntimeError(f"Review job {review_job_id} was not readable after insert.")
+        return row
+
+    @staticmethod
+    def _stale_pending_reason(
+        row: MemoryReviewJobRow,
+        *,
+        now_dt: datetime,
+        stale_before_dt: Optional[datetime],
+        allow_expired_claim: bool = False,
+    ) -> Optional[str]:
+        if row.status == "queued" and stale_before_dt is not None:
+            created_dt = _parse_utc_iso(row.created_at)
+            if created_dt is not None and created_dt <= stale_before_dt:
+                return REVIEW_JOB_SUPERSEDED_STALE_QUEUED
+            return None
+        if row.status == "claimed" and (allow_expired_claim or stale_before_dt is not None):
+            expires_dt = _parse_utc_iso(row.claim_expires_at)
+            if expires_dt is not None and expires_dt <= now_dt:
+                return REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM
+            return None
+        return None
+
+    def fail_stale_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        stale_queued_before_utc: Optional[str] = None,
+        now_utc: Optional[str] = None,
+    ) -> tuple[Optional[MemoryReviewJobRow], Optional[str]]:
+        """Atomically fail one stale-queued or expired-claimed pending job.
+
+        Re-checks status and expiry under ``conn.begin_write()`` so a job that
+        completed or still has an active claim is never overwritten.
+        """
+        b = self._dialect.bind
+        now_iso = now_utc or utc_now_iso()
+        now_dt = _parse_utc_iso(now_iso) or datetime.now(timezone.utc)
+        stale_before_dt = _parse_utc_iso(stale_queued_before_utc) if stale_queued_before_utc else None
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"""
+                SELECT review_job_id, owner_team_id, owner_named_agent_type, task_id,
+                       conversation_id, turn_index, agent_subject_id, user_subject_id,
+                       team_subject_id, source_payload_json, status,
+                       claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
+                       created_at, updated_at
+                FROM memory_review_jobs
+                WHERE review_job_id = {b}
+                  AND owner_team_id = {b}
+                  AND owner_named_agent_type = {b}
+                  AND status IN ('queued', 'claimed')
+                """,
+                (review_job_id, owner_team_id, owner_named_agent_type),
+            ).fetchone()
+            row_obj = self._row_to_review_job(row)
+            if row_obj is None:
+                conn.commit()
+                return (None, None)
+            reason = self._stale_pending_reason(
+                row_obj,
+                now_dt=now_dt,
+                stale_before_dt=stale_before_dt,
+                allow_expired_claim=True,
+            )
+            if reason is None:
+                conn.commit()
+                return (None, None)
+            conn.execute(
+                f"""
+                UPDATE memory_review_jobs
+                SET status = 'failed',
+                    claim_expires_at = NULL,
+                    error_text = {b},
+                    updated_at = {b}
+                WHERE review_job_id = {b}
+                """,
+                (reason, now_iso, review_job_id),
+            )
+            conn.commit()
+        return (self.get_review_job(review_job_id), reason)
+
+    def record_review_job_pickup(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        max_pickups: int,
+        now_utc: Optional[str] = None,
+    ) -> tuple[str, Optional[MemoryReviewJobRow]]:
+        """Record one scheduled pickup of a queued or expired-claimed review job, or fail it at ``max_pickups``.
+
+        Actively claimed jobs (``claim_expires_at`` still in the future or
+        unparseable) are preserved without incrementing ``pickup_count`` and
+        return ``("claimed_active", row)``. Expired claimed jobs count toward
+        ``max_pickups`` and transition to ``failed`` once the cap is reached.
+        Atomically serializes under ``conn.begin_write()`` so concurrent scheduled
+        runs cannot bypass the pickup cap or double-fail the same job.
+        """
+        b = self._dialect.bind
+        now_iso = now_utc or utc_now_iso()
+        now_dt = _parse_utc_iso(now_iso) or datetime.now(timezone.utc)
+        limit = max(1, int(max_pickups))
+        outcome = "unchanged"
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"""
+                SELECT status, pickup_count, claim_expires_at
+                FROM memory_review_jobs
+                WHERE review_job_id = {b}
+                  AND owner_team_id = {b}
+                  AND owner_named_agent_type = {b}
+                """,
+                (review_job_id, owner_team_id, owner_named_agent_type),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return ("unchanged", self.get_review_job(review_job_id))
+            status = str(row["status"])
+            if status == "claimed":
+                expires_dt = _parse_utc_iso(row["claim_expires_at"])
+                if expires_dt is None or expires_dt > now_dt:
+                    conn.commit()
+                    return ("claimed_active", self.get_review_job(review_job_id))
+            elif status != "queued":
+                conn.commit()
+                return ("unchanged", self.get_review_job(review_job_id))
+            current_pickups = int(row["pickup_count"] or 0)
+            if current_pickups >= limit:
+                conn.execute(
+                    f"""
+                    UPDATE memory_review_jobs
+                    SET status = 'failed',
+                        claim_expires_at = NULL,
+                        error_text = {b},
+                        updated_at = {b}
+                    WHERE review_job_id = {b}
+                    """,
+                    (REVIEW_JOB_PICKUP_CAP_ERROR, now_iso, review_job_id),
+                )
+                outcome = "failed_at_cap"
+            else:
+                conn.execute(
+                    f"""
+                    UPDATE memory_review_jobs
+                    SET pickup_count = {b},
+                        updated_at = {b}
+                    WHERE review_job_id = {b}
+                    """,
+                    (current_pickups + 1, now_iso, review_job_id),
+                )
+                outcome = "picked"
+            conn.commit()
+        return (outcome, self.get_review_job(review_job_id))
 
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]:
         with self._connect() as conn:
@@ -191,7 +580,7 @@ class _RelationalMemoryReviewRepository:
                 SELECT review_job_id, owner_team_id, owner_named_agent_type, task_id,
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
-                       claim_owner_agent_id, claim_expires_at, error_text,
+                       claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
                        created_at, updated_at
                 FROM memory_review_jobs
                 WHERE review_job_id = {self._dialect.bind}
@@ -200,10 +589,23 @@ class _RelationalMemoryReviewRepository:
             ).fetchone()
         return self._row_to_review_job(row)
 
-    def list_review_jobs(self, *, limit: int = 100, owner_team_id: str | None = None, owner_named_agent_type: str | None = None, pending_only: bool = False, offset: int = 0) -> list[MemoryReviewJobRow]:
+    def list_review_jobs(
+        self,
+        *,
+        limit: int = 100,
+        owner_team_id: str | None = None,
+        owner_named_agent_type: str | None = None,
+        conversation_id: str | None = None,
+        pending_only: bool = False,
+        offset: int = 0,
+    ) -> list[MemoryReviewJobRow]:
         conditions = []
         params: list[Any] = []
-        for column, value in (("owner_team_id", owner_team_id), ("owner_named_agent_type", owner_named_agent_type)):
+        for column, value in (
+            ("owner_team_id", owner_team_id),
+            ("owner_named_agent_type", owner_named_agent_type),
+            ("conversation_id", conversation_id),
+        ):
             if value is not None:
                 conditions.append(f"{column} = {self._dialect.bind}")
                 params.append(value)
@@ -216,7 +618,7 @@ class _RelationalMemoryReviewRepository:
                 SELECT review_job_id, owner_team_id, owner_named_agent_type, task_id,
                        conversation_id, turn_index, agent_subject_id, user_subject_id,
                        team_subject_id, source_payload_json, status,
-                       claim_owner_agent_id, claim_expires_at, error_text,
+                       claim_owner_agent_id, claim_expires_at, error_text, pickup_count,
                        created_at, updated_at
                 FROM memory_review_jobs
                 {where}
@@ -311,6 +713,7 @@ class _RelationalMemoryReviewRepository:
             error_text=row["error_text"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            pickup_count=int(row["pickup_count"] or 0),
         )
 
 
@@ -419,15 +822,6 @@ class SqliteMemoryReviewRepository(_RelationalMemoryReviewRepository):
         return self.get_review_job(review_job_id)
 
 
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, ddl: str) -> None:
-        ensure_sqlite_column(conn, table_name, column_name, ddl, logger=self._logger)
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'PRAGMA table_info({table_name})').fetchall()
-        return {str(row[1]) for row in rows}
-
-
 class PostgresMemoryReviewRepository(_RelationalMemoryReviewRepository):
     """Postgres implementation for durable pinned-memory review jobs."""
 
@@ -441,7 +835,7 @@ class PostgresMemoryReviewRepository(_RelationalMemoryReviewRepository):
         self._init_schema()
 
     def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        return connect_postgres(self._dsn, write_lock_key=MEMORY_REVIEW_WRITE_LOCK_KEY)
 
     def claim_review_jobs_for_role(
         self,
@@ -529,15 +923,6 @@ class PostgresMemoryReviewRepository(_RelationalMemoryReviewRepository):
             )
             conn.commit()
         return self.get_review_job(review_job_id)
-
-
-    def _ensure_column(self, conn: sqlite3.Connection, table_name: str, column_name: str, ddl: str) -> None:
-        conn.execute(f'ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {ddl}')
-
-
-    def _column_names(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f'\n                SELECT column_name\n                FROM information_schema.columns\n                WHERE table_name = {self._dialect.bind}\n                ', (table_name,)).fetchall()
-        return {str(row[0]) for row in rows}
 
 
 def create_memory_review_repository(

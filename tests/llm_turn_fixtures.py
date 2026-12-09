@@ -3,7 +3,7 @@
 from dataclasses import fields
 from types import SimpleNamespace
 
-from custom_agents import durable_wait_runtime, model_failover_runtime, task_steering_runtime
+from custom_agents import model_failover_runtime, task_steering_runtime
 from custom_agents.sdk.strands.turn_ports import (
     TurnRuntimeEffects,
     TurnRuntimeSettings,
@@ -36,13 +36,6 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
     task_operations["objective_work_coordinator"] = getattr(
         task_manager, "objective_work_coordinator", None
     )
-    task_operations["get_human_interaction_blocker"] = getattr(
-        task_manager,
-        "get_human_interaction_blocker",
-        lambda task_id: (
-            getattr(getattr(task_manager, "task_state", None), "human_interaction_blockers", None) or {}
-        ).get(task_id),
-    )
     task_operations["runtime"] = getattr(
         task_manager, "operations_runtime", TaskOperationRuntime()
     )
@@ -63,8 +56,8 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
         requeue_task_after_failover=lambda **kwargs: (
             model_failover_runtime.requeue_task_after_failover(subject, **kwargs)
         ),
-        bind_turn_strands_agent=lambda **kwargs: (
-            task_steering_runtime.bind_turn_strands_agent(
+        ensure_fresh_strands_agent_for_new_turn=lambda **kwargs: (
+            task_steering_runtime.ensure_fresh_strands_agent_for_new_turn(
                 subject, **kwargs
             )
         ),
@@ -73,14 +66,16 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
                 subject, task_id
             )
         ),
-        replace_corrupted_strands_agent=lambda: (
-            task_steering_runtime.replace_strands_agent_for_current_turn(subject)
-        ),
-        pause_for_durable_wait=lambda **kwargs: (
-            durable_wait_runtime.pause_for_durable_wait(subject, **kwargs)
+        send_interrupt_request_for_result=lambda **kwargs: (
+            task_steering_runtime.send_interrupt_request_for_result(subject, **kwargs)
         ),
         transform_result=lambda content, result: result,
         publish=lambda **kwargs: subject.team_comms.send_message(**kwargs),
+        refresh_shared_work_count=getattr(
+            subject,
+            "refresh_shared_work_count",
+            getattr(subject, "_refresh_shared_work_count", lambda _meta=None, _tid=None: None),
+        ),
     )
     executor = LLMTurnExecutor(
         settings=lambda: TurnRuntimeSettings(

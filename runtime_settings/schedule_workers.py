@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerRulesV1
 from default_values import AGENT_DEFAULTS
+from runtime_settings.governance import MAX_RETENTION_DAYS
 
 _DEFAULTS = AGENT_DEFAULTS.schedule_workers.value
 SCHEDULE_WORKER_ELIGIBILITY_PATH = "agent.schedule_workers.eligible_agent_types"
@@ -58,16 +59,16 @@ class ScheduleWorkersConfig(BaseModel):
         default=_DEFAULTS["max_idle_ttl_seconds"], gt=0, le=86400
     )
     lease_seconds: float = Field(default=_DEFAULTS["lease_seconds"], ge=10, le=3600)
-    # During wind-down, timed waits due before this deadline are kept and resumed,
-    # while timed waits ending after it fail immediately with a message to the
-    # requester (custom_agents/lease_loss_wind_down.py). Keep the Field description
-    # text below frozen on main because settings/9's JSON-schema fingerprint is
-    # pinned unchanged from main (see commit 3582b2cc); update it on release/0.10.
     lease_loss_wait_timeout_seconds: float = Field(
         default=_DEFAULTS["lease_loss_wait_timeout_seconds"],
         ge=60,
         le=86400,
-        description="After a worker loses its launch lease, how long it keeps tasks that wait on a person or subtask before failing them and exiting.",
+        description=(
+            "After a worker loses its launch lease, or a pool worker drains for another message contract, how long it "
+            "keeps tasks that wait on a person, a subtask or a timed wait that ends within this time; a timed wait "
+            "that ends later fails at once. Tasks still waiting when the time is up fail, and the worker exits once "
+            "it holds none."
+        ),
     )
     max_consecutive_interruptions: int = Field(
         default=_DEFAULTS["max_consecutive_interruptions"],
@@ -87,7 +88,19 @@ class ScheduleWorkersConfig(BaseModel):
         le=604800,
         description="A schedule's last run (a one-time reminder, or the last of a counted series) this late is turned off and its owner told it was missed, so it never arrives late.",
     )
-    retention_days: int = Field(default=_DEFAULTS["retention_days"], ge=1, le=365)
+    retention_days: int = Field(
+        default=_DEFAULTS["retention_days"],
+        ge=0,
+        le=MAX_RETENTION_DAYS,
+        description=(
+            "Days finished schedule run receipts (for both live and deleted schedules) "
+            "and terminal worker launch records are kept before hourly pruning removes "
+            "them; 0 keeps them forever. Unfinished receipts, each live schedule's "
+            "current next_fire_at replay receipt, and each live schedule's newest "
+            "finished receipt are always kept; unfinished receipts older than 7 days "
+            "are closed as expired."
+        ),
+    )
     defaults: ScheduleWorkerRulesV1 = Field(default_factory=ScheduleWorkerRulesV1)
 
     @model_validator(mode="after")

@@ -1,4 +1,17 @@
-"""Task request, response, query, and local execution-loop helpers."""
+"""Task request, response, query, and local execution-loop helpers.
+
+Top-level task admission verifies authority tokens and schedule permits strictly via
+``custom_agents.access_runtime.resolve_meta_identity_strict_async`` (preserving
+``valid_at``/``reached_at`` = ``message_stored_at`` for redelivery and takeover, never
+silently downgrading invalid tokens to ownerless work) and enforces
+``access_control.ownership.task_request_access`` (gateway tokens) and
+``access_control.ownership.scheduler_request_access`` (scheduler identities).
+Refusals from a protocol 1 frame receiver raise ``DeliveryRefused("edge_not_allowed")``
+before claiming custody; deferred synthetic escalations answer any waiting worker
+question and return cleanly without blocking the lane; Decision 43 pool root tasks
+refused after custody confirmation emit a failed ``task.result`` with their
+``custody_token`` before removal.
+"""
 
 from __future__ import annotations
 
@@ -6,13 +19,14 @@ from custom_agents.strands_parts import task_strands_messages
 from custom_messages.records.task_results import TaskResultUpdate
 
 import asyncio
+import inspect
 import json
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
 
 
-from custom_tools.runtime_context import DurableWaitPaused, task_work
+from custom_tools.runtime_context import task_work
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -25,30 +39,28 @@ from custom_agents.task_terminalization_runtime import (
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
-    CUSTODY_HANDED_BACK,
-    CUSTODY_RELEASED_MEANWHILE,
-    CUSTODY_TAKEN_MEANWHILE,
     CustodyDecision,
     log_dropped_copy,
 )
 from custom_agents.task_custody import check_admission as check_task_custody
-from storage.task_custody_repository import TaskCustodyConflict, TaskCustodyFinished, TaskCustodyReleased
+from storage.task_custody_repository import TaskCustodyFinished
 from custom_agents.worker_handback_runtime import apply_redispatch_notice
 from custom_agents.conversation_attachments import (
     QUESTION_ANSWER_MESSAGE_TYPE,
     TASK_NOT_FOUND_REASON,
-    UploadFolders,
+    UploadFolder,
     admit_request_files,
     answer_files_check,
     log_refused_files,
+    without_incoming_files_entries,
 )
 from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
-from custom_agents.conversation_delivery_runtime import handle_delivery_receipt
 from custom_agents.conversation_runtime import (
     ensure_task_conversation_context,
     finalize_conversation_turn,
     record_task_conversation_history,
 )
+from custom_agents.history_cleanup import followup_conversation_deleted
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -56,27 +68,24 @@ from custom_agents.message_routing import (
 )
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.runtime_budget_policy import runtime_pause_identity
-from access_control.identity import ISSUER_GATEWAY, ISSUER_SCHEDULER, IdentityRejected
+from access_control.authority_verifier import IdentityRejected
 from access_control.ownership import (
-    request_context_id,
+    OwnershipDecision,
     scheduler_request_access,
     task_request_access,
 )
 from custom_agents.access_runtime import (
-    ResolvedMetaIdentity,
-    meta_has_signed_identity,
-    report_verified_person_claim,
-    resolve_meta_identity_strict,
+    ensure_meta_issuer_known,
+    resolve_meta_identity_strict_async,
 )
-from custom_agents.task_context_runtime import (
-    context_verifier,
-    lookup_team_lead_parent_context,
-    matches_own_top_level_scheduled_run,
-    matches_worker_scheduled_parent,
-    parent_context_matches,
-    sign_system_escalation,
-    validate_system_escalation_source,
+from custom_messages.contracts.access_v2 import TaskContextV1
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+from custom_messages.wire.authority_bindings import (
+    GATEWAY_ISSUER_ROLE,
+    SCHEDULER_ISSUER_ROLE,
 )
+from custom_agents.task_context_runtime import sign_system_escalation
 from custom_agents.provider_error_runtime import (
     PROVIDER_TIMEOUT_USER_MESSAGE,
 )
@@ -99,15 +108,14 @@ from custom_agents.turn_failure_runtime import (
     settle_failed_turn,
 )
 from custom_messages.contracts.credentials_v1 import (
+    CREDENTIAL_DECLINED,
     SecureCredentialCollectionRequest,
     SecureCredentialCollectionResult,
     SignupAutomationRequest,
 )
-from custom_messages.contracts.access_v2 import TaskContextV1
-from custom_messages.contracts.delivery_v1 import DeliveryReceipt
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering, TaskQuery
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskSteering, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -126,15 +134,10 @@ from custom_messages.enums import (
 # its waiting task; it ends the task's outside-result wait
 # (``custom_agents.task_wait_reasons``).
 SECURE_CREDENTIAL_RESULT_EVENT = "secure_credential_result"
-
-# What a specialist that asked for a credential form or signup is told: only
-# TeamArchitect may ask the person (ADR-018), so it escalates instead.
-DELEGATE_CREDENTIAL_REQUEST_REFUSAL = (
-    "Only TeamArchitect may ask the person for credentials, sign-ins or accounts. "
-    "Use manager_escalation with escalation_type needs_user_input: name the service "
-    "and what the task needs it for. TeamArchitect sets it up with the person and "
-    "answers; then continue the task."
-)
+# Recorded only after the task's terminal response or resume directive has
+# succeeded so transient failures retry cleanly while post-completion duplicates
+# are ignored (F5 / CON-1).
+SECURE_CREDENTIAL_RESULT_HANDLED_EVENT = "secure_credential_result_handled"
 
 _CREDENTIAL_DELETION_FLOWS = {
     "credential_deletion",
@@ -344,6 +347,19 @@ def _credential_deletion_result_answer(
     )
 
 
+def _credential_declined_answer(credential_result: SecureCredentialCollectionResult) -> str:
+    """The person declined the broker's form: what did not happen, without asking to try again.
+
+    A decline is the person's choice, so the task ends as completed with this
+    answer, for every flow (collection, deletion, manual sign-up).
+    """
+
+    service_suffix = _credential_service_suffix(credential_result)
+    if _is_credential_deletion_result(credential_result):
+        return f"You declined the secure form, so your saved credentials{service_suffix} were not deleted."
+    return f"You declined the secure form{service_suffix}, so nothing was stored."
+
+
 def _is_terminal_credential_collection_result(
     credential_result: SecureCredentialCollectionResult,
 ) -> bool:
@@ -392,7 +408,9 @@ def _credential_result_resume_directive(
         "user-visible outcome in short, natural language that names the service. "
         "Do not quote status identifiers, credential keys, broker metadata, opaque "
         "ids, or secret-handling mechanics. Do not repeat a completed collection or "
-        "signup action. When the credential was stored, go on with the next step of "
+        "signup action. When the person declined the form, do not ask for it again in "
+        "this task: say what could not be done without it. "
+        "When the credential was stored, go on with the next step of "
         "the task, for example set_up_tools for the tool so the person chooses it in the "
         "account link form, then use the tool. Start a manual credential step "
         "only when the result explicitly requires manual signup and the original task "
@@ -406,7 +424,9 @@ def _orphaned_credential_collection_response(
 ) -> tuple[str, list[str]]:
     """Render a secret-free terminal result when the original task is gone."""
 
-    if _is_credential_deletion_result(credential_result):
+    if credential_result.status == CREDENTIAL_DECLINED:
+        answer, succeeded = _credential_declined_answer(credential_result), False
+    elif _is_credential_deletion_result(credential_result):
         answer, succeeded = _credential_deletion_result_answer(credential_result)
     elif _is_terminal_credential_collection_result(credential_result):
         answer, succeeded = _credential_collection_result_answer(credential_result)
@@ -436,7 +456,6 @@ async def _publish_task_response(
         incoming_meta=incoming_meta,
         content=response_task,
         from_agent_name=self.name,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     header = await construct_header(
         comms_message=CommsMessage(
@@ -446,38 +465,30 @@ async def _publish_task_response(
         explicit_to_path=None,
         route_response_to_self=False,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     routing_key = await resolve_outgoing_routing(
         content=response_task,
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        agent_id_by_name=self._agent_id_by_name,
-        named_agent_type_queue_map=self.named_agent_type_queue_map,
-        team_id=self.team_id,
         logger=self._logger,
         agent_id=self.id,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
-    publish_team_id = self._extract_team_id_from_routing_value(routing_key)
-    await self.team_comms.send_message(
-        message=MessageEnvelope(
-            msg_content=response_task,
-            msg_meta=response_meta,
-            msg_header=header,
-        ),
+    out_envelope = MessageEnvelope(
+        msg_content=response_task,
+        msg_meta=response_meta,
+        msg_header=header,
+    )
+    from custom_agents.protocol1_work import send_agent_outbound
+
+    await send_agent_outbound(
+        self,
+        message=out_envelope,
         routing_key=routing_key,
-        team_id=(
-            publish_team_id
-            if publish_team_id and publish_team_id != self.team_id
-            else None
-        ),
     )
     return response_task
 
@@ -506,77 +517,180 @@ async def _send_terminal_task_response(
     )
 
 
-async def refuse_credential_request_from_delegate(
-    self,
-    request: Union[SecureCredentialCollectionRequest, SignupAutomationRequest],
+def _can_publish_orphaned_task_response(
+    agent: Any,
     incoming_header: MessageHeader,
     incoming_meta: MessageMeta,
-) -> None:
-    """Answer a credential-form or signup request another agent sent here.
+) -> bool:
+    """True when an orphaned result carries enough route/delivery context to send a ``Task`` response.
 
-    Specialists have no such actions, and TeamArchitect's own requests go to the
-    person's chat (``message_routing.requester_bound_primary_route``), so a
-    request reaching an agent comes from a specialist of another release or a
-    legacy output path. Until 2026-10-07 it was dropped as an unhandled type and
-    the specialist waited until the watchdog failed its task. The refusal is a
-    non-terminal ``SecureCredentialCollectionResult`` with ``continue_task``, so
-    the specialist's task resumes and its model escalates instead.
+    Protocol 1 ``credential.form.result`` and ``tool.setup.result`` frames carry no
+    ``delivery_ref`` or reply route on the wire, so when their parent task is already
+    gone we log and return cleanly instead of crashing in protocol 1 outbound dispatch
+    or misrouting a reply to the gateway runtime id.
     """
 
-    request_id = (
-        request.credential_request_id
-        if isinstance(request, SecureCredentialCollectionRequest)
-        else request.signup_request_id
+    from custom_agents.protocol1_work import _is_gateway_outbound_route
+
+    reply_route = str(getattr(incoming_header, "response_routing_key", "") or "").strip()
+    sender_route = str(getattr(incoming_header, "from_agent_id", "") or "").strip()
+    requester_type = getattr(incoming_meta, "requester_type", None)
+    gw_ctx = getattr(incoming_meta, "gateway_context", None)
+    delivery_ref = str(getattr(gw_ctx, "delivery_ref", "") or "").strip()
+
+    if requester_type == RequesterType.USER_REQUESTER:
+        if not reply_route:
+            return False
+        if _is_gateway_outbound_route(agent, reply_route):
+            return bool(delivery_ref)
+        return True
+    if not reply_route and not sender_route:
+        return False
+    effective_route = reply_route or sender_route
+    if _is_gateway_outbound_route(agent, effective_route):
+        return bool(delivery_ref)
+    return True
+
+
+def _history_has_credential_event(
+    entries: Any,
+    *,
+    event_names: tuple[str, ...],
+    credential_request_id: str,
+) -> bool:
+    return any(
+        (entry.details or {}).get("event") in event_names
+        and (entry.details or {}).get("credential_request_id") == credential_request_id
+        for entry in (entries or ())
     )
-    route = incoming_header.from_agent_id or incoming_header.response_routing_key
-    self._logger.warning(
-        "[%s] Refused a credential request another agent sent here. "
-        "event=delegate_credential_request_refused request_type=%s request_id=%s "
-        "sender_agent_id=%s parent_task_id=%s service_name=%s",
-        self.id,
-        type(request).__name__,
-        request_id,
-        route or "-",
-        request.parent_task_id or "-",
-        request.service_name,
-    )
-    if not route or route == self.id:
-        self._logger.error(
-            "[%s] Cannot answer a refused credential request without its sender. "
-            "event=delegate_credential_request_refusal_unroutable request_id=%s",
-            self.id,
-            request_id,
+
+
+def _fetch_archived_task_history(get_entries: Any, parent_task_id: str) -> Any:
+    try:
+        sig = inspect.signature(get_entries)
+        supports_all = "include_all_agents" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
         )
-        return
-    refusal = SecureCredentialCollectionResult(
-        credential_request_id=request_id,
-        status="credential_unavailable",
-        credential_key=request.credential_key,
-        service_name=request.service_name,
-        display_name=getattr(request, "display_name", None),
-        parent_task_id=request.parent_task_id,
-        message=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        continue_task=True,
+    except (TypeError, ValueError):
+        supports_all = False
+    if supports_all:
+        return get_entries(parent_task_id, limit=None, include_all_agents=True)
+    return get_entries(parent_task_id, limit=None)
+
+
+async def _credential_result_already_recorded(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_request_id: str,
+    parent_task_info: Any,
+) -> bool:
+    """True when ``credential_request_id`` has already been completely handled for ``parent_task_id``.
+
+    For an active task, checks only ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` (written after
+    sending the terminal response or resuming the task) so a crash or transient error mid-handler
+    retries cleanly instead of stranding the waiting task (F5 / CON-1). For an archived task
+    (``parent_task_info is None``), looks up across all team leads (``include_all_agents=True``)
+    and treats either ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` or ``SECURE_CREDENTIAL_RESULT_EVENT``
+    as handled since the task already completed and archived (C06, F5).
+    """
+
+    if parent_task_info is not None:
+        entries = list(getattr(parent_task_info.task, "execution_history", None) or ())
+        return _history_has_credential_event(
+            entries,
+            event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,),
+            credential_request_id=credential_request_id,
+        )
+    get_entries = getattr(agent.task_manager, "get_task_history_entries", None)
+    if not callable(get_entries):
+        return False
+    entries = list(
+        await agent.task_manager.operations_runtime.run(
+            partial(_fetch_archived_task_history, get_entries, parent_task_id)
+        )
+        or ()
     )
-    await self.team_comms.send_message(
-        message=MessageEnvelope(
-            msg_content=refusal,
-            msg_header=MessageHeader(
-                from_agent_id=self.id,
-                to_routing_path=route,
-                response_routing_key=self.id,
-                idempotency_key=f"{request_id}:refused",
-            ),
-            msg_meta=MessageMeta(
-                from_agent_name=self.name,
-                msg_correlation_id=incoming_meta.msg_correlation_id,
-                conversation_id=incoming_meta.conversation_id,
-                requester_type=RequesterType.AGENT_REQUESTER,
-                is_response_requested=False,
-            ),
-        ),
-        routing_key=route,
+    return _history_has_credential_event(
+        entries,
+        event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT, SECURE_CREDENTIAL_RESULT_EVENT),
+        credential_request_id=credential_request_id,
+    )
+
+
+async def _record_credential_result_event(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_result: SecureCredentialCollectionResult,
+    timestamp: str,
+    existing_entries: Any,
+) -> bool:
+    """Append ``SECURE_CREDENTIAL_RESULT_EVENT`` once for model/wait-reason visibility; return whether written."""
+
+    if _history_has_credential_event(
+        existing_entries,
+        event_names=(SECURE_CREDENTIAL_RESULT_EVENT,),
+        credential_request_id=credential_result.credential_request_id,
+    ):
+        return False
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.append_history_entry,
+        parent_task_id,
+        f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
+        source=TaskHistorySource.SYSTEM,
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        timestamp=timestamp,
+        related_task_id=credential_result.credential_request_id,
+        details={
+            "event": SECURE_CREDENTIAL_RESULT_EVENT,
+            "credential_request_id": credential_result.credential_request_id,
+            "credential_key": credential_result.credential_key,
+            "status": credential_result.status,
+            "metadata": credential_result.metadata,
+            "broker_session_id": credential_result.broker_session_id,
+            "error": credential_result.error,
+        },
+    )
+    return True
+
+
+async def _record_credential_result_handled(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    credential_result: SecureCredentialCollectionResult,
+    timestamp: str,
+) -> None:
+    """Append ``SECURE_CREDENTIAL_RESULT_HANDLED_EVENT`` once the task is still active after handling."""
+
+    still_active = await agent.task_manager.operations_runtime.run(
+        agent.task_manager.get_task_info, parent_task_id
+    )
+    if still_active is None:
+        return
+    if _history_has_credential_event(
+        getattr(still_active.task, "execution_history", None),
+        event_names=(SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,),
+        credential_request_id=credential_result.credential_request_id,
+    ):
+        return
+    await agent.task_manager.operations_runtime.run(
+        agent.task_manager.append_history_entry,
+        parent_task_id,
+        f"Handled secure credential result for {credential_result.credential_key}: {credential_result.status}.",
+        source=TaskHistorySource.SYSTEM,
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.LOW,
+        timestamp=timestamp,
+        related_task_id=credential_result.credential_request_id,
+        details={
+            "event": SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,
+            "credential_request_id": credential_result.credential_request_id,
+            "credential_key": credential_result.credential_key,
+            "status": credential_result.status,
+        },
     )
 
 
@@ -603,6 +717,14 @@ async def _handle_secure_credential_collection_result(
             self.id,
             credential_result.credential_request_id,
         )
+        if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
+            self._logger.warning(
+                "[%s] Orphaned secure credential result %s has no delivery_ref or reply route; "
+                "skipping task.result. event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                credential_result.credential_request_id,
+            )
+            return
         answer, errors = _orphaned_credential_collection_response(credential_result)
         await _publish_task_response(
             self,
@@ -620,6 +742,21 @@ async def _handle_secure_credential_collection_result(
     parent_task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
+    if await _credential_result_already_recorded(
+        self,
+        parent_task_id=parent_task_id,
+        credential_request_id=credential_result.credential_request_id,
+        parent_task_info=parent_task_info,
+    ):
+        self._logger.info(
+            "[%s] Ignoring duplicate secure credential result %s for parent_task_id=%s "
+            "(already recorded in task history). event=secure_credential_result_duplicate_ignored",
+            self.id,
+            credential_result.credential_request_id,
+            parent_task_id,
+        )
+        return
+
     if not parent_task_info:
         self._logger.error(
             "[%s] Parent task %s for secure credential result %s was not active. "
@@ -628,6 +765,16 @@ async def _handle_secure_credential_collection_result(
             parent_task_id,
             credential_result.credential_request_id,
         )
+        if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
+            self._logger.warning(
+                "[%s] Orphaned secure credential result %s for missing parent_task_id=%s has no "
+                "delivery_ref or reply route; skipping task.result. "
+                "event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                credential_result.credential_request_id,
+                parent_task_id,
+            )
+            return
         answer, errors = _orphaned_credential_collection_response(credential_result)
         await _publish_task_response(
             self,
@@ -642,37 +789,57 @@ async def _handle_secure_credential_collection_result(
         )
         return
 
-    now_ts = datetime.now(timezone.utc).isoformat()
-    await self.task_manager.operations_runtime.run(
-        self.task_manager.append_history_entry,
-        parent_task_id,
-        f"Secure credential result for {credential_result.credential_key}: {credential_result.status}.",
-        source=TaskHistorySource.SYSTEM,
-        entry_type=TaskHistoryType.QUERY_EVENT,
-        importance=TaskHistoryImportance.HIGH,
-        timestamp=now_ts,
-        related_task_id=credential_result.credential_request_id,
-        details={
-            "event": SECURE_CREDENTIAL_RESULT_EVENT,
-            "credential_request_id": credential_result.credential_request_id,
-            "credential_key": credential_result.credential_key,
-            "status": credential_result.status,
-            "metadata": credential_result.metadata,
-            "broker_session_id": credential_result.broker_session_id,
-            "error": credential_result.error,
-        },
-    )
-    if self._conversation_store and getattr(
-        parent_task_info.meta, "conversation_id", None
+    is_terminal = getattr(self.task_manager, "is_terminal_state", None)
+    if callable(is_terminal) and await self.task_manager.operations_runtime.run(
+        is_terminal, parent_task_info.state
     ):
-        await self.task_manager.operations_runtime.run(
-            self._conversation_store.append_clarification,
-            task_id=parent_task_id,
-            message=(
-                f"secure credential result for {credential_result.credential_key}: "
-                f"{credential_result.status}. {credential_result.message}"
-            ).strip(),
+        self._logger.warning(
+            "[%s] Parent task %s for secure credential result %s is already in terminal state %s; "
+            "closing without resuming the task. event=secure_credential_result_terminal_task",
+            self.id,
+            parent_task_id,
+            credential_result.credential_request_id,
+            parent_task_info.state,
         )
+        now_ts = datetime.now(timezone.utc).isoformat()
+        if _can_publish_orphaned_task_response(self, parent_task_info.header, parent_task_info.meta):
+            answer, errors = _orphaned_credential_collection_response(credential_result)
+            await _publish_task_response(
+                self,
+                response_task=Task(
+                    task_id=parent_task_id,
+                    task_type=MessageMetaType.RESPONSE,
+                    answer=answer,
+                    errors=errors,
+                ),
+                incoming_header=parent_task_info.header,
+                incoming_meta=parent_task_info.meta,
+            )
+        else:
+            self._logger.warning(
+                "[%s] Terminal parent task %s for secure credential result %s has no delivery_ref "
+                "or reply route; skipping task.result. event=secure_credential_result_orphaned_unroutable",
+                self.id,
+                parent_task_id,
+                credential_result.credential_request_id,
+            )
+        await _record_credential_result_event(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+            existing_entries=getattr(parent_task_info.task, "execution_history", None),
+        )
+        await _record_credential_result_handled(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+        )
+        return
+
+    now_ts = datetime.now(timezone.utc).isoformat()
+    existing_history = list(getattr(parent_task_info.task, "execution_history", None) or ())
 
     terminal_result_kind: Optional[str] = None
     terminal_succeeded = False
@@ -681,6 +848,9 @@ async def _handle_secure_credential_collection_result(
         # The task has more to do after the form (it said so in its request):
         # it resumes through the model below instead of ending here.
         pass
+    elif credential_result.status == CREDENTIAL_DECLINED:
+        terminal_result_kind = "declined credential form"
+        terminal_answer, terminal_succeeded = _credential_declined_answer(credential_result), True
     elif _is_credential_deletion_result(credential_result):
         terminal_result_kind = "credential deletion"
         terminal_answer, terminal_succeeded = _credential_deletion_result_answer(
@@ -706,6 +876,24 @@ async def _handle_secure_credential_collection_result(
             answer=terminal_answer,
             errors=errors,
         )
+        recorded_event = await _record_credential_result_event(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+            existing_entries=existing_history,
+        )
+        if recorded_event and self._conversation_store and getattr(
+            parent_task_info.meta, "conversation_id", None
+        ):
+            await self.task_manager.operations_runtime.run(
+                self._conversation_store.append_clarification,
+                task_id=parent_task_id,
+                message=(
+                    f"secure credential result for {credential_result.credential_key}: "
+                    f"{credential_result.status}. {credential_result.message}"
+                ).strip(),
+            )
         parent_task_info = await self.task_manager.operations_runtime.run(
             self.task_manager.update_task_result,
             parent_task_info.task.task_id,
@@ -735,6 +923,8 @@ async def _handle_secure_credential_collection_result(
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 summary_generator=self._conversation_summary_generator,
+                publish=getattr(self, "_publish_turn_outbound", None),
+                agent_name=getattr(self, "name", None),
             )
             await self._notify_context_after_turn(
                 task_info=parent_task_info,
@@ -755,7 +945,7 @@ async def _handle_secure_credential_collection_result(
                 defer_archive_until_notified=False,
                 requester_notified=True,
             )
-            if not outcome.custody_lost:
+            if outcome.terminalized and not outcome.custody_lost:
                 # Response was already sent above; record notification if task stays unarchived.
                 await mark_requester_notified_best_effort(
                     self,
@@ -781,13 +971,19 @@ async def _handle_secure_credential_collection_result(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
-            if not outcome.custody_lost:
+            if outcome.terminalized and not outcome.custody_lost:
                 await mark_turn_finalized_best_effort(
                     self,
                     self.task_manager,
                     parent_task_id,
                     custody_moved_event="credential_result_fail_custody_moved",
                 )
+        await _record_credential_result_handled(
+            self,
+            parent_task_id=parent_task_id,
+            credential_result=credential_result,
+            timestamp=now_ts,
+        )
         self._logger.info(
             "[%s] Handled %s result %s status=%s as terminal task response for parent_task_id=%s.",
             self.id,
@@ -798,10 +994,34 @@ async def _handle_secure_credential_collection_result(
         )
         return
 
+    recorded_event = await _record_credential_result_event(
+        self,
+        parent_task_id=parent_task_id,
+        credential_result=credential_result,
+        timestamp=now_ts,
+        existing_entries=existing_history,
+    )
+    if recorded_event and self._conversation_store and getattr(
+        parent_task_info.meta, "conversation_id", None
+    ):
+        await self.task_manager.operations_runtime.run(
+            self._conversation_store.append_clarification,
+            task_id=parent_task_id,
+            message=(
+                f"secure credential result for {credential_result.credential_key}: "
+                f"{credential_result.status}. {credential_result.message}"
+            ).strip(),
+        )
     await resume_task_with_directive(
         self,
         parent_task_info,
         _credential_result_resume_directive(credential_result),
+    )
+    await _record_credential_result_handled(
+        self,
+        parent_task_id=parent_task_id,
+        credential_result=credential_result,
+        timestamp=now_ts,
     )
 
 
@@ -812,6 +1032,7 @@ async def _handle_task_query_message(
     incoming_msg_meta: MessageMeta,
     *,
     from_runtime_mailbox: bool = False,
+    message_stored_at: Optional[datetime] = None,
 ) -> None:
     """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
 
@@ -822,6 +1043,7 @@ async def _handle_task_query_message(
             incoming_msg_header,
             incoming_msg_meta,
             from_runtime_mailbox=from_runtime_mailbox,
+            message_stored_at=message_stored_at,
         )
 
 
@@ -832,6 +1054,7 @@ async def _handle_task_query_for_parent(
     incoming_msg_meta: MessageMeta,
     *,
     from_runtime_mailbox: bool = False,
+    message_stored_at: Optional[datetime] = None,
 ):
     """
     Receives and handles a TaskQuery message.
@@ -900,9 +1123,50 @@ async def _handle_task_query_for_parent(
             )
         return
 
+    if task_query_msg.query_type == MessageMetaType.RESPONSE:
+        # Defense-in-depth (F3): an agent-originated answer can never answer a person's task,
+        # and an answer carrying a conflicting person id can never resolve another person's task.
+        if (
+            parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
+            and incoming_msg_meta.requester_type != RequesterType.USER_REQUESTER
+        ):
+            self._logger.warning(
+                "Discarded non-user TaskQuery RESPONSE targeting a person task. "
+                "event=task_query_answer_requester_mismatch task_id=%s task_query_id=%s "
+                "from_agent_id=%s requester_type=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                getattr(incoming_msg_header, "from_agent_id", None) or "-",
+                getattr(incoming_msg_meta.requester_type, "value", incoming_msg_meta.requester_type),
+            )
+            return
+        incoming_gw_ctx = getattr(incoming_msg_meta, "gateway_context", None)
+        incoming_person = getattr(incoming_gw_ctx, "canonical_user_id", None) if incoming_gw_ctx else None
+        if (
+            parent_task_info.owner_person_id
+            and incoming_person
+            and incoming_person != parent_task_info.owner_person_id
+        ):
+            self._logger.warning(
+                "Discarded TaskQuery RESPONSE whose person disagreed with parent task owner. "
+                "event=task_query_answer_owner_mismatch task_id=%s task_query_id=%s "
+                "expected_owner=%s actual_owner=%s",
+                parent_task_id,
+                task_query_msg.task_query_id,
+                parent_task_info.owner_person_id,
+                incoming_person,
+            )
+            return
+
     # Files on the message are kept with its text, and only those the gateway
     # sent with this answer: the stored query and everything after use the copy.
-    accepted_query = await _accept_answer_files(self, parent_task_info, task_query_msg, incoming_msg_meta)
+    accepted_query = await _accept_answer_files(
+        self,
+        parent_task_info,
+        task_query_msg,
+        incoming_msg_meta,
+        message_stored_at=message_stored_at,
+    )
     if accepted_query is None:
         self._logger.warning(
             "A TaskQuery's task ended while its files were recorded; the message was not handled. "
@@ -921,6 +1185,7 @@ async def _handle_task_query_for_parent(
         agent_name=getattr(incoming_msg_meta, "from_agent_name", None),
         agent_id=getattr(incoming_msg_header, "from_agent_id", None),
         timestamp=getattr(incoming_msg_header, "timestamp", None),
+        direction="inbound" if task_query_msg.query_type == MessageMetaType.REQUEST else None,
     )
     if self._conversation_store and getattr(
         parent_task_info.meta, "conversation_id", None
@@ -940,23 +1205,31 @@ async def _handle_task_query_for_parent(
         self._logger.info(
             f"[{self.id}] Processing TaskQuery REQUEST {task_query_msg.task_query_id} for LLM response."
         )
+        req_shutdown_cancelled = False
         try:
-            return_query: TaskQuery = await self.process_llm_interaction(
-                msg_content=task_query_msg,
-                msg_header=incoming_msg_header,
-                msg_meta=incoming_msg_meta,
+            try:
+                return_query: TaskQuery = await self.process_llm_interaction(
+                    msg_content=task_query_msg,
+                    msg_header=incoming_msg_header,
+                    msg_meta=incoming_msg_meta,
+                )
+            except asyncio.CancelledError:
+                # Runtime shutdown cancels this owner; a user stop cancels its child turn.
+                if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    req_shutdown_cancelled = True
+                    raise
+                await handle_interrupted_turn(
+                    self, task_id=parent_task_id, task_info=parent_task_info
+                )
+                return
+            self._logger.info(
+                f"[{self.id}] Generated TaskQuery RESPONSE: [{return_query.task_query_id}]"
             )
-        except asyncio.CancelledError:
-            # Runtime shutdown cancels this owner; a user stop cancels its child turn.
-            if (owner := asyncio.current_task()) is not None and owner.cancelling():
-                raise
-            await handle_interrupted_turn(
-                self, task_id=parent_task_id, task_info=parent_task_info
-            )
-            return
-        self._logger.info(
-            f"[{self.id}] Generated TaskQuery RESPONSE: [{return_query.task_query_id}]"
-        )
+        finally:
+            if not req_shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+                await maybe_run_post_steering_turn_check(self, parent_task_id)
 
     elif task_query_msg.query_type == MessageMetaType.RESPONSE:
         self._logger.info(
@@ -1040,9 +1313,6 @@ async def _handle_task_query_for_parent(
                     incoming_meta=incoming_msg_meta,
                     content=clarification,
                     from_agent_name=self.name,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
                 header = await construct_header(
                     comms_message=CommsMessage(
@@ -1051,35 +1321,29 @@ async def _handle_task_query_for_parent(
                     explicit_to_path=None,
                     route_response_to_self=False,
                     agent_id=self.id,
-                    agent_name=self.name,
                     team_id=self.team_id,
                     named_agent_type_queue_map=self.named_agent_type_queue_map,
                     agent_id_by_name=self._agent_id_by_name,
                     logger=self._logger,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
                 routing_key = await resolve_outgoing_routing(
                     content=clarification,
                     header=header,
                     incoming_header=parent_task_info.header,
                     incoming_meta=parent_task_info.meta,
-                    agent_id_by_name=self._agent_id_by_name,
-                    named_agent_type_queue_map=self.named_agent_type_queue_map,
-                    team_id=self.team_id,
                     logger=self._logger,
                     agent_id=self.id,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
-                await self.team_comms.send_message(
-                    message=MessageEnvelope(
-                        msg_content=clarification,
-                        msg_meta=outgoing_meta,
-                        msg_header=header,
-                    ),
+                out_envelope = MessageEnvelope(
+                    msg_content=clarification,
+                    msg_meta=outgoing_meta,
+                    msg_header=header,
+                )
+                from custom_agents.protocol1_work import send_agent_outbound
+
+                await send_agent_outbound(
+                    self,
+                    message=out_envelope,
                     routing_key=routing_key,
                 )
                 return
@@ -1192,44 +1456,54 @@ async def _handle_task_query_for_parent(
                 now_ts,
             )
 
+        shutdown_cancelled = False
         try:
-            result = await self.process_llm_interaction(
-                msg_content=parent_task_info.task,
-                msg_header=parent_task_info.header,
-                msg_meta=parent_task_info.meta,
-            )
-        except asyncio.CancelledError:
-            # Runtime shutdown cancels this owner; a user stop cancels its child turn.
-            if (owner := asyncio.current_task()) is not None and owner.cancelling():
-                raise
-            await handle_interrupted_turn(
-                self, task_id=parent_task_id, task_info=parent_task_info
-            )
-            return
-        except Exception as exc:
-            # The parent holds the execution slot (IN_PROGRESS above); release it.
-            await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
-            return
+            try:
+                result = await self.process_llm_interaction(
+                    msg_content=parent_task_info.task,
+                    msg_header=parent_task_info.header,
+                    msg_meta=parent_task_info.meta,
+                )
+            except asyncio.CancelledError:
+                # Runtime shutdown cancels this owner; a user stop cancels its child turn.
+                if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    shutdown_cancelled = True
+                    raise
+                await handle_interrupted_turn(
+                    self, task_id=parent_task_id, task_info=parent_task_info
+                )
+                return
+            except Exception as exc:
+                # The parent holds the execution slot (IN_PROGRESS above); release it.
+                await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
+                return
 
-        if (
-            isinstance(result, Task)
-            and result.answer
-            and not await self.task_manager.operations_runtime.run(
-                self.task_manager.is_final_review_pending, parent_task_id
-            )
-        ):
-            if await self.task_manager.operations_runtime.run(
-                self.task_manager.get_task_info, parent_task_id
-            ) is not None and not await self.task_manager.operations_runtime.run(
-                self.task_manager.has_pending_subtasks, parent_task_id
+            # C40: Keep completion + AAR scheduling outside the inner turn-failure except block
+            # so completion errors propagate instead of failing an already-completing task.
+            if (
+                isinstance(result, Task)
+                and result.answer
+                and not await self.task_manager.operations_runtime.run(
+                    self.task_manager.is_final_review_pending, parent_task_id
+                )
             ):
-                now_ts = datetime.now(timezone.utc).isoformat()
-                await self._complete_task_and_schedule_aar_review(
-                    parent_task_id, now_ts
-                )
-                self._logger.info(
-                    f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
-                )
+                if await self.task_manager.operations_runtime.run(
+                    self.task_manager.get_task_info, parent_task_id
+                ) is not None and not await self.task_manager.operations_runtime.run(
+                    self.task_manager.has_pending_subtasks, parent_task_id
+                ):
+                    now_ts = datetime.now(timezone.utc).isoformat()
+                    await self._complete_task_and_schedule_aar_review(
+                        parent_task_id, now_ts
+                    )
+                    self._logger.info(
+                        f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
+                    )
+        finally:
+            if not shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+                await maybe_run_post_steering_turn_check(self, parent_task_id)
     else:
         self._logger.warning(
             f"[{self.id}] Received TaskQuery with unknown query_type: {task_query_msg.query_type}"
@@ -1237,7 +1511,12 @@ async def _handle_task_query_for_parent(
 
 
 async def _accept_answer_files(
-    self: Any, task_info: TaskInfo, task_query: TaskQuery, msg_meta: MessageMeta
+    self: Any,
+    task_info: TaskInfo,
+    task_query: TaskQuery,
+    msg_meta: MessageMeta,
+    *,
+    message_stored_at: Optional[datetime] = None,
 ) -> Optional[TaskQuery]:
     """``task_query`` with only the files that were kept, after recording them; None when the task is gone.
 
@@ -1250,7 +1529,16 @@ async def _accept_answer_files(
 
     if not task_query.attachments:
         return task_query
-    decision = answer_files_check(task_info, task_query, msg_meta, team_id=str(getattr(self, "team_id", "") or ""))
+    await ensure_meta_issuer_known(self, msg_meta)
+    decision = answer_files_check(
+        task_info,
+        task_query,
+        msg_meta,
+        team_id=str(getattr(self, "team_id", "") or ""),
+        agent=self,
+        valid_at=message_stored_at,
+        reached_at=message_stored_at,
+    )
     kept = await keep_sent_files(
         self,
         task_info,
@@ -1314,60 +1602,15 @@ async def _finished_by_team(
 
 async def _admit_with_custody(
     self: Any,
-    custody: CustodyDecision,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    task_id: str,
+    admit: Callable[[], Awaitable[bool]],
     msg_header: MessageHeader,
     source_queue_name: Optional[str],
 ) -> Optional[bool]:
-    """Run the admission save with the custody decision; None when the copy was dropped (logged)."""
+    """Run the admission save; return None when the copy was dropped because the task was already archived."""
     try:
-        return await admit(custody.takeover_from)
+        return await admit()
     except TaskCustodyFinished as finished:
         await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyReleased as released:
-        return await _admit_after_holder_released(
-            self, custody, released, admit, msg_header, source_queue_name
-        )
-    except TaskCustodyConflict as conflict:
-        # Another agent claimed it between the check and the save.
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
-        return None
-
-
-async def _admit_after_holder_released(
-    self: Any,
-    custody: CustodyDecision,
-    released: TaskCustodyReleased,
-    admit: Callable[[Optional[str]], Awaitable[bool]],
-    msg_header: MessageHeader,
-    source_queue_name: Optional[str],
-) -> Optional[bool]:
-    """Admit or drop a copy whose holder released the task before the takeover's save.
-
-    The holder named by the takeover was alive after all (2026-10-17). A
-    task it finished is in the team's archive: the copy is dropped. A task it
-    handed back after losing its lease is free, and this copy is the one the
-    lead re-sent for it: it is admitted without a takeover. A holder judged
-    gone that released the task otherwise (it handed it back, or dropped it
-    because another agent holds it) left it to someone else: the copy is
-    dropped, never claimed afresh. Returns the admission result, or None when
-    the copy was dropped.
-    """
-    task_id = released.task_id
-    if await _finished_by_team(self, task_id, msg_header, source_queue_name):
-        return None
-    if custody.reason != CUSTODY_HANDED_BACK:
-        log_dropped_copy(self, task_id, CUSTODY_RELEASED_MEANWHILE, released.holder_agent_id)
-        return None
-    try:
-        return await admit(None)
-    except TaskCustodyFinished as finished:
-        await _drop_finished_copy(self, finished, msg_header, source_queue_name)
-        return None
-    except TaskCustodyConflict as conflict:
-        log_dropped_copy(self, task_id, CUSTODY_TAKEN_MEANWHILE, conflict.holder_agent_id)
         return None
 
 
@@ -1383,650 +1626,181 @@ async def _drop_finished_copy(
         log_dropped_copy(self, finished.task_id, CUSTODY_FINISHED_MEANWHILE, finished.finished_by)
 
 
-_MAX_LOGGED_DROPPED_HISTORY_EVENTS = 5
-_MAX_DROPPED_HISTORY_EVENT_CHARS = 60
-
-
-def _format_dropped_history_events(entries: list[Any]) -> str:
-    """Return a bounded, single-line sample of dropped incoming history labels."""
-
-    labels: set[str] = set()
-    for entry in entries:
-        details = getattr(entry, "details", None) or {}
-        raw_event = details.get("event") if isinstance(details, dict) else None
-        if raw_event is not None and raw_event != "":
-            text = str(raw_event)
-            if len(text) > _MAX_DROPPED_HISTORY_EVENT_CHARS:
-                text = text[:_MAX_DROPPED_HISTORY_EVENT_CHARS] + "..."
-            labels.add(repr(text))
-        else:
-            entry_type = getattr(entry, "entry_type", None)
-            entry_type_value = getattr(entry_type, "value", None)
-            label = str(entry_type_value if entry_type_value is not None else (entry_type or "unknown"))
-            labels.add(repr(label[:_MAX_DROPPED_HISTORY_EVENT_CHARS]))
-    ordered = sorted(labels)
-    sample = ordered[:_MAX_LOGGED_DROPPED_HISTORY_EVENTS]
-    if len(ordered) > _MAX_LOGGED_DROPPED_HISTORY_EVENTS:
-        sample.append(f"(+{len(ordered) - _MAX_LOGGED_DROPPED_HISTORY_EVENTS} more)")
-    return ",".join(sample)
-
-
-def _drop_incoming_task_history(agent: Any, task_request: Task) -> Task:
-    """Drop any execution_history entries arriving on an incoming task request.
-
-    Task requests arrive with no trusted runtime history; only the holding
-    runtime writes files, guidance, turn-work, wait, and queue-safety entries.
-    """
-
-    history = list(task_request.execution_history or [])
-    if not history:
-        return task_request
-    agent._logger.warning(
-        "[%s] A task request arrived with execution_history entries; they were dropped at admission. "
-        "event=incoming_task_history_entries_dropped task_id=%s count=%d events=%s",
-        agent.id,
-        task_request.task_id,
-        len(history),
-        _format_dropped_history_events(history),
-    )
-    return task_request.model_copy(update={"execution_history": []})
-
-
-_GATEWAY_CONTEXT_REJECTED_USER_MESSAGE = (
-    "This request could not be accepted because its signed gateway context does not match "
-    "the request. Please send your message again. If this keeps happening after an update, "
-    "make sure the gateway and agent runtime are running the same version."
-)
-_AGENT_CONTEXT_REJECTED_MESSAGE = (
-    "This delegated task could not be accepted because its signed context could not be "
-    "verified for this request."
-)
-_GATEWAY_REPLYABLE_REASONS = frozenset(
-    {"context_not_for_message", "unexpected_request_fields"}
-)
-_ALLOWED_GATEWAY_REQUEST_FIELDS = frozenset(
-    {
-        "message_class",
-        "task_id",
-        "parent_task_id",
-        "task_type",
-        "problem_statement",
-        "attachments",
-        "replied_message",
-        # Dropped at admission by _drop_incoming_task_history before identity checks.
-        "execution_history",
-    }
-)
-_DISALLOWED_GATEWAY_REQUEST_FIELDS = tuple(
-    name for name in Task.model_fields if name not in _ALLOWED_GATEWAY_REQUEST_FIELDS
-)
-
-
-def _unexpected_gateway_request_fields(task_request: Task) -> tuple[str, ...]:
-    """Return non-user-input ``Task`` fields populated on a top-level gateway request."""
-
-    found: list[str] = []
-    for name in _DISALLOWED_GATEWAY_REQUEST_FIELDS:
-        value = getattr(task_request, name, None)
-        if isinstance(value, (list, tuple, dict, set)):
-            if value:
-                found.append(name)
-        elif value is not None:
-            found.append(name)
-    return tuple(found)
-
-
-def _reply_route_for_task(agent: Any, msg_header: MessageHeader) -> str | None:
-    """Return a non-self reply route for an incoming task, or None."""
-
-    reply_route = getattr(msg_header, "response_routing_key", None) or getattr(
-        msg_header, "from_agent_id", None
-    )
-    if not reply_route or reply_route == getattr(agent, "id", None):
+async def _record_standalone_replay(replay_ledger: Any, replay_admission: Any) -> Any:
+    if replay_admission is None or replay_ledger is None:
         return None
-    return str(reply_route)
+    return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
 
-def _should_send_gateway_context_error_reply(
+REQUEST_CONTEXT_REJECTED_MESSAGE = (
+    "This request could not be verified and was not started. "
+    "Please send it again; if this keeps happening, check that the gateway and agent runtime are on matching versions."
+)
+
+
+def _log_task_request_context_rejected(
     agent: Any,
     task_request: Task,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
+    meta: MessageMeta,
     *,
     reason: str,
-    verified_gateway_context: Optional[TaskContextV1],
-    expected_task_id: Optional[str],
-) -> bool:
-    """Whether a refused top-level gateway request should send a plain reply to its requester.
-
-    Only sends when a cryptographically verified gateway context names this
-    exact task (or automation id) and failed only on its message binding or
-    unexpected fields. Replays on another task id, another conversation,
-    unbound contexts, and signature/expiry failures are logged only so an
-    attacker cannot trigger unsolicited error replies in a person's chat.
-    """
-
-    if task_request.parent_task_id is not None:
-        return False
-    if verified_gateway_context is None or verified_gateway_context.issuer != ISSUER_GATEWAY:
-        return False
-    if reason not in _GATEWAY_REPLYABLE_REASONS:
-        return False
-    target_id = expected_task_id or task_request.task_id
-    if not target_id or verified_gateway_context.root_task_id != target_id:
-        return False
-    if getattr(msg_meta, "requester_type", None) == RequesterType.AGENT_REQUESTER:
-        return False
-    if not getattr(msg_meta, "is_response_requested", False):
-        return False
-    return _reply_route_for_task(agent, msg_header) is not None
-
-
-def _should_send_agent_context_error_reply(
-    agent: Any,
-    task_request: Task,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> bool:
-    """Whether a refused parented task expects an agent-to-agent error reply.
-
-    Sends a rejection claim plus FAILED response back to the sending agent so a
-    waiting delegation or ``needs_user_input`` escalation ends cleanly instead
-    of hanging. No-reply tasks (``worker_result``, ``manager_review``, memory
-    reviews) and person-facing routes receive nothing.
-    """
-
-    if task_request.parent_task_id is None:
-        return False
-    if getattr(msg_meta, "requester_type", None) != RequesterType.AGENT_REQUESTER:
-        return False
-    if not getattr(msg_meta, "is_response_requested", False):
-        return False
-    return _reply_route_for_task(agent, msg_header) is not None
-
-
-def _scheduler_signature_verified_ignoring_expiry(
-    agent: Any, msg_meta: MessageMeta
-) -> tuple[bool, str | None]:
-    """Whether ``msg_meta`` carries a scheduler context or permit signed by a trusted key.
-
-    Returns ``(verified, schedule_id)``. Used on verification failures so a
-    live-check refusal (disabled schedule, inactive owner, expired run) can
-    still supersede the run's occurrence, while a forged or unknown signature
-    never alters stored state.
-    """
-
-    gateway_context = getattr(msg_meta, "gateway_context", None)
-    if gateway_context is None:
-        return False, None
-    team_id = str(getattr(agent, "team_id", "") or "")
-    schedule_run = getattr(gateway_context, "schedule_run", None)
-    signed = getattr(gateway_context, "task_context", None)
-    if schedule_run is not None and signed is not None:
-        return False, None
-    if schedule_run is not None:
-        try:
-            permit = context_verifier().verify_permit(
-                schedule_run.permit, team_id=team_id, check_expiry=False
-            )
-            return True, permit.schedule_id
-        except (IdentityRejected, ValueError):
-            return False, None
-    if signed is not None:
-        try:
-            ctx = context_verifier().verify(
-                signed, team_id=team_id or None, check_expiry=False
-            )
-            return (ctx.issuer == ISSUER_SCHEDULER), (
-                ctx.schedule_id if ctx.issuer == ISSUER_SCHEDULER else None
-            )
-        except (IdentityRejected, ValueError):
-            return False, None
-    return False, None
-
-
-async def _supersede_rejected_scheduled_run(
-    agent: Any,
-    task_id: str,
-    reason: str,
-    *,
-    msg_meta: MessageMeta,
-    schedule_id: str | None = None,
+    issuer: Optional[str] = None,
+    verified_person_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
 ) -> None:
-    """Close the open worker_records occurrence for a refused scheduled run.
-
-    On a redispatched worker run (``msg_meta.redispatch_notice``), custody has
-    not yet transferred to this worker at admission time, so the fence matches
-    ``notice.prior_worker_agent_id`` (the same fence ``reassign_run`` uses)
-    plus this worker's ``named_agent_type`` and the verified ``schedule_id``.
-    """
-
-    records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
-    if records is None:
-        return
-    notice = getattr(msg_meta, "redispatch_notice", None)
-    prior_worker = getattr(notice, "prior_worker_agent_id", None)
-    if prior_worker and not getattr(agent, "is_team_lead", False):
-        expected_agent_id = prior_worker
-        expected_named_agent_type = getattr(agent, "named_agent_type", None)
-    else:
-        expected_agent_id = agent.id
-        expected_named_agent_type = None
-    try:
-        await agent.task_manager.operations_runtime.run(
-            partial(
-                records.supersede_run,
-                task_id,
-                agent.team_id,
-                expected_agent_id=expected_agent_id,
-                expected_schedule_id=schedule_id,
-                expected_named_agent_type=expected_named_agent_type,
-            ),
-            reason=f"admission_context_rejected:{reason}",
-        )
-    except Exception as exc:  # noqa: BLE001 - best-effort cleanup after refusal
-        agent._logger.warning(
-            "[%s] Could not supersede rejected scheduled run %s: %s",
-            agent.id,
-            task_id,
-            exc,
-        )
-
-
-def _raw_context_origin(msg_meta: MessageMeta) -> tuple[bool, bool, str | None, str | None, str | None, str | None, bool]:
-    """Read unverified issuer/binding fields purely for structured refusal logging and reply routing."""
-
-    gateway_context = getattr(msg_meta, "gateway_context", None)
-    schedule_run = getattr(gateway_context, "schedule_run", None)
-    signed = getattr(gateway_context, "task_context", None)
-    ctx = getattr(signed, "context", None)
-    if schedule_run is not None:
-        permit = getattr(getattr(schedule_run, "permit", None), "permit", None)
-        return (
-            False,
-            True,
-            ISSUER_SCHEDULER,
-            None,
-            getattr(schedule_run, "conversation_id", None),
-            getattr(permit, "schedule_id", None),
-            True,
-        )
-    issuer = getattr(ctx, "issuer", None)
-    return (
-        issuer == ISSUER_GATEWAY,
-        issuer == ISSUER_SCHEDULER,
-        issuer,
-        getattr(ctx, "root_task_id", None),
-        getattr(ctx, "conversation_id", None),
-        getattr(ctx, "schedule_id", None),
-        False,
-    )
-
-
-async def _reject_task_request_context(
-    agent: Any,
-    task_request: Task,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-    *,
-    reason: str,
-    can_supersede_scheduled_run: bool,
-    verified_scheduler_schedule_id: str | None = None,
-    verified_gateway_context: Optional[TaskContextV1] = None,
-    expected_task_id: Optional[str] = None,
-    issuer: str | None = None,
-    context_root_task_id: str | None = None,
-    context_conversation_id: str | None = None,
-    schedule_id: str | None = None,
-    from_permit: bool = False,
-    unexpected_fields: tuple[str, ...] = (),
-    error: str | None = None,
-) -> None:
-    """Log an admission context refusal and route any appropriate cleanup or requester reply."""
-
+    claimed_person_id = getattr(getattr(meta, "gateway_context", None), "canonical_user_id", None)
     agent._logger.warning(
-        "[%s] Refused task request %s because its signed context did not match admission rules. "
-        "event=task_request_context_rejected task_id=%s parent_task_id=%s conversation_id=%s "
-        "sender=%s reason=%s issuer=%s context_root_task_id=%s context_conversation_id=%s "
-        "schedule_id=%s from_permit=%s unexpected_fields=%s error=%s",
-        agent.id,
-        task_request.task_id,
+        "Refused task request because its signed context failed admission checks. "
+        "event=task_request_context_rejected agent_id=%s task_id=%s parent_task_id=%s "
+        "reason=%s issuer=%s claimed_person_id=%s verified_person_id=%s root_task_id=%s "
+        "conversation_id=%s",
+        getattr(agent, "id", "-"),
         task_request.task_id,
         task_request.parent_task_id or "-",
-        getattr(msg_meta, "conversation_id", None) or "-",
-        getattr(msg_header, "from_agent_id", None) or "-",
         reason,
         issuer or "-",
-        context_root_task_id or "-",
-        context_conversation_id or "-",
-        schedule_id or "-",
-        from_permit,
-        ",".join(unexpected_fields) if unexpected_fields else "-",
-        error or "-",
-    )
-    if can_supersede_scheduled_run and task_request.parent_task_id is None:
-        await _supersede_rejected_scheduled_run(
-            agent,
-            task_request.task_id,
-            reason,
-            msg_meta=msg_meta,
-            schedule_id=verified_scheduler_schedule_id,
-        )
-    if _should_send_agent_context_error_reply(agent, task_request, msg_header, msg_meta):
-        await agent._send_task_error_response(
-            task_request,
-            msg_header,
-            msg_meta,
-            _AGENT_CONTEXT_REJECTED_MESSAGE,
-        )
-        return
-    if _should_send_gateway_context_error_reply(
-        agent,
-        task_request,
-        msg_header,
-        msg_meta,
-        reason=reason,
-        verified_gateway_context=verified_gateway_context,
-        expected_task_id=expected_task_id,
-    ):
-        await agent._send_task_error_response(
-            task_request,
-            msg_header,
-            msg_meta,
-            _GATEWAY_CONTEXT_REJECTED_USER_MESSAGE,
-        )
-
-
-async def _check_top_level_identity(
-    agent: Any,
-    task_request: Task,
-    msg_meta: MessageMeta,
-    resolved: ResolvedMetaIdentity,
-    *,
-    expected_request_binding: Optional[tuple[str, str]],
-    allow_in_process_scheduler_task: bool = False,
-) -> tuple[bool, str | None, tuple[str, ...], bool]:
-    """Validate a verified identity for a top-level task.
-
-    Returns ``(allowed, refusal_reason, unexpected_fields, needs_system_escalation_resign)``.
-    """
-
-    context = resolved.context
-    conversation_id = getattr(msg_meta, "conversation_id", None)
-    if context.issuer == ISSUER_GATEWAY:
-        if expected_request_binding is not None:
-            expected_task_id, expected_context_id = expected_request_binding
-        else:
-            expected_task_id = task_request.task_id
-            expected_context_id = request_context_id(task_request)
-        decision = task_request_access(
-            sender=context,
-            task_id=expected_task_id,
-            conversation_id=conversation_id,
-            message_context_id=expected_context_id,
-        )
-        if not decision.allowed:
-            return False, decision.reason, (), False
-        unexpected = _unexpected_gateway_request_fields(task_request)
-        if unexpected:
-            return False, "unexpected_request_fields", unexpected, False
-        return True, None, (), False
-    if context.issuer == ISSUER_SCHEDULER:
-        if (
-            getattr(agent, "is_team_lead", False)
-            and context.person_id is None
-            and getattr(msg_meta, "manager_escalation", None) is not None
-        ):
-            # Legitimate system-work escalations (needs_user_input, worker_result,
-            # interruption reviews) are always parented to their maintenance run.
-            return False, "system_escalation_requires_parent", (), False
-        decision = scheduler_request_access(
-            sender=context,
-            task_id=task_request.task_id,
-            conversation_id=conversation_id,
-            from_permit=resolved.from_permit,
-        )
-        if not decision.allowed:
-            return False, decision.reason, (), False
-        if allow_in_process_scheduler_task:
-            return True, None, (), False
-        owned, owned_reason = await matches_own_top_level_scheduled_run(
-            agent,
-            task_request.task_id,
-            context,
-            from_permit=resolved.from_permit,
-            redispatch_notice=getattr(msg_meta, "redispatch_notice", None),
-        )
-        if not owned:
-            return False, owned_reason, (), False
-        return True, None, (), False
-    return False, "unknown_issuer", (), False
-
-
-async def _check_team_lead_parented_identity(
-    agent: Any,
-    task_request: Task,
-    msg_meta: MessageMeta,
-    resolved: ResolvedMetaIdentity,
-    *,
-    verified_parent_context: Optional[TaskContextV1],
-) -> tuple[bool, str | None, bool]:
-    """Validate a verified identity for a parented task arriving on TeamLead.
-
-    Returns ``(allowed, refusal_reason, needs_system_escalation_resign)``.
-    """
-
-    context = resolved.context
-    parent_task_id = task_request.parent_task_id
-    assert parent_task_id is not None
-
-    is_system_escalation = (
-        context.issuer == ISSUER_SCHEDULER
-        and context.person_id is None
-        and getattr(msg_meta, "manager_escalation", None) is not None
+        claimed_person_id or "-",
+        verified_person_id or "-",
+        root_task_id or "-",
+        getattr(meta, "conversation_id", None) or "-",
     )
 
-    if verified_parent_context is not None:
-        if not parent_context_matches(context, verified_parent_context):
-            return False, "parent_context_mismatch", False
-        if is_system_escalation:
-            validated = await asyncio.to_thread(
-                validate_system_escalation_source,
-                agent,
-                context,
-                from_permit=resolved.from_permit,
-                task_id=task_request.task_id,
-                parent_task_id=parent_task_id,
-            )
-            if isinstance(validated, str):
-                return False, validated, False
-            return True, None, True
-        return True, None, False
 
-    if is_system_escalation:
-        validated = await asyncio.to_thread(
-            validate_system_escalation_source,
-            agent,
-            context,
-            from_permit=resolved.from_permit,
-            task_id=task_request.task_id,
-            parent_task_id=parent_task_id,
-        )
-        if isinstance(validated, str):
-            return False, validated, False
-        found_parent, parent_ctx = await lookup_team_lead_parent_context(agent, parent_task_id)
-        if found_parent and parent_ctx is not None and parent_context_matches(context, parent_ctx):
-            return True, None, True
-        if await matches_worker_scheduled_parent(
-            agent, parent_task_id, context, from_permit=False, allow_heartbeat=False
-        ):
-            return True, None, True
-        return False, ("parent_context_mismatch" if found_parent else "unknown_parent_task"), False
-
-    found_parent, parent_ctx = await lookup_team_lead_parent_context(agent, parent_task_id)
-    if found_parent and parent_ctx is not None and parent_context_matches(context, parent_ctx):
-        return True, None, False
-
-    if context.issuer == ISSUER_SCHEDULER:
-        if await matches_worker_scheduled_parent(
-            agent, parent_task_id, context, from_permit=resolved.from_permit
-        ):
-            return True, None, False
-        return False, ("parent_context_mismatch" if found_parent else "unknown_parent_task"), False
-
-    if found_parent:
-        return False, "parent_context_mismatch", False
-
-    if context.issuer == ISSUER_GATEWAY:
-        return False, "unknown_parent_task", False
-
-    return False, "unknown_issuer", False
-
-
-async def _admit_task_identity(
-    agent: Any,
+async def _verify_task_request_context(
+    self: Any,
     task_request: Task,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
+    normalized_meta: MessageMeta,
     *,
-    expected_request_binding: Optional[tuple[str, str]],
-    verified_parent_context: Optional[TaskContextV1],
-    allow_in_process_scheduler_task: bool = False,
-) -> Optional[tuple[MessageMeta, Optional[str]]]:
-    """Verify and bind a task's identity at admission before any turn or task record is created.
+    message_stored_at: Optional[datetime],
+    protocol1_custody: bool,
+    protocol1_origin: Optional[str],
+    from_pool: bool,
+) -> tuple[bool, Optional[str], Optional[TaskContextV1], Optional[str]]:
+    """Verify signed identity and top-level request binding at admission.
 
-    Returns ``(admitted_meta, owner_person_id)`` when admitted, or ``None`` when
-    refused (logged as ``event=task_request_context_rejected`` and never
-    downgraded to ownerless work). Storage and ``RuntimeError`` infrastructure
-    failures are not caught here so NATS redelivery retries them.
+    Returns ``(allowed, owner_person_id, verified_identity, rejection_reason)``.
+    Never silently downgrades an invalid, expired, revoked, or mismatched
+    signed context to ownerless work.
     """
 
-    if not meta_has_signed_identity(msg_meta):
-        report_verified_person_claim(
-            agent,
-            msg_meta,
-            verified_person_id=None,
-            unverified_reason="A task has neither a signed task context nor a schedule run identity.",
+    gw = getattr(normalized_meta, "gateway_context", None)
+    has_identity_material = bool(
+        gw is not None
+        and (
+            getattr(gw, "task_context", None) is not None
+            or getattr(gw, "schedule_run", None) is not None
         )
-        return msg_meta, None
+    )
+    # Decision 43: a pool task.request carries no authority token until custody.confirmed.
+    if protocol1_custody and from_pool and not has_identity_material:
+        return True, None, None, None
 
     try:
-        resolved = await asyncio.to_thread(resolve_meta_identity_strict, agent, msg_meta)
-    except (IdentityRejected, ValueError) as exc:
-        (
-            _is_gateway_origin,
-            is_scheduler_origin,
-            raw_issuer,
-            raw_root_task_id,
-            raw_conversation_id,
-            raw_schedule_id,
-            raw_from_permit,
-        ) = _raw_context_origin(msg_meta)
-        can_supersede = False
-        verified_sched_id: str | None = None
-        if is_scheduler_origin and task_request.parent_task_id is None:
-            can_supersede, verified_sched_id = await asyncio.to_thread(
-                _scheduler_signature_verified_ignoring_expiry, agent, msg_meta
-            )
-        await _reject_task_request_context(
-            agent,
-            task_request,
-            msg_header,
-            msg_meta,
-            reason="context_verification_failed",
-            can_supersede_scheduled_run=can_supersede,
-            verified_scheduler_schedule_id=verified_sched_id,
-            issuer=raw_issuer,
-            context_root_task_id=raw_root_task_id,
-            context_conversation_id=raw_conversation_id,
-            schedule_id=raw_schedule_id,
-            from_permit=raw_from_permit,
-            error=str(exc),
+        identity = await resolve_meta_identity_strict_async(
+            self,
+            normalized_meta,
+            valid_at=message_stored_at,
+            reached_at=message_stored_at,
         )
-        return None
-    assert resolved is not None
-    context = resolved.context
+    except IdentityRejected as exc:
+        from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
 
-    unexpected_fields: tuple[str, ...] = ()
-    needs_system_resign = False
+        if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
+            from custom_transport.protocol1.durable_receiver import (
+                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                DeferDelivery,
+            )
+
+            self._logger.warning(
+                "Deferred task request admission because revocations are not current. "
+                "event=task_request_context_deferred agent_id=%s task_id=%s parent_task_id=%s "
+                "reason=%s conversation_id=%s",
+                getattr(self, "id", "-"),
+                task_request.task_id,
+                task_request.parent_task_id or "-",
+                exc.code,
+                getattr(normalized_meta, "conversation_id", None) or "-",
+            )
+            raise DeferDelivery(
+                delay_seconds=DEFAULT_REVOCATIONS_PAUSE_SECONDS,
+                reason=exc.code,
+                progressive=True,
+                max_delay_seconds=30.0,
+            ) from exc
+        reason = str(exc.code or exc or "invalid_context")
+        _log_task_request_context_rejected(
+            self,
+            task_request,
+            normalized_meta,
+            reason=reason,
+        )
+        return False, None, None, reason
+    except (ValueError, RuntimeError) as exc:
+        reason = str(getattr(exc, "code", None) or exc or "invalid_context")
+        _log_task_request_context_rejected(
+            self,
+            task_request,
+            normalized_meta,
+            reason=reason,
+        )
+        return False, None, None, reason
+
+    if identity is None:
+        if protocol1_custody and protocol1_origin in {"person_request", "schedule_run"}:
+            reason = (
+                "gateway_context_required"
+                if protocol1_origin == "person_request"
+                else "scheduler_context_required"
+            )
+            _log_task_request_context_rejected(
+                self,
+                task_request,
+                normalized_meta,
+                reason=reason,
+            )
+            return False, None, None, reason
+        return True, None, None, None
+
     if task_request.parent_task_id is None:
-        allowed, refusal_reason, unexpected_fields, needs_system_resign = (
-            await _check_top_level_identity(
-                agent,
-                task_request,
-                msg_meta,
-                resolved,
-                expected_request_binding=expected_request_binding,
-                allow_in_process_scheduler_task=allow_in_process_scheduler_task,
+        from_permit = bool(gw is not None and getattr(gw, "schedule_run", None) is not None)
+        conversation_id = getattr(normalized_meta, "conversation_id", None)
+        # Choose the binding check from the verified issuer; use protocol 1 origin only
+        # as an additional requirement (e.g. person_request must be gateway-issued, while
+        # gateway-signed autonomous cron frames with origin=schedule_run verify via task_request_access).
+        if (
+            protocol1_custody
+            and protocol1_origin == "person_request"
+            and identity.issuer != GATEWAY_ISSUER_ROLE
+        ):
+            decision = OwnershipDecision(False, "sender_not_gateway")
+        elif identity.issuer == GATEWAY_ISSUER_ROLE:
+            decision = task_request_access(
+                sender=identity,
+                task=task_request,
+                conversation_id=conversation_id,
             )
-        )
-    elif getattr(agent, "is_team_lead", False):
-        allowed, refusal_reason, needs_system_resign = (
-            await _check_team_lead_parented_identity(
-                agent,
-                task_request,
-                msg_meta,
-                resolved,
-                verified_parent_context=verified_parent_context,
+        elif identity.issuer == SCHEDULER_ISSUER_ROLE:
+            decision = scheduler_request_access(
+                sender=identity,
+                task_id=task_request.task_id,
+                conversation_id=conversation_id,
+                from_permit=from_permit,
             )
-        )
-    else:
-        # Worker-side parent lineage checks are outside this boundary; strict
-        # signature/expiry/team/permit verification above still applies.
-        allowed, refusal_reason = True, None
+        else:
+            decision = OwnershipDecision(False, "unsupported_context_issuer")
+        if not decision.allowed:
+            _log_task_request_context_rejected(
+                self,
+                task_request,
+                normalized_meta,
+                reason=decision.reason,
+                issuer=identity.issuer,
+                verified_person_id=identity.person_id,
+                root_task_id=identity.root_task_id,
+            )
+            return False, None, identity, decision.reason
 
-    if not allowed:
-        await _reject_task_request_context(
-            agent,
-            task_request,
-            msg_header,
-            msg_meta,
-            reason=refusal_reason or "context_rejected",
-            can_supersede_scheduled_run=(
-                context.issuer == ISSUER_SCHEDULER or resolved.from_permit
-            ),
-            verified_scheduler_schedule_id=(
-                context.schedule_id
-                if context.issuer == ISSUER_SCHEDULER or resolved.from_permit
-                else None
-            ),
-            verified_gateway_context=(
-                context if context.issuer == ISSUER_GATEWAY else None
-            ),
-            expected_task_id=(
-                expected_request_binding[0] if expected_request_binding is not None else None
-            ),
-            issuer=context.issuer,
-            context_root_task_id=context.root_task_id,
-            context_conversation_id=context.conversation_id,
-            schedule_id=context.schedule_id,
-            from_permit=resolved.from_permit,
-            unexpected_fields=unexpected_fields,
-        )
-        return None
-
-    admitted_meta = msg_meta
-    admitted_context = context
-    if needs_system_resign:
-        admitted_meta = await asyncio.to_thread(
-            sign_system_escalation,
-            agent,
-            msg_meta,
-            task_id=task_request.task_id,
-            parent_task_id=task_request.parent_task_id,
-            verified_identity=resolved,
-        )
-        if admitted_meta is not msg_meta:
-            resigned = await asyncio.to_thread(resolve_meta_identity_strict, agent, admitted_meta)
-            if resigned is not None:
-                admitted_context = resigned.context
-    report_verified_person_claim(
-        agent,
-        admitted_meta,
-        verified_person_id=admitted_context.person_id,
-        context_id=admitted_context.context_id,
-    )
-    return admitted_meta, admitted_context.person_id
+    return True, identity.person_id, identity, None
 
 
 async def _handle_task_request(
@@ -2037,12 +1811,29 @@ async def _handle_task_request(
     *,
     message_handled_at: Optional[str] = None,
     source_queue_name: Optional[str] = None,
-    expected_request_binding: Optional[tuple[str, str]] = None,
-    verified_parent_context: Optional[TaskContextV1] = None,
-    allow_in_process_scheduler_task: bool = False,
-) -> None:
+    message_stored_at: Optional[datetime] = None,
+    replay_admission: Any = None,
+    replay_ledger: Any = None,
+    protocol1_custody: bool = False,
+    awaiting_custody: bool = False,
+    protocol1_root_task_id: Optional[str] = None,
+    protocol1_origin: Optional[str] = None,
+    from_pool: bool = False,
+    thread_record: Any = None,
+    request_intent_text: Optional[str] = None,
+    request_deadline_at: Optional[str] = None,
+    request_deadline_rule: Optional[str] = None,
+) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
+
+    When ``replay_admission`` is supplied (protocol 1 ``task.request``, C41),
+    task state and the replay ledger entry commit atomically in one
+    transaction via ``add_task`` -> ``admit_protocol1_task_runtime``,
+    and rejections/duplicates record standalone replay before returning the
+    resulting ``ReplayStatus``. When ``protocol1_custody`` is True (Step 7a),
+    team_services owns custody: no ``runtime_task_custody`` reads or writes occur,
+    and ``awaiting_custody`` gates the first model turn until ``custody.confirmed``.
 
     Args:
         task_request (Task): The incoming Task object representing the request.
@@ -2057,8 +1848,27 @@ async def _handle_task_request(
         self._logger.error(
             f"Invalid task request content type: {type(task_request)}. Discarding."
         )
-        return
-    task_request = _drop_incoming_task_history(self, task_request)
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+
+    if replay_admission is not None and replay_ledger is not None:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        stored_digest = await asyncio.to_thread(
+            replay_ledger.lookup, replay_admission.replay_key
+        )
+        if stored_digest is not None:
+            return (
+                ReplayStatus.DUPLICATE
+                if stored_digest == replay_admission.frame_digest
+                else ReplayStatus.CONFLICT
+            )
+
+    # Keep the incoming Task untouched for top-level request binding checks so
+    # injected runtime-only fields (including forged files entries) are caught
+    # before stripping runtime-owned history entries on unsigned tasks.
+    raw_task_request = task_request
+    # Files entries are this runtime's own records (conversation_attachments).
+    task_request = without_incoming_files_entries(task_request)
 
     if (
         await self.task_manager.operations_runtime.run(
@@ -2073,40 +1883,145 @@ async def _handle_task_request(
             getattr(msg_header, "message_id", None),
             source_queue_name,
         )
-        return
-    custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
-    if custody is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+    if protocol1_custody:
+        # Team services owns custody for protocol 1 tasks (Step 7a / A2): never read/write runtime_task_custody.
+        custody: Optional[CustodyDecision] = CustodyDecision(True, "protocol1_team_services")
+    else:
+        custody = await _custody_for_new_task(self, task_request, msg_header, msg_meta, source_queue_name)
+        if custody is None:
+            return await _record_standalone_replay(replay_ledger, replay_admission)
 
     if await self.task_manager.operations_runtime.run(self.task_manager.is_buffer_full):
         await report_failed_admission(self, task_request, msg_header, msg_meta)
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
 
-    admitted_identity = await _admit_task_identity(
-        self,
-        task_request,
-        msg_header,
-        msg_meta,
-        expected_request_binding=expected_request_binding,
-        verified_parent_context=verified_parent_context,
-        allow_in_process_scheduler_task=allow_in_process_scheduler_task,
-    )
-    if admitted_identity is None:
-        return
-    msg_meta, owner_person_id = admitted_identity
+    # A maintenance run's escalation works for the maintenance schedule's owner,
+    # so its findings reach a person (task_context_runtime).
+    msg_meta = sign_system_escalation(self, msg_meta, task_id=task_request.task_id)
     normalized_meta = self._ensure_request_timezone(
         msg_meta,
         top_level_request=task_request.parent_task_id is None,
     )
-    if task_request.parent_task_id is None:
+    # Decided once, at admission, from verified identity only: fetch any missing
+    # issuer certificate or stale revocations once on the host loop (C12), then
+    # verify strictly against the JetStream stored timestamp (Decision 52) and
+    # enforce top-level task/scheduler binding without silent downgrade.
+    context_ok, owner_person_id, verified_identity, _rejection_reason = (
+        await _verify_task_request_context(
+            self,
+            raw_task_request,
+            normalized_meta,
+            message_stored_at=message_stored_at,
+            protocol1_custody=protocol1_custody,
+            protocol1_origin=protocol1_origin,
+            from_pool=from_pool,
+        )
+    )
+    if not context_ok:
+        from_protocol1_receiver = replay_admission is not None or (
+            isinstance(source_queue_name, str) and source_queue_name.startswith("protocol1:")
+        )
+        if from_protocol1_receiver:
+            from custom_transport.protocol1.durable_receiver import DeliveryRefused
+
+            raise DeliveryRefused(
+                "edge_not_allowed",
+                task_id=task_request.task_id,
+                notify_team_services=True,
+            )
+        if (
+            verified_identity is not None
+            and verified_identity.issuer == GATEWAY_ISSUER_ROLE
+            and verified_identity.root_task_id == task_request.task_id
+        ):
+            await self._send_task_error_response(
+                task_request, msg_header, msg_meta, REQUEST_CONTEXT_REJECTED_MESSAGE
+            )
+        else:
+            esc = getattr(normalized_meta, "manager_escalation", None)
+            reply_q_id = getattr(esc, "reply_question_id", None) if esc is not None else None
+            reply_worker_id = getattr(esc, "reply_worker_agent_id", None) if esc is not None else None
+            reply_worker_task = getattr(esc, "reply_worker_task_id", None) if esc is not None else None
+            bridge = getattr(self, "_protocol1_work_bridge", None)
+            send_answer = getattr(bridge, "send_task_answer", None)
+            if reply_q_id and reply_worker_id and reply_worker_task and callable(send_answer):
+                try:
+                    await send_answer(
+                        recipient_agent_id=str(reply_worker_id),
+                        question_id=str(reply_q_id),
+                        task_id=str(reply_worker_task),
+                        text=REQUEST_CONTEXT_REJECTED_MESSAGE,
+                    )
+                except Exception:
+                    self._logger.warning(
+                        "Failed to answer refused worker escalation question; dropping deferred escalation. "
+                        "event=task_request_context_rejected_answer_failed agent_id=%s task_id=%s question_id=%s",
+                        getattr(self, "id", "-"),
+                        task_request.task_id,
+                        reply_q_id,
+                        exc_info=True,
+                    )
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+    # Decision 43: a pool task.request carries no authority token until custody.confirmed.
+    # For a top-level pool task (e.g. heartbeat item or memory review), defer conversation
+    # ownership/file admission until custody.confirmed delivers the verified authority token.
+    defer_pool_root_turn_admission = (
+        protocol1_custody
+        and from_pool
+        and task_request.parent_task_id is None
+        and owner_person_id is None
+        and protocol1_origin != "system_work"
+    )
+    received_request_attachments: Optional[list[UserTaskAttachment]] = None
+    if task_request.parent_task_id is None and not defer_pool_root_turn_admission:
         admitted_request = await _admit_request_turn(
-            self, task_request, msg_header, msg_meta, normalized_meta, owner_person_id
+            self,
+            task_request,
+            msg_header,
+            msg_meta,
+            normalized_meta,
+            owner_person_id,
+            message_stored_at=message_stored_at,
         )
         if admitted_request is None:
-            return
-        task_request, normalized_meta = admitted_request
+            return await _record_standalone_replay(replay_ledger, replay_admission)
+        task_request, normalized_meta, received_request_attachments = admitted_request
 
-    async def admit(takeover_from: Optional[str]) -> bool:
+    replay_status_box: list[Any] = []
+    if protocol1_custody and awaiting_custody:
+        from custom_messages.wire.encoding import format_timestamp
+
+        awaiting_since: Optional[str] = format_timestamp(datetime.now(timezone.utc))
+    else:
+        awaiting_since = None
+
+    async def admit() -> bool:
+        if replay_admission is not None:
+            from custom_agents.task_manager import admit_task_with_replay
+
+            added, status = await self.task_manager.operations_runtime.run(
+                partial(admit_task_with_replay, self.task_manager),
+                task_request,
+                msg_header,
+                normalized_meta,
+                owner_person_id=owner_person_id,
+                handled_at=message_handled_at,
+                handled_queue_name=source_queue_name,
+                replay_admission=replay_admission,
+                protocol1_custody=protocol1_custody,
+                awaiting_custody=awaiting_custody if protocol1_custody else False,
+                awaiting_custody_since=awaiting_since,
+                protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
+                protocol1_origin=protocol1_origin if protocol1_custody else None,
+                thread_record=thread_record,
+                received_request_attachments=received_request_attachments,
+                request_intent_text=request_intent_text,
+                request_deadline_at=request_deadline_at,
+                request_deadline_rule=request_deadline_rule,
+            )
+            replay_status_box.append(status)
+            return bool(added)
         return await self.task_manager.operations_runtime.run(
             self.task_manager.add_task,
             task_request,
@@ -2115,42 +2030,147 @@ async def _handle_task_request(
             owner_person_id=owner_person_id,
             handled_at=message_handled_at,
             handled_queue_name=source_queue_name,
-            custody_takeover_from=takeover_from,
+            protocol1_custody=protocol1_custody,
+            awaiting_custody=awaiting_custody if protocol1_custody else False,
+            awaiting_custody_since=awaiting_since,
+            protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
+            protocol1_origin=protocol1_origin if protocol1_custody else None,
+            thread_record=thread_record,
+            received_request_attachments=received_request_attachments,
+            request_intent_text=request_intent_text,
+            request_deadline_at=request_deadline_at,
+            request_deadline_rule=request_deadline_rule,
         )
 
     admitted = await _admit_with_custody(
-        self, custody, admit, task_request.task_id, msg_header, source_queue_name
+        self, admit, msg_header, source_queue_name
     )
+    if replay_admission is not None and replay_status_box:
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        recorded_status = replay_status_box[-1]
+        if recorded_status in (ReplayStatus.DUPLICATE, ReplayStatus.CONFLICT):
+            return recorded_status
     if admitted is None:
-        return
+        return await _record_standalone_replay(replay_ledger, replay_admission)
     if not admitted:
         await report_failed_admission(
-            self, task_request, msg_header, normalized_meta, conversation_admitted=True,
+            self, task_request, msg_header, normalized_meta, conversation_admitted=not defer_pool_root_turn_admission,
         )
-        return
-    if not await apply_redispatch_notice(self, task_request.task_id, normalized_meta):
-        return
-    # Delegated work: tell the requester this worker holds the task, so it
-    # checks this worker and counts a move if the task changes workers.
-    await send_task_claim(
-        self,
-        task_id=task_request.task_id,
-        parent_task_id=task_request.parent_task_id,
-        header=msg_header,
-        meta=normalized_meta,
+        return await _record_standalone_replay(replay_ledger, replay_admission)
+    defer_takeover = bool(protocol1_custody and awaiting_custody)
+    redispatch_ok = (
+        await apply_redispatch_notice(
+            self,
+            task_request.task_id,
+            normalized_meta,
+            defer_scheduled_takeover=True,
+        )
+        if defer_takeover
+        else await apply_redispatch_notice(self, task_request.task_id, normalized_meta)
     )
-    if task_request.parent_task_id is None and getattr(
-        normalized_meta, "conversation_id", None
+    if not redispatch_ok:
+        return replay_status_box[-1] if replay_status_box else None
+    if not protocol1_custody:
+        # Legacy delegated work: tell the requester this worker holds the task.
+        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge._handle_task_request.
+        await send_task_claim(
+            self,
+            task_id=task_request.task_id,
+            parent_task_id=task_request.parent_task_id,
+            header=msg_header,
+            meta=normalized_meta,
+        )
+    if (
+        task_request.parent_task_id is None
+        and not defer_pool_root_turn_admission
+        and getattr(normalized_meta, "conversation_id", None)
     ):
-        record_task_conversation_history(
-            task_manager=self.task_manager,
+        # A task-manager change, so on its lane like every other one, not on the
+        # loop. A closure: the lane copies its arguments, and the manager is live.
+        await self.task_manager.operations_runtime.run(
+            partial(record_task_conversation_history, task_manager=self.task_manager),
             task_id=task_request.task_id,
             conversation_id=normalized_meta.conversation_id,
             followup_to_task_id=getattr(normalized_meta, "followup_to_task_id", None),
         )
 
     await check_queue_pressure(self)
-    schedule_pending_work(self)
+    if not (protocol1_custody and awaiting_custody):
+        schedule_pending_work(self)
+    return replay_status_box[-1] if replay_status_box else None
+
+
+async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
+    """Finish deferred binding and conversation/file admission for a Decision 43 root pool task after ``custody.confirmed``."""
+
+    info = await self.task_manager.operations_runtime.run(self.task_manager.get_task_info, task_id)
+    if info is None or info.task.parent_task_id is not None:
+        return True
+    stored_at = getattr(info.header, "stored_at", None)
+    clean_request = Task.model_validate(info.task.model_dump(include=HANDBACK_REQUEST_FIELDS))
+    if info.received_request_attachments is not None:
+        clean_request = clean_request.model_copy(
+            update={"attachments": list(info.received_request_attachments)},
+            deep=True,
+        )
+    context_ok, verified_owner, verified_identity, _rejection_reason = (
+        await _verify_task_request_context(
+            self,
+            clean_request,
+            info.meta,
+            message_stored_at=stored_at,
+            protocol1_custody=bool(info.protocol1_custody),
+            protocol1_origin=info.protocol1_origin,
+            from_pool=False,
+        )
+    )
+    if not context_ok:
+        # This worker is already the confirmed custody holder, so always emit a failed
+        # task.result (copy-first to work.team) to close custody and unblock the requester.
+        await self._send_task_error_response(
+            info.task,
+            info.header,
+            info.meta,
+            REQUEST_CONTEXT_REJECTED_MESSAGE,
+            custody_token=info.custody_token,
+        )
+        await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
+        return False
+    admitted = await _admit_request_turn(
+        self,
+        info.task,
+        info.header,
+        info.meta,
+        info.meta,
+        verified_owner,
+        message_stored_at=stored_at,
+    )
+    if admitted is None:
+        await self.task_manager.operations_runtime.run(self.task_manager.remove_task, task_id)
+        return False
+    updated_task, updated_meta, received_attachments = admitted
+
+    def _apply_admitted_root() -> None:
+        current = self.task_manager.get_task_info(task_id)
+        if current is None:
+            return
+        current.task = updated_task
+        current.meta = updated_meta
+        current.owner_person_id = verified_owner
+        if received_attachments is not None:
+            current.received_request_attachments = received_attachments
+        self.task_manager._persist_runtime_state()
+        if getattr(updated_meta, "conversation_id", None):
+            record_task_conversation_history(
+                task_manager=self.task_manager,
+                task_id=task_id,
+                conversation_id=updated_meta.conversation_id,
+                followup_to_task_id=getattr(updated_meta, "followup_to_task_id", None),
+            )
+
+    await self.task_manager.operations_runtime.run(_apply_admitted_root)
+    return True
 
 
 async def _admit_request_turn(
@@ -2160,29 +2180,39 @@ async def _admit_request_turn(
     msg_meta: MessageMeta,
     normalized_meta: MessageMeta,
     owner_person_id: Optional[str],
-) -> Optional[tuple[Task, MessageMeta]]:
-    """A top-level request with the files admission keeps, and its meta once its turn is recorded.
+    *,
+    message_stored_at: Optional[datetime] = None,
+) -> Optional[tuple[Task, MessageMeta, Optional[list[UserTaskAttachment]]]]:
+    """A top-level request with the files admission keeps, its meta once its turn is recorded, and original attachments when any were dropped.
 
     The files go through the one admission rule
     (``conversation_attachments.admit_request_files``) in a thread, because
-    it verifies the signed context and reads the upload folders' settings.
+    it verifies the authority token and resolves each record's path on the
+    file system.
     The task then holds only the kept files, plus the record of how many
     were dropped, which ``add_task`` saves with it; the turn records exactly
     those files and whether all of the request's files were kept
-    (``ensure_task_conversation_context``). None when the request names
-    someone else's conversation: it is refused here with an error response.
+    (``ensure_task_conversation_context``, on the task manager's lane).
+    None when the request names someone else's conversation: it is refused
+    here with an error response.
     """
 
+    original_attachments = list(task_request.attachments or [])
     request_files = await asyncio.to_thread(
         admit_request_files,
         task_request,
         normalized_meta,
         team_id=str(self.team_id or ""),
         person_id=owner_person_id,
-        folders=partial(UploadFolders.for_agent, self),
+        upload_folder=partial(UploadFolder.for_agent, self),
+        agent=self,
+        valid_at=message_stored_at,
+        reached_at=message_stored_at,
     )
-    try:
-        meta = ensure_task_conversation_context(
+    received_attachments = original_attachments if request_files.not_kept > 0 else None
+
+    def join_conversation() -> Any:
+        return ensure_task_conversation_context(
             conversation_store=self._conversation_store,
             team_id=self.team_id,
             owner_agent_id=self.id,
@@ -2192,28 +2222,21 @@ async def _admit_request_turn(
             msg_meta=normalized_meta,
             owner_person_id=owner_person_id,
             owner_named_agent_type=self.named_agent_type,
+            deleted_by_cleanup=partial(followup_conversation_deleted, self),
             request_files=request_files,
         )
+
+    try:
+        # Its writes block, more so on a slow disk, so they run on the task
+        # manager's lane, not on the loop that handles the agent's messages;
+        # the lane runs one operation at a time, which keeps two requests'
+        # turns in one conversation in order as the loop did.
+        meta = await self.task_manager.operations_runtime.run(join_conversation)
     except ValueError as exc:
         self._logger.warning(f"[{self.id}] Rejecting task {task_request.task_id}: {exc}")
         await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
-    return request_files.task, meta
-
-
-async def _handle_delivery_receipt(
-    self,
-    *,
-    receipt: DeliveryReceipt,
-    msg_header: MessageHeader,
-    msg_meta: MessageMeta,
-) -> None:
-    await handle_delivery_receipt(
-        self,
-        receipt=receipt,
-        msg_header=msg_header,
-        msg_meta=msg_meta,
-    )
+    return request_files.task, meta, received_attachments
 
 
 @staticmethod
@@ -2265,8 +2288,12 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         ):
             return False
 
+        shutdown_cancelled = False
         try:
-            await self._announce_execution_state()
+            lanes = getattr(self, "_execution_lanes", None)
+            mark_announced = getattr(lanes, "mark_announced", None)
+            if not callable(mark_announced) or mark_announced(lane):
+                await self._announce_execution_state()
             task_result: Union[
                 Task,
                 TaskQuery,
@@ -2282,6 +2309,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         except asyncio.CancelledError:
             # Runtime shutdown cancels this owner; a user stop cancels its child turn.
             if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                shutdown_cancelled = True
                 raise
             await handle_interrupted_turn(
                 self, task_id=next_task_id, task_info=task_info
@@ -2303,6 +2331,10 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         except Exception as e:
             await fail_task_after_turn_error(self, next_task_id, task_info, e)
         finally:
+            if not shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+                await maybe_run_post_steering_turn_check(self, next_task_id)
             await self._refresh_self_agent_state()
 
     return True
@@ -2395,6 +2427,8 @@ async def _apply_task_processing_result(
                     team_id=self.team_id,
                     named_agent_type=self.named_agent_type,
                     summary_generator=self._conversation_summary_generator,
+                    publish=getattr(self, "_publish_turn_outbound", None),
+                    agent_name=getattr(self, "name", None),
                 )
                 await self._notify_context_after_turn(
                     task_info=task_info,
@@ -2472,15 +2506,13 @@ async def _apply_task_processing_result(
         )
         return
 
-    if isinstance(task_result, DurableWaitPaused):
+    if isinstance(task_result, TaskSteering):
         self._logger.info(
-            "Task %s paused on durable wait (%s: %s).",
-            task_id,
-            task_result.kind,
-            task_result.wait_id,
+            "Task %s generated TaskSteering: %s", task_id, task_result.steering_id
         )
-        # durable_wait_runtime.pause_for_durable_wait persisted WAITING before
-        # post-WAITING hooks ran; a fast resolution may already have resumed it.
+        # send_interrupt_request_for_result already persisted WAITING for the local
+        # wait; nothing is published. A fast local decision may already have resumed
+        # this task.
         return
 
 
@@ -2649,29 +2681,49 @@ async def _handle_task_response(
 
     # Update subtask payload first; terminal state changes are compare-and-set
     # so a late timeout cannot overwrite a completed worker response.
+    raw_answer = sub_task_response.answer
+    normalized_answer = raw_answer.answer if isinstance(raw_answer, TaskAnswer) else raw_answer
     subtask_info = await self.task_manager.operations_runtime.run(
         self.task_manager.update_task_result,
         subtask_info.task.task_id,
         TaskResultUpdate(
-            answer=sub_task_response.answer,
+            answer=normalized_answer,
             errors=sub_task_response.errors,
             failure=sub_task_response.failure,
         ),
     )
     if subtask_info is None:
         return
+    from custom_agents.shared_work_context import (
+        SUBTASK_COORDINATION_SUMMARY_EVENT,
+        extract_coordination_events_from_task,
+        render_coordination_events_line,
+    )
+
     if sub_task_response.execution_history:
-        subtask_info = await self.task_manager.operations_runtime.run(
-            self.task_manager.update_task_result,
-            subtask_info.task.task_id,
-            TaskResultUpdate(
-                execution_history=self._task_response_history_transport_copy(
-                    sub_task_response
-                )
-            ),
-        )
-        if subtask_info is None:
-            return
+        # C54: Protocol 1 decoded coordination entries are appended (never passed to
+        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved!
+        non_coord_history = [
+            entry
+            for entry in sub_task_response.execution_history
+            if not (
+                isinstance(getattr(entry, "details", None), dict)
+                and entry.details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
+            )
+        ]
+        if non_coord_history:
+            history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            subtask_info = await self.task_manager.operations_runtime.run(
+                self.task_manager.update_task_result,
+                subtask_info.task.task_id,
+                TaskResultUpdate(
+                    execution_history=self._task_response_history_transport_copy(
+                        history_source
+                    )
+                ),
+            )
+            if subtask_info is None:
+                return
     if sub_task_response.task_plan:
         await self.task_manager.operations_runtime.run(
             self.task_manager.set_task_plan,
@@ -2716,6 +2768,39 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
+    subtask_coordination = extract_coordination_events_from_task(sub_task_response)
+    if subtask_coordination:
+        coord_line = render_coordination_events_line(subtask_coordination)
+        if coord_line:
+            await self.task_manager.operations_runtime.run(
+                partial(
+                    self.task_manager.append_history_entry,
+                    subtask_info.task.task_id,
+                    f"Coordination: {coord_line}",
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    agent_name=msg_meta.from_agent_name,
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": subtask_coordination,
+                    },
+                )
+            )
+            await self.task_manager.operations_runtime.run(
+                partial(
+                    self.task_manager.append_history_entry,
+                    parent_task_id,
+                    f"Subtask {subtask_info.task.task_id} coordination: {coord_line}",
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    related_task_id=subtask_info.task.task_id,
+                    agent_name=msg_meta.from_agent_name,
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": subtask_coordination,
+                    },
+                )
+            )
     if next_state == ProgressState.PAUSED:
         paused_trigger = (
             self._recoverable_trigger_from_task_history(sub_task_response)
@@ -2831,3 +2916,17 @@ async def _handle_task_response(
         ):
             return
     await self._resume_parent_task_if_ready(parent_task_id)
+
+
+def register_pool_root_finalizer_hook() -> None:
+    """Register the confirmed pool root-task finalizer (one-way import into ``protocol1_work``)."""
+
+    from custom_agents.protocol1_work import register_pool_root_finalizer
+
+    register_pool_root_finalizer(finalize_confirmed_pool_root_task)
+
+
+import sys as _sys  # noqa: E402
+
+if "custom_agents.protocol1_work" in _sys.modules:
+    register_pool_root_finalizer_hook()

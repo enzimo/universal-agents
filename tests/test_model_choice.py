@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from strands.interrupt import InterruptException
 
 # Runtime composition installs the cycle-free catalog lookup the services use.
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
@@ -168,8 +169,8 @@ def _notices(agent: SimpleNamespace, person_id: str, roles: tuple[str, ...]) -> 
 
 def _waits_for_inbox(agent: SimpleNamespace, change_id: str) -> ToolCall:
     call = ToolCall()
-    waiting = run_apply_change(agent, change_id, call)
-    assert waiting["status"] == "waiting", waiting
+    with pytest.raises(InterruptException):
+        run_apply_change(agent, change_id, call)
     return call
 
 
@@ -287,12 +288,12 @@ def test_only_administrators_hold_model_choice_even_with_a_grant(tmp_path: Path)
 def test_one_time_model_choice_grant_applies_once_then_opens_inbox_and_preserves_admin_grant(
     tmp_path: Path,
 ) -> None:
-    """F13 / A1 / C01: one-time fn:model_choice applies once, then opens Inbox; admin person grant keeps its use (std:admin)."""
+    """One-time fn:model_choice applies once via decide_held_change, then opens Inbox; std:admin keeps admin grant."""
 
     agent = _agent(tmp_path)
     service = access_runtime.runtime_requests(agent).service
     admin = owner(agent)
-    work_id = agent.task_manager.meta.gateway_context.task_context.context.context_id
+    work_id = agent.task_manager.meta.gateway_context.task_context.bound_to.request_id
 
     agent_grant = service.grant_by_person(
         admin,
@@ -311,8 +312,6 @@ def test_one_time_model_choice_grant_applies_once_then_opens_inbox_and_preserves
             created_at_utc=service.clock(),
         ),
     )
-    # Administrator also holds a one-time person grant: std:admin already permits the person side,
-    # so under the unified rule this grant keeps its use while the agent's one-time grant is spent.
     admin_grant = service.grant_by_person(
         admin,
         GrantV1(
@@ -331,7 +330,7 @@ def test_one_time_model_choice_grant_applies_once_then_opens_inbox_and_preserves
     )
 
     first_plan = _model_switch(agent)
-    applied = run_apply_change(agent, first_plan["change_id"], _NoPause("tooluse_mc_1"))
+    applied = run_apply_change(agent, first_plan["change_id"], ToolCall("tooluse_mc_1"))
     assert applied["status"] == "applied", applied
     assert applied["approval"]["mode"] == "held_access"
     assert service.store.get(agent_grant.grant_id).uses_remaining == 0
@@ -342,7 +341,7 @@ def test_one_time_model_choice_grant_applies_once_then_opens_inbox_and_preserves
     waiting_call = _waits_for_inbox(agent, second_plan["change_id"])
     assert stored_request(agent, waiting_call).change.kind == MODEL_CHOICE_CHANGE_KIND
 
-    # A call routed to the Inbox (a mixed plan beyond model_choice) leaves a fresh one-time grant untouched.
+    # A mixed plan routed to the Inbox leaves a fresh one-time model_choice grant untouched.
     fresh_grant = service.grant_by_person(
         admin,
         GrantV1(

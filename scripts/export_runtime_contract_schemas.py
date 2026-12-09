@@ -1,4 +1,4 @@
-"""Export/check the transport and recovery contracts used by runtime adapters."""
+"""Export/check the recovery and scheduled-worker contracts used by runtime adapters."""
 
 import argparse
 from pathlib import Path
@@ -8,7 +8,6 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from custom_messages.contracts.envelope_v1 import MessageEnvelope  # noqa: E402
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3  # noqa: E402
 from custom_messages.contracts.schedule_worker_v1 import (  # noqa: E402
     AgentLaunchV1, AgentCreationResultV1, ScheduleWorkerBindingV1,
@@ -22,7 +21,6 @@ def render_schema_files() -> dict[str, str]:
     files = {}
     # Each area is rendered in one call so its manifest lists every schema.
     contracts: list[tuple[str, int, tuple[type[BaseModel], ...]]] = [
-        ("transport", 1, (MessageEnvelope,)),
         ("runtime-snapshots", 3, (RuntimeSnapshotV3,)),
         ("scheduled-workers", 1, (
             AgentLaunchV1, AgentCreationResultV1, ScheduleWorkerBindingV1,
