@@ -160,7 +160,6 @@ class GatewaySessionService:
             thread_id=existing.thread_id,
             status=existing.status,
             owner_canonical_user_id=existing.owner_canonical_user_id,
-            parallel_thread=None,
         )
         return self._repository.get_session(session_key)
 

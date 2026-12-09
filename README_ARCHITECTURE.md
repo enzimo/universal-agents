@@ -568,37 +568,45 @@ is carried by the team transfer.
 **Parallel threads.** Web Chat's **Run concurrently** switch is a setting of
 each thread (owner, 2026-10-29), stored on its gateway session
 (`gateway_sessions.parallel_thread`; internally such a thread is a parallel
-thread). The person changes it through the thread update route, and
+thread). New threads and sessions across Web Chat and other chat apps default
+to **Run concurrently** on (`parallel_thread = 1`) while keeping the fixed
+four-lane cap (`MAX_PARALLEL_LANES = 4`). Existing persisted sessions from an
+in-place upgrade keep their stored `parallel_thread` value (`0` for pre-0.10
+rows until the person turns the switch on or starts a new chat), whereas
+sessions created by a team-transfer import start with the concurrent default
+because team transfer does not carry per-thread UI settings. The person changes
+the setting in Web Chat through the thread update route, and
 `set_session_parallel` saves it in one conditional update that refuses while
 a request is open in the thread's conversation (the durable running-request
-record, `open_request_session_keys` on every event page). Why the lock: a
+record, `open_request_session_keys` on every event page); routine session
+upserts never modify `parallel_thread` on existing rows. Why the lock: a
 message sent while a request is open is guidance for that request and reaches
 it in its own lane, so a change then could not apply to anything the person
 sees. The gateway gives each request the setting it has when the request is
 recorded as open (`GatewayContext.parallel_thread`), read after admission so a
 change saved during the person-setup check is not missed. Messages carry no
 setting, the thread keeps its conversation and model history either way, and
-new threads (New Chat, `/new`) start with it off. The
+new threads (New Chat, `/new`) start with it on. The
 team lead runs each such request in an execution lane of its own
 (`custom_agents.execution_lanes` decides the lane,
 `custom_agents.execution_lanes_runtime` runs the lanes,
 `runtime_hosting.agent_execution` allows one turn per lane): its
 turns run at the same time as the main lane's and other parallel lanes', up to
 four lanes at once, while one request's turns still run one at a time. A
-schedule or Objective work created in a parallel thread copies that request's
+schedule or Objective work created in a concurrent thread inherits that request's
 context, mark included (`custom_tools.providers.schedules`, the turn action
 outbox), so each of its runs gets a parallel lane of its own and counts toward
 the limit (owner, 2026-10-28: work set up from a parallel thread runs in
 parallel). That copy is the setting at creation: turning the thread's switch
 off later leaves such work concurrent, and work made while it was off stays
-ordinary (owner, 2026-10-29), because the scheduler claims runs from the
+sequential (owner, 2026-10-29), because the scheduler claims runs from the
 schedule row without asking the gateway. Its runs may therefore overlap a new request in the same thread;
 repeated runs of one schedule do not, because the scheduler skips a fire while
-the previous run is active. All other work (ordinary chats, New Chat, `/new`,
-schedules created elsewhere, heartbeat runs, other chat apps, and every
-worker) shares the main lane, one turn at a time, as before.
-Why: by turning Run concurrently on the person says the thread's requests do
-not overlap their other work (owner, 2026-10-27). Overlapping changes are checked
+the previous run is active. Work without the mark (threads switched off in Web
+Chat, pre-upgrade sessions until `/new` or New Chat, schedules created in
+sequential threads, heartbeat runs, maintenance schedules, and every worker)
+shares the main lane, one turn at a time.
+Overlapping changes are checked
 across all six change-ledger record kinds: personal knowledge pages, pinned
 memory facts, schedules, Objectives, heartbeat items, and workspace files
 (`file_write` / `file_move`). Team knowledge pages stay outside the change
@@ -612,7 +620,9 @@ checks off with `agent.request_conflict_checks`), and checks live coordination
 claims (`shared_work` -> `record_busy`). All five structured stores also enforce
 optimistic version checks (`changed_since_read`, while files have no version
 check). Shell and Python commands are not checked by the change ledger and see
-only a coordination-claims pre-check (skipped when `claims_seen=true`). Steering
+only a coordination-claims pre-check (skipped when `claims_seen=true`), so
+people should turn **Run concurrently** off for a chat whose shell or Python
+work intentionally overlaps other work. Steering
 turns for a `Run concurrently` thread run on that thread's own parallel lane
 (ordered first when one of the four `MAX_PARALLEL_LANES = 4` slots frees up),
 while steering for an ordinary thread stays serialized at the front of
@@ -677,15 +687,9 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   `scheduled_runtime._schedule_claim_scope` limits the claim to such rows. At
   the limit of four, such a run waits in the queue like any other parallel
   request.
-- A thread's Run concurrently setting turns off when `/switch_conversation`
-  or `/switch_topic` moves it to another conversation, and the reply says so
-  (`GatewaySessionService.switch_conversation`). The setting is the person's
-  word that the thread's own conversation does not overlap their other work,
-  and an older conversation may be continued elsewhere. Web Chat, the only
-  place a person changes the setting, does not offer these commands. A Web
-  Chat thread reaches them only after the debug-only `/switch_session` moves
-  it to Telegram, Discord or the command line, where the setting can no
-  longer be changed; the owner kept the rule for that case (2026-10-29).
+- `/switch_conversation` and `/switch_topic` (`GatewaySessionService.switch_conversation`)
+  preserve the session's `parallel_thread` setting: concurrent sessions stay
+  concurrent and threads explicitly toggled off stay off.
 Cancellation retains history and stops attached work; resume refuses unresolved
 approvals, questions, delegation and runtime review. Pause notices identify the task and affected
 worker. Settings also pages finished task results across agents, including

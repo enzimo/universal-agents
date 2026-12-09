@@ -165,7 +165,6 @@ class SessionRepository(Protocol):
         thread_id: str | None = None,
         status: str | None = None,
         owner_canonical_user_id: str | None = None,
-        parallel_thread: bool | None = None,
     ) -> None:
         """Save a session and make it its chat's current one (the person's own chat traffic only).
 

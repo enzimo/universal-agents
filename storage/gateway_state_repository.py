@@ -394,7 +394,6 @@ class GatewayStateRepository(
         thread_id: Optional[str] = None,
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: Optional[bool] = None,
     ) -> None: ...
 
     def upsert_session_without_switching_chat(
@@ -2534,14 +2533,15 @@ class _RelationalGatewayStateRepository:
         thread_id: Optional[str] = None,
         status: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: Optional[bool] = None,
     ) -> None:
         """Save a session and make it its chat's current one: for the person's own chat traffic.
 
         When the saved session has a full chat route (channel, user and chat),
         the person's next message in that chat goes to it
         (``gateway_channel_sessions``). Fields left ``None`` keep their saved
-        values. Writes that are not the person's own chat traffic use
+        values. ``parallel_thread`` is never modified on update (changed only
+        through ``set_session_parallel``); brand-new rows default to 1. Writes
+        that are not the person's own chat traffic use
         ``upsert_session_without_switching_chat``.
         """
 
@@ -2558,7 +2558,6 @@ class _RelationalGatewayStateRepository:
                 thread_id=thread_id,
                 status=status,
                 owner_canonical_user_id=owner_canonical_user_id,
-                parallel_thread=parallel_thread,
                 switch_chat=True,
             )
             transaction.commit()
@@ -2618,7 +2617,6 @@ class _RelationalGatewayStateRepository:
         status: Optional[str],
         owner_canonical_user_id: Optional[str],
         switch_chat: bool,
-        parallel_thread: Optional[bool] = None,
     ) -> None:
         existing = self.get_session(session_key)
         updated_at = utc_now_iso()
@@ -2628,17 +2626,9 @@ class _RelationalGatewayStateRepository:
             if owner_canonical_user_id is not None
             else (existing.owner_canonical_user_id if existing else None)
         )
-        # Omit parallel_thread from DO UPDATE SET when parallel_thread is None so
-        # a concurrent set_session_parallel commit between get_session and this
-        # write is never overwritten (C05); brand-new rows insert 1 (default on).
-        parallel_update_sql = (
-            ",\n                    parallel_thread = excluded.parallel_thread"
-            if parallel_thread is not None
-            else ""
-        )
-        insert_parallel_value = (
-            1 if (parallel_thread if parallel_thread is not None else True) else 0
-        )
+        # Never touch parallel_thread in DO UPDATE SET so a concurrent
+        # set_session_parallel commit between get_session and this write can
+        # never be overwritten (C05/C13); brand-new rows insert 1 (default on).
         with self._connect() as conn:
             conn.execute(
                 f"""
@@ -2648,7 +2638,7 @@ class _RelationalGatewayStateRepository:
                     channel_name, user_id, chat_id, thread_id, owner_canonical_user_id,
                     status, created_at, updated_at, parallel_thread
                 )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 1)
                 ON CONFLICT(session_key) DO UPDATE SET
                     session_alias = excluded.session_alias,
                     conversation_id = excluded.conversation_id,
@@ -2660,7 +2650,7 @@ class _RelationalGatewayStateRepository:
                     thread_id = excluded.thread_id,
                     owner_canonical_user_id = excluded.owner_canonical_user_id,
                     status = excluded.status,
-                    updated_at = excluded.updated_at{parallel_update_sql}
+                    updated_at = excluded.updated_at
                 """,
                 (
                     session_key,
@@ -2694,7 +2684,6 @@ class _RelationalGatewayStateRepository:
                     else (existing.status if existing else "active"),
                     created_at,
                     updated_at,
-                    insert_parallel_value,
                 ),
             )
             conn.commit()

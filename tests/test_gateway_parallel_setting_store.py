@@ -117,7 +117,7 @@ def test_stale_missing_and_archived_threads_are_refused_and_new_ones_start_on(se
 
 
 def test_upsert_session_preserves_concurrent_set_session_parallel_write(settings, monkeypatch) -> None:
-    """C05: upsert_session(parallel_thread=None) must never overwrite a concurrent switch change."""
+    """C05/C13: upsert_session must never overwrite a concurrent switch change."""
 
     repo = _repository(settings)
     assert repo.get_session(SESSION).parallel_thread is True
@@ -146,7 +146,6 @@ def test_upsert_session_preserves_concurrent_set_session_parallel_write(settings
         user_id="alice",
         chat_id="web-chat",
         owner_canonical_user_id="alice",
-        parallel_thread=None,
     )
     assert raced is True
     after = real_get(SESSION)
