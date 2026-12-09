@@ -97,28 +97,40 @@ def test_onboarding_web_does_not_import_team_transfer() -> None:
     assert violations == []
 
 
-def test_importing_onboarding_web_server_does_not_load_onboarding_import() -> None:
-    """Importing onboarding_web.server never loads team_transfer.onboarding_import or review/service modules.
+def test_importing_onboarding_web_server_pins_allowed_transitive_team_transfer_modules() -> None:
+    """Importing onboarding_web.server never loads onboarding_import/review/service/credential_handover
+    and pins the exact set of transitive team_transfer modules still reachable on release/0.10.
 
-    Note: on release/0.10 (without transfer_codec), assistant_gateway.application still imports
-    team_transfer.export_requests, so this probe specifically verifies that onboarding_web does
-    not pull in onboarding_import, review_session, review, service, or credential_handover.
+    On release/0.10 (without transfer_codec), assistant_gateway.application still imports
+    team_transfer.export_requests and custom_agents.internal_improvement_runtime still imports
+    team_transfer.review_cleanup. Pinning the exact allowed transitive set ensures no new
+    indirect team_transfer dependency creeps into onboarding_web.server.
     """
 
     probe = """
 import sys
 import assistant_gateway.onboarding_web.server
 
-forbidden = (
-    "team_transfer.onboarding_import",
-    "team_transfer.review",
-    "team_transfer.review_session",
-    "team_transfer.service",
-    "team_transfer.credential_handover",
-)
-loaded = sorted(name for name in sys.modules if name in forbidden)
-if loaded:
-    raise SystemExit("onboarding_web.server import loaded forbidden team_transfer modules: " + ", ".join(loaded))
+allowed = {
+    "team_transfer",
+    "team_transfer.container",
+    "team_transfer.crypto",
+    "team_transfer.errors",
+    "team_transfer.export_requests",
+    "team_transfer.format",
+    "team_transfer.private_files",
+    "team_transfer.review_cleanup",
+    "team_transfer.sections",
+    "team_transfer.team_ids",
+}
+loaded = {
+    name
+    for name in sys.modules
+    if name == "team_transfer" or name.startswith("team_transfer.")
+}
+unexpected = sorted(loaded - allowed)
+if unexpected:
+    raise SystemExit("onboarding_web.server import loaded unexpected team_transfer modules: " + ", ".join(unexpected))
 """
     completed = subprocess.run(
         [sys.executable, "-c", probe],
