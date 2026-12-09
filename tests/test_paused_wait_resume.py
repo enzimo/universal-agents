@@ -191,6 +191,7 @@ def _fake_agent(manager: TaskManager, *, interrupt_id: str | None = "i-wait") ->
     if interrupt_id is not None:
         sessions[TASK] = SimpleNamespace(
             task_id=TASK,
+            msg_meta=None,
             interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )

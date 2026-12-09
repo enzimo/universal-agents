@@ -103,7 +103,7 @@ def pause_on_setup(
         )
     )
     agent._interrupted_turn_sessions[task_id] = SimpleNamespace(
-        task_id=task_id, interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
+        task_id=task_id, msg_meta=None, interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
         strands=SimpleNamespace(replace_before_next_turn=True),
     )
 
@@ -332,7 +332,7 @@ async def test_an_answer_the_sdk_cannot_take_resumes_the_task_from_a_note_and_dr
     lead, woken, monkeypatch, caplog
 ) -> None:
     monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", lambda agent, run: RESULT)
-    monkeypatch.setattr(task_steering_runtime, "_build_interrupt_response_blocks", lambda session, steering: [])
+    monkeypatch.setattr(task_steering_runtime, "_build_interrupt_response_blocks", lambda session, steering, **_kw: [])
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
     queue_another_task(lead)
@@ -382,9 +382,9 @@ async def test_other_answers_keep_their_handling_in_those_branches(lead, woken, 
     lead._pending_interrupt_responses[TASK] = text_answer()
     if branch == "answer_not_converted":
         lead._interrupted_turn_sessions[TASK] = SimpleNamespace(
-            task_id=TASK, interrupts=[SimpleNamespace(interrupt_id="i1")], strands=SimpleNamespace(replace_before_next_turn=True)
+            task_id=TASK, msg_meta=None, interrupts=[SimpleNamespace(interrupt_id="i1")], strands=SimpleNamespace(replace_before_next_turn=True)
         )
-        monkeypatch.setattr(task_steering_runtime, "_build_interrupt_response_blocks", lambda session, steering: [])
+        monkeypatch.setattr(task_steering_runtime, "_build_interrupt_response_blocks", lambda session, steering, **_kw: [])
 
     await resume_interrupted_task_turn(lead, TASK)
 

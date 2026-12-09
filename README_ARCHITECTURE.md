@@ -6421,8 +6421,12 @@ Limits:
 
 ### Model provider keys
 
-Model keys belong to an endpoint *address* (scheme, host and port,
-`model_providers/endpoints.py`), never to a provider name: well-known
+Model keys belong to an endpoint *address* (scheme, host and port, normalized
+and validated by the stdlib-only `custom_messages/endpoints.py` so contracts
+can share `EndpointKind`, `checked_endpoint_url`, and `endpoint_address`
+without importing `model_providers`; `model_providers/endpoints.py` imports
+downward from `custom_messages/endpoints.py` and owns the well-known provider
+tables and `ModelEndpoint`), never to a provider name: well-known
 providers have one fixed address each, and the OpenAI-compatible endpoint
 (`llm.litellm_api_base`, which can be switched) and an OpenAI-compatible
 embedding service have their configured one. A key entered for one address
