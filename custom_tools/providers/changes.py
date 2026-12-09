@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -45,6 +46,7 @@ from access_control.identity import IdentityRejected
 from access_control.requests import AccessRequests, refused_when_applied_text
 from custom_agents.change_followups import after_saved_change
 from custom_messages.contracts.access_v2 import (
+    AccessDecisionV1,
     AccessRequestStatus,
     AccessRequestV1,
     ChangeApprovalMode,
@@ -144,14 +146,17 @@ def _request_for_change(
     return latest
 
 
-def _waiting_request(
-    agent: Any, requests: AccessRequests, proposal: ChangeProposalV1, reason: str, tool_context: ToolContext
-) -> AccessRequestV1 | ChangeApproval:
-    """The change request for this tool call, or an approval when access is already held.
+def _tool_call_arguments(tool_context: ToolContext, change_id: str) -> Mapping[str, Any]:
+    raw_input = tool_context.tool_use.get("input") if isinstance(tool_context.tool_use, Mapping) else None
+    if isinstance(raw_input, Mapping):
+        return raw_input
+    return {"change_id": change_id}
 
-    Found by the tool call's id first (a resumed call), then by the change id
-    (a request a workflow's batch made); otherwise a new request is made.
-    """
+
+def _existing_request_for_call(
+    agent: Any, requests: AccessRequests, proposal: ChangeProposalV1, tool_context: ToolContext
+) -> tuple[Any, Any, str | None, str | None, AccessRequestV1 | None]:
+    """Resolve call identity and find an existing change request by tool-use id or change id."""
 
     from custom_agents.access_runtime import runtime_access, task_access
 
@@ -162,28 +167,128 @@ def _waiting_request(
             team_id=requests.service.team_id, agent_id=principal.agent_id, task_id=task_id, tool_use_id=tool_use_id
         )
         if existing is not None:
-            return existing
+            return principal, person, task_id, tool_use_id, existing
     found = _request_for_change(requests, principal.agent_id, task_id, proposal)
-    if found is not None:
-        return found
-    _task, meta = active_task_context(agent)
-    outcome = requests.submit_change(
-        requester=principal,
-        person=person,
-        proposal=proposal,
-        reason=reason,
-        task_id=task_id,
-        conversation_id=getattr(meta, "conversation_id", None),
-        tool_use_id=tool_use_id,
+    return principal, person, task_id, tool_use_id, found
+
+
+def _access_denied_result(decision: AccessDecisionV1, *, note: str | None = None) -> dict[str, Any]:
+    refusal: dict[str, Any] = {
+        "status": "access_denied",
+        "reason": decision.reason,
+        "next_step": decision.next_step,
+        "tool_id": decision.tool_id,
+        "operation": decision.operation,
+        "level": decision.level.value,
+    }
+    if note:
+        refusal["note"] = note
+    return refusal
+
+
+def _consume_held_change_access(
+    agent: Any, proposal: ChangeProposalV1, *, arguments: Mapping[str, Any]
+) -> AccessDecisionV1 | None:
+    """Atomically consume one-time ``fn:changes`` and change-target grants right before a ``held_access`` apply.
+
+    ``AccessDecisionHook`` checks ``apply_change`` with ``consume=False``
+    (``DEFERRED_CONSUME_FUNCTIONS``) and ``AccessRequests.submit_change`` checks
+    the change target non-consumingly via ``holds()``, so calls routed to the
+    Inbox or refused during ``adapter.describe`` burn nothing. Right before
+    ``adapter.apply`` on the ``held_access`` path, ``decide_held_change``
+    re-evaluates and consumes both together in one all-or-nothing write.
+    Returns the refusing ``AccessDecisionV1`` when denied, or None when allowed.
+    """
+
+    from custom_agents.access_runtime import decide_held_change
+
+    decision = decide_held_change(
+        agent, change_id=proposal.change_id, change_kind=proposal.kind, arguments=arguments
     )
-    if outcome.already_held or outcome.request is None:
-        return ChangeApproval(
+    if decision is None or decision.allowed:
+        return None
+    return decision
+
+
+def _changes_still_allowed(agent: Any, change_id: str, *, arguments: Mapping[str, Any]) -> bool:
+    """Read-only check whether ``apply_change`` (``fn:changes``) itself is still allowed."""
+
+    from custom_agents.access_runtime import decide_call
+
+    decision = decide_call(agent, "apply_change", arguments)
+    return decision is None or decision.allowed
+
+
+def _apply_or_fallback_held_change(
+    agent: Any,
+    adapter: ChangeAdapter,
+    requests: AccessRequests,
+    *,
+    principal: Any,
+    person: Any,
+    proposal: ChangeProposalV1,
+    reason: str,
+    task_id: str | None,
+    conversation_id: str | None,
+    tool_use_id: str | None,
+    arguments: Mapping[str, Any],
+) -> dict[str, Any] | _Applied | AccessRequestV1:
+    """Apply a held-access change after atomic consumption, or open an Inbox request if the target grant ran out."""
+
+    denied = _consume_held_change_access(agent, proposal, arguments=arguments)
+    if denied is None:
+        approval = ChangeApproval(
             ChangeApprovalMode.HELD_ACCESS,
             principal.agent_type,
             datetime.now(timezone.utc),
             plan_digest=proposal.plan_digest,
         )
-    return outcome.request
+        return _Applied(agent, adapter, approval, adapter.apply(agent, proposal.change_id, approval))
+    if not denied.blocking_policy_ids and _changes_still_allowed(agent, proposal.change_id, arguments=arguments):
+        fallback = requests.submit_change(
+            requester=principal,
+            person=person,
+            proposal=proposal,
+            reason=reason,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+        )
+        if not fallback.already_held and fallback.request is not None:
+            return fallback.request
+    return _access_denied_result(denied)
+
+
+def _consume_changes_and_claim(
+    agent: Any,
+    requests: AccessRequests,
+    change_id: str,
+    request_id: str,
+    *,
+    note: str | None = None,
+    arguments: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, AccessRequestV1 | None]:
+    """Atomically consume one-time ``fn:changes`` access and claim the approved change in one transaction.
+
+    ``AccessDecisionHook`` checks ``apply_change`` with ``consume=False``
+    (``DEFERRED_CONSUME_FUNCTIONS``) so a call that pauses for Inbox approval
+    preserves its one-time grant across the wait and restarts. Right before
+    ``adapter.apply`` (after digest, owner, and kind checks pass),
+    ``decide_call_and_claim_change`` consumes any one-time ``fn:changes`` grant
+    and claims ``request_id`` together so a conflict or crash rolls back both
+    tables atomically.
+    """
+
+    from custom_agents.access_runtime import decide_call_and_claim_change
+
+    decision, claimed = decide_call_and_claim_change(
+        agent, change_id=change_id, request_id=request_id, arguments=arguments
+    )
+    if decision is None:
+        return None, requests.claim_change(request_id)
+    if not decision.allowed:
+        return _access_denied_result(decision, note=note), None
+    return None, claimed
 
 
 def _approval_mismatch(
@@ -245,7 +350,13 @@ def _consume_stale_approval(
 
 
 def _apply_approved(
-    agent: Any, adapter: ChangeAdapter, requests: AccessRequests, request: AccessRequestV1, proposal: ChangeProposalV1
+    agent: Any,
+    adapter: ChangeAdapter,
+    requests: AccessRequests,
+    request: AccessRequestV1,
+    proposal: ChangeProposalV1,
+    *,
+    arguments: Mapping[str, Any],
 ) -> dict[str, Any] | _Applied:
     change = request.change
     assert change is not None
@@ -282,7 +393,12 @@ def _apply_approved(
             "reason": mismatch_reason,
             "note": note,
         }
-    claimed = requests.claim_change(request.request_id)
+    denied, claimed = _consume_changes_and_claim(
+        agent, requests, proposal.change_id, request.request_id, note=note, arguments=arguments
+    )
+    if denied is not None:
+        return denied
+    assert claimed is not None
     assert claimed.change is not None
     approval = ChangeApproval(
         ChangeApprovalMode.PERSON_APPROVAL,
@@ -408,10 +524,42 @@ def _decide_and_apply(
         )
         return _Applied(agent, adapter, approval, adapter.apply(agent, change_id, approval))
     requests = runtime_requests(agent)
-    found = _waiting_request(agent, requests, proposal, str(reason or "").strip() or proposal.title, tool_context)
-    if isinstance(found, ChangeApproval):
-        return _Applied(agent, adapter, found, adapter.apply(agent, change_id, found))
-    request = found
+    call_args = _tool_call_arguments(tool_context, change_id)
+    principal, person, task_id, tool_use_id, request = _existing_request_for_call(
+        agent, requests, proposal, tool_context
+    )
+    if request is None:
+        _task, meta = active_task_context(agent)
+        submit_reason = str(reason or "").strip() or proposal.title
+        conversation_id = getattr(meta, "conversation_id", None)
+        outcome = requests.submit_change(
+            requester=principal,
+            person=person,
+            proposal=proposal,
+            reason=submit_reason,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+        )
+        if outcome.already_held or outcome.request is None:
+            resolved = _apply_or_fallback_held_change(
+                agent,
+                adapter,
+                requests,
+                principal=principal,
+                person=person,
+                proposal=proposal,
+                reason=submit_reason,
+                task_id=task_id,
+                conversation_id=conversation_id,
+                tool_use_id=tool_use_id,
+                arguments=call_args,
+            )
+            if not isinstance(resolved, AccessRequestV1):
+                return resolved
+            request = resolved
+        else:
+            request = outcome.request
     if request.status is AccessRequestStatus.WAITING:
         tool_context.interrupt(
             ACCESS_REQUEST_INTERRUPT_NAME,
@@ -423,7 +571,7 @@ def _decide_and_apply(
         )
         request = requests.service.store.get_request(request.request_id) or request
     if request.status is AccessRequestStatus.GRANTED:
-        return _apply_approved(agent, adapter, requests, request, proposal)
+        return _apply_approved(agent, adapter, requests, request, proposal, arguments=call_args)
     return _decided(request)
 
 

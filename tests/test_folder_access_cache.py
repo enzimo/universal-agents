@@ -746,3 +746,261 @@ def test_rereading_a_singly_shared_file_reuses_its_kept_file_answer(
     for _ in range(3):
         assert file_read(path=str(bob_dir / "shared.txt"))["status"] == "success"
     assert calls[0] == first
+
+
+def test_decide_folders_use_is_atomic_and_reuses_one_time_grant_within_active_call(
+    layout: InstanceLayout, tmp_path: Path
+) -> None:
+    """PR #257 CP1c: decide_folders_use is all-or-nothing across folders and shares active operation_id."""
+
+    from access_control.decisions import FolderCheck
+    from custom_agents.access_runtime import task_access, tool_call_identity_key
+    from custom_tools.runtime_context import ActiveToolCall, begin_active_tool_call, drop_active_tool_calls
+
+    agent = _authorized_agent(layout, "alice", agent_type="WebResearchAgent")
+    access = runtime_access(agent)
+    service = access.service
+    assert service is not None
+    _register_data_folder(layout, tmp_path, service, "src_once")
+    _register_data_folder(layout, tmp_path, service, "dst_once")
+    principal, person, task_id = task_access(agent, access)
+
+    # Person holds lasting access; worker holds ONE_TIME READ on data/src_once only (no grant on data/dst_once).
+    for fid in ("data/src_once", "data/dst_once"):
+        service.grant_by_person(
+            OWNER,
+            _grant(
+                subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id=fid),
+                level=AccessLevel.READ,
+            ),
+        )
+    src_grant = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/src_once"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+
+    # 1. Refusal on data/dst_once leaves data/src_once one-time grant unspent.
+    denied_batch = folder_access.decide_folders_use(
+        agent,
+        (
+            FolderCheck(target_id="data/src_once/a.txt", is_file=True, level=AccessLevel.READ),
+            FolderCheck(target_id="data/dst_once/b.txt", is_file=True, level=AccessLevel.READ),
+        ),
+    )
+    assert denied_batch is not None and not all(d.allowed for d in denied_batch)
+    assert service.store.get(src_grant.grant_id).uses_remaining == 1
+
+    # 2. Grant ONE_TIME on data/dst_once as well; within one active call operation_id,
+    #    repeated checks reuse the held uses and a mid-call block still takes effect immediately.
+    dst_grant = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/dst_once"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+    identity_key = tool_call_identity_key(team_id=TEAM, principal=principal, person=person)
+    begin_active_tool_call(
+        ActiveToolCall(
+            task_id=task_id,
+            identity_key=identity_key,
+            operation_id="tool_call:folder-batch-1",
+            call_key="use:fb-1",
+            function_name="test_tool",
+        )
+    )
+    try:
+        allowed_batch = folder_access.decide_folders_use(
+            agent,
+            (
+                FolderCheck(target_id="data/src_once/a.txt", is_file=True, level=AccessLevel.READ),
+                FolderCheck(target_id="data/dst_once/b.txt", is_file=True, level=AccessLevel.READ),
+            ),
+        )
+        assert allowed_batch is not None and len(allowed_batch) == 2 and all(d.allowed for d in allowed_batch)
+        assert service.store.get(src_grant.grant_id).uses_remaining == 0
+        assert service.store.get(dst_grant.grant_id).uses_remaining == 0
+
+        # Repeat check in the SAME active call reuses the held one-time uses via Cedar.
+        repeat_batch = folder_access.decide_folders_use(
+            agent,
+            (
+                FolderCheck(target_id="data/src_once/other.txt", is_file=True, level=AccessLevel.READ),
+                FolderCheck(target_id="data/dst_once/other.txt", is_file=True, level=AccessLevel.READ),
+            ),
+        )
+        assert repeat_batch is not None and len(repeat_batch) == 2 and all(d.allowed for d in repeat_batch)
+
+        # Mid-call block takes effect immediately even with held operation_id.
+        service.grant_by_person(
+            OWNER,
+            _grant(
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+                target=TargetRefV1(kind=TargetKind.FILE, id="data/src_once/secret.txt"),
+                level=AccessLevel.READ,
+            ),
+        )
+        blocked_mid_call = folder_access.decide_folder_use(
+            agent, "data/src_once/secret.txt", is_file=True, level=AccessLevel.READ
+        )
+        assert blocked_mid_call is not None and not blocked_mid_call.allowed
+    finally:
+        drop_active_tool_calls()
+
+    # Next tool call (no held operation_id) is refused because both one-time grants are spent.
+    next_call = folder_access.decide_folder_use(agent, "data/src_once/a.txt", is_file=True, level=AccessLevel.READ)
+    assert next_call is not None and not next_call.allowed
+
+
+def test_move_file_and_check_readable_paths_are_atomic_with_one_time_grants(
+    layout: InstanceLayout, tmp_path: Path
+) -> None:
+    """PR #257 CP1c: move_file and check_readable_paths decide all paths together before spending one-time grants."""
+
+    from custom_agents.access_runtime import task_access
+    from custom_tools import file_access
+
+    agent = _authorized_agent(layout, "alice", agent_type="WebResearchAgent")
+    access = runtime_access(agent)
+    service = access.service
+    assert service is not None
+    box_a = _register_data_folder(layout, tmp_path, service, "box_a")
+    box_b = _register_data_folder(layout, tmp_path, service, "box_b")
+    (box_a / "one.txt").write_text("hello", encoding="utf-8")
+    (box_a / "two.txt").write_text("world", encoding="utf-8")
+    (box_b / "secret.txt").write_text("nope", encoding="utf-8")
+    principal, _person, _task_id = task_access(agent, access)
+
+    for fid in ("data/box_a", "data/box_b"):
+        service.grant_by_person(
+            OWNER,
+            _grant(
+                subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id=fid),
+                level=AccessLevel.WRITE,
+            ),
+        )
+    grant_a = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/box_a"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+
+    # 1. check_readable_paths refuses box_b without spending box_a's one-time grant.
+    errs = file_access.check_readable_paths([box_a / "one.txt", box_b / "secret.txt"], agent=agent)
+    assert len(errs) == 1 and errs[0][0] == 1 and errs[0][1].reason_code == file_access.ACCESS_DENIED
+    assert service.store.get(grant_a.grant_id).uses_remaining == 1
+
+    # 2. move_file from box_a -> box_b refuses destination without spending box_a's one-time grant.
+    with pytest.raises(file_access.PathPolicyError) as exc_move:
+        file_access.move_file(box_a / "one.txt", box_b / "moved.txt", agent=agent)
+    assert exc_move.value.reason_code == file_access.ACCESS_DENIED
+    assert service.store.get(grant_a.grant_id).uses_remaining == 1
+    assert (box_a / "one.txt").exists() and not (box_b / "moved.txt").exists()
+
+    # 3. move_file WITHIN box_a spends box_a's one-time grant once and succeeds.
+    file_access.move_file(box_a / "one.txt", box_a / "renamed.txt", agent=agent)
+    assert not (box_a / "one.txt").exists() and (box_a / "renamed.txt").read_text(encoding="utf-8") == "hello"
+    assert service.store.get(grant_a.grant_id).uses_remaining == 0
+
+    # 4. move_file ACROSS box_a -> box_b with fresh one-time grants on both spends both atomically.
+    grant_a2 = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/box_a"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+    grant_b2 = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/box_b"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+    file_access.move_file(box_a / "two.txt", box_b / "two_moved.txt", agent=agent)
+    assert not (box_a / "two.txt").exists() and (box_b / "two_moved.txt").read_text(encoding="utf-8") == "world"
+    assert service.store.get(grant_a2.grant_id).uses_remaining == 0
+    assert service.store.get(grant_b2.grant_id).uses_remaining == 0
+
+
+def test_decide_folders_use_non_consuming_never_spends_or_caches_one_time_grant(
+    layout: InstanceLayout, tmp_path: Path
+) -> None:
+    """C13: decide_folders_use(consume=False) evaluates one-time grants without spending or caching them."""
+
+    from access_control.decisions import FolderCheck
+    from custom_agents.access_runtime import task_access
+
+    agent = _authorized_agent(layout, "alice", agent_type="WebResearchAgent")
+    access = runtime_access(agent)
+    service = access.service
+    assert service is not None
+    _register_data_folder(layout, tmp_path, service, "preview_once")
+    principal, _person, _task_id = task_access(agent, access)
+
+    service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/preview_once"),
+            level=AccessLevel.READ,
+        ),
+    )
+    one_time = service.grant_by_person(
+        OWNER,
+        _grant(
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/preview_once"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=principal.work_id,
+            uses_remaining=1,
+            for_person_id="alice",
+        ),
+    )
+    check = FolderCheck(target_id="data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+
+    preview = folder_access.decide_folders_use(agent, (check,), consume=False)
+    assert preview is not None and len(preview) == 1 and preview[0].allowed
+    assert service.store.get(one_time.grant_id).uses_remaining == 1
+
+    # Consuming call must still spend the one-time grant (not hit a cached allow), and a follow-up must be denied.
+    spent = folder_access.decide_folder_use(agent, "data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+    assert spent is not None and spent.allowed
+    assert service.store.get(one_time.grant_id).uses_remaining == 0
+
+    after = folder_access.decide_folder_use(agent, "data/preview_once/a.txt", is_file=True, level=AccessLevel.READ)
+    assert after is not None and not after.allowed

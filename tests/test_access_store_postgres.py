@@ -42,7 +42,12 @@ from custom_messages.contracts.access_v2 import (
     new_person_ref,
 )
 from custom_transport.protocol1.dead_letters import dlq_stream_name
-from storage.access_repository import AccessRepository, AccessStoreConflict, DecisionInProgress
+from storage.access_repository import (
+    AccessRepository,
+    AccessStoreConflict,
+    ChangeClaimConflict,
+    DecisionInProgress,
+)
 from storage.config import StorageSettings, resolve_storage_settings
 
 pytestmark = [pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]
@@ -1074,3 +1079,182 @@ def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
         assert repo.get(g_lead.grant_id).uses_remaining == 1
     finally:
         cedar.close()
+
+
+def _one_time_grant_pg(grant_id: str, tool_id: str) -> GrantV1:
+    return GrantV1(
+        grant_id=grant_id,
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-pg-1",
+        uses_remaining=1,
+        granted_by=OWNER,
+        created_at_utc=NOW,
+    )
+
+
+def test_two_consume_all_calls_sharing_a_grant_at_once_allow_one(settings: StorageSettings) -> None:
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    first.create(_one_time_grant_pg("g_pg_shared", "fn:changes"))
+    first.create(_one_time_grant_pg("g_pg_other", "fn:team_skills"))
+
+    outcomes = _race(
+        first,
+        "FROM access_grants WHERE grant_id=",
+        lambda: first.consume_all(("g_pg_other", "g_pg_shared"), at=NOW),
+        lambda: second.consume_all(("g_pg_shared",), at=NOW),
+    )
+
+    succeeded = [o for o in outcomes if isinstance(o, tuple)]
+    refused = [o for o in outcomes if isinstance(o, AccessStoreConflict)]
+    assert len(succeeded) == 1 and len(refused) == 1, outcomes
+    shared = first.get("g_pg_shared")
+    other = first.get("g_pg_other")
+    assert shared is not None and shared.uses_remaining == 0
+    expected_other = 0 if outcomes[0] == (("g_pg_other", "g_pg_shared"), ()) else 1
+    assert other is not None and other.uses_remaining == expected_other
+
+
+def test_consume_and_claim_change_at_once_claims_and_consumes_once(settings: StorageSettings) -> None:
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    first.create(_one_time_grant_pg("g_pg_claim", "fn:changes"))
+    first.create_request(_request("access_req_pg_atomic"))
+    first.finish_request(_request("access_req_pg_atomic").model_copy(update={"status": AccessRequestStatus.GRANTED}))
+
+    outcomes = _race(
+        first,
+        "applied=0",
+        lambda: first.consume_and_claim_change(("g_pg_claim",), "access_req_pg_atomic", at=NOW),
+        lambda: second.consume_and_claim_change(("g_pg_claim",), "access_req_pg_atomic", at=NOW),
+    )
+
+    claimed = [o for o in outcomes if isinstance(o, tuple) and isinstance(o[0], AccessRequestV1)]
+    refused = [o for o in outcomes if isinstance(o, ChangeClaimConflict)]
+    assert len(claimed) == 1 and len(refused) == 1, outcomes
+    claim_grant = first.get("g_pg_claim")
+    assert claim_grant is not None and claim_grant.uses_remaining == 0
+    consumed_events = [e for e in first.events(TEAM, grant_id="g_pg_claim") if e.kind == "grant_consumed"]
+    assert len(consumed_events) == 1
+
+
+def test_consume_and_claim_change_rolls_back_both_tables_on_postgres(settings: StorageSettings) -> None:
+    store = AccessRepository(settings)
+    store.create(_one_time_grant_pg("g_pg_rb_ok", "fn:changes"))
+    store.create(_one_time_grant_pg("g_pg_rb_empty", "fn:team_skills").model_copy(update={"uses_remaining": 0}))
+    req = _request("access_req_pg_rb")
+    store.create_request(req)
+    store.finish_request(req.model_copy(update={"status": AccessRequestStatus.GRANTED}))
+
+    # Exhausted grant prevents claim and leaves the healthy grant unspent.
+    with pytest.raises(AccessStoreConflict) as exc_grant:
+        store.consume_and_claim_change(("g_pg_rb_ok", "g_pg_rb_empty"), req.request_id, at=NOW)
+    assert not isinstance(exc_grant.value, ChangeClaimConflict)
+    assert exc_grant.value.grant_id == "g_pg_rb_empty"
+    assert store.get("g_pg_rb_ok").uses_remaining == 1
+    assert store.get_request(req.request_id).applied_at_utc is None
+
+    # Claiming once succeeds, then a second attempt raises ChangeClaimConflict without spending a fresh grant.
+    claimed, newly, kept = store.consume_and_claim_change(("g_pg_rb_ok",), req.request_id, at=NOW)
+    assert claimed.applied_at_utc == NOW
+    assert newly == ("g_pg_rb_ok",)
+    assert kept == ()
+    assert store.get("g_pg_rb_ok").uses_remaining == 0
+
+    store.create(_one_time_grant_pg("g_pg_rb_fresh", "fn:changes"))
+    with pytest.raises(ChangeClaimConflict):
+        store.consume_and_claim_change(("g_pg_rb_fresh",), req.request_id, at=NOW)
+    assert store.get("g_pg_rb_fresh").uses_remaining == 1
+
+
+def test_waiting_for_task_id_and_withdrawn_for_task_filters_and_orders_on_postgres(settings) -> None:
+    """PR #258 CP3a / C02: waiting_for_task keeps positional signature while waiting_for_task_id/withdrawn_for_task filter and order on Postgres."""
+
+    store = AccessRepository(settings)
+
+    def _req(
+        request_id: str,
+        *,
+        agent_id: str,
+        agent_type: str,
+        task_id: str = "task_pg_wait",
+        created_at: datetime = NOW,
+        status: AccessRequestStatus = AccessRequestStatus.WAITING,
+    ) -> AccessRequestV1:
+        return AccessRequestV1(
+            request_id=request_id,
+            team_id=TEAM,
+            requester_agent_id=agent_id,
+            requester_agent_type=agent_type,
+            person_id=PERSON,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{agent_type}"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.READ,
+            reason="postgres waiting_for_task_id test",
+            task_id=task_id,
+            work_id=task_id,
+            status=status,
+            created_at_utc=created_at,
+        )
+
+    store.create_request(_req("req_pg_b", agent_id="agent_w2", agent_type="WebResearchAgent", created_at=NOW))
+    store.create_request(_req("req_pg_a", agent_id="agent_w1", agent_type="WebResearchAgent", created_at=NOW))
+    store.create_request(
+        _req("req_pg_c", agent_id="agent_lead", agent_type="TeamArchitect", created_at=NOW + timedelta(seconds=5))
+    )
+    store.create_request(
+        _req(
+            "req_pg_denied",
+            agent_id="agent_w1",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.DENIED,
+            created_at=NOW - timedelta(seconds=5),
+        )
+    )
+    store.create_request(_req("req_pg_other", agent_id="agent_w1", agent_type="WebResearchAgent", task_id="task_other"))
+
+    # Positional waiting_for_task(team_id, agent_id, task_id) preserved per C02.
+    assert [r.request_id for r in store.waiting_for_task(TEAM, "agent_w1", "task_pg_wait")] == ["req_pg_a"]
+    # waiting_for_task_id supports optional agent_id / agent_type filters and orders oldest first.
+    assert [r.request_id for r in store.waiting_for_task_id(TEAM, "task_pg_wait")] == [
+        "req_pg_a",
+        "req_pg_b",
+        "req_pg_c",
+    ]
+    assert [r.request_id for r in store.waiting_for_task_id(TEAM, "task_pg_wait", agent_id="agent_w1")] == ["req_pg_a"]
+    assert [r.request_id for r in store.waiting_for_task_id(TEAM, "task_pg_wait", agent_type="WebResearchAgent")] == [
+        "req_pg_a",
+        "req_pg_b",
+    ]
+    assert [
+        r.request_id
+        for r in store.waiting_for_task_id(TEAM, "task_pg_wait", agent_id="agent_w2", agent_type="WebResearchAgent")
+    ] == ["req_pg_b"]
+
+    store.create_request(
+        _req(
+            "req_pg_withdrawn_b",
+            agent_id="agent_w2",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.WITHDRAWN,
+            created_at=NOW + timedelta(seconds=10),
+        )
+    )
+    store.create_request(
+        _req(
+            "req_pg_withdrawn_a",
+            agent_id="agent_w1",
+            agent_type="WebResearchAgent",
+            status=AccessRequestStatus.WITHDRAWN,
+            created_at=NOW + timedelta(seconds=10),
+        )
+    )
+    assert [r.request_id for r in store.withdrawn_for_task(TEAM, "task_pg_wait", agent_type="WebResearchAgent")] == [
+        "req_pg_withdrawn_a",
+        "req_pg_withdrawn_b",
+    ]
+    assert [r.request_id for r in store.withdrawn_for_task(TEAM, "task_pg_wait", agent_id="agent_w1")] == [
+        "req_pg_withdrawn_a"
+    ]

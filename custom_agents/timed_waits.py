@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, is_recurring_schedule
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY
+from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from runtime_settings.timed_waits import TimedWaitLimits
 
 # Interrupt kind, blocker record kind, and interrupt-response kinds (defined once).
@@ -122,11 +122,9 @@ class WaitLedger:
         total = 0
         for idx, item in enumerate(history):
             details = _entry_details(item)
-            if not details or details.get("event") != TIMED_WAIT_STARTED_EVENT:
-                continue
             # High-importance child entries are bubbled into the parent's history;
             # skip bubbled copies so a subtask's waits never count against its parent's budget.
-            if details.get(BUBBLED_ENTRY_ID_KEY):
+            if not details or not entry_written_by_this_task(item, details=details, events=TIMED_WAIT_STARTED_EVENT):
                 continue
             raw_minutes = details.get("minutes")
             if not isinstance(raw_minutes, int) or isinstance(raw_minutes, bool) or raw_minutes < 1:
@@ -384,9 +382,12 @@ def timer_running(record: Mapping[str, Any] | None, now: datetime | None = None)
     """Whether a timed-wait record is still within its timer + overdue grace period.
 
     Returns False once ``resume_at + OVERDUE_GRACE_SECONDS`` has passed, or when
-    ``resume_at`` is missing/invalid, so the stuck-task check reports the task.
+    ``interrupt_id`` or ``resume_at`` is missing/invalid, so the stuck-task check
+    reports the task.
     """
 
+    if not record or not str(record.get("interrupt_id") or "").strip():
+        return False
     target = resume_at_of(record)
     if target is None:
         return False

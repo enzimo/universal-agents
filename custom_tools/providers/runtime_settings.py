@@ -206,7 +206,8 @@ def _endpoint_key(api_base: str) -> str | None:
     if not api_base:
         return None
     from custom_agents.model_keys import ModelKeyError, process_model_keys
-    from model_providers.endpoints import InvalidEndpointAddress, openai_compatible_endpoint
+    from custom_messages.endpoints import InvalidEndpointAddress
+    from model_providers.endpoints import openai_compatible_endpoint
 
     try:
         return process_model_keys().resolve(openai_compatible_endpoint(api_base)).value or None

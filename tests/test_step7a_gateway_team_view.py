@@ -877,7 +877,9 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, post_receipt_res, clock))
         assert exc_post.value.reason == "not_holder"
 
-        # 8. team_services edge-failure task.result bypasses agent holder check and delivers cleanly.
+        # 8. team_services edge-failure task.result bypasses agent holder check:
+        #    (a) For already-completed task_alice_root, it bypasses holder refusal and is
+        #        deduplicated cleanly by durable terminal-result tracking without overwriting step 6.
         ts_fail_res = sign_durable_frame(
             identity=env["services_id"],
             kind="task.result",
@@ -896,7 +898,65 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
             audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
             issued_at=clock.now,
         )
-        assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ts_fail_res, clock)) is ReplayStatus.NEW
+        assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ts_fail_res, clock)) is ReplayStatus.DUPLICATE
+        assert env["request_service"].get_terminal_result_message_id(active_task_id="task_alice_root") == ok_res.message_id
+
+        #    (b) For a fresh unanswered gateway request with no UA1_TEAM_VIEW entry, an agent
+        #        task.result is refused with not_holder while team_services delivers cleanly.
+        env["request_service"].record(
+            correlation_id="corr_alice_timeout",
+            session_key="web:alice",
+            request_kind="interactive",
+            request_text="Timed out request",
+            conversation_id="conv_alice_timeout",
+            followup_to_task_id=None,
+            status="pending",
+            owner_canonical_user_id="usr_alice",
+            active_task_id="task_alice_timeout",
+            run_state="running",
+        )
+        lead_unheld_res = sign_durable_frame(
+            identity=env["lead_id"],
+            kind="task.result",
+            team=TEAM,
+            body={
+                "task_id": "task_alice_timeout",
+                "sequence": 1,
+                "delivery_ref": alice_ref,
+                "conversation_id": "conv_alice_timeout",
+                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "No holder"}},
+            },
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            issued_at=clock.now,
+            agent="lead",
+        )
+        with pytest.raises(DeliveryRefused) as exc_unheld:
+            await bridge.handle_edge_delivery(_verify_edge_delivery(env, lead_unheld_res, clock))
+        assert exc_unheld.value.reason == "not_holder"
+
+        ts_timeout_res = sign_durable_frame(
+            identity=env["services_id"],
+            kind="task.result",
+            team=TEAM,
+            body={
+                "task_id": "task_alice_timeout",
+                "sequence": 1,
+                "delivery_ref": alice_ref,
+                "conversation_id": "conv_alice_timeout",
+                "outcome": {
+                    "state": "failed",
+                    "custody_token": 1,
+                    "failure": {"category": "error", "message": "custody timeout"},
+                },
+            },
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            issued_at=clock.now,
+        )
+        assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ts_timeout_res, clock)) is ReplayStatus.NEW
+        assert (
+            env["request_service"].get_terminal_result_message_id(active_task_id="task_alice_timeout")
+            == ts_timeout_res.message_id
+        )
 
         # 9. Local permit-backed scheduled task (not in UA1_TEAM_VIEW, not in gateway_requests):
         #    permitted ONLY on gateway_scheduled_targets, refused on interactive chat!

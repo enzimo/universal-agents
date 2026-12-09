@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
@@ -36,7 +36,10 @@ from custom_agents.task_runtime_state import (
     snapshot_runtime_resume_directive,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import TerminalEffect
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, TaskHistoryEntry
+from custom_messages.contracts.task_v1 import (
+    TaskHistoryEntry,
+    entry_written_by_this_task as entry_written_by_this_task,
+)
 from custom_messages.enums import (
     ProgressState,
     TaskHistoryImportance,
@@ -46,40 +49,6 @@ from custom_messages.enums import (
 from runtime_hosting.agent_execution import MAIN_LANE
 
 logger = logging.getLogger(__name__)
-
-
-def entry_written_by_this_task(
-    entry: Any,
-    details: Optional[Mapping[str, Any]] = None,
-    events: Optional[Union[str, Collection[str]]] = None,
-) -> bool:
-    """Whether ``entry`` was written by this task's own runtime rather than bubbled from a subtask.
-
-    ``TaskManager._bubble_subtask_entries`` keeps child entry ``details`` unchanged
-    while marking each bubbled copy with ``TaskHistoryType.SUBTASK_EVENT`` and
-    ``BUBBLED_ENTRY_ID_KEY``. Idempotency readers reject bubbled copies so a
-    subtask's history cannot spoof parent-task plan/recovery merge or terminal
-    entries.
-    """
-    entry_type = (
-        entry.get("entry_type") if isinstance(entry, Mapping) else getattr(entry, "entry_type", None)
-    )
-    if entry_type == TaskHistoryType.SUBTASK_EVENT:
-        return False
-    raw_details = (
-        (entry.get("details") if isinstance(entry, Mapping) else getattr(entry, "details", None))
-        if details is None
-        else details
-    )
-    entry_details = raw_details if isinstance(raw_details, Mapping) else {}
-    if BUBBLED_ENTRY_ID_KEY in entry_details:
-        return False
-    if events is None:
-        return True
-    event = entry_details.get("event")
-    if isinstance(events, str):
-        return event == events
-    return event in events
 
 
 def build_task_history_entry(

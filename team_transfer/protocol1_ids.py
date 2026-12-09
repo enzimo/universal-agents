@@ -7,7 +7,7 @@ not fit at its first start, but after an import that comes once the whole team i
 and onboarding has ended, with advice meant for an instance upgraded in place. A transfer
 keeps the agent types, so a fresh import applies the same caps first: onboarding's Import
 when the export is opened, before its review is prepared
-(``assistant_gateway.onboarding_web.team_import``, ``require_protocol1_agent_types``), and every
+(``team_transfer.onboarding_import``, ``require_protocol1_agent_types``), and every
 plan for a fresh root (``service._import_context``), which covers the command-line import, the
 operator's review page and onboarding's own validation and import. Onboarding's open step leaves
 a team id that does not fit to its next step, which asks for a new one (owner's decision 103).

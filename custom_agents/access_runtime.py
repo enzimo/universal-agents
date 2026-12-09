@@ -26,7 +26,14 @@ through the tool catalog and asks the access service (``access_control``):
   ``AccessService.decide_all`` call under that same ``operation_id`` so
   one-time grant consumption is all-or-nothing, then propagates the active
   ``operation_id`` via ``custom_tools.runtime_context`` so in-tool checks
-  evaluate Cedar fresh without spending a second use.
+  evaluate Cedar fresh without spending a second use;
+- functions in ``DEFERRED_CONSUME_FUNCTIONS`` (``apply_change``) check access
+  without consuming in the hook so an approval-waiting call preserves its
+  one-time grant across Inbox waits and restarts, then atomically consume
+  immediately before applying — via ``decide_held_change`` (consuming
+  ``fn:changes`` and the change target together on ``held_access``) or
+  ``decide_call_and_claim_change`` (consuming ``fn:changes`` and claiming the
+  Inbox approval in one store transaction).
 
 A refusal cancels the call with the tool, operation, level, the reason and the
 exact next step; there are no denial receipts.
@@ -108,6 +115,7 @@ from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
     AccessRequestStatus,
+    AccessRequestV1,
     GrantLifetime,
     OperationResolutionV1,
     TaskContextV1,
@@ -838,6 +846,110 @@ def observe_in_tool_decisions(
     )
 
 
+# Functions whose pre-tool hook checks access without consuming a one-time
+# grant, because their first call may only submit an Inbox approval request and
+# pause for a person. Trusted code inside each listed function consumes any
+# one-time grant atomically right before applying its effect — via
+# ``decide_held_change`` (``held_access``: ``fn:changes`` + change target
+# together) or ``decide_call_and_claim_change`` (Inbox-approved: ``fn:changes``
+# + approval claim in one store transaction). Keyed by function name (not tool
+# id) so any new function added to ``fn:changes`` later still consumes on entry
+# by default.
+DEFERRED_CONSUME_FUNCTIONS = frozenset({"apply_change"})
+
+
+def _task_access_or_denied(
+    agent: Any,
+    access: RuntimeAccess,
+    resolution: OperationResolutionV1,
+) -> tuple[AgentPrincipal, PersonPrincipal | None, str | None] | AccessDecisionV1:
+    try:
+        return task_access(agent, access)
+    except (IdentityRejected, ValueError) as exc:
+        return AccessDecisionV1(
+            allowed=False,
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level,
+            reason=f"Nobody verifiably asked for this task ({exc}).",
+            next_step="Tell the person; their request needs to come through the gateway again.",
+        )
+
+
+def _one_time_binding_refusal(
+    agent: Any,
+    access: RuntimeAccess,
+    task_id: str | None,
+    resolution: OperationResolutionV1,
+    arguments: Mapping[str, Any] | None,
+    pending: frozenset[str],
+    *,
+    extra_resolutions: Sequence[OperationResolutionV1] = (),
+) -> AccessDecisionV1 | None:
+    """Verify C02 ``action_digest`` and ``custody_token`` binding on pending one-time grants."""
+
+    if not pending:
+        return None
+    from access_control.action_binding import (
+        compute_action_digest,
+        verify_one_time_grant_binding,
+    )
+
+    by_tool = {res.tool_id: res for res in (resolution, *extra_resolutions)}
+    digest_cache: dict[str, str] = {}
+    live_token: int | None = None
+    token_checked = False
+    assert access.service is not None
+    for grant_id in sorted(pending):
+        grant = access.service.store.get(grant_id)
+        if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
+            continue
+        matched = by_tool.get(grant.target.id, resolution)
+        expected_digest: str | None = None
+        if grant.action_digest:
+            expected_digest = digest_cache.get(matched.tool_id)
+            if expected_digest is None:
+                expected_digest = compute_action_digest(
+                    tool_id=matched.tool_id,
+                    operation=matched.operation,
+                    level=matched.level.value,
+                    arguments=arguments,
+                )
+                digest_cache[matched.tool_id] = expected_digest
+        if grant.custody_token is not None and not token_checked:
+            token_checked = True
+            live_token = live_custody_token_for_task(agent, task_id)
+        binding_refusal = verify_one_time_grant_binding(
+            grant,
+            expected_action_digest=expected_digest,
+            live_custody_token=live_token,
+        )
+        if binding_refusal is not None:
+            logger.warning(
+                "Refused one-time grant use due to action_digest/custody_token mismatch (C02). "
+                "event=access_one_time_binding_refused agent_id=%s task_id=%s grant_id=%s "
+                "tool_id=%s operation=%s",
+                getattr(agent, "id", "-"),
+                task_id or "-",
+                grant_id,
+                matched.tool_id,
+                matched.operation,
+            )
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=matched.tool_id,
+                operation=matched.operation,
+                level=matched.level,
+                reason=binding_refusal,
+                next_step=(
+                    f"Call request_access(tool_id={matched.tool_id!r}, "
+                    f"level={matched.level.value!r}, reason=...) for this exact action."
+                ),
+                blocking_policy_ids=(grant_id,),
+            )
+    return None
+
+
 @dataclass(frozen=True)
 class _CallDecisionOutcome:
     decision: AccessDecisionV1
@@ -857,6 +969,7 @@ def _decide_call_outcome(
     from_hook: bool = False,
     selected_tool: Any = None,
     tool_use_id: str | None = None,
+    consume: bool | None = None,
 ) -> _CallDecisionOutcome | None:
     access = runtime_access(agent)
     catalog = access.catalog
@@ -864,22 +977,15 @@ def _decide_call_outcome(
     if not access.enabled or decided_elsewhere(catalog, function, resolution):
         return None
     assert access.service is not None
-    try:
-        principal, person, task_id = task_access(agent, access)
-    except (IdentityRejected, ValueError) as exc:
+    identity = _task_access_or_denied(agent, access, resolution)
+    if isinstance(identity, AccessDecisionV1):
         return _CallDecisionOutcome(
-            decision=AccessDecisionV1(
-                allowed=False,
-                tool_id=resolution.tool_id,
-                operation=resolution.operation,
-                level=resolution.level,
-                reason=f"Nobody verifiably asked for this task ({exc}).",
-                next_step="Tell the person; their request needs to come through the gateway again.",
-            ),
+            decision=identity,
             task_id=None,
             identity_key=None,
             operation_id=operation_id,
         )
+    principal, person, task_id = identity
     identity_key = tool_call_identity_key(
         team_id=access.team_id,
         principal=principal,
@@ -948,73 +1054,24 @@ def _decide_call_outcome(
                     "or an allowed registered data folder."
                 ),
             )
-        if pending:
-            # C02: Verify trusted-code action_digest and custody_token binding on every pending
-            # ONE_TIME grant BEFORE consume_all runs so substituted actions or stale custody
-            # holders are refused without spending the one-time approval.
-            from access_control.action_binding import (
-                compute_action_digest,
-                verify_one_time_grant_binding,
-            )
-
-            expected_digest: str | None = None
-            live_token: int | None = None
-            token_checked = False
-            assert access.service is not None
-            for grant_id in sorted(pending):
-                grant = access.service.store.get(grant_id)
-                if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
-                    continue
-                if grant.action_digest and expected_digest is None:
-                    expected_digest = compute_action_digest(
-                        tool_id=resolution.tool_id,
-                        operation=resolution.operation,
-                        level=resolution.level.value,
-                        arguments=arguments,
-                    )
-                if grant.custody_token is not None and not token_checked:
-                    token_checked = True
-                    live_token = live_custody_token_for_task(agent, task_id)
-                binding_refusal = verify_one_time_grant_binding(
-                    grant,
-                    expected_action_digest=expected_digest,
-                    live_custody_token=live_token,
-                )
-                if binding_refusal is not None:
-                    logger.warning(
-                        "Refused one-time grant use due to action_digest/custody_token mismatch (C02). "
-                        "event=access_one_time_binding_refused agent_id=%s task_id=%s grant_id=%s "
-                        "tool_id=%s operation=%s",
-                        getattr(agent, "id", "-"),
-                        task_id or "-",
-                        grant_id,
-                        resolution.tool_id,
-                        resolution.operation,
-                    )
-                    return AccessDecisionV1(
-                        allowed=False,
-                        tool_id=resolution.tool_id,
-                        operation=resolution.operation,
-                        level=resolution.level,
-                        reason=binding_refusal,
-                        next_step=(
-                            f"Call request_access(tool_id={resolution.tool_id!r}, "
-                            f"level={resolution.level.value!r}, reason=...) for this exact action."
-                        ),
-                        blocking_policy_ids=(grant_id,),
-                    )
+        binding_refusal = _one_time_binding_refusal(
+            agent, access, task_id, resolution, arguments, pending
+        )
+        if binding_refusal is not None:
+            return binding_refusal
         if guard_check is not None:
             return guard_check(pending_grant_ids=pending)
         return None
 
     before_consume = _before_consume
+    should_consume = (function not in DEFERRED_CONSUME_FUNCTIONS) if consume is None else consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     decisions = access.service.decide_all(
         agent=principal,
         person=person,
         checks=(primary, *extra_ops),
         task_id=principal.work_id,
-        consume=True,
+        consume=should_consume,
         operation_id=effective_op_id,
         extra_checks_if_consuming=extra_folders,
         before_consume=before_consume,
@@ -1124,6 +1181,114 @@ def decide_call(
         agent, function, arguments, operation_id=operation_id, from_hook=False
     )
     return outcome.decision if outcome is not None else None
+
+
+def decide_held_change(
+    agent: Any,
+    *,
+    change_id: str,
+    change_kind: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> AccessDecisionV1 | None:
+    """Decide and consume ``apply_change`` and the change kind's target together for ``held_access``.
+
+    Uses the exact ``catalog.resolve_change(change_kind)`` operation that
+    ``AccessRequests.submit_change`` checked non-consumingly via ``holds()``,
+    and consumes any needed one-time grants across both checks and both sides
+    in one all-or-nothing store transaction right before ``adapter.apply``.
+    """
+
+    access = runtime_access(agent)
+    catalog = access.catalog
+    call_args: Mapping[str, Any] = arguments if arguments is not None else {"change_id": change_id}
+    changes_resolution = catalog.resolve_function("apply_change", call_args)
+    if not access.enabled or decided_elsewhere(catalog, "apply_change", changes_resolution):
+        return None
+    target_resolution = catalog.resolve_change(change_kind)
+    if target_resolution is None:
+        raise HandDownRefused(f"{change_kind} is not a kind of change in the tool catalog.")
+    assert access.service is not None
+    identity = _task_access_or_denied(agent, access, target_resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return identity
+    principal, person, task_id = identity
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    active = active_call_for(task_id, identity_key)
+    effective_op_id = active.operation_id if active is not None else None
+    decisions = access.service.decide_all(
+        agent=principal,
+        person=person,
+        checks=(
+            OperationCheck(resolution=changes_resolution, hand_on_for_task=True),
+            OperationCheck(resolution=target_resolution, hand_on_for_task=False),
+        ),
+        task_id=principal.work_id,
+        consume=True,
+        operation_id=effective_op_id,
+        before_consume=lambda pending: _one_time_binding_refusal(
+            agent,
+            access,
+            task_id,
+            changes_resolution,
+            call_args,
+            pending,
+            extra_resolutions=(target_resolution,),
+        ),
+    )
+    for decision in decisions:
+        if not decision.allowed:
+            return decision
+    return decisions[-1]
+
+
+def decide_call_and_claim_change(
+    agent: Any,
+    *,
+    change_id: str,
+    request_id: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> tuple[AccessDecisionV1 | None, AccessRequestV1 | None]:
+    """Decide ``apply_change``, consume any one-time ``fn:changes`` grant, and claim ``request_id`` in one transaction.
+
+    Used by ``_apply_approved`` so a crash or conflict between spending the
+    deferred ``fn:changes`` grant and claiming the approved change rolls back
+    both tables atomically.
+    """
+
+    access = runtime_access(agent)
+    catalog = access.catalog
+    call_args: Mapping[str, Any] = arguments if arguments is not None else {"change_id": change_id}
+    resolution = catalog.resolve_function("apply_change", call_args)
+    if not access.enabled or decided_elsewhere(catalog, "apply_change", resolution):
+        return None, None
+    assert access.service is not None
+    identity = _task_access_or_denied(agent, access, resolution)
+    if isinstance(identity, AccessDecisionV1):
+        return identity, None
+    principal, person, task_id = identity
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    active = active_call_for(task_id, identity_key)
+    effective_op_id = active.operation_id if active is not None else None
+    return access.service.decide_and_claim_change(
+        agent=principal,
+        person=person,
+        resolution=resolution,
+        task_id=principal.work_id,
+        request_id=request_id,
+        hand_on_for_task=True,
+        operation_id=effective_op_id,
+        before_consume=lambda pending: _one_time_binding_refusal(
+            agent, access, task_id, resolution, call_args, pending
+        ),
+    )
 
 
 # Prefix of the ids call_operation_id makes, so a reader of the store knows what they name.
@@ -1618,7 +1783,7 @@ def rebind_waiting_task_requests(
 
     Shared by ``_on_custody_confirmed_task_requests`` (on ``custody.confirmed``),
     ``access_request_runtime._settle_requests``, and
-    ``tool_setup_run_runtime._reconcile_decided_access_pieces`` so every path
+    ``tool_setup_run_runtime._reconcile_recovered_run`` so every path
     applies the same custody check and task-scoped ``rebind_requests`` call.
     """
 
@@ -1901,7 +2066,16 @@ def _waiting_setup_runs_for_archived_task(agent: Any, task_id: str) -> tuple[Any
         repo = run_repository_for_agent(agent, optional=True)
         if repo is None:
             return None, []
-        runs = [run for run in repo.for_task(team_id=team_id, task_id=task_id) if run.status == RUN_WAITING]
+        readable, unreadable = repo.for_task_partitioned(team_id=team_id, task_id=task_id)
+        for err in unreadable:
+            logger.warning(
+                "Skipping unreadable setup run during archived-task cleanup. "
+                "event=tool_setup_run_unreadable team_id=%s run_id=%s task_id=%s",
+                team_id,
+                getattr(err, "run_id", None) or "-",
+                getattr(err, "task_id", None) or task_id,
+            )
+        runs = [run for run in readable if run.status == RUN_WAITING]
         return repo, runs
     except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
         logger.exception(
@@ -2204,6 +2378,44 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
     clear_refused_actions_for_task(agent, task_id)
 
 
+def withdraw_waiting_requests_for_agent_type(
+    agent: Any,
+    task_id: str,
+    *,
+    why: str,
+    agent_type: str,
+) -> Any:
+    """Withdraw waiting requests of ``task_id`` created by ``agent_type`` (including pre-upgrade agent ids).
+
+    Called only after custody-confirmed failure of an unreadable wait record
+    (``paused_wait_resume.fail_unreadable_wait_task``) so waiting Inbox cards
+    from an earlier process of the same agent type are cleaned up too.
+    """
+
+    try:
+        requests = runtime_requests(agent)
+        store = requests.service.store
+        waiting = store.waiting_for_task_id(agent.team_id, task_id, agent_type=agent_type)
+    except AuthorizationOff:
+        return None
+    except Exception:  # noqa: BLE001 - the task is already FAILED
+        logger.exception(
+            "Could not look up access requests for an unreadable-wait failed task. "
+            "event=access_request_lookup_failed task_id=%s",
+            task_id,
+        )
+        return None
+    _withdraw_request_items(
+        agent,
+        requests,
+        task_id,
+        waiting,
+        trigger="unreadable_wait",
+        why=why,
+    )
+    return requests
+
+
 def _withdraw_waiting_requests(
     agent: Any,
     task_id: str,
@@ -2448,6 +2660,26 @@ def _recovery_cleanup_decision(
 def _waiting_setup_runs_for_recovery(setup_run_repository: Any, team_id: str) -> list[Any]:
     if setup_run_repository is None:
         return []
+    list_partitioned = getattr(setup_run_repository, "list_waiting_partitioned", None)
+    if callable(list_partitioned):
+        try:
+            readable, unreadable = list_partitioned(team_id=team_id)
+        except Exception:  # noqa: BLE001 - request sweep continues; next pass retries
+            logger.exception(
+                "Could not list waiting setup runs during finished-task recovery. "
+                "event=finished_task_setup_runs_lookup_failed team_id=%s",
+                team_id,
+            )
+            return []
+        for err in unreadable:
+            logger.warning(
+                "Skipping unreadable WAITING setup run during finished-task recovery. "
+                "event=tool_setup_run_unreadable team_id=%s run_id=%s task_id=%s",
+                team_id,
+                getattr(err, "run_id", None) or "-",
+                getattr(err, "task_id", None) or "-",
+            )
+        return list(readable)
     list_waiting = getattr(setup_run_repository, "list_waiting", None)
     if not callable(list_waiting):
         return []
@@ -2878,12 +3110,15 @@ __all__ = [
     "active_call_operation_id",
     "authorization_enabled",
     "AuthorizationOff",
+    "DEFERRED_CONSUME_FUNCTIONS",
     "RuntimeAccess",
     "TOOL_CALL_EPHEMERAL_PREFIX",
     "TOOL_CALL_OPERATION_PREFIX",
     "agent_principal",
     "call_operation_id",
     "decide_call",
+    "decide_call_and_claim_change",
+    "decide_held_change",
     "decided_elsewhere",
     "observe_in_tool_decisions",
     "refusal_text",

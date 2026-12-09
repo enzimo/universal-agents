@@ -116,6 +116,7 @@ from custom_agents.shared_work_text import (
     SHARED_WORK_WAIT_RESPONSE_KIND,
 )
 from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
+from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
@@ -528,7 +529,7 @@ def _answer_was_taken(task_info: Any, steer_id: str) -> bool:
     """Whether the task's history records ``steer_id`` as a taken interrupt answer."""
 
     return any(
-        (entry.details or {}).get("event") in _ANSWER_TAKEN_EVENTS
+        entry_written_by_this_task(entry, events=_ANSWER_TAKEN_EVENTS)
         and (entry.details or {}).get("steering_id") == steer_id
         for entry in list(task_info.task.execution_history or [])
     )
@@ -1454,6 +1455,8 @@ def _saved_proactive_guidance(
     read_by_turn: set[str] = set()
     for entry in getattr(getattr(task_info, "task", None), "execution_history", []) or []:
         details = entry.details or {}
+        if not entry_written_by_this_task(entry, details=details):
+            continue
         event = details.get("event")
         if event == "turn_action_batch_prepared" and batch_exists(details.get("batch_id", "")):
             for key in read_by_turn:

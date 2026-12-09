@@ -753,6 +753,13 @@ class TeamAccessRequestService:
                 requests_svc=requests_svc,
                 now=now,
             )
+            # If crash-window reuse observed an already-terminal decision (e.g. a
+            # concurrent approve/deny during the re-check window), address the
+            # immediate reply to the caller's wire request_id so send_access_request
+            # wakes by exact request_id match without pausing for a future decision.
+            if outcome.reused and outcome.request.status is not AccessRequestStatus.WAITING:
+                decision_body = dict(decision_body)
+                decision_body["request_id"] = request_id
 
         return await self._commit_and_publish(
             delivery,

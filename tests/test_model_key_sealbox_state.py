@@ -10,7 +10,7 @@ from secure_tool_broker.credential_sources import sealbox
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
 from secure_tool_broker.model_keys import MODEL_KEYS_STATE_KEY, ModelKeyStore, ModelKeyStoreError, StoredModelKey
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 from secure_tools.providers import ToolResult
 
 

@@ -166,15 +166,32 @@ grant nothing.
    for several staged changes together: one change request per change, bound
    to that exact plan, and one pause until every one is decided. The agent
    then applies each approved change with `apply_change(change_id, reason)`,
-   which finds the approval by its change id. Denied changes are reported and
-   never asked for again.
+   which finds the approval by its change id. Consuming any one-time access
+   to `apply_change` and claiming the approval happen together in one database
+   transaction, so a crash or restart cannot spend the one-time access without
+   claiming the change. A change that applies right away under held access
+   (such as model choice or team skills) consumes any one-time access on both
+   `apply_change` and that change's target together right before applying,
+   never while staging or waiting in the Inbox. Denied changes are reported
+   and never asked for again.
 4. `get_access_workflow` reads the plan and each request's status before the
    agent continues, for example after a restart.
 5. `revise_access_workflow_step` corrects what an unfinished step needs, as
    long as no request is linked to it.
 
 A step is reported complete only after its requests were approved and its
-changes applied. A task cannot finish while its plan has unfinished steps. Its
+changes applied. A step cannot start until every step it depends on is complete:
+leaving an optional prerequisite out, denying its request, or closing its setup
+page still keeps dependent steps blocked. The one exception is crash-recovery
+superseding in `set_up_tools`: if a worker crashes before pausing and a retried
+`set_up_tools` call replaces an earlier waiting setup run with a different tool
+set or level, trusted code moves matching step links onto the replacement run,
+withdraws unreferenced waiting requests, and closes leftover setup steps as
+omitted with `setup_superseded` so the final work step is not blocked by steps
+the replacement run no longer asks for. If the retried call matches the waiting
+setup run, it reuses that run and its open cards directly.
+
+A task cannot finish while its plan has unfinished steps. Its
 first answer for each saved state of the plan is held back, and the task runs
 again at once to finish or report the steps; a message you send meanwhile is
 read on that turn. If it answers again without progress on the steps, the

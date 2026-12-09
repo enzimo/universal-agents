@@ -441,13 +441,84 @@ def test_one_time_grant_consumed_and_resumed_through_call_tool(
     ran: list[str] = []
 
     @tool(context=True)
+    def set_up_tools(tool_context: ToolContext) -> str:
+        """Set up tools once a person approves it."""
+        cid = tool_context.tool_use["toolUseId"]
+        ran.append(f"set_up_tools:{cid}:start")
+        answer = tool_context.interrupt("wait-setup", reason={"why": "approval"})
+        ran.append(f"set_up_tools:{cid}:{answer}")
+        return "configured"
+
+    service = AccessService(
+        store=AccessRepository(storage),
+        catalog=CATALOG,
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=TEAM,
+    )
+    ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX)
+    try:
+        grant = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:tool_setup"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+    finally:
+        service.cedar.close()
+
+    from custom_tools import tool_lookup
+
+    patched_tools = {**tool_lookup.trusted_tools(), "set_up_tools": set_up_tools}
+    monkeypatch.setattr(tool_lookup, "trusted_tools", lambda: patched_tools)
+
+    inner, _parts = _build_agent(
+        ua,
+        [
+            [("call-1", CALL_TOOL_NAME, {"name": "set_up_tools", "inputs": {}})],
+            [("call-2", CALL_TOOL_NAME, {"name": "set_up_tools", "inputs": {}})],
+        ],
+    )
+
+    paused = asyncio.run(inner.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    assert ran == ["set_up_tools:call-1:start"]
+    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
+
+    [interrupt] = paused.interrupts
+    asyncio.run(inner.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
+
+    assert ran == ["set_up_tools:call-1:start", "set_up_tools:call-1:start", "set_up_tools:call-1:approved"]
+    step1, step2 = _tool_results_by_step(inner)
+    assert step1["call-1"]["status"] == "success"
+    assert step2["call-2"]["status"] == "error"
+    assert json.loads(_result_text(step2["call-2"]))["status"] == "access_denied"
+    consumed = [e for e in AccessRepository(storage).events(TEAM, grant_id=grant.grant_id) if e.kind == "grant_consumed"]
+    assert len(consumed) == 1
+
+
+def test_apply_change_through_call_tool_checks_access_without_spending_one_time_grant(
+    storage: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: apply_change is in DEFERRED_CONSUME_FUNCTIONS, so call_tool checks access without spending fn:changes."""
+
+    ran: list[str] = []
+
+    @tool(context=True)
     def apply_change(tool_context: ToolContext) -> str:
         """Apply a staged change once a person approves it."""
         cid = tool_context.tool_use["toolUseId"]
         ran.append(f"apply_change:{cid}:start")
-        answer = tool_context.interrupt("wait-apply", reason={"why": "approval"})
-        ran.append(f"apply_change:{cid}:{answer}")
-        return "applied"
+        return "deferred"
 
     service = AccessService(
         store=AccessRepository(storage),
@@ -483,27 +554,14 @@ def test_one_time_grant_consumed_and_resumed_through_call_tool(
 
     inner, _parts = _build_agent(
         ua,
-        [
-            [("call-1", CALL_TOOL_NAME, {"name": "apply_change", "inputs": {}})],
-            [("call-2", CALL_TOOL_NAME, {"name": "apply_change", "inputs": {}})],
-        ],
+        [[("call-defer", CALL_TOOL_NAME, {"name": "apply_change", "inputs": {}})]],
     )
+    asyncio.run(inner.invoke_async("go"))
 
-    paused = asyncio.run(inner.invoke_async("go"))
-    assert paused.stop_reason == "interrupt"
-    assert ran == ["apply_change:call-1:start"]
-    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
-
-    [interrupt] = paused.interrupts
-    asyncio.run(inner.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
-
-    assert ran == ["apply_change:call-1:start", "apply_change:call-1:start", "apply_change:call-1:approved"]
-    step1, step2 = _tool_results_by_step(inner)
-    assert step1["call-1"]["status"] == "success"
-    assert step2["call-2"]["status"] == "error"
-    assert json.loads(_result_text(step2["call-2"]))["status"] == "access_denied"
+    assert ran == ["apply_change:call-defer:start"]
+    assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 1
     consumed = [e for e in AccessRepository(storage).events(TEAM, grant_id=grant.grant_id) if e.kind == "grant_consumed"]
-    assert len(consumed) == 1
+    assert consumed == []
 
 
 # -- C06(2): Authorization off allows definition tools and refuses non-definition tools ------

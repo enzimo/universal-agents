@@ -18,9 +18,9 @@ from custom_agents.model_keys import (
     process_model_keys,
 )
 from custom_agents.model_stream_watchdog import ModelStreamLimits, guard_model_stream
+from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
     WELL_KNOWN_PROVIDERS,
-    EndpointKind,
     openai_compatible_endpoint,
     well_known_endpoint,
 )

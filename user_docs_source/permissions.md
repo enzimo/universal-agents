@@ -299,7 +299,15 @@ words. On an access request:
   broker-backed SSH tool call across both the agent check and the broker check,
   and a one-time folder or file-share grant covers one tool call that may check
   or open several files in the folder, after which the next tool call is
-  refused. A block or a removal still takes effect at once on every check that
+  refused. For staged changes (`apply_change`), a one-time grant on
+  `fn:changes` stays unspent while the change waits in the Inbox (or if the
+  plan is stale or refused) and is consumed atomically with claiming the
+  approval right before applying; for changes that can apply under held access
+  (such as model choice, team skills, or history clean-up), a one-time grant on
+  `fn:changes` or the change target covers one applied change (consumed together
+  right before applying), after which the next change in the same request waits
+  in the Inbox.
+  A block or a removal still takes effect at once on every check that
   the call actually runs. Execution jobs and SSH sessions that rely on held
   access (including polling a running command with `get_execution_ssh_command`)
   require lasting access on both the agent and the person rather than one-time
@@ -2307,6 +2315,12 @@ The earlier approval system in the gateway is removed:
   upgraded keeps waiting, because nothing can answer that approval any more.
   Stop it (`/stop` lists active work with the exact command to stop each
   task) and ask again.
+- A task left waiting on an unreadable tool setup (`set_up_tools`) or a timer
+  (`wait` or `long_wait`) saved by an older version ends cleanly as failed with
+  a plain message telling the person it cannot continue and to ask again, clears
+  its wait record, and stops retrying instead of hanging silently. An unfinished
+  task that only holds an older finished tool-setup record continues newer
+  access decisions without delay.
 - Agents no longer pass a worker's questions up to you through the lead. A
   worker that needs access asks with `request_access` and waits for your
   decision in the Inbox.

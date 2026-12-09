@@ -34,6 +34,7 @@ class ObjectiveWorkRepository(Protocol):
     def get_session_by_task(self, task_id: str, *, owner_agent_id: str) -> Optional[ObjectiveWorkSession]: ...
     def list_sessions(self, objective_id: str, *, owner_agent_id: str, limit: int = 50) -> List[ObjectiveWorkSession]: ...
     def save_checkpoint(self, checkpoint: ObjectiveWorkCheckpoint) -> None: ...
+    def get_checkpoint(self, checkpoint_id: str, *, owner_agent_id: str) -> Optional[ObjectiveWorkCheckpoint]: ...
     def list_checkpoints(self, objective_id: str, *, owner_agent_id: str, limit: int = 50) -> List[ObjectiveWorkCheckpoint]: ...
     def save_profile_proposal(self, proposal: ObjectiveWorkProfileProposal) -> None: ...
     def get_profile_proposal(self, proposal_id: str, *, owner_agent_id: str, owner_canonical_user_id: str) -> Optional[ObjectiveWorkProfileProposal]: ...
@@ -45,6 +46,12 @@ class ObjectiveWorkRepository(Protocol):
 
 class _RelationalObjectiveWorkRepository:
     _dialect: SqlDialect
+    _db_path: str
+    _dsn: Optional[str]
+    _logger: logging.Logger
+
+    def _connect(self) -> Any:
+        raise NotImplementedError
 
 
     @staticmethod
@@ -232,6 +239,24 @@ class _RelationalObjectiveWorkRepository:
                  checkpoint.model_dump_json(), checkpoint.created_at),
             )
             conn.commit()
+
+    def get_checkpoint(self, checkpoint_id: str, *, owner_agent_id: str) -> Optional[ObjectiveWorkCheckpoint]:
+        owner = self._require_owner(owner_agent_id)
+        if not checkpoint_id:
+            return None
+        record_id = f"{owner}::{checkpoint_id}"
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""SELECT checkpoint_data FROM objective_work_checkpoints
+                WHERE checkpoint_record_id={self._dialect.bind}""",
+                (record_id,),
+            ).fetchone()
+        if not row:
+            return None
+        checkpoint = ObjectiveWorkCheckpoint.model_validate_json(row[0])
+        if checkpoint.owner_agent_id != owner or checkpoint.checkpoint_id != checkpoint_id:
+            return None
+        return checkpoint
 
     def list_checkpoints(self, objective_id: str, *, owner_agent_id: str, limit: int = 50) -> List[ObjectiveWorkCheckpoint]:
         owner = self._require_owner(owner_agent_id)

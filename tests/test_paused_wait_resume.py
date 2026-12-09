@@ -191,6 +191,7 @@ def _fake_agent(manager: TaskManager, *, interrupt_id: str | None = "i-wait") ->
     if interrupt_id is not None:
         sessions[TASK] = SimpleNamespace(
             task_id=TASK,
+            msg_meta=None,
             interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
@@ -756,3 +757,270 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     manager.append_runtime_resume_directive(TASK, "Unrelated later note.")
     manager.release_turn_start_notes(resumed_notes_2)
     assert manager.read_runtime_resume_directive(TASK) == "Unrelated later note."
+
+
+@pytest.mark.asyncio
+async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_already_failed(
+    manager: TaskManager,
+) -> None:
+    """fail_unreadable_wait_task skips IN_PROGRESS tasks and completes already-FAILED cleanup once."""
+
+    from unittest.mock import AsyncMock
+
+    record_human_interaction_blocker(manager, TASK, {"kind": "timed_wait", "resume_at": "2026-11-19T12:00:00+00:00"})
+    agent = _fake_agent(manager, interrupt_id="i-unreadable")
+    agent._send_task_error_response = AsyncMock()
+    agent._finalize_conversation_turn = AsyncMock()
+
+    # Executing task (IN_PROGRESS): untouched.
+    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, "2026-11-19T12:00:00+00:00")
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is False
+    )
+    assert get_human_interaction_blocker(manager, TASK) is not None
+    agent._send_task_error_response.assert_not_awaited()
+
+    # Simulate task already persisted as FAILED (deferred archive) before blocker cleared or requester notified.
+    info = manager.get_task_info(TASK)
+    assert info is not None
+    info.meta.is_response_requested = True
+    manager.update_main_task_state(TASK, ProgressState.WAITING, "2026-11-19T12:01:00+00:00")
+    manager.fail_task(
+        TASK,
+        "Unreadable wait",
+        "2026-11-19T12:02:00+00:00",
+        defer_archive_until_notified=True,
+    )
+    assert manager.get_task_info(TASK) is not None
+    assert manager.get_task_info(TASK).state == ProgressState.FAILED
+
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is True
+    )
+    assert get_human_interaction_blocker(manager, TASK) is None
+    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent._send_task_error_response.await_count == 1
+    assert TASK not in agent._interrupted_turn_sessions
+
+    # Second call after blocker cleared and archived is a clean no-op.
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_unreadable_failed",
+        )
+        is False
+    )
+    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent._send_task_error_response.await_count == 1
+
+
+def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_rows(tmp_path) -> None:
+    """UnreadableToolSetupRunError is raised by get/for_task and separated by for_task_partitioned."""
+
+    import json
+
+    from custom_agents.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
+    from storage.config import resolve_storage_settings
+    from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
+
+    repo = ToolSetupRunRepository(
+        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "setup_runs.db")}})
+    )
+    valid = ToolSetupRunV1(
+        run_id="run-valid",
+        team_id="team",
+        person_id="user-1",
+        task_id="task-1",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        status=RUN_WAITING,
+        pieces=(RunPieceV1(piece_id="p1", tool_id="cli:github", kind="access", status="waiting"),),
+    )
+    repo.create(valid)
+
+    bad_payload = valid.model_dump(mode="json")
+    bad_payload["run_id"] = "run-bad"
+    bad_payload["unexpected_extra_field"] = "boom"
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-bad", "team", "task-1", "waiting", 1, "2026-11-19T12:00:00+00:00", json.dumps(bad_payload)),
+        )
+        conn.commit()
+
+    with pytest.raises(UnreadableToolSetupRunError) as get_exc:
+        repo.get("run-bad")
+    assert get_exc.value.run_id == "run-bad" and get_exc.value.task_id == "task-1"
+
+    with pytest.raises(UnreadableToolSetupRunError):
+        repo.for_task(team_id="team", task_id="task-1")
+
+    readable, unreadable = repo.for_task_partitioned(team_id="team", task_id="task-1")
+    assert [r.run_id for r in readable] == ["run-valid"]
+    assert len(unreadable) == 1 and unreadable[0].run_id == "run-bad" and unreadable[0].task_id == "task-1"
+
+
+@pytest.mark.asyncio
+async def test_c20_already_failed_notified_and_finalized_archives_without_duplicate_reply(
+    manager: TaskManager,
+) -> None:
+    """C20: already-FAILED task with requester_notified=True and turn_finalized=True archives without double reply."""
+
+    from unittest.mock import AsyncMock
+
+    info = manager.get_task_info(TASK)
+    assert info is not None
+    info.meta.is_response_requested = True
+    record_human_interaction_blocker(manager, TASK, {"kind": "timed_wait", "resume_at": "2026-11-19T12:00:00+00:00"})
+
+    # Task persisted as FAILED (deferred archive), turn finalized, and requester already notified,
+    # while archive failed earlier and left the unreadable blocker behind.
+    manager.fail_task(
+        TASK,
+        "Unreadable wait",
+        "2026-11-19T12:02:00+00:00",
+        defer_archive_until_notified=True,
+    )
+    manager.mark_terminal_turn_finalized(TASK)
+    manager.mark_terminal_requester_notified(TASK)
+    assert manager.get_task_info(TASK) is not None
+    assert manager.get_task_info(TASK).state == ProgressState.FAILED
+
+    agent = _fake_agent(manager, interrupt_id="i-c20")
+    agent._send_task_error_response = AsyncMock()
+    agent._finalize_conversation_turn = AsyncMock()
+
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_c20_unreadable_failed",
+        )
+        is True
+    )
+    assert get_human_interaction_blocker(manager, TASK) is None
+    assert manager.get_task_info(TASK) is None
+    archived = manager.get_task_from_db(TASK)
+    assert archived is not None and archived["status"] == ProgressState.FAILED
+    agent._finalize_conversation_turn.assert_not_awaited()
+    agent._send_task_error_response.assert_not_awaited()
+
+
+def test_c21_unreadable_waiting_setup_run_does_not_block_outlived_run_sweep(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C21: one unreadable WAITING setup run logs a warning and never stops the team's outlived-run sweep."""
+
+    import json
+
+    from custom_agents.access_runtime import withdraw_requests_of_finished_tasks
+    from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, TASK_ENDED_STOP_REASON, RunPieceV1, ToolSetupRunV1
+    from storage.config import resolve_storage_settings
+    from storage.tool_setup_run_repository import ToolSetupRunRepository
+
+    db_path = tmp_path / "c21.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    repo = ToolSetupRunRepository(settings)
+
+    # Persist an archived finished task whose WAITING setup run outlived it.
+    mgr = TaskManager(db_path=str(db_path))
+    archive = mgr.task_archive_repository
+    mgr.set_owner_identity(AGENT_ID, "Lead", "team", "TeamArchitect")
+    assert mgr.add_task(
+        Task(task_id="task-finished", task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(),
+        owner_person_id=None,
+    )
+    assert mgr.get_next_task_to_process() == "task-finished"
+    mgr.complete_task("task-finished", "2026-11-19T12:00:00+00:00")
+    assert mgr.get_task_from_db("task-finished") is not None
+
+    valid_outlived = ToolSetupRunV1(
+        run_id="run-outlived",
+        team_id="team",
+        person_id="user-1",
+        task_id="task-finished",
+        agent_id=AGENT_ID,
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        status=RUN_WAITING,
+        pieces=(RunPieceV1(piece_id="p1", tool_id="cli:github", kind="access", status="waiting"),),
+    )
+    repo.create(valid_outlived)
+
+    bad_payload = valid_outlived.model_dump(mode="json")
+    bad_payload["run_id"] = "run-bad-waiting"
+    bad_payload["task_id"] = "task-bad"
+    bad_payload["legacy_unknown_field"] = "unreadable"
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-bad-waiting", "team", "task-bad", "waiting", 1, "2026-11-19T12:00:00+00:00", json.dumps(bad_payload)),
+        )
+        conn.commit()
+
+    readable, unreadable = repo.list_waiting_partitioned(team_id="team")
+    assert [r.run_id for r in readable] == ["run-outlived"]
+    assert len(unreadable) == 1 and unreadable[0].run_id == "run-bad-waiting"
+
+    with caplog.at_level(logging.WARNING):
+        withdraw_requests_of_finished_tasks(
+            None,
+            archive,
+            team_id="team",
+            runtime_state_store=mgr.runtime_state_store,
+            setup_run_repository=repo,
+        )
+
+    stopped = repo.get("run-outlived")
+    assert stopped is not None and stopped.status == RUN_STOPPED and stopped.stop_reason == TASK_ENDED_STOP_REASON
+    assert "event=tool_setup_run_unreadable" in caplog.text
+    assert "run_id=run-bad-waiting" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c22_fail_unreadable_wait_task_never_fails_task_without_blocker(
+    manager: TaskManager,
+) -> None:
+    """C22: fail_unreadable_wait_task with expected_blocker=None refuses to fail a task with no blocker."""
+
+    from unittest.mock import AsyncMock
+
+    assert get_human_interaction_blocker(manager, TASK) is None
+    agent = _fake_agent(manager, interrupt_id=None)
+    agent._send_task_error_response = AsyncMock()
+
+    assert (
+        await paused_wait_resume.fail_unreadable_wait_task(
+            agent,
+            task_id=TASK,
+            message="Unreadable wait",
+            log_event="test_c22_should_not_fail",
+            expected_blocker=None,
+        )
+        is False
+    )
+    info = manager.get_task_info(TASK)
+    assert info is not None and info.state == ProgressState.WAITING
+    agent._send_task_error_response.assert_not_awaited()

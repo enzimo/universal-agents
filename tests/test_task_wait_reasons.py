@@ -160,9 +160,9 @@ WAITS: dict[str, tuple[WaitReason, Callable[[], SavedWork]]] = {
     "recoverable pause": (
         WaitReason.RECOVERABLE_PAUSE, lambda: work(record(state=ProgressState.PAUSED), recoverable_pause_records=pause("pending"))
     ),
-    "access request": (
+    "other person decision": (
         WaitReason.PERSON_DECISION,
-        lambda: work(record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}),
+        lambda: work(record(), human_interaction_blockers={"t": {"kind": "human_decision"}}),
     ),
     # A setup-run or timed-wait record whose answer this process holds for the lane.
     "setup answer held for the lane": (
@@ -247,8 +247,11 @@ ENDED: dict[str, Callable[[], SavedWork]] = {
         )
     ),
     "a merged recovery": lambda: work(record(), record("rec", ProgressState.IN_PROGRESS), recovery_links=recovery("resumed")),
-    # Saved work alone cannot tell whether a setup run still waits (the store
-    # decides), and a mark from an earlier process of the agent is stale (C01).
+    # Saved work alone cannot tell whether an access request or setup run still
+    # waits (the store decides), and a mark from an earlier process of the agent is stale (C01).
+    "an access-request record": lambda: work(
+        record(), human_interaction_blockers={"t": {"kind": "access_request", "access_request_id": "req-1"}}
+    ),
     "a setup-run record with no held answer": lambda: work(record(), human_interaction_blockers=setup_record()),
     "a setup answer held by an earlier process": lambda: work(
         record(), human_interaction_blockers=setup_record(held_by="agent-before-restart")
@@ -291,9 +294,10 @@ class Readers:
         self.calls = {"schedules": 0, "runs": 0, "plans": 0}
         self.schedules, self.runs, self.plans, self.failing = list(schedules), runs or {}, plans or {}, failing
 
-    def records(self, waiting_access=()) -> OutsideRecords:
+    def records(self, waiting_access=(), *, waiting_access_request_ids=()) -> OutsideRecords:
         return OutsideRecords(
             waiting_access_task_ids=frozenset(waiting_access),
+            waiting_access_request_ids=frozenset(waiting_access_request_ids),
             schedule_rows=self.schedule_rows,
             setup_runs_for_task=self.setup_runs,
             plan=self.plan,
@@ -378,3 +382,213 @@ def test_each_store_recorded_wait_is_found(reason, readers, waiting_access, sect
 def test_store_records_that_no_longer_hold_the_task_explain_nothing(readers) -> None:
     saved = work(record(), task_to_plan_id={"t": "plan-1"})
     assert wait_reason(saved, saved.tasks["t"], readers.records(), plan_scope=SCOPE) is None
+
+
+def test_bubbled_subtask_credential_result_does_not_clear_parent_outside_result_wait(tmp_path) -> None:
+    """PR #256: a bubbled worker SECURE_CREDENTIAL_RESULT_EVENT never clears the parent's outside-result wait."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+    from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
+    from custom_messages.records.task_results import TaskResultUpdate
+
+    manager = TaskManager(db_path=str(tmp_path / "wait_reasons_bubble.db"))
+    manager.set_owner_identity("lead", "Lead", "team_t", "TeamArchitect")
+    assert manager.add_task(
+        Task(task_id="t", task_type=MessageMetaType.REQUEST, problem_statement="root"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="c_root", conversation_id="conv_wr"),
+        owner_person_id=None,
+    )
+    assert manager.add_subtask(
+        "t",
+        Task(task_id="sub_wr", parent_task_id="t", task_type=MessageMetaType.REQUEST, problem_statement="sub"),
+        MessageHeader(from_agent_id="lead", to_routing_path="team_t_Worker"),
+        MessageMeta(msg_correlation_id="c_sub", conversation_id="conv_wr", to_named_agent_type="Worker"),
+    )
+    worker_result = TaskHistoryEntry(
+        summary="Worker received credential result",
+        timestamp=at(1.8),
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={"event": SECURE_CREDENTIAL_RESULT_EVENT},
+    )
+    assert manager.update_task_result("sub_wr", TaskResultUpdate(execution_history=[worker_result])) is not None
+    manager.bubble_subtask_result("t", "sub_wr")
+
+    parent_info = manager.get_task_info("t")
+    assert parent_info is not None
+    assert any(
+        (item.details or {}).get("event") == SECURE_CREDENTIAL_RESULT_EVENT
+        for item in parent_info.task.execution_history
+    )
+    saved = work(
+        record(history=list(parent_info.task.execution_history)),
+        turn_action_batches=dict([batch("b1", BATCH_WAITING_EXTERNAL_RESULT, 1.5)]),
+    )
+    assert saved_wait_reason(saved, saved.tasks["t"]) is WaitReason.OUTSIDE_RESULT
+
+
+def test_a2_schema_unreadable_setup_run_and_missing_interrupt_id_timer_do_not_excuse_wait() -> None:
+    """A2: UnreadableToolSetupRunError and timed waits without interrupt_id return None rather than excusing or raising."""
+
+    from storage.tool_setup_run_repository import UnreadableToolSetupRunError
+
+    saved_setup = work(record(), human_interaction_blockers=setup_record())
+    outside = Readers().records()
+    outside.setup_runs_for_task = lambda _task_id: (_ for _ in ()).throw(
+        UnreadableToolSetupRunError("old schema", run_id="run-1", task_id="t")
+    )
+    assert wait_reason(saved_setup, saved_setup.tasks["t"], outside, plan_scope=SCOPE) is None
+
+    now = datetime.now(timezone.utc)
+    saved_timer = work(
+        record(),
+        human_interaction_blockers={
+            "t": {
+                "kind": TIMED_WAIT_KIND,
+                "tool": WAIT_TOOL_NAME,
+                "minutes": 10,
+                "resume_at": (now + timedelta(minutes=10)).isoformat(),
+            }
+        },
+        now=now,
+    )
+    assert wait_reason(saved_timer, saved_timer.tasks["t"], Readers().records(), plan_scope=SCOPE) is None
+
+
+def test_a3_access_request_blocker_requires_waiting_row_in_access_store() -> None:
+    """A3: an access_request blocker excuses a wait only while a waited request id is still WAITING in the store."""
+
+    single_blocker = {"t": {"kind": "access_request", "access_request_id": "req-1"}}
+    saved_single = work(record(), human_interaction_blockers=single_blocker)
+    assert (
+        wait_reason(
+            saved_single,
+            saved_single.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.ACCESS_REQUEST
+    )
+    assert (
+        wait_reason(
+            saved_single,
+            saved_single.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-other"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )
+    assert wait_reason(saved_single, saved_single.tasks["t"], Readers().records(), plan_scope=SCOPE) is None
+
+    batch_blocker = {
+        "t": {
+            "kind": "access_request",
+            "access_request_id": "req-1",
+            "access_request_ids": ["req-1", "req-2"],
+        }
+    }
+    saved_batch = work(record(), human_interaction_blockers=batch_blocker)
+    assert (
+        wait_reason(
+            saved_batch,
+            saved_batch.tasks["t"],
+            Readers().records(waiting_access_request_ids={"req-2"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.ACCESS_REQUEST
+    )
+    assert wait_reason(saved_batch, saved_batch.tasks["t"], Readers().records(), plan_scope=SCOPE) is None
+
+    empty_blocker = {"t": {"kind": "access_request"}}
+    saved_empty = work(record(), human_interaction_blockers=empty_blocker)
+    assert (
+        wait_reason(
+            saved_empty,
+            saved_empty.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )
+
+
+def test_f7_waiting_access_fallback_does_not_mask_unreadable_setup_or_timed_wait() -> None:
+    """F7: a task with a setup_run or timed_wait blocker is never excused via waiting_access_task_ids."""
+
+    from storage.tool_setup_run_repository import UnreadableToolSetupRunError
+
+    saved_setup = work(record(), human_interaction_blockers=setup_record("run-old"))
+
+    def _unreadable(_task_id: str):
+        raise UnreadableToolSetupRunError("unreadable schema", run_id="run-old", task_id="t")
+
+    outside_setup = OutsideRecords(
+        waiting_access_task_ids=frozenset({"t"}),
+        waiting_access_request_ids=frozenset({"req-from-old-setup"}),
+        schedule_rows=lambda: [],
+        setup_runs_for_task=_unreadable,
+        plan=lambda _pid, _scope: None,
+    )
+    assert wait_reason(saved_setup, saved_setup.tasks["t"], outside_setup, plan_scope=SCOPE) is None
+
+    saved_timer = work(
+        record(),
+        human_interaction_blockers={"t": {"kind": "timed_wait", "resume_at": "2026-01-01T00:00:00+00:00"}},
+    )
+    assert (
+        wait_reason(
+            saved_timer,
+            saved_timer.tasks["t"],
+            Readers().records(waiting_access={"t"}, waiting_access_request_ids={"req-1"}),
+            plan_scope=SCOPE,
+        )
+        is None
+    )
+
+
+def test_f9_setup_run_with_missing_or_decided_access_request_is_not_excused() -> None:
+    """F9: _setup_run_waits does not excuse a setup run whose waiting access piece has no WAITING request row."""
+
+    access_run = ToolSetupRunV1(
+        run_id="run-acc",
+        team_id="team",
+        person_id="jordan",
+        task_id="t",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        status=RUN_WAITING,
+        pieces=(
+            RunPieceV1(
+                piece_id="access:cli:github",
+                tool_id="cli:github",
+                kind="access",
+                status="waiting",
+                request_id="req-gh",
+            ),
+        ),
+    )
+    saved = work(record(), human_interaction_blockers=setup_record("run-acc"))
+    readers = Readers(runs={"t": [access_run]})
+
+    assert (
+        wait_reason(
+            saved,
+            saved.tasks["t"],
+            readers.records(waiting_access={"t"}, waiting_access_request_ids={"req-gh"}),
+            plan_scope=SCOPE,
+        )
+        is WaitReason.SETUP_RUN
+    )
+    assert (
+        wait_reason(
+            saved,
+            saved.tasks["t"],
+            readers.records(waiting_access=(), waiting_access_request_ids=()),
+            plan_scope=SCOPE,
+        )
+        is None
+    )

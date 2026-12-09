@@ -71,6 +71,7 @@ from typing import Any, Awaitable, Callable
 from aiohttp import web
 from pydantic import Field, ValidationError
 
+from assistant_gateway.onboarding_web.extensions import OnboardingExtensionContext
 from custom_messages.wire.ids import TEAM_ID
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
@@ -88,9 +89,8 @@ LOGGER = logging.getLogger(__name__)
 
 API_PREFIX = "/api/team-import"
 PAGE_PATH = "/team-import"
+PAGE_FILENAME = "team_import.html"
 TOKEN_HEADER = "X-Transfer-Token"
-# Onboarding's own assets folder; the server serves the page's script and styles from it too.
-PAGE_FILE = Path(__file__).resolve().parent / "assets" / "team_import.html"
 _FAILURES = (TransferError, TransferFileError, TransferKeyError, ValidationError, ValueError, OSError)
 _WAITING_REASON = "stored when the team starts, by its broker"
 _CHOOSE_TEAM_ID_FIRST = "Choose the team's new id first: open the export again from onboarding's Let's Begin step."
@@ -158,11 +158,13 @@ class TeamImport:
         layout: Callable[[], InstanceLayout],
         *,
         on_imported: Callable[[dict[str, Any]], bool],
+        page_file: Path,
         logger: logging.Logger | None = None,
     ) -> None:
         # ``on_imported`` records the completion and says whether the service restarts.
         self._layout = layout
         self._on_imported = on_imported
+        self._page_file = page_file
         self._logger = logger or LOGGER
         self._open: _OpenImport | None = None
         self._opening = asyncio.Lock()
@@ -202,7 +204,7 @@ class TeamImport:
     # -- before opening ----------------------------------------------------------------
 
     async def _page(self, _request: web.Request) -> web.FileResponse:
-        return web.FileResponse(PAGE_FILE, headers=_private_headers())
+        return web.FileResponse(self._page_file, headers=_private_headers())
 
     async def _exports(self, _request: web.Request) -> web.Response:
         layout = self._layout()
@@ -394,14 +396,24 @@ class TeamImport:
             return _error(_OPEN_AGAIN, status=403)
         session = opened.review
         self._importing = True
+        committed = False
         try:
             result = await session.apply(payload)
+            committed = True
             layout = self._layout()
             completion = await asyncio.to_thread(_completion, layout, opened)
         finally:
             self._importing = False
-        await self._close_open(_REVIEW_IMPORTED)
-        _remove_import_files(opened, self._logger)
+            if committed:
+                try:
+                    await self._close_open(_REVIEW_IMPORTED)
+                except Exception as exc:
+                    self._logger.warning(
+                        "The imported archive reader could not be closed after commit. "
+                        "event=onboarding_team_import_close_failed error_type=%s",
+                        type(exc).__name__,
+                    )
+                _remove_import_files(opened, self._logger)
         restarting = self._on_imported(completion)
         ids = session.files.reader.team_ids
         self._logger.info(
@@ -423,6 +435,17 @@ class TeamImport:
                 "message": _result_message(completion, restarting),
             }
         )
+
+
+def create_team_import_extension(context: OnboardingExtensionContext) -> TeamImport:
+    """Factory that mounts ``TeamImport`` into ``OnboardingWebService``."""
+
+    return TeamImport(
+        context.layout,
+        on_imported=context.on_imported,
+        page_file=context.asset_root / PAGE_FILENAME,
+        logger=context.logger,
+    )
 
 
 # -- helpers ---------------------------------------------------------------------------
@@ -645,4 +668,10 @@ def _error(message: str, *, status: int = 400, field: str | None = None) -> web.
     return _json(body, status=status)
 
 
-__all__ = ["API_PREFIX", "PAGE_PATH", "TeamImport"]
+__all__ = [
+    "API_PREFIX",
+    "PAGE_FILENAME",
+    "PAGE_PATH",
+    "TeamImport",
+    "create_team_import_extension",
+]

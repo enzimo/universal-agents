@@ -30,7 +30,7 @@ import logging
 import os
 import shutil
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,6 +121,25 @@ def _root_of(
     raise PathPolicyError(f"No registered folder holds {real}.", reason_code=UNSAFE_PATH)
 
 
+def _resolve_location(
+    raw: str | Path,
+    *,
+    for_write: bool,
+    scope: WorkspaceScope,
+    agent: Any,
+    load_data_folders: Callable[[], tuple[DataFolder, ...]],
+) -> tuple[Path, FileLocation, FolderRoots, tuple[DataFolder, ...]]:
+    real = ensure_allowed_path(
+        str(raw), for_write=for_write, agent=agent, data_folders=load_data_folders
+    )
+    root, task_folder = _root_of(real, scope, agent, load_data_folders)
+    real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
+    data_folders = () if is_same_or_child(real, real_workspaces) else load_data_folders()
+    roots = FolderRoots(real_workspaces, data_folders)
+    rel_parts = real.relative_to(root).parts
+    return real, FileLocation(root, rel_parts, task_folder), roots, data_folders
+
+
 def locate(
     raw: str | Path, *, for_write: bool = False, agent: Any = None, is_file: bool | None = True
 ) -> FileLocation:
@@ -133,15 +152,9 @@ def locate(
     agent = agent if agent is not None else get_agent_ref()
     scope = current_workspace_scope(agent)
     load_data_folders = lazy_data_folders(agent)
-    real = ensure_allowed_path(
-        str(raw), for_write=for_write, agent=agent, data_folders=load_data_folders
+    real, location, roots, data_folders = _resolve_location(
+        raw, for_write=for_write, scope=scope, agent=agent, load_data_folders=load_data_folders
     )
-    root, task_folder = _root_of(real, scope, agent, load_data_folders)
-    real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
-    data_folders = (
-        () if is_same_or_child(real, real_workspaces) else load_data_folders()
-    )
-    roots = FolderRoots(real_workspaces, data_folders)
     checks, _checked_paths = collect_folder_checks(
         ((real, for_write, is_file),), scope=scope, data_folders=data_folders
     )
@@ -151,10 +164,9 @@ def locate(
     # exists or its on-disk spelling; then always verify exact on-disk spelling
     # so kept-answer cache hits cannot bypass it.
     _decide(real, check, agent=agent)
-    rel_parts = real.relative_to(root).parts
     if target_id is not None:
-        _check_spelling(roots, root, rel_parts, target_id)
-    return FileLocation(root, rel_parts, task_folder)
+        _check_spelling(roots, location.root, location.parts, target_id)
+    return location
 
 
 def _check_spelling(
@@ -181,6 +193,37 @@ def _check_spelling(
         raise PathPolicyError(str(exc), reason_code=exc.reason_code) from exc
 
 
+def _run_folder_decisions(
+    items: Sequence[tuple[Path, Any]], *, agent: Any, consume: bool = True
+) -> tuple[Any, ...] | None:
+    """Evaluate one or more folder checks through ``folder_access``.
+
+    Routes single consuming checks through ``decide_folder_use`` so callers and
+    spies observing single-path checks stay aligned; batches multi-path or
+    non-consuming checks through ``decide_folders_use``.
+    """
+
+    if not items or agent is None:
+        return None
+    from custom_agents.folder_access import decide_folder_use, decide_folders_use
+
+    try:
+        if consume and len(items) == 1:
+            only_check = items[0][1]
+            single = decide_folder_use(
+                agent,
+                only_check.target_id,
+                is_file=only_check.is_file,
+                level=only_check.level,
+            )
+            return None if single is None else (single,)
+        return decide_folders_use(agent, [check for _, check in items], consume=consume)
+    except RuntimeError as exc:
+        raise PathPolicyError(
+            f"The access check for {items[0][0]} could not run: {exc}", reason_code=ACCESS_DENIED
+        ) from exc
+
+
 def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
     """Ask the access service about a path in a registered folder root.
 
@@ -189,16 +232,7 @@ def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
 
     if check is None or agent is None:
         return
-    from custom_agents.folder_access import decide_folder_use
-
-    try:
-        decision = decide_folder_use(
-            agent, check.target_id, is_file=check.is_file, level=check.level
-        )
-    except RuntimeError as exc:
-        raise PathPolicyError(f"The access check for {real} could not run: {exc}", reason_code=ACCESS_DENIED) from exc
-    if decision is not None and not decision.allowed:
-        raise PathPolicyError(f"{decision.reason} {decision.next_step}".strip(), reason_code=ACCESS_DENIED)
+    _decide_checks(((real, check),), agent=agent)
 
 
 def _for_writing(raw: str | Path, agent: Any, *, is_file: bool = True) -> FileLocation:
@@ -349,24 +383,148 @@ def copy_to(
 MAX_MOVE_BYTES = 256 * 1024 * 1024
 
 
+def _decide_checks(
+    items: Sequence[tuple[Path, Any]], *, agent: Any
+) -> None:
+    """Ask the access service about one or more registered folder paths atomically."""
+
+    decisions = _run_folder_decisions(items, agent=agent, consume=True)
+    if decisions is None:
+        return
+    denied = next((decision for decision in decisions if not decision.allowed), None)
+    if denied is not None:
+        raise PathPolicyError(f"{denied.reason} {denied.next_step}".strip(), reason_code=ACCESS_DENIED)
+
+
+def check_readable_paths(
+    paths: Sequence[str | Path], *, agent: Any = None, consume: bool = True
+) -> list[tuple[int, PathPolicyError]]:
+    """Verify every path can be read together without burning one-time grants on refusal.
+
+    Resolves all paths against folder policy first, then evaluates every
+    registered folder path in one all-or-nothing access decision. When
+    ``consume`` is False or any path already failed folder policy, access is
+    still decided for the resolvable paths with ``consume=False`` so blocked
+    paths are refused before callers touch the filesystem while leaving
+    one-time grants unspent and uncached.
+    """
+
+    if not paths:
+        return []
+    resolved_agent = agent if agent is not None else get_agent_ref()
+    scope = current_workspace_scope(resolved_agent)
+    load_data_folders = lazy_data_folders(resolved_agent)
+    resolved: list[tuple[int, Path, FileLocation, FolderRoots, Any | None]] = []
+    policy_errors: list[tuple[int, PathPolicyError]] = []
+    for index, raw in enumerate(paths):
+        try:
+            real, location, roots, data_folders = _resolve_location(
+                raw, for_write=False, scope=scope, agent=resolved_agent, load_data_folders=load_data_folders
+            )
+        except PathPolicyError as exc:
+            policy_errors.append((index, exc))
+            continue
+        checks, _checked_paths = collect_folder_checks(
+            ((real, False, None),), scope=scope, data_folders=data_folders
+        )
+        resolved.append((index, real, location, roots, checks[0] if checks else None))
+    indexed_checks = [(index, real, check) for index, real, _loc, _roots, check in resolved if check is not None]
+    if indexed_checks and resolved_agent is not None:
+        try:
+            decisions = _run_folder_decisions(
+                [(real, check) for _, real, check in indexed_checks],
+                agent=resolved_agent,
+                consume=consume and not policy_errors,
+            )
+        except PathPolicyError as exc:
+            return [*policy_errors, (indexed_checks[0][0], exc)]
+        if decisions is not None:
+            denied = next((decision for decision in decisions if not decision.allowed), None)
+            if denied is not None:
+                denied_index = next(
+                    (
+                        idx
+                        for idx, _real, check in indexed_checks
+                        if denied.folder_id == check.target_id
+                    ),
+                    indexed_checks[0][0],
+                )
+                return [
+                    *policy_errors,
+                    (
+                        denied_index,
+                        PathPolicyError(
+                            f"{denied.reason} {denied.next_step}".strip(), reason_code=ACCESS_DENIED
+                        ),
+                    ),
+                ]
+    if policy_errors or not consume:
+        spelling_errors: list[tuple[int, PathPolicyError]] = []
+        for index, _real, location, roots, check in resolved:
+            if check is None:
+                continue
+            try:
+                _check_spelling(roots, location.root, location.parts, check.target_id)
+            except PathPolicyError as exc:
+                spelling_errors.append((index, exc))
+        return [*policy_errors, *spelling_errors]
+    status_errors: list[tuple[int, PathPolicyError]] = []
+    for index, _real, location, roots, check in resolved:
+        try:
+            if check is not None:
+                _check_spelling(roots, location.root, location.parts, check.target_id)
+            with _safely(location):
+                safe_open.entry_status(location.root, location.parts)
+        except PathPolicyError as exc:
+            status_errors.append((index, exc))
+    return status_errors
+
+
 def move_file(
     source: str | Path, destination: str | Path, *, keep_original: bool = False, agent: Any = None
 ) -> tuple[FileLocation, FileLocation]:
     """Copy or move one file between folders the agent may use; never overwrites.
 
     A move needs write access where the file is (it is removed there) and
-    where it goes; a copy needs read access to the source. The content is read
-    once without following links and written as a new file, so a file that
-    already exists at the destination is left alone.
+    where it goes; a copy needs read access to the source. Both paths are
+    checked together before any one-time grant is used, so a move within one
+    folder uses that folder's one-time grant once, a move across two folders
+    uses each needed one-time grant together, and a refused destination leaves
+    the source grant unused. The content is read once without following links
+    and written as a new file, so a file that already exists at the destination
+    is left alone.
     """
 
-    # Validate local path policy for both endpoints before any Cedar folder
-    # decision runs, so a sensitive/outside destination never spends source's
-    # one-time grant even when move_file is called directly without the hook.
-    ensure_allowed_path(source, for_write=not keep_original, agent=agent)
-    ensure_allowed_path(destination, for_write=True, agent=agent)
-    origin = locate(source, for_write=not keep_original, agent=agent)
-    target = _for_writing(destination, agent)
+    resolved_agent = agent if agent is not None else get_agent_ref()
+    scope = current_workspace_scope(resolved_agent)
+    load_data_folders = lazy_data_folders(resolved_agent)
+    source_write = not keep_original
+    real_origin, origin, origin_roots, origin_data = _resolve_location(
+        source, for_write=source_write, scope=scope, agent=resolved_agent, load_data_folders=load_data_folders
+    )
+    real_target, target, target_roots, target_data = _resolve_location(
+        destination, for_write=True, scope=scope, agent=resolved_agent, load_data_folders=load_data_folders
+    )
+    origin_checks, _ = collect_folder_checks(
+        ((real_origin, source_write, True),), scope=scope, data_folders=origin_data
+    )
+    target_checks, _ = collect_folder_checks(
+        ((real_target, True, True),), scope=scope, data_folders=target_data
+    )
+    origin_check = origin_checks[0] if origin_checks else None
+    target_check = target_checks[0] if target_checks else None
+    check_items = [
+        (real, check)
+        for real, check in ((real_origin, origin_check), (real_target, target_check))
+        if check is not None
+    ]
+    _decide_checks(check_items, agent=resolved_agent)
+    if origin_check is not None:
+        _check_spelling(origin_roots, origin.root, origin.parts, origin_check.target_id)
+    if target_check is not None:
+        _check_spelling(target_roots, target.root, target.parts, target_check.target_id)
+    if target.task_folder:
+        target.root.mkdir(parents=True, exist_ok=True)
     with _safely(origin):
         data = safe_open.read_bytes(origin.root, origin.parts, max_bytes=MAX_MOVE_BYTES)
     with _safely(target):
@@ -398,6 +556,7 @@ __all__ = [
     "PathPolicyError",
     "SEVERAL_HARD_LINKS",
     "UNSAFE_PATH",
+    "check_readable_paths",
     "copy_to",
     "inspect_regular_file",
     "list_directory",

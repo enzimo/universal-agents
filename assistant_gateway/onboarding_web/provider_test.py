@@ -36,7 +36,7 @@ from model_providers.connection_test import (
     responses_url,
     run_provider_call,
 )
-from model_providers.endpoints import EndpointKind
+from custom_messages.endpoints import EndpointKind
 from runtime_settings.model_request_options import normalize_litellm_api_mode, normalize_reasoning_summary
 
 # Onboarding's provider names -> the endpoint kind, and whether the endpoint

@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Awaitable, Callable, Iterator
+from typing import Any, Awaitable, Callable, Iterator, Sequence
 from urllib import parse as urllib_parse
 import uuid
 
@@ -44,7 +44,11 @@ from assistant_gateway.onboarding_web.settings_import import (
     OnboardingImportError,
     read_onboarding_import,
 )
-from assistant_gateway.onboarding_web.team_import import TeamImport
+from assistant_gateway.onboarding_web.extensions import (
+    OnboardingExtensionContext,
+    OnboardingExtensionFactory,
+    OnboardingWebExtension,
+)
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
 from custom_agents.agent_catalog import (
@@ -273,6 +277,7 @@ class OnboardingWebService:
         settings: OnboardingWebSettings,
         *,
         logger: logging.Logger | None = None,
+        extensions: Sequence[OnboardingExtensionFactory] = (),
     ) -> None:
         self.settings = settings
         self.logger = logger or LOGGER
@@ -284,9 +289,14 @@ class OnboardingWebService:
         self.last_completion: dict[str, Any] | None = None
         self.xai_device_logins: dict[str, XAIDeviceLoginSession] = {}
         self.provider_checks = ProviderChecks()
-        # Let's Begin > Import a team export (assistant_gateway.onboarding_web.team_import).
-        self.team_import = TeamImport(
-            self._instance_layout, on_imported=self._record_team_import, logger=self.logger
+        extension_context = OnboardingExtensionContext(
+            layout=self._instance_layout,
+            on_imported=self._record_team_import,
+            logger=self.logger,
+            asset_root=ASSET_ROOT,
+        )
+        self.extensions: tuple[OnboardingWebExtension, ...] = tuple(
+            factory(extension_context) for factory in extensions
         )
 
     def _effective_public_origin(self, configured_origin: str | None = None) -> str:
@@ -348,13 +358,26 @@ class OnboardingWebService:
         app.router.add_post("/api/onboarding/restart", self._handle_restart)
         app.router.add_get("/download/instance_config.yaml", self._handle_download_instance_config)
         app.router.add_get("/download/team.env", self._handle_download_team_env)
-        self.team_import.add_routes(app)
+        for extension in self.extensions:
+            extension.add_routes(app)
         app.router.add_get("/{path:.*}", self._handle_asset)
         # Stop blocking provider requests before aiohttp waits for their handlers.
         app.on_shutdown.append(self.provider_checks.close)
         app.on_cleanup.append(self._cleanup_xai_device_logins)
-        app.on_cleanup.append(self.team_import.close)
+        app.on_cleanup.append(self._cleanup_extensions)
         return app
+
+    async def _cleanup_extensions(self, app: web.Application) -> None:
+        for extension in self.extensions:
+            try:
+                await extension.close(app)
+            except Exception as exc:
+                self.logger.warning(
+                    "An onboarding web extension failed to close cleanly during shutdown. "
+                    "event=onboarding_extension_close_failed extension=%s error_type=%s",
+                    type(extension).__name__,
+                    type(exc).__name__,
+                )
 
     @web.middleware
     async def _xai_device_no_store_middleware(
@@ -1194,8 +1217,12 @@ def _is_ui_xai_oauth_provider(provider: Any) -> bool:
     return is_xai_oauth_provider(provider)
 
 
-async def start_onboarding_web_service(settings: OnboardingWebSettings) -> tuple[OnboardingWebService, AiohttpSite]:
-    service = OnboardingWebService(settings)
+async def start_onboarding_web_service(
+    settings: OnboardingWebSettings,
+    *,
+    extensions: Sequence[OnboardingExtensionFactory],
+) -> tuple[OnboardingWebService, AiohttpSite]:
+    service = OnboardingWebService(settings, extensions=extensions)
     app = service.build_app()
     site = await start_aiohttp_site(
         app,
@@ -1245,8 +1272,12 @@ def _stop_on_signals(stop: asyncio.Event) -> Iterator[None]:
             loop.remove_signal_handler(handled)
 
 
-async def run_onboarding_web(settings: OnboardingWebSettings) -> None:
-    service = OnboardingWebService(settings)
+async def run_onboarding_web(
+    settings: OnboardingWebSettings,
+    *,
+    extensions: Sequence[OnboardingExtensionFactory],
+) -> None:
+    service = OnboardingWebService(settings, extensions=extensions)
     app = service.build_app()
     # Set when onboarding finishes and restarts into the runtime, or when the
     # process is asked to stop (_stop_on_signals); either way the page shuts down.

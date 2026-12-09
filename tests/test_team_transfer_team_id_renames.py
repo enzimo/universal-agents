@@ -983,8 +983,8 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     import logging
 
     from assistant_gateway.config import GatewayInstanceConfig
+    from custom_messages.endpoints import EndpointKind
     from internal_credentials import parse_env_file
-    from model_providers.endpoints import EndpointKind
     from runtime_settings.instance_layout import InstanceLayout
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state

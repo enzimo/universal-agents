@@ -24,12 +24,14 @@ import yaml
 
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.model_keys_v1 import ConnectionPurposeV1, ModelKeyEndpointUseV1
-from model_providers.endpoints import (
-    PROVIDER_ENDPOINT_KINDS,
-    WELL_KNOWN_PROVIDERS,
+from custom_messages.endpoints import (
     EndpointKind,
     InvalidEndpointAddress,
     checked_endpoint_url,
+)
+from model_providers.endpoints import (
+    PROVIDER_ENDPOINT_KINDS,
+    WELL_KNOWN_PROVIDERS,
 )
 
 LOGGER = logging.getLogger(__name__)

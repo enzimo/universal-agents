@@ -5801,6 +5801,7 @@ async def _onboard_web(args: argparse.Namespace) -> None:
         OnboardingWebSettings,
         run_onboarding_web,
     )
+    from team_transfer.onboarding_import import create_team_import_extension
 
     settings = OnboardingWebSettings(
         host=str(args.host),
@@ -5810,7 +5811,7 @@ async def _onboard_web(args: argparse.Namespace) -> None:
         base_env_file=args.base_env_file,
         restart_on_complete=bool(args.restart_on_complete),
     )
-    await run_onboarding_web(settings)
+    await run_onboarding_web(settings, extensions=(create_team_import_extension,))
 
 
 def _storage_compact(args: argparse.Namespace) -> None:

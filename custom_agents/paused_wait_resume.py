@@ -21,20 +21,35 @@ When the wait ends, the task resumes in one of two ways:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
+from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
+    clear_human_interaction_blocker,
+    get_human_interaction_blocker,
     mark_answer_held,
     remove_answer_mark,
 )
 from custom_agents.task_state_transitions import resume_wait_from_note
+from custom_agents.task_terminalization_runtime import (
+    _send_recovered_error_response,
+    failure_reply_in_flight,
+    is_terminal_requester_notified,
+    is_terminal_turn_finalized,
+    mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
+    run_fail_task,
+)
 from custom_messages.contracts.task_v1 import TaskSteering
-from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
+from storage.runtime_custody import RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
 
@@ -211,10 +226,330 @@ async def resume_from_note(
     return resumed
 
 
+def _drop_any_paused_turn(agent: Any, task_id: str) -> None:
+    sessions = getattr(agent, "_interrupted_turn_sessions", None)
+    if isinstance(sessions, dict):
+        session = sessions.pop(task_id, None)
+        if session is not None and getattr(session, "strands", None) is not None:
+            session.strands.replace_before_next_turn = True
+    pending = getattr(agent, "_pending_interrupt_responses", None)
+    if isinstance(pending, dict):
+        pending.pop(task_id, None)
+
+
+async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_id: str, message: str) -> None:
+    """Withdraw waiting requests of ``task_id`` (including earlier pre-upgrade agent ids) and end task grants."""
+
+    agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
+    if not agent_type:
+        return
+    from custom_agents.access_runtime import request_id_of, withdraw_waiting_requests_for_agent_type
+
+    requests = await asyncio.to_thread(
+        withdraw_waiting_requests_for_agent_type,
+        agent,
+        task_id,
+        why=message,
+        agent_type=agent_type,
+    )
+    if requests is None or getattr(getattr(task_info, "task", None), "parent_task_id", None):
+        return
+    req_id = request_id_of(getattr(task_info, "meta", None))
+    if not req_id:
+        return
+    try:
+        await asyncio.to_thread(requests.service.end_task_grants, [req_id])
+    except Exception as exc:  # noqa: BLE001 - task is already FAILED
+        logger.warning(
+            "Task failed for unreadable wait record, but ending task grants raised. "
+            "event=unreadable_wait_end_task_grants_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+
+
+async def _clear_unreadable_wait_blocker(
+    agent: Any,
+    manager: Any,
+    task_id: str,
+    *,
+    context: str,
+    swallow_other_errors: bool = False,
+) -> bool:
+    """Clear an unreadable wait blocker on the operations lane with explicit custody-loss handling.
+
+    Returns ``False`` when custody moved to another agent (logging
+    ``event=unreadable_wait_custody_moved``) so callers abort any remaining
+    withdrawal, turn finalization, or requester notification. Re-raises
+    non-custody-move ``RuntimeCustodyLost``. When ``swallow_other_errors`` is
+    True, logs ordinary errors and returns ``True`` so already-FAILED
+    notification still proceeds.
+    """
+
+    try:
+        await manager.operations_runtime.run(partial(clear_human_interaction_blocker, manager), task_id)
+    except RuntimeCustodyLost as exc:
+        if custody_moved(agent, task_id, exc):
+            logger.warning(
+                "Another agent took over a task while clearing an unreadable wait blocker (%s). "
+                "event=unreadable_wait_custody_moved task_id=%s agent_id=%s",
+                context,
+                task_id,
+                getattr(agent, "id", "-"),
+            )
+            return False
+        raise
+    except Exception as exc:  # noqa: BLE001 - best-effort on already-FAILED cleanup
+        if not swallow_other_errors:
+            raise
+        logger.warning(
+            "Task failed for unreadable wait record, but clearing its wait blocker raised. "
+            "event=unreadable_wait_clear_blocker_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+    return True
+
+
+async def _cleanup_failed_unreadable_wait(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    *,
+    task_id: str,
+    message: str,
+    defer_archive: bool,
+    already_finalized: bool = False,
+    already_notified: bool = False,
+) -> bool:
+    """Clear any remaining unreadable wait blocker, drop paused turn, and notify context/requester once.
+
+    Returns ``False`` if custody moved while clearing the wait blocker (aborting
+    withdrawal, finalization, and requester notification); ``True`` otherwise.
+    Callers on the already-``FAILED`` path must read ``already_finalized`` and
+    ``already_notified`` BEFORE any ``finish_task_terminalization``/archive pass
+    can delete the ``TaskTerminalizationRecord`` (C20).
+    """
+
+    if not await _clear_unreadable_wait_blocker(
+        agent,
+        manager,
+        task_id,
+        context="failed_cleanup",
+        swallow_other_errors=True,
+    ):
+        return False
+    _drop_any_paused_turn(agent, task_id)
+
+    await _withdraw_requests_and_end_grants(agent, task_info, task_id=task_id, message=message)
+
+    finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
+    notify = getattr(agent, "_notify_context_after_turn", None)
+    finalized_ok = False
+    if not already_finalized and callable(finalize_turn):
+        try:
+            await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED
+            logger.warning(
+                "Task failed for unreadable wait record, but finalizing the conversation turn raised. "
+                "event=unreadable_wait_finalize_turn_failed task_id=%s agent_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+        else:
+            finalized_ok = True
+    elif not already_finalized and callable(notify):
+        try:
+            await notify(task_info=task_info, task_status=ProgressState.FAILED.value)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED
+            logger.warning(
+                "Task failed for unreadable wait record, but notifying context raised. "
+                "event=unreadable_wait_notify_context_failed task_id=%s agent_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+        else:
+            finalized_ok = True
+    if finalized_ok:
+        await mark_turn_finalized_best_effort(
+            agent,
+            manager,
+            task_id,
+            custody_moved_event="unreadable_wait_custody_moved",
+        )
+
+    send_error = getattr(agent, "_send_task_error_response", None)
+    if callable(send_error) and not already_notified:
+        try:
+            await _send_recovered_error_response(send_error, task_info, message)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - task is already FAILED; terminalization sweep will retry
+            logger.warning(
+                "Task failed for unreadable wait record, but sending the error response raised. "
+                "event=unreadable_wait_error_response_failed task_id=%s agent_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+        else:
+            if defer_archive:
+                await mark_requester_notified_best_effort(
+                    agent,
+                    manager,
+                    task_id,
+                    finish_archive=True,
+                    post_write_event="unreadable_wait_archive_after_notify_failed",
+                    custody_moved_event="unreadable_wait_custody_moved",
+                )
+    return True
+
+
+async def fail_unreadable_wait_task(
+    agent: Any,
+    *,
+    task_id: str,
+    message: str,
+    log_event: str,
+    log_fields: Mapping[str, Any] | None = None,
+    expected_blocker: Callable[[Mapping[str, Any] | None], bool] | None = None,
+) -> bool:
+    """Fail a task waiting on a permanently unreadable wait record through Protocol 1 ``run_fail_task``.
+
+    Calls ``run_fail_task`` before clearing the wait blocker so an ordinary
+    database error leaves the blocker intact and retries on the next pass, and
+    custody loss (``RuntimeCustodyLost``) returns ``False`` without clearing
+    the blocker or notifying the requester. When a task was already persisted
+    as ``FAILED`` before its unreadable blocker was cleared or its requester
+    was notified, completes cleanup and notification idempotently.
+    """
+
+    manager = agent.task_manager
+    run_ops = manager.operations_runtime.run
+    task_info = await run_ops(manager.get_task_info, task_id)
+    blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+    blocker_matches = blocker is not None and (expected_blocker is None or expected_blocker(blocker))
+    if task_info is None:
+        if blocker_matches:
+            await _clear_unreadable_wait_blocker(agent, manager, task_id, context="orphaned")
+        return False
+
+    defer_archive = callable(getattr(agent, "_send_task_error_response", None))
+    if await run_ops(manager.is_terminal_state, task_info.state):
+        if not blocker_matches:
+            return False
+        if task_info.state != ProgressState.FAILED:
+            await _clear_unreadable_wait_blocker(agent, manager, task_id, context="terminal_non_failed")
+            return False
+        # Read turn_finalized and requester_notified BEFORE any finish/archive pass
+        # can delete the TaskTerminalizationRecord (C20), and hold failure_reply_in_flight
+        # across the finish/finalize/notify sequence so the periodic sweep does not race.
+        with failure_reply_in_flight(agent, task_id):
+            already_finalized = bool(await run_ops(partial(is_terminal_turn_finalized, manager), task_id))
+            already_notified = bool(await run_ops(partial(is_terminal_requester_notified, manager), task_id))
+            finish_fn = getattr(manager, "finish_task_terminalization", None)
+            if callable(finish_fn):
+                try:
+                    await run_ops(
+                        partial(
+                            finish_fn,
+                            task_id,
+                            reason=message,
+                            timestamp=utc_now_iso(),
+                            spaced_pass=False,
+                            defer_archive_until_notified=defer_archive,
+                        )
+                    )
+                except RuntimeCustodyLost as exc:
+                    if custody_moved(agent, task_id, exc):
+                        logger.warning(
+                            "Another agent took over a FAILED unreadable-wait task before cleanup. "
+                            "event=unreadable_wait_custody_moved task_id=%s agent_id=%s",
+                            task_id,
+                            getattr(agent, "id", "-"),
+                        )
+                        return False
+                    raise
+                except Exception as exc:  # noqa: BLE001 - task is already FAILED; continue cleanup and notification
+                    logger.warning(
+                        "Could not finish terminalization for an unarchived FAILED unreadable-wait task. "
+                        "event=unreadable_wait_finish_terminalization_failed task_id=%s agent_id=%s error_type=%s",
+                        task_id,
+                        getattr(agent, "id", "-"),
+                        type(exc).__name__,
+                    )
+            if not await _cleanup_failed_unreadable_wait(
+                agent,
+                manager,
+                task_info,
+                task_id=task_id,
+                message=message,
+                defer_archive=defer_archive,
+                already_finalized=already_finalized,
+                already_notified=already_notified,
+            ):
+                return False
+        extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
+        logger.warning(
+            "Completed failure cleanup for unreadable wait task already saved as FAILED. "
+            "event=%s task_id=%s agent_id=%s%s",
+            log_event,
+            task_id,
+            getattr(agent, "id", "-"),
+            f" {extra}" if extra else "",
+        )
+        return True
+
+    if not blocker_matches or await run_ops(manager.is_executing_state, task_info.state):
+        return False
+
+    now_iso = utc_now_iso()
+    with failure_reply_in_flight(agent, task_id):
+        outcome = await run_fail_task(
+            agent,
+            task_id,
+            message,
+            now_iso,
+            post_write_event="unreadable_wait_fail_post_write_error",
+            custody_moved_event="unreadable_wait_custody_moved",
+            defer_archive_until_notified=defer_archive,
+        )
+        if not outcome.terminalized:
+            return False
+
+        if not await _cleanup_failed_unreadable_wait(
+            agent,
+            manager,
+            task_info,
+            task_id=task_id,
+            message=message,
+            defer_archive=defer_archive,
+        ):
+            return False
+    extra = " ".join(f"{key}={value}" for key, value in (log_fields or {}).items())
+    logger.warning(
+        "Failed task waiting on an unreadable wait record. event=%s task_id=%s agent_id=%s%s",
+        log_event,
+        task_id,
+        getattr(agent, "id", "-"),
+        f" {extra}" if extra else "",
+    )
+    return True
+
+
 __all__ = [
     "WaitLogSpec",
     "append_wait_history",
     "drop_paused_turn",
+    "fail_unreadable_wait_task",
     "hand_answer_to_paused_turn",
     "paused_turn_waits",
     "resume_from_note",

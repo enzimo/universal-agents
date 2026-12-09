@@ -1,4 +1,4 @@
-// Let's Begin > Import a team export (onboarding_web/team_import.py, guided
+// Let's Begin > Import a team export (team_transfer/onboarding_import.py, guided
 // upgrade phase 1). The operator copies an export into the new data folder's
 // import/ folder; this panel lists those files, takes the export's passphrase
 // and opens the export. A correct passphrase returns a private token, and the

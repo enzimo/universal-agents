@@ -359,7 +359,7 @@ class InstanceLayout:
 
         The operator copies an export (``assistant_cli team export``) here
         before onboarding a fresh instance; onboarding lists the files and
-        deletes the one it imported (``assistant_gateway.onboarding_web.team_import``).
+        deletes the one it imported (``team_transfer.onboarding_import``).
         Outside ``workspaces/``, so no agent can reach it, and not one of the
         folders a first import requires to be empty."""
 

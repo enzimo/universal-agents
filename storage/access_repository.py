@@ -266,6 +266,10 @@ class DecisionClaimLost(AccessStoreConflict):
     """The decision no longer holds its claim: the request was closed, or the claim ran out and was taken."""
 
 
+class ChangeClaimConflict(AccessStoreConflict):
+    """An approved staged change could not be claimed (not approved or already applied)."""
+
+
 @dataclass(frozen=True)
 class GrantUseScope:
     """Who and what one ``access_grant_uses`` row belongs to (for scope-checked reuse and broker claim)."""
@@ -2289,32 +2293,90 @@ class AccessRepository:
             row = conn.execute(f"SELECT payload_json FROM access_requests WHERE tool_use_key={p}", (key,)).fetchone()
         return AccessRequestV1.model_validate_json(row[0]) if row else None
 
+    def _validate_claim_in(self, conn: Any, request_id: str, *, at: datetime) -> AccessRequestV1:
+        """Read and verify an approved, unclaimed change inside the write lock before any UPDATE runs."""
+
+        p = self.dialect.bind
+        row = conn.execute(
+            f"SELECT payload_json FROM access_requests WHERE request_id={p} AND status={p} AND applied=0",
+            (request_id, AccessRequestStatus.GRANTED.value),
+        ).fetchone()
+        if row is None:
+            raise ChangeClaimConflict(f"Change {request_id} is not approved or was already applied.")
+        return AccessRequestV1.model_validate_json(row[0]).model_copy(update={"applied_at_utc": at})
+
+    def _apply_claim_in(self, conn: Any, claimed: AccessRequestV1) -> None:
+        """Mark the approved change applied with a guarded UPDATE inside an open write transaction."""
+
+        p = self.dialect.bind
+        updated = conn.execute(
+            f"UPDATE access_requests SET applied=1, payload_json={p} WHERE request_id={p} AND applied=0",
+            (claimed.model_dump_json(), claimed.request_id),
+        )
+        if getattr(updated, "rowcount", 1) != 1:
+            raise ChangeClaimConflict(f"Change {claimed.request_id} is not approved or was already applied.")
+
     def claim_change(self, request_id: str, *, at: datetime) -> AccessRequestV1:
         """Mark an approved change as being applied; each approval applies once.
 
         Claimed immediately before trusted code applies the change, like a
-        one-time grant consumed before its effect; raises if already claimed.
+        one-time grant consumed before its effect; raises ``ChangeClaimConflict``
+        if not approved or already claimed.
         """
 
-        p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            row = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE request_id={p} AND status={p} AND applied=0",
-                (request_id, AccessRequestStatus.GRANTED.value),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                raise AccessStoreConflict(f"Change {request_id} is not approved or was already applied.")
-            claimed = AccessRequestV1.model_validate_json(row[0]).model_copy(update={"applied_at_utc": at})
-            updated = conn.execute(
-                f"UPDATE access_requests SET applied=1, payload_json={p} WHERE request_id={p} AND applied=0",
-                (claimed.model_dump_json(), request_id),
-            )
-            if getattr(updated, "rowcount", 1) != 1:
-                raise AccessStoreConflict(f"Change {request_id} is not approved or was already applied.")
+            claimed = self._validate_claim_in(conn, request_id, at=at)
+            self._apply_claim_in(conn, claimed)
             conn.commit()
         return claimed
+
+    def consume_and_claim_change(
+        self,
+        grant_ids: Iterable[str],
+        request_id: str,
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        held_match: HeldUseMatch | None = None,
+    ) -> tuple[AccessRequestV1, tuple[str, ...], tuple[str, ...]]:
+        """Atomically consume (or verify held) every named one-time grant and claim an approved change.
+
+        Both the approved change and every grant are verified under the write lock
+        before any UPDATE runs, and both updates commit in one transaction. A
+        conflict or failure between them rolls back both tables so neither a grant
+        use nor the approval claim is lost. Returns ``(claimed, newly_consumed_ids, kept_ids)``.
+        """
+
+        targets = tuple(dict.fromkeys(grant_ids))
+        with self._connect() as conn:
+            conn.begin_write()
+            claimed = self._validate_claim_in(conn, request_id, at=at)
+            to_decrement: list[GrantV1] = []
+            kept: list[str] = []
+            to_claim_broker: list[str] = []
+            if targets:
+                to_decrement, kept, to_claim_broker = self._validate_consume_in(
+                    conn,
+                    targets,
+                    operation_id=operation_id,
+                    use_scopes=use_scopes,
+                    held_match=held_match,
+                )
+            if to_decrement or to_claim_broker:
+                self._apply_consume_in(
+                    conn,
+                    to_decrement,
+                    at=at,
+                    operation_id=operation_id,
+                    use_scopes=use_scopes,
+                    held_match=held_match,
+                    to_claim_broker=to_claim_broker,
+                )
+            self._apply_claim_in(conn, claimed)
+            conn.commit()
+        return claimed, tuple(grant.grant_id for grant in to_decrement), tuple(kept)
 
     def record_change_error(self, request_id: str, error: str) -> None:
         """Keep why an approved change failed to apply (the approval stays used).
@@ -2427,26 +2489,62 @@ class AccessRepository:
             )
         return moved
 
-    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+    def _requests_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        status: AccessRequestStatus,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
         p = self.dialect.bind
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
-                (team_id, task_id, AccessRequestStatus.WAITING.value),
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p} "
+                "ORDER BY created_at, request_id",
+                (team_id, task_id, status.value),
             ).fetchall()
         requests = [AccessRequestV1.model_validate_json(row[0]) for row in rows]
-        return [request for request in requests if request.requester_agent_id == agent_id]
+        return [
+            request
+            for request in requests
+            if (agent_id is None or request.requester_agent_id == agent_id)
+            and (agent_type is None or request.requester_agent_type == agent_type)
+        ]
 
-    def waiting_for_task_id(self, team_id: str, task_id: str) -> list[AccessRequestV1]:
-        """All waiting requests for one task across any requester agent."""
+    def waiting_for_task(self, team_id: str, agent_id: str, task_id: str) -> list[AccessRequestV1]:
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WAITING, agent_id=agent_id
+        )
 
-        p = self.dialect.bind
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND task_id={p} AND status={p}",
-                (team_id, task_id, AccessRequestStatus.WAITING.value),
-            ).fetchall()
-        return [AccessRequestV1.model_validate_json(row[0]) for row in rows]
+    def waiting_for_task_id(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
+        """Waiting requests for one task, oldest first, optionally filtered by agent id or agent type."""
+
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WAITING, agent_id=agent_id, agent_type=agent_type
+        )
+
+    def withdrawn_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        agent_id: str | None = None,
+        agent_type: str | None = None,
+    ) -> list[AccessRequestV1]:
+        """Withdrawn requests for one task, oldest first, optionally filtered by agent id or agent type."""
+
+        return self._requests_for_task(
+            team_id, task_id, status=AccessRequestStatus.WITHDRAWN, agent_id=agent_id, agent_type=agent_type
+        )
 
     def change_requests_for_task(
         self, *, team_id: str, agent_id: str, task_id: str, change_id: str
@@ -3820,6 +3918,7 @@ __all__ = [
     "AccessNoticePage",
     "AccessRepository",
     "AccessStoreConflict",
+    "ChangeClaimConflict",
     "GrantUseScope",
     "HeldUseMatch",
     "REQUEST_MOVED_REFUSAL",

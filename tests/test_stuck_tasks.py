@@ -1099,7 +1099,10 @@ LEGITIMATE_WAITS = {
         lambda: [record("root", state=ProgressState.PAUSED)],
         recoverable_pause_records={"p1": RecoverablePauseRecord(task_id="root", pause_id="p1", trigger="tool_call_budget")},
     ),
-    "access request blocker": saved_only(lambda: [record("root", state=W)], **blocker("access_request", access_request_id="req-1")),
+    "access request blocker": lambda lead: (
+        waiting_access_request(lead)[0],
+        blocker("access_request", access_request_id="req-1"),
+    ),
     "secure credential form": lambda lead: outside_wait("SecureCredentialCollectionRequest"),
     "signup automation": lambda lead: outside_wait("SignupAutomationRequest"),
     "interrupt sent to the requester": lambda lead: (
@@ -1190,3 +1193,167 @@ async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_noth
 
 def damaged(*_args, **_kwargs):
     raise ValueError("The stored row does not match this version's model.")
+
+
+@pytest.mark.asyncio
+async def test_a2_unreadable_setup_run_and_missing_interrupt_id_timed_wait_report_stuck_not_unreadable(
+    lead, caplog
+) -> None:
+    """A2: schema-unreadable ToolSetupRunV1 rows and timed waits without interrupt_id report stuck, not unreadable."""
+
+    import json
+
+    from custom_agents.timed_waits import TIMED_WAIT_KIND
+
+    now = datetime.now(timezone.utc)
+    setup_repo = ToolSetupRunRepository(lead.task_manager.storage_settings)
+    unreadable_payload = ToolSetupRunV1(
+        run_id="run-old-stuck",
+        team_id="team",
+        person_id="user-1",
+        task_id="task-old-setup",
+        agent_id="lead",
+        agent_type="TeamArchitect",
+        tool_ids=("cli:github",),
+        level="write",
+        pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
+    ).model_dump(mode="json")
+    unreadable_payload["legacy_removed_field"] = "unreadable"
+    with setup_repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-old-stuck", "team", "task-old-setup", "waiting", 1, iso(now), json.dumps(unreadable_payload)),
+        )
+        conn.commit()
+
+    # Mixed task: one unreadable finished row plus one valid WAITING setup run -> NOT reported stuck.
+    mixed_legacy = {**unreadable_payload, "run_id": "run-old-finished", "task_id": "task-mixed", "status": "finished"}
+    with setup_repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("run-old-finished", "team", "task-mixed", "finished", 1, iso(now), json.dumps(mixed_legacy)),
+        )
+        conn.commit()
+    AccessRepository(lead.task_manager.storage_settings).create_request(
+        AccessRequestV1(
+            request_id="req-valid-waiting",
+            team_id="team",
+            requester_agent_id="lead",
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            level=AccessLevel.WRITE,
+            reason="Set up GitHub",
+            task_id="task-mixed",
+            created_at_utc=now,
+        )
+    )
+    setup_repo.create(
+        ToolSetupRunV1(
+            run_id="run-valid-waiting",
+            team_id="team",
+            person_id="user-1",
+            task_id="task-mixed",
+            agent_id="lead",
+            agent_type="TeamArchitect",
+            tool_ids=("cli:github",),
+            level="write",
+            status=RUN_WAITING,
+            interrupt_id="int-valid",
+            pieces=(
+                RunPieceV1(
+                    piece_id="access:cli:github",
+                    tool_id="cli:github",
+                    kind="access",
+                    status="waiting",
+                    request_id="req-valid-waiting",
+                ),
+            ),
+        )
+    )
+
+    save(
+        lead,
+        "lead",
+        "TeamArchitect",
+        [
+            record("task-old-setup", state=ProgressState.WAITING),
+            record("task-old-timer", state=ProgressState.WAITING),
+            record("task-mixed", state=ProgressState.WAITING),
+        ],
+        human_interaction_blockers={
+            "task-old-setup": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-stuck"},
+            "task-old-timer": {
+                "kind": TIMED_WAIT_KIND,
+                "tool": WAIT_TOOL_NAME,
+                "minutes": 30,
+                "resume_at": iso(now + timedelta(minutes=30)),
+            },
+            "task-mixed": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-valid-waiting", "interrupt_id": "int-valid"},
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await report_stuck_tasks(lead, now=now)
+        await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
+
+    assert "event=stuck_task_wait_reason_unreadable" not in caplog.text
+    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
+    assert waiting_nothing == {"task-old-setup", "task-old-timer"}
+
+
+@pytest.mark.asyncio
+async def test_a3_missing_access_request_row_is_reported_as_waiting_on_nothing(lead):
+    """A3: a WAITING task whose access_request blocker points to a deleted row is reported, while a live WAITING row is not."""
+
+    from custom_messages.contracts.access_v2 import AccessRequestStatus
+    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+
+    now = datetime.now(timezone.utc)
+    access_repo = AccessRepository(lead.task_manager.storage_settings)
+    access_repo.create_request(
+        AccessRequestV1(
+            request_id="req-live",
+            team_id="team",
+            requester_agent_id="lead",
+            requester_agent_type="TeamArchitect",
+            person_id="jordan",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="http:registrar"),
+            level=AccessLevel.READ,
+            reason="Check prices",
+            task_id="task-live-access",
+            created_at_utc=now,
+            status=AccessRequestStatus.WAITING,
+        )
+    )
+    save(
+        lead,
+        "lead",
+        "TeamArchitect",
+        [
+            record("task-missing-access", state=ProgressState.WAITING),
+            record("task-live-access", state=ProgressState.WAITING),
+        ],
+        human_interaction_blockers={
+            "task-missing-access": {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "access_request_id": "req-deleted",
+            },
+            "task-live-access": {
+                "kind": ACCESS_REQUEST_BLOCKER,
+                "access_request_id": "req-live",
+            },
+        },
+    )
+
+    await report_stuck_tasks(lead, now=now)
+    await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
+
+    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
+    assert waiting_nothing == {"task-missing-access"}

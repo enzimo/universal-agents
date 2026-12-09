@@ -255,7 +255,8 @@ class GrokVoiceClient:
 
 def _xai_key_function(keys: Optional[Any]) -> Callable[[], Awaitable[str]]:
     from custom_agents.model_keys import process_model_keys
-    from model_providers.endpoints import EndpointKind, well_known_endpoint
+    from custom_messages.endpoints import EndpointKind
+    from model_providers.endpoints import well_known_endpoint
 
     endpoint = well_known_endpoint(EndpointKind.XAI)
 

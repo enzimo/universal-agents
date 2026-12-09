@@ -35,7 +35,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from model_providers.endpoints import EndpointKind, checked_endpoint_url, endpoint_address
+from custom_messages.endpoints import EndpointKind, checked_endpoint_url, endpoint_address
 
 # The smallest context window a person may give their model (as onboarding requires).
 MIN_CONTEXT_WINDOW_TOKENS = 1024

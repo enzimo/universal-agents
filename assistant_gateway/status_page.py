@@ -128,8 +128,8 @@ from mcp_control.hosting import (
     MCPHostedServerStore,
     resolve_mcp_hosting_paths,
 )
+from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
-    EndpointKind,
     display_host,
     embedding_endpoint,
     openai_compatible_endpoint,

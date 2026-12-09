@@ -3200,10 +3200,12 @@ event), so replacing never cuts off a worker; this relaxes "grants are
 immutable" for `parent_grant_id` only. A grant an existing one covers is not stored, except that a finite-use one-time
 grant (`uses_remaining is not None`) never covers another grant in
 `grant_covers` so concurrent approved one-time grants each keep their own use
-while reusable grants still replace them. Request routing (`AccessRequests.submit`, `may_decide`, `submit_change`) checks
+while reusable grants still replace them. Request routing (`AccessRequests.submit`, `may_decide`) checks
 `request.work_id` and counts only reusable grants (`include_one_time=False`)
-when deciding `person_lacks_access`, who may decide, and whether held-access
-staged changes apply without an Inbox review (both agent and person sides). In
+when deciding `person_lacks_access` and who may decide. `AccessRequests.submit_change`
+counts matching one-time grants without spending them (person grants only when
+`for_agent_type` matches), leaving `decide_held_change` to spend any one-time
+grants on `fn:changes` and the change target together right before applying. In
 `submit`, the "already held" short-circuit counts unspent one-time grants only
 for `one_time` requests (so asking twice before using a one-time approval does
 not open a duplicate Inbox request, while asking for `task`, `until`, or
@@ -3739,8 +3741,14 @@ staged as exact, digest-checked plans and applied with one tool,
 Agents never hold `full` access to platform tools (a standard Cedar guardrail),
 so with authorization on a person approves the exact plan in the Inbox; the
 resumed call re-checks the stored request's change id, plan digest, owner and
-change kind against a fresh description, claims the approval once and applies
-the plan in the agent's process. When the same change's digest, owner or kind
+change kind against a fresh description, atomically consumes any deferred
+`fn:changes` one-time grant together with claiming the approval once
+(`decide_call_and_claim_change` / `AccessRepository.consume_and_claim_change`),
+and applies the plan in the agent's process. Changes that apply directly under
+held access (`fn:model_choice` and `fn:team_skills`) consume any one-time
+grants on both `fn:changes` and the change target together right before
+applying (`decide_held_change`), never while staging or waiting in the Inbox.
+When the same change's digest, owner or kind
 no longer matches (for example after an upgrade that tightened who may approve
 it, or if the plan file changed), trusted code uses up the approval and records
 why so a stale approval cannot be reused; a request for a different change id
@@ -6413,8 +6421,12 @@ Limits:
 
 ### Model provider keys
 
-Model keys belong to an endpoint *address* (scheme, host and port,
-`model_providers/endpoints.py`), never to a provider name: well-known
+Model keys belong to an endpoint *address* (scheme, host and port, normalized
+and validated by the stdlib-only `custom_messages/endpoints.py` so contracts
+can share `EndpointKind`, `checked_endpoint_url`, and `endpoint_address`
+without importing `model_providers`; `model_providers/endpoints.py` imports
+downward from `custom_messages/endpoints.py` and owns the well-known provider
+tables and `ModelEndpoint`), never to a provider name: well-known
 providers have one fixed address each, and the OpenAI-compatible endpoint
 (`llm.litellm_api_base`, which can be switched) and an OpenAI-compatible
 embedding service have their configured one. A key entered for one address
@@ -7631,7 +7643,9 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   the passphrase is collected, not only when the page is read.
 - **Two pages, one review.** The operator's loopback page (`team review`,
   `team_transfer.review_web`) and onboarding's **Import a team export**
-  (`assistant_gateway.onboarding_web.team_import`, for an export copied into
+  (`team_transfer.onboarding_import`, mounted through
+  `assistant_gateway.onboarding_web.extensions` from `assistant_cli._onboard_web`,
+  for an export copied into
   `InstanceLayout.import_dir`) both run `team_transfer.review_session`: the
   same selection, edits, schedule confirmation, validated digest and import,
   with readable record names from `team_transfer.titles`. Each page decides who

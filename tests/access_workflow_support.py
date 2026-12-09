@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from tests.tool_result_support import tool_json
-from strands.interrupt import Interrupt, InterruptException
+from strands.interrupt import Interrupt, InterruptException, _InterruptState
 
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
@@ -147,18 +148,39 @@ def use_staged_changes(monkeypatch: pytest.MonkeyPatch, *changes: StagedChanges)
 
 
 class ToolCall:
-    """A Strands tool context: its interrupt pauses until a response is set."""
+    """A Strands tool context backed by a real ``_InterruptState``."""
 
     def __init__(self, tool_use_id: str = "tooluse-batch", name: str = "request_access_workflow_approvals") -> None:
         self.tool_use = {"toolUseId": tool_use_id, "name": name}
-        self.response: Any = None
+        self.agent = SimpleNamespace(_interrupt_state=_InterruptState())
+        self._response: Any = None
         self.reasons: list[dict[str, Any]] = []
 
+    def _interrupt_id(self, name: str) -> str:
+        return f"v1:tool_call:{self.tool_use['toolUseId']}:{uuid.uuid5(uuid.NAMESPACE_OID, name)}"
+
+    @property
+    def response(self) -> Any:
+        return self._response
+
+    @response.setter
+    def response(self, value: Any) -> None:
+        self._response = value
+        for interrupt in self.agent._interrupt_state.interrupts.values():
+            interrupt.response = value
+
     def interrupt(self, name: str, reason: Any = None) -> Any:
-        if self.response is not None:
-            return self.response
+        interrupt_id = self._interrupt_id(name)
+        interrupt = self.agent._interrupt_state.interrupts.setdefault(
+            interrupt_id,
+            Interrupt(id=interrupt_id, name=name, reason=reason, response=self._response),
+        )
+        if self._response is not None and interrupt.response is None:
+            interrupt.response = self._response
+        if interrupt.response is not None:
+            return interrupt.response
         self.reasons.append(reason)
-        raise InterruptException(Interrupt(id=f"interrupt-{self.tool_use['toolUseId']}", name=name, reason=reason))
+        raise InterruptException(interrupt)
 
 
 def run_tool(agent: Any, tool: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:

@@ -545,3 +545,77 @@ async def test_unverifiable_task_identity_refuses_wait(
             set_agent_ref(None)
     finally:
         forget_task_context_keys()
+
+
+def test_bubbled_empty_entry_id_wait_does_not_charge_parent_budget(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """PR #256: copied timed-wait entries with empty entry_id or SUBTASK_EVENT never charge the parent's wait ledger."""
+
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+
+    dict_history = [
+        {
+            "entry_type": "query_event",
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-empty-key",
+                "minutes": 100000,
+                BUBBLED_ENTRY_ID_KEY: "",
+            },
+        },
+        {
+            "entry_type": TaskHistoryType.SUBTASK_EVENT.value,
+            "details": {
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-subtask-type",
+                "minutes": 100000,
+            },
+        },
+    ]
+    assert WaitLedger.from_history(dict_history).total_minutes == 0
+
+    mgr = _make_manager(tmp_path / "manager.db", task_id="parent-empty-wait")
+    subtask = Task(
+        task_id="child-empty-wait",
+        parent_task_id="parent-empty-wait",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="worker step",
+    )
+    assert (
+        mgr.add_subtask(
+            "parent-empty-wait",
+            subtask,
+            MessageHeader(from_agent_id="worker"),
+            MessageMeta(),
+        )
+        is not None
+    )
+    child_info = mgr.get_task_info("child-empty-wait")
+    assert child_info is not None
+    child_info.task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="",
+            timestamp=BASE_TIME.isoformat(),
+            entry_type=TaskHistoryType.QUERY_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            summary="Forged wait with empty entry id",
+            details={
+                "event": TIMED_WAIT_STARTED_EVENT,
+                "wait_id": "wait-forged-empty-id",
+                "minutes": 100000,
+            },
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+        mgr.bubble_subtask_result("parent-empty-wait", "child-empty-wait")
+
+    parent_task = mgr.get_task("parent-empty-wait")
+    assert parent_task is not None
+    assert WaitLedger.from_history(parent_task).total_minutes == 0
+    assert any(
+        "event=subtask_history_entry_missing_id" in record.getMessage()
+        and "subtask_id=child-empty-wait" in record.getMessage()
+        for record in caplog.records
+    )

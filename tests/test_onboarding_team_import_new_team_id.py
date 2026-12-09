@@ -259,7 +259,7 @@ async def test_each_opening_chooses_the_id_once_and_an_older_opening_cannot_impo
 
     import threading
 
-    import assistant_gateway.onboarding_web.team_import as team_import
+    import team_transfer.onboarding_import as team_import
     from tests.test_team_import_protocol1_ids import FITS, TOO_LONG, _export
 
     root = _copied(_export(tmp_path, TOO_LONG), tmp_path)
@@ -397,7 +397,7 @@ async def test_a_save_accepted_on_an_earlier_opening_never_reaches_the_newer_rev
     import json
     import threading
 
-    import assistant_gateway.onboarding_web.team_import as team_import
+    import team_transfer.onboarding_import as team_import
     import team_transfer.review_session as review_session
     import tests.test_team_import_new_team_id_cli as cli_tests
 
@@ -457,7 +457,7 @@ async def test_a_save_accepted_on_an_earlier_opening_never_reaches_the_newer_rev
         opening_again = asyncio.create_task(_open(client))
         if validating is not None:
             # The earlier opening is detached at once; the newer one waits for its validation to finish.
-            await _until(lambda: service.team_import._open is None)
+            await _until(lambda: service.extensions[0]._open is None)  # type: ignore[attr-defined]
             await asyncio.sleep(0.05)
             assert not opening_again.done()
             release.set()

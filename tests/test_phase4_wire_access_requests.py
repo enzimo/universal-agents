@@ -2669,3 +2669,594 @@ def test_f11_action_digest_one_time_omits_approve_read_and_drops_digest_on_downg
     finally:
         cedar.close()
 
+
+@pytest.mark.asyncio
+async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_with_reused_id(
+    tmp_path: Path,
+) -> None:
+    """PR #258 CP3a on Protocol 1: reused WAITING card's request_id wakes unique task waiter and binds blocker to reused id."""
+
+    import asyncio
+    from types import SimpleNamespace
+    from strands.interrupt import InterruptException
+
+    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
+    from custom_tools.providers.access import _request_access_over_wire
+
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    result_box: list[dict[str, Any]] = []
+    bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
+    bridge._pending_access_request_events = {"req_retry_new": (loop, ev, result_box)}
+    bridge._pending_access_request_tasks = {"req_retry_new": "task_wire_reuse"}
+
+    # Unrelated terminal decisions for an earlier card on the SAME task must NEVER hijack an in-flight waiter.
+    for terminal_state in ("granted", "denied", "withdrawn"):
+        unrelated = DecodedAccessDecision(
+            request_id="req_earlier_card",
+            task_id="task_wire_reuse",
+            state=terminal_state,
+            level="write" if terminal_state == "granted" else None,
+            lifetime="task" if terminal_state == "granted" else None,
+            expires_at=None,
+            note=None,
+            withdrawn_by="lead" if terminal_state == "withdrawn" else None,
+            refused_code=None,
+            refused_message=None,
+            decider=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            expires_at_frame=datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc),
+        )
+        assert bridge._match_pending_access_request(unrelated) is None
+
+    decoded = DecodedAccessDecision(
+        request_id="req_original_waiting",
+        task_id="task_wire_reuse",
+        state="waiting",
+        level=None,
+        lifetime=None,
+        expires_at=None,
+        note=None,
+        withdrawn_by=None,
+        refused_code=None,
+        refused_message=None,
+        decider="person",
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc),
+    )
+    matched = bridge._match_pending_access_request(decoded)
+    assert matched == "req_retry_new"
+    assert bridge._notify_pending_access_request(
+        matched, {"state": "waiting", "decider": "person", "request_id": decoded.request_id}
+    )
+    assert ev.is_set()
+    assert result_box == [{"state": "waiting", "decider": "person", "request_id": "req_original_waiting"}]
+    assert "req_retry_new" not in bridge._pending_access_request_events
+    assert "req_retry_new" not in bridge._pending_access_request_tasks
+
+    # And _request_access_over_wire binds its interrupt blocker to the reused request_id returned by wire_sender.
+    raised_reasons: list[dict[str, Any]] = []
+
+    class _InterruptContext:
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> None:
+            raised_reasons.append(reason)
+            raise InterruptException(reason)
+
+    async def _fake_wire_sender(**_kwargs: Any) -> dict[str, Any]:
+        return {"state": "waiting", "decider": "person", "request_id": "req_original_waiting"}
+
+    fake_requests = SimpleNamespace(
+        service=SimpleNamespace(store=SimpleNamespace(get_request=lambda _rid: None)),
+        target_name=lambda target: target.id,
+    )
+    fake_agent = SimpleNamespace(
+        id="worker-2",
+        _runtime_loop=loop,
+        _should_exit=asyncio.Event(),
+        _owned_tasks=set(),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None)),
+    )
+    with pytest.raises(InterruptException):
+        await asyncio.to_thread(
+            _request_access_over_wire,
+            agent=fake_agent,
+            requests=fake_requests,  # type: ignore[arg-type]
+            wire_sender=_fake_wire_sender,
+            tool_context=_InterruptContext(),  # type: ignore[arg-type]
+            task_id="task_wire_reuse",
+            tool_use_id="tu_new_retry",
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            hours=None,
+            reason="retry after crash",
+            hand_on=False,
+            action_digest=None,
+            requester=AgentPrincipal(
+                agent_id="worker-2",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id="work_wire_reuse",
+            ),
+            person=OWNER,
+        )
+    assert len(raised_reasons) == 1
+    assert raised_reasons[0]["access_request_id"] == "req_original_waiting"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["deny", "approve_read"])
+async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_denied_and_approve_read(
+    tmp_path: Path, choice: str
+) -> None:
+    """C15: live Strands interrupt resume after reusing an earlier WAITING card sends nothing and returns the decided card."""
+
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from strands.interrupt import InterruptException, _InterruptState
+    from strands.types.tools import ToolContext
+
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, agent_role_resolver
+    from access_control.requests import AccessRequests
+    from access_catalog.catalog import load_catalog
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessReviewChoice,
+        GrantLifetime,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers.access import _request_access_over_wire
+    from storage.access_repository import AccessRepository
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c15_resume.db")}})
+    now = datetime(2026, 12, 6, 14, 0, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    cedar = CedarAccessClient(binary=str(cedar_bin))
+    try:
+        svc = AccessService(
+            store=repo,
+            catalog=load_catalog(None),
+            cedar=cedar,
+            team_id=TEAM,
+            agent_role_of=agent_role_resolver("TeamArchitect"),
+            lead_agent_type="TeamArchitect",
+            clock=lambda: now,
+        )
+        reqs = AccessRequests(svc, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+        worker = AgentPrincipal(
+            agent_id="worker-1",
+            agent_type="WebResearchAgent",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id="work-c15",
+        )
+        target = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
+        orig = reqs.submit(
+            requester=worker,
+            person=OWNER,
+            target=target,
+            level=AccessLevel.WRITE,
+            reason="original ask",
+            lifetime=GrantLifetime.TASK,
+            task_id="task-c15-resume",
+            request_id="req_orig_c15",
+        )
+        assert orig.waiting and orig.request is not None
+
+        sent_calls: list[dict[str, Any]] = []
+
+        async def _wire_sender(**kwargs: Any) -> dict[str, Any]:
+            sent_calls.append(dict(kwargs))
+            return {"state": "waiting", "decider": "person", "request_id": orig.request.request_id}
+
+        loop = asyncio.get_running_loop()
+        strands_agent = SimpleNamespace(_interrupt_state=_InterruptState())
+        tool_ctx = ToolContext(
+            tool_use={"toolUseId": "tu_c15_second", "name": "request_access", "input": {}},
+            agent=strands_agent,
+            invocation_state={},
+        )
+        fake_agent = SimpleNamespace(
+            id="worker-1",
+            _runtime_loop=loop,
+            _should_exit=asyncio.Event(),
+            _owned_tasks=set(),
+            task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
+        )
+
+        # 1. First run sends once and pauses bound to the reused card's id (req_orig_c15).
+        with pytest.raises(InterruptException) as raised:
+            await asyncio.to_thread(
+                _request_access_over_wire,
+                agent=fake_agent,
+                requests=reqs,
+                wire_sender=_wire_sender,
+                tool_context=tool_ctx,
+                task_id="task-c15-resume",
+                tool_use_id="tu_c15_second",
+                target=target,
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                hours=None,
+                reason="retry after crash",
+                hand_on=False,
+                action_digest=None,
+                requester=worker,
+                person=OWNER,
+            )
+        assert len(sent_calls) == 1
+        assert raised.value.interrupt.reason["access_request_id"] == "req_orig_c15"
+
+        # 2. Person decides req_orig_c15 (deny OR approve_read), Strands sets interrupt.response, and tool resumes.
+        review_choice = AccessReviewChoice.DENY if choice == "deny" else AccessReviewChoice.APPROVE_READ
+        reqs.decide("req_orig_c15", reviewer=OWNER, choice=review_choice, note="Owner decision")
+        strands_agent._interrupt_state.interrupts[raised.value.interrupt.id].response = {
+            "status": "denied" if choice == "deny" else "granted"
+        }
+
+        resumed_raw = await asyncio.to_thread(
+            _request_access_over_wire,
+            agent=fake_agent,
+            requests=reqs,
+            wire_sender=_wire_sender,
+            tool_context=tool_ctx,
+            task_id="task-c15-resume",
+            tool_use_id="tu_c15_second",
+            target=target,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            hours=None,
+            reason="retry after crash",
+            hand_on=False,
+            action_digest=None,
+            requester=worker,
+            person=OWNER,
+        )
+        resumed = json.loads(resumed_raw)
+        assert len(sent_calls) == 1, "live resume after reuse must not send a second access.request"
+        assert len(repo.list_requests(TEAM)) == 1, "live resume must not create any new card"
+        assert resumed["request_id"] == "req_orig_c15"
+        if choice == "deny":
+            assert resumed["status"] == "denied"
+            assert resumed["note"] == "Owner decision"
+        else:
+            assert resumed["status"] == "granted"
+            assert resumed["decision"] == "approve_read"
+            grant = repo.get(resumed["grant_ids"][0])
+            assert grant is not None and grant.level is AccessLevel.READ
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_waiting_card(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C15/C18: when wire_sender returns None (timeout/ambiguous waiter), bind interrupt to matching stored WAITING card and log a structured warning."""
+
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+
+    from strands.interrupt import InterruptException, _InterruptState
+    from strands.types.tools import ToolContext
+
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, agent_role_resolver
+    from access_control.requests import AccessRequests
+    from access_catalog.catalog import load_catalog
+    from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
+    from custom_tools.providers.access import _request_access_over_wire
+    from storage.access_repository import AccessRepository
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c15_timeout.db")}})
+    now = datetime(2026, 12, 6, 14, 10, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    cedar = CedarAccessClient(binary=str(cedar_bin))
+    try:
+        svc = AccessService(
+            store=repo,
+            catalog=load_catalog(None),
+            cedar=cedar,
+            team_id=TEAM,
+            agent_role_of=agent_role_resolver("TeamArchitect"),
+            lead_agent_type="TeamArchitect",
+            clock=lambda: now,
+        )
+        reqs = AccessRequests(svc, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+        worker = AgentPrincipal(
+            agent_id="worker-1",
+            agent_type="WebResearchAgent",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id="work-c15-timeout",
+        )
+        target = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
+        stored = reqs.submit(
+            requester=worker,
+            person=OWNER,
+            target=target,
+            level=AccessLevel.WRITE,
+            reason="stored waiting card",
+            lifetime=GrantLifetime.TASK,
+            task_id="task-c15-timeout",
+            request_id="req_stored_timeout",
+        )
+        assert stored.waiting and stored.request is not None
+
+        async def _timeout_wire_sender(**_kwargs: Any) -> None:
+            return None
+
+        loop = asyncio.get_running_loop()
+        strands_agent = SimpleNamespace(_interrupt_state=_InterruptState())
+        tool_ctx = ToolContext(
+            tool_use={"toolUseId": "tu_c15_timeout", "name": "request_access", "input": {}},
+            agent=strands_agent,
+            invocation_state={},
+        )
+        fake_agent = SimpleNamespace(
+            id="worker-2",
+            _runtime_loop=loop,
+            _should_exit=asyncio.Event(),
+            _owned_tasks=set(),
+            task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
+        )
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(InterruptException) as raised:
+                await asyncio.to_thread(
+                    _request_access_over_wire,
+                    agent=fake_agent,
+                    requests=reqs,
+                    wire_sender=_timeout_wire_sender,
+                    tool_context=tool_ctx,
+                    task_id="task-c15-timeout",
+                    tool_use_id="tu_c15_timeout",
+                    target=target,
+                    level=AccessLevel.WRITE,
+                    lifetime=GrantLifetime.TASK,
+                    hours=None,
+                    reason="retry with timeout",
+                    hand_on=False,
+                    action_digest=None,
+                    requester=AgentPrincipal(
+                        agent_id="worker-2",
+                        agent_type="WebResearchAgent",
+                        role=AGENT_ROLE_WORKER,
+                        team_id=TEAM,
+                        work_id="work-c15-timeout",
+                    ),
+                    person=OWNER,
+                )
+        assert raised.value.interrupt.reason["access_request_id"] == "req_stored_timeout"
+        assert "event=access_request_wire_no_reply" in caplog.text
+        assert "bound_request_id=req_stored_timeout" in caplog.text
+        assert "matched=True" in caplog.text
+        # Read-only lookup must not have mutated requester_agent_id.
+        after = repo.get_request("req_stored_timeout")
+        assert after is not None and after.requester_agent_id == "worker-1"
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_team_access_request_service_reuses_waiting_card_and_rewrites_terminal_reused_reply_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C15: TeamAccessRequestService reuses a task's WAITING card end to end and rewrites terminal reused replies to the caller's request_id."""
+
+    import json
+    from datetime import timedelta
+
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.requests import AccessRequests
+    from access_catalog.catalog import load_catalog
+    from custom_messages.contracts.access_v2 import AccessReviewChoice
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.access_repository import AccessRepository
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from team_services.access_requests import TeamAccessRequestService
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c15_ts.db")}})
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    cedar = CedarAccessClient(binary=str(cedar_bin))
+    try:
+        svc = AccessService(
+            store=repo,
+            catalog=load_catalog(None),
+            cedar=cedar,
+            team_id=TEAM,
+            clock=lambda: now,
+        )
+        requests_svc = AccessRequests(svc, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+        custody_repo = TeamCustodyRepository(storage)
+        outbox_repo = Protocol1DurableOutboxRepository(storage)
+        replay_ledger = Protocol1ReplayLedger(storage, receiver_scope="team_services:work.team")
+        js = _StubJetStream()
+        ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+        outbox = Protocol1DurableOutbox(
+            outbox_repo,
+            js,
+            owner_scope=f"team_services:{TEAM}",
+            identity_provider=lambda: ts_identity,
+            clock=lambda: now,
+        )
+        people = _StubPeopleDirectory(
+            {
+                "pref_alice": SimpleNamespace(
+                    person_id=OWNER.person_id,
+                    person_ref="pref_alice",
+                    roles=("owner", "admin"),
+                    active=True,
+                )
+            }
+        )
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="root-c15",
+                root_task_id="root-c15",
+                parent_task_id=None,
+                request_id="work-c15-ts",
+                task_number=1,
+                origin="person_request",
+                requester_id="edge_main",
+                requester_target="edge",
+                target_kind="agent",
+                target_id="lead-1",
+                dispatch_message_id=_uuid7_like(),
+                authority_token=None,
+                person_ref="pref_alice",
+                schedule_id=None,
+                objective_id=None,
+                delivery_ref="dr_0123456789abcdef",
+                conversation_id="conv-c15",
+                copy_expires_at=now + timedelta(days=7),
+                now=now,
+            )
+        )
+        custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="root-c15",
+            claimant_agent_id="lead-1",
+            claimant_runtime_id="rt_lead",
+            claimant_agent_type="TeamArchitect",
+            claimant_roles=frozenset({"lead_host"}),
+            claimant_agent_types=frozenset({"TeamArchitect"}),
+            claimant_session_role="lead",
+            claimant_session_id="sess_lead",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now,
+        )
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="sub-c15",
+                root_task_id="root-c15",
+                parent_task_id="root-c15",
+                request_id="work-c15-ts",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead-1",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker-1",
+                dispatch_message_id=_uuid7_like(),
+                authority_token=None,
+                person_ref="pref_alice",
+                schedule_id=None,
+                objective_id=None,
+                delivery_ref="dr_0123456789abcdef",
+                conversation_id="conv-c15",
+                copy_expires_at=now + timedelta(days=7),
+                now=now,
+            )
+        )
+        custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="sub-c15",
+            claimant_agent_id="worker-1",
+            claimant_runtime_id="rt_worker",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            claimant_session_id="sess_worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now,
+        )
+
+        handler = TeamAccessRequestService(
+            team_id=TEAM,
+            requests_fn=lambda: requests_svc,
+            people=people,  # type: ignore[arg-type]
+            custody_repository=custody_repo,
+            outbox_fn=lambda: outbox,
+            installation_fn=lambda: ts_identity.certificate.installation,
+            replay_ledger=replay_ledger,
+            clock=lambda: now,
+        )
+
+        def _req_delivery(req_id: str) -> Any:
+            return _fake_delivery(
+                kind="access.request",
+                body={
+                    "request_id": req_id,
+                    "task_id": "sub-c15",
+                    "reason": "Need schedules access",
+                    "what": {
+                        "type": "access",
+                        "target": {"kind": "tool", "id": "fn:schedules"},
+                        "level": "write",
+                        "lifetime": "task",
+                        "hand_on": False,
+                    },
+                },
+                cert_roles=("worker_host",),
+                issuer_runtime="rt_worker",
+                issuer_agent="worker-1",
+                agent_role="worker",
+                agent_type="Researcher",
+                now=now,
+            )
+
+        def _decision_bodies() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for _subj, raw in js.published:
+                frame = json.loads(raw.decode("utf-8"))
+                if frame.get("kind") == "access.decision":
+                    out.append(frame["body"])
+            return out
+
+        # 1. First request stores req_ts_1 WAITING.
+        assert await handler.handle_access_request(_req_delivery("req_ts_1")) is ReplayStatus.NEW
+        decisions1 = _decision_bodies()
+        assert decisions1[-1]["request_id"] == "req_ts_1"
+        assert decisions1[-1]["status"]["state"] == "waiting"
+        assert len(repo.list_requests(TEAM)) == 1
+
+        # 2. Second request on the same task reuses req_ts_1 end to end!
+        assert await handler.handle_access_request(_req_delivery("req_ts_2")) is ReplayStatus.NEW
+        decisions2 = _decision_bodies()
+        assert len(repo.list_requests(TEAM)) == 1
+        assert decisions2[-1]["request_id"] == "req_ts_1"
+        assert decisions2[-1]["status"]["state"] == "waiting"
+
+        # 3. Third request hits the re-check race where req_ts_1 is concurrently DENIED during rebind:
+        # TeamAccessRequestService must rewrite decision_body["request_id"] to the caller's wire request_id ("req_ts_3").
+        def _deny_during_rebind(candidate: Any, _requester: Any) -> None:
+            requests_svc.decide(candidate.request_id, reviewer=OWNER, choice=AccessReviewChoice.DENY, note="Race deny")
+            return None
+
+        monkeypatch.setattr(requests_svc, "rebind_waiting_request", _deny_during_rebind)
+        assert await handler.handle_access_request(_req_delivery("req_ts_3")) is ReplayStatus.NEW
+        decisions3 = _decision_bodies()
+        assert len(repo.list_requests(TEAM)) == 1
+        assert decisions3[-1]["request_id"] == "req_ts_3"
+        assert decisions3[-1]["status"]["state"] == "denied"
+        assert decisions3[-1]["status"]["note"] == "Race deny"
+    finally:
+        cedar.close()
+
+

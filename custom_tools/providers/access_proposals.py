@@ -59,10 +59,12 @@ from access_control.data_folders import DataFolderRefused, DataFolderRegistry, r
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
 from access_control.identity import IdentityRejected
+from access_control.ownership import access_proposal_access
 from access_control.proposals import (
     ACCESS_PROPOSAL_KIND,
     ProposalCompiler,
     ProposalRefused,
+    find_waiting_proposal_request,
     load_changeable_tool_file,
     proposal_summary,
     with_mcp_defaults,
@@ -720,15 +722,21 @@ def apply_by_agreement(
 
 
 def _existing_request(agent: Any, tool_context: ToolContext) -> AccessRequestV1 | None:
-    """The request this tool call already made (a resumed call finds it by its tool-use id)."""
+    """The request this tool call already made (a resumed call finds it by live interrupt or tool-use id)."""
 
     from custom_agents.access_runtime import agent_principal, runtime_access, runtime_requests, task_person
+    from custom_tools.providers.access import interrupt_access_request_id
 
+    requests = runtime_requests(agent)
+    _person, task_id = task_person(agent, runtime_access(agent))
+    bound_request_id = interrupt_access_request_id(tool_context)
+    if bound_request_id is not None:
+        bound = requests.service.store.get_request(bound_request_id)
+        if bound is not None and bound.team_id == requests.service.team_id and (task_id is None or bound.task_id == task_id):
+            return bound
     tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
     if not tool_use_id:
         return None
-    requests = runtime_requests(agent)
-    _person, task_id = task_person(agent, runtime_access(agent))
     return requests.service.store.request_for_tool_use(
         team_id=requests.service.team_id,
         agent_id=agent_principal(agent).agent_id,
@@ -779,6 +787,17 @@ def _submit(agent: Any, proposal: AccessProposalV1, tool_context: ToolContext) -
             agent=principal, person=person, folder_id=folder_id, task_id=principal.work_id
         ),
     ).compile(proposal, person=person, task_id=principal.work_id)
+    existing = find_waiting_proposal_request(
+        requests,
+        requester=principal,
+        person=person,
+        proposal=compiled.proposal,
+        task_id=task_id,
+        compiled_items=compiled.rows,
+    )
+    if existing is not None:
+        requests.notify_stored(existing)
+        return existing
     change_id = new_id("proposal")
     service.store.save_plan(
         service.team_id,
@@ -976,15 +995,29 @@ async def propose_access_change(
 def get_proposal_status(proposal_id: str) -> str:
     """The state of a proposal you made (the proposal_id propose_access_change returned)."""
 
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+    from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
 
     agent = get_agent_ref()
+    if agent is None:
+        return _json({"status": "refused", "reason": "No agent is running this tool."})
     try:
         requests = runtime_requests(agent)
+        access = runtime_access(agent)
+        _principal, person, _task_id = task_access(agent, access)
     except AuthorizationOff as exc:
         return _json({"status": "not_needed", "reason": str(exc)})
+    except (IdentityRejected, RuntimeError, ValueError) as exc:
+        return _json({"status": "refused", "reason": str(exc)})
+    clean_id = str(proposal_id or "").strip()
+    person_id = person.person_id if person is not None else None
     for request in requests.service.store.list_requests(requests.service.team_id):
-        if request.change is not None and request.change.change_id == str(proposal_id).strip():
+        if request.change is not None and request.change.change_id == clean_id:
+            if not access_proposal_access(
+                person_id=person_id,
+                owner_id=request.person_id,
+                proposal_id=clean_id,
+            ).allowed:
+                continue
             return _json(_result(request, requests.service.store))
     return _json({"status": "unknown", "reason": f"There is no proposal {proposal_id}."})
 
