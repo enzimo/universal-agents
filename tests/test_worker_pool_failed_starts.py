@@ -154,17 +154,65 @@ def _start_record(name: str, created: timedelta, state: AgentLaunchState, ended:
 
 
 def test_the_wait_doubles_with_each_failure_in_a_row_up_to_the_maximum() -> None:
-    waits = [start_retry_seconds(n) for n in range(0, 9)]
+    defaults = WorkerPoolsConfig()
+    waits = [
+        start_retry_seconds(
+            n,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
+        for n in range(0, 9)
+    ]
     assert waits == [0.0, 10.0, 20.0, 40.0, 80.0, 160.0, 320.0, 600.0, 600.0]
-    assert start_retry_seconds(10_000) == 600.0
+    assert (
+        start_retry_seconds(
+            10_000,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
+        == 600.0
+    )
     # 11 tries in the first hour instead of the hourly limit of 60.
     elapsed, tries = 0.0, 1
     while True:
-        elapsed += start_retry_seconds(tries)
+        elapsed += start_retry_seconds(
+            tries,
+            initial_seconds=defaults.start_failure_backoff_seconds,
+            max_seconds=defaults.start_failure_max_backoff_seconds,
+        )
         if elapsed > 3600:
             break
         tries += 1
     assert tries == 11
+
+
+def test_custom_start_failure_backoff_settings_and_bounds() -> None:
+    custom = WorkerPoolsConfig(
+        start_failure_backoff_seconds=20.0,
+        start_failure_max_backoff_seconds=900.0,
+    )
+    assert (
+        start_retry_seconds(
+            1,
+            initial_seconds=custom.start_failure_backoff_seconds,
+            max_seconds=custom.start_failure_max_backoff_seconds,
+        )
+        == 20.0
+    )
+    assert (
+        start_retry_seconds(
+            10,
+            initial_seconds=custom.start_failure_backoff_seconds,
+            max_seconds=custom.start_failure_max_backoff_seconds,
+        )
+        == 900.0
+    )
+    with pytest.raises(ValueError):
+        WorkerPoolsConfig(start_failure_backoff_seconds=0.0)
+    with pytest.raises(ValueError):
+        WorkerPoolsConfig(start_failure_backoff_seconds=3601.0, start_failure_max_backoff_seconds=3601.0)
+    with pytest.raises(ValueError):
+        WorkerPoolsConfig(start_failure_backoff_seconds=60.0, start_failure_max_backoff_seconds=30.0)
 
 
 # -- decisions ------------------------------------------------------------------
@@ -206,7 +254,7 @@ def _observed(launches, **overrides) -> PoolObservation:
     values = dict(
         failed_starts_in_row=history.failures_in_row,
         last_start_failure=history.last_failure_reason,
-        start_retry_in_seconds=start_retry_in(history, NOW),
+        start_retry_in_seconds=start_retry_in(history, NOW, settings=WorkerPoolsConfig()),
         start_recovered=history.recovered,
         starts_in_progress=history.starts_in_progress,
         uncounted_start_ends=history.uncounted_ends,

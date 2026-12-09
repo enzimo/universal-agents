@@ -155,7 +155,8 @@ class SettingsSection:
     #     agent.checkpoint_interval_seconds (default 300, max 300), and
     #     agent.cutoff_deadline_action (default 'partial_result') joined it.
     # 29: agent.knowledge.limits.new_pages_per_work default rose from 10 to 20.
-    schema_version: ClassVar[int] = 29
+    # 30: agent.worker_pools.start_failure_backoff_seconds and start_failure_max_backoff_seconds joined it (main #236, 0.9.15).
+    schema_version: ClassVar[int] = 30
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -829,9 +830,12 @@ __all__ = [
 # settings absent from an older export use the current defaults. V10 removed
 # transport.presence_max_age_seconds (RETIRED_PRESENCE_SETTING): an older
 # export's value for it is dropped. Version 9 is main's (0.9 releases, which
-# still carry the presence setting); this branch's own pre-release version 9
-# had neither the presence setting nor the semantic-review settings, so the
-# same step reads it. V11 removed agent.max_concurrent_top_level_tasks
+# still carry the presence setting, and from 0.9.14/0.9.15 may also carry
+# agent.max_wait_minutes_without_approval, agent.max_wait_minutes_with_approval,
+# agent.worker_pools.start_failure_backoff_seconds, and
+# agent.worker_pools.start_failure_max_backoff_seconds); this branch's own
+# pre-release version 9 had neither the presence setting nor the semantic-review
+# settings, so the same step reads it. V11 removed agent.max_concurrent_top_level_tasks
 # (RETIRED_CONCURRENCY_SETTING), which loaders before it ignored but left in saved
 # files, so any earlier export may carry it: the same step drops it. V12 added
 # transport.queues; an older export has none, so the new instance takes their defaults
@@ -847,9 +851,9 @@ __all__ = [
 # an older export has none, so the new instance keeps its own default and the same step reads version 14.
 # V16 added agent.blob_retention_days and transport.queues.max_bytes.blobs; an older export has
 # neither, so the new instance takes their defaults and the same step reads version 15.
-# V17 added agent.max_wait_minutes_without_approval and agent.max_wait_minutes_with_approval; an
-# older export has neither, so the new instance takes their defaults and the same step reads
-# version 16. Because their ordering rule is a model validator on ``agent``, an invalid pair
+# V17 added agent.max_wait_minutes_without_approval and agent.max_wait_minutes_with_approval;
+# pre-0.9.14 exports omit both and take their defaults, while a 0.9.15 settings/9 export
+# may already carry them and they travel unchanged. Because their ordering rule is a model validator on ``agent``, an invalid pair
 # (or a conflict with the destination's existing limit on an existing-instance import) blames
 # location ``("agent",)`` and refuses every carried ``agent.*`` setting together.
 # V18 added security_layer.credential_catalog.notify_on_agent_capture; an older export has none,
@@ -885,10 +889,14 @@ __all__ = [
 # V29 raised the default of agent.knowledge.limits.new_pages_per_work from 10 to 20 (owner's decision
 # 2026-12-08, so a request can write more team pages); an older export that omits it takes 20, and an
 # explicit choice travels unchanged.
+# V30 added agent.worker_pools.start_failure_backoff_seconds (default 10) and
+# agent.worker_pools.start_failure_max_backoff_seconds (default 600, max 3600); older exports omit
+# them and take their defaults, while a 0.9.15 settings/9 export may already carry them and they
+# travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 29 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 30 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -907,6 +915,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

@@ -947,3 +947,95 @@ def test_version_28_export_takes_the_new_page_limit_default_and_v29_carries_choi
     plan2 = _import(out2, target2, dry_run=False)
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     assert GatewayInstanceConfig.load(target2 / "instance_config.yaml").agent.knowledge.limits.new_pages_per_work == 7
+
+
+def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_defaults(tmp_path: Path) -> None:
+    """A 0.9.15 settings/9 export carrying non-default wait limits and worker-pool backoff keeps all four;
+    a settings/29 export without backoff keys takes defaults (10.0 / 600.0); settings/30 carries choices."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_layout import InstanceLayout
+    from team_transfer.format import SectionDocumentV1
+    from team_transfer.sections import ImportContext, upgrade_records
+    from team_transfer.settings import _upgraded_settings, planned_config
+    from team_transfer.team_ids import TeamIds
+
+    v9_records = [
+        SettingV1(path=("agent", "max_wait_minutes_without_approval"), value=45).model_dump(mode="json"),
+        SettingV1(path=("agent", "max_wait_minutes_with_approval"), value=720).model_dump(mode="json"),
+        SettingV1(
+            path=("agent", "worker_pools", "start_failure_backoff_seconds"), value=20.0
+        ).model_dump(mode="json"),
+        SettingV1(
+            path=("agent", "worker_pools", "start_failure_max_backoff_seconds"), value=900.0
+        ).model_dump(mode="json"),
+    ]
+    v9_doc = SectionDocumentV1.model_validate(
+        {"section": "settings", "schema_version": 9, "records": v9_records}
+    )
+    upgraded_v9 = upgrade_records(v9_doc, SettingsSection.schema_version)
+    assert upgraded_v9 == _upgraded_settings(v9_records)
+
+    class ExportedAsV9From0915(SettingsSection):
+        schema_version = 9
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            return SectionExport(records=v9_records)
+
+    path_v9, _ = _old_instance(tmp_path / "src-v9")
+    out_v9 = _export(tmp_path / "src-v9", path_v9, ExportedAsV9From0915())
+    target_v9 = tmp_path / "from-v9"
+    with TransferReader.open(out_v9, PASSPHRASE) as reader:
+        ctx = ImportContext(
+            reader=reader,
+            target_root=target_v9,
+            layout=InstanceLayout.at(target_v9),
+            versions={"settings": SettingsSection.schema_version},
+            team_ids=TeamIds.unchanged(reader.manifest.team_id),
+        )
+        section_plan = SettingsSection().plan(upgraded_v9, ctx)
+        assert not [r for r in section_plan if r.outcome is RecordOutcome.REFUSED]
+        planned = planned_config(ctx)
+        assert planned.agent.max_wait_minutes_without_approval == 45
+        assert planned.agent.max_wait_minutes_with_approval == 720
+        assert planned.agent.worker_pools.start_failure_backoff_seconds == 20.0
+        assert planned.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
+
+    plan_v9 = _import(out_v9, target_v9, dry_run=False)
+    assert not plan_v9.by_outcome(RecordOutcome.REFUSED)
+    imported_v9 = GatewayInstanceConfig.load(target_v9 / "instance_config.yaml")
+    assert imported_v9.agent.max_wait_minutes_without_approval == 45
+    assert imported_v9.agent.max_wait_minutes_with_approval == 720
+    assert imported_v9.agent.worker_pools.start_failure_backoff_seconds == 20.0
+    assert imported_v9.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
+
+    class ExportedAsV29(SettingsSection):
+        schema_version = 29
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path_v29, _ = _old_instance(tmp_path / "src-v29")
+    target_v29 = tmp_path / "from-v29"
+    plan_v29 = _import(_export(tmp_path / "src-v29", path_v29, ExportedAsV29()), target_v29, dry_run=False)
+    assert not plan_v29.by_outcome(RecordOutcome.REFUSED)
+    imported_v29 = GatewayInstanceConfig.load(target_v29 / "instance_config.yaml")
+    assert imported_v29.agent.worker_pools.start_failure_backoff_seconds == 10.0
+    assert imported_v29.agent.worker_pools.start_failure_max_backoff_seconds == 600.0
+
+    def set_backoff(config: Any) -> None:
+        config.agent.worker_pools.start_failure_backoff_seconds = 15.0
+        config.agent.worker_pools.start_failure_max_backoff_seconds = 900.0
+
+    path_v30, _ = _old_instance(tmp_path / "src-v30", set_backoff)
+    out_v30 = _export(tmp_path / "src-v30", path_v30)
+    carried = {record.dotted: record.value for record in _records(out_v30)}
+    assert carried["agent.worker_pools.start_failure_backoff_seconds"] == 15.0
+    assert carried["agent.worker_pools.start_failure_max_backoff_seconds"] == 900.0
+    target_v30 = tmp_path / "to-v30"
+    plan_v30 = _import(out_v30, target_v30, dry_run=False)
+    assert not plan_v30.by_outcome(RecordOutcome.REFUSED)
+    imported_v30 = GatewayInstanceConfig.load(target_v30 / "instance_config.yaml")
+    assert imported_v30.agent.worker_pools.start_failure_backoff_seconds == 15.0
+    assert imported_v30.agent.worker_pools.start_failure_max_backoff_seconds == 900.0

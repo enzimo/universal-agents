@@ -4727,6 +4727,20 @@
           "minimum": 0,
           "title": "Scale Up Wait Seconds",
           "type": "number"
+        },
+        "start_failure_backoff_seconds": {
+          "default": 10.0,
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "title": "Start Failure Backoff Seconds",
+          "type": "number"
+        },
+        "start_failure_max_backoff_seconds": {
+          "default": 600.0,
+          "exclusiveMinimum": 0,
+          "maximum": 3600.0,
+          "title": "Start Failure Max Backoff Seconds",
+          "type": "number"
         }
       },
       "title": "WorkerPoolsConfig",

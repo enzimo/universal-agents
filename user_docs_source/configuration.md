@@ -1348,6 +1348,8 @@ agent:
     max_total_workers_per_team: 32    # Most workers of the team, however they were started.
     max_launches_per_type_per_hour: 60 # Most starts of one worker type in an hour.
     scale_up_wait_seconds: 20         # A task waiting this long with no free worker starts another.
+    start_failure_backoff_seconds: 10 # Initial wait after a failed worker start; doubles per consecutive failure (max 3600).
+    start_failure_max_backoff_seconds: 600 # Longest wait between failed-start retries; capped by the one-hour failure memory (3600).
 ```
 
 A worker that fails to start, or stops before it is ready, counts as a failed
@@ -1357,8 +1359,10 @@ definition at that moment, starts stopped by a schedule's own startup timeout
 when it is shorter than the type's (`schedule_startup_timed_out`: the
 schedule's setting is the cause), and failures an older release recorded
 without a reason or with its error text do not count. The next start of a type
-waits 10 seconds after a failure, twice as long after each further failure in
-a row, up to 10 minutes, and only one start is tried at a time; a start that
+waits `start_failure_backoff_seconds` (10 seconds by default) after a failure,
+twice as long after each further failure in a row, up to
+`start_failure_max_backoff_seconds` (10 minutes by default, capped at 3600
+seconds by the one-hour failure memory), and only one start is tried at a time; a start that
 stopped responding for several minutes no longer holds the next one, but still
 takes a pool slot (it is named as hung for an hour, then counted only among the
 workers whose state cannot be checked). A worker of the type that becomes

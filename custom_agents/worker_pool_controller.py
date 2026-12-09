@@ -24,8 +24,9 @@ and decides (``decide``):
   ``max_starts_per_pass``;
 - a worker of the type is waiting out a provider limit: start none;
 - the type's latest starts failed (``start_history``): wait
-  ``FAILED_START_RETRY_SECONDS`` after the last failure, twice as long for each
-  further failure in a row, up to ``FAILED_START_MAX_RETRY_SECONDS``; then
+  ``start_failure_backoff_seconds`` after the last failure, twice as long for
+  each further failure in a row, up to ``start_failure_max_backoff_seconds``
+  (capped by the one-hour ``START_FAILURE_MEMORY``); then
   start exactly one, and none while that one is still starting
   (``_held_after_failed_starts``; a hung start, ``HUNG_START_MARGIN``, no
   longer holds);
@@ -98,7 +99,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
 )
 from custom_transport.nats_adapter import ConsumerQueueState, protocol1_pool_queue_state
 from id_generation import new_id
-from runtime_settings.worker_pools import WorkerPoolsConfig
+from runtime_settings.worker_pools import START_FAILURE_MEMORY, WorkerPoolsConfig
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
 from storage.delegated_task_repository import DELEGATED_QUEUED, DelegatedTaskRepository
 from storage.worker_pool_repository import (
@@ -143,11 +144,6 @@ class StartHistory:
     # no longer hold the next start (``_unfinished_starts``).
     starts_in_progress: int = 0
     hung_starts: int = 0
-
-
-# Failed starts older than this no longer count: the hourly start limit's
-# window. A type that failed last week starts again at once, without a review.
-START_FAILURE_MEMORY = timedelta(hours=1)
 
 
 def start_history(
@@ -239,7 +235,7 @@ def _ended_since_ready(
 # A hung start is named until an hour after it became unknown (start_history
 # reads the hour's records), so a start lease close to an hour shortens or
 # removes the time it is named; it still shows in workers_unknown.
-# A fixed value, not a setting (see FAILED_START_RETRY_SECONDS).
+# A fixed value (not a setting).
 HUNG_START_MARGIN = timedelta(minutes=5)
 
 
@@ -275,32 +271,38 @@ def _unfinished_starts(
     return in_progress, hung
 
 
-# The wait after a failed start, doubled for each further failure in a row up
-# to the maximum: 11 tries in a type's first hour of failures instead of the
-# hourly start limit's 60. Fixed values: they bound a fault, nobody tunes them.
-# They are not settings because a new setting changes the team transfer's
-# settings section, whose next version numbers release 0.10 already uses.
-FAILED_START_RETRY_SECONDS = 10.0
-FAILED_START_MAX_RETRY_SECONDS = 600.0
-
-
-def start_retry_seconds(failures_in_row: int) -> float:
+def start_retry_seconds(
+    failures_in_row: int,
+    *,
+    initial_seconds: float,
+    max_seconds: float,
+) -> float:
     """How long after the last failed start the next start of the type waits."""
 
     if failures_in_row <= 0:
         return 0.0
     # Bounded exponent: the wait reaches its maximum long before this.
-    doubled = FAILED_START_RETRY_SECONDS * 2 ** min(failures_in_row - 1, 30)
-    return float(min(doubled, FAILED_START_MAX_RETRY_SECONDS))
+    doubled = initial_seconds * 2 ** min(failures_in_row - 1, 30)
+    return float(min(doubled, max_seconds))
 
 
-def start_retry_in(history: StartHistory, now: datetime) -> float:
+def start_retry_in(
+    history: StartHistory,
+    now: datetime,
+    *,
+    settings: WorkerPoolsConfig,
+) -> float:
     """Seconds until the next start of the type may begin after its failed starts (0 when it may now)."""
 
     if history.last_failure_at is None:
         return 0.0
     since_failure = (now - history.last_failure_at).total_seconds()
-    return max(0.0, start_retry_seconds(history.failures_in_row) - since_failure)
+    wait = start_retry_seconds(
+        history.failures_in_row,
+        initial_seconds=settings.start_failure_backoff_seconds,
+        max_seconds=settings.start_failure_max_backoff_seconds,
+    )
+    return max(0.0, wait - since_failure)
 
 
 # A start_failed incident (TeamArchitect's review and administrators' notice)
@@ -910,7 +912,7 @@ class WorkerPoolController:
                     observed_at=now,
                     failed_starts_in_row=history.failures_in_row,
                     last_start_failure=history.last_failure_reason,
-                    start_retry_in_seconds=start_retry_in(history, now),
+                    start_retry_in_seconds=start_retry_in(history, now, settings=settings),
                     start_recovered=history.recovered,
                     starts_in_progress=history.starts_in_progress,
                     uncounted_start_ends=history.uncounted_ends,

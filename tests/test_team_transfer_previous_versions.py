@@ -76,9 +76,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # for 25 taking the default ['hub_and_spoke'] for agent.allowed_topologies,
         # for 26 taking defaults for team steering hold timers (15/300/30),
         # for 27 taking defaults for cut-off waiting rules (86400/300/partial_result),
-        # and for 28 taking the new default 20 for agent.knowledge.limits.new_pages_per_work.
+        # for 28 taking the new default 20 for agent.knowledge.limits.new_pages_per_work,
+        # and for 29 taking defaults (10/600) for worker_pools start-failure backoff settings.
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29))
         # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
             allowed.update({4, 5})
@@ -193,7 +194,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 and 29.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 and 30.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),

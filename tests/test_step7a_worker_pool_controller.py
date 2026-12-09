@@ -482,13 +482,12 @@ async def test_reconcile_preserves_scaling_backoff_rate_limit_draining_and_incid
     js = _StrictConsumerInfoJS({key: SimpleNamespace(num_pending=3, num_waiting=0, num_ack_pending=0)})
     host = _FakeProcessHost(team=TEAM, js=js, certified_types=(WORKER_TYPE,))
     agent = _make_agent(tmp_path, host=host)
-    settings = WorkerPoolsConfig(scale_up_wait_seconds=0)
+    settings = WorkerPoolsConfig(scale_up_wait_seconds=0, start_failure_backoff_seconds=10.0)
     monkeypatch.setattr("custom_agents.worker_pool_settings.current_worker_pool_settings", lambda _a: settings)
     monkeypatch.setattr(
         "custom_agents.agent_instantiation_service.current_worker_limits",
         lambda _a: ScheduleWorkersConfig(),
     )
-    monkeypatch.setattr("custom_agents.worker_pool_controller.FAILED_START_RETRY_SECONDS", 10.0)
 
     t0 = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
     clock = {"now": t0}
