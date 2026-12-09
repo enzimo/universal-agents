@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "sessions.renew.reply",
   "message_id": "01928f3a-7b2c-7d08-8000-000000000d08",
   "issuer": {
@@ -25,7 +25,7 @@
     "outcome": "ok",
     "session": {
       "record": "agent_session",
-      "protocol": "1.0-pre",
+      "protocol": "1.0",
       "key": "session.install_example.team_example.s-researcher-2-1",
       "writer": {
         "type": "host",
@@ -50,11 +50,11 @@
       },
       "algorithm": "ed25519",
       "body_digest": "3DTApvUhisdVtufy05LOKt0Fhg9x9t58GpLWiGBeTEI",
-      "signature": "ncU7ys6UlqbIEcXcTLMI0oCcYMs_bgasiOHOQCY_NZDOBfVTELd0FqUa9SjTDKUhBrskWhrIeWt9TozP0u7aAA"
+      "signature": "J9oki3gFbSLwgQYJaL9fZwNVtuu-pntqDUwxktEuz3l2AIfPy8DJ3WJYuHwWWOVvwODCfKt73ZXTMBAIPf3ZBQ"
     }
   },
   "causation_id": "01928f3a-7b2c-7d07-8000-000000000d07",
   "idempotency_key": "sessions.renew.reply:mSf2lAWjtp2yvjGHWX2AkaQt5EdyU_zxiK-fySmcIuM",
-  "body_digest": "B4__5Vx8S6D-xJIgmY8TuTYYBhUcHLSjt9-8wWty6FI",
-  "signature": "PhWk3mZVcLOr7BL-vafJ9OuYaR57ehczR1PFgxzzxBaBAtQvupQgFooq7Hwwp4Le0w4zUxhRz4ESQU3qVdNIAg"
+  "body_digest": "d4rNTqC803ej04XKSVHS_XasyqBEk0wXoF1_NC8IOTg",
+  "signature": "NeOyKTySmIwSQtWVb8R6oes8Hbh2V-gXbAQqMWYKwY9Xj5oUKL8BfRLibp6d7iCIpc4v7JMFfm2zhGlgKQERBg"
 }

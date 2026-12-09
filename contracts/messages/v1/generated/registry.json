@@ -6422,7 +6422,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",

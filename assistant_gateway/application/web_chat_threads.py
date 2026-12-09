@@ -162,7 +162,7 @@ class WebChatThread:
     title: str | None
     updated_at: str
     kind: WebChatThreadKind
-    parallel_thread: bool = False
+    parallel_thread: bool = True
     has_open_request: bool = False
     # Read only for the sessions route (the live read leaves it out).
     last_message: WebChatThreadMessage | None = None

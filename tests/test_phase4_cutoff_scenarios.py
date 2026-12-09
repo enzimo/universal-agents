@@ -90,6 +90,7 @@ from tests.test_step7b_team_services_withdrawal_and_custody_decide import (
     _FakeClock,
     _make_full_trust_env,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 
 def _mid() -> str:
@@ -463,7 +464,7 @@ def test_scenario_02_long_disconnect_day_6_9_pending_sign_renewal_and_replay_ded
         rev_doc = sign_state(
             {
                 "record": "revocations",
-                "protocol": "1.0-pre",
+                "protocol": PROTOCOL,
                 "key": f"revocations.{INSTALLATION}",
                 "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "auth-key-1"},
                 "sequence": 2,

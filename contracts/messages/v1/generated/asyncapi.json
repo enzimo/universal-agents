@@ -6073,7 +6073,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.0-pre"
+    "version": "1.0"
   },
   "operations": {
     "receive_access_decision_agent": {

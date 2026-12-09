@@ -57,6 +57,7 @@ from tests.test_protocol1_durable_receiver import (
     _FakeJetStreamMsg,
     example_identity,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 NOW = FIXTURE_NOW
 
@@ -206,7 +207,7 @@ def _setup_gateway_with_team_view(
     lead2_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-lead-2",
             "writer": {
                 "type": "host",

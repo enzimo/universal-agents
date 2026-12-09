@@ -91,6 +91,7 @@ from tests.test_live_message_contract import (
     stream_config,
 )
 from tests.test_team_services_dead_letters import RecordingChatSender
+from custom_messages.wire.kinds import PROTOCOL
 
 pytestmark = [pytest.mark.integration, pytest.mark.live]
 
@@ -828,8 +829,8 @@ async def test_live_departure_deletion_including_old_format_copy_and_orphan_clea
         services_live = _live_host_on_client(services.nc, "team-services-1", "test-services-key-1", 2)
 
         setter = DeadLetterSetter(worker_live)
-        alice_p1_auth = json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode()
-        alice_p1_body = json.dumps({"protocol": "1.0-pre", "body": {"person": ALICE_REF}}).encode()
+        alice_p1_auth = json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
+        alice_p1_body = json.dumps({"protocol": PROTOCOL, "body": {"person": ALICE_REF}}).encode()
         alice_old = _legacy_user_prompt_bytes(
             person_id=ALICE_ID,
             task_id="task-alice-live-1",

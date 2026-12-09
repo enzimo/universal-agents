@@ -507,7 +507,7 @@ def run_on_another_contract(started: MessageHost, digest: str = OTHER_CONTRACT) 
 
 @pytest.mark.asyncio
 async def test_a_host_on_another_contract_gets_no_new_placement_but_keeps_its_sessions(broker: str, tmp_path: Path,
-                                                                                       caplog) -> None:
+                                                                                       caplog, prerelease_protocol) -> None:
     """README "Versions": readers place no agent on a host whose record names another contract, but it still
     holds the agents it runs, so their sessions are renewed and closed as usual."""
 
@@ -534,7 +534,7 @@ async def test_a_host_on_another_contract_gets_no_new_placement_but_keeps_its_se
 
 @pytest.mark.asyncio
 async def test_a_host_on_another_contract_learns_it_drains_and_renews_only_to_give_up_its_agents(
-        broker: str, tmp_path: Path) -> None:
+        broker: str, tmp_path: Path, prerelease_protocol) -> None:
     """README "Versions": the host learns from the team services' host record, which it reads when it starts and
     whenever it changes; a renewal for its agents is turned away, its record says ``draining`` and then
     ``drained``, and its renewal that gives up every agent gets a certificate that grants none."""
@@ -1159,7 +1159,8 @@ def forged_host_record(attacker: MessageHost, victim: str) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_a_host_cannot_say_another_host_runs_another_contract(broker: str, tmp_path: Path) -> None:
+async def test_a_host_cannot_say_another_host_runs_another_contract(
+        broker: str, tmp_path: Path, prerelease_protocol) -> None:
     """A host writes only its own liveness: a record another host signed under its key, or under the team services',
     neither keeps it from being placed nor makes the hosts that follow the team services drain."""
 

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "agent.exit",
   "message_id": "01928f3a-7b2c-74d5-8000-0000000004d5",
   "idempotency_key": "agent.exit:B6wc1A0yDVsZPofO0N7Pw84CRn0b9DKEPCYGj9aF92w",
@@ -28,5 +28,5 @@
     "reason": "Example reason"
   },
   "body_digest": "1kALOl9nlkMYLoqmYWYI-4ceMNA4eNzsp-Rc2NDmY8c",
-  "signature": "RwB2gb27ZsdFBAWm7YcPTeWEgo50t2MqgemXTDNqq8LIADm4GgjL-xSMO1olLWNlukzPL6mTG0oGf1TaV0KuDA"
+  "signature": "ywaC5Weu7ahM09Pj7AaeTfWe4JIFEvdcAjP9mFIYVR7wKnJ2OS07p1eUmBzCcdc08V2E1hMAyhUt07zyAaMqCw"
 }

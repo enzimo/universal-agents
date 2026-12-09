@@ -1909,11 +1909,11 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         f"- **Generated (UTC):** `{data.generated_at_utc}`",
         f"- **Seed:** `{data.seed}` (fixes each worker's operation order; thread interleaving and observed counts vary per run)",
         f"- **Backends measured:** {', '.join(b.backend for b in data.backends)}",
-        "- **Protocol label status:** `1.0-pre` (unchanged; zero edits under `contracts/messages/v1/`, `custom_messages/wire/`, or `storage/protocol1_replay_ledger.py`; Decision 26 requires explicit owner sign-off).",
+        "- **Protocol label status:** `1.0` (Decision 26 cutover complete; wire-defining sources locked in `data/schemas/message-contract/released.json`).",
         "",
         "## Executive Summary & Owner Decision Input",
         "",
-        "- **Run concurrently stays opt-in (`MAX_PARALLEL_LANES = 4`):** This run does not widen concurrent lead turns to ordinary threads or raise the fixed four-lane limit.",
+        "- **Run concurrently defaults to ON (`MAX_PARALLEL_LANES = 4`):** New threads and sessions default to concurrent execution within the fixed four-lane limit (Web Chat threads can still turn the switch off individually; shell and Python writes remain outside change-ledger checks and see live-claims pre-checks only).",
         "- **Synthetic workload disclosure:** Conflict, stale-version (`changed_since_read`), `needs_person_decision`, and `record_busy` rates in Section 3B come from 6 concurrent request threads (3 per person on separate DB connections) contending over small shared pools (2 real records per kind per person). Every `changed_since_read` refusal is genuinely observed when another concurrent request modifies a shared record between read and write (zero injected coin flips). They characterize contention under synthetic load rather than live user traffic.",
     ]
     if tail_warnings:
@@ -1927,7 +1927,7 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
 
     lines.extend(
         [
-            "- **Open owner decisions:** (1) Whether to keep `Run concurrently` opt-in or widen concurrent lead turns after deciding how to contain shell and Python writes (taking into account the lock-wait tails above on SQLite vs PostgreSQL 19); (2) whether to keep main-lane steering serialized and capped at 4 parallel lanes; (3) explicit sign-off to flip `protocol` from `1.0-pre` to `1.0`.",
+            "- **Applied owner decisions:** (1) `Run concurrently` defaults to ON for new threads/sessions while keeping `MAX_PARALLEL_LANES = 4` and serialized main-lane steering (shell and Python writes are not conflict-checked by the change ledger, so users turn the switch off for overlapping shell/Python work); (2) Protocol 1 cut over from `1.0-pre` to `1.0` (Decision 26).",
             "",
             f"## 1. Execution Lane Wait Times ({lane_reqs} requests, {lane_turn_ms:.0f} ms simulated turn)",
             "",
@@ -2048,10 +2048,10 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
     lines.extend(
         [
             "",
-            "## 4. Protocol 1.0 Cutover Status (No Flip Performed)",
+            "## 4. Protocol 1.0 Cutover Status",
             "",
-            "- Contract files under `contracts/messages/v1/`, generated wire models under `custom_messages/wire/`, and `storage/protocol1_replay_ledger.py` remain untouched (`protocol: 1.0-pre`).",
-            "- Flipping `1.0-pre` -> `1.0` awaits explicit owner sign-off (Decision 26) and verification of all final acceptance gates.",
+            "- Protocol 1 is cut over to `protocol: 1.0` (Decision 26), with wire models regenerated under `custom_messages/wire/` and wire-defining contract sources locked in `data/schemas/message-contract/released.json`.",
+            "- Under `1.0`, peers follow standard v1 minor compatibility (digest informational) while rejecting `1.0-pre` labels as `malformed` at `/protocol`.",
             "",
             "## 5. Read-Only Shared Skills Audit (`../ua-skills`)",
             "",

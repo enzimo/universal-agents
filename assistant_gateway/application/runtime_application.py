@@ -290,7 +290,7 @@ class GatewayRuntimeApplication:
         thread_id: str | None = None,
         canonical_user_id: str | None = None,
     ) -> GatewaySession:
-        """Start a new chat thread; it starts with Run concurrently off."""
+        """Start a new chat thread; it starts with Run concurrently on."""
 
         route = GatewayRequestRoute(
             channel_name=channel_name,

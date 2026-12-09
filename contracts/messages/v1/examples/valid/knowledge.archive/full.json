@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "knowledge.archive",
   "message_id": "01928f3a-7b2c-7473-8000-000000000473",
   "idempotency_key": "knowledge.archive:NlfOPs0swjBJZj8pe5waJp8m29V7_Q-Cy56Dsb3Wzj8",
@@ -51,5 +51,5 @@
     "reason": "Archived on the Web Chat Knowledge page"
   },
   "body_digest": "nTNO3HAJj2t8wnxQSQ4rdT0iJnVfQ7kEovfUHvAW8fg",
-  "signature": "owCt_iID60bdyfhPVXq6r1dzb26OWeaeR65x2a1gSAWHF1zCU7p6gnVo2_onToPFj53FkI5jin-9aqrW_jjoDQ"
+  "signature": "Vqy3Pe1gs-19zO7JHIvZzwToFgpBWxVPi24zORPRGNHeqarzcbAovOYCfd7IXdwFfd7VE9zNPoJXw6tCNLoPAg"
 }

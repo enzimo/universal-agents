@@ -2186,10 +2186,11 @@ its history. Steps with linked requests cannot use this correction.
   setting of the selected thread, not of one message: show that thread's saved
   setting, and save a change at once (`PATCH /api/web-chat/sessions/{key}` with
   `parallel_thread` and the conversation shown). On, every request admitted in
-  the thread runs at the same time as the agent's other work; off, its requests
-  wait their turn. Admit such a request without waiting for the current model
-  turn, so Settings → Tasks can show and control it immediately. New Chat and
-  `/new` start with it off. Messages never carry it, and sending never moves it.
+  the thread runs at the same time as the agent's other work (up to four
+  concurrent lanes); off, its requests wait their turn. Admit such a request
+  without waiting for the current model turn, so Settings → Tasks can show and
+  control it immediately. New Chat and `/new` start with it on. Messages never
+  carry it, and sending never moves it.
   Keep the message, files, name and replies in the selected chat.
   Lock the switch while a message is on its way or a request is open in the
   thread (`open_request_session_keys` on every event page): a message sent then
@@ -2198,9 +2199,14 @@ its history. Steps with linked requests cannot use this correction.
   sentence. A refused change puts the saved position back and says why in red
   in the same line (`role="alert"`), starting with **Run concurrently was not
   changed.**; the next change replaces that message.
-  When no chat is selected, create one before clearing the composer, save the
-  switch's position for it, then send. While doing so, disable composer edits,
-  the switch and New Chat, and announce **Preparing your chat…**.
+  When no chat is selected, the switch starts on; create the chat before
+  clearing the composer, save the switch's position if it differs from the new
+  chat's saved value (for example, when turned off before sending), then send.
+  If saving that switch position fails, show a switch-specific error
+  (**Run concurrently was not changed.**) and re-apply the chosen position on
+  **Retry** before sending instead of sending with the server default. While
+  preparing, disable composer edits, the switch and New Chat, and announce
+  **Preparing your chat…**.
   A failed creation or save keeps the draft and files. A failed send keeps the
   thread's setting, so the person can change it before **Retry**, which
   resends the original message and files with the same request id and destination.

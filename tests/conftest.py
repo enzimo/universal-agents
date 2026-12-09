@@ -314,3 +314,19 @@ def commands_without_agent():
 
     with embedded_commands():
         yield
+
+
+@pytest.fixture
+def prerelease_protocol(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Enable the pre-release contract-digest gate (``TrustStore.other_contract``) for one test.
+
+    Under released Protocol 1.0, peers treat ``contract_sha256`` as informational
+    (``contracts/messages/v1/README.md``, "Versions"). Tests exercising pre-release
+    digest-mismatch detection, draining, or give-up opt in explicitly through this fixture.
+    """
+
+    import custom_messages.wire.trust as wire_trust
+
+    label = "1.0-pre"
+    monkeypatch.setattr(wire_trust, "PROTOCOL", label)
+    return label

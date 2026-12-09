@@ -100,7 +100,7 @@ class SessionRecord:
     # while it is on may run at the same time as the team lead's other work
     # (custom_agents.execution_lanes). Changed only through
     # ``set_session_parallel``; stored as an integer column.
-    parallel_thread: bool = False
+    parallel_thread: bool = True
 
     def __post_init__(self) -> None:
         self.parallel_thread = bool(self.parallel_thread)
@@ -176,7 +176,7 @@ class WebChatThreadRecord:
     first_message_text: str | None
     first_message_attachments_json: str | None
     has_messages: bool
-    parallel_thread: bool = False
+    parallel_thread: bool = True
     has_open_request: bool = False
     # The latest ordinary message (not a system card, not a slash command),
     # read only for the sessions route (``include_last_message``); its text is

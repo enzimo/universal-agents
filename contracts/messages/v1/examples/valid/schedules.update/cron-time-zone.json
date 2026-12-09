@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "schedules.update",
   "message_id": "01928f3a-7b2c-7000-8000-00000000a01e",
   "idempotency_key": "schedules.update:mMjOCmcApKtSzm-zRygxvKO6oWd0icHrRLYVWXre09A",
@@ -54,5 +54,5 @@
     "request_id": "req_schedules_update_cron_time_zone"
   },
   "body_digest": "9eVyaRk0jxtyXBA-SGQwIf2583hs8xZGtzdwSBNdQy4",
-  "signature": "1cLhWTSuOVkcnG6GSa0y3oL9PzP4EttdRRTzQ_VnQijsh7bknUmgcSaz4qSQ7ytJOi3w44OnZ3PCMVMbp5o5Ag"
+  "signature": "ov8b4Be6e_sVV2pai2UM3-P7Ky2XxlfipWC3ezu6nZPXBceRZOEzzyGAGMTQ4EEC14zzJZXPMrTUA4qRaEC8BQ"
 }

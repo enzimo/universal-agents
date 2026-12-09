@@ -9,10 +9,12 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is labelled `1.0-pre` while the messages are being moved onto it. It becomes
-`1.0` when the last kind is live. Until then a fix may change these files under the same
-label. Hosts refuse peers whose label differs and, while the label is a pre-release, hosts of
-one installation also refuse peers whose contract digest differs ("Versions").
+The protocol is released as `1.0`. Hosts accept peers on protocol `1.x` according to the
+minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
+optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
+and treat the contract digest as informational while the label has no `-pre` suffix. While
+a pre-release label (`-pre`) is in use, hosts of one installation also refuse peers whose
+contract digest differs ("Versions").
 
 ## Layout
 
@@ -2270,8 +2272,16 @@ code names its own digest (`custom_messages.wire.kinds.CONTRACT_SHA256`).
 The digest is compared only within one installation: frames from another installation
 (`x-<installation>`) carry none, and federation agreements gain it before two installations
 connect. A released label (no `-pre`) compares only the label and its minor ("Versions"
-above), so the digest is then informational. `--check` regenerates the record, so a changed
-source with a stale digest fails it.
+above), so the digest is then informational. A change of label (such as `1.0-pre` to `1.0`)
+means every host of an installation upgrades together; frames and records under the old label
+are refused as `malformed` at `/protocol` and set aside as dead letters. Once a label has no
+`-pre`, the digest of its wire-defining files (`registry.yaml`, `transport.yaml`,
+`team-topologies.yaml`, and `schemas/**`) is recorded in
+`data/schemas/message-contract/released.json`, and `scripts/export_message_contract.py --check`
+fails if those files change without bumping the label (to the next minor for additive optional
+fields, or to a new major); edits to this README, examples, or signing vectors only update the
+informational full `contract_sha256`. `--check`
+also regenerates the compatibility record, so a changed source with a stale digest fails it.
 
 ## Operation inputs and outcomes
 

@@ -106,6 +106,7 @@ from tests.test_protocol1_durable_receiver import (
     _FakeJetStreamMsg,
 )
 from tests.test_protocol1_trust_kernel import example_identity
+from custom_messages.wire.kinds import PROTOCOL
 
 OWNER_ID = "usr_owner"
 OWNER_REF = "p-Owner00000000000000001"
@@ -244,7 +245,7 @@ def _make_second_gateway(trust: Any, clock: _FakeClock) -> HostIdentity:
     nats_pub = "U" + "G" * 55
     doc = {
         "record": "certificate",
-        "protocol": "1.0-pre",
+        "protocol": PROTOCOL,
         "key": f"host.{INSTALLATION}.gateway-2.1",
         "writer": {
             "type": "authority",
@@ -267,7 +268,7 @@ def _make_second_gateway(trust: Any, clock: _FakeClock) -> HostIdentity:
             "agent_types": [],
             "session_limit": 0,
             "connection_class": "connected",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "deployment": "local",
             "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
             "software": {"name": "universal-agents", "version": "0.10.0"},
@@ -1393,7 +1394,7 @@ def test_f3_unclaimed_custody_defers_and_not_holder_refusal_reroutes_across_and_
     def _make_agent_identity(agent_id: str, session_id: str) -> HostIdentity:
         sess_doc = {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.{session_id}",
             "writer": {
                 "type": "host",

@@ -74,6 +74,7 @@ function harness() {
     renderThreads() { renders += 1; },
     renderMessages() {},
     renderParallelSwitch() { switchRenders += 1; },
+    renderActiveThreadCoordinationStatus() {},
     clearSystemError() { return false; },
     appendSystemError(target, source, message, retry) { errors.push({ target, source, message, retry }); },
     ensureActiveThreadHistory: () => Promise.resolve(),
@@ -94,7 +95,7 @@ function harness() {
     } },
   };
   loadFunctions(sandbox, [
-    "fetchSessions", "threadIsBusy", "workingKey", "applyThreadStates", "applyServerThreadRow", "applyEventToThreadRow",
+    "fetchSessions", "threadIsBusy", "workingKey", "coordinationKey", "applyThreadStates", "applyServerThreadRow", "applyEventToThreadRow",
     "restoreWokeThreadWhenRead", "changeThreadPlacement", "runThreadPlacement", "sendThreadPlacement",
     "threadChangeRequest", "refusalReason", "threadChangeFailure", "threadForSession", "quotedThreadTitle",
   ]);
@@ -181,6 +182,64 @@ test("each thread shows its saved Run concurrently setting and is locked while a
   assert.equal(thread("beta").parallelThread, true);
 });
 
+test("fresh Web Chat defaults Run concurrently to on in HTML and chat.js, and renderParallelSwitch reflects thread state and locks", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../assistant_gateway/onboarding_web/assets/chat.html"), "utf8");
+  assert.match(html, /id="separate-request-toggle"[^>]*\bchecked\b/);
+  assert.match(source, /shellState\.newThreadParallel\s*=\s*true;/);
+  assert.doesNotMatch(source, /shellState\.newThreadParallel\s*=\s*false;/);
+
+  const toggle = { checked: false, disabled: false };
+  const classes = new Set();
+  const attrs = {};
+  const message = {
+    textContent: "",
+    hidden: true,
+    classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); } },
+    setAttribute(name, value) { attrs[name] = String(value); },
+    removeAttribute(name) { delete attrs[name]; },
+  };
+  let current = null;
+  const switchSandbox = {
+    shellState: {
+      separateRequest: toggle,
+      separateRequestMessage: message,
+      newThreadParallel: true,
+      chatSubmission: { isPreparing: () => false },
+    },
+    activeThread: () => current,
+  };
+  loadFunctions(switchSandbox, ["threadIsBusy", "pendingReplyCount", "threadRequestOpen", "renderParallelSwitch"]);
+
+  // No thread selected yet: switch renders checked (default ON) and unlocked.
+  switchSandbox.renderParallelSwitch();
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.equal(message.hidden, true);
+
+  // Selected thread saved as OFF renders unchecked and unlocked.
+  current = { id: "t1", parallelThread: false, parallelSaving: false, parallelError: "", serverRequestOpen: false, pendingReply: false, pendingReplyCount: 0, serverBusy: false };
+  switchSandbox.renderParallelSwitch();
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+
+  // Selected thread saved as ON with an open request renders checked, locked, with helper message.
+  current = { id: "t2", parallelThread: true, parallelSaving: false, parallelError: "", serverRequestOpen: true, pendingReply: false, pendingReplyCount: 0, serverBusy: false };
+  switchSandbox.renderParallelSwitch();
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, true);
+  assert.equal(message.hidden, false);
+  assert.equal(message.textContent, "Available after this chat replies.");
+  assert.equal(attrs.role, undefined);
+
+  // Refused switch change renders alert error.
+  current.serverRequestOpen = false;
+  current.parallelError = "Run concurrently was not changed. Try again.";
+  switchSandbox.renderParallelSwitch();
+  assert.equal(toggle.disabled, false);
+  assert.equal(classes.has("is-error"), true);
+  assert.equal(attrs.role, "alert");
+});
+
 test("a rename on another device reloads the thread list once", async () => {
   const { sandbox, server, calls, thread, page, settle } = harness();
   await sandbox.fetchSessions();
@@ -260,6 +319,7 @@ function listHarness() {
     attention: { refresh() {} },
     hideThreadTitleTooltip() {},
     saveThreads() {},
+    renderActiveThreadCoordinationStatus() {},
     shellState: { threadPreview: { refresh() {} } },
   };
   loadFunctions(sandbox, ["renderThreads", "unsavedThreadRow", "focusedThreadListTarget", "restoreThreadListFocus", "restoreWokeThreadWhenRead"]);

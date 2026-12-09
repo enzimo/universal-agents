@@ -32,6 +32,7 @@ from custom_messages.contracts.access_v2 import (
 from secure_tool_broker.access_gate import BrokerAccessGate
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from custom_messages.wire.kinds import PROTOCOL
 
 BROKER_ROOT = "test-token"
 TEST_INSTALLATION = "inst-test-broker"
@@ -111,7 +112,7 @@ def _protocol1_test_authority() -> dict[str, Any]:
 
     def _sign_authority_record(record_type: str, key: str, body: dict[str, Any], *, sequence: int) -> bytes:
         doc = {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "record": record_type,
             "key": key,
             "sequence": sequence,
@@ -150,7 +151,7 @@ def _protocol1_test_authority() -> dict[str, Any]:
             "application_key": {"key_id": key_id, "public_key": app_pub},
             "nats_public_key": "U" + ("A" * 55),
             "connection_class": "connected",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "deployment": "local",
             "profile_sha256": "A" * 43,
             "issued_at": format_timestamp(now - timedelta(hours=1)),

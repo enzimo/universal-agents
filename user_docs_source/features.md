@@ -83,13 +83,15 @@ queue positions and waiting reasons. It refreshes every 10 seconds while open an
 respond, its section reports that problem while the other sections remain usable.
 
 New tasks appear even when the agent is busy or paused. **Concurrent** marks a
-request you sent in a thread set to **Run concurrently**, and each run of a
-schedule or Objective work you set up in such a thread. The team lead
-works on these at the same time as its other work, up to four at once; a
-further one shows as queued until one of them finishes. Other work, such as
-ordinary chats, New Chat, schedules set up anywhere else and other chat apps,
-still runs one model turn at a time, and the agent can work on another task
-while a task waits for a worker, your answer, or an access decision. When a
+request you sent in a thread set to **Run concurrently** (on by default for new
+chats and sessions), and each run of a schedule or Objective work you set up in
+such a thread. The team lead works on these at the same time as its other work,
+up to four at once; a further one shows as queued until one of them finishes.
+Work without this setting — threads where you turned **Run concurrently** off in
+Web Chat, chats started before the upgrade until you start a new chat with
+`/new` or **New Chat**, schedules set up in sequential threads, heartbeats, and
+maintenance schedules — runs one model turn at a time, and the agent can work on
+another task while a task waits for a worker, your answer, or an access decision. When a
 concurrent request holds a live coordination claim on a shared record or folder,
 its row displays the active claim, and any other request waiting behind it shows
 **Waiting for another request** until the claim is released or expires.
@@ -366,27 +368,38 @@ appear as their own threads, **Updates** and **Memory review**, once there is
 something in them.
 
 **Run concurrently**, the switch below Send, is a setting of the selected
-thread. With it on, each request you send in that thread runs alongside your
-other work: the team lead starts on it even while it is busy with your other
-requests. With it off, the thread's requests wait their turn. The switch shows
-each thread's own setting, and the thread keeps its conversation, history,
-files and replies either way. **New Chat** and `/new` start with it off. With
-no chat yet, the chat your first message creates takes the switch's position.
+thread. **New Chat** and `/new` start with it on. With it on, each request you
+send in that thread runs alongside your other work (up to four concurrent
+requests at once): the team lead starts on it even while it is busy with your
+other requests. Turn it off for a thread whose requests should wait their turn
+one at a time. The switch shows each thread's own setting, and the thread keeps
+its conversation, history, files and replies either way. With no chat yet, the
+chat your first message creates takes the switch's position (on by default; if
+you turn it off first, the switch setting is saved before the message sends).
 While a request in the thread is still open, the switch is locked and shows
 **Available after this chat replies.** A message you send then goes to that
-request as extra instructions, where it already runs. So turn the switch on
-before you send; if you forget, it unlocks when the chat replies.
-A schedule or Objective work you set up in a thread while it is on also runs
-this way: each run starts when it is due and works beside your other work. It
+request as extra instructions, where it already runs. Change the switch before
+you send; if you forget, it unlocks when the chat replies.
+A schedule or Objective work you set up in a thread while it is on inherits
+this setting: each run starts when it is due and works beside your other work. It
 keeps that setting even if you later turn the thread's switch off, and work you
-set up while it was off stays ordinary. Its runs count toward the limit of
+set up while it was off stays sequential. Its runs count toward the limit of
 four, so a frequent schedule or long Objective work set up there can make
 another concurrent request wait, and a run can happen while you send a new
 request in the same thread. Runs of one schedule still never overlap: a run
 that comes due while the previous one is still working is skipped.
+Chats started before the upgrade keep running one request at a time until you
+turn **Run concurrently** on in Web Chat or start a new chat with `/new` or
+**New Chat**. Sessions moved by team transfer start with the concurrent default
+because team transfer does not carry per-thread UI settings. Other chat apps
+(Telegram, Discord, Slack, WhatsApp, and the command line) also start new
+sessions concurrently — messages inside one chat still run in order, and those
+apps have no per-chat off switch.
 Each thread keeps its own conversation history and summaries. Saved team facts
-and your preferences remain available across your threads. Use it only for work that does not intentionally edit the same records as your
-other running requests. When two concurrent requests change the same personal
+and your preferences remain available across your threads. Turn **Run
+concurrently** off for a chat whose work intentionally edits the same records or
+runs shell or Python commands that modify the same files as your other running
+requests. When two concurrent requests change the same personal
 knowledge page, memory fact, schedule, Objective, heartbeat item, or workspace
 file (via file tools), the second request is shown what changed before saving,
 and overlapping edits to the same fields pause for your decision in
@@ -401,7 +414,8 @@ Structured stores (personal and team knowledge pages, memory facts, schedules,
 Objectives, and heartbeat items) also reject changes decided from an older
 version of the record and respect live claims.
 Commands the agent runs in its shell or Python are not checked by the change
-ledger and see only a live-claims check. The switch
+ledger and see only a live-claims check, so turn **Run concurrently** off when
+running overlapping shell or Python edits. The switch
 never moves when you send, and slash commands keep their usual behavior.
 If the new chat cannot be created, or its Run concurrently setting cannot be
 saved, your text and files stay in the composer.

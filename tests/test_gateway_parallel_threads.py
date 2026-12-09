@@ -173,31 +173,31 @@ async def _thread_states(client: TestClient) -> dict:
 async def test_the_switch_keeps_the_conversation_and_later_requests_follow_it(
     tmp_path: Path, monkeypatch, with_file
 ) -> None:
-    """Owner, 2026-10-29: the switch continues the current thread with its history."""
+    """New threads start with Run concurrently on; toggling off and back on continues the thread with its history."""
 
     gateway, transport = _gateway(tmp_path, web_chat=True, monkeypatch=monkeypatch)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(app.build_app())) as client:
         thread = await _web_chat_thread(client)
-        assert thread["parallel_thread"] is False
+        assert thread["parallel_thread"] is True
         assert (await _send(client, thread, "Message 0", request_id="reply_0")).status == 200
         before = await _thread_states(client)
 
-        switched = await _switch(client, thread, True)
+        switched = await _switch(client, thread, False)
         assert switched.status == 200, await switched.text()
-        assert (await switched.json())["parallel_thread"] is True
-        assert (await _listed(client, thread))["parallel_thread"] is True
+        assert (await switched.json())["parallel_thread"] is False
+        assert (await _listed(client, thread))["parallel_thread"] is False
         after = await _thread_states(client)
         assert after["threads_revision"] != before["threads_revision"], "other open pages reload the setting"
         for index in (1, 2):
             response = await _send(client, thread, f"Message {index}", request_id=f"reply_{index}", with_file=with_file)
             assert response.status == 200, await response.text()
 
-        assert (await _switch(client, thread, False)).status == 200
+        assert (await _switch(client, thread, True)).status == 200
         assert (await _send(client, thread, "Message 3", request_id="reply_3")).status == 200
         history = await (await client.get(f"/api/web-chat/sessions/{thread['session_key']}/messages")).json()
 
-    assert transport.marks() == [False, True, True, False]
+    assert transport.marks() == [True, False, False, True]
     assert {(frame.body.get("work") or {}).get("conversation_id") for frame in transport.protocol1_requests} == {
         thread["conversation_id"]
     }
@@ -218,26 +218,83 @@ async def test_the_switch_refuses_other_people_stale_pages_and_bad_values(tmp_pa
         sessions = app.application.sessions
         assert sessions.set_web_chat_session_parallel(
             session_key=thread["session_key"], conversation_id=thread["conversation_id"],
-            parallel_thread=True, owner_canonical_user_id="another-person",
+            parallel_thread=False, owner_canonical_user_id="another-person",
         ) is WebChatParallelSettingResult.NOT_FOUND
         cli = gateway.application.start_new_session(channel_name="cli", user_id="user", chat_id="cli")
+        assert cli.parallel_thread is True
         assert sessions.set_web_chat_session_parallel(
             session_key=cli.session_key, conversation_id=cli.conversation_id,
-            parallel_thread=True, owner_canonical_user_id=None,
+            parallel_thread=False, owner_canonical_user_id=None,
         ) is WebChatParallelSettingResult.NOT_FOUND, "only Web Chat threads have the switch"
 
-        stale = await _switch(client, thread, True, conversation_id="old-conversation")
+        stale = await _switch(client, thread, False, conversation_id="old-conversation")
         assert stale.status == 409
         assert await stale.text() == "This chat moved to another conversation. Reload it and try again."
         missing = await client.patch("/api/web-chat/sessions/no-such-thread",
-                                     json={"parallel_thread": True, "conversation_id": "conv"})
+                                     json={"parallel_thread": False, "conversation_id": "conv"})
         assert missing.status == 404
         for value in ("true", "yes", 1, None):
             assert (await _switch(client, thread, value)).status == 400
         no_conversation = await client.patch(f"/api/web-chat/sessions/{thread['session_key']}",
-                                             json={"parallel_thread": True})
+                                             json={"parallel_thread": False})
         assert no_conversation.status == 400
-        both = await _switch(client, thread, True, session_alias="Report")
+        both = await _switch(client, thread, False, session_alias="Report")
         assert both.status == 400
 
-        assert (await _listed(client, thread))["parallel_thread"] is False
+        assert (await _listed(client, thread))["parallel_thread"] is True
+
+
+def test_switch_conversation_preserves_parallel_thread_setting(tmp_path: Path) -> None:
+    """Switching conversations keeps the session's parallel_thread setting (default True or explicit False)."""
+
+    gateway, _transport = _gateway(tmp_path)
+    default_on = gateway.application.start_new_session(channel_name="cli", user_id="user", chat_id="cli")
+    assert default_on.parallel_thread is True
+    switched_on = gateway.application._sessions.switch_conversation(
+        session_key=default_on.session_key,
+        conversation_id="conv_other_1",
+        last_task_id="task_1",
+    )
+    assert switched_on is not None and switched_on.parallel_thread is True
+
+    explicit_off = gateway.application.start_new_session(channel_name="website", user_id="alice", chat_id="web-chat")
+    assert _set(gateway, explicit_off, False) is ParallelSettingOutcome.SAVED
+    switched_off = gateway.application._sessions.switch_conversation(
+        session_key=explicit_off.session_key,
+        conversation_id="conv_other_2",
+        last_task_id="task_2",
+    )
+    assert switched_off is not None and switched_off.parallel_thread is False
+
+
+def test_schedule_saved_from_default_on_thread_stores_parallel_thread_one(tmp_path: Path) -> None:
+    """C06: schedules created from a default-on thread inherit parallel_thread=1 in scheduled_messages."""
+
+    from datetime import datetime, timedelta, timezone
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+
+    gateway, _transport = _gateway(tmp_path)
+    session = gateway.application.start_new_session(channel_name="website", user_id="alice", chat_id="web-chat")
+    assert session.parallel_thread is True
+
+    schedule_store = ScheduleStore(str(tmp_path / "schedules.db"))
+    schedule = ScheduledMessage(
+        schedule_id="sched_from_default_on",
+        next_fire_at=(datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        payload=Task(task_id="task_sched_1", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
+        payload_meta=MessageMeta(
+            conversation_id=session.conversation_id,
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(
+                delivery_mode="interactive",
+                parallel_thread=session.parallel_thread,
+            ),
+        ),
+        interval_ms=60_000,
+    )
+    schedule_store.add(schedule)
+    # Claiming with parallel_thread=True finds it (scheduled_messages.parallel_thread = 1).
+    assert schedule_store.get_next_wake_time(parallel_thread=True) is not None
+    assert schedule_store.get_next_wake_time(parallel_thread=False) is None

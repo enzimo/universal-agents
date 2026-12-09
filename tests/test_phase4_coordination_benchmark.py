@@ -168,7 +168,8 @@ def test_benchmark_real_store_checks_random_workload_locks_and_report(
     assert "Synthetic workload disclosure" in report_md
     assert "Refusal-Path Verification Matrix" in report_md
     assert "| `file` | yes | yes | n/a | yes |" in report_md
-    assert "`1.0-pre`" in report_md
+    assert "`1.0`" in report_md
+    assert "Run concurrently defaults to ON" in report_md
     assert "Per-request `TaskManager` bookkeeping cost" in report_md
     assert "6 concurrent request threads" in report_md
     assert f"Concurrent Row-Contending Lock-Wait Latencies ({backend})" in report_md

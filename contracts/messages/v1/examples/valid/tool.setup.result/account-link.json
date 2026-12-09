@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "kind": "tool.setup.result",
   "message_id": "01928f3a-7b2c-7342-8000-000000000342",
   "idempotency_key": "tool.setup.result:37HszKpB2TNzRI5umelLwjJHcbPcVlcCfea0UJPiMbM",
@@ -40,5 +40,5 @@
     "broker_session_id": "Tq3nW8yHs2LkP5vR0cXe7A"
   },
   "body_digest": "2cyoeMA_rVegQQjc6lA7iUxIr7yUDg_RCfYdgiB8RKw",
-  "signature": "-tHwo1XMGRUGxdS_k7I431tvM6LosMR0su6jPyGa4YGMqDSD2XP4LxH3hUdFAzvkpRZyh7FA7YGNVol7qI5TCw"
+  "signature": "_JeeeeZxnxJaiSwpZS644dLAwfqJcefBDa2MM9CHAlGU9rzoNoxa3pj_GkKkwCsMNIc-U3peTvfbwtQxa3wIBg"
 }

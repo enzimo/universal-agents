@@ -294,7 +294,7 @@ async def test_a_real_reader_reconnect_recovers_and_a_host_that_stops_publishing
 
 @pytest.mark.asyncio
 async def test_readers_keep_an_agent_whose_host_runs_another_contract_and_send_it_no_new_work(
-    broker: str, tmp_path: Path, caplog,  # noqa: F811 - the shared live NATS fixture
+    broker: str, tmp_path: Path, caplog, prerelease_protocol,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
     """Contract README "Versions": a host record that names another contract digest is authentic but its body is
     not read. Reading its certificate from the body stopped the whole view; now its agent stays, marked, and the

@@ -166,7 +166,7 @@ HostRole = Literal['gateway', 'lead_host', 'worker_host', 'team_services', 'edge
 AgentRole = Literal['lead', 'worker']
 
 
-ProtocolLabel = Annotated[str, StringConstraints(pattern='^1\\.(0|[1-9][0-9]{0,3})-pre$')]
+ProtocolLabel = Annotated[str, StringConstraints(pattern='^1\\.(0|[1-9][0-9]{0,3})$')]
 
 
 NatsUserKey = Annotated[str, StringConstraints(pattern='^U[A-Z2-7]{55}$')]
@@ -822,7 +822,7 @@ Partition = Annotated[int, Field(ge=0, le=127)]
 class Frame(WireModel):
     "Every message between processes is one frame. The signature covers the RFC 8785 canonical JSON of the frame without its signature, after the domain prefix universal-agents/message-frame/v1 and a newline. The issuer's host certificate and agent session are looked up in the receiver's trust store. The body is checked against the schema its kind names in the registry."
 
-    protocol: Annotated[str, StringConstraints(pattern='^1\\.(0|[1-9][0-9]{0,3})-pre$')]
+    protocol: Annotated[str, StringConstraints(pattern='^1\\.(0|[1-9][0-9]{0,3})$')]
     kind: Kind
     message_id: MessageId
     idempotency_key: IdempotencyKey

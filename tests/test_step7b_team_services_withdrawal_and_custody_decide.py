@@ -1,5 +1,5 @@
 """Unit and storage tests for Step 7b Checkpoint 1:
-- Minimal 1.0-pre contract updates (``task.stop`` copy_to work.team, ``custody.decide`` worker_host + optional authority)
+- Minimal 1.0 contract updates (``task.stop`` copy_to work.team, ``custody.decide`` worker_host + optional authority)
 - ``StreamWithdrawalService`` narrowed ``next_by_subj`` scanning & deletion (A1, C07)
 - ``TeamCustodyService.handle_task_stop_copy`` (withdrawal + C01 claimed stop_requested + cancelled result)
 - Prior-holder ``body.reassignment`` enforcement (A3) & C02 schedule-occurrence handback seeding
@@ -654,7 +654,7 @@ def _make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Minimal 1.0-pre contract updates
+# 1. Minimal 1.0 contract updates
 # ---------------------------------------------------------------------------
 
 

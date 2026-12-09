@@ -1,20 +1,22 @@
 """Which execution lane runs a task's turns (``runtime_hosting.agent_execution``).
 
-A request a person sent in a thread set to Web Chat's Run concurrently
+A request a person sent in a thread with Run concurrently on
 (``GatewayContext.parallel_thread``) runs in a lane of its own, named after its
-root task, so the team lead works on it at the same time as its other work. By
-turning the switch on the person says the request does not overlap their other
-work, so both may run at once (owner, 2026-10-27).
-Work set up from a parallel thread runs in parallel too (owner, 2026-10-28):
+root task, so the team lead works on it at the same time as its other work.
+New chat threads and sessions default to Run concurrently on (while keeping
+``MAX_PARALLEL_LANES = 4``), and Web Chat lets the person turn it off per
+thread whenever requests should wait their turn on the main lane.
+Work set up from a concurrent thread inherits the mark (owner, 2026-10-28):
 a schedule or Objective work created there copies the request's context,
 mark and delivery mode included (``custom_tools.providers.schedules``
 ``_build_schedule_payload_meta``, the turn action outbox's
 ``ScheduledMessage`` branch), so each of its runs, a new root task, gets a
 parallel lane of its own and counts toward the limit below. Repeated runs of
 one schedule still never overlap: the scheduler skips a fire while the
-previous run is active (``custom_agents.scheduled_runtime``). Everything else
-— other chats, New Chat, ``/new``, schedules created anywhere else, heartbeat
-runs, other chat apps — shares the main lane, one turn at a time, as before.
+previous run is active (``custom_agents.scheduled_runtime``). Work without
+the mark — threads switched off in Web Chat, pre-upgrade sessions until
+``/new`` or New Chat, schedules created in sequential threads, heartbeat
+runs, and maintenance schedules — shares the main lane, one turn at a time.
 
 - **Only the team lead opens parallel lanes.** People's requests reach it. A
   worker runs one task at a time (it asks for work only while it can start
@@ -41,8 +43,8 @@ Overlapping changes are checked by the stores and change ledger:
 - Shared-work claims and waits (``storage.coordination_repository``) protect
   in-progress files, folders, and covered records with ``record_busy``.
 - Shell and Python writes are not checked by the change ledger. They only see
-  a claims pre-check that ``claims_seen=true`` skips, and the person who turns
-  on Run concurrently accepts that.
+  a claims pre-check that ``claims_seen=true`` skips, so turn Run concurrently
+  off for a chat whose shell or Python work intentionally overlaps other work.
 
 The functions here read task state, so they run on the task manager's
 operations lane (``TaskManager.operations_runtime``).

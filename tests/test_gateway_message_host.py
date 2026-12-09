@@ -587,10 +587,10 @@ async def test_the_gateway_verifies_the_team_services_signed_reply_to_a_persons_
 @pytest.mark.nats
 @pytest.mark.asyncio
 async def test_a_gateway_on_another_contract_asks_to_join_once_and_says_why_it_cannot(
-    broker: str, tmp_path: Path, caplog,  # noqa: F811 - the shared live NATS fixture
+    broker: str, tmp_path: Path, caplog, prerelease_protocol,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
-    """README "Versions": the authority answers ``protocol_mismatch``; asking again cannot change that, so the
-    gateway asks once, the host logs both digests once, and a person's command says why at once."""
+    """README "Versions": under a pre-release label, the authority answers ``protocol_mismatch``; asking again cannot
+    change that, so the gateway asks once, the host logs both digests once, and a person's command says why at once."""
 
     layout = InstanceLayout.at(tmp_path / "instance")
     async with AsyncExitStack() as stack:
@@ -604,4 +604,26 @@ async def test_a_gateway_on_another_contract_asks_to_join_once_and_says_why_it_c
         assert caplog.text.count("event=host_protocol_mismatch") == 1  # the authority saw one join
         assert caplog.text.count("event=protocol1_host_other_contract") == 1
         assert "event=gateway_host_join_failed" not in caplog.text
+        await gateway.close()
+
+
+@pytest.mark.integration
+@pytest.mark.live
+@pytest.mark.nats
+@pytest.mark.asyncio
+async def test_a_gateway_with_another_digest_joins_normally_under_protocol_1_0(
+    broker: str, tmp_path: Path, caplog,  # noqa: F811 - the shared live NATS fixture
+) -> None:
+    """README "Versions": under released Protocol 1.0, contract_sha256 is informational so peers join without mismatch."""
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    async with AsyncExitStack() as stack:
+        await installation(stack, broker, layout, gateway_profile(TEAM))
+        gateway = GatewayMessageHost(layout, TEAM, contract_sha256="0" * 64, join_retry_seconds=0.05)
+        with caplog.at_level(logging.INFO):
+            gateway.start(await connect(stack, broker, GATEWAY_RUNTIME))
+            await gateway.ready(timeout=20)
+        assert "event=host_protocol_mismatch" not in caplog.text
+        assert "event=protocol1_host_other_contract" not in caplog.text
+        assert "event=protocol1_joined" in caplog.text
         await gateway.close()

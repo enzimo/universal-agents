@@ -376,7 +376,7 @@ async def send_join(nc, frame: dict, trust: PersistentTrustStore) -> dict:
 
 @pytest.mark.asyncio
 async def test_a_host_on_another_contract_learns_the_authoritys_digest_when_it_joins_or_renews(
-        broker: str, tmp_path: Path) -> None:
+        broker: str, tmp_path: Path, prerelease_protocol) -> None:
     """README "Versions": a join or renewal naming another contract digest gets ``protocol_mismatch``.
 
     The reply names the digest the authority runs (``accepted_contract_sha256``), so the
@@ -412,8 +412,31 @@ async def test_a_host_on_another_contract_learns_the_authoritys_digest_when_it_j
 
 
 @pytest.mark.asyncio
-async def test_a_join_of_another_contract_learns_protocol_mismatch_whatever_shape_its_body_has(
+async def test_a_host_with_another_contract_digest_joins_and_renews_under_protocol_1_0(
         broker: str, tmp_path: Path) -> None:
+    """README "Versions": under released Protocol 1.0, contract_sha256 is informational, so a peer naming
+    another valid digest joins and renews normally without ``protocol_mismatch``."""
+
+    assert OTHER_CONTRACT != CONTRACT_SHA256
+    layout = InstanceLayout.at(tmp_path / "instance")
+    worker_keys = prepare(layout)
+    async with AsyncExitStack() as stack:
+        await start_authority(stack, broker, layout)
+        worker_nc = await connect(stack, broker, WORKER.runtime)
+        other = host_trust(layout, WORKER.runtime)
+        other.store.contract_sha256 = OTHER_CONTRACT
+        certificate = await join(worker_nc, worker_keys, other, WORKER)
+        assert certificate.membership_epoch == 1
+        worker = LiveHost(worker_nc, HostIdentity(worker_keys, certificate), other)
+        renewal = await worker.request("host.renew", {
+            "renew_id": "renew-other-digest-1-0", "certificate_id": certificate.certificate_id, "membership_epoch": 1,
+            "profile_sha256": WORKER.digest(), "contract_sha256": OTHER_CONTRACT}, AUTHORITY_AUDIENCE, team="_install")
+        assert renewal.raw["body"]["outcome"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_a_join_of_another_contract_learns_protocol_mismatch_whatever_shape_its_body_has(
+        broker: str, tmp_path: Path, prerelease_protocol) -> None:
     """README "Versions": the authority reads a join's digest before the rest of its body.
 
     Another revision may shape the body differently: here its runtime moved, a field this
@@ -436,7 +459,8 @@ async def test_a_join_of_another_contract_learns_protocol_mismatch_whatever_shap
 
 
 @pytest.mark.asyncio
-async def test_a_renewal_that_gives_up_every_agent_is_answered_on_any_contract(broker: str, tmp_path: Path) -> None:
+async def test_a_renewal_that_gives_up_every_agent_is_answered_on_any_contract(
+        broker: str, tmp_path: Path, prerelease_protocol) -> None:
     """README "Versions": the authority still answers a renewal that only gives up agents, so a host on another
     contract can hand its agents over; the certificate it gets grants no agent types and no sessions.
 

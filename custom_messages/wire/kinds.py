@@ -5,11 +5,11 @@ from __future__ import annotations
 from custom_messages.wire import models
 from custom_messages.wire.spec import KindSpec, StateSpec, TokenBinding
 
-PROTOCOL = '1.0-pre'
-# The digest of the contract these files were generated from, which a host compares with a
-# peer's while the label is a pre-release (README, "Versions"). Generated files are not
-# contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = 'f8576d1ce66c8ea6ff792bfbc11b8d00e22b92e43dfc25a6cec4059c753ef6ce'
+PROTOCOL = '1.0'
+# The digest of the contract these files were generated from: informational for released
+# labels, and compared with a peer's while the label ends in -pre (README, "Versions").
+# Generated files are not contract sources, so naming it here does not change it.
+CONTRACT_SHA256 = 'ced93a6ce790da9a071908b80d709295f1624d38c46977fc6902a0a144cef20e'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'

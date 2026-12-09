@@ -1,6 +1,6 @@
 {
   "record": "agent_session",
-  "protocol": "1.0-pre",
+  "protocol": "1.0",
   "key": "session.install_example.team_example.s-surveyor-1-1",
   "writer": {
     "type": "host",
@@ -25,5 +25,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "4kpW75snKNspi7yEoBu0crzcv6QnwcyjTpPjapFm-Ak",
-  "signature": "F8SBMH91LFwfZWlNnT4gj2rC0H1sG1cAnU1OwgaikcowA1TwklcoWbIH2f0wUFz1uba8yUiltyGV4l1G5Xa-CA"
+  "signature": "QHaOtGH8_5YsECv6RTd5fwmkYH9fbGEAUsx_SUhmnxkRdT4Vi1n-73qo_DaVwiSPug5mQubl55P4sQYDFjs6Bw"
 }

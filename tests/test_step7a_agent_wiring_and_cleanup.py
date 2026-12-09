@@ -108,6 +108,7 @@ from tests.test_step7a_custody_runtime_and_bridge import (
     _FakeJetStream,
     _build_identities,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 register_expired_delegation_hook()
 register_pool_ready_hook()
@@ -443,7 +444,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
     w2_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-2",
             "writer": {
                 "type": "host",
@@ -1490,7 +1491,7 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
     w2_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-c32",
             "writer": {
                 "type": "host",

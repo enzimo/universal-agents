@@ -1,6 +1,16 @@
 /** Keep a draft until its destination exists. Never resolve a send from the current selection later. */
 export function createChatSubmission({ readDraft, context, createThread, setParallel, takeDraft, send, preparing, failed }) {
   let pending = null;
+  // Tracks the person's chosen Run concurrently position when this submission
+  // created the thread, so retrying after a failed PATCH still applies it
+  // before sending instead of sending with the server's default (C03).
+  let pendingParallel = null;
+
+  function clearPendingParallel(thread) {
+    if (!thread || (pendingParallel && pendingParallel.thread === thread)) {
+      pendingParallel = null;
+    }
+  }
 
   async function submit() {
     const origin = context();
@@ -17,21 +27,48 @@ export function createChatSubmission({ readDraft, context, createThread, setPara
     const command = draft.content.startsWith("/") && !draft.hasAttachments;
     pending = attempt;
     preparing(true);
+    let stage = "createThread";
     try {
       // Keep the selected conversation, including its model history. Run
       // concurrently is the thread's saved setting, so the message carries
       // nothing. With no chat yet, the new chat takes the switch's position
-      // before the message is sent; if that fails, the draft stays.
+      // before the message is sent; if saving that setting fails, retrying
+      // re-applies it on the created thread before sending.
       let thread = origin.thread;
+      if (pendingParallel && (pendingParallel.generation !== origin.generation || (thread && thread !== pendingParallel.thread))) {
+        pendingParallel = null;
+      }
       if (!command && !thread) {
         thread = await createThread();
-        if (thread && draft.parallel && current()) await setParallel(thread, true);
+        if (thread && current()) {
+          const desired = Boolean(draft.parallel);
+          if (Boolean(thread.parallelThread) !== desired) {
+            pendingParallel = { thread, desired, generation: origin.generation };
+          } else {
+            pendingParallel = null;
+          }
+        }
+      }
+      if (
+        !command
+        && thread
+        && pendingParallel
+        && pendingParallel.thread === thread
+        && pendingParallel.generation === origin.generation
+        && current()
+      ) {
+        const desired = pendingParallel.desired;
+        if (Boolean(thread.parallelThread) !== desired) {
+          stage = "setParallel";
+          await setParallel(thread, desired);
+        }
+        if (current()) pendingParallel = null;
       }
       if (!current() || (!thread && !command)) return;
       const attachments = takeDraft();
       send(draft.content, { thread, attachments });
     } catch (error) {
-      if (current()) failed(error, submit);
+      if (current()) failed(error, submit, stage);
     } finally {
       if (pending === attempt) {
         pending = null;
@@ -42,7 +79,12 @@ export function createChatSubmission({ readDraft, context, createThread, setPara
 
   return {
     submit,
+    clearPendingParallel,
     isPreparing: () => Boolean(pending),
-    reset() { pending = null; preparing(false); },
+    reset() {
+      pending = null;
+      pendingParallel = null;
+      preparing(false);
+    },
   };
 }

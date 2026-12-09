@@ -72,6 +72,7 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmissi
 from tests import message_contract_support as fixtures
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
 from tests.test_protocol1_trust_kernel import example_identity
+from custom_messages.wire.kinds import PROTOCOL
 
 NOW = fixtures.NOW
 
@@ -121,7 +122,7 @@ def _build_trust_identities(clock: _Clock) -> dict[str, Any]:
         rec = sign_state(
             {
                 "record": "agent_session",
-                "protocol": "1.0-pre",
+                "protocol": PROTOCOL,
                 "key": f"session.{INSTALLATION}.{TEAM}.{session_id}",
                 "writer": {
                     "type": "host",

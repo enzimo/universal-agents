@@ -120,6 +120,7 @@ from tests.broker_access_support import (
     store_account_link,
     use_broker_authority_verifier,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -1055,16 +1056,16 @@ def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_re
     # Simulated UA1_DLQ raw copies naming Mia/Olive ONLY by delivery_ref (no authority token or person_ref).
     dlq_copies = {
         "mia_result": json.dumps(
-            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": drefs.ref(chat_session_key)}}
+            {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": drefs.ref(chat_session_key)}}
         ).encode(),
         "mia_question": json.dumps(
-            {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": drefs.ref(sched_session_key)}}
+            {"protocol": PROTOCOL, "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": drefs.ref(sched_session_key)}}
         ).encode(),
         "mia_notify": json.dumps(
-            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": drefs.ref(chat_session_key)}}}
+            {"protocol": PROTOCOL, "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": drefs.ref(chat_session_key)}}}
         ).encode(),
         "olive_result": json.dumps(
-            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": olive_ref}}
+            {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": olive_ref}}
         ).encode(),
     }
 
@@ -1160,13 +1161,13 @@ def test_c08_disable_persists_delivery_refs_and_gateway_upkeep_retries(world: Wo
     dlq_copies = {
         "olive_notify": json.dumps(
             {
-                "protocol": "1.0-pre",
+                "protocol": PROTOCOL,
                 "kind": "person.notify",
                 "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}},
             }
         ).encode(),
         "mia_result": json.dumps(
-            {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t_m", "delivery_ref": mia_ref}}
+            {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_m", "delivery_ref": mia_ref}}
         ).encode(),
     }
 
@@ -1240,7 +1241,7 @@ def test_c08_remove_when_hold_raises_still_persists_delivery_refs(world: World, 
     mia_ref = drefs.ref(mia_session)
     dlq_copies = {
         "mia_question": json.dumps(
-            {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": mia_ref}}
+            {"protocol": PROTOCOL, "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": mia_ref}}
         ).encode(),
     }
 
@@ -1392,7 +1393,7 @@ def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
     mia_ref = drefs.ref(mia_session)
     dlq_copies = {
         "olive_notify": json.dumps(
-            {"protocol": "1.0-pre", "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}}}
+            {"protocol": PROTOCOL, "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": olive_ref}}}
         ).encode(),
     }
 

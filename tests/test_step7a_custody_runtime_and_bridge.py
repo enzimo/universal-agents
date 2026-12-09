@@ -92,6 +92,7 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     example_identity,
 )
+from custom_messages.wire.kinds import PROTOCOL
 
 register_expired_delegation_hook()
 register_pool_ready_hook()
@@ -126,7 +127,7 @@ def _build_identities(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
     worker_session = sign_state(
         {
             "record": "agent_session",
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "key": f"session.{INSTALLATION}.{TEAM}.s-worker-1",
             "writer": {
                 "type": "host",

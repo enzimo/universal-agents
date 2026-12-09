@@ -231,7 +231,7 @@ async def test_the_lead_asks_pauses_and_probes_a_worker_and_sees_it_leave(
 
 @pytest.mark.asyncio
 async def test_a_worker_on_another_contract_gets_no_new_work_still_answers_probes_and_is_given_up(
-    broker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog,  # noqa: F811 - the shared live NATS fixture
+    broker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, prerelease_protocol,  # noqa: F811 - the shared live NATS fixture
 ) -> None:
     """Contract README "Versions" and plan 13B.12, with two agent hosts: the team lead's process (the lead and a
     Researcher worker) and a startup Researcher's process that runs another contract.

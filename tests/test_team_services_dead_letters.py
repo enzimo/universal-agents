@@ -49,7 +49,7 @@ from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import HEADER_KIND, Receiver, VerifiedAuthority, VerifiedFrame, verify_frame
-from custom_messages.wire.kinds import MAX_FRAME_BYTES
+from custom_messages.wire.kinds import MAX_FRAME_BYTES, PROTOCOL
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
@@ -339,7 +339,7 @@ async def test_notice_watch_verifies_copies_handles_anomalies_and_deduplicates_a
     )
 
     # 1. Valid raw copy + missing raw copy + mismatched raw copy + oversized raw.stored=false + upgrade_old_format.
-    _, d_ok = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b'{"protocol":"1.0-pre","kind":"task.request"}', original_seq=1)
+    _, d_ok = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(), original_seq=1)
     _, d_missing = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"gone", original_seq=2, store_raw=False)
     _, d_mismatch = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"original", original_seq=3, corrupt_raw=True)
     _, d_oversized = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"z" * (MAX_FRAME_BYTES + 5), reason="too_large", original_seq=4)
@@ -634,10 +634,10 @@ async def test_c01_c04_shared_raw_copy_scan_deletes_orphans_and_departed_copies(
     young_ts = (NOW - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
 
     # 1. Departed Alice's copy (even if young) -> deleted immediately.
-    alice_copy = json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode()
+    alice_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
     seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "1" * 64), alice_copy, stored_time=young_ts)
     # 2. Old orphan raw copy (no matching notice) -> deleted by C01.
-    bob_copy = json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode()
+    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
     seq_orphan = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "2" * 64), bob_copy, stored_time=old_ts)
     # 3. Young orphan raw copy (within grace) -> kept.
     seq_young = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "3" * 64), bob_copy, stored_time=young_ts)
@@ -723,9 +723,9 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 
     # 3. Populate UA1_DLQ_<team> with Alice's protocol 1 copy, Alice's legacy copy, and Bob's copy.
     dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
     _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), json.dumps({"msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}}}).encode())
-    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "c" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode())
+    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "c" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode())
 
     res_ok = await ops.handle_delete_person_data(
         _verified_command("team.delete_person_data", {"request_id": "r4", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
@@ -746,9 +746,9 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
     for idx in range(4):
         copy_hex = f"{idx:064x}"
         payload = (
-            json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode()
+            json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
             if idx % 2 == 0
-            else json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode()
+            else json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
         )
         _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", copy_hex), payload)
 
@@ -983,8 +983,8 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
     people = PeopleDirectory(access, TEAM)
 
     dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "1" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode())
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "2" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "1" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "2" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode())
 
     blob_started = asyncio.Event()
     blob_release = asyncio.Event()
@@ -1018,15 +1018,15 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
     assert r1.dlq_copies_deleted == 1 and r1.dlq_copies_kept == 1
 
     # 2. A later departure (e.g. Alice restored & disabled again with a new copy) runs fresh!
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "3" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "3" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
     r3 = await departure.delete_person_data(ALICE_REF)
     assert len(blob_calls) == 2
     assert r3.outcome == "ok"
     assert r3.dlq_copies_deleted == 1 and r3.dlq_copies_kept == 1
 
     # 3. Failed background continuation removes its entry so the next call retries cleanly instead of sticking on error.
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "4" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode())
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "5" * 64), json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "4" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "5" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
     fail_second_get = {"fail": True}
     orig_req = nc.request
 
@@ -1087,7 +1087,7 @@ async def test_c20_incremental_raw_scan_skips_confirmed_pairs_and_batches_recove
 
     dlq_stream = dlq_stream_name(TEAM)
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
-    bob_copy = json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode()
+    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
     _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), bob_copy, stored_time=old_ts)
     _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "a" * 64), b"{}", stored_time=old_ts)
     _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), bob_copy, stored_time=old_ts)
@@ -1235,8 +1235,8 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
 
     dlq_stream = dlq_stream_name(TEAM)
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
-    alice_copy = json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode()
-    bob_copy = json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode()
+    alice_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
+    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
     seq_alice_1 = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), alice_copy, stored_time=old_ts)
     _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "a" * 64), b"{}", stored_time=old_ts)
     seq_orphan = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), alice_copy, stored_time=old_ts)
@@ -1491,7 +1491,7 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     )
 
     # 1. Cross-runtime duplicate across two separate batches (worker-host-1 then team-services sweep).
-    payload_a = b'{"protocol":"1.0-pre","kind":"task.request","message_id":"019a0000-0000-7000-8000-000000000001"}'
+    payload_a = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000001"}).encode()
     res_w1, deliv_w1 = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=payload_a, reason="handler_failed", original_seq=11
     )
@@ -1514,7 +1514,7 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     )
 
     # 2. Cross-runtime duplicate WITHIN ONE FETCHED BATCH: deduplicated to 1 line and 1 notice!
-    payload_b = b'{"protocol":"1.0-pre","kind":"task.request","message_id":"019a0000-0000-7000-8000-000000000002"}'
+    payload_b = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000002"}).encode()
     res_w2, deliv_w2 = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=payload_b, reason="handler_failed", original_seq=22
     )
@@ -1533,7 +1533,7 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     )
 
     # 3. Different bytes at the same sequence (recreated stream) get a different raw.sha256 and ARE reported!
-    payload_c = b'{"protocol":"1.0-pre","kind":"task.request","message_id":"019a0000-0000-7000-8000-000000000003"}'
+    payload_c = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000003"}).encode()
     _, deliv_recreated = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=payload_c, reason="handler_failed", original_seq=11,
         stored_at_ns=1_792_800_000_000_000_000,
@@ -1593,7 +1593,7 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
     _, off_team_delivery = await _emit_set_aside_into_dlq(
         nc,
         worker_live,
-        raw_bytes=b'{"protocol":"1.0-pre","kind":"task.request"}',
+        raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(),
         reason="malformed",
         original_subject="other.prefix.attacker-payload",
         original_seq=43,
@@ -1763,13 +1763,13 @@ async def test_f4_fa2_blob_delete_failure_still_scans_dlq_and_keeps_blob_retry(t
         nc,
         dlq_stream,
         dlq_raw_subject(TEAM, "worker-host-1", "1" * 64),
-        json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode(),
+        json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
     )
     _store_in_stream(
         nc,
         dlq_stream,
         dlq_raw_subject(TEAM, "worker-host-1", "2" * 64),
-        json.dumps({"protocol": "1.0-pre", "authority": {"person": BOB_REF}, "body": {}}).encode(),
+        json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode(),
     )
 
     class _FailingBlobService:
@@ -1823,7 +1823,7 @@ async def test_f4_fa3_maintain_isolates_step_failures_and_runs_raw_scan_first(
         nc,
         dlq_stream,
         dlq_raw_subject(TEAM, "worker-host-1", "a" * 64),
-        json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode(),
+        json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
     )
     # Seed an expired receipt that pruning should remove even if sweep and recovery raise.
     from custom_messages.contracts.access_v2 import AccessNoticeV1
@@ -1890,7 +1890,7 @@ async def test_f6_departure_stop_never_starts_continuation_or_logs_finished(
             nc,
             dlq_stream,
             dlq_raw_subject(TEAM, "worker-host-1", f"{idx:064x}"),
-            json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode(),
+            json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
         )
 
     test_logger = logging.getLogger("test.f6_stop")
@@ -2009,7 +2009,7 @@ async def test_f8_crit3_departure_scan_breaks_when_stored_seq_exceeds_last_seq(t
                 nc,
                 dlq_stream,
                 dlq_raw_subject(TEAM, "worker-host-1", "2" * 64),
-                json.dumps({"protocol": "1.0-pre", "authority": {"person": ALICE_REF}, "body": {}}).encode(),
+                json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
             )
         return resp
 
@@ -2043,20 +2043,20 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
     dlq_stream = dlq_stream_name(TEAM)
 
     alice_result = json.dumps(
-        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}
+        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}
     ).encode()
     alice_question = json.dumps(
-        {"protocol": "1.0-pre", "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}
+        {"protocol": PROTOCOL, "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}
     ).encode()
     alice_notify = json.dumps(
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "person.notify",
             "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": alice_dr_chat}},
         }
     ).encode()
     bob_result = json.dumps(
-        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
+        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
     ).encode()
 
     _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "1" * 64), alice_result)
@@ -2150,10 +2150,10 @@ async def test_c07_c33_lead_host_delete_person_data_refused(
     bob_dr = "dr_" + "B" * 43
     dlq_stream = dlq_stream_name(TEAM)
     bob_result = json.dumps(
-        {"protocol": "1.0-pre", "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
+        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
     ).encode()
     alice_person_copy = json.dumps(
-        {"protocol": "1.0-pre", "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
+        {"protocol": PROTOCOL, "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
     ).encode()
     seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "a" * 64), bob_result)
     seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "b" * 64), alice_person_copy)
@@ -2300,7 +2300,7 @@ async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notif
     #    Inbox notice is stored, warning logged, chat_sender NOT called!
     admin_dlq_frame = json.dumps(
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "person.notify",
             "message_id": "019a0000-0000-7000-8000-00000000c361",
             "body": {
@@ -2314,7 +2314,7 @@ async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notif
     ).encode("utf-8")
     lead_admin_frame = json.dumps(
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "person.notify",
             "message_id": "019a0000-0000-7000-8000-00000000c362",
             "body": {
@@ -2353,7 +2353,7 @@ async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notif
     # 2. A normal non-admin person.notify (targeting a person's delivery_ref) STILL triggers chat_sender.
     user_notify_frame = json.dumps(
         {
-            "protocol": "1.0-pre",
+            "protocol": PROTOCOL,
             "kind": "person.notify",
             "message_id": "019a0000-0000-7000-8000-00000000c363",
             "body": {
