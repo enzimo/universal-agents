@@ -883,6 +883,8 @@ def _one_time_binding_refusal(
     resolution: OperationResolutionV1,
     arguments: Mapping[str, Any] | None,
     pending: frozenset[str],
+    *,
+    extra_resolutions: Sequence[OperationResolutionV1] = (),
 ) -> AccessDecisionV1 | None:
     """Verify C02 ``action_digest`` and ``custody_token`` binding on pending one-time grants."""
 
@@ -893,7 +895,8 @@ def _one_time_binding_refusal(
         verify_one_time_grant_binding,
     )
 
-    expected_digest: str | None = None
+    by_tool = {res.tool_id: res for res in (resolution, *extra_resolutions)}
+    digest_cache: dict[str, str] = {}
     live_token: int | None = None
     token_checked = False
     assert access.service is not None
@@ -901,13 +904,18 @@ def _one_time_binding_refusal(
         grant = access.service.store.get(grant_id)
         if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
             continue
-        if grant.action_digest and expected_digest is None:
-            expected_digest = compute_action_digest(
-                tool_id=resolution.tool_id,
-                operation=resolution.operation,
-                level=resolution.level.value,
-                arguments=arguments,
-            )
+        matched = by_tool.get(grant.target.id, resolution)
+        expected_digest: str | None = None
+        if grant.action_digest:
+            expected_digest = digest_cache.get(matched.tool_id)
+            if expected_digest is None:
+                expected_digest = compute_action_digest(
+                    tool_id=matched.tool_id,
+                    operation=matched.operation,
+                    level=matched.level.value,
+                    arguments=arguments,
+                )
+                digest_cache[matched.tool_id] = expected_digest
         if grant.custody_token is not None and not token_checked:
             token_checked = True
             live_token = live_custody_token_for_task(agent, task_id)
@@ -924,18 +932,18 @@ def _one_time_binding_refusal(
                 getattr(agent, "id", "-"),
                 task_id or "-",
                 grant_id,
-                resolution.tool_id,
-                resolution.operation,
+                matched.tool_id,
+                matched.operation,
             )
             return AccessDecisionV1(
                 allowed=False,
-                tool_id=resolution.tool_id,
-                operation=resolution.operation,
-                level=resolution.level,
+                tool_id=matched.tool_id,
+                operation=matched.operation,
+                level=matched.level,
                 reason=binding_refusal,
                 next_step=(
-                    f"Call request_access(tool_id={resolution.tool_id!r}, "
-                    f"level={resolution.level.value!r}, reason=...) for this exact action."
+                    f"Call request_access(tool_id={matched.tool_id!r}, "
+                    f"level={matched.level.value!r}, reason=...) for this exact action."
                 ),
                 blocking_policy_ids=(grant_id,),
             )
@@ -1222,7 +1230,13 @@ def decide_held_change(
         consume=True,
         operation_id=effective_op_id,
         before_consume=lambda pending: _one_time_binding_refusal(
-            agent, access, task_id, changes_resolution, call_args, pending
+            agent,
+            access,
+            task_id,
+            changes_resolution,
+            call_args,
+            pending,
+            extra_resolutions=(target_resolution,),
         ),
     )
     for decision in decisions:

@@ -803,3 +803,184 @@ def test_apply_change_defers_one_time_grant_across_wait_restart_and_stale_plan(
         assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 0
     finally:
         set_agent_ref(None)
+
+
+def test_apply_change_held_path_block_race_fallback_and_c02_action_digest(
+    storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C12: held-path immediate consume, mid-flight block refusal (no Inbox fallback), concurrent target
+    grant exhaustion falling back to Inbox, and C02 action_digest enforcement inside apply_change."""
+
+    from access_control.action_binding import compute_action_digest
+    from access_control.changes import ChangeApproval
+    from custom_messages.contracts.access_v2 import (
+        AccessReviewChoice,
+        ChangeProposalV1,
+    )
+    from custom_tools.providers import changes as changes_provider
+    from custom_tools.runtime_context import set_agent_ref
+
+    ua_agent = worker(storage, person=OWNER)
+    applied_calls: list[tuple[str, ChangeApproval]] = []
+
+    class _ModelChoiceAdapter:
+        def describe(self, _agent: Any, change_id: str) -> ChangeProposalV1:
+            return ChangeProposalV1(
+                change_id=change_id,
+                kind="model_choice",
+                title="Switch model",
+                summary="Switch model to fast.",
+                plan_digest=f"digest-{change_id}",
+                effect=("model: old -> fast",),
+                owner_person_id=OWNER.person_id,
+            )
+
+        def apply(self, _agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
+            applied_calls.append((change_id, approval))
+            return {"ok": True, "change_id": change_id}
+
+    monkeypatch.setattr("custom_agents.change_approvals.change_adapter", lambda _cid: _ModelChoiceAdapter())
+
+    class _InterruptStop(BaseException):
+        def __init__(self, reason: dict[str, Any]) -> None:
+            self.reason = reason
+
+    class _FakeContext:
+        def __init__(self, tool_use_id: str, change_id: str, *, resume: bool = False) -> None:
+            self.tool_use = {"toolUseId": tool_use_id, "input": {"change_id": change_id, "reason": "go"}}
+            self._resume = resume
+
+        def interrupt(self, _name: str, reason: dict[str, Any]) -> Any:
+            if self._resume:
+                return {"status": "granted"}
+            raise _InterruptStop(reason)
+
+    set_agent_ref(ua_agent)
+    try:
+        # 1. Immediate held_access consumes BOTH one-time fn:changes and one-time fn:model_choice together once.
+        g_changes_1 = give_one_use_tool(storage, ua_agent, "fn:changes")
+        g_target_1 = give_one_use_tool(storage, ua_agent, "fn:model_choice")
+        res1 = changes_provider._decide_and_apply("chg-held-1", "go", _FakeContext("tu-h1", "chg-held-1"), False)
+        assert isinstance(res1, changes_provider._Applied)
+        assert res1.approval.mode.value == "held_access"
+        assert AccessRepository(storage).get(g_changes_1.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(g_target_1.grant_id).uses_remaining == 0
+
+        # 2. Target blocked between submit_change's holds() and decide_held_change: refuses with access_denied,
+        # opens NO Inbox request, and leaves fn:changes one-time grant unspent.
+        g_changes_2 = give_one_use_tool(storage, ua_agent, "fn:changes")
+        g_target_2 = give_one_use_tool(storage, ua_agent, "fn:model_choice")
+        orig_decide_held = access_runtime.decide_held_change
+
+        created_blocks: list[Any] = []
+
+        def _block_then_decide_held(agent: Any, **kwargs: Any) -> Any:
+            created_blocks.append(
+                access_runtime.runtime_requests(agent).block(
+                    OWNER,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:model_choice"),
+                    reason="Blocked mid-flight",
+                )
+            )
+            return orig_decide_held(agent, **kwargs)
+
+        monkeypatch.setattr(access_runtime, "decide_held_change", _block_then_decide_held)
+        before_reqs = len(AccessRepository(storage).list_requests(TEAM))
+        res_blocked = changes_provider._decide_and_apply("chg-blocked", "go", _FakeContext("tu-blk", "chg-blocked"), False)
+        monkeypatch.setattr(access_runtime, "decide_held_change", orig_decide_held)
+        assert isinstance(res_blocked, dict) and res_blocked["status"] == "access_denied"
+        assert len(AccessRepository(storage).list_requests(TEAM)) == before_reqs
+        assert AccessRepository(storage).get(g_changes_2.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get(g_target_2.grant_id).uses_remaining == 1
+
+        # Remove the block so we can test the concurrent-exhaustion fallback next.
+        for blk in created_blocks:
+            AccessRepository(storage).revoke(blk.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+
+        # 3. Concurrent call spends the one-time target grant after submit_change said already_held ->
+        # falls back to submit_change and opens an Inbox request with no apply and fn:changes unspent.
+        def _spend_target_then_decide(agent: Any, **kwargs: Any) -> Any:
+            AccessRepository(storage).consume(g_target_2.grant_id, at=NOW)
+            return orig_decide_held(agent, **kwargs)
+
+        monkeypatch.setattr(access_runtime, "decide_held_change", _spend_target_then_decide)
+        with pytest.raises(_InterruptStop) as exc_fallback:
+            changes_provider._decide_and_apply("chg-race", "go", _FakeContext("tu-race", "chg-race"), False)
+        monkeypatch.setattr(access_runtime, "decide_held_change", orig_decide_held)
+        assert exc_fallback.value.reason["access_request_id"]
+        assert AccessRepository(storage).get(g_changes_2.grant_id).uses_remaining == 1
+        assert all(cid != "chg-race" for cid, _ in applied_calls)
+
+        # 4. C02 action_digest binding inside apply_change (decide_call_and_claim_change):
+        # approve chg-race, replace fn:changes with a digest-bound one-time grant, verify mismatch refuses
+        # without spending or claiming, and exact match consumes and claims atomically.
+        AccessRepository(storage).revoke(
+            g_changes_2.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+        )
+        race_req_id = exc_fallback.value.reason["access_request_id"]
+        access_runtime.runtime_requests(ua_agent).decide(race_req_id, OWNER, AccessReviewChoice.APPROVE)
+
+        catalog = access_runtime.runtime_access(ua_agent).catalog
+        apply_res = catalog.resolve_function("apply_change", {"change_id": "chg-race", "reason": "go"})
+        expected_digest = compute_action_digest(
+            tool_id=apply_res.tool_id,
+            operation=apply_res.operation,
+            level=apply_res.level.value,
+            arguments={"change_id": "chg-race", "reason": "go"},
+        )
+        wrong_digest = compute_action_digest(
+            tool_id=apply_res.tool_id,
+            operation=apply_res.operation,
+            level=apply_res.level.value,
+            arguments={"change_id": "chg-other", "reason": "go"},
+        )
+        g_wrong = AccessRepository(storage).create(
+            GrantV1(
+                grant_id="g_c02_wrong",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua_agent.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                action_digest=wrong_digest,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            )
+        )
+        denied_c02 = changes_provider._decide_and_apply(
+            "chg-race", "go", _FakeContext("tu-race", "chg-race", resume=True), False
+        )
+        assert isinstance(denied_c02, dict) and denied_c02["status"] == "access_denied"
+        assert AccessRepository(storage).get(g_wrong.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get_request(race_req_id).applied_at_utc is None
+
+        # Matching digest applies, consumes the matching grant, and claims the approval.
+        g_right = AccessRepository(storage).create(
+            GrantV1(
+                grant_id="g_c02_right",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=ua_agent.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                action_digest=expected_digest,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            )
+        )
+        ok_c02 = changes_provider._decide_and_apply(
+            "chg-race", "go", _FakeContext("tu-race", "chg-race", resume=True), False
+        )
+        assert isinstance(ok_c02, changes_provider._Applied)
+        assert AccessRepository(storage).get(g_right.grant_id).uses_remaining == 0
+        assert AccessRepository(storage).get(g_wrong.grant_id).uses_remaining == 1
+        assert AccessRepository(storage).get_request(race_req_id).applied_at_utc is not None
+    finally:
+        set_agent_ref(None)

@@ -190,32 +190,35 @@ def _precheck_attachment_access(agent: Any, raw_attachments: Any) -> List[str]:
     paths, coerce_error = extract_attachment_paths(raw_attachments)
     if coerce_error:
         return [coerce_error]
-    errors: List[str] = []
-    for index, raw_path in paths:
-        try:
-            file_access.status(raw_path, agent=agent)
-        except file_access.PathPolicyError as exc:
-            if exc.reason_code in {
-                file_access.ACCESS_DENIED,
-                file_access.PATH_SPELLING_MISMATCH,
-                file_access.PATH_SPELLING_UNVERIFIABLE,
-            }:
-                errors.append(f"attachments[{index}].path cannot be sent: {exc}")
-    return errors
+    if not paths:
+        return []
+    checked = file_access.check_readable_paths([raw_path for _index, raw_path in paths], agent=agent)
+    return [
+        f"attachments[{paths[pos][0]}].path cannot be sent: {exc}"
+        for pos, exc in checked
+        if exc.reason_code
+        in {
+            file_access.ACCESS_DENIED,
+            file_access.PATH_SPELLING_MISMATCH,
+            file_access.PATH_SPELLING_UNVERIFIABLE,
+        }
+    ]
 
 
 def _attachment_access_errors(agent: Any, attachments: List[Any]) -> List[str]:
     """Why the agent may not send each attachment: the folder rules and, with
-    authorization on, the folder decision (custom_tools.file_access), so a block
-    on a folder also stops attaching files from it."""
+    authorization on, one all-or-nothing folder decision (custom_tools.file_access),
+    so a block or denial on any attachment stops sending without burning an
+    earlier attachment's one-time grant."""
 
-    errors: List[str] = []
-    for index, attachment in enumerate(attachments):
-        try:
-            file_access.status(attachment.path, agent=agent)
-        except file_access.PathPolicyError as exc:
-            errors.append(f"attachments[{index}].path cannot be sent: {exc}")
-    return errors
+    if not attachments:
+        return []
+    return [
+        f"attachments[{index}].path cannot be sent: {exc}"
+        for index, exc in file_access.check_readable_paths(
+            [attachment.path for attachment in attachments], agent=agent
+        )
+    ]
 
 
 def _compact_notify_user_message(value: Any, *, max_chars: int = 900) -> str:
@@ -365,7 +368,13 @@ def notify_user(
         config=config,
         person_id=current_workspace_scope(agent).person_id,
     )
-    attachment_errors += _attachment_access_errors(agent, validated_attachments)
+    if attachment_errors:
+        return {
+            "status": "error",
+            "error": "One or more attachments are invalid.",
+            "attachment_errors": attachment_errors,
+        }
+    attachment_errors = _attachment_access_errors(agent, validated_attachments)
     if attachment_errors:
         return {
             "status": "error",

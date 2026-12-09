@@ -303,9 +303,10 @@ words. On an access request:
   `fn:changes` stays unspent while the change waits in the Inbox (or if the
   plan is stale or refused) and is consumed atomically with claiming the
   approval right before applying; for changes that can apply under held access
-  (`fn:model_choice` and `fn:team_skills`), a one-time grant on `fn:changes` or
-  the change target covers one applied change (consumed together right before
-  applying), after which the next change in the same request waits in the Inbox.
+  (such as model choice, team skills, or history clean-up), a one-time grant on
+  `fn:changes` or the change target covers one applied change (consumed together
+  right before applying), after which the next change in the same request waits
+  in the Inbox.
   A block or a removal still takes effect at once on every check that
   the call actually runs. Execution jobs and SSH sessions that rely on held
   access (including polling a running command with `get_execution_ssh_command`)

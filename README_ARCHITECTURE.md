@@ -3200,10 +3200,12 @@ event), so replacing never cuts off a worker; this relaxes "grants are
 immutable" for `parent_grant_id` only. A grant an existing one covers is not stored, except that a finite-use one-time
 grant (`uses_remaining is not None`) never covers another grant in
 `grant_covers` so concurrent approved one-time grants each keep their own use
-while reusable grants still replace them. Request routing (`AccessRequests.submit`, `may_decide`, `submit_change`) checks
+while reusable grants still replace them. Request routing (`AccessRequests.submit`, `may_decide`) checks
 `request.work_id` and counts only reusable grants (`include_one_time=False`)
-when deciding `person_lacks_access`, who may decide, and whether held-access
-staged changes apply without an Inbox review (both agent and person sides). In
+when deciding `person_lacks_access` and who may decide. `AccessRequests.submit_change`
+counts matching one-time grants without spending them (person grants only when
+`for_agent_type` matches), leaving `decide_held_change` to spend any one-time
+grants on `fn:changes` and the change target together right before applying. In
 `submit`, the "already held" short-circuit counts unspent one-time grants only
 for `one_time` requests (so asking twice before using a one-time approval does
 not open a duplicate Inbox request, while asking for `task`, `until`, or
