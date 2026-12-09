@@ -38,8 +38,8 @@ What travels, and why:
   person's current session per chat, with their names and chat routes but no
   conversation: the session's conversation and last task are history and stay
   behind, and so does a Web Chat thread's Run concurrently setting
-  (``SessionRecord.parallel_thread``), which belongs to the conversation the
-  person set it for: a carried session starts with it off. A schedule made in
+  (``SessionRecord.parallel_thread``): a carried session starts with the
+  concurrent default (on), like any new session. A schedule made in
   a thread set to Run concurrently keeps its own copy in its payload and still
   runs in parallel. Whether a session is its chat's
   current one travels too

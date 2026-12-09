@@ -570,7 +570,12 @@ each thread (owner, 2026-10-29), stored on its gateway session
 (`gateway_sessions.parallel_thread`; internally such a thread is a parallel
 thread). New threads and sessions across Web Chat and other chat apps default
 to **Run concurrently** on (`parallel_thread = 1`) while keeping the fixed
-four-lane cap (`MAX_PARALLEL_LANES = 4`). Existing persisted sessions from an
+four-lane cap (`MAX_PARALLEL_LANES = 4`). Why (owner v0.10 decision: keep the
+four-lane cap for now and make concurrent the default): each thread still
+serializes its own requests one at a time, overlapping edits to tracked records
+are caught by the change ledger and live coordination claims, and a person can
+turn **Run concurrently** off in Web Chat for a thread whose shell or Python
+work overlaps other running work. Existing persisted sessions from an
 in-place upgrade keep their stored `parallel_thread` value (`0` for pre-0.10
 rows until the person turns the switch on or starts a new chat), whereas
 sessions created by a team-transfer import start with the concurrent default
@@ -689,7 +694,10 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   request.
 - `/switch_conversation` and `/switch_topic` (`GatewaySessionService.switch_conversation`)
   preserve the session's `parallel_thread` setting: concurrent sessions stay
-  concurrent and threads explicitly toggled off stay off.
+  concurrent and threads explicitly toggled off stay off. Why: with concurrent
+  execution as the default, the switch records a person's explicit choice to
+  turn concurrency off, so moving to another conversation should not quietly
+  undo it or force every non-Web-Chat switch back to sequential execution.
 Cancellation retains history and stops attached work; resume refuses unresolved
 approvals, questions, delegation and runtime review. Pause notices identify the task and affected
 worker. Settings also pages finished task results across agents, including
