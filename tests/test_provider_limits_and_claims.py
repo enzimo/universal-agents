@@ -275,3 +275,53 @@ async def test_a_stop_for_a_shared_queue_task_is_never_published_into_the_queue(
     sent = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
     assert sent["holder_agent_id"] is None
     assert sent["task_id"] == "sub_1"
+
+
+def test_bubbled_subtask_provider_cooldowns_do_not_inflate_parent_count(tmp_path) -> None:
+    """PR #256: bubbled worker provider_limit_cooldown entries never count against the parent's retry budget."""
+
+    from custom_agents.provider_limits import PROVIDER_LIMIT_COOLDOWN_EVENT, _cooldowns_so_far
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+    from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.records.task_results import TaskResultUpdate
+
+    manager = TaskManager(db_path=str(tmp_path / "limits_bubble.db"))
+    manager.set_owner_identity("lead", "Lead", "team_t", "TeamArchitect")
+    assert manager.add_task(
+        Task(task_id="root_lim", task_type=MessageMetaType.REQUEST, problem_statement="root"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="c_root", conversation_id="conv_lim"),
+        owner_person_id=None,
+    )
+    assert manager.add_subtask(
+        "root_lim",
+        Task(
+            task_id="child_lim",
+            parent_task_id="root_lim",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="child",
+        ),
+        MessageHeader(from_agent_id="lead", to_routing_path="team_t_Worker"),
+        MessageMeta(msg_correlation_id="c_child", conversation_id="conv_lim", to_named_agent_type="Worker"),
+    )
+    worker_cooldowns = [
+        TaskHistoryEntry(
+            summary=f"worker cooldown {idx}",
+            entry_type=TaskHistoryType.ERROR_EVENT,
+            importance=TaskHistoryImportance.HIGH,
+            details={"event": PROVIDER_LIMIT_COOLDOWN_EVENT},
+        )
+        for idx in range(3)
+    ]
+    assert manager.update_task_result("child_lim", TaskResultUpdate(execution_history=worker_cooldowns)) is not None
+    manager.bubble_subtask_result("root_lim", "child_lim")
+
+    root_info = manager.get_task_info("root_lim")
+    assert root_info is not None
+    assert any(
+        (entry.details or {}).get("event") == PROVIDER_LIMIT_COOLDOWN_EVENT
+        for entry in root_info.task.execution_history
+    )
+    assert _cooldowns_so_far(root_info) == 0

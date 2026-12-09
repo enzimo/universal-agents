@@ -62,7 +62,8 @@ a request (a plan step, an isolated recovery task, work the team lead does
 for an escalation) shares the request's files only when both work for the
 same person (``request_files_access``), and the files people's answers bring
 back to a worker with its escalation's result stay only with work for a
-person (``escalation_result_files_access``).
+person (``escalation_result_files_access``). Access proposals follow the same
+person-scoped rule when their status is read (``access_proposal_access``).
 
 Objectives are the team lead's records, all kept in its one durable scope, so
 its Objective tools ask ``objective_access`` which ones a task may reach: the
@@ -110,6 +111,7 @@ PRIVATE_UPDATE = "private.update"
 PRIVATE_DELETE = "private.delete"
 PRIVATE_ACTIONS = frozenset({PRIVATE_CREATE, PRIVATE_READ, PRIVATE_UPDATE, PRIVATE_DELETE})
 
+RESOURCE_ACCESS_PROPOSAL = "AccessProposal"
 RESOURCE_CONVERSATION = "Conversation"
 # A memory review job: made for one person (its source's canonical_user_id)
 # and holding that person's conversation turns or memory facts.
@@ -586,6 +588,24 @@ def _optional_id(value: str | None) -> str | None:
     return value if value and value.strip() else None
 
 
+def access_proposal_access(
+    *, person_id: str | None, owner_id: str | None, proposal_id: str
+) -> OwnershipDecision:
+    """Whether a task may read the status of one access proposal.
+
+    Proposals belong to the person whose work submitted them (``owner_id``),
+    so a task reads only proposals from the same person's work, and work for
+    no person reads only proposals from work for no person: a missing person
+    and a person differ in both directions.
+    """
+
+    person = _person(person_id)
+    owner = _person(owner_id)
+    if person == owner:
+        return OwnershipDecision(True, "same_person_proposal" if person else "no_person_proposal")
+    return _denied("same_person_proposal_required", person, RESOURCE_ACCESS_PROPOSAL, proposal_id, PRIVATE_READ)
+
+
 def _conversation_person(
     person_id: str | None, owner_id: str | None, conversation_id: str, action: str
 ) -> OwnershipDecision:
@@ -738,6 +758,7 @@ __all__ = [
     "PRIVATE_READ",
     "PRIVATE_UPDATE",
     "REQUEST_RUNTIME_ONLY_FIELDS",
+    "RESOURCE_ACCESS_PROPOSAL",
     "RESOURCE_CONVERSATION",
     "RESOURCE_FILE_PATH",
     "RESOURCE_KNOWLEDGE_CONTRIBUTION",
@@ -751,6 +772,7 @@ __all__ = [
     "RESOURCE_USER_MEMORY",
     "WORKSPACE_FILE_READ",
     "WORK_FOR_A_PERSON_REQUIRED",
+    "access_proposal_access",
     "answer_context_id",
     "conversation_continuation",
     "conversation_files_access",

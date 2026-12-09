@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from custom_agents.execution_lanes import lane_for_task
+from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from runtime_hosting.agent_execution import MAIN_LANE
 
@@ -177,7 +178,7 @@ def _inspect_final_review(manager: Any, info: Any) -> None:
     )
     event = FINAL_REVIEW_WAIT_EVENT if waiting else FINAL_REVIEW_STALLED_EVENT
     if any(
-        (entry.details or {}).get("event") == event
+        entry_written_by_this_task(entry, events=event)
         for entry in info.task.execution_history
     ):
         return
@@ -212,12 +213,12 @@ def pending_safety_notices(manager: Any) -> list[tuple[Any, Any]]:
         delivered = {
             (entry.details or {}).get("source_entry_id")
             for entry in history
-            if (entry.details or {}).get("event") == QUEUE_NOTICE_EVENT
+            if entry_written_by_this_task(entry, events=QUEUE_NOTICE_EVENT)
         }
         notices.extend(
             (info, entry)
             for entry in history
-            if (entry.details or {}).get("event") in SAFETY_EVENTS
+            if entry_written_by_this_task(entry, events=SAFETY_EVENTS)
             and entry.entry_id not in delivered
         )
     return notices

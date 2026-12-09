@@ -706,3 +706,35 @@ def test_scheduler_request_access_binds_per_run_tokens_and_checks_permits() -> N
         ).reason
         == "another_task"
     )
+
+
+@pytest.mark.parametrize(
+    ("person", "owner", "reason"),
+    [
+        ("usr_a", "usr_a", "same_person_proposal"),
+        (" usr_a ", "usr_a", "same_person_proposal"),
+        (None, None, "no_person_proposal"),
+        (" ", None, "no_person_proposal"),
+        ("usr_b", "usr_a", "same_person_proposal_required"),
+        (None, "usr_a", "same_person_proposal_required"),
+        ("usr_a", None, "same_person_proposal_required"),
+    ],
+)
+def test_access_proposal_status_is_scoped_to_the_same_person(
+    person, owner, reason, caplog: pytest.LogCaptureFixture
+) -> None:
+    from access_control.ownership import RESOURCE_ACCESS_PROPOSAL, access_proposal_access
+
+    with caplog.at_level("INFO", logger="access_control.ownership"):
+        decision = access_proposal_access(person_id=person, owner_id=owner, proposal_id="prop_1")
+
+    allowed = reason != "same_person_proposal_required"
+    assert (decision.allowed, decision.reason) == (allowed, reason)
+    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
+    if allowed:
+        assert refusals == []
+    else:
+        [refused] = refusals
+        assert "reason=same_person_proposal_required" in refused
+        assert f"resource_type={RESOURCE_ACCESS_PROPOSAL}" in refused
+        assert "resource_id=prop_1" in refused

@@ -588,3 +588,189 @@ def test_tool_change_removing_blocked_route_warns_on_card_and_reports_stale_bloc
     assert "blk-portainer-delete" in notice.summary
     assert "route:stacks.delete" in notice.summary
     assert "--replace blk-portainer-delete" in notice.summary
+
+
+def test_get_proposal_status_is_scoped_to_verified_person_and_system_work(world) -> None:
+    """PR #256: get_proposal_status reads only the same verified person's proposals (or system work's own)."""
+
+    from types import SimpleNamespace
+
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from tests.broker_access_support import signed_scheduler_token, signed_task_token
+    from tests.task_work_support import bind_task
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+
+    def _switch_task(task_id: str, signed_context: object | None) -> None:
+        meta = MessageMeta(conversation_id=f"conv-{task_id}")
+        if signed_context is not None:
+            meta.gateway_context = SimpleNamespace(task_context=signed_context)
+        lead.task_manager.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST),
+            MessageHeader(),
+            meta,
+            owner_person_id=None,
+        )
+        lead.test_task_id = task_id
+        bind_task(task_id)
+
+    def _submit(tool_use_id: str) -> tuple[str, str]:
+        ctx = Context(tool_use_id)
+        with pytest.raises(InterruptException):
+            propose(ctx)
+        req_id = ctx.raised[0]["access_request_id"]
+        req = service.store.get_request(req_id)
+        assert req is not None and req.change is not None
+        return req_id, req.change.change_id
+
+    # Person A (OWNER) submits a proposal.
+    req_a_id, proposal_a_id = _submit("tooluse-scope-a")
+
+    # Person A reads it on the same task and on a later task for Person A.
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "waiting"
+    _switch_task(
+        "task-person-a-later",
+        signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-person-a-later"),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "waiting"
+
+    # Person B cannot read Person A's proposal (answers as unknown).
+    _switch_task(
+        "task-person-b",
+        signed_task_token("usr_person_b", team_id=TEAM, roles=("member",), root_task_id="task-person-b"),
+    )
+    as_person_b = json.loads(get_proposal_status(proposal_a_id))
+    assert as_person_b["status"] == "unknown", as_person_b
+
+    # System work (person_id=None) cannot read Person A's proposal, and can submit + read its own.
+    _switch_task(
+        "task-system-1",
+        signed_scheduler_token(None, team_id=TEAM, roles=(), root_task_id="task-system-1", schedule_id="sched-sys-1"),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "unknown"
+    _req_sys_id, proposal_sys_id = _submit("tooluse-scope-sys")
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "waiting"
+
+    # Person A cannot read system work's proposal.
+    _switch_task(
+        "task-person-a-check-sys",
+        signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-person-a-check-sys"),
+    )
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "unknown"
+
+    # After approval, Person A reads "applied" on a later task while Person B still gets "unknown".
+    requests().decide(req_a_id, OWNER, AccessReviewChoice.APPROVE)
+    _switch_task(
+        "task-person-a-after-approval",
+        signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-person-a-after-approval"),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "applied"
+    _switch_task(
+        "task-person-b-after-approval",
+        signed_task_token("usr_person_b", team_id=TEAM, roles=("member",), root_task_id="task-person-b-after-approval"),
+    )
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "unknown"
+
+    # A task without a verified signed context (missing or tampered) is refused rather than collapsing to system work.
+    _switch_task("task-unsigned", None)
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "refused"
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "refused"
+    forged = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-forged")
+    _switch_task("task-forged", forged.model_copy(update={"signature": "A" * 86}))
+    assert json.loads(get_proposal_status(proposal_a_id))["status"] == "refused"
+    assert json.loads(get_proposal_status(proposal_sys_id))["status"] == "refused"
+
+
+def test_get_proposal_status_skips_other_owners_rows_for_shared_change_id(world) -> None:
+    """PR #256: when multiple rows share a change_id, get_proposal_status skips refused rows and returns the caller's own."""
+
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from access_control.entities import PersonPrincipal
+    from custom_agents.access_runtime import agent_principal
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from tests.broker_access_support import signed_scheduler_token, signed_task_token
+    from tests.task_work_support import bind_task
+
+    lead, requests, _gate, _instance, service = world
+    set_agent_ref(lead)
+
+    def _switch_task(task_id: str, signed_context: object | None) -> None:
+        meta = MessageMeta(conversation_id=f"conv-{task_id}")
+        if signed_context is not None:
+            meta.gateway_context = SimpleNamespace(task_context=signed_context)
+        lead.task_manager.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST),
+            MessageHeader(),
+            meta,
+            owner_person_id=None,
+        )
+        lead.test_task_id = task_id
+        bind_task(task_id)
+
+    person_b = PersonPrincipal("usr_person_b", TEAM, ("member",))
+    original_clock = service.clock
+
+    ctx_a = Context("tooluse-shared-person-a")
+    with pytest.raises(InterruptException):
+        propose(ctx_a)
+    row_a = service.store.get_request(ctx_a.raised[0]["access_request_id"])
+    assert row_a is not None and row_a.change is not None and row_a.person_id == OWNER.person_id
+    shared_change_id = row_a.change.change_id
+
+    later = original_clock() + timedelta(seconds=5)
+    service.clock = lambda: later
+    try:
+        outcome_b = requests().submit_change(
+            requester=agent_principal(lead),
+            person=person_b,
+            proposal=row_a.change,
+            reason="same staged change for person B",
+            task_id="task-shared-person-b",
+            conversation_id="conv-task-shared-person-b",
+            tool_use_id="tooluse-shared-person-b",
+        )
+    finally:
+        service.clock = original_clock
+    assert outcome_b.request is not None
+    row_b = outcome_b.request
+    assert row_b.person_id == person_b.person_id and row_b.change is not None
+    assert row_b.change.change_id == shared_change_id
+
+    # Person B reads its own newer row past Person A's older row.
+    _switch_task(
+        "task-shared-read-b",
+        signed_task_token(person_b.person_id, team_id=TEAM, roles=person_b.roles, root_task_id="task-shared-read-b"),
+    )
+    as_b = json.loads(get_proposal_status(shared_change_id))
+    assert as_b["status"] == "waiting", as_b
+    assert as_b["request_id"] == row_b.request_id
+
+    # Person A still reads its own older row.
+    _switch_task(
+        "task-shared-read-a",
+        signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-shared-read-a"),
+    )
+    as_a = json.loads(get_proposal_status(shared_change_id))
+    assert as_a["status"] == "waiting", as_a
+    assert as_a["request_id"] == row_a.request_id
+
+    # A third person and system work both get "unknown".
+    _switch_task(
+        "task-shared-read-c",
+        signed_task_token("usr_person_c", team_id=TEAM, roles=("member",), root_task_id="task-shared-read-c"),
+    )
+    assert json.loads(get_proposal_status(shared_change_id))["status"] == "unknown"
+    _switch_task(
+        "task-shared-read-sys",
+        signed_scheduler_token(
+            None, team_id=TEAM, roles=(), root_task_id="task-shared-read-sys", schedule_id="sched-sys-2"
+        ),
+    )
+    assert json.loads(get_proposal_status(shared_change_id))["status"] == "unknown"

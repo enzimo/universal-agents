@@ -161,8 +161,8 @@ from access_control.ownership import (
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, entry_written_by_this_task
+from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from custom_transport.protocol1.blob_errors import (
     MAX_TASK_ATTACHMENT_BYTES,
     BlobCorrupted,
@@ -759,16 +759,11 @@ def answer_files(task: Any) -> tuple[UserTaskAttachment, ...]:
 def _written_by_this_task(entry: Any, details: dict[str, Any], event: str = TASK_FILES_EVENT) -> bool:
     """An ``event`` entry this task's runtime wrote (``task_files_details``, ``admit_request_files``).
 
-    A lead's copies of its workers' entries keep their details but are
-    subtask events marked with the copied entry's id; they never count, so a
-    worker cannot add files, or a count of files not kept, to its lead's task.
+    Delegates to ``entry_written_by_this_task`` so bubbled subtask copies never
+    count as this task's own files or not-kept counts.
     """
 
-    return (
-        details.get("event") == event
-        and getattr(entry, "entry_type", None) != TaskHistoryType.SUBTASK_EVENT
-        and BUBBLED_ENTRY_ID_KEY not in details
-    )
+    return entry_written_by_this_task(entry, details=details, events=event)
 
 
 def _request_files_not_kept(task: Any) -> int:
