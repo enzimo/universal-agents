@@ -2038,3 +2038,96 @@ async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_re
     assert await tool_setup_run_runtime.on_access_decided(lead, req) is False
     updated = run_repository(lead).get("run-superseded")
     assert updated is not None and updated.pieces[0].status == DONE
+
+
+@pytest.mark.asyncio
+async def test_c26_unreadable_wait_withdrawal_uses_task_scoped_query_logs_skipped_and_ends_grants_from_meta(
+    lead: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C26: withdraw_waiting_requests_for_agent_type uses waiting_for_task_id, logs HandDownRefused,
+    and _withdraw_requests_and_end_grants reads request_id_of(task_info.meta) even after archive."""
+
+    from access_control.requests import HandDownRefused
+    from custom_agents.access_runtime import runtime_requests, withdraw_waiting_requests_for_agent_type
+    from custom_agents.paused_wait_resume import _withdraw_requests_and_end_grants
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    lead.named_agent_type = "TeamArchitect"
+    req_id = "req-c26-pre-upgrade"
+    real_store = AccessRepository(lead.task_manager.storage_settings)
+    real_store.create_request(
+        AccessRequestV1(
+            request_id=req_id,
+            team_id="team",
+            kind=AccessRequestKind.ACCESS,
+            requester_agent_id="lead-pre-upgrade",
+            requester_agent_type="TeamArchitect",
+            person_id="user-1",
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="team/TeamArchitect"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
+            level=AccessLevel.WRITE,
+            reason="Need GitHub",
+            task_id="task-c26",
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=datetime.now(timezone.utc),
+        )
+    )
+    real_requests = runtime_requests(lead)
+
+    # Proves list_requests (team-wide scan) is never called.
+    def _forbid_list_requests(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("team-wide list_requests scan must not be called")
+
+    monkeypatch.setattr(real_requests.service.store, "list_requests", _forbid_list_requests)
+
+    # First pass: simulate HandDownRefused (already decided or moved) -> logged at info.
+    class _SkippedWithdraw:
+        service = real_requests.service
+
+        def withdraw(self, request_id: str, *, why: str, expected_requester_agent_id: str | None = None) -> object:
+            raise HandDownRefused("already decided")
+
+    monkeypatch.setattr("custom_agents.access_runtime.runtime_requests", lambda _agent: _SkippedWithdraw())
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert (
+            withdraw_waiting_requests_for_agent_type(
+                lead,
+                "task-c26",
+                why="unreadable",
+                agent_type="TeamArchitect",
+            )
+            is not None
+        )
+    assert "event=access_request_withdraw_skipped" in caplog.text
+
+    # Second pass: real withdrawal + end_task_grants from task_info.meta even when task is archived (not in task_manager).
+    monkeypatch.setattr("custom_agents.access_runtime.runtime_requests", lambda _agent: real_requests)
+    ended: list[list[str]] = []
+    monkeypatch.setattr(real_requests.service, "end_task_grants", lambda ids: ended.append(list(ids)))
+    archived_task_info = SimpleNamespace(
+        task=SimpleNamespace(parent_task_id=None),
+        meta=SimpleNamespace(
+            gateway_context=SimpleNamespace(
+                task_context={"bound_to": {"request_id": "ctx-req-c26"}},
+                schedule_run=None,
+            )
+        ),
+    )
+    assert lead.task_manager.get_task_info("task-c26") is None
+    await _withdraw_requests_and_end_grants(lead, archived_task_info, task_id="task-c26", message="unreadable")
+    row = real_store.get_request(req_id)
+    assert row is not None and row.status == AccessRequestStatus.WITHDRAWN
+    assert ended == [["ctx-req-c26"]]

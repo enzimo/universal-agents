@@ -2395,11 +2395,7 @@ def withdraw_waiting_requests_for_agent_type(
     try:
         requests = runtime_requests(agent)
         store = requests.service.store
-        waiting = [
-            req
-            for req in store.list_requests(agent.team_id, status=AccessRequestStatus.WAITING)
-            if req.task_id == task_id and req.requester_agent_type == agent_type
-        ]
+        waiting = store.waiting_for_task_id(agent.team_id, task_id, agent_type=agent_type)
     except AuthorizationOff:
         return None
     except Exception:  # noqa: BLE001 - the task is already FAILED
@@ -2409,20 +2405,14 @@ def withdraw_waiting_requests_for_agent_type(
             task_id,
         )
         return None
-    for request in waiting:
-        try:
-            requests.withdraw(request.request_id, why=why)
-        except HandDownRefused:
-            continue
-        except Exception:  # noqa: BLE001 - isolate withdraw failure so remaining cleanup continues
-            logger.warning(
-                "Could not withdraw an access request of an unreadable-wait failed task. "
-                "event=access_request_withdraw_failed task_id=%s agent_id=%s request_id=%s",
-                task_id,
-                getattr(agent, "id", "-"),
-                request.request_id,
-                exc_info=True,
-            )
+    _withdraw_request_items(
+        agent,
+        requests,
+        task_id,
+        waiting,
+        trigger="unreadable_wait",
+        why=why,
+    )
     return requests
 
 

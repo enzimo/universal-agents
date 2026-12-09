@@ -243,7 +243,7 @@ async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_
     agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
     if not agent_type:
         return
-    from custom_agents.access_runtime import _ended_request_id, withdraw_waiting_requests_for_agent_type
+    from custom_agents.access_runtime import request_id_of, withdraw_waiting_requests_for_agent_type
 
     requests = await asyncio.to_thread(
         withdraw_waiting_requests_for_agent_type,
@@ -254,7 +254,7 @@ async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_
     )
     if requests is None or getattr(getattr(task_info, "task", None), "parent_task_id", None):
         return
-    req_id = _ended_request_id(agent, task_id)
+    req_id = request_id_of(getattr(task_info, "meta", None))
     if not req_id:
         return
     try:

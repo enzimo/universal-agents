@@ -252,7 +252,9 @@ class _Start:
         # Cancel on rollback only when this tool call owns the workflow: either an earlier
         # crashed attempt of this same tool_use_id (cancel_aborted preserves any denial or
         # completed step) or a workflow newly inserted by _publish below.
-        rollback_workflow_id: str | None = existing_workflow.workflow_id if own_attempt is not None else None
+        rollback_workflow_id: str | None = (
+            existing_workflow.workflow_id if existing_workflow is not None and own_attempt is not None else None
+        )
         submitted_waiting: list[tuple[Any, str, str]] = []
         denied: list[Any] = []
         try:
@@ -1025,7 +1027,8 @@ class _Start:
     def _withdraw_submitted_requests(
         submitted: list[tuple[Any, str, str]], *, task_id: str
     ) -> None:
-        from access_control.requests import SETUP_ABORTED_WITHDRAWAL_REASON, HandDownRefused
+        from access_control.decisions import HandDownRefused
+        from access_control.requests import SETUP_ABORTED_WITHDRAWAL_REASON
 
         for requests, agent_id, request_id in submitted:
             try:
@@ -1171,9 +1174,9 @@ def interrupt_setup_run_id(tool_context: Any) -> str | None:
     When a crash-window retry reused an existing setup run whose ``run_id`` was
     derived from an earlier ``tool_use_id``, the resumed live Strands turn calls
     ``set_up_tools`` again with the retry's ``tool_use_id``. Reading the bound
-    ``run_id`` from the live interrupt state (or test ``ToolCall.response``)
-    ensures the resumed call returns that run's outcome instead of planning a
-    second setup run.
+    ``run_id`` from the Strands ``ToolContext`` interrupt state ensures the
+    resumed call returns that run's outcome instead of planning a second setup
+    run.
     """
 
     from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
@@ -1187,23 +1190,29 @@ def interrupt_setup_run_id(tool_context: Any) -> str | None:
         return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
 
     interrupt_id_fn = getattr(tool_context, "_interrupt_id", None)
-    if callable(interrupt_id_fn):
-        owner = getattr(tool_context, "agent", None) or getattr(tool_context, "source", None)
-        state = getattr(owner, "_interrupt_state", None) if owner is not None else None
-        interrupts = getattr(state, "interrupts", None)
-        if isinstance(interrupts, Mapping):
-            try:
-                interrupt_id = interrupt_id_fn(TOOL_SETUP_RUN_KIND)
-            except Exception:  # noqa: BLE001 - defensive fallback for non-standard tool contexts
-                interrupt_id = None
-            interrupt_obj = interrupts.get(interrupt_id) if interrupt_id is not None else None
-            if interrupt_obj is not None:
-                found = _run_id_from(getattr(interrupt_obj, "response", None), require_response_kind=True) or _run_id_from(
-                    getattr(interrupt_obj, "reason", None)
-                )
-                if found:
-                    return found
-    return _run_id_from(getattr(tool_context, "response", None), require_response_kind=True)
+    if not callable(interrupt_id_fn):
+        return None
+    owner = getattr(tool_context, "agent", None)
+    state = getattr(owner, "_interrupt_state", None) if owner is not None else None
+    interrupts = getattr(state, "interrupts", None)
+    if not isinstance(interrupts, Mapping):
+        return None
+    try:
+        interrupt_id = interrupt_id_fn(TOOL_SETUP_RUN_KIND)
+    except Exception as exc:  # noqa: BLE001 - log unexpected Strands tool_context mismatch
+        logger.warning(
+            "Could not compute Strands interrupt id for set_up_tools. "
+            "event=tool_setup_interrupt_id_failed error_type=%s",
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return None
+    interrupt_obj = interrupts.get(interrupt_id) if interrupt_id is not None else None
+    if interrupt_obj is None:
+        return None
+    return _run_id_from(getattr(interrupt_obj, "response", None), require_response_kind=True) or _run_id_from(
+        getattr(interrupt_obj, "reason", None)
+    )
 
 
 def _set_up(

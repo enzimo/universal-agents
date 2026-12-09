@@ -1256,3 +1256,53 @@ def test_cp4b_unreadable_historical_run_is_ignored_when_starting_new_setup(
 
     assert raised.interrupt.reason["run_id"] != "run-old-unreadable"
     assert "event=tool_setup_unreadable_historical_run_ignored" in caplog.text
+
+
+def test_c25_interrupt_setup_run_id_uses_real_strands_tool_context(caplog) -> None:
+    """C25: interrupt_setup_run_id reads real Strands ToolContext + _InterruptState and logs _interrupt_id failures."""
+
+    from strands.interrupt import Interrupt, _InterruptState
+    from strands.types.tools import ToolContext
+
+    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+    from custom_tools.providers.tool_setup import interrupt_setup_run_id
+
+    state = _InterruptState()
+    fake_strands_agent = SimpleNamespace(_interrupt_state=state)
+    ctx = ToolContext(
+        tool_use={"toolUseId": "tu-Y", "name": "set_up_tools", "input": {}},
+        agent=fake_strands_agent,
+        invocation_state={},
+    )
+
+    # Before pause: no interrupt recorded yet.
+    assert interrupt_setup_run_id(ctx) is None
+
+    # While paused: interrupt carries the reused run_id in reason.
+    iid = ctx._interrupt_id(TOOL_SETUP_RUN_KIND)
+    state.interrupts[iid] = Interrupt(
+        id=iid,
+        name=TOOL_SETUP_RUN_KIND,
+        reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-X"},
+    )
+    assert interrupt_setup_run_id(ctx) == "run-X"
+
+    # After resume: response carries kind=TOOL_SETUP_RUN_RESPONSE_KIND and run_id (preferred over reason).
+    state.interrupts[iid].response = {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": "run-X-resumed"}
+    assert interrupt_setup_run_id(ctx) == "run-X-resumed"
+
+    # Non-matching response kind falls back to reason's run_id.
+    state.interrupts[iid].response = {"kind": "other_kind", "run_id": "run-wrong"}
+    assert interrupt_setup_run_id(ctx) == "run-X"
+
+    # A failing _interrupt_id logs a warning rather than silently returning None.
+    class _BrokenContext:
+        agent = fake_strands_agent
+
+        def _interrupt_id(self, _name: str) -> str:
+            raise RuntimeError("strands API changed")
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert interrupt_setup_run_id(_BrokenContext()) is None
+    assert "event=tool_setup_interrupt_id_failed" in caplog.text
