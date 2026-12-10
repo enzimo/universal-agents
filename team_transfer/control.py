@@ -295,6 +295,7 @@ def defined_agent_types(reader: TransferReader) -> list[tuple[str, str]]:
     """
 
     from custom_agents.agent_catalog import load_agent_catalog
+    from instance_upgrades.protocol1_ids import roster_agent_types_from_yaml
 
     # Agent types do not depend on the team id, so the export's own records are read.
     records = read_section_records(
@@ -306,10 +307,16 @@ def defined_agent_types(reader: TransferReader) -> list[tuple[str, str]]:
         shadow = Path(scratch) / "control"
         for record in records:
             unit = ControlUnitV1.model_validate(record)
-            if unit.kind not in _DEFINING_KINDS:
+            if unit.kind not in _DEFINING_KINDS and unit.kind is not ControlKind.TEAM_COMPOSITION:
                 continue
             for entry in unit.files:
                 _write(shadow, entry.path, reader.read_member(section_files_prefix(ControlSection.name) + entry.path))
+            if unit.kind is ControlKind.TEAM_COMPOSITION:
+                try:
+                    found.extend(roster_agent_types_from_yaml(shadow / unit.unit, label=f"control/{unit.unit}"))
+                except Exception:  # noqa: BLE001 - the plan refuses unreadable roster with the loader's reason
+                    continue
+                continue
             try:
                 agent_types = load_agent_catalog([shadow / unit.unit], include_configured=False).agent_types
             except Exception:  # noqa: BLE001 - the plan refuses this unit with the loader's own reason

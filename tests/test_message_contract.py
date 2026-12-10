@@ -914,7 +914,7 @@ def fits(json_bytes: int) -> bool:
 
 def test_the_readme_states_what_each_owned_partition_and_pool_adds_to_a_credential() -> None:
     readme = " ".join((CONTRACT / "README.md").read_text(encoding="utf-8").split())
-    assert (longest_id("team_id"), longest_id("agent_id"), longest_id("agent_type")) == (24, 32, 24)
+    assert (longest_id("team_id"), longest_id("agent_id"), longest_id("agent_type")) == (24, 32, 25)
     default = TRANSPORT["partitions"]["default_count"]
     partition = max(credential_growth(role, "partition", default) for role in ("lead_host", "worker_host"))
     pool = max(credential_growth(role, "pool", default) for role in ("lead_host", "worker_host"))
@@ -3241,6 +3241,7 @@ def test_bounded_knowledge_text_patterns_pass() -> None:
 
 @pytest.mark.parametrize(("pattern", "longest"), [
     ("^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$", 24),
+    ("^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$", 25),
     ("^a(?:b|cd{2,5})?e$", 8),
     ("^x{3}?$", 3),
     ("^\\{[a-z]{2}\\}$", 4),

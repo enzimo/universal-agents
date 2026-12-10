@@ -50,8 +50,8 @@ from storage.config import StorageSettings, resolve_storage_settings
 TEAM = "team_ids"
 AT_ID_CAP = "agent_" + "a" * 26  # 32 characters
 OVER_ID_CAP = "agent_" + "a" * 27  # 33
-AT_TYPE_CAP = "Planner" + "x" * 17  # 24
-OVER_TYPE_CAP = "Planner" + "x" * 18  # 25
+AT_TYPE_CAP = "BackgroundOperationsAgent"  # 25 characters (real 0.9 specialist name)
+OVER_TYPE_CAP = "BackgroundOperationsAgents"  # 26
 
 
 def _config(tmp_path: Path, *, team: str = TEAM, types: tuple[str, ...] = (),
@@ -161,7 +161,7 @@ def test_the_caps_follow_the_contract(rule) -> None:
     assert rule.problem("a" * rule.cap) is None
     assert rule.problem("a" * (rule.cap + 1)) == f"is {rule.cap + 1} characters long; protocol 1 allows at most {rule.cap}"
     assert "letters, digits, '-' and '_', starting with a letter or digit" in (rule.problem("_a") or "")
-    assert (TEAM_ID.cap, AGENT_TYPE.cap, AGENT_ID.cap) == (24, 24, 32)  # plan decisions 56 and 98
+    assert (TEAM_ID.cap, AGENT_TYPE.cap, AGENT_ID.cap) == (24, 25, 32)  # plan decisions 56 and 98 (agent_type raised to 25)
 
 
 # -- the check -------------------------------------------------------------------------------
@@ -206,8 +206,8 @@ def test_each_id_just_over_its_cap_stops_the_start_and_says_what_to_do(tmp_path,
         "assistant_cli team review with --new-team-id, then team import)."
     )
     assert "keep running 0.9.x" not in message
-    assert lines[2].startswith(f"- The agent type '{OVER_TYPE_CAP}' (defined in {tmp_path / 'agents.yaml'}) is 25 "
-                               "characters long; protocol 1 allows at most 24. On 0.9.x, rename it")
+    assert lines[2].startswith(f"- The agent type '{OVER_TYPE_CAP}' (defined in {tmp_path / 'agents.yaml'}) is 26 "
+                               "characters long; protocol 1 allows at most 25. On 0.9.x, rename it")
     assert ("in the file that defines it and everywhere the instance names it: gateway.startup_agents in the "
             "configuration file and the team roster (control/TEAM_AGENTS.yaml). For a specialist the team lead "
             "created, remove it and have it created again under the shorter name.") in lines[2]
@@ -513,16 +513,16 @@ def test_both_launchers_name_a_startup_agent_type_that_does_not_fit_with_every_o
         tmp_path, monkeypatch, caplog) -> None:
     """The configuration refuses such a type, so the check sets it aside to read the rest (C28)."""
 
-    long_team, started_only = "team_" + "y" * 25, "Started" + "z" * 18
+    long_team, started_only = "team_" + "y" * 25, "Started" + "z" * 19
     path = _version_12_file(tmp_path, team=long_team, types=(OVER_TYPE_CAP,), startup=(OVER_TYPE_CAP, started_only))
     before = path.read_bytes()
-    with pytest.raises(ValueError, match=f"The startup agent type '{OVER_TYPE_CAP}' is 25 characters long"):
+    with pytest.raises(ValueError, match=f"The startup agent type '{OVER_TYPE_CAP}' is 26 characters long"):
         GatewayInstanceConfig.load_saved(path)
     expected = (
         f"- The team id '{long_team}' is 30 characters long",
         f"- The agent type '{OVER_TYPE_CAP}' (defined in {tmp_path / 'agents.yaml'}; started by "
-        f"gateway.startup_agents in {path}) is 25 characters long; protocol 1 allows at most 24. On 0.9.x, rename it",
-        f"- The agent type '{started_only}' (started by gateway.startup_agents in {path}) is 25 characters long",
+        f"gateway.startup_agents in {path}) is 26 characters long; protocol 1 allows at most 25. On 0.9.x, rename it",
+        f"- The agent type '{started_only}' (started by gateway.startup_agents in {path}) is 26 characters long",
     )
 
     monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(path)])
@@ -602,7 +602,7 @@ def test_once_the_check_passed_a_startup_type_that_does_not_fit_gets_a_short_ref
     assert _run_bundle(path) == 0
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
     assert path.with_name("instance_config.yaml.bak.v12").exists()
-    started_only = "Started" + "z" * 18
+    started_only = "Started" + "z" * 19
     _catalog(tmp_path, (AT_TYPE_CAP, OVER_TYPE_CAP))
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     data["gateway"]["startup_agents"].append({"named_agent_type": started_only, "count": 1, "enabled": True})
@@ -615,8 +615,8 @@ def test_once_the_check_passed_a_startup_type_that_does_not_fit_gets_a_short_ref
     expected = (
         f"This instance cannot start: gateway.startup_agents in {path} starts agent types that protocol 1 cannot "
         "carry in message addresses (event=protocol1_startup_agent_types_over_cap). This start changed nothing.\n"
-        f"- The agent type '{started_only}' is 25 characters long; protocol 1 allows at most 24. Remove its entry "
-        "from gateway.startup_agents, or change it to an agent type of at most 24 letters, digits, '-' and '_' (a "
+        f"- The agent type '{started_only}' is 26 characters long; protocol 1 allows at most 25. Remove its entry "
+        "from gateway.startup_agents, or change it to an agent type of at most 25 letters, digits, '-' and '_' (a "
         "type you rename, rename where it is defined as well). Then start again."
     )
 
@@ -779,3 +779,53 @@ def test_a_query_postgresql_refuses_is_shown_in_its_own_words_without_the_passwo
         with connect_postgres(dsn) as conn:
             conn.execute(f"DROP SCHEMA {schema} CASCADE")
             conn.execute(f"DROP ROLE {role}")
+
+
+def test_roster_agent_type_over_cap_is_refused_before_upgrade(tmp_path: Path) -> None:
+    """An orphan >25-char agent type in control/TEAM_AGENTS.yaml (startup or ephemeral) is
+    caught by protocol1_ids BEFORE config upgrade, while BackgroundOperationsAgent (25 chars) passes."""
+
+    config, storage = _config(tmp_path, team=TEAM, types=(AT_TYPE_CAP,)), _sqlite(tmp_path)
+    roster_path = config.layout.team_composition_path
+    roster_path.parent.mkdir(parents=True, exist_ok=True)
+    roster_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 4,
+                "startup_agents": {
+                    "mode": "merge",
+                    "agents": [{"named_agent_type": AT_TYPE_CAP, "count": 1, "enabled": True}],
+                },
+                "ephemeral_agents": {
+                    "agent_types": {OVER_TYPE_CAP: {"enabled": True}},
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    refusal = check_ids_before_upgrade(config, lambda: storage)
+    assert refusal is not None
+    assert f"The agent type '{OVER_TYPE_CAP}' (named in control/TEAM_AGENTS.yaml) is 26 characters long" in refusal
+    assert "protocol 1 allows at most 25" in refusal
+    assert f"'{AT_TYPE_CAP}'" not in refusal
+    assert not config.layout.protocol1_ids_check_path.exists()
+
+    # Removing the 26-char entry leaves 25-char BackgroundOperationsAgent passing cleanly.
+    roster_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 4,
+                "startup_agents": {
+                    "mode": "merge",
+                    "agents": [{"named_agent_type": AT_TYPE_CAP, "count": 1, "enabled": True}],
+                },
+                "ephemeral_agents": {"agent_types": {AT_TYPE_CAP: {"enabled": True}}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    assert check_ids_before_upgrade(config, lambda: storage) is None
+    assert config.layout.protocol1_ids_check_path.exists()

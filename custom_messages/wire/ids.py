@@ -1,9 +1,9 @@
 """Whether a team id, an agent type or an agent id fits protocol 1, and what is wrong with it in words.
 
 Protocol 1 carries these ids in NATS subjects, consumer names, record keys and host
-credentials, so the contract caps them: team ids and agent types at 24 characters, agent
-ids at 32 (plan decisions 56 and 98), each one subject token of letters, digits, ``-`` and
-``_`` starting with a letter or digit (``common.schema.json``; ``models.TeamId``,
+credentials, so the contract caps them: team ids at 24 characters, agent types at 25,
+and agent ids at 32 (plan decisions 56 and 98), each one subject token of letters, digits,
+``-`` and ``_`` starting with a letter or digit (``common.schema.json``; ``models.TeamId``,
 ``AgentType``, ``AgentId``). The checks validate with the generated types, so they follow
 the contract; ``cap`` only words the length in a message, and a test holds it to the
 contract's pattern.
@@ -50,7 +50,7 @@ class IdRule:
 
 
 TEAM_ID: Final = IdRule("team id", 24, TypeAdapter(TeamId))
-AGENT_TYPE: Final = IdRule("agent type", 24, TypeAdapter(AgentType))
+AGENT_TYPE: Final = IdRule("agent type", 25, TypeAdapter(AgentType))
 AGENT_ID: Final = IdRule("agent id", 32, TypeAdapter(AgentId))
 
 __all__ = ["AGENT_ID", "AGENT_TYPE", "TEAM_ID", "IdRule"]

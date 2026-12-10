@@ -123,6 +123,7 @@ from custom_transport.protocol1.host_partitions import (
     OwnedPartition,
 )
 from custom_transport.protocol1.host_runtime import HOST_COMPONENTS_MAX, MessageHost
+from custom_messages.wire.ids import AGENT_TYPE
 from custom_transport.protocol1.joining import AGENT_TYPE_PATTERN, HostProfile
 from custom_transport.protocol1.live import ServiceUnavailable, Unsupported
 from custom_agents.agent_requests import (
@@ -222,7 +223,7 @@ def startup_agent_host_profile(team: str, runtime: str, agent_type: str) -> Host
 
     if not AGENT_TYPE_PATTERN.fullmatch(agent_type):
         raise ValueError(f"Startup agent type {agent_type!r} cannot have a message session. "
-                         "Use 1 to 24 letters, digits, '-' or '_', starting with a letter or digit.")
+                         f"Use 1 to {AGENT_TYPE.cap} letters, digits, '-' or '_', starting with a letter or digit.")
     return HostProfile(runtime, (team,), STARTUP_AGENT_HOST_ROLES, agent_types=(agent_type,), session_limit=1,
                        software={"name": "universal-agents", "version": release_version()})
 
@@ -231,11 +232,11 @@ def refused_session_component(agent_type: str, agent_id: str) -> str:
     """The host record's component for an agent without a session: ``<agent type>-<agent id>``.
 
     It reads as it stands on the Status page, and is one token of at most 64 characters (the
-    contract's ``token_id``): the type cut to the 24 characters a certificate allows, any other
-    character written as ``_``.
+    contract's ``token_id``): the type cut to the ``AGENT_TYPE.cap`` (25) characters a certificate
+    allows, any other character written as ``_``.
     """
 
-    name = f"{_NOT_IN_TOKEN.sub('_', agent_type)[:24]}-{_NOT_IN_TOKEN.sub('_', agent_id)}"
+    name = f"{_NOT_IN_TOKEN.sub('_', agent_type)[:AGENT_TYPE.cap]}-{_NOT_IN_TOKEN.sub('_', agent_id)}"
     return (name if name[0].isalnum() else "agent" + name)[:64]
 
 
@@ -1448,10 +1449,10 @@ class AgentProcessHost:
         refusals = unanswered = 0
         delay = self.refused_retry_seconds[0]
         while self._attached(hosted):
-            if not AGENT_TYPE_PATTERN.match(hosted.agent_type):
+            if not AGENT_TYPE_PATTERN.fullmatch(hosted.agent_type):
                 self._refused(hosted, TYPE_NOT_CERTIFIABLE_CODE,
-                              "Its type's name is longer than 24 characters or has characters other than letters, "
-                              "digits, '-' and '_', so no host certificate can name it.", retry_in=None)
+                              f"Its type's name is longer than {AGENT_TYPE.cap} characters or has characters other than "
+                              "letters, digits, '-' and '_', so no host certificate can name it.", retry_in=None)
                 return False
             signed_with = self.host.identity.certificate
             try:

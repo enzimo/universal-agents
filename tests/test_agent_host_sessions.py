@@ -335,13 +335,29 @@ async def test_a_type_no_certificate_can_name_is_listed_and_never_asked_for(capl
     with caplog.at_level(logging.INFO, logger=agent_host.__name__):
         await process._open(_hosted("y1", "Market research specialist"))
     assert answers.asked == [] and pauses == []
-    assert process._components() == [{"component": "Market_research_speciali-y1", "state": "unhealthy",
+    assert process._components() == [{"component": "Market_research_specialis-y1", "state": "unhealthy",
                                       "code": "agent_type_not_certifiable"}]
     refused = _events(caplog, "agent_host_session_refused")
     assert len(refused) == 1 and "not asked for" in refused[0]
     # It leaves: the host record no longer lists it.
     await process._close("y1", "exited")
     assert process._components() == []
+
+
+def test_25_char_agent_type_is_certifiable_and_26_char_is_refused(caplog) -> None:
+    from custom_transport.protocol1.joining import certificate_agent_types
+
+    fits = "BackgroundOperationsAgent"  # 25 chars
+    over = "BackgroundOperationsAgents"  # 26 chars
+    with caplog.at_level(logging.WARNING, logger="test.cert"):
+        allowed = certificate_agent_types([fits, over], logging.getLogger("test.cert"))
+    assert allowed == frozenset({fits})
+    assert f"agent_type={over}" in caplog.text
+
+    profile = agent_host.startup_agent_host_profile("team_one", "agent-boa", fits)
+    assert profile.agent_types == (fits,)
+    with pytest.raises(ValueError, match="Use 1 to 25 letters"):
+        agent_host.startup_agent_host_profile("team_one", "agent-over", over)
 
 
 @pytest.mark.asyncio

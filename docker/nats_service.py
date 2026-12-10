@@ -101,7 +101,7 @@ def env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
 
 
 def local_nats_enabled_from_env(env: Mapping[str, str] | None = None, *, default: bool = True) -> bool:
-    values = dict(env or os.environ)
+    values = os.environ if env is None else env
     if LOCAL_NATS_ENABLED_ENV in values:
         return env_bool(values, LOCAL_NATS_ENABLED_ENV, default)
     return default

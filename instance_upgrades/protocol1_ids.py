@@ -1,7 +1,7 @@
 """The id check at the first start of 0.10: every id protocol 1 carries must fit its cap.
 
 Why: protocol 1 carries the team id, each agent's type and each agent's id in NATS
-subjects, consumer names, record keys and host credentials, with caps of 24, 24 and 32
+subjects, consumer names, record keys and host credentials, with caps of 24, 25 and 32
 characters (plan decisions 56 and 98; ``custom_messages.wire.ids``). Phase 3 converts the
 stored records that hold agent ids into protocol 1's forms and moves queued work into the
 partition streams, so an id over its cap would fail part-way through an upgrade. This
@@ -209,12 +209,16 @@ def team_id_over_cap(team_id: str) -> list[IdOverCap]:
 
 
 def agent_types_over_cap(
-    definitions: Iterable[tuple[str, str]], startup_types: Iterable[str] = (), config_path: Path | None = None
+    definitions: Iterable[tuple[str, str]],
+    startup_types: Iterable[str] = (),
+    config_path: Path | None = None,
+    roster_types: Iterable[tuple[str, str]] = (),
 ) -> list[IdOverCap]:
-    """Agent types protocol 1 cannot carry, each once with where it is defined and started.
+    """Agent types protocol 1 cannot carry, each once with where it is defined, named and started.
 
-    ``definitions`` are the catalog's ``(type, defining file)`` pairs; ``startup_types`` the
-    types ``gateway.startup_agents`` in ``config_path`` names that do not fit
+    ``definitions`` are the catalog's ``(type, defining file)`` pairs; ``roster_types`` are
+    ``(type, roster file)`` pairs from ``control/TEAM_AGENTS.yaml``; ``startup_types``
+    the types ``gateway.startup_agents`` in ``config_path`` names that do not fit
     (``startup_types_over_cap``).
     """
 
@@ -222,12 +226,55 @@ def agent_types_over_cap(
     for agent_type, source in sorted(definitions):
         if not AGENT_TYPE.fits(agent_type):
             places.setdefault(agent_type, []).extend([f"defined in {source}"] if source else [])
+    for agent_type, source in sorted(set(roster_types)):
+        if not AGENT_TYPE.fits(agent_type):
+            places.setdefault(agent_type, []).extend([f"named in {source}"] if source else [])
     for agent_type in sorted(set(startup_types)):
         places.setdefault(agent_type, []).append(f"started by gateway.startup_agents in {config_path}")
     return [
         IdOverCap(AGENT_TYPE.what, agent_type, AGENT_TYPE.problem(agent_type) or "", tuple(found_in))
         for agent_type, found_in in sorted(places.items())
     ]
+
+
+def roster_agent_types_from_yaml(roster_path: Path, *, label: str | None = None) -> list[tuple[str, str]]:
+    """Read agent type names referenced in ``TEAM_AGENTS.yaml`` (startup + ephemeral) without validating caps.
+
+    Used by ``protocol1_ids`` and ``team_transfer.protocol1_ids`` so an over-cap roster entry
+    is refused with the standard id-cap message BEFORE any disk mutation instead of failing
+    later in ``load_team_composition``.
+    """
+
+    if not roster_path.is_file():
+        return []
+    import yaml
+
+    try:
+        raw = yaml.safe_load(roster_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise Protocol1IdCheckFailed(f"The team roster {roster_path} could not be read: {exc}") from exc
+    if not isinstance(raw, dict):
+        return []
+    source = label or str(roster_path)
+    names: set[str] = set()
+    startup = raw.get("startup_agents")
+    if isinstance(startup, dict):
+        agents = startup.get("agents")
+        if isinstance(agents, list):
+            for entry in agents:
+                if isinstance(entry, dict):
+                    name = str(entry.get("named_agent_type") or "").strip()
+                    if name:
+                        names.add(name)
+    ephemeral = raw.get("ephemeral_agents")
+    if isinstance(ephemeral, dict):
+        agent_types = ephemeral.get("agent_types")
+        if isinstance(agent_types, dict):
+            for key in agent_types:
+                name = str(key or "").strip()
+                if name:
+                    names.add(name)
+    return [(name, source) for name in sorted(names)]
 
 
 def _startup_entries(settings: dict[str, Any]) -> list[Any]:
@@ -254,7 +301,11 @@ def _without_unfit_startup_agents(settings: dict[str, Any]) -> dict[str, Any]:
     return {**settings, "gateway": {**settings["gateway"], "startup_agents": kept}}
 
 
-def load_saved_for_check(config_path: Path) -> GatewayInstanceConfig:
+def load_saved_for_check(
+    config_path: Path,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> GatewayInstanceConfig:
     """The saved configuration as the check reads it: upgraded in memory, never saved.
 
     The configuration refuses a startup agent type protocol 1 cannot carry
@@ -267,10 +318,18 @@ def load_saved_for_check(config_path: Path) -> GatewayInstanceConfig:
 
     from assistant_gateway.config import GatewayInstanceConfig
 
-    return GatewayInstanceConfig.load_saved(config_path, prepare=_without_unfit_startup_agents)
+    return GatewayInstanceConfig.load_saved(
+        config_path,
+        prepare=_without_unfit_startup_agents,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
 
 
-def startup_types_over_cap(config: GatewayInstanceConfig) -> list[str]:
+def startup_types_over_cap(
+    config: GatewayInstanceConfig,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> list[str]:
     """The types ``gateway.startup_agents`` names in the saved file that protocol 1 cannot carry.
 
     Read from the file as this version upgrades it, without validation
@@ -282,7 +341,10 @@ def startup_types_over_cap(config: GatewayInstanceConfig) -> list[str]:
 
     if not config.config_path.is_file():
         return []
-    settings = read_upgraded_instance_config(config.config_path)
+    settings = read_upgraded_instance_config(
+        config.config_path,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
     return sorted({agent_type for entry in _startup_entries(settings) if (agent_type := _unfit_startup_type(entry))})
 
 
@@ -501,7 +563,11 @@ def startup_types_refusal(startup_types: Sequence[str], config_path: Path) -> st
     return "\n".join(lines)
 
 
-def check_due(config: GatewayInstanceConfig) -> bool:
+def check_due(
+    config: GatewayInstanceConfig,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> bool:
     """Whether the check has anything to say: no record for the current team id, or a startup type that does not fit.
 
     The launchers ask this first, so a start the record lets through loads nothing more.
@@ -509,10 +575,18 @@ def check_due(config: GatewayInstanceConfig) -> bool:
     says why the record did not count.
     """
 
-    return bool(startup_types_over_cap(config)) or _read_record(config).state is not _RecordState.PASSED
+    return (
+        bool(startup_types_over_cap(config, allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup))
+        or _read_record(config).state is not _RecordState.PASSED
+    )
 
 
-def check_ids_before_upgrade(config: GatewayInstanceConfig, find_store: StoreResolver) -> str | None:
+def check_ids_before_upgrade(
+    config: GatewayInstanceConfig,
+    find_store: StoreResolver,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> str | None:
     """None when the ids fit or the check already passed; else the refusal message.
 
     ``config`` is the saved instance configuration as this version reads it, upgraded in memory
@@ -529,7 +603,10 @@ def check_ids_before_upgrade(config: GatewayInstanceConfig, find_store: StoreRes
 
     require_finished_import(config.layout)
     team_id = str(config.manager.team_id)
-    startup_types = startup_types_over_cap(config)
+    startup_types = startup_types_over_cap(
+        config,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
     record = _read_record(config)
     if record.state is _RecordState.PASSED:
         if not startup_types:
@@ -543,9 +620,13 @@ def check_ids_before_upgrade(config: GatewayInstanceConfig, find_store: StoreRes
         return startup_types_refusal(startup_types, config.config_path)
     _log_record_not_counted(record, Path(config.layout.protocol1_ids_check_path), team_id)
     catalog = catalog_definitions(config.instance_root_path, config.agent.agent_definition_paths)
+    roster = roster_agent_types_from_yaml(
+        config.layout.team_composition_path,
+        label=f"{CONTROL_DIRNAME}/{TEAM_COMPOSITION_FILENAME}",
+    )
     found = [
         *team_id_over_cap(team_id),
-        *agent_types_over_cap(catalog, startup_types, config.config_path),
+        *agent_types_over_cap(catalog, startup_types, config.config_path, roster_types=roster),
         *stored_agent_ids_over_cap(find_store(), team_id),
     ]
     if found:
@@ -651,6 +732,7 @@ __all__ = [
     "import_refusal_message",
     "load_saved_for_check",
     "refusal_message",
+    "roster_agent_types_from_yaml",
     "startup_types_over_cap",
     "startup_types_refusal",
     "stored_agent_ids_over_cap",

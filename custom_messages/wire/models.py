@@ -33,7 +33,7 @@ AgentId = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9_-]{0,
 DurableOwnerId = Annotated[str, StringConstraints(min_length=1, max_length=16384)]
 
 
-AgentType = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$')]
+AgentType = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$')]
 
 
 SessionId = TokenId

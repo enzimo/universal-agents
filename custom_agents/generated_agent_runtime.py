@@ -25,7 +25,7 @@ from custom_messages.contracts.access_v2 import ChangeApprovalRecordV1
 from custom_messages.contracts.common_v1 import (
     ContractModel,
 )
-from custom_agents.team_composition import validate_agent_type_name
+from custom_agents.team_composition import validate_stored_agent_type_name
 
 
 LOGGER = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ class GeneratedAgentProvisioningRecordV1(ContractModel):
     @field_validator("agent_type")
     @classmethod
     def _validate_agent_type(cls, value: str) -> str:
-        return validate_agent_type_name(value)
+        return validate_stored_agent_type_name(value)
 
     @field_validator("created_at_utc", "applied_at_utc", "rolled_back_at_utc")
     @classmethod

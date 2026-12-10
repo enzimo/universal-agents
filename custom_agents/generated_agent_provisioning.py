@@ -61,6 +61,7 @@ from custom_agents.team_composition import (
     load_team_composition,
     resolve_team_composition_path,
     validate_agent_type_name,
+    validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
 from id_generation import new_id, new_id_suffix, operational_id
@@ -589,7 +590,7 @@ class GeneratedAgentProvisioningService:
         config = self._load_canonical_config()
         normalized_change = str(change_id or "").strip()
         normalized_type = (
-            validate_agent_type_name(agent_type)
+            validate_stored_agent_type_name(agent_type)
             if str(agent_type or "").strip()
             else ""
         )

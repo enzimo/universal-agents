@@ -7914,7 +7914,9 @@ and delete both legacy streams. Step 11 switched the bundled NATS server to stri
 (`FULL` resolver + `resolver_preload` with `iat=1`, 0600 operator/account/system keys in
 `trust/authority/`), gave every supervised process, `TrustReader`, CLI inspector, and one-shot
 upgrade command its own short-lived scoped NATS user JWT, deleted shared `NATS_USER`/`NATS_PASSWORD`
-login with explicit startup refusal, added `assistant_cli nats external-account-setup` for
+login (with automatic `team.env`/0.9 config cleanup and ambient container stripping during bundled
+NATS upgrades via `instance_upgrades.nats_auth_cleanup`, while external NATS setups remain strictly
+refused before any disk mutation), added `assistant_cli nats external-account-setup` for
 external operator-mode servers, replaced `PartitionService`'s in-process revocation hook with the
 signed cross-process `trust/nats-revocations.json` signal, and added bounded JetStream KV
 `NoRespondersError` retry during `$SYS.REQ.CLAIMS.UPDATE` account reloads. Step 12 aligned
@@ -8498,7 +8500,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   with the team's knowledge settings (`agent.knowledge`; agent types cannot override
   them), which also decide whether the gateway shows the Knowledge page. Replies name
   a person editor by reference, and an agent by its type (from `verified.session.agent_type`
-  on `knowledge.merge`); a historical type longer than the contract's 24-character cap
+  on `knowledge.merge`); a historical type longer than the contract's 25-character cap
   (plan decision 56) is shown as "Agent" and logged once.
   Text up to 32,768 characters (`custom_messages.wire.sizes.INLINE_TEXT_MAX_CHARS`)
   travels inline when it fits within one frame (262,144 bytes); longer text (up to
@@ -8759,7 +8761,7 @@ Failed session closes stay in a pending list and retry every ten seconds while t
 runs. A failed startup scan retries too. Refused openings double their delay only to
 five minutes, so refusals can continue for days without arithmetic overflow. Background
 openings, renewal, contract watching and drain steps log unexpected failures and retry.
-Startup type names must fit the contract's 24-character agent-type token and are checked
+Startup type names must fit the contract's 25-character agent-type token and are checked
 when configuration is loaded. Runtime ids use a bounded readable label plus a digest,
 so replica labels cannot collide with a hyphenated type name. A manually started agent
 without --host-runtime logs that Tasks controls and live context dump changes need the
@@ -8796,10 +8798,10 @@ has no address, so nothing can ask it anything and its exit goes unseen. So:
 - `not_allowed` for a type the host's certificate lacks, such as a specialist the team
   created while the process runs: the host reads the team's agent catalog again, and when
   the type is there it joins again for it (`MessageHost.rejoin`) and opens the session at
-  once. A type whose name no certificate can carry (over 24 characters, or characters other
+  once. A type whose name no certificate can carry (over 25 characters, or characters other
   than letters, digits, `-` and `_`) is never asked for.
 - While an agent has no session, its host's record lists it as an unhealthy component named
-  `<agent type>-<agent id>` (the type cut to 24 characters, other characters as `_`), with
+  `<agent type>-<agent id>` (the type cut to 25 characters, other characters as `_`), with
   why as its code: `session_limit_reached`, `session_not_allowed`, `session_type_not_granted`
   (the authority did not add the type), `agent_type_not_certifiable`,
   `session_already_placed`, `session_runtime_error`. A record holds 16 components, so with

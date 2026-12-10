@@ -793,7 +793,7 @@ without a list runs no tools.
 Work, requests and events use `ua.v1.<audience team>.<sender slot>.<address>`. The third
 token is the destination team. The sender slot is the issuer's runtime, or
 `x-<issuer installation>` for a frame from another installation; runtime ids starting with
-`x-` or `_` are reserved. Team ids and agent types are at most 24 characters, which keeps
+`x-` or `_` are reserved. Team ids are at most 24 characters and agent types are at most 25 characters, which keeps
 a host's credential small, since it names them in the grants of its partitions and pools
 ("Credential size"); agent ids are at most 32 (decision 98), and no credential names them. The address
 decides the audience target: `{agent}`, `{pool}` and `{edge}` addresses deliver to that
@@ -1078,8 +1078,8 @@ runs, never with its agents: each owned partition adds five subjects (the info,
 next-message and acknowledgement subjects of its stream's consumers, its control address
 and the keys of its agents' records), 278 bytes of permission JSON with the longest team id
 (24 characters) and partition numbers of two digits, which a NATS user JWT's base64url
-encoding turns into about 371 bytes. Each worker pool adds three subjects, 346 bytes with a
-24-character agent type. A credential is at most `max_credential_bytes` (65,536 bytes,
+encoding turns into about 371 bytes. Each worker pool adds three subjects, 349 bytes with a
+25-character agent type. A credential is at most `max_credential_bytes` (65,536 bytes,
 `transport.yaml`), the `jwt` field's limit. Every runtime but the gateway and the
 installation authority serves exactly one team (`single_team_roles` in `transport.yaml`,
 owner decision of 2026-11-17): the authority grants those roles only with one team, and a

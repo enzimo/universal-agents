@@ -1,6 +1,6 @@
 {
   "files": {
-    "contracts/messages/v1/README.md": "29c091fc876bf3427a680d08deb4416945d9d1926cb64785153b01fa0c96a164",
+    "contracts/messages/v1/README.md": "f7b49095d41e7dba0e94b1b522b4e07e87c38da58dec90895bdb90d74ff17eaf",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-on-a-denial.json": "e12073b2f15164b345fd219b37016d6aeb010c1f9b9d0827b186c32630f3e314",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-over-seven-days.json": "3a5c67b3e232fc813de025a6e08dd2fa17b5b79c2a52dcd23dd28cd0e6b32f9c",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-tool-twice.json": "baf78afcef87ab622a0bdf217e84d96ac979d1d6890fce2a5fb50f10e60e754e",
@@ -1724,7 +1724,7 @@
     "contracts/messages/v1/examples/valid/wait.ended/record-removed.json": "e041ca87fb7c3f8aecc1ef8793d6f24bc0383eb732bff10a9a3dc1bcf2ca3b4c",
     "contracts/messages/v1/examples/valid/wait.ended/request-ended.json": "3fde2fd89d223407948a3c786eb24bb3c7bc23ef9d9d564a6356d26a8a0bf098",
     "contracts/messages/v1/generated/asyncapi.json": "70e290edb9566d8c3c2ded15f4ba35edb00d40cb1cbcf31a354de755049a5556",
-    "contracts/messages/v1/generated/compatibility.json": "b07772589b55d0d41989ba08690633539d7d87719f69fc0060f111d8fce33812",
+    "contracts/messages/v1/generated/compatibility.json": "97d688784e5a636c68cdfad34eb22a083f6bd06f9a45f3882199ddd46759482f",
     "contracts/messages/v1/generated/permissions/edge_adapter.json": "fa76539b1afd854b14c96be865828c3c9392a51239693be22fd8c6a471018019",
     "contracts/messages/v1/generated/permissions/gateway.json": "6917a7bd2b8428dc3da099331334a4c02c4f4458feddfdc9249c362408718c00",
     "contracts/messages/v1/generated/permissions/installation_authority.json": "98146727d8014f3c6c3d2e97c0ad92da5272ae36a6dff6555125d0990498c944",
@@ -1975,7 +1975,7 @@
     "contracts/messages/v1/schemas/bodies/topics.tag_thread.schema.json": "eedec9ec477fc4ec13f215e0c5132f237dcdd2e32ce2047a9d11fa5ba1b830ab",
     "contracts/messages/v1/schemas/bodies/wait.ended.schema.json": "37d745e49d639c9f114ce66a90997c599680124dbc5bda3e80ddae21690ede75",
     "contracts/messages/v1/schemas/certificate-document.schema.json": "781c4dc1362ce2374d03323a34651e1c4802ca5320f5ffdc3f68bb8f333fa373",
-    "contracts/messages/v1/schemas/common.schema.json": "914fa884f2549e3406283753d302f9a870bbe56fb00c24d774632e8f0c6fc7ed",
+    "contracts/messages/v1/schemas/common.schema.json": "cd0d76756a818210fb9d2e6272726a294ed77bb9c4b7827eee4344c10d0496fd",
     "contracts/messages/v1/schemas/frame.schema.json": "7958725d2409bef85fba68bf75d68934542b02c5ab1cb1fffc9d06ec72cd52bf",
     "contracts/messages/v1/schemas/session-document.schema.json": "de834e3861c914d751bb327c09a2f4a33d6d4f969351a8739b60c8acd99a6892",
     "contracts/messages/v1/schemas/state.schema.json": "146bd392e56ebc4d3ee47b1f4f5c0add4e4f31c9d7b76757d983bc87942aff4d",
@@ -1994,8 +1994,8 @@
     "contracts/messages/v1/signing-vectors/vectors.json": "eb5d155ae26bdf2b55eaa12aebb48652b14f0f4db1bf1fa2a58b7385ccfc7400",
     "contracts/messages/v1/team-topologies.yaml": "912a29719c2e75421a3b5172fa941f2d7d21122f603439de7f4465a196d174f1",
     "contracts/messages/v1/transport.yaml": "b4d8f6525f80c9baf61edef9603fd93e19ed3f58ad9e663bec90491c8ed649d2",
-    "custom_messages/wire/kinds.py": "9130821878ff817d5388789b4d2c6aa76ef67ca5e3f8f59b6ecb7d81aecd83a4",
-    "custom_messages/wire/models.py": "f49518336c9af9cdc47bcf0925744daf93db1fc25a7fd38594525a30fb0c2030"
+    "custom_messages/wire/kinds.py": "66e32b70a147449eaf34fc524799a5b9c53155a4da315fe8ebcc16515dd6237a",
+    "custom_messages/wire/models.py": "f18725dc60748ef5fc226ac84944ec14aec361a02517ad4264ffb27a1f68308d"
   },
   "protocol": "1.0"
 }

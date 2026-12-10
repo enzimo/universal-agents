@@ -235,7 +235,8 @@ supported, because it may not read what a newer one saved.
     stopped.
 - **From 0.9: ids that fit message addresses.** 0.10 carries the team id,
   each agent type and each agent's id in its message addresses, which allow at
-  most 24 characters for a team id or an agent type and 32 for an agent id
+  most 24 characters for a team id, 25 characters for an agent type, and 32 for
+  an agent id
   (letters, digits, `-` and `_`, starting with a letter or digit). At its first
   start, before it changes anything, 0.10 checks the team id
   (`gateway.team_id`), the agent types and the ids of agents that still have
@@ -261,12 +262,12 @@ supported, because it may not read what a newer one saved.
 
     Without a new id, an import refuses such an export before it writes
     anything (`event=team_import_ids_over_caps`). An export with an agent type
-    over 24 characters is refused the same way, also under a new team id:
+    over 25 characters is refused the same way, also under a new team id:
     rename the type on 0.9 as below and export again. On an external
     operator-mode NATS server, the destination installation authority mints
     per-process JWTs for the new team id automatically once its account signing
     key is configured.
-  - **An agent type over 24 characters:** on 0.9, rename it in the file the
+  - **An agent type over 25 characters:** on 0.9, rename it in the file the
     message names and everywhere the instance names it:
     `gateway.startup_agents` in `instance_config.yaml` and the team roster
     (`control/TEAM_AGENTS.yaml`). For a specialist the team lead created,
@@ -418,24 +419,39 @@ supported, because it may not read what a newer one saved.
 - **From 0.9: shared NATS login removed (operator mode required).** 0.10 deletes
   shared `NATS_USER` and `NATS_PASSWORD` login and static `NATS_CREDENTIALS_FILE`
   (including `*_FILE` forms and `transport.nats_user`, `transport.nats_password`,
-  and `transport.credentials_file`). Configuration upgrades (`instance_config.yaml`
-  schema 17, `config.yaml` schema 15, and team-transfer `settings` v25) drop
-  empty or null values for those retired fields automatically and refuse
-  non-empty values until you remove them. Every process now logs in with its
+  and `transport.credentials_file`). Every process now logs in with its
   own short-lived, least-privilege NATS user JWT issued by the installation
   authority.
-  - **Bundled NATS server:** remove any `NATS_USER`, `NATS_PASSWORD`,
-    `NATS_CREDENTIALS_FILE`, or `*_FILE` lines from `team.env`, Compose files,
-    and Docker secrets before starting 0.10 (non-empty values are refused at
-    startup before any config or database changes). Operator, account, and
-    system keys are created automatically under `trust/authority/` (mode `0600`)
-    on first start; any retired `<service_root>/auth/credentials.json` is
-    removed automatically. During Stage-7 `upgrade gateway-work`, any remaining
+  - **Bundled NATS server:** during an in-place 0.9 to 0.10 upgrade, the
+    launcher automatically removes retired `NATS_USER`, `NATS_PASSWORD`,
+    `NATS_CREDENTIALS_FILE`, and `*_FILE` entries from `team.env` in place
+    (preserving other variables, comments, and `0600` permissions;
+    `event=upgrade_removed_nats_auth_env_vars`) and drops retired
+    `transport.nats_user`, `transport.nats_password`, and
+    `transport.credentials_file` settings during the configuration upgrade
+    (`instance_config.yaml` schema 17; `event=config_retired_setting_removed`;
+    source-run `config.yaml` schema 15 still refuses non-empty values until
+    they are removed). If your Compose file or Docker
+    secrets still pass any of those variables in the container environment, the
+    launcher strips them before starting NATS or any child process and logs a
+    warning (`event=bundled_nats_ignored_removed_auth_env_vars`) so you can
+    remove them from your Compose file or secrets at your next edit. Operator,
+    account, and system keys are created automatically under `trust/authority/`
+    (mode `0600`) on first start; any retired `<service_root>/auth/credentials.json`
+    is removed automatically. During Stage-7 `upgrade gateway-work`, any remaining
     pre-0.10 `<prefix>_WORK` messages in the old bundled global account
     (`<service_root>/data/jetstream/$G`) are drained into `UA1_DLQ_<team>`
     (`upgrade_old_format`) with administrator Access Inbox notices before
     removing `jetstream/$G/`.
-  - **External NATS server:** prepare the server in operator mode first (drain
+  - **External NATS server:** remove any `NATS_USER`, `NATS_PASSWORD`,
+    `NATS_CREDENTIALS_FILE`, or `*_FILE` variables from `team.env`, Compose
+    files, and Docker secrets, and remove any non-empty `transport.nats_user`,
+    `transport.nats_password`, or `transport.credentials_file` fields from
+    `instance_config.yaml` before starting 0.10 (external NATS deployments
+    refuse non-empty legacy NATS auth variables and fields at startup before
+    modifying any files on disk; team-transfer imports drop those retired
+    fields from older `settings` exports automatically). Prepare the server in operator
+    mode first (drain
     any queued 0.9 `<prefix>_WORK` work before switching to a fresh operator
     account, since streams in an old non-operator account are not visible in
     the new account). 0.10 needs NATS Server 2.15.1 or later with two server

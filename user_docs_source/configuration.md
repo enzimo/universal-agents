@@ -1206,9 +1206,14 @@ JetStream-backed delivery where configured. Verify:
 
 - `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers.
 - Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
-  `*_FILE` forms, and `transport.nats_user`/`transport.nats_password`) was
-  removed in 0.10. Startup refuses any instance that still sets those variables
-  or fields. Every process now authenticates in **NATS operator mode** with its
+  `*_FILE` forms, `NATS_CREDENTIALS_FILE`, and
+  `transport.nats_user`/`transport.nats_password`/`transport.credentials_file`)
+  was removed in 0.10. Bundled-NATS upgrades remove retired entries from
+  `team.env` and the saved `instance_config.yaml` automatically and strip legacy
+  container variables with a warning so you can remove them from your Compose
+  file or Docker secrets; external NATS setups and direct non-bundled starts
+  refuse startup before modifying disk state if any retired variable or field
+  is still set. Every process now authenticates in **NATS operator mode** with its
   own short-lived, least-privilege NATS user JWT issued by the installation
   authority.
 - The bundled local NATS server runs strictly in operator mode. On first start,

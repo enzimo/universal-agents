@@ -73,6 +73,7 @@ from custom_agents.agent_host import (
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_messages.enums import MessageMetaType
+from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import CONTRACT_SHA256
 from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 from custom_transport.protocol1.team_agents import READER_STOPPED, HostComponent, TeamAgent, TeamAgents
@@ -113,9 +114,10 @@ _WITHOUT_SESSION: dict[str, tuple[str, str]] = {
         "types {where} may run.",
         "Make a team-wide restart. If this comes back, send the logs with event=protocol1_rejoin_refused."),
     TYPE_NOT_CERTIFIABLE_CODE: (
-        "The agent type's name is longer than 24 characters or has characters other than letters, digits, '-' "
-        "and '_', so no process can be allowed to run it.",
-        "Rename the agent type to at most 24 letters, digits, '-' or '_', and start its agents again."),
+        f"The agent type's name is longer than {AGENT_TYPE.cap} characters or has characters other than letters, "
+        "digits, '-' and '_', so no process can be allowed to run it.",
+        f"Rename the agent type to at most {AGENT_TYPE.cap} letters, digits, '-' or '_', and start its agents again.",
+    ),
     REFUSAL_CODES["already_placed"]: (
         "The team services have each placed on another process.",
         "Make a team-wide restart. If this comes back, send the logs with event=agent_host_session_refused."),

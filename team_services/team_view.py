@@ -49,6 +49,7 @@ from storage.team_custody_repository import (
     is_untransferred_legacy_migration,
 )
 from team_services.service import OperationFamily
+from team_services.wire_helpers import AGENT_TYPE_RE as _AGENT_TYPE_RE
 
 _LOGGER = logging.getLogger(__name__)
 TEAM_VIEW_RECORD = "team_view"
@@ -65,7 +66,6 @@ DEFAULT_OBJECTIVE_SYNC_INTERVAL_SECONDS = 2.0
 DEFAULT_MAX_OBJECTIVE_WRITES_PER_PASS = 100
 
 _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-_AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 _PERSON_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 _STATE_KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
