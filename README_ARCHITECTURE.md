@@ -6944,15 +6944,29 @@ may hold a `team.env` value next to its file form on purpose.
 Maintained images keep only compiled `.pyc` files
 (`docker/strip_python_sources.sh`), so no program may be started by its `.py`
 path. The container entrypoint finds its programs with `python_program_path`,
-the Python launchers (`docker/run_bundle.py`, `docker/launch_headless.py`)
-with `docker.python_entrypoints.resolve_python_entrypoint`, and the code
-sandbox its helper in `custom_tools.code_sandbox`; each falls back to the
-`.pyc`. The strip script's `required_entrypoints` lists every such program and
-stops the build when one has no compiled file, and
-`tests/test_docker_python_entrypoints.py` builds a stripped tree with that
-script and checks that the launchers name programs only through the resolver
-and that each one is listed. The build is where a packaging mistake has to
-fail: one launcher call that named its `.py` file only logged a warning at
+the Python launchers (`docker/run_bundle.py`, `docker/launch_headless.py`, and
+`docker/message_hosts.py`) with
+`docker.python_entrypoints.resolve_python_entrypoint`, the code sandbox its
+helper in `custom_tools.code_sandbox`, and brokered SSH its askpass helper
+through the executable POSIX wrapper `runtime_hosting/_ssh_askpass_helper.sh`
+(which dispatches to `_ssh_askpass_helper.py` or compiled
+`_ssh_askpass_helper.pyc`); each falls back to the `.pyc`. Because a legacy
+`.pyc` only runs under the Python version that compiled it, the broker passes
+its own resolved interpreter in `UA_SSH_ASKPASS_PYTHON` (logging
+`event=ssh_askpass_python_unresolved` and falling back to `python3`/`python` on
+`PATH` only when the configured interpreter cannot be resolved). For
+`run_tool_script`, `custom_agents/tool_script_runtime.py` copies
+`custom_tools.tool_script_runner.__file__` (the `.pyc` in a stripped image)
+under a `.py` filename, which succeeds because CPython detects compiled
+bytecode by its magic header. The strip script's `required_entrypoints` lists
+every path-launched program and stops the build when one has no compiled file,
+and `tests/test_docker_python_entrypoints.py` builds a stripped tree with that
+script, audits all `docker/*.py` modules so programs are named only through the
+resolver, verifies each required entrypoint is listed, exercises
+`runtime_hosting/_ssh_askpass_helper.sh` inside a zero-`.py` stripped tree over
+both FIFO and inherited pipe FD, and executes the copied stripped
+`tool_script_runner.pyc` under `-I -S`. The build is where a packaging mistake
+has to fail: one launcher call that named its `.py` file only logged a warning at
 start-up, and nobody noticed it for several releases.
 
 The Docker bundle can supervise NATS, optional PostgreSQL, the installation

@@ -313,7 +313,7 @@ RUN test -f /app/ua_definitions/agent_definitions/builtins.yaml \
 
 COPY --from=user-docs-builder /app/user_docs/site /app/user_docs/site
 
-RUN chmod +x /app/docker/entrypoint.sh /app/docker/strip_python_sources.sh \
+RUN chmod +x /app/docker/entrypoint.sh /app/docker/strip_python_sources.sh /app/runtime_hosting/_ssh_askpass_helper.sh \
     && case "${STRIP_SOURCE_CODE}" in \
         true) /app/docker/strip_python_sources.sh /app ;; \
         false) echo "Keeping Python source files because STRIP_SOURCE_CODE=${STRIP_SOURCE_CODE}" ;; \

@@ -3126,7 +3126,7 @@ async def test_f9_enroll_ssh_key_passes_python_executable_under_minimal_path(
         "args = sys.argv[1:]\n"
         "if 'PasswordAuthentication=yes' in args:\n"
         "    askpass = os.environ['SSH_ASKPASS']\n"
-        "    # Run SSH_ASKPASS via its shebang (#!/usr/bin/env python3) with the subprocess PATH.\n"
+        "    # Run SSH_ASKPASS (_ssh_askpass_helper.sh) directly with the subprocess environment.\n"
         "    res = subprocess.run([askpass], capture_output=True, text=True, env=dict(os.environ))\n"
         "    if res.returncode != 0:\n"
         "        sys.stderr.write(res.stderr)\n"

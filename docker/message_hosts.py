@@ -68,6 +68,7 @@ from custom_transport.protocol1.nats_operator import (
     write_trust_reader_nats_credential,
 )
 from default_values import TRANSPORT_DEFAULTS
+from docker.python_entrypoints import resolve_python_entrypoint
 from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts, write_expected_hosts
 from installation_authority.service import AUTHORITY_RUNTIME
 from runtime_settings.instance_layout import InstanceLayout
@@ -332,14 +333,14 @@ def expected_host(
 
 
 def build_team_services_command(config_path: Path, *, repo_root: Path, python_executable: str | None = None) -> list[str]:
-    return [python_executable or sys.executable, "-u", str(repo_root / "assistant_cli.py"), "run-team-services",
-            "--config", str(config_path)]
+    return [python_executable or sys.executable, "-u", str(resolve_python_entrypoint(repo_root / "assistant_cli.py")),
+            "run-team-services", "--config", str(config_path)]
 
 
 def build_installation_authority_command(config_path: Path, *, repo_root: Path,
                                          python_executable: str | None = None) -> list[str]:
-    return [python_executable or sys.executable, "-u", str(repo_root / "assistant_cli.py"), "run-installation-authority",
-            "--config", str(config_path)]
+    return [python_executable or sys.executable, "-u", str(resolve_python_entrypoint(repo_root / "assistant_cli.py")),
+            "run-installation-authority", "--config", str(config_path)]
 
 
 def _revocations_sequence(layout: InstanceLayout) -> int:
