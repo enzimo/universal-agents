@@ -23,6 +23,7 @@ from custom_tools import code_sandbox  # noqa: E402
 from docker import message_hosts  # noqa: E402
 from docker.python_entrypoints import resolve_python_entrypoint  # noqa: E402
 from runtime_hosting import ssh_credentials  # noqa: E402
+from runtime_hosting.execution_contracts import OwnerScopeKind, OwnerScopeV1  # noqa: E402
 
 STRIP_SCRIPT = REPO_ROOT / "docker" / "strip_python_sources.sh"
 CONTAINER_ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
@@ -42,8 +43,8 @@ def _docker_modules_to_audit() -> list[str]:
 
     return sorted(
         path.relative_to(REPO_ROOT).as_posix()
-        for path in (REPO_ROOT / "docker").glob("*.py")
-        if path.name != "python_entrypoints.py"
+        for path in (REPO_ROOT / "docker").rglob("*.py")
+        if path.relative_to(REPO_ROOT).as_posix() != "docker/python_entrypoints.py"
     )
 
 
@@ -107,9 +108,9 @@ def _scan_python_source(source: str, label: str) -> tuple[set[str], list[str]]:
             arg = _resolver_call_arg(node)
             if arg is not None:
                 parts = _path_parts(arg)
-                if parts:
+                if parts and parts[-1].endswith(".py"):
                     programs.add("/".join(parts))
-                resolved_nodes.update(id(child) for child in ast.walk(arg))
+                    resolved_nodes.update(id(child) for child in ast.walk(arg))
     unresolved = [
         f"{label}:{node.lineno} {node.value}"
         for node in ast.walk(tree)
@@ -275,10 +276,22 @@ def test_all_docker_modules_name_python_programs_only_through_the_resolver() -> 
         f"{RESOLVER_NAME}(REPO_ROOT / ...) and list them in docker/strip_python_sources.sh"
     )
 
-    # Confirm the static auditor itself catches a raw .py path reference outside the resolver.
-    bad_source = 'def build(root):\n    return ["python", str(root / "assistant_cli.py")]\n'
-    _, bad_unresolved = _scan_python_source(bad_source, "docker/example.py")
-    assert bad_unresolved == ["docker/example.py:2 assistant_cli.py"]
+    # Confirm the static auditor itself catches raw .py references and unrecognized resolver expressions.
+    bad_source = (
+        'def build(root):\n'
+        '    return [\n'
+        '        str(root / "assistant_cli.py"),\n'
+        '        str(resolve_python_entrypoint(Path(root, "foo.py"))),\n'
+        '        str(resolve_python_entrypoint(root.joinpath("bar.py"))),\n'
+        '    ]\n'
+    )
+    bad_programs, bad_unresolved = _scan_python_source(bad_source, "docker/example.py")
+    assert bad_programs == set()
+    assert bad_unresolved == [
+        "docker/example.py:3 assistant_cli.py",
+        "docker/example.py:4 foo.py",
+        "docker/example.py:5 bar.py",
+    ]
 
 
 def test_required_entrypoints_and_dockerfile_permissions_cover_all_path_launched_programs() -> None:
@@ -413,6 +426,7 @@ def test_strip_python_sources_fails_closed_when_required_entrypoint_is_missing(
 def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app_root = _build_stripped_tree(
         tmp_path,
@@ -425,7 +439,34 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
 
     resolved_py = str(Path(sys.executable).resolve())
 
-    # 1. FIFO mode in zero-.py stripped tree with session cwd.
+    # Unit-test _resolve_askpass_python_executable for absolute paths, PATH-resolved bare names, and blanks.
+    py_symlink_dir = tmp_path / "bare_py_bin"
+    py_symlink_dir.mkdir()
+    bare_py_name = "ua-test-askpass-python"
+    bare_py_symlink = py_symlink_dir / bare_py_name
+    bare_py_symlink.symlink_to(sys.executable)
+    assert ssh_credentials._resolve_askpass_python_executable(sys.executable) == resolved_py
+    assert ssh_credentials._resolve_askpass_python_executable(str(bare_py_symlink)) == resolved_py
+    assert ssh_credentials._resolve_askpass_python_executable(None) is None
+    assert ssh_credentials._resolve_askpass_python_executable("") is None
+    with monkeypatch.context() as mp:
+        mp.setenv("PATH", str(py_symlink_dir))
+        assert ssh_credentials._resolve_askpass_python_executable(bare_py_name) == resolved_py
+        assert ssh_credentials._resolve_askpass_python_executable("nonexistent-ua-python-binary-test") is None
+
+    # Verify CatalogSSHCredentialMaterialProvider.prepare_password_askpass populates UA_SSH_ASKPASS_PYTHON.
+    provider = ssh_credentials.CatalogSSHCredentialMaterialProvider(
+        ephemeral_base_dir=tmp_path / "ephemeral_ssh",
+        secret_resolver=lambda _key, _field, _owner: "ProviderAskpassSecret!42",
+        python_executable=sys.executable,
+    )
+    test_owner = OwnerScopeV1(scope_kind=OwnerScopeKind.TEAM, owner_id="team_test", team_id="team_test")
+    with provider.prepare_password_askpass(owner=test_owner, credential_key="test_boot") as provider_askpass:
+        assert provider_askpass.env["SSH_ASKPASS"] == str(ssh_credentials._ASKPASS_HELPER_PATH)
+        assert provider_askpass.env["UA_SSH_ASKPASS_FIFO"] == "./pw.fifo"
+        assert provider_askpass.env["UA_SSH_ASKPASS_PYTHON"] == resolved_py
+
+    # 1. FIFO mode in zero-.py stripped tree with session cwd, built via _build_askpass_env.
     session_dir = tmp_path / "session"
     session_dir.mkdir(mode=0o700)
     fifo_path = session_dir / "pw.fifo"
@@ -439,11 +480,14 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     )
     writer.start()
     try:
+        broker_fifo_env = ssh_credentials._build_askpass_env(
+            "UA_SSH_ASKPASS_FIFO",
+            "./pw.fifo",
+            python_executable=sys.executable,
+        )
+        assert broker_fifo_env["UA_SSH_ASKPASS_PYTHON"] == resolved_py
         fifo_env = ssh_credentials.build_ssh_subprocess_env(
-            extra={
-                "UA_SSH_ASKPASS_FIFO": "./pw.fifo",
-                "UA_SSH_ASKPASS_PYTHON": resolved_py,
-            },
+            extra=broker_fifo_env,
             python_executable=sys.executable,
         )
         fifo_result = subprocess.run(
@@ -462,17 +506,23 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     assert fifo_result.stdout == f"{fifo_secret}\n"
     assert not fifo_path.exists()
 
-    # 2. Inherited pipe FD mode in zero-.py stripped tree.
+    # 2. Inherited pipe FD mode in zero-.py stripped tree, built via _build_askpass_env.
     fd_secret = "StrippedPipePassphrase!99"
+    broker_fd_env = ssh_credentials._build_askpass_env(
+        "UA_SSH_ASKPASS_FD",
+        "3",
+        python_executable=sys.executable,
+    )
+    assert broker_fd_env["UA_SSH_ASKPASS_PYTHON"] == resolved_py
     fd_env = ssh_credentials.build_ssh_subprocess_env(
-        extra={"UA_SSH_ASKPASS_PYTHON": resolved_py},
+        extra=broker_fd_env,
         python_executable=sys.executable,
     )
     fd_result = _run_askpass_over_fd(wrapper, fd_secret, env=fd_env)
     assert fd_result.returncode == 0, fd_result.stderr
     assert fd_result.stdout == f"{fd_secret}\n"
 
-    # 3. C01: UA_SSH_ASKPASS_PYTHON pins the configured interpreter even when a conflicting
+    # 3. UA_SSH_ASKPASS_PYTHON pins the configured interpreter even when a conflicting
     #    python3 appears first on PATH.
     decoy_bin = tmp_path / "decoy_bin"
     decoy_bin.mkdir()
@@ -480,8 +530,8 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     decoy_py3.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
     decoy_py3.chmod(0o755)
     pinned_env = {
+        **broker_fd_env,
         "PATH": f"{decoy_bin}{os.pathsep}{os.defpath}",
-        "UA_SSH_ASKPASS_PYTHON": resolved_py,
     }
     pinned_result = _run_askpass_over_fd(wrapper, "PinnedInterpreterSecret!7", env=pinned_env)
     assert pinned_result.returncode == 0, pinned_result.stderr
@@ -499,7 +549,7 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     assert fallback_result.returncode == 0, fallback_result.stderr
     assert fallback_result.stdout == "PythonFallbackSecret!8\n"
 
-    # 5. C02: Wrapper refuses relative argv[0] even when a decoy _ssh_askpass_helper.py sits in cwd.
+    # 5. Wrapper refuses relative argv[0] even when a decoy _ssh_askpass_helper.py sits in cwd.
     rel_dir = tmp_path / "relative_check"
     rel_dir.mkdir()
     rel_wrapper = rel_dir / "_ssh_askpass_helper.sh"
@@ -545,7 +595,7 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
     assert source_result.returncode == 0, source_result.stderr
     assert source_result.stdout == "SourceTreeSecret!5\n"
 
-    # 9. C05: Unresolvable bare python_executable logs a warning instead of silently falling back.
+    # 9. Unresolvable bare python_executable logs a warning instead of silently falling back.
     test_logger = logging.getLogger("test_ssh_askpass_unresolved")
     with caplog.at_level(logging.WARNING, logger=test_logger.name):
         unresolved_env = ssh_credentials._build_askpass_env(
