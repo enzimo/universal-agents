@@ -957,3 +957,34 @@ def test_inspect_early_nats_auth_respects_secrets_source_empty_env_and_refuses_e
     assert not (root3 / "trust").exists()
     assert "event=config_retired_setting_removed" not in caplog.text
     assert "ext-yaml-secret" not in caplog.text
+
+
+def test_local_nats_enabled_from_empty_env_does_not_leak_os_environ(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passing an explicit empty env dict never falls back to live os.environ."""
+
+    from docker.nats_service import local_nats_enabled_from_env
+    from instance_upgrades.nats_auth_cleanup import detect_external_nats
+
+    monkeypatch.setenv("TEAM_LOCAL_NATS_ENABLED", "false")
+    assert local_nats_enabled_from_env({}, default=True) is True
+    assert (
+        detect_external_nats(
+            {},
+            env_file_values={},
+            ambient_env={},
+            env_file_path=None,
+            config_path=tmp_path / "instance_config.yaml",
+        )
+        is None
+    )
+
+
+def test_nats_endpoint_host_returns_invalid_for_malformed_ipv6_url() -> None:
+    """Malformed bracketed IPv6 URLs return '<invalid>' instead of raising ValueError."""
+
+    from runtime_settings.transport import is_local_nats_endpoint, nats_endpoint_host
+
+    assert nats_endpoint_host("nats://[bad") == "<invalid>"
+    assert is_local_nats_endpoint("nats://[bad") is False

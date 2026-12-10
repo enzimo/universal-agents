@@ -103,7 +103,10 @@ def nats_endpoint_host(endpoint: str) -> str:
     candidate = str(endpoint or "").strip()
     if not candidate:
         return "<empty>"
-    parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+    try:
+        parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+    except ValueError:
+        return "<invalid>"
     return (parsed.hostname or "").strip() or "<invalid>"
 
 
