@@ -12,11 +12,13 @@ echo "Compiling Python sources under ${app_root} to legacy .pyc files..."
 python -m compileall -q -b "${app_root}"
 
 # Every Python program the image starts by file path: docker/entrypoint.sh,
-# docker/run_bundle.py and docker/launch_headless.py find each one through its
-# .pyc, and the agents' code sandbox starts its helper the same way. A program
-# missing here stops the build instead of failing when the container starts.
+# docker/run_bundle.py, docker/launch_headless.py and docker/message_hosts.py
+# find each one through its .pyc, the agents' code sandbox starts its helper
+# the same way, and runtime_hosting/_ssh_askpass_helper.sh dispatches to
+# _ssh_askpass_helper.py or .pyc. A program missing here stops the build
+# instead of failing when the container starts.
 # tests/test_docker_python_entrypoints.py checks that this list names every
-# program those launchers start.
+# program those launchers and helpers start.
 required_entrypoints=(
   "${app_root}/assistant_cli.py"
   "${app_root}/env_secrets.py"
@@ -24,6 +26,7 @@ required_entrypoints=(
   "${app_root}/custom_tools/code_sandbox_exec.py"
   "${app_root}/docker/run_bundle.py"
   "${app_root}/docker/launch_headless.py"
+  "${app_root}/runtime_hosting/_ssh_askpass_helper.py"
 )
 missing_compiled=()
 for source_path in "${required_entrypoints[@]}"; do

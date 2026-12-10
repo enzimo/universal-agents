@@ -57,7 +57,7 @@ _SSH_PID_FILENAME = "ssh.pid"
 _PASSWORD_FIFO_RELATIVE = "./pw.fifo"
 _PEM_HEADER_PREFIX = "-----BEGIN "
 _PEM_FOOTER_PREFIX = "-----END "
-_ASKPASS_HELPER_PATH = Path(__file__).resolve().with_name("_ssh_askpass_helper.py")
+_ASKPASS_HELPER_PATH = Path(__file__).resolve().with_name("_ssh_askpass_helper.sh")
 _ALLOWED_SUBPROCESS_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
 _TOKEN_ALNUM_BYTES = frozenset(
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -74,6 +74,18 @@ _AGENT_KEEPER_CODE = (
 
 SecretFieldResolver = Callable[[str, str, OwnerScopeV1], str | None]
 KnownHostsLineProvider = Callable[[InteractiveSessionV1], tuple[str, str]]
+
+
+def _resolve_askpass_python_executable(python_executable: str | None) -> str | None:
+    """Resolve the broker's configured Python interpreter to a canonical absolute path."""
+
+    if not python_executable:
+        return None
+    candidate = Path(python_executable)
+    if candidate.is_absolute():
+        return str(candidate.resolve())
+    found = shutil.which(python_executable)
+    return str(Path(found).resolve()) if found else None
 
 
 def build_ssh_subprocess_env(
@@ -1272,10 +1284,12 @@ class CatalogSSHCredentialMaterialProvider:
       disk: private keys stream over stdin to ``ssh-add -t <ttl> -``, passphrases
       flow over an inherited pipe FD, and bootstrap passwords flow one-shot over a
       ``0600`` named pipe (FIFO) inside the private session directory.
-    - ``SSH_ASKPASS`` points to the tracked package helper script
-      ``runtime_hosting/_ssh_askpass_helper.py``, so nothing executable is ever
-      written under the instance directory (``noexec`` mounts keep working) and no
-      session-folder path ever appears on any command line.
+    - ``SSH_ASKPASS`` points to the tracked package wrapper
+      ``runtime_hosting/_ssh_askpass_helper.sh`` (which dispatches to sibling
+      ``_ssh_askpass_helper.py`` or compiled ``_ssh_askpass_helper.pyc``), so
+      nothing executable is ever written under the instance directory (``noexec``
+      mounts keep working) and no session-folder path ever appears on any command
+      line.
     - ``ssh-agent`` runs in command mode (``ssh-agent -a ./s <keeper>``) bound to a
       pipe held by the broker so it exits automatically even if the broker dies
       with ``SIGKILL`` on setgid-``_ssh`` hosts where ``PR_SET_PDEATHSIG`` is
@@ -1446,13 +1460,17 @@ class CatalogSSHCredentialMaterialProvider:
                 daemon=True,
             )
             writer_thread.start()
+            askpass_env: dict[str, str] = {
+                "SSH_ASKPASS": str(_ASKPASS_HELPER_PATH),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "DISPLAY": "none",
+                "UA_SSH_ASKPASS_FIFO": _PASSWORD_FIFO_RELATIVE,
+            }
+            resolved_python = _resolve_askpass_python_executable(self.python_executable)
+            if resolved_python:
+                askpass_env["UA_SSH_ASKPASS_PYTHON"] = resolved_python
             yield SSHAskpassContext(
-                env={
-                    "SSH_ASKPASS": str(_ASKPASS_HELPER_PATH),
-                    "SSH_ASKPASS_REQUIRE": "force",
-                    "DISPLAY": "none",
-                    "UA_SSH_ASKPASS_FIFO": _PASSWORD_FIFO_RELATIVE,
-                },
+                env=askpass_env,
                 working_dir=session_dir,
                 touched_secrets=(password,),
             )
@@ -1716,6 +1734,9 @@ class CatalogSSHCredentialMaterialProvider:
                 extra_env["SSH_ASKPASS_REQUIRE"] = "force"
                 extra_env["DISPLAY"] = "none"
                 extra_env["UA_SSH_ASKPASS_FD"] = str(r_fd)
+                resolved_python = _resolve_askpass_python_executable(self.python_executable)
+                if resolved_python:
+                    extra_env["UA_SSH_ASKPASS_PYTHON"] = resolved_python
                 pass_fds = (r_fd,)
             else:
                 extra_env["SSH_ASKPASS_REQUIRE"] = "never"
