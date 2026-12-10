@@ -429,8 +429,9 @@ supported, because it may not read what a newer one saved.
     `event=upgrade_removed_nats_auth_env_vars`) and drops retired
     `transport.nats_user`, `transport.nats_password`, and
     `transport.credentials_file` settings during the configuration upgrade
-    (`instance_config.yaml` schema 17, `config.yaml` schema 15;
-    `event=config_retired_setting_removed`). If your Compose file or Docker
+    (`instance_config.yaml` schema 17; `event=config_retired_setting_removed`;
+    source-run `config.yaml` schema 15 still refuses non-empty values until
+    they are removed). If your Compose file or Docker
     secrets still pass any of those variables in the container environment, the
     launcher strips them before starting NATS or any child process and logs a
     warning (`event=bundled_nats_ignored_removed_auth_env_vars`) so you can
@@ -446,9 +447,10 @@ supported, because it may not read what a newer one saved.
     `NATS_CREDENTIALS_FILE`, or `*_FILE` variables from `team.env`, Compose
     files, and Docker secrets, and remove any non-empty `transport.nats_user`,
     `transport.nats_password`, or `transport.credentials_file` fields from
-    `instance_config.yaml` before starting 0.10 (external NATS deployments and
-    team-transfer `settings` v25 refuse non-empty legacy NATS auth settings at
-    startup before modifying any files on disk). Prepare the server in operator
+    `instance_config.yaml` before starting 0.10 (external NATS deployments
+    refuse non-empty legacy NATS auth variables and fields at startup before
+    modifying any files on disk; team-transfer imports drop those retired
+    fields from older `settings` exports automatically). Prepare the server in operator
     mode first (drain
     any queued 0.9 `<prefix>_WORK` work before switching to a fresh operator
     account, since streams in an old non-operator account are not visible in

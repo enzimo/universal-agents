@@ -1209,7 +1209,7 @@ JetStream-backed delivery where configured. Verify:
   `*_FILE` forms, `NATS_CREDENTIALS_FILE`, and
   `transport.nats_user`/`transport.nats_password`/`transport.credentials_file`)
   was removed in 0.10. Bundled-NATS upgrades remove retired entries from
-  `team.env` and 0.9 configuration files automatically and strip legacy
+  `team.env` and the saved `instance_config.yaml` automatically and strip legacy
   container variables with a warning so you can remove them from your Compose
   file or Docker secrets; external NATS setups and direct non-bundled starts
   refuse startup before modifying disk state if any retired variable or field
