@@ -454,7 +454,7 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
         assert ssh_credentials._resolve_askpass_python_executable(bare_py_name) == resolved_py
         assert ssh_credentials._resolve_askpass_python_executable("nonexistent-ua-python-binary-test") is None
 
-    # Verify CatalogSSHCredentialMaterialProvider.prepare_password_askpass populates UA_SSH_ASKPASS_PYTHON.
+    # Verify both broker askpass call sites populate UA_SSH_ASKPASS_PYTHON (FIFO and FD).
     provider = ssh_credentials.CatalogSSHCredentialMaterialProvider(
         ephemeral_base_dir=tmp_path / "ephemeral_ssh",
         secret_resolver=lambda _key, _field, _owner: "ProviderAskpassSecret!42",
@@ -465,6 +465,31 @@ def test_ssh_askpass_wrapper_in_zero_py_stripped_tree_fifo_fd_and_hardening(
         assert provider_askpass.env["SSH_ASKPASS"] == str(ssh_credentials._ASKPASS_HELPER_PATH)
         assert provider_askpass.env["UA_SSH_ASKPASS_FIFO"] == "./pw.fifo"
         assert provider_askpass.env["UA_SSH_ASKPASS_PYTHON"] == resolved_py
+
+    captured_ssh_add: dict[str, object] = {}
+
+    def _fake_ssh_add_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_ssh_add["env"] = kwargs["env"]
+        captured_ssh_add["pass_fds"] = kwargs["pass_fds"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ssh_credentials.subprocess, "run", _fake_ssh_add_run)
+        provider._load_key_into_agent(
+            session_dir=tmp_path,
+            private_key="fake-private-key\n",
+            passphrase="fake-passphrase",
+            lifetime_seconds=60,
+            scrubber=ssh_credentials.SessionSecretScrubber(),
+        )
+    ssh_add_env = captured_ssh_add["env"]
+    assert isinstance(ssh_add_env, dict)
+    ssh_add_pass_fds = captured_ssh_add["pass_fds"]
+    assert isinstance(ssh_add_pass_fds, tuple) and len(ssh_add_pass_fds) == 1
+    assert ssh_add_env["SSH_ASKPASS"] == str(ssh_credentials._ASKPASS_HELPER_PATH)
+    assert ssh_add_env["UA_SSH_ASKPASS_PYTHON"] == resolved_py
+    assert ssh_add_env["UA_SSH_ASKPASS_FD"] == str(ssh_add_pass_fds[0])
+    assert int(ssh_add_env["UA_SSH_ASKPASS_FD"]) >= 3
 
     # 1. FIFO mode in zero-.py stripped tree with session cwd, built via _build_askpass_env.
     session_dir = tmp_path / "session"
