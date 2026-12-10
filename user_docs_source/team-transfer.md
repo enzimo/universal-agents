@@ -338,7 +338,7 @@ kept as they were:
 - Agent types, agent ids, person ids, grant ids and your schedules' ids keep
   theirs. Ids the team builds from its own id follow the new one: the
   built-in maintenance schedule's id and name, and a hosted MCP server's id
-  and address. An agent type over 24 characters is still refused; rename it
+  and address. An agent type over 25 characters is still refused; rename it
   on the old instance and export again.
 - An external operator-mode NATS server uses team-agnostic account signing keys
   and wildcard partition mappings; the destination installation authority mints

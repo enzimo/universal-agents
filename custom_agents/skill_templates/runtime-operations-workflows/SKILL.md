@@ -387,14 +387,17 @@ the old one on the same data folder and settings (with the installer, the
 original install command with all its options plus `--replace`), after reading
 the skipped releases' Breaking Changes and the page's limits (from 0.9.3 or
 earlier the team transfer is the way; from 0.9.6 or earlier, schedule changes
-waiting in the Inbox are decided first; from 0.9 to 0.10, the team id and agent
-types must fit 24 characters and waiting agent ids 32 (an instance keeps its
+waiting in the Inbox are decided first; from 0.9 to 0.10, the team id must fit
+24 characters, agent types 25, and waiting agent ids 32 (an instance keeps its
 team id, so a team whose id does not fit moves through the team transfer under
 a new team id the owner chooses at import; a team transfer keeps agent types,
-so rename a long one on 0.9 before exporting), remove any legacy `NATS_USER`,
-`NATS_PASSWORD`, and `NATS_CREDENTIALS_FILE` (and `*_FILE`) variables from `team.env`, Compose, and
-Docker secrets (shared NATS login was deleted in 0.10 and is refused at
-startup), each team needs about 3 GiB of disk room for its message streams
+so rename a long one on 0.9 before exporting), shared NATS login (`NATS_USER`,
+`NATS_PASSWORD`, `NATS_CREDENTIALS_FILE`, and `*_FILE`) was deleted in 0.10
+(bundled-NATS upgrades remove retired entries from `team.env` and 0.9 config
+automatically and strip/warn on legacy Compose or Docker-secret variables so
+the operator can clean them up, while external NATS setups refuse startup before
+changing files until all legacy NATS auth variables and config fields are
+removed), each team needs about 3 GiB of disk room for its message streams
 (free space plus messages the bundled NATS server already stores count toward
 that; freeing space means other files on the disk),
 an external NATS server must be configured in operator mode via

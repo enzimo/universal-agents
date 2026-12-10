@@ -937,7 +937,7 @@ async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_clean
         _stop_proc(proc_10)
 
 
-# -- F9 (F5-08, F-07) & A1: External refusal vs bundled automatic cleanup in launch_headless -----
+# -- External refusal vs bundled automatic cleanup in launch_headless ----------------------------
 
 
 @pytest.mark.parametrize(
@@ -1005,7 +1005,7 @@ def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
 def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_secrets_source_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C30 + C03: without --env, launch_headless.main() resolves the env file via resolve_env_file_path:
+    """Without --env, launch_headless.main() resolves the env file via resolve_env_file_path:
     (1) external NATS + launch.env_file_path pointing to custom env file with NATS_USER refuses before
     disk mutation; (2) empty launch.env_file_path ignores a stray team.env without modifying or
     refusing it; (3) launch.secrets_source: environment ignores a stale team.env."""
@@ -1053,7 +1053,7 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
     assert not (root1 / "trust").exists()
     assert not (root1 / "state" / "upgrades" / "protocol1-ids.json").exists()
 
-    # Case 2 (C03): split config + empty launch.env_file_path -> stray team.env is neither read nor edited.
+    # Case 2: split config + empty launch.env_file_path -> stray team.env is neither read nor edited.
     cfg_dir2 = tmp_path / "cfg_case2"
     cfg_dir2.mkdir()
     root2 = tmp_path / "inst_case2"
@@ -1114,7 +1114,7 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
 def test_launch_headless_bundled_upgrade_cleans_team_env_config_and_ambient_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A1: direct launch_headless.main() with bundled/local NATS strips team.env in place (0600,
+    """Direct launch_headless.main() with bundled/local NATS strips team.env in place (0600,
     preserving comments and other keys), drops non-empty retired transport auth fields on 0.9
     config upgrade, and strips/warns on ambient container NATS auth vars before load_for_process."""
 

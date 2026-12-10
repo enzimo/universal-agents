@@ -147,7 +147,7 @@ def test_merge_env_file_preserves_owner_when_root_and_falls_back_on_ebusy_bind_m
 def test_merge_env_file_preserves_symlink_and_falls_back_when_dir_unwritable_or_other_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C08: symlinked env files keep the symlink intact while updating the target; EACCES on
+    """Symlinked env files keep the symlink intact while updating the target; EACCES on
     temp-file creation and non-root writes to another uid's file fall back in place."""
 
     secrets_dir = tmp_path / "secrets"

@@ -50,9 +50,15 @@ def test_validate_agent_type_name_allows_25_chars_and_refuses_26_chars(caplog) -
     with pytest.raises(ValueError, match="3-25"):
         validate_agent_type_name("BackgroundOperationsAgents")
 
-    # C05: historical stored provisioning receipts for removed 0.9 specialists (>25 chars)
-    # remain readable with a warning rather than failing Pydantic validation after upgrade.
+    # Historical stored provisioning receipts for removed 0.9 specialists (>25 chars)
+    # remain readable with a once-per-type warning rather than failing validation after upgrade.
+    from custom_agents import team_composition as team_composition_module
+
     historical_name = "HistoricalRemovedSpecialistAgent"
+    team_composition_module._LOGGED_OVER_CAP_STORED_AGENT_TYPES.discard(historical_name)
+    with pytest.raises(ValueError, match="3-64"):
+        validate_stored_agent_type_name("1invalid")
+
     with caplog.at_level(logging.WARNING, logger="custom_agents.team_composition"):
         assert validate_stored_agent_type_name(historical_name) == historical_name
         record = GeneratedAgentProvisioningRecordV1(
@@ -76,4 +82,6 @@ def test_validate_agent_type_name_allows_25_chars_and_refuses_26_chars(caplog) -
             rolled_back_at_utc=datetime(2026, 7, 21, 13, tzinfo=timezone.utc),
         )
     assert record.agent_type == historical_name
-    assert "event=stored_agent_type_over_cap" in caplog.text
+    assert caplog.text.count("event=stored_agent_type_over_cap") == 1
+    assert f"agent_type={historical_name}" in caplog.text
+    assert f"'{historical_name}'" not in caplog.text

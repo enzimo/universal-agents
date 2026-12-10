@@ -781,8 +781,8 @@ def test_a_query_postgresql_refuses_is_shown_in_its_own_words_without_the_passwo
             conn.execute(f"DROP ROLE {role}")
 
 
-def test_c05_roster_agent_types_over_25_chars_are_refused_before_upgrade(tmp_path: Path) -> None:
-    """C05: an orphan >25-char agent type in control/TEAM_AGENTS.yaml (startup or ephemeral) is
+def test_roster_agent_type_over_cap_is_refused_before_upgrade(tmp_path: Path) -> None:
+    """An orphan >25-char agent type in control/TEAM_AGENTS.yaml (startup or ephemeral) is
     caught by protocol1_ids BEFORE config upgrade, while BackgroundOperationsAgent (25 chars) passes."""
 
     config, storage = _config(tmp_path, team=TEAM, types=(AT_TYPE_CAP,)), _sqlite(tmp_path)

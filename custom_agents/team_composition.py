@@ -30,8 +30,9 @@ DEFAULT_TEAM_COMPOSITION_PATH = TEAM_COMPOSITION_FILENAME
 # Relative to control/, which the agent catalog scans for agent_bundles/.
 GENERATED_AGENT_BUNDLE_DIR = f"{AGENT_BUNDLES_DIRNAME}/{GENERATED_AGENT_BUNDLES_DIRNAME}"
 _AGENT_TYPE_PATTERN = re.compile(rf"\A[A-Za-z][A-Za-z0-9_]{{2,{AGENT_TYPE.cap - 1}}}\Z")
-# Historical pre-0.10 generated receipts may name removed 26-64 char specialists (C05).
+# Historical pre-0.10 generated receipts may name removed 26-64 char specialists.
 _STORED_AGENT_TYPE_PATTERN = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{2,63}\Z")
+_LOGGED_OVER_CAP_STORED_AGENT_TYPES: set[str] = set()
 # The removed capability-attachment section (access plan Phase 7). Tools now
 # follow grants, so a roster that still has it is refused, not rewritten.
 REMOVED_ATTACHMENTS_KEY = "approved_attachments"
@@ -191,13 +192,13 @@ def validate_stored_agent_type_name(value: str) -> str:
     normalized = str(value or "").strip()
     if not _STORED_AGENT_TYPE_PATTERN.fullmatch(normalized):
         raise ValueError(
-            f"agent type names must start with a letter and contain 3-{AGENT_TYPE.cap} letters, numbers, or underscores."
+            "stored agent type names must start with a letter and contain 3-64 letters, numbers, or underscores."
         )
-    if len(normalized) > AGENT_TYPE.cap:
+    if len(normalized) > AGENT_TYPE.cap and normalized not in _LOGGED_OVER_CAP_STORED_AGENT_TYPES:
+        _LOGGED_OVER_CAP_STORED_AGENT_TYPES.add(normalized)
         LOGGER.warning(
-            "Stored provisioning receipt references historical agent type %r (%s chars, over protocol 1 cap %s). "
-            "event=stored_agent_type_over_cap agent_type=%s",
-            normalized,
+            "Stored provisioning receipt references a historical agent type longer than the protocol 1 cap "
+            "(%s chars, max %s). event=stored_agent_type_over_cap agent_type=%s",
             len(normalized),
             AGENT_TYPE.cap,
             normalized,

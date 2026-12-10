@@ -518,7 +518,7 @@ def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_ref
 def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_launch_headless(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A1 + C02: real bundled 0.9 upgrade with non-empty transport.nats_password in v16 YAML,
+    """Real bundled 0.9 upgrade with non-empty transport.nats_password in v16 YAML,
     NATS_USER/NATS_PASSWORD in team.env (0600 + comments), and NATS_USER/NATS_PASSWORD_FILE in
     ambient os.environ cleans everything, leaks zero legacy vars to NATS/Postgres/headless, and
     hands off cleanly to launch_headless.main() with no second strip warning."""
@@ -625,7 +625,7 @@ def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_l
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert "event=upgrade_removed_nats_auth_env_vars" in caplog.text
     assert "event=bundled_nats_ignored_removed_auth_env_vars" in caplog.text
-    # C10: config_retired_setting_removed logged exactly once (at the real upgrade write).
+    # config_retired_setting_removed is logged once, at the real upgrade write.
     assert caplog.text.count("event=config_retired_setting_removed") == 1
     for secret in ("team-env-secret", "yaml-secret", "compose-user", "/run/secrets/nats_password"):
         assert secret not in caplog.text
@@ -642,7 +642,7 @@ def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_l
         assert var not in captured_headless_env
     assert captured_headless_env["TEAM_LOCAL_NATS_ENABLED"] == "false"
 
-    # 4. C02 handoff: running launch_headless.main() with the exact captured env & argv
+    # 4. Handoff: running launch_headless.main() with the exact captured env & argv
     #    passes the early check cleanly with no external refusal and no second strip warning.
     caplog.clear()
     for var in all_six:

@@ -180,8 +180,8 @@ async def test_onboarding_refuses_agent_types_and_asks_for_a_team_id_when_an_exp
     assert sorted(path.name for path in root.iterdir()) == ["import"], "no review folder, nothing written"
 
 
-def test_c05_import_refuses_over_25_char_roster_entry_with_protocol1_id_message_first(tmp_path: Path) -> None:
-    """C05: an export carrying an over-25-char entry in control/TEAM_AGENTS.yaml is refused by
+def test_import_refuses_over_cap_roster_entry_with_protocol1_id_message_first(tmp_path: Path) -> None:
+    """An export carrying an over-25-char entry in control/TEAM_AGENTS.yaml is refused by
     team_transfer.protocol1_ids BEFORE control-section validation or writing anything."""
 
     from assistant_gateway.bootstrap import bootstrap_instance

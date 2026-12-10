@@ -217,7 +217,7 @@ def agent_types_over_cap(
     """Agent types protocol 1 cannot carry, each once with where it is defined, named and started.
 
     ``definitions`` are the catalog's ``(type, defining file)`` pairs; ``roster_types`` are
-    ``(type, roster file)`` pairs from ``control/TEAM_AGENTS.yaml`` (C05); ``startup_types``
+    ``(type, roster file)`` pairs from ``control/TEAM_AGENTS.yaml``; ``startup_types``
     the types ``gateway.startup_agents`` in ``config_path`` names that do not fit
     (``startup_types_over_cap``).
     """
@@ -242,7 +242,7 @@ def roster_agent_types_from_yaml(roster_path: Path, *, label: str | None = None)
 
     Used by ``protocol1_ids`` and ``team_transfer.protocol1_ids`` so an over-cap roster entry
     is refused with the standard id-cap message BEFORE any disk mutation instead of failing
-    later in ``load_team_composition`` (C05).
+    later in ``load_team_composition``.
     """
 
     if not roster_path.is_file():
