@@ -88,6 +88,33 @@ def _resolve_askpass_python_executable(python_executable: str | None) -> str | N
     return str(Path(found).resolve()) if found else None
 
 
+def _build_askpass_env(
+    mode_key: str,
+    mode_value: str,
+    *,
+    python_executable: str | None,
+    logger: logging.Logger = _LOGGER,
+) -> dict[str, str]:
+    """Build the broker-private environment variables for one SSH_ASKPASS invocation."""
+
+    env: dict[str, str] = {
+        "SSH_ASKPASS": str(_ASKPASS_HELPER_PATH),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "DISPLAY": "none",
+        mode_key: mode_value,
+    }
+    resolved_python = _resolve_askpass_python_executable(python_executable)
+    if resolved_python:
+        env["UA_SSH_ASKPASS_PYTHON"] = resolved_python
+    elif python_executable:
+        logger.warning(
+            "Configured SSH askpass Python interpreter could not be resolved; "
+            "falling back to PATH lookup. event=ssh_askpass_python_unresolved python_executable=%s",
+            python_executable,
+        )
+    return env
+
+
 def build_ssh_subprocess_env(
     *,
     extra: Mapping[str, str] | None = None,
@@ -1460,15 +1487,12 @@ class CatalogSSHCredentialMaterialProvider:
                 daemon=True,
             )
             writer_thread.start()
-            askpass_env: dict[str, str] = {
-                "SSH_ASKPASS": str(_ASKPASS_HELPER_PATH),
-                "SSH_ASKPASS_REQUIRE": "force",
-                "DISPLAY": "none",
-                "UA_SSH_ASKPASS_FIFO": _PASSWORD_FIFO_RELATIVE,
-            }
-            resolved_python = _resolve_askpass_python_executable(self.python_executable)
-            if resolved_python:
-                askpass_env["UA_SSH_ASKPASS_PYTHON"] = resolved_python
+            askpass_env = _build_askpass_env(
+                "UA_SSH_ASKPASS_FIFO",
+                _PASSWORD_FIFO_RELATIVE,
+                python_executable=self.python_executable,
+                logger=self.logger,
+            )
             yield SSHAskpassContext(
                 env=askpass_env,
                 working_dir=session_dir,
@@ -1730,13 +1754,14 @@ class CatalogSSHCredentialMaterialProvider:
                     os.write(w_fd, f"{passphrase}\n".encode("utf-8"))
                 finally:
                     os.close(w_fd)
-                extra_env["SSH_ASKPASS"] = str(_ASKPASS_HELPER_PATH)
-                extra_env["SSH_ASKPASS_REQUIRE"] = "force"
-                extra_env["DISPLAY"] = "none"
-                extra_env["UA_SSH_ASKPASS_FD"] = str(r_fd)
-                resolved_python = _resolve_askpass_python_executable(self.python_executable)
-                if resolved_python:
-                    extra_env["UA_SSH_ASKPASS_PYTHON"] = resolved_python
+                extra_env.update(
+                    _build_askpass_env(
+                        "UA_SSH_ASKPASS_FD",
+                        str(r_fd),
+                        python_executable=self.python_executable,
+                        logger=self.logger,
+                    )
+                )
                 pass_fds = (r_fd,)
             else:
                 extra_env["SSH_ASKPASS_REQUIRE"] = "never"
