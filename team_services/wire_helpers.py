@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.values import parse_timestamp
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
-AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
+AGENT_TYPE_RE = re.compile(rf"\A[A-Za-z0-9][A-Za-z0-9_-]{{0,{AGENT_TYPE.cap - 1}}}\Z")
 RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 DEFAULT_MESSAGE_MAX_CHARS = 500

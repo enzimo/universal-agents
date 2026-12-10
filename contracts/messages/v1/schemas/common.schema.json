@@ -34,9 +34,9 @@
       "maxLength": 16384
     },
     "agent_type": {
-      "description": "A kind of agent, which also names its worker pool: one NATS subject token of at most 24 characters, which a host's credential names in each pool's grants (README, \"Credential size\").",
+      "description": "A kind of agent, which also names its worker pool: one NATS subject token of at most 25 characters, which a host's credential names in each pool's grants (README, \"Credential size\").",
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$"
     },
     "session_id": {
       "description": "One run of an agent on one host, named by its agent session certificate. A restart or a move starts a new session.",

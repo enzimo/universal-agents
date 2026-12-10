@@ -31,6 +31,8 @@ PASSPHRASE = "correct horse battery staple"
 SECTIONS = (SettingsSection(), ControlSection())
 FITS = "team_" + "a" * 19  # 24 characters, protocol 1's cap
 TOO_LONG = "team_" + "a" * 20  # 25
+FITS_TYPE = "BackgroundOperationsAgent"  # 25 characters, protocol 1's agent_type cap
+OVER_TYPE = "BackgroundOperationsAgents"  # 26 characters
 LONG_TYPE = "TravelPlannerForTheWholeTeam"  # 28
 
 
@@ -118,13 +120,26 @@ def test_a_team_id_of_24_characters_is_imported(tmp_path: Path) -> None:
     assert (target / "instance_config.yaml").is_file()
 
 
-def test_an_agent_type_over_24_characters_is_refused_naming_where_it_is_defined(tmp_path: Path) -> None:
+def test_an_agent_type_of_25_characters_is_imported_while_26_characters_is_refused(tmp_path: Path) -> None:
+    target = tmp_path / "new_25"
+    _import(_export(tmp_path / "exp25", FITS, agent_type=FITS_TYPE), target, dry_run=False)
+    assert (target / "instance_config.yaml").is_file()
+
+    with pytest.raises(TransferError) as refused:
+        _import(_export(tmp_path / "exp26", FITS, agent_type=OVER_TYPE), tmp_path / "new_26")
+    assert (
+        f"The agent type {OVER_TYPE!r} (defined in control/agent_bundles/long) is 26 characters long; "
+        "protocol 1 allows at most 25."
+    ) in str(refused.value)
+
+
+def test_an_agent_type_over_25_characters_is_refused_naming_where_it_is_defined(tmp_path: Path) -> None:
     with pytest.raises(TransferError) as refused:
         _import(_export(tmp_path, FITS, agent_type=LONG_TYPE), tmp_path / "new")
 
     message = str(refused.value)
     assert (f"The agent type {LONG_TYPE!r} (defined in control/agent_bundles/long) is 28 characters long; protocol 1 "
-            "allows at most 24. On the instance this export came from, rename it to at most 24 letters") in message
+            "allows at most 25. On the instance this export came from, rename it to at most 25 letters") in message
     assert message.endswith("Then export the team again and import the new export.")
     assert "team id" not in message.split("\n", 1)[1], "the team id fits"
 
@@ -163,3 +178,43 @@ async def test_onboarding_refuses_agent_types_and_asks_for_a_team_id_when_an_exp
     assert opened.status == 400 and all(sentence in body["error"] for sentence in refused), body["error"]
     assert body["error"].startswith("This export's team cannot be imported into this version")
     assert sorted(path.name for path in root.iterdir()) == ["import"], "no review folder, nothing written"
+
+
+def test_c05_import_refuses_over_25_char_roster_entry_with_protocol1_id_message_first(tmp_path: Path) -> None:
+    """C05: an export carrying an over-25-char entry in control/TEAM_AGENTS.yaml is refused by
+    team_transfer.protocol1_ids BEFORE control-section validation or writing anything."""
+
+    from assistant_gateway.bootstrap import bootstrap_instance
+    import yaml
+
+    path, config = new_instance(tmp_path / "src", "old", FITS)
+    bootstrap_instance(config)
+    config.layout.team_composition_path.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 4,
+                "startup_agents": {"mode": "merge", "agents": []},
+                "ephemeral_agents": {"agent_types": {OVER_TYPE: {"enabled": True}}},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "exports" / "roster.uatransfer"
+    out.parent.mkdir(exist_ok=True)
+    export_team(
+        export_source(path),
+        out,
+        PASSPHRASE,
+        owner_person_id="usr_owner",
+        sections=SECTIONS,
+        key_derivation=new_key_derivation(opslimit=1, memlimit=8192),
+    )
+
+    target = tmp_path / "dest"
+    with pytest.raises(TransferError) as refused:
+        _import(out, target, dry_run=False)
+    assert "event=team_import_ids_over_caps" in str(refused.value)
+    assert f"The agent type {OVER_TYPE!r}" in str(refused.value)
+    assert "protocol 1 allows at most 25" in str(refused.value)
+    assert not target.exists() or not any(target.iterdir())

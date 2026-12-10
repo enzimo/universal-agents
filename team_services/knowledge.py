@@ -14,7 +14,7 @@ They run on the team's database through ``knowledge_base.service``:
 - **Editors are named by reference.** A person who changed something is named by their
   opaque person reference; the gateway turns it into "You" or a display name, and a person
   the people records no longer hold (someone who left) has none and is shown as "A team
-  member". An agent is named by its type, capped at 24 characters (plan decision 56); a
+  member". An agent is named by its type, capped at 25 characters (``custom_messages.wire.ids.AGENT_TYPE``); a
   longer one is shown as "Agent" and logged once (``_agent_editor``).
 - **A change is carried out once.** Its receipt is stored with the change, in its
   transaction: what it changed, by id, and the review kinds the person confirmed, never
@@ -38,7 +38,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable, Optional, cast
@@ -51,6 +50,7 @@ from custom_messages.contracts.control_v1 import KnowledgeCommandAction, Knowled
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.ids import AGENT_ID
+from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import KINDS
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES
 from custom_transport.protocol1.blobs import BlobOwner, BlobStoreFull, BlobTooLarge
@@ -118,7 +118,6 @@ _MESSAGE_MAX = 500
 HISTORY_MAX = 50
 FLAGS_MAX = 100
 MORE_FLAGS_TEXT = "Only the first {shown} of {total:,} flagged places are listed."
-_CONTRACT_AGENT_TYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,23}")
 AGENT_FALLBACK_TYPE = "Agent"
 
 _OUTCOMES = {CODE_INVALID: "invalid_request", CODE_DISABLED: "feature_off", CODE_MERGED: "merged"}
@@ -465,7 +464,7 @@ class KnowledgeOperations:
             )
         bound = authority.token.bound_to
         agent_id = raw_agent
-        agent_type = raw_type if _CONTRACT_AGENT_TYPE.fullmatch(raw_type) else AGENT_FALLBACK_TYPE
+        agent_type = raw_type if AGENT_TYPE.fits(raw_type) else AGENT_FALLBACK_TYPE
         schedule_id = authority.token.schedule_id if isinstance(authority.token.schedule_id, str) else None
         person_ref = authority.token.person
         if not isinstance(person_ref, str):
@@ -700,14 +699,14 @@ class KnowledgeOperations:
         return {"kind": "system"}
 
     def _agent_editor(self, agent_type: str) -> dict[str, Any]:
-        if _CONTRACT_AGENT_TYPE.fullmatch(agent_type or ""):
+        if AGENT_TYPE.fits(agent_type or ""):
             return {"kind": "agent", "agent_type": agent_type}
         if agent_type and agent_type not in self._long_agent_types:
             self._long_agent_types.add(agent_type)
             self._logger.warning(
-                "An agent type the message contract cannot carry (at most 24 letters, digits, _ or "
+                "An agent type the message contract cannot carry (at most %s letters, digits, _ or "
                 "-) is shown in Web Chat as %r. event=team_knowledge_agent_type_not_shown "
-                "agent_type=%s", AGENT_FALLBACK_TYPE, agent_type,
+                "agent_type=%s", AGENT_TYPE.cap, AGENT_FALLBACK_TYPE, agent_type,
             )
         return {"kind": "agent", "agent_type": AGENT_FALLBACK_TYPE}
 

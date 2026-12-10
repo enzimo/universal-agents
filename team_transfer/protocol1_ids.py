@@ -1,7 +1,8 @@
 """A fresh import refuses, before it writes anything, a team whose ids protocol 1 cannot carry.
 
 Why (G1 of pull request 152's review): protocol 1 carries the team id and each agent type in
-message addresses, with a cap of 24 characters each (``custom_messages.wire.ids``). The
+message addresses, with a cap of 24 characters for a team id and 25 for an agent type
+(``custom_messages.wire.ids``). The
 launcher's id check (``instance_upgrades.protocol1_ids``) refuses an instance whose ids do
 not fit at its first start, but after an import that comes once the whole team is written
 and onboarding has ended, with advice meant for an instance upgraded in place. A transfer

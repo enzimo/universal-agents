@@ -43,7 +43,7 @@ from docker.nats_service import (
     LOCAL_NATS_ENABLED_ENV,
     NATS_SERVERS_ENV,
     NATS_URL_ENV,
-    env_bool,
+    local_nats_enabled_from_env,
 )
 from instance_upgrades.protocol1_ids import load_saved_for_check
 from internal_credentials import _env_line_key, merge_env_file
@@ -132,14 +132,14 @@ def detect_external_nats(
     """Return the deciding external-NATS signal, or ``None`` when bundled/local NATS is active."""
 
     env_source = str(env_file_path) if env_file_path is not None else "the env file"
-    ambient_toggle = str(ambient_env.get(LOCAL_NATS_ENABLED_ENV) or "").strip()
-    file_toggle = str(env_file_values.get(LOCAL_NATS_ENABLED_ENV) or "").strip()
-    if ambient_toggle:
-        if not env_bool(ambient_env, LOCAL_NATS_ENABLED_ENV, True):
-            return ExternalNatsReason(LOCAL_NATS_ENABLED_ENV, "the container environment")
-    elif file_toggle:
-        if not env_bool(env_file_values, LOCAL_NATS_ENABLED_ENV, True):
-            return ExternalNatsReason(LOCAL_NATS_ENABLED_ENV, env_source)
+    combined_toggle_env = {**env_file_values, **ambient_env}
+    if not local_nats_enabled_from_env(combined_toggle_env, default=True):
+        source = (
+            "the container environment"
+            if LOCAL_NATS_ENABLED_ENV in ambient_env
+            else env_source
+        )
+        return ExternalNatsReason(LOCAL_NATS_ENABLED_ENV, source)
 
     if (
         layout is not None

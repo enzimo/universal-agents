@@ -7,6 +7,7 @@ write (runtime_settings.instance_layout).
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 import re
 from typing import Any
@@ -14,18 +15,23 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from custom_messages.wire.ids import AGENT_TYPE
 from runtime_settings.instance_layout import (
     AGENT_BUNDLES_DIRNAME,
     GENERATED_AGENT_BUNDLES_DIRNAME,
     TEAM_COMPOSITION_FILENAME,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 
 TEAM_COMPOSITION_SCHEMA_VERSION = 4
 DEFAULT_TEAM_COMPOSITION_PATH = TEAM_COMPOSITION_FILENAME
 # Relative to control/, which the agent catalog scans for agent_bundles/.
 GENERATED_AGENT_BUNDLE_DIR = f"{AGENT_BUNDLES_DIRNAME}/{GENERATED_AGENT_BUNDLES_DIRNAME}"
-_AGENT_TYPE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,63}")
+_AGENT_TYPE_PATTERN = re.compile(rf"\A[A-Za-z][A-Za-z0-9_]{{2,{AGENT_TYPE.cap - 1}}}\Z")
+# Historical pre-0.10 generated receipts may name removed 26-64 char specialists (C05).
+_STORED_AGENT_TYPE_PATTERN = re.compile(r"\A[A-Za-z][A-Za-z0-9_]{2,63}\Z")
 # The removed capability-attachment section (access plan Phase 7). Tools now
 # follow grants, so a roster that still has it is refused, not rewritten.
 REMOVED_ATTACHMENTS_KEY = "approved_attachments"
@@ -174,7 +180,27 @@ def validate_agent_type_name(value: str) -> str:
     normalized = str(value or "").strip()
     if not _AGENT_TYPE_PATTERN.fullmatch(normalized):
         raise ValueError(
-            "agent type names must start with a letter and contain 3-64 letters, numbers, or underscores."
+            f"agent type names must start with a letter and contain 3-{AGENT_TYPE.cap} letters, numbers, or underscores."
+        )
+    return normalized
+
+
+def validate_stored_agent_type_name(value: str) -> str:
+    """Validate an agent type name on a stored provisioning receipt (allows historical 26-64 char records)."""
+
+    normalized = str(value or "").strip()
+    if not _STORED_AGENT_TYPE_PATTERN.fullmatch(normalized):
+        raise ValueError(
+            f"agent type names must start with a letter and contain 3-{AGENT_TYPE.cap} letters, numbers, or underscores."
+        )
+    if len(normalized) > AGENT_TYPE.cap:
+        LOGGER.warning(
+            "Stored provisioning receipt references historical agent type %r (%s chars, over protocol 1 cap %s). "
+            "event=stored_agent_type_over_cap agent_type=%s",
+            normalized,
+            len(normalized),
+            AGENT_TYPE.cap,
+            normalized,
         )
     return normalized
 

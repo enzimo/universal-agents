@@ -8,6 +8,8 @@ from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprov
 
 from custom_agents.team_composition import (
     TeamCompositionConfig,
+    validate_agent_type_name,
+    validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
 from runtime_settings.instance_layout import InstanceLayout
@@ -37,3 +39,41 @@ def test_generated_agent_bundle_requires_overwrite(tmp_path: Path) -> None:
 
     with pytest.raises(FileExistsError):
         write_generated_agent_bundle(**kwargs)
+
+
+def test_validate_agent_type_name_allows_25_chars_and_refuses_26_chars(caplog) -> None:
+    import logging
+
+    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+
+    assert validate_agent_type_name("BackgroundOperationsAgent") == "BackgroundOperationsAgent"
+    with pytest.raises(ValueError, match="3-25"):
+        validate_agent_type_name("BackgroundOperationsAgents")
+
+    # C05: historical stored provisioning receipts for removed 0.9 specialists (>25 chars)
+    # remain readable with a warning rather than failing Pydantic validation after upgrade.
+    historical_name = "HistoricalRemovedSpecialistAgent"
+    with caplog.at_level(logging.WARNING, logger="custom_agents.team_composition"):
+        assert validate_stored_agent_type_name(historical_name) == historical_name
+        record = GeneratedAgentProvisioningRecordV1(
+            provisioning_id="generated_agent_provisioning_hist",
+            change_id="generated_agent_hist_1",
+            plan_digest="a" * 64,
+            status="rolled_back",
+            agent_type=historical_name,
+            team_id="team_hist",
+            owner_canonical_user_id="usr_owner",
+            actor_principal_id="agent_lead",
+            default_tools=("fn:schedules",),
+            catalog_sha256="b" * 64,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.AGREEMENT,
+                approved_by="agreement",
+                approved_at_utc=datetime(2026, 7, 21, 12, tzinfo=timezone.utc),
+            ),
+            created_at_utc=datetime(2026, 7, 21, 12, tzinfo=timezone.utc),
+            applied_at_utc=datetime(2026, 7, 21, 12, tzinfo=timezone.utc),
+            rolled_back_at_utc=datetime(2026, 7, 21, 13, tzinfo=timezone.utc),
+        )
+    assert record.agent_type == historical_name
+    assert "event=stored_agent_type_over_cap" in caplog.text

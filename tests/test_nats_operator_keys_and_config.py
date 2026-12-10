@@ -828,6 +828,8 @@ def test_nats_auth_cleanup_helpers_env_file_and_ambient_stripping(
     [
         # Ambient TEAM_LOCAL_NATS_ENABLED=true overrides env file false -> bundled (None).
         ({}, {"TEAM_LOCAL_NATS_ENABLED": "false"}, {"TEAM_LOCAL_NATS_ENABLED": "true"}, False, None, None),
+        # C11: empty ambient TEAM_LOCAL_NATS_ENABLED overrides env file false (matching launcher default=True) -> bundled.
+        ({}, {"TEAM_LOCAL_NATS_ENABLED": "false"}, {"TEAM_LOCAL_NATS_ENABLED": ""}, False, None, None),
         # Ambient TEAM_LOCAL_NATS_ENABLED=false overrides env file true -> external.
         (
             {},
