@@ -821,3 +821,137 @@ def test_nats_auth_cleanup_helpers_env_file_and_ambient_stripping(
     assert "nats.example.internal" in explained
     assert "secretpass" not in explained
     assert "secretuser" not in explained
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "env_file_values", "ambient_env", "external_key_only", "expected_signal", "expected_source_sub"),
+    [
+        # Ambient TEAM_LOCAL_NATS_ENABLED=true overrides env file false -> bundled (None).
+        ({}, {"TEAM_LOCAL_NATS_ENABLED": "false"}, {"TEAM_LOCAL_NATS_ENABLED": "true"}, False, None, None),
+        # Ambient TEAM_LOCAL_NATS_ENABLED=false overrides env file true -> external.
+        (
+            {},
+            {"TEAM_LOCAL_NATS_ENABLED": "true"},
+            {"TEAM_LOCAL_NATS_ENABLED": "false"},
+            False,
+            "TEAM_LOCAL_NATS_ENABLED",
+            "the container environment",
+        ),
+        # Env file TEAM_LOCAL_NATS_ENABLED=false -> external from env file.
+        ({}, {"TEAM_LOCAL_NATS_ENABLED": "false"}, {}, False, "TEAM_LOCAL_NATS_ENABLED", "team.env"),
+        # External-only account signing key without bundled operator keys -> external.
+        ({}, {}, {}, True, "external_account_signing_key", "nats-account-signing.json"),
+        # Ambient non-local NATS_SERVERS -> external.
+        ({}, {}, {"NATS_SERVERS": "nats://127.0.0.1:4222,nats://nats.remote:4222"}, False, "NATS_SERVERS", "the container environment"),
+        # Non-local transport.nats_servers in YAML -> external.
+        ({"transport": {"nats_servers": ["nats://cluster-1.internal:4222"]}}, {}, {}, False, "transport.nats_servers", "instance_config.yaml"),
+        # Malformed transport section fails closed as external.
+        ({"transport": "not-a-mapping"}, {}, {}, False, "transport", "instance_config.yaml"),
+    ],
+)
+def test_c09_detect_external_nats_covers_all_signals_and_precedence(
+    tmp_path: Path,
+    raw_config: dict,
+    env_file_values: dict[str, str],
+    ambient_env: dict[str, str],
+    external_key_only: bool,
+    expected_signal: str | None,
+    expected_source_sub: str | None,
+) -> None:
+    from instance_upgrades.nats_auth_cleanup import detect_external_nats
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    if external_key_only:
+        external_account = NatsSigningKey.generate("account")
+        ensure_external_account_signing_keys(layout, account_public_key=external_account.public_key)
+
+    reason = detect_external_nats(
+        raw_config,
+        env_file_values=env_file_values,
+        ambient_env=ambient_env,
+        env_file_path=tmp_path / "team.env",
+        config_path=tmp_path / "instance_config.yaml",
+        layout=layout,
+    )
+    if expected_signal is None:
+        assert reason is None
+    else:
+        assert reason is not None
+        assert reason.signal == expected_signal
+        assert expected_source_sub is not None and expected_source_sub in reason.source
+
+
+def test_c09_c10_inspect_early_nats_auth_respects_secrets_source_empty_env_and_refuses_external_yaml(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C03, C09, C10: inspect_early_nats_auth ignores stale team.env under secrets_source=environment
+    or empty launch.env_file_path, refuses external instances with non-empty retired YAML auth before
+    any disk mutation, and does NOT emit an INFO config_retired_setting_removed log on in-memory reads."""
+
+    import logging
+
+    from docker.launch_headless import load_env_file_values, resolve_env_file_path
+    from instance_upgrades.nats_auth_cleanup import inspect_early_nats_auth
+
+    def resolver(cfg, explicit):
+        return resolve_env_file_path(cfg, explicit, report_ignored_env_file=False)
+
+    # 1. launch.secrets_source: environment -> stale team.env is never read or mutated.
+    root1 = tmp_path / "env_mode"
+    root1.mkdir()
+    stale1 = root1 / "team.env"
+    stale1.write_text("NATS_USER=stale-user\n", encoding="utf-8")
+    mtime1 = stale1.stat().st_mtime_ns
+    cfg1 = root1 / "instance_config.yaml"
+    cfg1.write_text(
+        f"schema_version: 16\ninstance_name: env-mode\ninstance_root: {root1}\n"
+        "team_id: team_envmode\ntimezone: UTC\nlaunch:\n  secrets_source: environment\n",
+        encoding="utf-8",
+    )
+    early1 = inspect_early_nats_auth(cfg1, None, env_resolver=resolver, env_loader=load_env_file_values, environ={})
+    assert early1.env_file_path is None
+    assert early1.bundled_local_nats is True
+    assert stale1.stat().st_mtime_ns == mtime1
+
+    # 2. Empty launch.env_file_path -> stray team.env is never read or mutated (C03).
+    root2 = tmp_path / "empty_env_path"
+    root2.mkdir()
+    stray2 = root2 / "team.env"
+    stray2.write_text("NATS_USER=stray-user\n", encoding="utf-8")
+    mtime2 = stray2.stat().st_mtime_ns
+    cfg2 = root2 / "instance_config.yaml"
+    cfg2.write_text(
+        f"schema_version: 16\ninstance_name: empty-env\ninstance_root: {root2}\n"
+        "team_id: team_emptyenv\ntimezone: UTC\n",
+        encoding="utf-8",
+    )
+    early2 = inspect_early_nats_auth(cfg2, None, env_resolver=resolver, env_loader=load_env_file_values, environ={})
+    assert early2.env_file_path is None
+    assert early2.bundled_local_nats is True
+    assert stray2.stat().st_mtime_ns == mtime2
+
+    # 3. External via TEAM_LOCAL_NATS_ENABLED=false + v16 YAML with non-empty transport.nats_password
+    #    and local nats_url -> refused before disk mutation and NO INFO config_retired_setting_removed log (C10).
+    root3 = tmp_path / "ext_yaml"
+    root3.mkdir()
+    cfg3 = root3 / "instance_config.yaml"
+    yaml3 = (
+        f"schema_version: 16\ninstance_name: ext-yaml\ninstance_root: {root3}\n"
+        "team_id: team_extyaml\ntimezone: UTC\n"
+        "transport:\n  nats_url: nats://127.0.0.1:4222\n  nats_password: ext-yaml-secret\n"
+    )
+    cfg3.write_text(yaml3, encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="runtime_settings.transport"):
+        with pytest.raises(ValueError, match="TEAM_LOCAL_NATS_ENABLED=false.*external-account-setup"):
+            inspect_early_nats_auth(
+                cfg3,
+                None,
+                env_resolver=resolver,
+                env_loader=load_env_file_values,
+                environ={"TEAM_LOCAL_NATS_ENABLED": "false"},
+            )
+    assert cfg3.read_text(encoding="utf-8") == yaml3
+    assert not (root3 / "trust").exists()
+    assert "event=config_retired_setting_removed" not in caplog.text
+    assert "ext-yaml-secret" not in caplog.text

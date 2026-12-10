@@ -177,6 +177,7 @@ def drop_retired_nats_auth_settings(
     *,
     allow_non_empty: bool = False,
     reason: str | None = None,
+    log_removed: bool = True,
 ) -> list[str]:
     """Upgrade step: drop retired transport.nats_user/nats_password/credentials_file.
 
@@ -185,7 +186,9 @@ def drop_retired_nats_auth_settings(
     credentials stop the upgrade with operator instructions so external NATS servers migrate
     intentionally to operator mode (decision 89). When bundled/local NATS launchers explicitly
     pass ``allow_non_empty=True`` (and ``transport`` itself names no non-local NATS endpoint),
-    non-empty retired fields from 0.9 configs are dropped automatically with a structured log.
+    non-empty retired fields from 0.9 configs are dropped automatically. Set ``log_removed=False``
+    for read-only in-memory upgrades so ``event=config_retired_setting_removed`` is logged at
+    INFO only when the upgraded file is actually written.
     """
 
     transport = config.get("transport")
@@ -214,14 +217,15 @@ def drop_retired_nats_auth_settings(
             f"{prefix}{_REMOVED_NATS_AUTH_GUIDANCE}"
         )
     config["transport"] = {k: v for k, v in transport.items() if k not in present}
+    log = logger.info if log_removed else logger.debug
     if non_empty:
-        logger.info(
+        log(
             "Removed retired shared NATS login setting(s) during bundled NATS configuration upgrade. "
             "event=config_retired_setting_removed settings=%s",
             ",".join(f"transport.{key}" for key in present),
         )
     else:
-        logger.info(
+        log(
             "Removed empty retired shared NATS login setting(s) during configuration upgrade. "
             "event=config_retired_setting_removed settings=%s",
             ",".join(f"transport.{key}" for key in present),

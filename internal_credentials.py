@@ -200,19 +200,24 @@ def render_env(values: Mapping[str, str]) -> str:
 
 
 def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
-    """Write ``path`` atomically (except on single-file bind mounts) preserving mode and owner.
+    """Write ``path`` atomically (except on single-file bind mounts / unwritable dirs) preserving mode and owner.
 
-    Existing files keep their permission bits (e.g. ``0600`` or ``0640``) and, when running as
-    root, their original uid/gid so host-owned bind-mounted env files stay readable/editable.
-    Newly created files use mode ``0600``.
+    Symlinks are resolved to their real target so the link itself stays intact and the operator's
+    real secrets file is updated. Existing files keep their permission bits (e.g. ``0600`` or
+    ``0640``) and, when running as root, their original uid/gid so host-owned bind-mounted env
+    files stay readable/editable. When creating a sibling temp file is not permitted
+    (``EACCES``/``EPERM``/``EROFS``), when running non-root against a file owned by another uid,
+    or when ``os.replace`` hits a single-file bind mount (``EBUSY``/``EXDEV``), falls back to
+    writing the target file in place. Newly created files use mode ``0600``.
     """
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = Path(os.path.realpath(path)) if path.is_symlink() else path
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     orig_mode: int | None = None
     orig_uid: int | None = None
     orig_gid: int | None = None
     try:
-        st = path.stat()
+        st = target_path.stat()
     except FileNotFoundError:
         pass
     else:
@@ -221,13 +226,36 @@ def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
         orig_gid = st.st_gid
 
     target_mode = orig_mode if orig_mode is not None else 0o600
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+    if orig_uid is not None and euid is not None and euid != 0 and orig_uid != euid:
+        LOGGER.debug(
+            "Writing %s in place to preserve file owner uid=%s under non-root euid=%s.",
+            target_path,
+            orig_uid,
+            euid,
+        )
+        target_path.write_text(text, encoding="utf-8")
+        return
+
     payload = text.encode("utf-8")
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, target_mode)
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, target_mode)
+    except OSError as exc:
+        if orig_mode is not None and exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            LOGGER.debug(
+                "Writing %s in place because temporary file creation in %s failed (%s).",
+                target_path,
+                target_path.parent,
+                exc,
+            )
+            target_path.write_text(text, encoding="utf-8")
+            return
+        raise
     try:
         try:
             os.fchmod(fd, target_mode)
-            if orig_uid is not None and orig_gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+            if orig_uid is not None and orig_gid is not None and euid == 0:
                 try:
                     os.fchown(fd, orig_uid, orig_gid)
                 except OSError as exc:
@@ -235,7 +263,7 @@ def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
                         "Could not preserve owner (%s:%s) while rewriting %s: %s. event=env_file_chown_failed",
                         orig_uid,
                         orig_gid,
-                        path,
+                        target_path,
                         exc,
                     )
             view = memoryview(payload)
@@ -246,15 +274,15 @@ def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
         finally:
             os.close(fd)
         try:
-            os.replace(tmp_path, path)
+            os.replace(tmp_path, target_path)
         except OSError as exc:
             if exc.errno not in (errno.EBUSY, errno.EXDEV):
                 raise
             # Single-file bind mounts cannot be replaced via rename; fall back to in-place write.
             tmp_path.unlink(missing_ok=True)
-            path.write_text(text, encoding="utf-8")
+            target_path.write_text(text, encoding="utf-8")
             if orig_mode is None:
-                os.chmod(path, target_mode)
+                os.chmod(target_path, target_mode)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

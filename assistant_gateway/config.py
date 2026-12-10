@@ -1455,6 +1455,7 @@ def _migrate_instance_config_dict(
     *,
     source_path: Path,
     allow_bundled_nats_auth_cleanup: bool = False,
+    log_retired_nats_auth: bool = True,
 ) -> tuple[Dict[str, Any], tuple[str, ...]]:
     """Validate the public instance-configuration baseline and apply future upgrades."""
     del source_path
@@ -1643,6 +1644,7 @@ def _migrate_instance_config_dict(
         removed_keys = drop_retired_nats_auth_settings(
             migrated,
             allow_non_empty=allow_bundled_nats_auth_cleanup,
+            log_removed=log_retired_nats_auth,
         )
         migrated["schema_version"] = 17
         applied_steps.append(
@@ -1679,6 +1681,7 @@ def read_upgraded_instance_config(
         data,
         source_path=config_path,
         allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+        log_retired_nats_auth=False,
     )
     return migrated
 
@@ -1697,6 +1700,7 @@ def migrate_instance_config_file(
         raw,
         source_path=config_path,
         allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+        log_retired_nats_auth=True,
     )
     migrated_version = _detect_instance_config_version(migrated)
 
@@ -2744,6 +2748,7 @@ class GatewayInstanceConfig(BaseModel):
             data,
             source_path=config_path,
             allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+            log_retired_nats_auth=False,
         )
         if prepare is not None:
             migrated = prepare(migrated)

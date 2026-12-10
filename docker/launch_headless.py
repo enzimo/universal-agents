@@ -82,7 +82,7 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS, reject_removed_nats_auth_env_vars
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -273,7 +273,10 @@ def _render_instance_config_migration_notice(
 
 
 def protocol1_id_check_refusal(
-    config: GatewayInstanceConfig, find_store: Callable[[], StorageSettings | None]
+    config: GatewayInstanceConfig,
+    find_store: Callable[[], StorageSettings | None],
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
 ) -> str | None:
     """The id check before anything changes (``instance_upgrades.protocol1_ids``): its refusal, or None.
 
@@ -288,7 +291,11 @@ def protocol1_id_check_refusal(
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
 
     try:
-        return check_ids_before_upgrade(config, find_store)
+        return check_ids_before_upgrade(
+            config,
+            find_store,
+            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+        )
     except TransferError as exc:
         return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
     except (Protocol1IdCheckFailed, ValueError) as exc:
@@ -298,7 +305,12 @@ def protocol1_id_check_refusal(
         )
 
 
-def check_protocol1_ids(config_path: Path, explicit_env_path: str | None) -> str | None:
+def check_protocol1_ids(
+    config_path: Path,
+    explicit_env_path: str | None,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> str | None:
     """The launcher's id check, first in ``main``: before the file's upgrade and any start; the refusal, or None.
 
     The team's store is found only when the whole check runs, as the processes find it: with
@@ -317,10 +329,16 @@ def check_protocol1_ids(config_path: Path, explicit_env_path: str | None) -> str
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
 
     try:
-        config = load_saved_for_check(config_path)
+        config = load_saved_for_check(
+            config_path,
+            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+        )
         # A half-imported team is read by nothing, this check included (team_transfer.runtime_guard).
         require_finished_import(config.layout)
-        if not check_due(config):
+        if not check_due(
+            config,
+            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+        ):
             return None
     except TransferError as exc:
         return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
@@ -338,14 +356,25 @@ def check_protocol1_ids(config_path: Path, explicit_env_path: str | None) -> str
             raise Protocol1IdCheckFailed(f"The team's store could not be found from the settings in {config_path}: "
                                          f"{exc}") from exc
 
-    return protocol1_id_check_refusal(config, find_store)
+    return protocol1_id_check_refusal(
+        config,
+        find_store,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
 
 
-def ensure_instance_config_ready_for_headless_launch(config_path: Path) -> str | None:
+def ensure_instance_config_ready_for_headless_launch(
+    config_path: Path,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> str | None:
     status = inspect_instance_config_version(config_path)
     if not status.needs_migration:
         return None
-    result = migrate_instance_config_file(status.path)
+    result = migrate_instance_config_file(
+        status.path,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
     LOGGER.warning(
         "Headless launch migrated stale instance config %s from schema_version %s to %s; backup=%s; steps=%s",
         result.path,
@@ -816,14 +845,20 @@ def build_process_env(
     env_path: Path | None,
     base_env: Mapping[str, str] | None = None,
     allow_legacy_signing_keys: bool = False,
+    strip_removed_nats_auth: bool = False,
 ) -> dict[str, str]:
     env_file_values = load_env_file_values(env_path)
     # team.env never carries the bundled server's store folder; the inherited environment
     # may, from the bundle launcher's start of that server (docker.nats_service).
     drop_supplied_bundled_store_dir(env_file_values, source=str(env_path), logger=LOGGER)
-    ambient_env = os.environ if base_env is None else base_env
+    ambient_env = dict(os.environ if base_env is None else base_env)
+    if strip_removed_nats_auth:
+        for base in REMOVED_NATS_AUTH_ENV_VARS:
+            for key in (base, f"{base}_FILE"):
+                env_file_values.pop(key, None)
+                ambient_env.pop(key, None)
     runtime_env = dict(env_file_values)
-    runtime_env.update(dict(ambient_env))
+    runtime_env.update(ambient_env)
     reject_removed_public_url_env_vars(runtime_env)
     reject_removed_file_access_env_vars(runtime_env)
     reject_removed_sealbox_env_vars(runtime_env)
@@ -837,7 +872,7 @@ def build_process_env(
     materialize_secret_file_envs(runtime_env)
     process_env = dict(build_instance_env_defaults(config, env=runtime_env))
     process_env.update(env_file_values)
-    process_env.update(dict(ambient_env))
+    process_env.update(ambient_env)
     materialize_secret_file_envs(process_env)
     # This convenience value must reflect the final env precedence, not the instance defaults.
     explicit_website_base_url = str(
@@ -3019,54 +3054,46 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
-    # Validate removed NATS auth environment variables before mutating instance_config.yaml,
-    # protocol1-ids.json, or databases (F5-08/F-07).
-    try:
-        early_env: dict[str, str] = {}
-        early_env_path: Path | None = None
-        if args.env:
-            early_env_path = Path(args.env).expanduser().resolve()
-        else:
-            import yaml
+    # Classify bundled vs external NATS before any disk mutation: external NATS refuses
+    # removed shared NATS auth vars/settings fail-closed here; bundled NATS cleans team.env
+    # and 0.9 config fields after protocol1_ids passes and strips ambient legacy vars.
+    from instance_upgrades.nats_auth_cleanup import (
+        cleanup_bundled_nats_auth_env_file,
+        inspect_early_nats_auth,
+        strip_bundled_ambient_nats_auth_env,
+    )
 
-            raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-            if isinstance(raw_saved, dict):
-                saved_root_raw = str(raw_saved.get("instance_root") or "").strip()
-                if saved_root_raw:
-                    root_candidate = Path(saved_root_raw).expanduser()
-                    if not root_candidate.is_absolute():
-                        root_candidate = config_path.parent / root_candidate
-                    saved_root = root_candidate.resolve()
-                else:
-                    saved_root = config_path.parent.resolve()
-                launch_raw = raw_saved.get("launch") if isinstance(raw_saved.get("launch"), dict) else {}
-                secrets_source = str(launch_raw.get("secrets_source") or "").strip().lower()
-                if secrets_source != "environment":
-                    saved_env_ref = str(launch_raw.get("env_file_path") or "").strip()
-                    if saved_env_ref:
-                        candidate = Path(saved_env_ref).expanduser()
-                        if not candidate.is_absolute():
-                            candidate = saved_root / candidate
-                        early_env_path = candidate.resolve()
-                    else:
-                        default_env = (saved_root / "team.env").resolve()
-                        if default_env.is_file():
-                            early_env_path = default_env
-        if early_env_path is not None and early_env_path.is_file():
-            early_env.update(load_env_file_values(early_env_path))
-        early_env.update(os.environ)
-        reject_removed_nats_auth_env_vars(early_env)
-    except ValueError as exc:
+    try:
+        early = inspect_early_nats_auth(
+            config_path,
+            args.env,
+            env_resolver=lambda cfg, explicit: resolve_env_file_path(
+                cfg, explicit, report_ignored_env_file=False
+            ),
+            env_loader=load_env_file_values,
+        )
+    except (ValueError, FileNotFoundError) as exc:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2
 
     # First, before the configuration file's upgrade or anything else changes.
-    refusal = check_protocol1_ids(config_path, args.env)
+    refusal = check_protocol1_ids(
+        config_path,
+        args.env,
+        allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
+    )
     if refusal:
         LOGGER.error("Headless launch refused. %s", refusal)
         return 2
     try:
-        startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+        if early.bundled_local_nats:
+            cleanup_bundled_nats_auth_env_file(early.env_file_path, logger=LOGGER)
+        startup_notice = ensure_instance_config_ready_for_headless_launch(
+            config_path,
+            allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
+        )
+        if early.bundled_local_nats:
+            strip_bundled_ambient_nats_auth_env(os.environ, logger=LOGGER)
     except ValueError as exc:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2

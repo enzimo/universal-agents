@@ -142,3 +142,48 @@ def test_merge_env_file_preserves_owner_when_root_and_falls_back_on_ebusy_bind_m
     assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
     assert env_path.read_text(encoding="utf-8") == "KEEP=2\n"
     assert not list(tmp_path.glob(".team.env.tmp.*"))
+
+
+def test_merge_env_file_preserves_symlink_and_falls_back_when_dir_unwritable_or_other_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C08: symlinked env files keep the symlink intact while updating the target; EACCES on
+    temp-file creation and non-root writes to another uid's file fall back in place."""
+
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    real_env = secrets_dir / "team.env"
+    real_env.write_text("KEEP=symlink\nNATS_USER=legacy\n", encoding="utf-8")
+    os.chmod(real_env, 0o600)
+    link_env = tmp_path / "team.env"
+    link_env.symlink_to(real_env)
+
+    merge_env_file(link_env, {}, remove_keys=("NATS_USER",))
+    assert link_env.is_symlink()
+    assert link_env.resolve() == real_env.resolve()
+    assert real_env.read_text(encoding="utf-8") == "KEEP=symlink\n"
+    assert stat.S_IMODE(real_env.stat().st_mode) == 0o600
+
+    # Simulate temp-file creation blocked by unwritable parent directory (EACCES).
+    plain_env = tmp_path / "ro_dir_env"
+    plain_env.write_text("KEEP=ro_dir\nNATS_PASSWORD=legacy\n", encoding="utf-8")
+    orig_open = os.open
+
+    def _deny_tmp_open(path_arg: object, flags: int, mode: int = 0o777) -> int:
+        if ".tmp." in str(path_arg):
+            raise PermissionError(errno.EACCES, "Permission denied", str(path_arg))
+        return orig_open(path_arg, flags, mode)
+
+    monkeypatch.setattr(os, "open", _deny_tmp_open)
+    merge_env_file(plain_env, {}, remove_keys=("NATS_PASSWORD",))
+    assert plain_env.read_text(encoding="utf-8") == "KEEP=ro_dir\n"
+
+    # Simulate non-root process writing a group-writable file owned by another uid.
+    monkeypatch.undo()
+    other_owner_env = tmp_path / "other_owner.env"
+    other_owner_env.write_text("KEEP=owner\nNATS_USER=legacy\n", encoding="utf-8")
+    orig_inode = other_owner_env.stat().st_ino
+    monkeypatch.setattr(os, "geteuid", lambda: other_owner_env.stat().st_uid + 1)
+    merge_env_file(other_owner_env, {}, remove_keys=("NATS_USER",))
+    assert other_owner_env.stat().st_ino == orig_inode
+    assert other_owner_env.read_text(encoding="utf-8") == "KEEP=owner\n"

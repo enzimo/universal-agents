@@ -175,6 +175,7 @@ def inspect_early_nats_auth(
     env_resolver: EnvResolver,
     env_loader: EnvLoader,
     environ: Mapping[str, str] | None = None,
+    config: GatewayInstanceConfig | None = None,
 ) -> EarlyNatsAuthInspection:
     """Inspect config and env BEFORE any disk mutation; refuse external NATS legacy auth immediately.
 
@@ -184,9 +185,13 @@ def inspect_early_nats_auth(
     launcher will read and respect ``launch.secrets_source: environment``.
     """
 
-    config = load_saved_for_check(config_path, allow_bundled_nats_auth_cleanup=True)
-    raw_saved = _read_raw_yaml_mapping(config.config_path)
-    env_file_path = env_resolver(config, explicit_env_path)
+    loaded_config = (
+        config
+        if config is not None
+        else load_saved_for_check(config_path, allow_bundled_nats_auth_cleanup=True)
+    )
+    raw_saved = _read_raw_yaml_mapping(loaded_config.config_path)
+    env_file_path = env_resolver(loaded_config, explicit_env_path)
     env_file_values = env_loader(env_file_path)
     ambient = dict(os.environ if environ is None else environ)
     combined_env = {**env_file_values, **ambient}
@@ -196,16 +201,21 @@ def inspect_early_nats_auth(
         env_file_values=env_file_values,
         ambient_env=ambient,
         env_file_path=env_file_path,
-        config_path=config.config_path,
-        layout=config.layout,
+        config_path=loaded_config.config_path,
+        layout=loaded_config.layout,
     )
     if external_reason is not None:
         explanation = external_reason.explain()
         reject_removed_nats_auth_env_vars(combined_env, reason=explanation)
-        drop_retired_nats_auth_settings(dict(raw_saved), allow_non_empty=False, reason=explanation)
+        drop_retired_nats_auth_settings(
+            dict(raw_saved),
+            allow_non_empty=False,
+            reason=explanation,
+            log_removed=False,
+        )
 
     return EarlyNatsAuthInspection(
-        config=config,
+        config=loaded_config,
         env_file_path=env_file_path,
         bundled_local_nats=external_reason is None,
         external_reason=external_reason,

@@ -937,7 +937,7 @@ async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_clean
         _stop_proc(proc_10)
 
 
-# -- F9 (F5-08, F-07): Headless launcher refuses retired NATS env vars before disk mutations ------
+# -- F9 (F5-08, F-07) & A1: External refusal vs bundled automatic cleanup in launch_headless -----
 
 
 @pytest.mark.parametrize(
@@ -948,17 +948,20 @@ async def test_live_f2_09_to_010_bundled_global_account_cutover_drains_and_clean
         "NATS_CREDENTIALS_FILE=/tmp/old.creds\n",
     ],
 )
+@pytest.mark.parametrize("external_via", ["disabled_local", "remote_url"])
 def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
-    tmp_path: Path, env_line: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, env_line: str, external_via: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F9 (F5-08, F-07): docker/launch_headless.py refuses retired NATS auth env vars from team.env
-    with exit code 2 BEFORE modifying instance_config.yaml, trust/, or protocol1-ids.json."""
+    """F9 (F5-08, F-07): docker/launch_headless.py refuses retired NATS auth env vars for EXTERNAL
+    NATS setups with exit code 2 BEFORE modifying team.env, instance_config.yaml, trust/, or
+    protocol1-ids.json."""
 
     from docker import launch_headless
 
     instance_root = tmp_path / "instance"
     instance_root.mkdir(parents=True)
     config_path = instance_root / "instance_config.yaml"
+    nats_url = "nats://nats.external.example:4222" if external_via == "remote_url" else "nats://127.0.0.1:4222"
     original_yaml = (
         "schema_version: 12\n"
         "instance_name: legacy-09\n"
@@ -966,14 +969,25 @@ def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
         "team_id: team_legacy\n"
         "timezone: UTC\n"
         "transport:\n"
-        "  nats_url: nats://127.0.0.1:4222\n"
+        f"  nats_url: {nats_url}\n"
     )
     config_path.write_text(original_yaml, encoding="utf-8")
     env_path = tmp_path / "team.env"
     env_path.write_text(env_line, encoding="utf-8")
-    monkeypatch.delenv("NATS_USER", raising=False)
-    monkeypatch.delenv("NATS_PASSWORD", raising=False)
-    monkeypatch.delenv("NATS_CREDENTIALS_FILE", raising=False)
+    for var in (
+        "NATS_USER",
+        "NATS_PASSWORD",
+        "NATS_USER_FILE",
+        "NATS_PASSWORD_FILE",
+        "NATS_CREDENTIALS_FILE",
+        "NATS_CREDENTIALS_FILE_FILE",
+        "TEAM_LOCAL_NATS_ENABLED",
+        "NATS_URL",
+        "NATS_SERVERS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    if external_via == "disabled_local":
+        monkeypatch.setenv("TEAM_LOCAL_NATS_ENABLED", "false")
 
     import sys
 
@@ -982,31 +996,44 @@ def test_f9_launch_headless_refuses_removed_nats_env_before_disk_mutations(
     )
     rc = launch_headless.main()
     assert rc == 2
+    assert env_path.read_text(encoding="utf-8") == env_line
     assert config_path.read_text(encoding="utf-8") == original_yaml
     assert not (instance_root / "trust").exists()
-    assert not (instance_root / "protocol1-ids.json").exists()
+    assert not (instance_root / "state" / "upgrades" / "protocol1-ids.json").exists()
 
 
 def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_secrets_source_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C30: without --env, launch_headless.main() reads YAML `instance_root` and `launch.env_file_path`
-    (or `<instance_root>/team.env`), refuses removed NATS env vars before any disk mutation, and
-    skips reading a stale team.env when `launch.secrets_source: environment`."""
+    """C30 + C03: without --env, launch_headless.main() resolves the env file via resolve_env_file_path:
+    (1) external NATS + launch.env_file_path pointing to custom env file with NATS_USER refuses before
+    disk mutation; (2) empty launch.env_file_path ignores a stray team.env without modifying or
+    refusing it; (3) launch.secrets_source: environment ignores a stale team.env."""
 
     import sys
     from docker import launch_headless
 
-    for var in ("NATS_USER", "NATS_PASSWORD", "NATS_USER_FILE", "NATS_PASSWORD_FILE", "NATS_CREDENTIALS_FILE"):
+    for var in (
+        "NATS_USER",
+        "NATS_PASSWORD",
+        "NATS_USER_FILE",
+        "NATS_PASSWORD_FILE",
+        "NATS_CREDENTIALS_FILE",
+        "NATS_CREDENTIALS_FILE_FILE",
+        "TEAM_LOCAL_NATS_ENABLED",
+        "NATS_URL",
+        "NATS_SERVERS",
+    ):
         monkeypatch.delenv(var, raising=False)
 
-    # Case 1: split config + launch.env_file_path pointing to custom env file with NATS_USER.
+    # Case 1: external NATS + split config + launch.env_file_path pointing to custom env file with NATS_USER.
     cfg_dir = tmp_path / "cfg_case1"
     cfg_dir.mkdir()
     root1 = tmp_path / "inst_case1"
     root1.mkdir()
     custom_env = tmp_path / "custom_team.env"
-    custom_env.write_text("NATS_USER=legacy-from-env-file-path\n", encoding="utf-8")
+    custom_env_text = "TEAM_LOCAL_NATS_ENABLED=false\nNATS_USER=legacy-from-env-file-path\n"
+    custom_env.write_text(custom_env_text, encoding="utf-8")
     cfg1 = cfg_dir / "instance_config.yaml"
     yaml1 = (
         "schema_version: 12\n"
@@ -1022,15 +1049,18 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
     monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg1)])
     assert launch_headless.main() == 2
     assert cfg1.read_text(encoding="utf-8") == yaml1
+    assert custom_env.read_text(encoding="utf-8") == custom_env_text
     assert not (root1 / "trust").exists()
-    assert not (root1 / "protocol1-ids.json").exists()
+    assert not (root1 / "state" / "upgrades" / "protocol1-ids.json").exists()
 
-    # Case 2: split config + env_file_path omitted -> falls back to <instance_root>/team.env.
+    # Case 2 (C03): split config + empty launch.env_file_path -> stray team.env is neither read nor edited.
     cfg_dir2 = tmp_path / "cfg_case2"
     cfg_dir2.mkdir()
     root2 = tmp_path / "inst_case2"
     root2.mkdir()
-    (root2 / "team.env").write_text("NATS_PASSWORD=legacy-default-team-env\n", encoding="utf-8")
+    stray_env = root2 / "team.env"
+    stray_text = "NATS_PASSWORD=legacy-default-team-env\n"
+    stray_env.write_text(stray_text, encoding="utf-8")
     cfg2 = cfg_dir2 / "instance_config.yaml"
     yaml2 = (
         "schema_version: 12\n"
@@ -1040,15 +1070,23 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
         "timezone: UTC\n"
     )
     cfg2.write_text(yaml2, encoding="utf-8")
+    reached_case2: list[bool] = []
+    monkeypatch.setattr(
+        launch_headless,
+        "check_protocol1_ids",
+        lambda *_a, **_kw: reached_case2.append(True) or "sentinel stop",
+    )
     monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg2)])
     assert launch_headless.main() == 2
-    assert cfg2.read_text(encoding="utf-8") == yaml2
-    assert not (root2 / "trust").exists()
+    assert reached_case2 == [True]
+    assert stray_env.read_text(encoding="utf-8") == stray_text
 
     # Case 3: launch.secrets_source: environment ignores a stale team.env in instance_root!
     root3 = tmp_path / "inst_case3"
     root3.mkdir()
-    (root3 / "team.env").write_text("NATS_USER=ignored-stale-file\n", encoding="utf-8")
+    stale_env = root3 / "team.env"
+    stale_text = "NATS_USER=ignored-stale-file\n"
+    stale_env.write_text(stale_text, encoding="utf-8")
     cfg3 = root3 / "instance_config.yaml"
     yaml3 = (
         "schema_version: 12\n"
@@ -1070,6 +1108,93 @@ def test_c30_launch_headless_without_env_flag_checks_env_file_path_and_respects_
     monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg3)])
     assert launch_headless.main() == 2
     assert reached_protocol1_check == [True]
+    assert stale_env.read_text(encoding="utf-8") == stale_text
+
+
+def test_launch_headless_bundled_upgrade_cleans_team_env_config_and_ambient_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A1: direct launch_headless.main() with bundled/local NATS strips team.env in place (0600,
+    preserving comments and other keys), drops non-empty retired transport auth fields on 0.9
+    config upgrade, and strips/warns on ambient container NATS auth vars before load_for_process."""
+
+    import logging
+    import sys
+    import yaml
+
+    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from docker import launch_headless
+
+    instance_root = tmp_path / "instance"
+    (instance_root / "control").mkdir(parents=True)
+    env_file = instance_root / "team.env"
+    env_file.write_text(
+        "# Bundled headless env\n"
+        "OPENAI_API_KEY=sk-headless\n"
+        "NATS_USER=hl-user\n"
+        "NATS_PASSWORD=hl-secret\n",
+        encoding="utf-8",
+    )
+    os.chmod(env_file, 0o600)
+    cfg = instance_root / "instance_config.yaml"
+    cfg.write_text(
+        "schema_version: 16\n"
+        "instance_name: hl-bundled\n"
+        f"instance_root: {instance_root}\n"
+        "team_id: team_hl\n"
+        "timezone: UTC\n"
+        "launch:\n"
+        "  secrets_source: env_file\n"
+        f"  env_file_path: {env_file}\n"
+        "transport:\n"
+        "  nats_url: nats://127.0.0.1:4222\n"
+        "  nats_user: hl-yaml-user\n"
+        "  credentials_file: /data/old.creds\n",
+        encoding="utf-8",
+    )
+
+    for var in (
+        "NATS_USER",
+        "NATS_USER_FILE",
+        "NATS_PASSWORD",
+        "NATS_PASSWORD_FILE",
+        "NATS_CREDENTIALS_FILE",
+        "NATS_CREDENTIALS_FILE_FILE",
+        "TEAM_LOCAL_NATS_ENABLED",
+        "NATS_URL",
+        "NATS_SERVERS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NATS_USER", "hl-ambient-user")
+    monkeypatch.setenv("NATS_PASSWORD_FILE", "/run/secrets/hl_pw")
+
+    # Stop cleanly right after load_for_process succeeds (proving strict deployment env passed!).
+    loaded_configs: list[GatewayInstanceConfig] = []
+
+    def _stop_after_load(config: GatewayInstanceConfig) -> None:
+        loaded_configs.append(config)
+        raise launch_headless.RuntimeLayoutError("sentinel stop after load_for_process")
+
+    monkeypatch.setattr(launch_headless, "validate_runtime_layout", _stop_after_load)
+    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(cfg)])
+
+    with caplog.at_level(logging.INFO):
+        assert launch_headless.main() == 2
+
+    assert len(loaded_configs) == 1
+    assert env_file.read_text(encoding="utf-8") == "# Bundled headless env\nOPENAI_API_KEY=sk-headless\n"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    upgraded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert upgraded["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
+    assert "nats_user" not in upgraded.get("transport", {})
+    assert "credentials_file" not in upgraded.get("transport", {})
+    assert "NATS_USER" not in os.environ
+    assert "NATS_PASSWORD_FILE" not in os.environ
+    assert "event=upgrade_removed_nats_auth_env_vars" in caplog.text
+    assert "event=bundled_nats_ignored_removed_auth_env_vars" in caplog.text
+    assert caplog.text.count("event=config_retired_setting_removed") == 1
+    assert "hl-secret" not in caplog.text
+    assert "hl-ambient-user" not in caplog.text
 
 
 # -- F6 (F-06, SEC-07): refresh_due_trust_reader_credentials error isolation & symlink safety -----
