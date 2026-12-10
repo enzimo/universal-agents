@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import logging
+import os
 import re
 import secrets
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Mapping
 from urllib.parse import quote
+
+LOGGER = logging.getLogger(__name__)
 
 
 INTERNAL_ENV_KEYS = {
@@ -156,16 +162,26 @@ def internal_credential_names(request: InternalCredentialRequest) -> tuple[str, 
     return tuple(names)
 
 
+def _env_line_key(raw_line: str) -> str | None:
+    """Return the variable name on an assignment line (handling optional ``export ``), or None."""
+
+    stripped = raw_line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in raw_line:
+        return None
+    raw_key = raw_line.split("=", 1)[0].strip()
+    key = re.sub(r"^export\s+", "", raw_key).strip()
+    return key or None
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     values: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        key = _env_line_key(raw_line)
+        if key is None:
             continue
-        key, value = line.split("=", 1)
-        key = key.strip()
+        _left, value = raw_line.split("=", 1)
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
@@ -183,6 +199,67 @@ def render_env(values: Mapping[str, str]) -> str:
     return "\n".join(f"{key}={_format_env_value(str(values[key]))}" for key in sorted(values)) + "\n"
 
 
+def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
+    """Write ``path`` atomically (except on single-file bind mounts) preserving mode and owner.
+
+    Existing files keep their permission bits (e.g. ``0600`` or ``0640``) and, when running as
+    root, their original uid/gid so host-owned bind-mounted env files stay readable/editable.
+    Newly created files use mode ``0600``.
+    """
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    orig_uid: int | None = None
+    orig_gid: int | None = None
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        pass
+    else:
+        orig_mode = stat.S_IMODE(st.st_mode)
+        orig_uid = st.st_uid
+        orig_gid = st.st_gid
+
+    target_mode = orig_mode if orig_mode is not None else 0o600
+    payload = text.encode("utf-8")
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, target_mode)
+    try:
+        try:
+            os.fchmod(fd, target_mode)
+            if orig_uid is not None and orig_gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
+                try:
+                    os.fchown(fd, orig_uid, orig_gid)
+                except OSError as exc:
+                    LOGGER.warning(
+                        "Could not preserve owner (%s:%s) while rewriting %s: %s. event=env_file_chown_failed",
+                        orig_uid,
+                        orig_gid,
+                        path,
+                        exc,
+                    )
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            if exc.errno not in (errno.EBUSY, errno.EXDEV):
+                raise
+            # Single-file bind mounts cannot be replaced via rename; fall back to in-place write.
+            tmp_path.unlink(missing_ok=True)
+            path.write_text(text, encoding="utf-8")
+            if orig_mode is None:
+                os.chmod(path, target_mode)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def merge_env_file(
     path: Path,
     generated_values: Mapping[str, str],
@@ -190,7 +267,7 @@ def merge_env_file(
     rotate: bool = False,
     remove_keys: Iterable[str] = (),
 ) -> dict[str, str]:
-    """Merge generated internal values into a dotenv file while preserving other lines."""
+    """Merge generated internal values into a dotenv file while preserving other lines, mode, and owner."""
     existing = parse_env_file(path)
     merged = dict(existing)
     stale_keys = {str(key) for key in remove_keys if key not in generated_values}
@@ -204,11 +281,10 @@ def merge_env_file(
     seen: set[str] = set()
     output: list[str] = []
     for raw_line in existing_lines:
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in raw_line:
+        key = _env_line_key(raw_line)
+        if key is None:
             output.append(raw_line)
             continue
-        key = raw_line.split("=", 1)[0].strip()
         if key in stale_keys:
             seen.add(key)
             continue
@@ -227,8 +303,7 @@ def merge_env_file(
         for key in sorted(missing_keys):
             output.append(f"{key}={_format_env_value(merged[key])}")
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+    _write_env_file_preserving_metadata(path, "\n".join(output).rstrip() + "\n")
     return merged
 
 

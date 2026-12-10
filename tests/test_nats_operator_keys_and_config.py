@@ -677,3 +677,147 @@ def test_c30_external_account_setup_uses_instance_root_when_config_is_split(
     assert account_signing_keys_path(InstanceLayout.at(actual_root)).exists()
     assert not account_signing_keys_path(InstanceLayout.at(config_dir)).exists()
     assert load_nats_account_signing_keys(InstanceLayout.at(actual_root)).account_public_key == external_account.public_key
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "expected"),
+    [
+        ("nats://127.0.0.1:4222", True),
+        ("nats://localhost:4222", True),
+        ("nats://[::1]:4222", True),
+        ("nats://user:secret@127.0.0.1:4222", True),
+        ("127.0.0.1:4222", True),
+        ("nats://nats:4222", False),
+        ("nats://nats.prod.internal:4222", False),
+        ("nats://127.0.0.1.evil.test:4222", False),
+        ("", False),
+    ],
+)
+def test_is_local_nats_endpoint_classification(endpoint: str, expected: bool) -> None:
+    from runtime_settings.transport import is_local_nats_endpoint
+
+    assert is_local_nats_endpoint(endpoint) is expected
+
+
+def test_bundled_schema_upgrade_drops_non_empty_retired_nats_auth_while_refusing_external(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Bundled 0.9 instance_config upgrade drops non-empty retired transport auth fields and logs
+    names only; non-local transport.nats_url still refuses even with allow_bundled_nats_auth_cleanup=True."""
+
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="runtime_settings.transport"):
+        upgraded, steps = _migrate_instance_config_dict(
+            {
+                "schema_version": 16,
+                "transport": {
+                    "nats_url": "nats://127.0.0.1:4222",
+                    "nats_user": "bundled-user",
+                    "nats_password": "bundled-secret-value",
+                    "credentials_file": "/data/old.creds",
+                    "max_deliver": 5,
+                },
+            },
+            source_path=tmp_path / "instance_config.yaml",
+            allow_bundled_nats_auth_cleanup=True,
+        )
+    assert upgraded["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
+    assert upgraded["transport"] == {"nats_url": "nats://127.0.0.1:4222", "max_deliver": 5}
+    assert any("transport.nats_user" in step and "transport.credentials_file" in step for step in steps)
+    assert "event=config_retired_setting_removed" in caplog.text
+    assert "bundled-secret-value" not in caplog.text
+
+    # Defense-in-depth: non-local transport.nats_url is still refused even when allow_bundled_nats_auth_cleanup=True.
+    with pytest.raises(ValueError, match="transport.nats_url points at nats.prod.internal"):
+        _migrate_instance_config_dict(
+            {
+                "schema_version": 16,
+                "transport": {
+                    "nats_url": "nats://nats.prod.internal:4222",
+                    "nats_password": "external-secret-value",
+                },
+            },
+            source_path=tmp_path / "instance_config.yaml",
+            allow_bundled_nats_auth_cleanup=True,
+        )
+
+
+def test_nats_auth_cleanup_helpers_env_file_and_ambient_stripping(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+    import os
+
+    from instance_upgrades.nats_auth_cleanup import (
+        cleanup_bundled_nats_auth_env_file,
+        detect_external_nats,
+        strip_bundled_ambient_nats_auth_env,
+    )
+
+    test_logger = logging.getLogger("test.nats_auth_cleanup")
+    env_file = tmp_path / "team.env"
+    env_file.write_text(
+        "# keep comment\n"
+        "OPENAI_API_KEY=sk-123\n"
+        "NATS_USER=old-user\n"
+        "NATS_PASSWORD=super-secret-pw\n"
+        "NATS_PASSWORD_FILE=/run/secrets/nats_pw\n",
+        encoding="utf-8",
+    )
+    os.chmod(env_file, 0o600)
+
+    with caplog.at_level(logging.INFO, logger=test_logger.name):
+        removed = cleanup_bundled_nats_auth_env_file(env_file, logger=test_logger)
+    assert removed == ["NATS_USER", "NATS_PASSWORD", "NATS_PASSWORD_FILE"]
+    assert "event=upgrade_removed_nats_auth_env_vars" in caplog.text
+    assert "super-secret-pw" not in caplog.text
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert env_file.read_text(encoding="utf-8") == "# keep comment\nOPENAI_API_KEY=sk-123\n"
+
+    # Second run is a clean no-op without rewriting the file.
+    mtime_before = env_file.stat().st_mtime_ns
+    assert cleanup_bundled_nats_auth_env_file(env_file, logger=test_logger) == []
+    assert env_file.stat().st_mtime_ns == mtime_before
+
+    # Read-only failure surfaces clear names-only guidance.
+    env_file.write_text("NATS_USER=u\nNATS_PASSWORD=secret-ro\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "instance_upgrades.nats_auth_cleanup.merge_env_file",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only file system")),
+    )
+    with pytest.raises(ValueError, match="NATS_USER, NATS_PASSWORD") as exc_info:
+        cleanup_bundled_nats_auth_env_file(env_file, logger=test_logger)
+    assert "secret-ro" not in str(exc_info.value)
+
+    # Ambient strip removes all 6 vars (including empty ones) and warns on non-empty vars without leaking values.
+    caplog.clear()
+    ambient = {
+        "PATH": "/usr/bin",
+        "NATS_USER": "compose-user",
+        "NATS_PASSWORD_FILE": "/run/secrets/nats_password",
+        "NATS_CREDENTIALS_FILE": "   ",
+    }
+    with caplog.at_level(logging.WARNING, logger=test_logger.name):
+        stripped = strip_bundled_ambient_nats_auth_env(ambient, logger=test_logger)
+    assert stripped == ["NATS_USER", "NATS_PASSWORD_FILE"]
+    assert ambient == {"PATH": "/usr/bin"}
+    assert "event=bundled_nats_ignored_removed_auth_env_vars" in caplog.text
+    assert "compose-user" not in caplog.text
+    assert "/run/secrets/nats_password" not in caplog.text
+
+    # detect_external_nats reports the deciding signal and host without leaking URL credentials.
+    reason = detect_external_nats(
+        {"transport": {"nats_url": "nats://127.0.0.1:4222"}},
+        env_file_values={"NATS_URL": "nats://secretuser:secretpass@nats.example.internal:4222"},
+        ambient_env={},
+        env_file_path=env_file,
+        config_path=tmp_path / "instance_config.yaml",
+    )
+    assert reason is not None
+    assert reason.signal == "NATS_URL"
+    assert reason.host == "nats.example.internal"
+    explained = reason.explain()
+    assert "nats.example.internal" in explained
+    assert "secretpass" not in explained
+    assert "secretuser" not in explained

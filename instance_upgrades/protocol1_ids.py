@@ -254,7 +254,11 @@ def _without_unfit_startup_agents(settings: dict[str, Any]) -> dict[str, Any]:
     return {**settings, "gateway": {**settings["gateway"], "startup_agents": kept}}
 
 
-def load_saved_for_check(config_path: Path) -> GatewayInstanceConfig:
+def load_saved_for_check(
+    config_path: Path,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> GatewayInstanceConfig:
     """The saved configuration as the check reads it: upgraded in memory, never saved.
 
     The configuration refuses a startup agent type protocol 1 cannot carry
@@ -267,10 +271,18 @@ def load_saved_for_check(config_path: Path) -> GatewayInstanceConfig:
 
     from assistant_gateway.config import GatewayInstanceConfig
 
-    return GatewayInstanceConfig.load_saved(config_path, prepare=_without_unfit_startup_agents)
+    return GatewayInstanceConfig.load_saved(
+        config_path,
+        prepare=_without_unfit_startup_agents,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
 
 
-def startup_types_over_cap(config: GatewayInstanceConfig) -> list[str]:
+def startup_types_over_cap(
+    config: GatewayInstanceConfig,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> list[str]:
     """The types ``gateway.startup_agents`` names in the saved file that protocol 1 cannot carry.
 
     Read from the file as this version upgrades it, without validation
@@ -282,7 +294,10 @@ def startup_types_over_cap(config: GatewayInstanceConfig) -> list[str]:
 
     if not config.config_path.is_file():
         return []
-    settings = read_upgraded_instance_config(config.config_path)
+    settings = read_upgraded_instance_config(
+        config.config_path,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
     return sorted({agent_type for entry in _startup_entries(settings) if (agent_type := _unfit_startup_type(entry))})
 
 
@@ -501,7 +516,11 @@ def startup_types_refusal(startup_types: Sequence[str], config_path: Path) -> st
     return "\n".join(lines)
 
 
-def check_due(config: GatewayInstanceConfig) -> bool:
+def check_due(
+    config: GatewayInstanceConfig,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> bool:
     """Whether the check has anything to say: no record for the current team id, or a startup type that does not fit.
 
     The launchers ask this first, so a start the record lets through loads nothing more.
@@ -509,10 +528,18 @@ def check_due(config: GatewayInstanceConfig) -> bool:
     says why the record did not count.
     """
 
-    return bool(startup_types_over_cap(config)) or _read_record(config).state is not _RecordState.PASSED
+    return (
+        bool(startup_types_over_cap(config, allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup))
+        or _read_record(config).state is not _RecordState.PASSED
+    )
 
 
-def check_ids_before_upgrade(config: GatewayInstanceConfig, find_store: StoreResolver) -> str | None:
+def check_ids_before_upgrade(
+    config: GatewayInstanceConfig,
+    find_store: StoreResolver,
+    *,
+    allow_bundled_nats_auth_cleanup: bool = False,
+) -> str | None:
     """None when the ids fit or the check already passed; else the refusal message.
 
     ``config`` is the saved instance configuration as this version reads it, upgraded in memory
@@ -529,7 +556,10 @@ def check_ids_before_upgrade(config: GatewayInstanceConfig, find_store: StoreRes
 
     require_finished_import(config.layout)
     team_id = str(config.manager.team_id)
-    startup_types = startup_types_over_cap(config)
+    startup_types = startup_types_over_cap(
+        config,
+        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+    )
     record = _read_record(config)
     if record.state is _RecordState.PASSED:
         if not startup_types:

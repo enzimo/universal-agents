@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any, Final, Mapping, Optional
+from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from custom_messages.contracts.runtime_v1 import TRANSPORT_NATS
 from default_values import (
@@ -87,6 +88,62 @@ _REMOVED_NATS_AUTH_GUIDANCE: Final = (
 )
 
 
+_LOOPBACK_NATS_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def split_nats_servers(raw: object) -> list[str]:
+    """Split a comma-separated NATS_SERVERS / NATS_URL value into stripped non-empty endpoints."""
+
+    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
+
+
+def nats_endpoint_host(endpoint: str) -> str:
+    """Return the hostname of a NATS endpoint without credentials, or ``<invalid>`` when unparseable."""
+
+    candidate = str(endpoint or "").strip()
+    if not candidate:
+        return "<empty>"
+    parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+    return (parsed.hostname or "").strip() or "<invalid>"
+
+
+def is_local_nats_endpoint(endpoint: str) -> bool:
+    """Whether ``endpoint`` targets the loopback NATS host (127.0.0.1, localhost, or ::1)."""
+
+    host = nats_endpoint_host(endpoint).lower()
+    return host in _LOOPBACK_NATS_HOSTS
+
+
+def transport_config_non_local_nats_signal(config: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return ``(setting_name, host)`` when ``config['transport']`` points at a non-local NATS endpoint.
+
+    Returns ``None`` when ``transport`` is absent/empty or every configured endpoint is loopback.
+    Malformed ``transport``, ``nats_servers``, or ``nats_url`` types fail closed as non-local.
+    """
+
+    transport = config.get("transport")
+    if transport is None:
+        return None
+    if not isinstance(transport, Mapping):
+        return ("transport", "<invalid>")
+    raw_servers = transport.get("nats_servers")
+    if raw_servers is not None:
+        if not isinstance(raw_servers, (list, tuple)):
+            return ("transport.nats_servers", "<invalid>")
+        for entry in raw_servers:
+            if not isinstance(entry, str):
+                return ("transport.nats_servers", "<invalid>")
+            if entry.strip() and not is_local_nats_endpoint(entry):
+                return ("transport.nats_servers", nats_endpoint_host(entry))
+    raw_url = transport.get("nats_url")
+    if raw_url is not None:
+        if not isinstance(raw_url, str):
+            return ("transport.nats_url", "<invalid>")
+        if raw_url.strip() and not is_local_nats_endpoint(raw_url):
+            return ("transport.nats_url", nats_endpoint_host(raw_url))
+    return None
+
+
 def present_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
     """Return every removed NATS_USER/NATS_PASSWORD variable (or its _FILE form) set in ``env``."""
 
@@ -99,21 +156,36 @@ def present_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> 
     return present
 
 
-def reject_removed_nats_auth_env_vars(env: Mapping[str, str] | None = None) -> None:
+def reject_removed_nats_auth_env_vars(
+    env: Mapping[str, str] | None = None,
+    *,
+    reason: str | None = None,
+) -> None:
     """Refuse to start while legacy NATS_USER or NATS_PASSWORD variables (or _FILE forms) are set."""
 
     present = present_removed_nats_auth_env_vars(env)
     if present:
         names = ", ".join(present)
-        raise ValueError(f"Removed shared NATS login variable(s) are set ({names}). {_REMOVED_NATS_AUTH_GUIDANCE}")
+        prefix = f"{reason} " if reason else ""
+        raise ValueError(
+            f"Removed shared NATS login variable(s) are set ({names}). {prefix}{_REMOVED_NATS_AUTH_GUIDANCE}"
+        )
 
 
-def drop_retired_nats_auth_settings(config: dict[str, Any]) -> list[str]:
-    """Upgrade step: drop empty/null retired transport.nats_user/nats_password; refuse non-empty values.
+def drop_retired_nats_auth_settings(
+    config: dict[str, Any],
+    *,
+    allow_non_empty: bool = False,
+    reason: str | None = None,
+) -> list[str]:
+    """Upgrade step: drop retired transport.nats_user/nats_password/credentials_file.
 
     Older 0.9 files commonly carried ``transport.nats_user: null`` from config templates, which
-    drops cleanly. Non-empty shared login credentials stop the upgrade with operator instructions
-    so an external NATS server is migrated intentionally to operator mode (decision 89).
+    always drops cleanly. By default (``allow_non_empty=False``), non-empty shared login
+    credentials stop the upgrade with operator instructions so external NATS servers migrate
+    intentionally to operator mode (decision 89). When bundled/local NATS launchers explicitly
+    pass ``allow_non_empty=True`` (and ``transport`` itself names no non-local NATS endpoint),
+    non-empty retired fields from 0.9 configs are dropped automatically with a structured log.
     """
 
     transport = config.get("transport")
@@ -127,17 +199,33 @@ def drop_retired_nats_auth_settings(config: dict[str, Any]) -> list[str]:
         for key in present
         if transport.get(key) is not None and str(transport.get(key)).strip() != ""
     ]
-    if non_empty:
+    non_local_signal = transport_config_non_local_nats_signal(config) if allow_non_empty else None
+    if non_empty and (not allow_non_empty or non_local_signal is not None):
+        explanation = reason
+        if explanation is None and non_local_signal is not None:
+            setting_name, host = non_local_signal
+            explanation = (
+                f"Treated as an external NATS server because {setting_name} points at {host}; "
+                "if this instance uses the bundled NATS server, remove or clear that setting."
+            )
+        prefix = f"{explanation} " if explanation else ""
         raise ValueError(
             f"Removed shared NATS login setting(s) are configured ({', '.join(non_empty)}). "
-            f"{_REMOVED_NATS_AUTH_GUIDANCE}"
+            f"{prefix}{_REMOVED_NATS_AUTH_GUIDANCE}"
         )
     config["transport"] = {k: v for k, v in transport.items() if k not in present}
-    logger.info(
-        "Removed empty retired shared NATS login setting(s) during configuration upgrade. "
-        "event=config_retired_setting_removed settings=%s",
-        ",".join(f"transport.{key}" for key in present),
-    )
+    if non_empty:
+        logger.info(
+            "Removed retired shared NATS login setting(s) during bundled NATS configuration upgrade. "
+            "event=config_retired_setting_removed settings=%s",
+            ",".join(f"transport.{key}" for key in present),
+        )
+    else:
+        logger.info(
+            "Removed empty retired shared NATS login setting(s) during configuration upgrade. "
+            "event=config_retired_setting_removed settings=%s",
+            ",".join(f"transport.{key}" for key in present),
+        )
     return [f"transport.{key}" for key in present]
 
 
