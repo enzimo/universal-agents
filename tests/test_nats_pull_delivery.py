@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -453,3 +454,95 @@ async def test_pull_runner_unsubscribe_completes_cleanly_inside_cancelled_task_f
     assert after_unsubscribe is True
     assert runner.task is not None and runner.task.done()
     assert sub.unsubscribed is True
+
+
+@pytest.mark.asyncio
+async def test_pull_runner_run_until_empty_stops_cleanly_before_start_and_during_consumer_info(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Stopping a drain before start or mid-consumer_info exits immediately without nats_pull_consumer_info_failed."""
+
+    bind_calls = 0
+    info_calls = 0
+    in_consumer_info = asyncio.Event()
+    sub = _Subscription([])
+
+    class _SlowInfoJetStream:
+        async def pull_subscribe_bind(self, *, durable: str, stream: str) -> Any:
+            nonlocal bind_calls
+            _ = (durable, stream)
+            bind_calls += 1
+            return sub
+
+        async def consumer_info(self, stream: str, durable: str) -> Any:
+            nonlocal info_calls
+            _ = (stream, durable)
+            info_calls += 1
+            in_consumer_info.set()
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                raise
+            raise TimeoutError("simulated slow consumer_info")
+
+    logger_name = "test.pull.stop_clean"
+    runner = PullRunner(
+        name="p1:gone-drain",
+        jetstream=_SlowInfoJetStream(),
+        stream_name="UA1_PART_team~1",
+        consumer_config=SimpleNamespace(durable_name="agent~old_lead"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=lambda _msg: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger(logger_name),
+    )
+
+    # 1. Pre-set stop exits immediately before calling pull_subscribe_bind or consumer_info.
+    pre_stop = asyncio.Event()
+    pre_stop.set()
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        drained = await runner.run_until_empty(pre_stop, poll_interval=0.01)
+    assert drained is False
+    assert bind_calls == 0
+    assert info_calls == 0
+    assert "nats_pull_consumer_info_failed" not in caplog.text
+
+    # 2. Setting stop while consumer_info is stalled interrupts immediately with zero warning noise.
+    active_stop = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        task = asyncio.create_task(runner.run_until_empty(active_stop, poll_interval=0.01))
+        await asyncio.wait_for(in_consumer_info.wait(), timeout=2.0)
+        active_stop.set()
+        drained2 = await asyncio.wait_for(task, timeout=1.0)
+    assert drained2 is False
+    assert bind_calls == 1
+    assert info_calls == 1
+    assert sub.unsubscribed is True
+    assert "nats_pull_consumer_info_failed" not in caplog.text
+
+    # 3. Genuine empty consumer returns True.
+    sub_empty = _Subscription([])
+
+    class _EmptyInfoJetStream:
+        async def pull_subscribe_bind(self, *, durable: str, stream: str) -> Any:
+            _ = (durable, stream)
+            return sub_empty
+
+        async def consumer_info(self, stream: str, durable: str) -> Any:
+            _ = (stream, durable)
+            return SimpleNamespace(num_pending=0, num_ack_pending=0)
+
+    empty_runner = PullRunner(
+        name="p1:gone-drain-empty",
+        jetstream=_EmptyInfoJetStream(),
+        stream_name="UA1_PART_team~1",
+        consumer_config=SimpleNamespace(durable_name="agent~old_lead"),
+        policy=FetchPolicy.CONTINUOUS,
+        ready=lambda: True,
+        callback=lambda _msg: asyncio.sleep(0),
+        is_closing=lambda: False,
+        logger=logging.getLogger(logger_name),
+    )
+    assert await asyncio.wait_for(empty_runner.run_until_empty(asyncio.Event(), poll_interval=0.01), timeout=2.0) is True
+    assert sub_empty.unsubscribed is True

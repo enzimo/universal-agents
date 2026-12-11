@@ -9,7 +9,14 @@ This module implements the agent side of protocol 1 durable work for step 6a:
 - **Gone-lead consumer drain (decision 92):** When a replacement lead recovers work from a
   gone lead on the same host, it drains ``control~<old_lead>`` then ``agent~<old_lead>``
   until empty, accepting ``old_lead`` as an owned taken-over audience while signing any
-  outbound ``delivery.refused`` with the live replacement lead's own session.
+  outbound ``delivery.refused`` with the live replacement lead's own session. Under
+  operator-mode NATS (``credentials_issued=True``), gone-lead drains are gated by live
+  ``host.credential_partitions`` and ``HostPartitionTracker`` ownership (``granted`` drains
+  immediately, ``pending`` waits without calling JetStream until granted or lost, and
+  ``unowned`` skips JetStream, logs once at WARNING, defers in memory for the current
+  process lifetime so ``prune_departed_agent_rows()`` does not deadlock, and resumes if this
+  process later acquires the partition). Handover and shrinking renewals stop and unsubscribe
+  active gone-lead drains via ``stop_gone_agent_drains_for_partitions`` before NATS key rotation.
 - **Transactional admission (C03):** Decoded ``task.request`` frames carry only opaque
   ``delivery_ref``, ``delivery_mode``, ``parallel_thread``, ``conversation_id``,
   ``follows_task_id``, ``time_zone``, ``reply_to``, and the verified ``AuthorityTokenRecord``
@@ -32,7 +39,7 @@ import re
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, cast, get_args
+from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Optional, Sequence, TypeVar, cast, get_args
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
@@ -90,6 +97,7 @@ from custom_messages.wire.models import (
     CredentialVisibleKind,
     PersonNotifyBodyReasonCode,
 )
+from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
 from custom_agents.prompt_context_sanitization import render_question_closed_summary
@@ -214,6 +222,67 @@ _LONG_TEXT_MAX = LONG_TEXT_MAX
 # Quiescence grace window for taken-over gone-lead consumer drains so late gateway outbox
 # retries addressed to the replaced lead still arrive and drain cleanly (F16 / CON-6).
 DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS = 65.0
+
+# Partition ownership classification for gone-agent consumer drains under operator-mode NATS.
+GONE_DRAIN_PARTITION_GRANTED = "granted"
+GONE_DRAIN_PARTITION_PENDING = "pending"
+GONE_DRAIN_PARTITION_UNOWNED = "unowned"
+_GONE_DRAIN_STOP_RECLASSIFY = "reclassify"
+_GONE_DRAIN_STOP_DEFERRED = "deferred"
+
+
+@dataclass
+class _GoneDrainHandle:
+    """Host-loop state for one active or pending gone-agent consumer drain task."""
+
+    old_agent_id: str
+    partition: int
+    drain_stop: asyncio.Event
+    task: asyncio.Task[None]
+    in_drain: bool = False
+    in_backoff: bool = False
+    stop_reason: Optional[str] = None
+
+
+def classify_gone_drain_partition(
+    host: Any,
+    partition: int,
+    *,
+    tracker: Any = None,
+) -> str:
+    """Classify whether this host may pull a gone-agent consumer on ``partition`` (host loop only).
+
+    When host credentials are not issued (shared NATS login / non-enforced mode), returns
+    ``GONE_DRAIN_PARTITION_GRANTED`` so immediate drain behavior stays unchanged. Under issued
+    operator-mode credentials, reads ``host.credential_partitions`` live alongside optional
+    ``HostPartitionTracker`` snapshots:
+    - ``granted``: ``partition`` is in ``host.credential_partitions`` and is not released,
+      rejected, or unowned after tracker catch-up.
+    - ``pending``: the tracker is not yet ready, or ``partition`` is in
+      ``owned_by_host - rejected_partitions - released_by_host`` awaiting credential renewal.
+    - ``unowned``: ``partition`` is released, rejected, owned by another host, or unowned after
+      tracker catch-up (or absent from ``host.credential_partitions`` when no tracker is present).
+    """
+
+    if not getattr(host, "credentials_issued", False):
+        return GONE_DRAIN_PARTITION_GRANTED
+    credential_partitions = frozenset(getattr(host, "credential_partitions", frozenset()) or ())
+    if tracker is None:
+        return GONE_DRAIN_PARTITION_GRANTED if partition in credential_partitions else GONE_DRAIN_PARTITION_UNOWNED
+    released = frozenset(getattr(tracker, "released_by_host", ()) or ())
+    rejected = frozenset(getattr(tracker, "rejected_partitions", ()) or ())
+    owned = frozenset(getattr(tracker, "owned_by_host", ()) or ())
+    ready_ev = getattr(tracker, "ready", None)
+    tracker_ready = bool(ready_ev.is_set()) if ready_ev is not None else True
+    if partition in released or partition in rejected:
+        return GONE_DRAIN_PARTITION_UNOWNED
+    if partition in credential_partitions:
+        if tracker_ready and partition not in owned:
+            return GONE_DRAIN_PARTITION_UNOWNED
+        return GONE_DRAIN_PARTITION_GRANTED
+    if not tracker_ready or partition in owned:
+        return GONE_DRAIN_PARTITION_PENDING
+    return GONE_DRAIN_PARTITION_UNOWNED
 
 _EDGE_ROUTE_PREFIX = "edge:"
 _VALID_CANCEL_REASONS = frozenset(
@@ -1929,12 +1998,18 @@ class AgentProtocol1WorkBridge:
         self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
         self._person_resolver = person_resolver
+        self._gone_drains_lock = threading.Lock()
         self._gone_agent_ids = tuple(
             aid for aid in dict.fromkeys(gone_agent_ids) if aid and aid != agent_id
         )
         self._started_gone_drains: set[str] = set()
         self._active_gone_drains: set[str] = set()
         self._completed_gone_drains: set[str] = set()
+        self._deferred_unowned_gone_drains: dict[str, int] = {}
+        self._logged_unowned_gone_drains: set[tuple[str, int]] = set()
+        self._gone_drain_handles: dict[str, _GoneDrainHandle] = {}
+        self._partition_waiters: set[asyncio.Future[None]] = set()
+        self._partition_tracker_provider: Optional[Callable[[], Any]] = None
         self._active_drain_ctx: Optional[dict[str, Any]] = None
         self._active_pool_rx: Optional[Protocol1DurableReceiver] = None
         self._active_pool_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -2391,9 +2466,18 @@ class AgentProtocol1WorkBridge:
         return self._clock
 
     def active_gone_agent_drains(self) -> frozenset[str]:
-        """Prior lead IDs whose gone-agent consumer drains are still pending or in progress (F16)."""
+        """Prior lead IDs whose gone-agent consumer drains are still pending or in progress (F16).
 
-        return frozenset((set(self._gone_agent_ids) | self._active_gone_drains) - self._completed_gone_drains)
+        Excludes completed drains and gone-lead IDs deferred because their partition is not owned
+        by this host under operator-mode NATS so ``prune_departed_agent_rows()`` does not deadlock.
+        """
+
+        with self._gone_drains_lock:
+            return frozenset(
+                (set(self._gone_agent_ids) | self._active_gone_drains)
+                - self._completed_gone_drains
+                - set(self._deferred_unowned_gone_drains)
+            )
 
     def _partition_count_for(self, host: Any) -> int:
         if self._partition_count_provider is not None:
@@ -5842,6 +5926,75 @@ class AgentProtocol1WorkBridge:
             logger=self._logger,
         )
 
+    def _current_partition_tracker(self) -> Any:
+        provider = self._partition_tracker_provider
+        return provider() if callable(provider) else None
+
+    def _wake_partition_waiters(self) -> None:
+        for waiter in list(self._partition_waiters):
+            if not waiter.done():
+                waiter.set_result(None)
+        self._partition_waiters.clear()
+
+    async def _wait_for_partition_change(
+        self,
+        *,
+        stop: asyncio.Event,
+        drain_stop: asyncio.Event,
+        tracker: Any = None,
+        timeout: Optional[float] = None,
+    ) -> None:
+        """Wait until a partition/credential change, stop event, tracker readiness, or timeout fires."""
+
+        if stop.is_set() or drain_stop.is_set():
+            return
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        self._partition_waiters.add(waiter)
+        event_tasks: list[asyncio.Task[Any]] = [asyncio.create_task(stop.wait())]
+        if drain_stop is not stop:
+            event_tasks.append(asyncio.create_task(drain_stop.wait()))
+        ready_ev = getattr(tracker, "ready", None) if tracker is not None else None
+        if isinstance(ready_ev, asyncio.Event) and not ready_ev.is_set():
+            event_tasks.append(asyncio.create_task(ready_ev.wait()))
+        waitables: set[asyncio.Future[Any]] = {waiter, *event_tasks}
+        try:
+            await asyncio.wait(waitables, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._partition_waiters.discard(waiter)
+            for task in event_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*event_tasks, return_exceptions=True)
+
+    def _record_deferred_unowned_gone_drain(
+        self,
+        old_agent_id: str,
+        partition: int,
+        *,
+        log_skip: bool,
+    ) -> bool:
+        """Defer an unowned gone-agent drain in memory and exclude it from ``active_gone_agent_drains()``."""
+
+        with self._gone_drains_lock:
+            if old_agent_id in self._completed_gone_drains:
+                return False
+            self._deferred_unowned_gone_drains[old_agent_id] = partition
+        if log_skip and (old_agent_id, partition) not in self._logged_unowned_gone_drains:
+            self._logged_unowned_gone_drains.add((old_agent_id, partition))
+            self._logger.warning(
+                "Skipping gone-agent protocol 1 consumer drain because this host lacks NATS permissions "
+                "for its partition; it will drain automatically only if this process later acquires the "
+                "partition (any non-empty leftover consumers remain observable via installation_authority "
+                "event=agent_consumers_kept). event=agent_gone_lead_drain_skipped_unowned_partition "
+                "team_id=%s old_agent_id=%s partition=%d new_agent_id=%s",
+                self.team_id,
+                old_agent_id,
+                partition,
+                self.agent_id,
+            )
+        return True
+
     async def drain_gone_agent_consumers(
         self,
         old_agent_id: str,
@@ -5856,11 +6009,14 @@ class AgentProtocol1WorkBridge:
         poll_interval: Optional[float] = None,
         quiescence_seconds: Optional[float] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
-    ) -> None:
-        """Run a gone lead's ``control~<old>`` and ``agent~<old>`` as ordinary receivers until empty past quiescence (decision 92, C30, F16)."""
+    ) -> bool:
+        """Run a gone lead's ``control~<old>`` and ``agent~<old>`` as ordinary receivers until empty past quiescence (decision 92, C30, F16).
+
+        Returns ``True`` when both consumers genuinely drained to empty/missing, or ``False`` when stopped early.
+        """
 
         if not old_agent_id or old_agent_id == self.agent_id:
-            return
+            return True
         drain_stop = stop if stop is not None else asyncio.Event()
         interval = self._drain_poll_interval if poll_interval is None else max(0.01, float(poll_interval))
         quiescence = (
@@ -5877,17 +6033,110 @@ class AgentProtocol1WorkBridge:
             taken_over=True,
             refresh_trust_fn=refresh_trust_fn,
         )
-        await asyncio.gather(
-            control_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
-            inbox_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
+        child_stop = asyncio.Event()
+        if drain_stop.is_set():
+            child_stop.set()
+
+        async def _forward_drain_stop() -> None:
+            await drain_stop.wait()
+            child_stop.set()
+
+        forward_task: Optional[asyncio.Task[None]] = (
+            None if child_stop.is_set() else asyncio.create_task(_forward_drain_stop())
         )
-        self._logger.info(
-            "Finished draining taken-over gone-agent protocol 1 consumers. "
-            "event=agent_gone_lead_consumers_drained team_id=%s old_agent_id=%s new_agent_id=%s",
-            self.team_id,
-            old_agent_id,
-            self.agent_id,
+        control_task = asyncio.create_task(
+            control_rx.run_until_empty(child_stop, poll_interval=interval, quiescence_seconds=quiescence),
+            name=f"gone_drain_control_{old_agent_id}",
         )
+        inbox_task = asyncio.create_task(
+            inbox_rx.run_until_empty(child_stop, poll_interval=interval, quiescence_seconds=quiescence),
+            name=f"gone_drain_inbox_{old_agent_id}",
+        )
+        pair_tasks = (control_task, inbox_task)
+        try:
+            results = await asyncio.gather(*pair_tasks)
+        except BaseException:
+            # F1: Ensure a partial failure or cancellation stops and unsubscribes the sibling
+            # receiver before returning/raising so no consumer leaks across handover/key rotation.
+            child_stop.set()
+            for rx in (control_rx, inbox_rx):
+                mark_stopping = getattr(rx, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
+            pending = [task for task in pair_tasks if not task.done()]
+            if pending:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    for task in pending:
+                        task.cancel()
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in pending:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise
+            raise
+        finally:
+            if forward_task is not None:
+                if not forward_task.done():
+                    forward_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await forward_task
+        completed = all(res is not False for res in results) and (
+            any(res is True for res in results) or not drain_stop.is_set()
+        )
+        if completed:
+            self._logger.info(
+                "Finished draining taken-over gone-agent protocol 1 consumers. "
+                "event=agent_gone_lead_consumers_drained team_id=%s old_agent_id=%s new_agent_id=%s",
+                self.team_id,
+                old_agent_id,
+                self.agent_id,
+            )
+        return completed
+
+    async def _wait_for_drain_stop(
+        self,
+        *,
+        stop: asyncio.Event,
+        drain_stop: asyncio.Event,
+        timeout: Optional[float] = None,
+    ) -> None:
+        """Wait for bridge ``stop``, per-drain ``drain_stop``, or ``timeout`` without waking on unrelated partition churn."""
+
+        if stop.is_set() or drain_stop.is_set():
+            return
+        event_tasks: list[asyncio.Task[Any]] = [asyncio.create_task(stop.wait())]
+        if drain_stop is not stop:
+            event_tasks.append(asyncio.create_task(drain_stop.wait()))
+        try:
+            await asyncio.wait(event_tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in event_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*event_tasks, return_exceptions=True)
+
+    def _consume_gone_drain_stop_reason(
+        self,
+        handle: Optional[_GoneDrainHandle],
+        old_agent_id: str,
+        partition: int,
+    ) -> Optional[str]:
+        """Handle a pending ``stop_reason`` on ``handle``; returns ``'continue'``, ``'return'``, or ``None``."""
+
+        if handle is None or handle.stop_reason is None:
+            return None
+        if handle.stop_reason == _GONE_DRAIN_STOP_DEFERRED:
+            self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=False)
+            return "return"
+        if handle.stop_reason == _GONE_DRAIN_STOP_RECLASSIFY:
+            handle.stop_reason = None
+            handle.drain_stop = asyncio.Event()
+            return "continue"
+        return None
 
     async def _run_gone_agent_drain(
         self,
@@ -5901,31 +6150,105 @@ class AgentProtocol1WorkBridge:
         stop: asyncio.Event,
         partition_count: int,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        host: Any = None,
+        handle: Optional[_GoneDrainHandle] = None,
     ) -> None:
-        """Run one gone-agent drain with bounded backoff retry until drained/gone or ``stop`` (C47, F16)."""
+        """Run one gone-agent drain gated on partition ownership with bounded backoff retry until drained or stopped (C47, F16)."""
 
-        self._active_gone_drains.add(old_agent_id)
+        partition = agent_partition(self.team_id, old_agent_id, partition_count)
+        with self._gone_drains_lock:
+            self._active_gone_drains.add(old_agent_id)
         attempt = 0
         try:
             while not stop.is_set():
-                try:
-                    await self.drain_gone_agent_consumers(
-                        old_agent_id,
-                        js=js,
-                        live=live,
-                        dead_letter_setter=dead_letter_setter,
-                        installation=installation,
-                        runtime_id=runtime_id,
-                        stop=stop,
-                        partition_count=partition_count,
-                        refresh_trust_fn=refresh_trust_fn,
-                    )
-                    if not stop.is_set():
-                        self._completed_gone_drains.add(old_agent_id)
+                action = self._consume_gone_drain_stop_reason(handle, old_agent_id, partition)
+                if action == "return":
                     return
+                tracker = self._current_partition_tracker()
+                state = classify_gone_drain_partition(host, partition, tracker=tracker)
+                if state == GONE_DRAIN_PARTITION_UNOWNED:
+                    self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=True)
+                    return
+                if state == GONE_DRAIN_PARTITION_PENDING:
+                    drain_stop = handle.drain_stop if handle is not None else stop
+                    await self._wait_for_partition_change(
+                        stop=stop,
+                        drain_stop=drain_stop,
+                        tracker=tracker,
+                    )
+                    continue
+
+                attempt_stop = handle.drain_stop if handle is not None else stop
+                if attempt_stop.is_set():
+                    action = self._consume_gone_drain_stop_reason(handle, old_agent_id, partition)
+                    if action == "continue":
+                        continue
+                    return
+
+                try:
+                    if handle is not None:
+                        handle.in_drain = True
+                    try:
+                        drained = await self.drain_gone_agent_consumers(
+                            old_agent_id,
+                            js=js,
+                            live=live,
+                            dead_letter_setter=dead_letter_setter,
+                            installation=installation,
+                            runtime_id=runtime_id,
+                            stop=attempt_stop,
+                            partition_count=partition_count,
+                            refresh_trust_fn=refresh_trust_fn,
+                        )
+                    finally:
+                        if handle is not None:
+                            handle.in_drain = False
+                    completed = (
+                        bool(drained)
+                        if drained is not None
+                        else (not stop.is_set() and not attempt_stop.is_set())
+                    )
+                    if completed:
+                        with self._gone_drains_lock:
+                            self._completed_gone_drains.add(old_agent_id)
+                            self._deferred_unowned_gone_drains.pop(old_agent_id, None)
+                        return
+                    is_closing = bool(
+                        (self._is_closing is not None and self._is_closing())
+                        or (self._active_drain_ctx is not None and self._active_drain_ctx.get("closing"))
+                    )
+                    if stop.is_set() or is_closing:
+                        return
+                    action = self._consume_gone_drain_stop_reason(handle, old_agent_id, partition)
+                    if action == "return":
+                        return
+                    if action == "continue":
+                        continue
+                    if attempt_stop.is_set():
+                        return
+                    # F2: drain_gone_agent_consumers returned False unexpectedly while neither
+                    # stopped, closing, nor reclassified/deferred; retry via bounded backoff.
+                    raise RuntimeError(
+                        f"Gone-agent consumer drain for {old_agent_id} exited early before completing"
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - retry transient drain failures with bounded backoff (F16)
+                    if stop.is_set():
+                        return
+                    action = self._consume_gone_drain_stop_reason(handle, old_agent_id, partition)
+                    if action == "return":
+                        return
+                    if action == "continue":
+                        continue
+                    next_state = classify_gone_drain_partition(
+                        host, partition, tracker=self._current_partition_tracker()
+                    )
+                    if next_state == GONE_DRAIN_PARTITION_UNOWNED:
+                        self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=True)
+                        return
+                    if next_state == GONE_DRAIN_PARTITION_PENDING:
+                        continue
                     delay = self._drain_retry_backoff[min(attempt, len(self._drain_retry_backoff) - 1)]
                     attempt += 1
                     self._logger.warning(
@@ -5939,12 +6262,42 @@ class AgentProtocol1WorkBridge:
                         delay,
                         exc_info=True,
                     )
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(stop.wait(), timeout=delay)
+                    if handle is not None:
+                        handle.in_backoff = True
+                    try:
+                        await self._wait_for_drain_stop(
+                            stop=stop,
+                            drain_stop=attempt_stop,
+                            timeout=delay,
+                        )
+                    finally:
+                        if handle is not None:
+                            handle.in_backoff = False
         finally:
-            self._active_gone_drains.discard(old_agent_id)
-            if old_agent_id not in self._completed_gone_drains:
-                self._started_gone_drains.discard(old_agent_id)
+            if handle is not None and self._gone_drain_handles.get(old_agent_id) is handle:
+                self._gone_drain_handles.pop(old_agent_id, None)
+            with self._gone_drains_lock:
+                self._active_gone_drains.discard(old_agent_id)
+                completed_now = old_agent_id in self._completed_gone_drains
+                if not completed_now:
+                    self._started_gone_drains.discard(old_agent_id)
+            if (
+                not completed_now
+                and handle is not None
+                and handle.stop_reason == _GONE_DRAIN_STOP_DEFERRED
+            ):
+                self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=False)
+                # C11: If the partition was already re-granted while a shielded drain finished
+                # unsubscribing, schedule one re-check now that the handle and _started_gone_drains
+                # are cleared so it resumes without waiting for another tracker/credential event.
+                live_ctx = self._active_drain_ctx
+                if (
+                    live_ctx is not None
+                    and not live_ctx.get("closing")
+                    and not stop.is_set()
+                    and not live_ctx["loop"].is_closed()
+                ):
+                    live_ctx["loop"].call_soon(self._on_partition_state_changed_on_host_loop)
 
     def _spawn_gone_agent_drains(
         self,
@@ -5958,29 +6311,60 @@ class AgentProtocol1WorkBridge:
         stop: asyncio.Event,
         agent_ids: Optional[Sequence[str]] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
+        host: Any = None,
     ) -> list[asyncio.Task[None]]:
-        targets = self._gone_agent_ids if agent_ids is None else agent_ids
+        with self._gone_drains_lock:
+            targets = self._gone_agent_ids if agent_ids is None else tuple(agent_ids)
+        tracker = self._current_partition_tracker()
         tasks: list[asyncio.Task[None]] = []
         for old_agent_id in targets:
-            if not old_agent_id or old_agent_id == self.agent_id or old_agent_id in self._started_gone_drains:
+            if not old_agent_id or old_agent_id == self.agent_id:
                 continue
-            self._started_gone_drains.add(old_agent_id)
-            tasks.append(
-                asyncio.create_task(
-                    self._run_gone_agent_drain(
-                        old_agent_id,
-                        js=js,
-                        live=live,
-                        dead_letter_setter=dead_letter_setter,
-                        installation=installation,
-                        runtime_id=runtime_id,
-                        stop=stop,
-                        partition_count=partition_count,
-                        refresh_trust_fn=refresh_trust_fn,
-                    ),
-                    name=f"agent_p1_gone_drain_{self.team_id}_{old_agent_id}",
-                )
+            with self._gone_drains_lock:
+                if (
+                    old_agent_id in self._started_gone_drains
+                    or old_agent_id in self._completed_gone_drains
+                ):
+                    continue
+            partition = agent_partition(self.team_id, old_agent_id, partition_count)
+            state = classify_gone_drain_partition(host, partition, tracker=tracker)
+            if state == GONE_DRAIN_PARTITION_UNOWNED:
+                self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=True)
+                continue
+            with self._gone_drains_lock:
+                if (
+                    old_agent_id in self._started_gone_drains
+                    or old_agent_id in self._completed_gone_drains
+                ):
+                    continue
+                self._started_gone_drains.add(old_agent_id)
+                self._deferred_unowned_gone_drains.pop(old_agent_id, None)
+            drain_stop = asyncio.Event()
+            handle = _GoneDrainHandle(
+                old_agent_id=old_agent_id,
+                partition=partition,
+                drain_stop=drain_stop,
+                task=cast(asyncio.Task[None], None),
             )
+            task = asyncio.create_task(
+                self._run_gone_agent_drain(
+                    old_agent_id,
+                    js=js,
+                    live=live,
+                    dead_letter_setter=dead_letter_setter,
+                    installation=installation,
+                    runtime_id=runtime_id,
+                    stop=stop,
+                    partition_count=partition_count,
+                    refresh_trust_fn=refresh_trust_fn,
+                    host=host,
+                    handle=handle,
+                ),
+                name=f"agent_p1_gone_drain_{self.team_id}_{old_agent_id}",
+            )
+            handle.task = task
+            self._gone_drain_handles[old_agent_id] = handle
+            tasks.append(task)
         return tasks
 
     def request_gone_agent_drains(self, gone_agent_ids: Sequence[str]) -> tuple[str, ...]:
@@ -5995,21 +6379,25 @@ class AgentProtocol1WorkBridge:
         )
         if not cleaned:
             return ()
-        existing = set(self._gone_agent_ids)
-        added = tuple(aid for aid in cleaned if aid not in existing)
-        if added:
-            self._gone_agent_ids = (*self._gone_agent_ids, *added)
+        with self._gone_drains_lock:
+            existing = set(self._gone_agent_ids)
+            added = tuple(aid for aid in cleaned if aid not in existing)
+            if added:
+                self._gone_agent_ids = (*self._gone_agent_ids, *added)
+            pending = tuple(
+                aid
+                for aid in cleaned
+                if aid not in self._started_gone_drains and aid not in self._completed_gone_drains
+            )
         ctx = self._active_drain_ctx
-        if ctx is None:
-            return added
-        pending = tuple(aid for aid in cleaned if aid not in self._started_gone_drains)
-        if not pending:
+        if ctx is None or not pending:
             return added
 
         def _spawn_on_host_loop() -> None:
             live_ctx = self._active_drain_ctx
-            if live_ctx is None or live_ctx["stop"].is_set():
+            if live_ctx is None or live_ctx.get("closing") or live_ctx["stop"].is_set():
                 return
+            live_ctx["gone_tasks"][:] = [t for t in live_ctx["gone_tasks"] if not t.done()]
             spawned = self._spawn_gone_agent_drains(
                 js=live_ctx["js"],
                 live=live_ctx["live"],
@@ -6020,6 +6408,7 @@ class AgentProtocol1WorkBridge:
                 stop=live_ctx["stop"],
                 agent_ids=pending,
                 refresh_trust_fn=live_ctx.get("refresh_trust_fn"),
+                host=live_ctx.get("host"),
             )
             live_ctx["gone_tasks"].extend(spawned)
 
@@ -6034,6 +6423,156 @@ class AgentProtocol1WorkBridge:
             host_loop.call_soon_threadsafe(_spawn_on_host_loop)
         return added
 
+    async def stop_gone_agent_drains_for_partitions(self, partitions: Collection[int]) -> tuple[str, ...]:
+        """Stop active/pending gone-agent drains on ``partitions`` and await clean receiver unsubscribe.
+
+        Moves non-completed drains on ``partitions`` into the in-memory deferred unowned map so they
+        stop touching JetStream before NATS key rotation and can resume if this process later
+        acquires the partition. Safe to await from any event loop.
+        """
+
+        target_partitions = frozenset(int(p) for p in partitions)
+        if not target_partitions:
+            return ()
+        ctx = self._active_drain_ctx
+        if ctx is None:
+            return ()
+        host_loop: asyncio.AbstractEventLoop = ctx["loop"]
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if host_loop.is_running() and host_loop is not running_loop:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._stop_gone_agent_drains_on_host_loop(target_partitions),
+                host_loop,
+            )
+            return await asyncio.wrap_future(fut)
+        return await self._stop_gone_agent_drains_on_host_loop(target_partitions)
+
+    async def _stop_gone_agent_drains_on_host_loop(self, target_partitions: frozenset[int]) -> tuple[str, ...]:
+        matching = [
+            handle
+            for handle in list(self._gone_drain_handles.values())
+            if handle.partition in target_partitions
+        ]
+        for handle in matching:
+            handle.stop_reason = _GONE_DRAIN_STOP_DEFERRED
+            handle.drain_stop.set()
+        self._wake_partition_waiters()
+        if matching:
+            # Shield drain tasks so an outer handover timeout lets receivers finish unsubscribing
+            # cleanly rather than cancelling them mid-unsubscribe (C08).
+            await asyncio.gather(*(asyncio.shield(handle.task) for handle in matching), return_exceptions=True)
+
+        stopped_ids: list[str] = []
+        for handle in matching:
+            stopped_ids.append(handle.old_agent_id)
+            if handle.old_agent_id in self._gone_drain_handles:
+                continue
+            if self._record_deferred_unowned_gone_drain(
+                handle.old_agent_id,
+                handle.partition,
+                log_skip=False,
+            ):
+                self._logger.info(
+                    "Stopped gone-agent protocol 1 consumer drain for partition handover or drop. "
+                    "event=agent_gone_lead_drain_stopped_for_handover team_id=%s old_agent_id=%s "
+                    "partition=%d new_agent_id=%s",
+                    self.team_id,
+                    handle.old_agent_id,
+                    handle.partition,
+                    self.agent_id,
+                )
+
+        ctx = self._active_drain_ctx
+        if ctx is not None:
+            partition_count = int(ctx["partition_count"])
+            with self._gone_drains_lock:
+                known_ids = self._gone_agent_ids
+            for old_agent_id in known_ids:
+                if old_agent_id in self._gone_drain_handles:
+                    continue
+                part = agent_partition(self.team_id, old_agent_id, partition_count)
+                if part in target_partitions:
+                    self._record_deferred_unowned_gone_drain(old_agent_id, part, log_skip=False)
+
+        return tuple(stopped_ids)
+
+    def notify_credential_partitions_changed(
+        self,
+        credential_partitions: Optional[Collection[int]] = None,
+    ) -> None:
+        """Notify the bridge that host NATS credential partitions or tracker ownership changed.
+
+        Always consults live ``host.credential_partitions`` and tracker snapshots on the host loop
+        (``credential_partitions`` is accepted for caller clarity/compatibility without duplicating
+        state): wakes pending drains, stops any active drain whose partition is no longer granted,
+        and resumes deferred drains whose partition is now granted or pending.
+        """
+
+        _ = credential_partitions
+        ctx = self._active_drain_ctx
+        if ctx is None:
+            return
+        host_loop: asyncio.AbstractEventLoop = ctx["loop"]
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is host_loop:
+            self._on_partition_state_changed_on_host_loop()
+        elif not host_loop.is_closed():
+            host_loop.call_soon_threadsafe(self._on_partition_state_changed_on_host_loop)
+
+    def _on_partition_state_changed_on_host_loop(self) -> None:
+        live_ctx = self._active_drain_ctx
+        if live_ctx is None or live_ctx.get("closing") or live_ctx["stop"].is_set():
+            return
+        host = live_ctx.get("host")
+        tracker = self._current_partition_tracker()
+        self._wake_partition_waiters()
+
+        for handle in list(self._gone_drain_handles.values()):
+            state = classify_gone_drain_partition(host, handle.partition, tracker=tracker)
+            if (handle.in_drain or handle.in_backoff) and state != GONE_DRAIN_PARTITION_GRANTED:
+                if handle.stop_reason != _GONE_DRAIN_STOP_DEFERRED:
+                    handle.stop_reason = (
+                        _GONE_DRAIN_STOP_DEFERRED
+                        if state == GONE_DRAIN_PARTITION_UNOWNED
+                        else _GONE_DRAIN_STOP_RECLASSIFY
+                    )
+                handle.drain_stop.set()
+
+        with self._gone_drains_lock:
+            deferred_snapshot = list(self._deferred_unowned_gone_drains.items())
+            completed = set(self._completed_gone_drains)
+            started = set(self._started_gone_drains)
+
+        resumable = [
+            old_agent_id
+            for old_agent_id, part in deferred_snapshot
+            if old_agent_id not in completed
+            and old_agent_id not in started
+            and classify_gone_drain_partition(host, part, tracker=tracker)
+            in (GONE_DRAIN_PARTITION_GRANTED, GONE_DRAIN_PARTITION_PENDING)
+        ]
+        if resumable:
+            live_ctx["gone_tasks"][:] = [t for t in live_ctx["gone_tasks"] if not t.done()]
+            spawned = self._spawn_gone_agent_drains(
+                js=live_ctx["js"],
+                live=live_ctx["live"],
+                dead_letter_setter=live_ctx["setter"],
+                installation=live_ctx["installation"],
+                runtime_id=live_ctx["runtime_id"],
+                partition_count=live_ctx["partition_count"],
+                stop=live_ctx["stop"],
+                agent_ids=resumable,
+                refresh_trust_fn=live_ctx.get("refresh_trust_fn"),
+                host=host,
+            )
+            live_ctx["gone_tasks"].extend(spawned)
+
     async def run(
         self,
         host: Any,
@@ -6041,6 +6580,7 @@ class AgentProtocol1WorkBridge:
         *,
         run_on_agent_loop: Optional[AgentLoopRunner] = None,
         host_accepting_work: Optional[Callable[[], bool]] = None,
+        partition_tracker_provider: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Start own control before inbox (decision 54), run gone-lead consumers beside them (C30), and drain outbox."""
 
@@ -6055,10 +6595,13 @@ class AgentProtocol1WorkBridge:
 
         previous_loop_runner = self._run_on_agent_loop
         previous_host_accepting = self._host_accepting_work
+        previous_tracker_provider = self._partition_tracker_provider
         if run_on_agent_loop is not None:
             self._run_on_agent_loop = run_on_agent_loop
         if host_accepting_work is not None:
             self._host_accepting_work = host_accepting_work
+        if partition_tracker_provider is not None:
+            self._partition_tracker_provider = partition_tracker_provider
 
         drain_task: Optional[asyncio.Task[None]] = None
         if self._owns_outbox_drainer:
@@ -6092,7 +6635,9 @@ class AgentProtocol1WorkBridge:
         started_inbox = False
         started_pool = False
         gone_tasks: list[asyncio.Task[None]] = []
-        self._started_gone_drains.clear()
+        with self._gone_drains_lock:
+            self._started_gone_drains.clear()
+        self._gone_drain_handles.clear()
         try:
             if not stop.is_set():
                 # Decision 54 & C30: start own control queue FIRST, then own inbox, then pool, then gone-lead drains.
@@ -6128,6 +6673,7 @@ class AgentProtocol1WorkBridge:
                     )
                 self._active_drain_ctx = {
                     "loop": asyncio.get_running_loop(),
+                    "host": host,
                     "js": js,
                     "live": host.live,
                     "setter": setter,
@@ -6148,16 +6694,23 @@ class AgentProtocol1WorkBridge:
                         partition_count=partition_count,
                         stop=stop,
                         refresh_trust_fn=refresh_trust_fn,
+                        host=host,
                     )
                 )
                 await stop.wait()
         finally:
             self._session_ready = False
-            self._active_drain_ctx = None
+            if self._active_drain_ctx is not None:
+                self._active_drain_ctx["closing"] = True
+            for handle in list(self._gone_drain_handles.values()):
+                handle.drain_stop.set()
+            self._wake_partition_waiters()
             if gone_tasks:
                 for task in gone_tasks:
                     task.cancel()
                 await asyncio.gather(*gone_tasks, return_exceptions=True)
+            self._active_drain_ctx = None
+            self._gone_drain_handles.clear()
             with self._pool_rx_lock:
                 active_pool = self._active_pool_rx
                 self._active_pool_rx = None
@@ -6199,6 +6752,7 @@ class AgentProtocol1WorkBridge:
                 await asyncio.gather(drain_task, return_exceptions=True)
             self._run_on_agent_loop = previous_loop_runner
             self._host_accepting_work = previous_host_accepting
+            self._partition_tracker_provider = previous_tracker_provider
             if cancelled_stop is not None:
                 raise cancelled_stop
 

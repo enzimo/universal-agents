@@ -558,17 +558,19 @@ class Protocol1DurableReceiver:
         *,
         poll_interval: float = 0.25,
         quiescence_seconds: float = 0.0,
-    ) -> None:
+    ) -> bool:
         """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30, F16).
 
         Delegates to ``PullRunner.run_until_empty`` so all JetStream bind/fetch/info calls stay
         inside ``custom_transport.nats_pull`` (ADR-019), and stays active while any DLQ hold is
         in flight or until ``quiescence_seconds`` of continuous emptiness passes.
+        Returns ``True`` when the consumer genuinely drained to empty/missing, or ``False``
+        when stopped early.
         """
 
         self._stop.clear()
         try:
-            await self._runner.run_until_empty(
+            return await self._runner.run_until_empty(
                 stop,
                 poll_interval=poll_interval,
                 extra_busy=lambda: self._hold_tracker.active_count > 0,

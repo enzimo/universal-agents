@@ -1804,3 +1804,230 @@ async def test_live_f2_late_joiner_after_spread_gets_usable_partition_within_wai
             assert usable_2.isdisjoint(aph1.usable_partitions())
     finally:
         _stop_proc(proc)
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_permissions_violations(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Live operator-mode NATS 2.15.3 proof (A1/A2):
+    - An active gone-lead consumer drain on partition 7 is stopped and unsubscribed BEFORE
+      AgentProcessHost._execute_handover step-3 NATS key rotation when worker-2 joins and rebalances,
+      producing zero NATS permissions violations and zero nats_pull_consumer_info_failed warnings.
+    - A gone-lead ID on an unowned partition is skipped without touching JetStream, logged once at
+      WARNING (event=agent_gone_lead_drain_skipped_unowned_partition), excluded from
+      active_gone_agent_drains(), and produces zero NATS permissions violations.
+    """
+
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from custom_agents.agent_host import definition_sha256, lead_host_profile
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+
+    layout = InstanceLayout.at(tmp_path / "instance-gone-drain")
+    operator_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    lead_rt, w2_rt = "lead", "worker-gd-2"
+    lead_profile = lead_host_profile(TEAM, ("TeamArchitect", "Researcher"), 8)
+    w2_profile = startup_agent_host_profile(TEAM, w2_rt, "Researcher")
+    ts_profile = team_services_profile(TEAM)
+    hosts = {
+        lead_rt: message_hosts.expected_host(layout, lead_profile),
+        w2_rt: message_hosts.expected_host(layout, w2_profile),
+        TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, ts_profile),
+    }
+    installation = message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+    )
+
+    proc, nats_url, _ = _start_operator_nats(
+        tmp_path / "nats-gone-drain",
+        operator_keys=operator_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    try:
+        async with AsyncExitStack() as stack:
+            authority, _auth_ad, _sys_ad = await _start_authority_pair(
+                stack,
+                layout,
+                nats_url,
+                installation=installation,
+                op_keys=operator_keys,
+                signing_keys=signing_keys,
+                credential_lifetime_seconds=300,
+            )
+
+            ts_adapter = _build_host_adapter(nats_url, TEAM_SERVICES_RUNTIME, jetstream=False)
+            ts_host = MessageHost(layout, ts_profile, None, adapter=ts_adapter)
+            stop_ts = asyncio.Event()
+            ts_task = asyncio.create_task(
+                serve_team(
+                    ts_host,
+                    TEAM,
+                    stop_ts,
+                    credential_lifetime_seconds=300,
+                    credentials_enforced=True,
+                )
+            )
+
+            async def _stop_ts() -> None:
+                stop_ts.set()
+                await asyncio.gather(ts_task, return_exceptions=True)
+                await ts_adapter.close()
+
+            stack.push_async_callback(_stop_ts)
+            await _wait_until(lambda: ts_host.live is not None, timeout=15.0)
+
+            async def _close_aph(aph: AgentProcessHost, ad: NatsTransportAdapter) -> None:
+                await aph.stop()
+                await ad.close()
+
+            lead_adapter = _build_host_adapter(nats_url, lead_rt)
+            aph_lead = AgentProcessHost(
+                layout,
+                lead_profile,
+                TEAM,
+                adapter=lead_adapter,
+                handover_seconds=1.5,
+                partition_retry_seconds=0.2,
+                drain_poll_seconds=0.1,
+            )
+            aph_lead.ensure_started(None, adapter=lead_adapter)
+            stack.push_async_callback(_close_aph, aph_lead, lead_adapter)
+            await _wait_until(
+                lambda: len(aph_lead.usable_partitions()) == PARTITIONS,
+                timeout=15.0,
+            )
+            assert aph_lead.host is not None and aph_lead.host.identity is not None
+            k1_public = aph_lead.host.identity.keys.nats_public_key
+
+            # Place live TeamLead on partition 0 (stays on lead host) and a gone prior lead on
+            # partition 7 (highest partition, first to be handed over when worker-2 joins).
+            lead_cur = draw_agent_id(TEAM, [0], PARTITIONS, prefix="leadcur")
+            old_handover = draw_agent_id(TEAM, [7], PARTITIONS, prefix="oldho")
+            old_unowned = draw_agent_id(TEAM, [7], PARTITIONS, prefix="oldun", exclude_ids={old_handover})
+
+            # Provision real authority-owned durable consumers on real NATS 2.15.3.
+            assert authority._topology is not None
+            await authority._topology.ensure_agent_consumers(TEAM, lead_cur)
+            await authority._topology.ensure_agent_consumers(TEAM, old_handover)
+            await authority._topology.ensure_agent_consumers(TEAM, old_unowned)
+
+            settings = StorageSettings(
+                backend="sqlite",
+                sqlite=SqliteStorageSettings(path=str(tmp_path / "live_gone.db")),
+            )
+            outbox_repo = Protocol1DurableOutboxRepository(settings)
+            replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+            outbox = Protocol1DurableOutbox(
+                outbox_repo,
+                lambda: aph_lead.host.nc.jetstream() if aph_lead.host and aph_lead.host.nc else None,
+                owner_scope=f"host:{TEAM}:{lead_rt}",
+                identity_provider=lambda: aph_lead.host.identity,  # type: ignore[union-attr]
+            )
+            bridge = AgentProtocol1WorkBridge(
+                team_id=TEAM,
+                agent_id=lead_cur,
+                outbox=outbox,
+                replay_ledger=replay_ledger,
+                identity_provider=lambda: aph_lead.host.identity,  # type: ignore[union-attr]
+                on_task_request=AsyncMock(),
+                gone_agent_ids=(old_handover,),
+                drain_poll_interval=0.05,
+                drain_quiescence_seconds=30.0,
+                owns_outbox_drainer=False,
+                logger=logging.getLogger("test.live.gone_drain"),
+            )
+
+            lead_agent = SimpleNamespace(
+                id=lead_cur,
+                name="TeamLead-live",
+                named_agent_type="TeamArchitect",
+                team_id=TEAM,
+                is_team_lead=True,
+                known_agents=SimpleNamespace(agent_map={}),
+                _protocol1_work_bridge=bridge,
+                _logger=logging.getLogger("test.live.gone_drain.agent"),
+                _runtime_loop=asyncio.get_running_loop(),
+            )
+
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                aph_lead.attach(
+                    lead_agent,
+                    agent_type="TeamArchitect",
+                    definition=definition_sha256("cd" * 32),
+                    adapter=lead_adapter,
+                    state=("idle", True),
+                    work_bridge=bridge,
+                )
+                await _wait_until(
+                    lambda: (
+                        old_handover in bridge._gone_drain_handles
+                        and bridge._gone_drain_handles[old_handover].in_drain
+                    ),
+                    timeout=15.0,
+                )
+                # Let real consumer_info + pull polling run while lead owns partition 7.
+                await asyncio.sleep(0.2)
+
+                # Start worker-2 -> PartitionService rebalances partition 7 (highest) from lead to worker-2.
+                # Handover step 2 stops & unsubscribes old_handover BEFORE step-3 NATS key rotation!
+                w2_adapter = _build_host_adapter(nats_url, w2_rt)
+                aph_w2 = AgentProcessHost(
+                    layout,
+                    w2_profile,
+                    TEAM,
+                    adapter=w2_adapter,
+                    handover_seconds=1.5,
+                    partition_retry_seconds=0.2,
+                    drain_poll_seconds=0.1,
+                )
+                aph_w2.ensure_started(None, adapter=w2_adapter)
+                stack.push_async_callback(_close_aph, aph_w2, w2_adapter)
+
+                await _wait_until(
+                    lambda: (
+                        aph_w2.partitions is not None
+                        and 7 in aph_w2.partitions.owned_by_host
+                        and 7 not in aph_lead.host.credential_partitions
+                    ),
+                    timeout=20.0,
+                )
+                assert aph_lead.host.identity.keys.nats_public_key != k1_public
+                assert old_handover in bridge._deferred_unowned_gone_drains
+                assert old_handover not in bridge.active_gone_agent_drains()
+                assert lead_cur in aph_lead.agents and aph_lead.agents[lead_cur].session is not None
+
+                # Request a gone-lead drain for old_unowned on partition 7 (now owned by worker-2):
+                # must skip without touching JetStream, log once at WARNING, and allow pruning.
+                bridge.request_gone_agent_drains((old_unowned,))
+                await _wait_until(
+                    lambda: old_unowned in bridge._deferred_unowned_gone_drains,
+                    timeout=5.0,
+                )
+                await asyncio.sleep(0.2)
+                assert old_unowned not in bridge.active_gone_agent_drains()
+
+            skip_logs = [
+                r
+                for r in caplog.records
+                if "event=agent_gone_lead_drain_skipped_unowned_partition" in r.getMessage()
+                and f"old_agent_id={old_unowned}" in r.getMessage()
+            ]
+            assert len(skip_logs) == 1, caplog.text
+            assert skip_logs[0].levelno == logging.WARNING
+            assert "permissions violation" not in caplog.text.lower(), caplog.text
+            assert "nats_pull_consumer_info_failed" not in caplog.text, caplog.text
+            assert "agent_gone_lead_drain_failed" not in caplog.text, caplog.text
+    finally:
+        _stop_proc(proc)
+
