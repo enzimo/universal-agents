@@ -4498,8 +4498,12 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
     old_slow_stop = draw_agent_id(TEAM, [2], 8, prefix="oldslow", exclude_ids={lead_cur})
     old_backoff = draw_agent_id(TEAM, [3], 8, prefix="oldbo", exclude_ids={lead_cur, old_slow_stop})
+    old_backoff_lost = draw_agent_id(
+        TEAM, [4], 8, prefix="oldbl", exclude_ids={lead_cur, old_slow_stop, old_backoff}
+    )
     assert agent_partition(TEAM, old_slow_stop, 8) == 2
     assert agent_partition(TEAM, old_backoff, 8) == 3
+    assert agent_partition(TEAM, old_backoff_lost, 8) == 4
 
     js = _OrderedBindJetStream(
         batches_by_consumer={
@@ -4509,6 +4513,8 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
             f"agent~{old_slow_stop}": [],
             f"control~{old_backoff}": [],
             f"agent~{old_backoff}": [],
+            f"control~{old_backoff_lost}": [],
+            f"agent~{old_backoff_lost}": [],
         }
     )
     outbox = Protocol1DurableOutbox(
@@ -4533,7 +4539,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     ready_ev.set()
     tracker = SimpleNamespace(
         ready=ready_ev,
-        owned_by_host=frozenset({1, 2, 3}),
+        owned_by_host=frozenset({1, 2, 3, 4}),
         released_by_host={},
         rejected_partitions=frozenset(),
     )
@@ -4542,23 +4548,25 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
         identity=lead_id,
         nc=SimpleNamespace(jetstream=lambda: js),
         credentials_issued=True,
-        credential_partitions=frozenset({1, 2, 3}),
+        credential_partitions=frozenset({1, 2, 3, 4}),
     )
 
-    # C08: slow unsubscribe outlives wait_for timeout -> shielded drain finishes winding down cleanly,
-    # defers old_slow_stop (unblocking active_gone_agent_drains), and resumes when partition 2 returns.
+    # C08 & C11: slow unsubscribe outlives wait_for timeout -> shielded drain finishes winding down cleanly,
+    # defers old_slow_stop, and if re-granted DURING unsubscribe (C11), resumes immediately on unwind!
     slow_entered = asyncio.Event()
     slow_unsub_done = asyncio.Event()
     slow_cancelled = False
     slow_calls = 0
     backoff_calls = 0
     backoff_first_failed = asyncio.Event()
+    backoff_lost_calls = 0
+    backoff_lost_first_failed = asyncio.Event()
 
     async def _custom_drain(aid: str, **kwargs: Any) -> bool:
-        nonlocal slow_cancelled, slow_calls, backoff_calls
+        nonlocal slow_cancelled, slow_calls, backoff_calls, backoff_lost_calls
         if aid == old_slow_stop:
             slow_calls += 1
-            if slow_calls == 1:
+            if slow_calls in (1, 2):
                 slow_entered.set()
                 drain_stop: asyncio.Event = kwargs["stop"]
                 try:
@@ -4577,6 +4585,12 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
                 backoff_first_failed.set()
                 raise RuntimeError("transient JetStream outage")
             return True
+        if aid == old_backoff_lost:
+            backoff_lost_calls += 1
+            if backoff_lost_calls == 1:
+                backoff_lost_first_failed.set()
+                raise RuntimeError("transient JetStream outage before partition loss")
+            return True
         return True
 
     bridge.drain_gone_agent_consumers = _custom_drain  # type: ignore[method-assign]
@@ -4592,7 +4606,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
 
     # Handover releases partition 2 with a stop timeout shorter than the 80ms unsubscribe!
-    tracker.owned_by_host = frozenset({1, 3})
+    tracker.owned_by_host = frozenset({1, 3, 4})
     tracker.released_by_host = {2: SimpleNamespace(partition=2)}
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(bridge.stop_gone_agent_drains_for_partitions({2}), timeout=0.02)
@@ -4603,17 +4617,35 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     assert old_slow_stop in bridge._deferred_unowned_gone_drains
     assert old_slow_stop not in bridge.active_gone_agent_drains()
 
-    # Re-acquiring partition 2 resumes old_slow_stop and completes it cleanly!
+    # Re-acquiring partition 2 resumes old_slow_stop; on attempt 2, test C11: a re-grant arriving
+    # WHILE a timed-out shielded drain is still unsubscribing resumes immediately on unwind!
+    slow_entered.clear()
+    slow_unsub_done.clear()
     tracker.released_by_host = {}
-    tracker.owned_by_host = frozenset({1, 2, 3})
-    fake_host.credential_partitions = frozenset({1, 2, 3})
+    tracker.owned_by_host = frozenset({1, 2, 3, 4})
+    fake_host.credential_partitions = frozenset({1, 2, 3, 4})
     bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+    await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+
+    tracker.owned_by_host = frozenset({1, 3, 4})
+    tracker.released_by_host = {2: SimpleNamespace(partition=2)}
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bridge.stop_gone_agent_drains_for_partitions({2}), timeout=0.02)
+
+    # Re-grant partition 2 BEFORE slow_unsub_done fires (while handle is still in _started_gone_drains).
+    tracker.released_by_host = {}
+    tracker.owned_by_host = frozenset({1, 2, 3, 4})
+    fake_host.credential_partitions = frozenset({1, 2, 3, 4})
+    bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+
+    await asyncio.wait_for(slow_unsub_done.wait(), timeout=2.0)
     for _ in range(100):
         if old_slow_stop in bridge._completed_gone_drains:
             break
         await asyncio.sleep(0.01)
     assert old_slow_stop in bridge._completed_gone_drains
-    assert slow_calls == 2
+    assert old_slow_stop not in bridge._deferred_unowned_gone_drains
+    assert slow_calls == 3
 
     # C09: unrelated partition-change notifications during backoff sleep do NOT bypass retry backoff!
     bridge.request_gone_agent_drains((old_backoff,))
@@ -4629,6 +4661,32 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
         await asyncio.sleep(0.01)
     assert old_backoff in bridge._completed_gone_drains
     assert backoff_calls == 2
+
+    # C12: losing partition ownership during retry backoff wakes in_backoff promptly, defers without
+    # retrying JetStream, and resumes once partition 4 is re-granted!
+    bridge.request_gone_agent_drains((old_backoff_lost,))
+    await asyncio.wait_for(backoff_lost_first_failed.wait(), timeout=2.0)
+    await asyncio.sleep(0.01)
+    tracker.owned_by_host = frozenset({1, 2, 3})
+    fake_host.credential_partitions = frozenset({1, 2, 3})
+    bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+    for _ in range(15):
+        if old_backoff_lost in bridge._deferred_unowned_gone_drains:
+            break
+        await asyncio.sleep(0.01)
+    assert old_backoff_lost in bridge._deferred_unowned_gone_drains
+    assert old_backoff_lost not in bridge.active_gone_agent_drains()
+    assert backoff_lost_calls == 1
+
+    tracker.owned_by_host = frozenset({1, 2, 3, 4})
+    fake_host.credential_partitions = frozenset({1, 2, 3, 4})
+    bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+    for _ in range(100):
+        if old_backoff_lost in bridge._completed_gone_drains:
+            break
+        await asyncio.sleep(0.01)
+    assert old_backoff_lost in bridge._completed_gone_drains
+    assert backoff_lost_calls == 2
 
     stop.set()
     await asyncio.wait_for(run_task, timeout=2.0)

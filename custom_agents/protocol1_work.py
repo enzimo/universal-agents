@@ -6226,6 +6226,17 @@ class AgentProtocol1WorkBridge:
                 and handle.stop_reason == _GONE_DRAIN_STOP_DEFERRED
             ):
                 self._record_deferred_unowned_gone_drain(old_agent_id, partition, log_skip=False)
+                # C11: If the partition was already re-granted while a shielded drain finished
+                # unsubscribing, schedule one re-check now that the handle and _started_gone_drains
+                # are cleared so it resumes without waiting for another tracker/credential event.
+                live_ctx = self._active_drain_ctx
+                if (
+                    live_ctx is not None
+                    and not live_ctx.get("closing")
+                    and not stop.is_set()
+                    and not live_ctx["loop"].is_closed()
+                ):
+                    live_ctx["loop"].call_soon(self._on_partition_state_changed_on_host_loop)
 
     def _spawn_gone_agent_drains(
         self,
