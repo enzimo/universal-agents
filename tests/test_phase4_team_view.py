@@ -1001,6 +1001,7 @@ async def test_run_loop_roster_listener_reader_stopped_and_request_closing_and_s
     stop_res = custody_repo.record_service_task_stop(
         team_id=TEAM,
         task_id="closing_task_1",
+        stop_id="stop_closing_task_1",
         now=NOW + timedelta(seconds=2),
     )
     assert stop_res.record is not None

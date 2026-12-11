@@ -1423,7 +1423,18 @@ async def test_all_gateway_entry_points_handle_unavailable_signer_without_publis
                 removed_data_retention_days=30,
             ),
             identity=gateway._identity_service,
-            records=SimpleNamespace(),  # type: ignore[arg-type]
+            records=SimpleNamespace(
+                withdraw_requests=lambda _pid: 0,
+                hold=lambda _pid, *, until: None,
+                forget=lambda _pid, *, actor_id: None,
+                held=lambda _pid: None,
+                restore=lambda _pid, *, on_folder_restored=None: None,
+                clear_purged_hold=lambda _pid: None,
+                record_pending_delivery_refs=lambda _pid, *, actor_id: (),
+                delivery_refs_for=lambda _pid: (),
+                list_pending_delivery_refs=lambda: [],
+                confirm_delivery_refs_deleted=lambda _pid, *, deleted_refs=None: (),
+            ),  # type: ignore[arg-type]
             work=gateway._person_lifecycle._work,
             broker=None,
             person_schedules=None,

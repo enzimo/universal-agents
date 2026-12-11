@@ -501,6 +501,10 @@ class TeamTaskStopper:
             )
             return False
 
+    @staticmethod
+    def _row_stop_id(command_id: str, root_task_id: str, task_id: str) -> str:
+        return command_id if task_id == root_task_id else f"{command_id}:{task_id}"
+
     async def stop_root_tree(
         self,
         *,
@@ -511,7 +515,12 @@ class TeamTaskStopper:
         reason: str,
         scrub_authority: bool = False,
     ) -> dict[str, Any]:
-        """Stop one root execution graph: persist restart barrier, withdraw queued work, signal claimed holders."""
+        """Stop one root execution graph: persist restart barrier, withdraw queued work, signal claimed holders.
+
+        ``cancelled_task_count`` counts only rows stopped by this command itself
+        (matched via ``stopped_by_stop_id``), so it is a conservative lower bound
+        when a claimed holder cancels subtasks using its own ``work.team`` stops.
+        """
 
         now = self._clock()
         bounded_reason = _short_text(reason, max_len=_MAX_MESSAGE_CHARS)
@@ -536,11 +545,9 @@ class TeamTaskStopper:
         stop_signals_sent = 0
         unconfirmed_worker_count = 0
         any_failed = False
-        already_terminal_stopped_ids: list[str] = []
 
         for row in ordered_rows:
-            is_root = row.task_id == root_task_id
-            row_stop_id = command_id if is_root else f"{command_id}:{row.task_id}"
+            row_stop_id = self._row_stop_id(command_id, root_task_id, row.task_id)
             try:
                 result = await self._custody_service.stop_task_from_service(
                     row.task_id,
@@ -573,21 +580,11 @@ class TeamTaskStopper:
                 result.action == "already_terminal"
                 and result.record is not None
                 and result.record.state in _STOPPED_STATES
+                and result.record.stopped_by_stop_id == row_stop_id
             ):
-                already_terminal_stopped_ids.append(row.task_id)
-
-        if already_terminal_stopped_ids and canonical_user_id:
-            # CON-5: concurrent same-command retries can see rows already withdrawn by the sibling
-            # attempt; count them if their restart barrier belongs to this command_id.
-            command_barriers = await asyncio.to_thread(
-                self._barriers_by_root,
-                command_id=command_id,
-                person_id=canonical_user_id,
-            )
-            owned_ids = set(command_barriers.get(root_task_id, ()))
-            cancelled_task_count += sum(
-                1 for task_id in already_terminal_stopped_ids if task_id in owned_ids
-            )
+                # CON-5 / F13: count already-stopped rows only when custody records this
+                # command's own row_stop_id, never rows stopped by another command or actor.
+                cancelled_task_count += 1
 
         if any_failed:
             state = "failed"
@@ -665,6 +662,7 @@ class TeamTaskStopper:
         return await asyncio.to_thread(
             self._merge_prior_barriers,
             live,
+            command_id=command_id,
             prior_by_root=prior_by_root,
             acted_by_root=acted_by_root,
         )
@@ -756,9 +754,22 @@ class TeamTaskStopper:
                 by_root.setdefault(row.root_task_id, []).append(row.task_id)
         return by_root
 
-    def _receipt_from_barriers(self, root_task_id: str, task_ids: Sequence[str]) -> dict[str, Any]:
+    def _receipt_from_barriers(
+        self,
+        root_task_id: str,
+        task_ids: Sequence[str],
+        *,
+        command_id: str,
+    ) -> dict[str, Any]:
+        """Rebuild one receipt from prior barriers; ``cancelled_task_count`` counts only rows stopped by ``command_id``."""
+
         rows = self._custody_repository.get_many(self._team_id, list(task_ids)).values()
-        stopped = sum(1 for row in rows if row.state in _STOPPED_STATES)
+        stopped = sum(
+            1
+            for row in rows
+            if row.state in _STOPPED_STATES
+            and row.stopped_by_stop_id == self._row_stop_id(command_id, root_task_id, row.task_id)
+        )
         signalled = [row for row in rows if row.state == STATE_CLAIMED and row.stop_requested]
         return {
             "root_task_id": root_task_id,
@@ -772,16 +783,22 @@ class TeamTaskStopper:
         """Receipts for the trees a stop command already stopped, from its barriers and custody now (C10).
 
         Only barriers recorded for ``person_id`` count, so a reused command id never shows
-        another person's work. Empty when no barrier store is configured or none was saved.
+        another person's work, and ``cancelled_task_count`` counts only rows whose custody
+        ``stopped_by_stop_id`` matches ``command_id`` (a lower bound). Empty when no barrier
+        store is configured or none was saved.
         """
 
         by_root = self._barriers_by_root(command_id=command_id, person_id=person_id)
-        return [self._receipt_from_barriers(root_task_id, by_root[root_task_id]) for root_task_id in sorted(by_root)]
+        return [
+            self._receipt_from_barriers(root_task_id, by_root[root_task_id], command_id=command_id)
+            for root_task_id in sorted(by_root)
+        ]
 
     def _merge_prior_barriers(
         self,
         live_receipts: Sequence[Mapping[str, Any]],
         *,
+        command_id: str,
         prior_by_root: Mapping[str, Sequence[str]],
         acted_by_root: Mapping[str, set[str]],
     ) -> list[dict[str, Any]]:
@@ -793,7 +810,7 @@ class TeamTaskStopper:
             prior_ids = prior_by_root[root_task_id]
             existing = by_root.get(root_task_id)
             if existing is None:
-                rebuilt = self._receipt_from_barriers(root_task_id, prior_ids)
+                rebuilt = self._receipt_from_barriers(root_task_id, prior_ids, command_id=command_id)
                 by_root[root_task_id] = rebuilt
                 merged.append(rebuilt)
                 continue
@@ -802,7 +819,12 @@ class TeamTaskStopper:
             if not unseen_ids:
                 continue
             rows = self._custody_repository.get_many(self._team_id, unseen_ids).values()
-            existing["cancelled_task_count"] += sum(1 for row in rows if row.state in _STOPPED_STATES)
+            existing["cancelled_task_count"] += sum(
+                1
+                for row in rows
+                if row.state in _STOPPED_STATES
+                and row.stopped_by_stop_id == self._row_stop_id(command_id, root_task_id, row.task_id)
+            )
         return merged
 
 

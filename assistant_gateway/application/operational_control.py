@@ -1061,6 +1061,74 @@ class GatewayOperationalControlApplication:
             offset = int(next_offset)
         return items
 
+    async def _find_objective_digest(self, person_id: str, objective_id: str) -> str | None:
+        """Find one Objective's ``seen_version`` by paging ``objectives.list`` past ``_OBJECTIVES_DISCOVERY_LIMIT``."""
+
+        offset = 0
+        for _ in range(_MAX_OBJECTIVES_LIST_PAGES):
+            reply = await self._team_commands.request(
+                "objectives.list",
+                {
+                    "offset": offset,
+                    "limit": _OBJECTIVES_LIST_LIMIT,
+                    "include_closed": True,
+                },
+                person_id=person_id,
+            )
+            if reply.get("outcome") != "ok":
+                raise TeamServicesUnavailable(
+                    str(reply.get("message") or "Objective inventory failed.")
+                )
+            for raw in reply.get("objectives") or ():
+                if isinstance(raw, Mapping) and str(raw.get("objective_id") or "") == objective_id:
+                    seen_version = str(raw.get("seen_version") or "").strip()
+                    if not seen_version:
+                        raise TeamServicesUnavailable(
+                            f"Objective {objective_id} did not include a version digest."
+                        )
+                    return seen_version
+            next_offset = reply.get("next_offset")
+            if next_offset is None:
+                return None
+            try:
+                parsed_next = int(next_offset)
+            except (TypeError, ValueError) as exc:
+                self._logger.warning(
+                    "Objective list lookup received an invalid next_offset cursor. "
+                    "event=gateway_objective_lookup_invalid_cursor objective_id=%s offset=%s next_offset=%r",
+                    objective_id,
+                    offset,
+                    next_offset,
+                )
+                raise TeamServicesUnavailable(
+                    f"Could not finish searching for Objective {objective_id}; "
+                    "team services returned an invalid page cursor."
+                ) from exc
+            if parsed_next <= offset:
+                self._logger.warning(
+                    "Objective list lookup stopped because next_offset did not advance. "
+                    "event=gateway_objective_lookup_stalled_cursor objective_id=%s offset=%s next_offset=%s",
+                    objective_id,
+                    offset,
+                    parsed_next,
+                )
+                raise TeamServicesUnavailable(
+                    f"Could not finish searching for Objective {objective_id}; "
+                    "team services returned a non-advancing page cursor."
+                )
+            offset = parsed_next
+        self._logger.warning(
+            "Objective list lookup reached the maximum page limit while more pages remained. "
+            "event=gateway_objective_lookup_page_cap_reached objective_id=%s max_pages=%s next_offset=%s",
+            objective_id,
+            _MAX_OBJECTIVES_LIST_PAGES,
+            offset,
+        )
+        raise TeamServicesUnavailable(
+            f"Could not finish searching for Objective {objective_id}; "
+            f"Objective listing exceeded {_MAX_OBJECTIVES_LIST_PAGES} pages."
+        )
+
     async def _execute_objective_control(
         self,
         *,
@@ -1131,11 +1199,10 @@ class GatewayOperationalControlApplication:
             return "Control incomplete: no Objective id was provided."
         expected_digest = str(request.expected_objective_digest or "").strip()
         if not expected_digest:
-            objectives = await self._fetch_objectives(person_id)
-            match = next((item for item in objectives if item.objective_id == objective_id), None)
-            if match is None:
+            matched_digest = await self._find_objective_digest(person_id, objective_id)
+            if matched_digest is None:
                 return f"No Objective {objective_id} was found for you, so nothing was done."
-            expected_digest = match.record_digest
+            expected_digest = matched_digest
         result, reply = await self._execute_objective_control(
             action=action,
             objective_id=objective_id,

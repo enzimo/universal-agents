@@ -728,7 +728,7 @@ async def test_intent_set_v0_optimistic_concurrency_broadcast_team_view_and_clos
         assert stored_intent is not None and stored_intent.version == 2
 
         # 7. Stopping root request refuses intent.set with request_closed!
-        repo.record_service_task_stop(team_id=TEAM, task_id="root_1", now=now + timedelta(seconds=5))
+        repo.record_service_task_stop(team_id=TEAM, task_id="root_1", stop_id="stop_root_1", now=now + timedelta(seconds=5))
         closed_req = {
             "request_id": "intent_req_closed",
             "root_task_id": "root_1",

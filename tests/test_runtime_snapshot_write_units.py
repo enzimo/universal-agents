@@ -356,6 +356,7 @@ def test_former_holder_cannot_resurrect_handed_back_or_cancelled_task(manager, n
         stop_res = custody_repo.record_task_stop_copy(
             team_id=owner,
             task_id="small",
+            stop_id="stop_small",
             sender_agent_id="lead_1",
             sender_is_lead=True,
             sender_is_team_services=False,

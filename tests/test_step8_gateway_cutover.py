@@ -567,9 +567,9 @@ async def test_c29_person_departure_restore_rechecks_restorable_inside_lock(
     # pre-lock held() check and before GatewayPersonDeparture.restore() acquires the lock.
     orig_restore = departure.restore
 
-    def _race_purge_then_restore(person_id: str) -> Any:
+    def _race_purge_then_restore(person_id: str, *, on_folder_restored: Any = None) -> Any:
         dep_repo.mark_purged(TEAM, person_id, at=NOW + timedelta(seconds=1))
-        return orig_restore(person_id)
+        return orig_restore(person_id, on_folder_restored=on_folder_restored)
 
     monkeypatch.setattr(departure, "restore", _race_purge_then_restore)
     result_text = await lifecycle.restore(

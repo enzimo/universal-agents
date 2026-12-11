@@ -1441,7 +1441,7 @@ def test_service_stop_of_missing_row_is_not_found_without_early_stop(tmp_path: P
     repo = TeamCustodyRepository(storage)
     assert "record_early_stop_if_missing" not in inspect.signature(repo.record_service_task_stop).parameters
     assert "record_early_stop_if_missing" not in inspect.signature(TeamCustodyService.stop_task_from_service).parameters
-    result = repo.record_service_task_stop(team_id=TEAM, task_id="task_missing", now=NOW)
+    result = repo.record_service_task_stop(team_id=TEAM, task_id="task_missing", stop_id="stop_missing", now=NOW)
     assert result.action == "not_found" and result.record is None
     with repo._connect() as conn:
         count = conn.execute(f"SELECT COUNT(*) FROM {TEAM_EARLY_STOPS_TABLE}").fetchone()[0]

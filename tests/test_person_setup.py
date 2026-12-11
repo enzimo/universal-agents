@@ -123,10 +123,48 @@ class World:
             team_id=TEAM,
             personal_setup=self.personal_setup,
         )
+        class _NoopRecords:
+            def withdraw_requests(self, _person_id: str) -> int:
+                return 0
+
+            def hold(self, _person_id: str, *, until: object) -> object:
+                del until
+                raise AssertionError("not used")
+
+            def forget(self, _person_id: str, *, actor_id: str) -> object:
+                del actor_id
+                raise AssertionError("not used")
+
+            def held(self, _person_id: str) -> None:
+                return None
+
+            def restore(self, _person_id: str, *, on_folder_restored: object = None) -> object:
+                del on_folder_restored
+                raise AssertionError("not used")
+
+            def clear_purged_hold(self, _person_id: str) -> None:
+                return None
+
+            def record_pending_delivery_refs(self, _person_id: str, *, actor_id: str) -> tuple[str, ...]:
+                del actor_id
+                return ()
+
+            def delivery_refs_for(self, _person_id: str) -> tuple[str, ...]:
+                return ()
+
+            def list_pending_delivery_refs(self) -> list[object]:
+                return []
+
+            def confirm_delivery_refs_deleted(
+                self, _person_id: str, *, deleted_refs: object = None
+            ) -> tuple[str, ...]:
+                del deleted_refs
+                return ()
+
         self.lifecycle = GatewayPersonLifecycle(
             settings=GatewayPersonLifecycleSettings(team_id=TEAM, removed_data_retention_days=7),
             identity=self.identity,
-            records=None,  # type: ignore[arg-type] - adding someone new touches no held records
+            records=_NoopRecords(),
             work=None,  # type: ignore[arg-type]
             broker=None,
             person_schedules=None,

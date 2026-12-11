@@ -269,6 +269,10 @@ class PostgresConnection:
     def rollback(self) -> None:
         self._conn.rollback()
 
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._conn, "closed", False))
+
     def close(self) -> None:
         self._conn.close()
 

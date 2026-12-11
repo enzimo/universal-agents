@@ -745,8 +745,28 @@ async def test_gateway_person_lifecycle_deletes_blobs_on_disable_and_remove() ->
         def held(self, _person_id: str) -> HeldPersonData | None:
             return None
 
-        def restore(self, _person_id: str) -> HeldPersonData:
+        def restore(self, _person_id: str, *, on_folder_restored: Any = None) -> HeldPersonData:
+            del on_folder_restored
             raise AssertionError("not used")
+
+        def clear_purged_hold(self, _person_id: str) -> None:
+            return None
+
+        def record_pending_delivery_refs(self, _person_id: str, *, actor_id: str) -> tuple[str, ...]:
+            del actor_id
+            return ()
+
+        def delivery_refs_for(self, _person_id: str) -> tuple[str, ...]:
+            return ()
+
+        def list_pending_delivery_refs(self) -> list[Any]:
+            return []
+
+        def confirm_delivery_refs_deleted(
+            self, _person_id: str, *, deleted_refs: Any = None
+        ) -> tuple[str, ...]:
+            del deleted_refs
+            return ()
 
     class _Work:
         async def set_standing(

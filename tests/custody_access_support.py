@@ -153,7 +153,7 @@ def seed_custody_row(
             )
             conn.commit()
     if stop_requested:
-        custody_repo.record_service_task_stop(team_id=team_id, task_id=task_id, now=now)
+        custody_repo.record_service_task_stop(team_id=team_id, task_id=task_id, stop_id=f"stop_{task_id}", now=now)
     return custody_repo
 
 

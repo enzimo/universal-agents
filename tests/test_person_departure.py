@@ -2099,3 +2099,205 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     # Repeat sweep is a clean no-op once the held rows are back.
     second = world.run(settle_departed_people_with_deps(world.departure_deps))
     assert second.problems == []
+
+
+@pytest.mark.postgres
+def test_item3_pg_advisory_lease_held_detects_terminated_closed_and_unlocked_backend_postgres(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 3 / C05 on real PostgreSQL: is_pg_advisory_lease_held verifies pg_locks (positive & negative keys),
+    keeps the lock connection idle, and returns False on pg_terminate_backend, close(), or unlock."""
+
+    import logging
+    import os
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.config import resolve_storage_settings
+    from storage.db_locks import (
+        acquire_pg_advisory_lease,
+        is_pg_advisory_lease_held,
+        pg_advisory_key,
+        release_pg_advisory_lease,
+    )
+    from storage.person_departure_repository import PersonDepartureRepository
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN required")
+
+    # Find one positive and one negative signed int64 advisory key so both MSB=0 and MSB=1 are verified.
+    pos_key_name = next(f"pos_{i}" for i in range(200) if pg_advisory_key("item3", f"pos_{i}") > 0)
+    neg_key_name = next(f"neg_{i}" for i in range(200) if pg_advisory_key("item3", f"neg_{i}") < 0)
+
+    test_logger = logging.getLogger("test.item3.pg_locks")
+
+    # 1. Positive and negative keys both report held=True and keep connection state == 'idle'.
+    for key_name in (pos_key_name, neg_key_name):
+        lease = acquire_pg_advisory_lease(
+            lambda: connect_postgres(dsn),
+            namespace="item3",
+            lock_key=key_name,
+            owner_prefix="item3",
+            timeout_seconds=2.0,
+            timeout_exc_cls=TimeoutError,
+            timeout_message="timeout",
+        )
+        try:
+            assert lease.conn.closed is False
+            assert is_pg_advisory_lease_held(lease, logger=test_logger) is True
+            pid_row = lease.conn.execute("SELECT pg_backend_pid()").fetchone()
+            lease.conn.commit()
+            assert pid_row is not None
+            backend_pid = int(pid_row[0])
+            with connect_postgres(dsn) as observer:
+                state_row = observer.execute(
+                    "SELECT state FROM pg_stat_activity WHERE pid = %s",
+                    (backend_pid,),
+                ).fetchone()
+            assert state_row is not None and state_row[0] == "idle"
+        finally:
+            release_pg_advisory_lease(lease, logger=test_logger, event_name="test_item3_release")
+        assert is_pg_advisory_lease_held(lease, logger=test_logger) is False
+
+    # 2. Explicit unlock on the same connection causes pg_locks check to return False.
+    unlock_lease = acquire_pg_advisory_lease(
+        lambda: connect_postgres(dsn),
+        namespace="item3",
+        lock_key=f"unlock_{uuid4().hex[:8]}",
+        owner_prefix="item3",
+        timeout_seconds=2.0,
+        timeout_exc_cls=TimeoutError,
+        timeout_message="timeout",
+    )
+    try:
+        assert is_pg_advisory_lease_held(unlock_lease, logger=test_logger) is True
+        unlock_lease.conn.execute("SELECT pg_advisory_unlock(%s)", (unlock_lease.advisory_key,))
+        unlock_lease.conn.commit()
+        assert is_pg_advisory_lease_held(unlock_lease, logger=test_logger) is False
+    finally:
+        release_pg_advisory_lease(unlock_lease, logger=test_logger, event_name="test_item3_unlock")
+
+    # 3. Client-side close() flips PostgresConnection.closed to True and returns False.
+    close_lease = acquire_pg_advisory_lease(
+        lambda: connect_postgres(dsn),
+        namespace="item3",
+        lock_key=f"close_{uuid4().hex[:8]}",
+        owner_prefix="item3",
+        timeout_seconds=2.0,
+        timeout_exc_cls=TimeoutError,
+        timeout_message="timeout",
+    )
+    try:
+        assert is_pg_advisory_lease_held(close_lease, logger=test_logger) is True
+        close_lease.conn.close()
+        assert close_lease.conn.closed is True
+        assert is_pg_advisory_lease_held(close_lease, logger=test_logger) is False
+    finally:
+        release_pg_advisory_lease(close_lease, logger=test_logger, event_name="test_item3_close")
+
+    # 4. Server-side pg_terminate_backend on a real PersonDepartureRepository lock returns False and logs warning (C05).
+    schema = f"item3_lock_{uuid4().hex[:12]}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+        dep_repo = PersonDepartureRepository(settings)
+        with dep_repo.person_departure_lock(TEAM, MIA) as lease:
+            assert dep_repo.is_person_departure_lease_held(lease) is True
+            assert lease._pg_lease is not None
+            pid_row = lease._pg_lease.conn.execute("SELECT pg_backend_pid()").fetchone()
+            lease._pg_lease.conn.commit()
+            assert pid_row is not None
+            lock_pid = int(pid_row[0])
+            with connect_postgres(dsn) as killer:
+                killer.execute("SELECT pg_terminate_backend(%s)", (lock_pid,))
+                killer.commit()
+            with caplog.at_level(logging.WARNING, logger="storage.db_locks"):
+                assert dep_repo.is_person_departure_lease_held(lease) is False
+            assert "event=pg_advisory_lease_check_failed" in caplog.text
+            assert lease.lock_key in caplog.text
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_item4_restore_type_error_inside_identity_rolls_back_without_retrying_without_callback(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4 / C01: TypeError raised inside identity.restore_user rolls the held folder back,
+    leaves restored_at unset and person REMOVED, and never retries restore() without callback."""
+
+    _give_work(world, MIA)
+    world.remove(ADAM, MIA)
+    held_dir = world.layout.held_people_dir / person_folder_name(MIA)
+    assert held_dir.is_dir() and not world.layout.person_dir(MIA).exists()
+
+    restore_calls: list[bool] = []
+    orig_records_restore = world.lifecycle._records.restore
+
+    def _spy_restore(person_id: str, *, on_folder_restored: Any = None) -> Any:
+        restore_calls.append(on_folder_restored is not None)
+        return orig_records_restore(person_id, on_folder_restored=on_folder_restored)
+
+    def _boom_restore_user(**_kwargs: Any) -> Any:
+        raise TypeError("simulated bug inside identity.restore_user")
+
+    monkeypatch.setattr(world.lifecycle._records, "restore", _spy_restore)
+    monkeypatch.setattr(world.identity, "restore_user", _boom_restore_user)
+
+    reply = world.restore(ADAM, MIA)
+
+    assert "Nothing was restored; Mia is still removed." in reply
+    # restore() was called ONCE with the callback and NEVER retried without it.
+    assert restore_calls == [True]
+    # Folder rolled back to held_people, restored_at remains None, standing remains REMOVED.
+    assert held_dir.is_dir() and not world.layout.person_dir(MIA).exists()
+    hold = world.departures.hold_of(TEAM, MIA)
+    assert hold is not None and hold.restored_at is None
+    assert world.access.team_person(TEAM, MIA).standing is PersonStanding.REMOVED
+
+
+def test_c01_confirm_delivery_refs_type_error_does_not_clear_unconfirmed_refs(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C01: TypeError raised inside confirm_delivery_refs_deleted(deleted_refs=['r1']) must NOT
+    retry with deleted_refs=None and wipe unconfirmed ref 'r2'."""
+
+    world.gateway.record_pending_departure_refs(TEAM, MIA, ("r1", "r2"), actor_person_id=ADAM)
+    assert set(world.gateway.get_pending_departure_refs(TEAM, MIA)) == {"r1", "r2"}
+
+    calls: list[Any] = []
+    orig_confirm = world.lifecycle._records.confirm_delivery_refs_deleted
+
+    def _flaky_confirm(person_id: str, *, deleted_refs: Any = None) -> tuple[str, ...]:
+        calls.append(tuple(deleted_refs) if deleted_refs is not None else None)
+        if deleted_refs is not None:
+            raise TypeError("simulated TypeError inside store with partial deleted_refs")
+        return orig_confirm(person_id, deleted_refs=deleted_refs)
+
+    monkeypatch.setattr(world.lifecycle._records, "confirm_delivery_refs_deleted", _flaky_confirm)
+
+    world.lifecycle._confirm_delivery_refs_deleted(MIA, deleted_refs=("r1",))
+
+    # Must NOT fall back to deleted_refs=None!
+    assert calls == [("r1",)]
+    assert set(world.gateway.get_pending_departure_refs(TEAM, MIA)) == {"r1", "r2"}
+
+
+def test_item7_person_lifecycle_replies_name_team_services_not_manager(world: World) -> None:
+    """Item 7: removal summary and error replies refer to 'team services', never 'manager'."""
+
+    from assistant_gateway.application.person_lifecycle import _Reply
+
+    _give_work(world, MIA)
+    reply = world.remove(ADAM, MIA)
+
+    assert "Deleted by team services:" in reply
+    assert "Deleted by the manager:" not in reply
+
+    err_reply = _Reply(problems=["Something failed."]).text()
+    assert "see the gateway and team services logs" in err_reply
+    assert "manager logs" not in err_reply

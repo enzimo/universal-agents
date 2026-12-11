@@ -954,6 +954,7 @@ async def test_live_phase4_7day_cutoff_expired_host_no_move_and_custody_window_h
             repo.record_task_stop_copy(
                 team_id=TEAM,
                 task_id="task_cutoff_stopped_7d",
+                stop_id="stop_cutoff_7d",
                 sender_agent_id=LEAD_AGENT_ID,
                 sender_is_team_services=False,
                 sender_is_lead=True,
