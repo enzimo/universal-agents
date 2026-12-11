@@ -770,6 +770,7 @@ class AgentProcessHost:
                 stop,
                 run_on_agent_loop=_run_on_agent_loop,
                 host_accepting_work=lambda: self._work_bridge_accepting(hosted),
+                partition_tracker_provider=lambda: self.partitions,
             ),
             f"work_bridge_{hosted.agent.id}",
         )
@@ -2521,17 +2522,101 @@ class AgentProcessHost:
             return ()
         return tuple(sorted(self.partitions.owned_by_host - self.partitions.rejected_partitions))
 
+    def _hosted_work_bridges(self) -> list[Any]:
+        """Collect distinct protocol 1 work bridges attached to currently hosted agents."""
+
+        bridges: list[Any] = []
+        seen: set[int] = set()
+        for hosted in list(self.agents.values()):
+            for bridge in (hosted.work_bridge, getattr(hosted.agent, "_protocol1_work_bridge", None)):
+                if bridge is not None and id(bridge) not in seen:
+                    seen.add(id(bridge))
+                    bridges.append(bridge)
+        return bridges
+
+    def _notify_work_bridges_partition_state(
+        self,
+        credential_partitions: Optional[frozenset[int]] = None,
+    ) -> None:
+        """Notify hosted work bridges that credential partitions or tracker ownership changed."""
+
+        for bridge in self._hosted_work_bridges():
+            notify = getattr(bridge, "notify_credential_partitions_changed", None)
+            if not callable(notify):
+                continue
+            try:
+                notify(credential_partitions)
+            except Exception:
+                self.logger.warning(
+                    "Could not notify a hosted work bridge of a partition ownership or credential change. "
+                    "event=agent_host_bridge_partition_notify_failed runtime=%s",
+                    self.profile.runtime,
+                    exc_info=True,
+                )
+
+    async def _stop_hosted_gone_agent_drains(
+        self,
+        partitions: Iterable[int],
+        *,
+        deadline: Optional[datetime] = None,
+    ) -> None:
+        """Stop and await clean unsubscribe of gone-agent drains on ``partitions`` across all hosted bridges."""
+
+        target = frozenset(int(p) for p in partitions)
+        if not target:
+            return
+        for bridge in self._hosted_work_bridges():
+            stop_fn = getattr(bridge, "stop_gone_agent_drains_for_partitions", None)
+            if not callable(stop_fn):
+                continue
+            timeout: Optional[float] = None
+            if deadline is not None and self.host is not None:
+                timeout = max(0.5, (deadline - self.host.clock()).total_seconds())
+            try:
+                coro = stop_fn(target)
+                if timeout is not None:
+                    await asyncio.wait_for(coro, timeout=timeout)
+                else:
+                    await coro
+            except asyncio.TimeoutError:
+                self.logger.warning(
+                    "Timed out waiting for gone-agent consumer drains to stop before partition handover rotation. "
+                    "event=agent_host_stop_gone_drains_timed_out runtime=%s partitions=%s",
+                    self.profile.runtime,
+                    sorted(target),
+                )
+            except Exception:
+                self.logger.warning(
+                    "Could not stop gone-agent consumer drains before partition rotation. "
+                    "event=agent_host_stop_gone_drains_failed runtime=%s partitions=%s",
+                    self.profile.runtime,
+                    sorted(target),
+                    exc_info=True,
+                )
+
     def _is_renewal_paused(self) -> bool:
-        """Pause routine renewals while a handover is running or any release awaits step 3 completion."""
+        """Pause routine renewals while a handover, release, or partition shrink awaits coordinator completion."""
 
         if self._handover_active:
             return True
         if self.partitions is None:
             return False
-        return any(
+        if any(
             self._completed_handovers.get(p) != (rec.assigned_at, rec.host_epoch)
             for p, rec in self.partitions.released_by_host.items()
-        )
+        ):
+            return True
+        host = self.host
+        if (
+            host is not None
+            and getattr(host, "credentials_issued", False)
+            and self.partitions.ready.is_set()
+        ):
+            current = frozenset(getattr(host, "credential_partitions", frozenset()))
+            desired = self.partitions.owned_by_host - self.partitions.rejected_partitions
+            if current - desired:
+                return True
+        return False
 
     def _on_credential_changed(
         self,
@@ -2546,12 +2631,12 @@ class AgentProcessHost:
         if self._credential_changed is not None:
             self._credential_changed.set()
         tracker = self.partitions
-        if tracker is None:
-            return
-        tracker.refresh_usable()
-        desired = tracker.owned_by_host - tracker.rejected_partitions
-        if desired != frozenset(credential_partitions) and self._partition_wake is not None:
-            self._partition_wake.set()
+        if tracker is not None:
+            tracker.refresh_usable()
+            desired = tracker.owned_by_host - tracker.rejected_partitions
+            if desired != frozenset(credential_partitions) and self._partition_wake is not None:
+                self._partition_wake.set()
+        self._notify_work_bridges_partition_state(frozenset(credential_partitions))
 
     def _wake_partitions(self) -> None:
         if self._partition_wake is not None:
@@ -2562,6 +2647,7 @@ class AgentProcessHost:
             if rejected != self._last_reported_rejected:
                 self._last_reported_rejected = rejected
                 self._components_changed()
+        self._notify_work_bridges_partition_state()
 
     async def _partition_coordinator(self, stop: asyncio.Event) -> None:
         """Drive step 2-3 partition handovers and credential-partition sync sequentially."""
@@ -2571,6 +2657,7 @@ class AgentProcessHost:
             await _first_of(self.partitions.ready, stop)
             if stop.is_set():
                 return
+            self._notify_work_bridges_partition_state()
         while not stop.is_set():
             self._partition_wake.clear()
             needs_retry = False
@@ -2698,16 +2785,22 @@ class AgentProcessHost:
         deadline = self._handover_deadline(pending_releases.values())
         self._handover_active = True
         try:
-            # Step 2: stop answering control addresses and drain every agent in the released partition(s).
+            # Step 2: stop answering control addresses, stop gone-lead drains on released partitions,
+            # and drain every agent in the released partition(s).
             reason = (
                 f"Partition(s) {sorted(partitions_set)} are being handed over away from host {self.profile.runtime}."
             )
             drained_ids: set[str] = set()
+            stopped_gone_partitions: set[int] = set()
             while not self._stop.is_set():
                 still_pending = self._still_pending_releases(pending_releases)
                 if not still_pending:
                     return True
                 still_released = frozenset(still_pending)
+                new_released = still_released - stopped_gone_partitions
+                if new_released:
+                    await self._stop_hosted_gone_agent_drains(new_released, deadline=deadline)
+                    stopped_gone_partitions.update(new_released)
                 in_part = self._agents_in_partitions(still_released)
                 for hosted in in_part:
                     if hosted.subscription is not None:
@@ -2797,7 +2890,7 @@ class AgentProcessHost:
                 if self._draining is not None:
                     current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
                     desired = current & desired
-                ok = await self._renew_for_partitions(desired, rotate_nats_key=True)
+                ok = await self._renew_for_partitions(desired, rotate_nats_key=True, deadline=deadline)
                 if not ok:
                     return False
 
@@ -2891,14 +2984,23 @@ class AgentProcessHost:
                 exc_info=refused,
             )
 
-    async def _renew_for_partitions(self, desired: frozenset[int], *, rotate_nats_key: bool) -> bool:
-        """Renew the host's credential for ``desired`` partitions, rejecting and dropping any that exceed the size limit."""
+    async def _renew_for_partitions(
+        self,
+        desired: frozenset[int],
+        *,
+        rotate_nats_key: bool,
+        deadline: Optional[datetime] = None,
+    ) -> bool:
+        """Renew the host's credential for ``desired`` partitions, stopping leaving gone-lead drains before key rotation."""
 
         assert self.host is not None and self.partitions is not None and self._stop is not None
         working = frozenset(desired)
         while not self._stop.is_set():
             current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
-            step_rotate = rotate_nats_key or bool(current - working)
+            leaving = current - working
+            if leaving:
+                await self._stop_hosted_gone_agent_drains(leaving, deadline=deadline)
+            step_rotate = rotate_nats_key or bool(leaving)
             try:
                 outcome = await self.host.renew(partitions=sorted(working), rotate_nats_key=step_rotate)
             except RequestRefused as refused:

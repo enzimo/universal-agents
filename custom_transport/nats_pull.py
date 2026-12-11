@@ -211,7 +211,9 @@ class PullRunner:
     def durable_name(self) -> str:
         return str(self._config.durable_name)
 
-    async def _drain_state(self) -> str:
+    async def _drain_state(self, *, stop: Optional[asyncio.Event] = None) -> str:
+        if self._stopping or self._is_closing() or (stop is not None and stop.is_set()):
+            return "stopping"
         if self._handling:
             return "busy"
         try:
@@ -221,6 +223,8 @@ class PullRunner:
                 durable_name=self.durable_name,
             )
         except Exception:
+            if self._stopping or self._is_closing() or (stop is not None and stop.is_set()):
+                return "stopping"
             self._logger.warning(
                 "Could not inspect consumer state while waiting for drain to empty; keeping receiver active. "
                 "event=nats_pull_consumer_info_failed subscription=%s stream_name=%s consumer_name=%s",
@@ -231,10 +235,36 @@ class PullRunner:
             )
             return "busy"
 
+    async def _await_drain_state(self, stop: asyncio.Event) -> str:
+        """Inspect consumer state while interrupting immediately if ``stop`` is set."""
+
+        if stop.is_set() or self._stopping or self._is_closing():
+            return "stopping"
+        drain_task = asyncio.create_task(self._drain_state(stop=stop))
+        stop_task = asyncio.create_task(stop.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {drain_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if stop.is_set() or self._stopping or self._is_closing() or drain_task not in done:
+                return "stopping"
+            return drain_task.result()
+        finally:
+            if not drain_task.done():
+                drain_task.cancel()
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(drain_task, stop_task, return_exceptions=True)
+
     async def is_empty(self) -> bool:
         """Whether this runner is idle and its JetStream consumer has zero pending/ack-pending messages."""
 
-        return await self._drain_state() != "busy"
+        return await self._drain_state() in {"empty", "missing"}
 
     async def run_until_empty(
         self,
@@ -243,54 +273,67 @@ class PullRunner:
         poll_interval: float = NOT_READY_POLL_SECONDS,
         extra_busy: Optional[Callable[[], bool]] = None,
         quiescence_seconds: float = 0.0,
-    ) -> None:
+    ) -> bool:
         """Run as an ordinary pull receiver until the consumer has nothing pending or unacked (C30, F16).
 
         Respects ``ready`` (capacity gate) and keeps running across retries, delayed ``nak``s,
         and late arrivals until either the consumer no longer exists (``NotFoundError``),
         ``stop`` is set, or ``consumer_info`` reports ``num_pending == 0`` and
         ``num_ack_pending == 0`` continuously for at least ``quiescence_seconds``.
+
+        Returns ``True`` when the consumer genuinely drained to empty/missing, or ``False``
+        when stopped/closed early before finishing.
         """
 
         from nats.js.errors import NotFoundError
 
+        if stop.is_set() or self._stopping or self._is_closing():
+            return False
+
         try:
             await self.start()
         except NotFoundError:
-            return
+            return True
 
         interval = max(0.01, float(poll_interval))
         grace = max(0.0, float(quiescence_seconds))
         empty_since: Optional[float] = None
+        drained = False
         try:
-            while not stop.is_set() and not self._is_closing():
+            while not stop.is_set() and not self._stopping and not self._is_closing():
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=interval)
                     break
                 except asyncio.TimeoutError:
                     pass
-                if self._is_closing():
+                if stop.is_set() or self._stopping or self._is_closing():
                     break
                 if self._task is None or self._task.done():
                     break
                 if extra_busy is not None and extra_busy():
                     empty_since = None
                     continue
-                state = await self._drain_state()
+                state = await self._await_drain_state(stop)
+                if state == "stopping":
+                    break
                 if state == "missing":
+                    drained = True
                     break
                 if state != "empty":
                     empty_since = None
                     continue
                 if grace <= 0.0:
+                    drained = True
                     break
                 now_m = time.monotonic()
                 if empty_since is None:
                     empty_since = now_m
                 elif now_m - empty_since >= grace:
+                    drained = True
                     break
         finally:
             await self.unsubscribe()
+        return drained
 
     async def start(self) -> None:
         """Bind to the authority-owned durable pull consumer and start asking."""

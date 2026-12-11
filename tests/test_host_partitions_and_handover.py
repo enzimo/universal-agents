@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import pytest
 
@@ -2302,3 +2302,138 @@ async def test_c11_c12_credential_wait_failure_closes_session_records_refusal_bl
         and "agent_stuck_rename" in r.getMessage()
         for r in caplog.records
     ), caplog.text
+
+
+@pytest.mark.asyncio
+async def test_handover_and_shrinking_renewals_stop_gone_lead_drains_before_key_rotation(tmp_path: Path) -> None:
+    """A2 / C01 / C06(ii-iii): handover step 2, draining-branch shrink, and non-release shrink all stop and
+    unsubscribe active gone-lead drains BEFORE host.renew rotates NATS keys, and routine renew_if_due pauses
+    during pending shrinks while _on_credential_changed / _wake_partitions notify hosted bridges."""
+
+    cluster = _SignedCluster(tmp_path)
+    host = _FakeMessageHost(cluster, "worker-1", credentials_issued=True)
+    host.credential_partitions = frozenset({1, 3, 5})
+
+    events: list[str] = []
+    notifications: list[Optional[frozenset[int]]] = []
+    unsubscribed_partitions: list[frozenset[int]] = []
+
+    orig_renew = host.renew
+
+    async def _recording_renew(*, partitions: Sequence[int] = (), rotate_nats_key: bool = False) -> RenewalOutcome:
+        events.append(f"host.renew:partitions={tuple(partitions)}:rotate={rotate_nats_key}")
+        return await orig_renew(partitions=partitions, rotate_nats_key=rotate_nats_key)
+
+    host.renew = _recording_renew  # type: ignore[method-assign]
+
+    class _RecordingBridge:
+        def __init__(self) -> None:
+            self.active_partitions: set[int] = {1, 5}
+            self.deferred_partitions: set[int] = set()
+
+        async def stop_gone_agent_drains_for_partitions(self, partitions: Iterable[int]) -> tuple[str, ...]:
+            target = frozenset(int(p) for p in partitions)
+            stopping = sorted(self.active_partitions & target)
+            if not stopping:
+                return ()
+            events.append(f"stop_drains:start:{stopping}")
+            await asyncio.sleep(0)
+            for p in stopping:
+                self.active_partitions.discard(p)
+                self.deferred_partitions.add(p)
+            unsubscribed_partitions.append(frozenset(stopping))
+            events.append(f"stop_drains:unsubscribed:{stopping}")
+            return tuple(f"old_lead_p{p}" for p in stopping)
+
+        def notify_credential_partitions_changed(
+            self,
+            credential_partitions: Optional[frozenset[int]] = None,
+        ) -> None:
+            notifications.append(credential_partitions)
+
+    process = AgentProcessHost(
+        cluster.layout,
+        host.profile,
+        TEAM,
+        drain_poll_seconds=0.01,
+        handover_seconds=60.0,
+    )
+    process.host = host  # type: ignore[assignment]
+    process.loop = asyncio.get_running_loop()
+    process._joined, process._stop = asyncio.Event(), asyncio.Event()
+    process._joined.set()
+    process._partition_wake = asyncio.Event()
+    process.partitions = HostPartitionTracker(host, TEAM)
+    process.partitions.ready.set()
+    process.partitions.on_change(process._wake_partitions)
+
+    for p in (1, 3, 5):
+        k, raw = cluster.sign_partition_owner(p, state=OWNED, host="worker-1")
+        await process.partitions.apply_event(k, raw)
+
+    # Lead itself stays on owned partition 3, while its gone-lead drains sit on partitions 1 and 5!
+    lead_p3 = draw_agent_id(TEAM, [3], PARTITIONS, prefix="lead")
+    bridge = _RecordingBridge()
+    lead_agent = SimpleNamespace(id=lead_p3, _protocol1_work_bridge=bridge)
+    process.agents[lead_p3] = _HostedAgent(lead_agent, "TeamArchitect", DEFINITION, session="s-lead", work_bridge=bridge)
+
+    # 1. C06(iii): Partition 1 is released -> handover stops & unsubscribes drain on p1 BEFORE host.renew(rotate=True)!
+    k1, rel1 = cluster.sign_partition_owner(1, state=RELEASED, host="worker-1", reason="rebalanced")
+    await process.partitions.apply_event(k1, rel1)
+    assert await process._sync_partitions_once() is False
+    assert lead_p3 in process.agents
+    assert 1 in bridge.deferred_partitions
+    assert 1 not in bridge.active_partitions
+    assert events == [
+        "stop_drains:start:[1]",
+        "stop_drains:unsubscribed:[1]",
+        "host.renew:partitions=(3, 5):rotate=True",
+    ]
+
+    # 2. C01 & C06(ii): Under _draining (other contract), partition 5 disappears without RELEASED ->
+    #    _is_renewal_paused() pauses routine renew_if_due, and _sync_partitions_once's draining branch
+    #    routes through _renew_for_partitions which stops drain on p5 BEFORE host.renew(rotate=True)!
+    events.clear()
+    k5, other5 = cluster.sign_partition_owner(5, state=OWNED, host="worker-2", reason="host_lost")
+    await process.partitions.apply_event(k5, other5)
+    assert process._is_renewal_paused() is True
+
+    draining_blocker = asyncio.create_task(asyncio.sleep(10))
+    process._draining = draining_blocker
+    try:
+        assert await process._sync_partitions_once() is False
+    finally:
+        process._draining = None
+        draining_blocker.cancel()
+        await asyncio.gather(draining_blocker, return_exceptions=True)
+
+    assert 5 in bridge.deferred_partitions
+    assert 5 not in bridge.active_partitions
+    assert events == [
+        "stop_drains:start:[5]",
+        "stop_drains:unsubscribed:[5]",
+        "host.renew:partitions=(3,):rotate=True",
+    ]
+    assert process._is_renewal_paused() is False
+
+    # 3. _on_credential_changed, _wake_partitions, and _partition_coordinator post-ready all notify hosted work bridges.
+    notifications.clear()
+    process._on_credential_changed({"jwt": "j2"}, frozenset({3}), False)
+    process._wake_partitions()
+    assert notifications == [frozenset({3}), None]
+
+    notifications.clear()
+    process.partitions.ready.clear()
+    coord_stop = asyncio.Event()
+    coord_task = asyncio.create_task(process._partition_coordinator(coord_stop))
+    await asyncio.sleep(0.01)
+    assert notifications == []
+    process.partitions.ready.set()
+    for _ in range(50):
+        if notifications:
+            break
+        await asyncio.sleep(0.01)
+    coord_stop.set()
+    await asyncio.wait_for(coord_task, timeout=2.0)
+    assert notifications == [None]
+

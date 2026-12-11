@@ -997,8 +997,9 @@ def test_agent_process_host_starts_and_stops_work_bridge_with_session(tmp_path: 
             *,
             run_on_agent_loop: Any = None,
             host_accepting_work: Any = None,
+            partition_tracker_provider: Any = None,
         ) -> None:
-            _ = (host, run_on_agent_loop, host_accepting_work)
+            _ = (host, run_on_agent_loop, host_accepting_work, partition_tracker_provider)
             started.set()
             await stop.wait()
             stopped.set()
@@ -4069,5 +4070,412 @@ async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_tak
     assert seen[1][0].request_id == "req_gone"
     assert seen[1][1] == "lead_gone"
     assert seen[1][2] == "lead_gone"
+
+
+@pytest.mark.asyncio
+async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_resume(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Under credentials_issued=True, unowned gone-lead partitions never touch JetStream, log once at WARNING,
+    allow prune_departed_agent_rows, survive bridge.run() restart, and auto-drain if later acquired."""
+
+    import logging
+    from custom_agents.agent_liveness import prune_departed_agent_rows
+    from custom_agents.agent_state_store import AgentStateStore
+    from custom_messages.contracts.control_v1 import AgentStatus
+    from custom_messages.wire.partitions import agent_partition
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+    from tests.test_turn_action_outbox import _make_agent
+
+    clock = _FakeClock()
+    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "gate.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
+    old_owned = draw_agent_id(TEAM, [1], 8, prefix="oldown", exclude_ids={lead_cur})
+    old_unowned = draw_agent_id(TEAM, [5], 8, prefix="oldun", exclude_ids={lead_cur, old_owned})
+    assert agent_partition(TEAM, old_owned, 8) == 1
+    assert agent_partition(TEAM, old_unowned, 8) == 5
+
+    signed_unowned = _sign_gateway_task_request(
+        gw_id=gw_id,
+        target_agent_id=old_unowned,
+        clock=clock,
+        task_id="task_later_acquired",
+        delivery_ref="dr_later_alice_0123456789abcdef",
+        person_ref=PERSON_REF_ALICE,
+    )
+    unowned_msg = _FakeJetStreamMsg(
+        subject=arrival_subject(signed_unowned.subject, count=8),
+        data=signed_unowned.frame_bytes,
+        headers=signed_unowned.headers,
+        stream=f"UA1_PART_{TEAM}~5",
+        seq=7,
+        timestamp=clock.now,
+    )
+
+    class _TrackingJetStream(_OrderedBindJetStream):
+        def __init__(self) -> None:
+            super().__init__(
+                batches_by_consumer={
+                    f"control~{lead_cur}": [],
+                    f"agent~{lead_cur}": [],
+                    f"control~{old_owned}": [],
+                    f"agent~{old_owned}": [],
+                    f"control~{old_unowned}": [],
+                    f"agent~{old_unowned}": [[unowned_msg]],
+                }
+            )
+            self.info_calls: list[tuple[str, str]] = []
+
+        async def consumer_info(self, stream: str, consumer: str) -> Any:
+            self.info_calls.append((stream, consumer))
+            return await super().consumer_info(stream, consumer)
+
+    js = _TrackingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    admitted: list[str] = []
+
+    async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        admitted.append(decoded.task_id)
+        return replay_ledger.record_standalone(admission)
+
+    logger_name = "test.gone_drain.unowned"
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=on_task,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
+        gone_agent_ids=(old_owned, old_unowned),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=0.0,
+        owns_outbox_drainer=False,
+        clock=clock,
+        logger=logging.getLogger(logger_name),
+    )
+
+    ready_ev = asyncio.Event()
+    ready_ev.set()
+    tracker = SimpleNamespace(
+        ready=ready_ev,
+        owned_by_host=frozenset({1}),
+        released_by_host={},
+        rejected_partitions=frozenset(),
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+        credentials_issued=True,
+        credential_partitions=frozenset({1}),
+    )
+
+    stop1 = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        run_task1 = asyncio.create_task(
+            bridge.run(fake_host, stop1, partition_tracker_provider=lambda: tracker)
+        )
+        for _ in range(100):
+            if old_owned in bridge._completed_gone_drains and old_unowned in bridge._deferred_unowned_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+
+        assert old_owned in bridge._completed_gone_drains
+        assert old_unowned in bridge._deferred_unowned_gone_drains
+        # Zero JetStream bind or consumer_info calls for unowned partition 5!
+        assert not any(old_unowned in name for name in js.bind_order)
+        assert not any(old_unowned in name or "~5" in stream for stream, name in js.info_calls)
+
+        # Duplicate request_gone_agent_drains must not touch JetStream or re-log the WARNING.
+        bridge.request_gone_agent_drains((old_unowned,))
+        await asyncio.sleep(0.03)
+        skip_records = [
+            r for r in caplog.records if "event=agent_gone_lead_drain_skipped_unowned_partition" in r.getMessage()
+        ]
+        assert len(skip_records) == 1
+        assert skip_records[0].levelno == logging.WARNING
+        msg = skip_records[0].getMessage()
+        assert f"team_id={TEAM}" in msg
+        assert f"old_agent_id={old_unowned}" in msg
+        assert "partition=5" in msg
+        assert f"new_agent_id={lead_cur}" in msg
+
+        # Unowned gone-lead is excluded from active_gone_agent_drains(), unblocking prune_departed_agent_rows.
+        assert old_unowned not in bridge.active_gone_agent_drains()
+        lead_agent = _make_agent(tmp_path / "gate_lead")
+        lead_agent.id = lead_cur
+        lead_agent.team_id = TEAM
+        lead_agent.is_team_lead = True
+        lead_agent._protocol1_work_bridge = bridge
+        state_store = AgentStateStore(
+            db_path=lead_agent.task_manager._db_path,
+            storage_settings=lead_agent.task_manager.storage_settings,
+        )
+        stale_ts = (clock.now - timedelta(hours=2)).isoformat()
+        state_store.upsert(
+            AgentStatus(
+                self_id=old_unowned,
+                team_id=TEAM,
+                name="Old Unowned Lead",
+                agent_role="Manager",
+                named_agent_type="TeamArchitect",
+                status_type=MessageMetaType.RESPONSE,
+                is_paused=False,
+                last_seen_at=stale_ts,
+            )
+        )
+        lead_agent._agent_state_store = state_store
+        assert prune_departed_agent_rows(lead_agent, now=clock.now) == 1
+        assert not any(s.self_id == old_unowned for s in state_store.query({"team_id": TEAM}))
+
+        # C06(i): Restarting bridge.run() keeps deferred map, log-once set, and completed set intact.
+        stop1.set()
+        await asyncio.wait_for(run_task1, timeout=2.0)
+
+        owned_binds_before = sum(1 for name in js.bind_order if old_owned in name)
+        stop2 = asyncio.Event()
+        run_task2 = asyncio.create_task(
+            bridge.run(fake_host, stop2, partition_tracker_provider=lambda: tracker)
+        )
+        await asyncio.sleep(0.05)
+        assert sum(1 for name in js.bind_order if old_owned in name) == owned_binds_before
+        assert old_unowned in bridge._deferred_unowned_gone_drains
+        assert (
+            len([r for r in caplog.records if "event=agent_gone_lead_drain_skipped_unowned_partition" in r.getMessage()])
+            == 1
+        )
+        assert not any(old_unowned in name for name in js.bind_order)
+
+        # Later acquiring partition 5 automatically wakes and drains old_unowned!
+        tracker.owned_by_host = frozenset({1, 5})
+        fake_host.credential_partitions = frozenset({1, 5})
+        bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+        for _ in range(100):
+            if old_unowned in bridge._completed_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+
+        assert old_unowned in bridge._completed_gone_drains
+        assert old_unowned not in bridge._deferred_unowned_gone_drains
+        assert admitted == ["task_later_acquired"]
+        assert unowned_msg.is_acked
+
+        stop2.set()
+        await asyncio.wait_for(run_task2, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cross_thread(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify pending-to-granted wait without NATS calls, rejoin pause/resume, completion-vs-stop race (C06iv),
+    credentials_issued=False unchanged behavior, and cross-thread request_gone_agent_drains safety."""
+
+    import logging
+    from unittest.mock import AsyncMock
+    from custom_messages.wire.partitions import agent_partition
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "pending.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    lead_cur = draw_agent_id(TEAM, [2], 8, prefix="lead")
+    old_pending = draw_agent_id(TEAM, [2], 8, prefix="oldp", exclude_ids={lead_cur})
+    old_rejoin = draw_agent_id(TEAM, [3], 8, prefix="oldr", exclude_ids={lead_cur, old_pending})
+    old_race = draw_agent_id(TEAM, [4], 8, prefix="oldc", exclude_ids={lead_cur, old_pending, old_rejoin})
+    assert agent_partition(TEAM, old_pending, 8) == 2
+    assert agent_partition(TEAM, old_rejoin, 8) == 3
+    assert agent_partition(TEAM, old_race, 8) == 4
+
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{lead_cur}": [],
+            f"agent~{lead_cur}": [],
+            f"control~{old_pending}": [],
+            f"agent~{old_pending}": [],
+            f"control~{old_rejoin}": [],
+            f"agent~{old_rejoin}": [],
+            f"control~{old_race}": [],
+            f"agent~{old_race}": [],
+        }
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    logger_name = "test.gone_drain.pending"
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        gone_agent_ids=(old_pending,),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=0.0,
+        owns_outbox_drainer=False,
+        clock=clock,
+        logger=logging.getLogger(logger_name),
+    )
+
+    # 1. Tracker not ready yet -> old_pending waits cleanly without touching JetStream.
+    tracker = SimpleNamespace(
+        ready=asyncio.Event(),
+        owned_by_host=frozenset(),
+        released_by_host={},
+        rejected_partitions=frozenset(),
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+        credentials_issued=True,
+        credential_partitions=frozenset(),
+    )
+    stop = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
+        await asyncio.sleep(0.05)
+        assert not any(old_pending in name for name in js.bind_order)
+        assert old_pending in bridge.active_gone_agent_drains()
+
+        # Tracker becomes ready and owns partition 2, but credential renewal has not granted partition 2 yet -> still pending!
+        tracker.owned_by_host = frozenset({2, 3, 4})
+        tracker.ready.set()
+        bridge.notify_credential_partitions_changed()
+        await asyncio.sleep(0.05)
+        assert not any(old_pending in name for name in js.bind_order)
+        assert old_pending in bridge.active_gone_agent_drains()
+
+        # Credential grants partition 2 -> drains immediately!
+        fake_host.credential_partitions = frozenset({2})
+        bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+        for _ in range(100):
+            if old_pending in bridge._completed_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+        assert old_pending in bridge._completed_gone_drains
+        assert any(old_pending in name for name in js.bind_order)
+
+        # 2. Temporary credential wipe during rejoin: stops active JetStream drain, waits in pending, resumes on re-grant.
+        rejoin_calls = 0
+        rejoin_entered = asyncio.Event()
+        rejoin_release_first = asyncio.Event()
+        orig_drain = bridge.drain_gone_agent_consumers
+
+        async def _controlled_drain(aid: str, **kwargs: Any) -> bool:
+            nonlocal rejoin_calls
+            if aid == old_rejoin:
+                rejoin_calls += 1
+                if rejoin_calls == 1:
+                    rejoin_entered.set()
+                    drain_stop: asyncio.Event = kwargs["stop"]
+                    await drain_stop.wait()
+                    rejoin_release_first.set()
+                    return False
+                return True
+            if aid == old_race:
+                # C06(iv): Trigger stop_gone_agent_drains_for_partitions right as drain completes cleanly!
+                handle = bridge._gone_drain_handles[old_race]
+                handle.stop_reason = "deferred"
+                handle.drain_stop.set()
+                return True
+            return await orig_drain(aid, **kwargs)
+
+        bridge.drain_gone_agent_consumers = _controlled_drain  # type: ignore[method-assign]
+        fake_host.credential_partitions = frozenset({2, 3})
+        # Cross-thread call from worker thread for old_rejoin!
+        await asyncio.to_thread(bridge.request_gone_agent_drains, (old_rejoin,))
+        await asyncio.wait_for(rejoin_entered.wait(), timeout=2.0)
+
+        # Simulate rejoin clearing credential_partitions while owned_by_host still owns partition 3.
+        fake_host.credential_partitions = frozenset()
+        bridge.notify_credential_partitions_changed(frozenset())
+        await asyncio.wait_for(rejoin_release_first.wait(), timeout=2.0)
+        await asyncio.sleep(0.03)
+        assert old_rejoin not in bridge._deferred_unowned_gone_drains
+        assert old_rejoin in bridge.active_gone_agent_drains()
+        assert "event=agent_gone_lead_drain_skipped_unowned_partition" not in caplog.text
+
+        # Re-grant partition 3 -> resumes and finishes cleanly!
+        fake_host.credential_partitions = frozenset({2, 3})
+        bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+        for _ in range(100):
+            if old_rejoin in bridge._completed_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+        assert old_rejoin in bridge._completed_gone_drains
+        assert rejoin_calls == 2
+
+        # 3. C06(iv): Drain completing cleanly at the same moment as a stop ends up completed, NOT deferred!
+        fake_host.credential_partitions = frozenset({2, 3, 4})
+        bridge.request_gone_agent_drains((old_race,))
+        for _ in range(100):
+            if old_race in bridge._completed_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+        assert old_race in bridge._completed_gone_drains
+        assert old_race not in bridge._deferred_unowned_gone_drains
+        assert await bridge.stop_gone_agent_drains_for_partitions({4}) == ()
+        assert old_race not in bridge._deferred_unowned_gone_drains
+
+        stop.set()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    # 4. Shared / non-enforced host (credentials_issued=False) drains immediately even with empty credential_partitions.
+    shared_old = draw_agent_id(TEAM, [6], 8, prefix="oldsh")
+    shared_js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{lead_cur}": [],
+            f"agent~{lead_cur}": [],
+            f"control~{shared_old}": [],
+            f"agent~{shared_old}": [],
+        }
+    )
+    shared_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        gone_agent_ids=(shared_old,),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=0.0,
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    shared_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: shared_js),
+        credentials_issued=False,
+        credential_partitions=frozenset(),
+    )
+    shared_stop = asyncio.Event()
+    shared_task = asyncio.create_task(
+        shared_bridge.run(shared_host, shared_stop, partition_tracker_provider=lambda: tracker)
+    )
+    for _ in range(100):
+        if shared_old in shared_bridge._completed_gone_drains:
+            break
+        await asyncio.sleep(0.01)
+    assert shared_old in shared_bridge._completed_gone_drains
+    assert any(shared_old in name for name in shared_js.bind_order)
+    shared_stop.set()
+    await asyncio.wait_for(shared_task, timeout=2.0)
+
 
 
