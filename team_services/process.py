@@ -90,7 +90,12 @@ from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
 from team_services.memory import MemoryOperations
 from team_services.objectives import ObjectiveOperations
-from team_services.partitions import PartitionService
+from team_services.partitions import (
+    DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS,
+    DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS,
+    DEFAULT_INITIAL_SPREAD_SETTLE_SECONDS,
+    PartitionService,
+)
 from team_services.relays import Relays
 from team_services.scheduler import FixedMessageScheduleRunner, SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
@@ -136,7 +141,10 @@ async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                      families: Sequence[OperationFamily] = (),
                      *,
                      credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
-                     credentials_enforced: bool = True) -> None:
+                     credentials_enforced: bool = True,
+                     initial_spread_settle_seconds: float = 0.0,
+                     initial_spread_max_wait_seconds: float = 0.0,
+                     empty_rebalance_grace_seconds: float = 0.0) -> None:
     """Serve while holding the team's lock, then close family resources after requests finish."""
 
     try:
@@ -147,6 +155,9 @@ async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,
             families,
             credential_lifetime_seconds=credential_lifetime_seconds,
             credentials_enforced=credentials_enforced,
+            initial_spread_settle_seconds=initial_spread_settle_seconds,
+            initial_spread_max_wait_seconds=initial_spread_max_wait_seconds,
+            empty_rebalance_grace_seconds=empty_rebalance_grace_seconds,
         )
     finally:
         for family in families:
@@ -161,7 +172,10 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
                       families: Sequence[OperationFamily],
                       *,
                       credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
-                      credentials_enforced: bool = True) -> None:
+                      credentials_enforced: bool = True,
+                      initial_spread_settle_seconds: float = 0.0,
+                      initial_spread_max_wait_seconds: float = 0.0,
+                      empty_rebalance_grace_seconds: float = 0.0) -> None:
     """Hold the lock, serve the team's address and keep the host and the lock up until ``stop``.
 
     ``families`` are the handlers of people's commands (``team_operations``).
@@ -208,6 +222,9 @@ async def _serve_team(host: MessageHost, team: str, stop: asyncio.Event,
             families,
             credential_lifetime_seconds=credential_lifetime_seconds,
             credentials_enforced=credentials_enforced,
+            initial_spread_settle_seconds=initial_spread_settle_seconds,
+            initial_spread_max_wait_seconds=initial_spread_max_wait_seconds,
+            empty_rebalance_grace_seconds=empty_rebalance_grace_seconds,
         )
     finally:
         if not keeper.done():
@@ -238,7 +255,10 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
                               families: Sequence[OperationFamily],
                               *,
                               credential_lifetime_seconds: int = TRANSPORT_DEFAULTS.nats_credential_lifetime_seconds.value,
-                              credentials_enforced: bool = True) -> None:
+                              credentials_enforced: bool = True,
+                              initial_spread_settle_seconds: float = 0.0,
+                              initial_spread_max_wait_seconds: float = 0.0,
+                              empty_rebalance_grace_seconds: float = 0.0) -> None:
     preparing = asyncio.create_task(_prepare(host))
     await asyncio.wait({preparing, keeper}, return_when=asyncio.FIRST_COMPLETED)
     if keeper.done():
@@ -271,6 +291,9 @@ async def _serve_holding_lock(host: MessageHost, live: LiveHost, lock: SingleIns
         credentials_enforced=credentials_enforced,
         nats_revocations_path=nats_revocations_path,
         nats_revocations_state_path=nats_revocations_state_path,
+        initial_spread_settle_seconds=initial_spread_settle_seconds,
+        initial_spread_max_wait_seconds=initial_spread_max_wait_seconds,
+        empty_rebalance_grace_seconds=empty_rebalance_grace_seconds,
         held_partition_owners=getattr(sessions, "held_partition_owners", None),
     )
     sessions.ensure_partitions = partitions.ensure_unowned_assigned
@@ -983,6 +1006,9 @@ async def run_team_services(config: GatewayInstanceConfig) -> None:
             stop,
             [*team_operations(config, host.clock, js=js, host=host), relays.family()],
             credential_lifetime_seconds=config.transport.nats.credential_lifetime_seconds,
+            initial_spread_settle_seconds=DEFAULT_INITIAL_SPREAD_SETTLE_SECONDS,
+            initial_spread_max_wait_seconds=DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS,
+            empty_rebalance_grace_seconds=DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS,
         )
         # The handler logged why (event=team_services_nats_close).
         unexpected_close.exit_if_triggered()

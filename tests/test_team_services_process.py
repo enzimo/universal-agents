@@ -210,7 +210,9 @@ async def test_stopping_waits_for_a_request_still_being_handled_before_the_lock_
         def __init__(self, _records, _trust, _inst, _team, lock, *_args, **_kwargs) -> None:
             shared_locks.append(lock)
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -302,7 +304,9 @@ async def test_f9_lock_lost_stops_partition_maintenance_and_upkeep_before_drain(
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -389,7 +393,9 @@ async def test_lock_lost_stops_family_background_runners_before_drain(monkeypatc
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -485,7 +491,9 @@ async def test_c01_family_prepare_runs_before_serving_svc_team(monkeypatch) -> N
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -559,7 +567,9 @@ async def test_c01_lock_lost_during_family_prepare_never_subscribes(monkeypatch)
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
     monkeypatch.setattr(process, "SingleInstanceLock", SimpleNamespace(on_connection=lambda *_args: _LosingLock()))
@@ -653,7 +663,9 @@ async def test_c20_dead_letter_family_does_not_block_svc_team_serving_on_large_s
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -799,7 +811,9 @@ async def test_serve_team_drains_and_returns_cleanly_when_nats_client_closes_une
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
-        async def ensure_unowned_assigned(self) -> None:
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
             return None
 
         async def maintain(self) -> None:
@@ -1002,3 +1016,122 @@ def test_team_operations_wires_scheduler_verifier_with_access_repo_and_host_trus
     token = signed_task_token("usr_ann", team_id="team_one", roles=("member",))
     verified = verifier.verify_root_task(token, team_id="team_one", require_issuer="gateway")
     assert verified.person_id == "usr_ann" and verified.person_roles == ("member",)
+
+
+@pytest.mark.asyncio
+async def test_serve_team_defaults_settle_zero_while_run_team_services_enables_internal_constants(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """serve_team defaults settle/grace to 0.0 for deterministic tests; run_team_services passes 5s/30s/10s."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_services.partitions import (
+        DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS,
+        DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS,
+        DEFAULT_INITIAL_SPREAD_SETTLE_SECONDS,
+    )
+
+    assert DEFAULT_INITIAL_SPREAD_SETTLE_SECONDS == 5.0
+    assert DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS == 30.0
+    assert DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS == 10.0
+
+    captured_partition_kwargs: list[dict[str, Any]] = []
+    serving = asyncio.Event()
+    answered = asyncio.Event()
+    answered.set()
+    events: list[str] = []
+    live = _Live(events, answered)
+
+    async def keep_up(stop_ev: asyncio.Event, drained: Any) -> None:
+        await stop_ev.wait()
+
+    host = SimpleNamespace(
+        start=AsyncMock(return_value=live),
+        nc=SimpleNamespace(flush=AsyncMock()),
+        clock=lambda: NOW,
+        logger=logging.getLogger("test"),
+        take_newest_certificate=AsyncMock(),
+        refresh_trust=AsyncMock(),
+        records=object(),
+        publish_liveness=AsyncMock(),
+        layout=None,
+        keep_up=keep_up,
+    )
+
+    class _RecordingPartitions:
+        def __init__(self, *_args: Any, **kwargs: Any) -> None:
+            captured_partition_kwargs.append(kwargs)
+
+        async def ensure_unowned_assigned(
+            self, *, partition: int | None = None, runtime: str | None = None
+        ) -> None:
+            return None
+
+        async def maintain(self) -> None:
+            return None
+
+        async def run(self, stop_ev: asyncio.Event) -> None:
+            await stop_ev.wait()
+
+    monkeypatch.setattr(process, "SingleInstanceLock", SimpleNamespace(on_connection=lambda *_a: _Lock(events)))
+    monkeypatch.setattr(process, "SessionService", lambda *_a: _sessions())
+    monkeypatch.setattr(process, "PartitionService", _RecordingPartitions)
+    monkeypatch.setattr(process, "mark_serving", lambda *_a: serving.set())
+
+    stop = asyncio.Event()
+    task = asyncio.create_task(process.serve_team(host, "team_one", stop, []))  # type: ignore[arg-type]
+    await asyncio.wait_for(serving.wait(), timeout=5)
+    stop.set()
+    await asyncio.wait_for(task, timeout=5)
+    assert captured_partition_kwargs[0]["initial_spread_settle_seconds"] == 0.0
+    assert captured_partition_kwargs[0]["initial_spread_max_wait_seconds"] == 0.0
+    assert captured_partition_kwargs[0]["empty_rebalance_grace_seconds"] == 0.0
+
+    # Now confirm run_team_services passes the internal non-zero settle/grace constants to serve_team.
+    serve_calls: list[dict[str, Any]] = []
+
+    async def _fake_serve_team(_host: Any, _team: str, _stop: asyncio.Event, _families: Any, **kwargs: Any) -> None:
+        serve_calls.append(kwargs)
+
+    class _FakeAdapter:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    class _FakeMessageHost:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.nc = None
+            self.clock = lambda: NOW
+
+        async def start(self, *, report: bool = True) -> Any:
+            return None
+
+    class _FakeRelays:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def family(self) -> OperationFamily:
+            return OperationFamily({})
+
+    monkeypatch.setattr(process, "serve_team", _fake_serve_team)
+    monkeypatch.setattr(process, "NatsTransportAdapter", _FakeAdapter)
+    monkeypatch.setattr(process, "MessageHost", _FakeMessageHost)
+    monkeypatch.setattr(process, "Relays", _FakeRelays)
+    monkeypatch.setattr(process, "team_operations", lambda *_a, **_kw: [])
+    monkeypatch.setattr("custom_transport.protocol1.nats_operator.has_host_nats_credentials", lambda *_a, **_kw: True)
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="settle_wire",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_one",
+        timezone="UTC",
+        display_name="Owner",
+    )
+    await process.run_team_services(cfg)
+    assert len(serve_calls) == 1
+    assert serve_calls[0]["initial_spread_settle_seconds"] == 5.0
+    assert serve_calls[0]["initial_spread_max_wait_seconds"] == 30.0
+    assert serve_calls[0]["empty_rebalance_grace_seconds"] == 10.0

@@ -137,7 +137,7 @@ def _partition_status(
     partition: int,
     host_runtime: str,
 ) -> tuple[str, Optional[str]]:
-    """Classify ``partition`` as ``usable``, ``lost`` (owned by another live host), or ``pending`` (C01)."""
+    """Classify ``partition`` as ``usable``, ``lost`` (owned by another live host), ``unowned``, or ``pending`` (C01, C02)."""
 
     if partition in tracker.usable_partitions:
         return "usable", host_runtime
@@ -145,9 +145,11 @@ def _partition_status(
     record = get_record(partition) if callable(get_record) else None
     from custom_messages.wire.partitions import OWNED
 
-    if record is not None and record.state == OWNED and record.host != host_runtime:
+    if record is None:
+        return "unowned", None
+    if record.state == OWNED and record.host != host_runtime:
         return "lost", str(record.host)
-    return "pending", None if record is None else str(record.host)
+    return "pending", str(record.host)
 
 
 def _known_team_agent_ids(store: Any, team_id: str) -> set[str]:
@@ -165,8 +167,10 @@ def _seed_prior_agent_id_for_upgrade(
     usable: Collection[int],
     partition_count: int,
     used_ids: set[str],
+    tracker: Any = None,
+    host_runtime: str = "",
 ) -> Optional[str]:
-    """Reuse a unique prior runtime owner ID during one-time upgrade when valid in an owned partition (C10)."""
+    """Reuse a unique prior runtime owner ID during one-time upgrade when in an owned or unowned partition (C10, C02)."""
 
     peek_fn = getattr(store, "peek_task_runtime_by_role", None)
     if not callable(peek_fn):
@@ -180,7 +184,13 @@ def _seed_prior_agent_id_for_upgrade(
         owner_id = str(getattr(row, "owner_agent_id", "") or "").strip()
         if not _is_valid_agent_id(owner_id) or owner_id in used_ids:
             continue
-        if usable and _agent_partition(team_id, owner_id, partition_count) not in usable:
+        part = _agent_partition(team_id, owner_id, partition_count)
+        in_usable = (not usable) or (part in usable)
+        is_unowned = (
+            tracker is not None
+            and _partition_status(tracker, part, host_runtime)[0] == "unowned"
+        )
+        if not in_usable and not is_unowned:
             continue
         if owner_id not in candidates:
             candidates.append(owner_id)
@@ -410,6 +420,8 @@ async def _wait_for_persisted_partition_resolution(
             return status, owner
         if status == "lost" and tracker.usable_partitions:
             return status, owner
+        if status == "unowned" and tracker.usable_partitions:
+            return status, owner
         now_mono = time.monotonic()
         if max_wait is not None and (now_mono - start) >= max_wait:
             return status, owner
@@ -551,6 +563,22 @@ async def resolve_stable_agent_id(
                 previous_agent_id=old_id,
                 partition=new_part,
             )
+        if status == "unowned":
+            logger.info(
+                "Keeping persisted stable agent ID whose partition is currently unowned; sessions.open will claim it. "
+                "event=stable_agent_id_kept_unowned_partition team=%s slot=%s agent_id=%s partition=%d",
+                team_id,
+                identity_slot,
+                existing.agent_id,
+                part,
+            )
+            return StableAgentIdResolution(
+                agent_id=existing.agent_id,
+                identity_slot=identity_slot,
+                role=role,
+                action="kept_pending_partition",
+                partition=part,
+            )
         logger.warning(
             "Keeping persisted stable agent ID while its partition remains pending; sessions.open will retry. "
             "event=stable_agent_id_kept_pending_partition team=%s slot=%s agent_id=%s partition=%d owner_host=%s",
@@ -581,6 +609,8 @@ async def resolve_stable_agent_id(
             usable=usable,
             partition_count=count,
             used_ids=used_ids,
+            tracker=tracker,
+            host_runtime=host_runtime,
         )
         if tracker is not None and usable
         else None

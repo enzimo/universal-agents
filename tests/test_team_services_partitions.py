@@ -432,7 +432,12 @@ class _ClusterFixture:
         handover_seconds: int = 600,
         instant_revocation: bool = False,
         cut_off_grace_seconds: float = 30.0,
+        reconcile_interval_seconds: float = 5.0,
+        initial_spread_settle_seconds: float = 0.0,
+        initial_spread_max_wait_seconds: float = 0.0,
+        empty_rebalance_grace_seconds: float = 0.0,
         max_credential_bytes: Optional[int] = None,
+        wire_ensure_partitions: bool = False,
     ) -> tuple[SessionService, PartitionService]:
         if instant_revocation and not self.nats_revocations_path.exists():
             self.confirm_nats_revocation(supports_instant_revocation=True)
@@ -451,8 +456,15 @@ class _ClusterFixture:
             handover_seconds=handover_seconds,
             nats_revocations_path=self.nats_revocations_path if credentials_enforced else None,
             cut_off_grace_seconds=cut_off_grace_seconds,
+            reconcile_interval_seconds=reconcile_interval_seconds,
+            initial_spread_settle_seconds=initial_spread_settle_seconds,
+            initial_spread_max_wait_seconds=initial_spread_max_wait_seconds,
+            empty_rebalance_grace_seconds=empty_rebalance_grace_seconds,
             max_credential_bytes=max_credential_bytes,
+            held_partition_owners=sessions.held_partition_owners,
         )
+        if wire_ensure_partitions:
+            sessions.ensure_partitions = partitions.ensure_unowned_assigned
         return sessions, partitions
 
     def open_frame(self, runtime: str, agent: str, agent_type: str = "researcher") -> Any:
@@ -2007,3 +2019,260 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     await restarted2.reconcile()
     # Deleted RELEASED with raw_revisions[1] = 0 and immediately assigned cleanly in the same reconcile!
     assert (await cluster2.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
+
+
+@pytest.mark.asyncio
+async def test_startup_settle_window_spreads_staggered_hosts_without_handovers_and_honors_requester(
+    tmp_path: Path,
+) -> None:
+    """A1 + C01: Staggered startup assigns 1 starter partition per joining host immediately,
+    sessions.open claims only the requested unowned partition for the asking host even when it loses
+    the runtime-name tie, occupied unowned partitions assign immediately, and settle expiry spreads
+    all remaining partitions evenly in one pass with 0 released handovers."""
+
+    cluster = _ClusterFixture(tmp_path / "staggered", partitions=12)
+    sessions, partitions = cluster.make_services(
+        credentials_enforced=True,
+        instant_revocation=True,
+        initial_spread_settle_seconds=5.0,
+        initial_spread_max_wait_seconds=30.0,
+        wire_ensure_partitions=True,
+    )
+
+    released_writes: list[int] = []
+    orig_put = cluster.records.put
+
+    async def _track_puts(record: str, key: str, document: Mapping[str, Any], *, last_revision: Optional[int] = None) -> int:
+        if record == PARTITION_OWNER and document["body"]["state"] == RELEASED:
+            released_writes.append(int(document["body"]["partition"]))
+        return await orig_put(record, key, document, last_revision=last_revision)
+
+    cluster.records.put = _track_puts  # type: ignore[method-assign]
+
+    # t=0: No hosts yet -> window has not started.
+    await partitions.reconcile()
+    assert await cluster.owners() == {}
+    assert partitions._active_spread_deadline() is None
+
+    # t=2: agent-a joins -> immediately gets 1 starter partition (0); remaining 11 stay unowned.
+    cluster.advance(2)
+    cluster.issue_host("agent-a", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
+    cluster.write_liveness("agent-a")
+    await partitions.reconcile()
+    assert await cluster.owners() == {0: (OWNED, "agent-a")}
+
+    # t=5: agent-z joins (extends quiet window to t=10) -> immediately gets 1 starter partition (1).
+    cluster.advance(3)
+    cluster.issue_host("agent-z", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
+    cluster.write_liveness("agent-a")
+    cluster.write_liveness("agent-z")
+    await partitions.reconcile()
+    assert await cluster.owners() == {0: (OWNED, "agent-a"), 1: (OWNED, "agent-z")}
+
+    # t=6: agent-z (loses lexicographic tie against agent-a) opens a session in unowned partition 9.
+    # C01: ensure_partitions assigns ONLY partition 9, and assigns it to agent-z so sessions.open succeeds.
+    cluster.advance(1)
+    agent_p9 = cluster.agent_in_partition(9, prefix="claimz")
+    reply = await sessions.open(cluster.open_frame("agent-z", agent_p9))
+    assert reply["outcome"] == "ok"
+    assert await cluster.owners() == {0: (OWNED, "agent-a"), 1: (OWNED, "agent-z"), 9: (OWNED, "agent-z")}
+
+    # t=7: agent-m joins (extends quiet window to t=12) -> immediately gets 1 starter partition (2).
+    cluster.advance(1)
+    cluster.issue_host("agent-m", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
+    cluster.write_liveness("agent-a")
+    cluster.write_liveness("agent-m")
+    cluster.write_liveness("agent-z")
+    await partitions.reconcile()
+    assert await cluster.owners() == {
+        0: (OWNED, "agent-a"),
+        1: (OWNED, "agent-z"),
+        2: (OWNED, "agent-m"),
+        9: (OWNED, "agent-z"),
+    }
+
+    # t=11 (still inside quiet window): still settling, no rebalance handovers.
+    cluster.advance(4)
+    await partitions.reconcile()
+    assert len(await cluster.owners()) == 4
+    assert released_writes == []
+
+    # t=12 (quiet window expires): all remaining 8 partitions spread evenly in one pass -> 4 each, 0 handovers.
+    cluster.advance(1)
+    await partitions.reconcile()
+    owners = await cluster.owners()
+    assert len(owners) == 12
+    assert all(state == OWNED for state, _host in owners.values())
+    counts = {h: sum(1 for _s, owner in owners.values() if owner == h) for h in ("agent-a", "agent-m", "agent-z")}
+    assert counts == {"agent-a": 4, "agent-m": 4, "agent-z": 4}
+    assert owners[9] == (OWNED, "agent-z")
+    assert released_writes == []
+
+
+@pytest.mark.asyncio
+async def test_startup_settle_max_wait_cap_single_host_and_established_cluster_restart(
+    tmp_path: Path,
+) -> None:
+    """A1 + A2: max_wait caps continuous host joins, single-host settles cleanly, and restarting on an
+    already-owned cluster skips startup settle immediately."""
+
+    # 1. Continuous staggered joins capped by max_wait=6s (settle=4s).
+    cluster = _ClusterFixture(tmp_path / "maxwait", partitions=6)
+    _s, partitions = cluster.make_services(
+        credentials_enforced=False,
+        initial_spread_settle_seconds=4.0,
+        initial_spread_max_wait_seconds=6.0,
+    )
+    for idx in range(3):
+        runtime = f"worker-{idx + 1}"
+        cluster.issue_host(runtime, roles=("worker_host",), agent_types=("researcher",))
+        cluster.write_liveness(runtime)
+        await partitions.reconcile()
+        assert len(await cluster.owners()) == idx + 1
+        cluster.advance(2.5)  # total elapsed at loop end: 0, 2.5, 5.0 (then 7.5 > max_wait=6.0)
+
+    # At t=7.5 (> max_wait=6.0 despite last join at t=5.0 + settle=4.0 = 9.0), remaining partitions spread.
+    await partitions.reconcile()
+    owners = await cluster.owners()
+    assert len(owners) == 6
+    assert {h: sum(1 for _s, owner in owners.values() if owner == h) for h in ("worker-1", "worker-2", "worker-3")} == {
+        "worker-1": 2,
+        "worker-2": 2,
+        "worker-3": 2,
+    }
+
+    # 2. Restarting PartitionService on an already-owned cluster marks settled immediately.
+    _s2, restarted = cluster.make_services(
+        credentials_enforced=False,
+        initial_spread_settle_seconds=5.0,
+        initial_spread_max_wait_seconds=30.0,
+    )
+    await restarted.reconcile()
+    assert restarted._spread_settled is True
+    assert restarted._active_spread_deadline() is None
+
+    # 3. Single-host deployment with settle > 0 gets 1 starter partition immediately, then all on expiry.
+    single = _ClusterFixture(tmp_path / "single", partitions=4)
+    single.issue_host("solo-1", roles=("worker_host",), agent_types=("researcher",))
+    single.write_liveness("solo-1")
+    _s3, solo_parts = single.make_services(
+        credentials_enforced=False,
+        initial_spread_settle_seconds=5.0,
+        initial_spread_max_wait_seconds=30.0,
+    )
+    await solo_parts.reconcile()
+    assert await single.owners() == {0: (OWNED, "solo-1")}
+    single.advance(5.0)
+    await solo_parts.reconcile()
+    assert await single.owners() == {p: (OWNED, "solo-1") for p in range(4)}
+
+
+@pytest.mark.asyncio
+async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_invariant(
+    tmp_path: Path,
+) -> None:
+    """A2 + C04: Empty-partition rebalancing skips recently assigned partitions during empty_rebalance_grace_seconds,
+    then releases from highest partition downward one connected handover at a time per host."""
+
+    cluster = _ClusterFixture(tmp_path / "rev-rebalance", partitions=6)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+    _s, partitions = cluster.make_services(
+        credentials_enforced=True,
+        instant_revocation=True,
+        empty_rebalance_grace_seconds=10.0,
+    )
+    await partitions.reconcile()
+    assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
+
+    # Late joiner arrives 3s after initial assignment (< 10s grace): no empty partition released yet.
+    cluster.advance(3)
+    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+    await partitions.reconcile()
+    assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
+
+    # After 10s grace elapses: releases highest empty partition first (5), and strictly 1 connected release at a time.
+    cluster.advance(8)
+    await partitions.reconcile()
+    owners = await cluster.owners()
+    released = [p for p, (state, _host) in owners.items() if state == RELEASED]
+    assert released == [5]
+    assert owners[0] == (OWNED, "worker-1")
+
+    # Another reconcile while partition 5 is still RELEASED must NOT start a second overlapping release.
+    await partitions.reconcile()
+    owners_still = await cluster.owners()
+    assert [p for p, (state, _host) in owners_still.items() if state == RELEASED] == [5]
+
+    # Complete step 3 for partition 5 -> moves to worker-2, and next rebalance starts partition 4 (highest remaining).
+    old_key = cluster.host_keys["worker-1"].nats_public_key
+    cluster.advance(1)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+    cluster.confirm_nats_revocation(old_key)
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+    await partitions.reconcile()
+    owners_after = await cluster.owners()
+    assert owners_after[5] == (OWNED, "worker-2")
+    assert [p for p, (state, _host) in owners_after.items() if state == RELEASED] == [4]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_loop_wakes_at_settle_deadline_and_stops_promptly(tmp_path: Path) -> None:
+    """C06 + Constraint: PartitionService.run wakes at the settle deadline even when reconcile_interval_seconds
+    is 60s, and setting stop while settling exits immediately without waiting for either timer."""
+
+    cluster = _ClusterFixture(tmp_path / "loop-wake", partitions=4)
+    base_now = cluster.now
+    base_mono = asyncio.get_running_loop().time()
+    cluster.clock = lambda: base_now + timedelta(seconds=asyncio.get_running_loop().time() - base_mono)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+    cluster.write_liveness("worker-2")
+
+    _s, partitions = cluster.make_services(
+        credentials_enforced=False,
+        reconcile_interval_seconds=60.0,
+        initial_spread_settle_seconds=0.2,
+        initial_spread_max_wait_seconds=1.0,
+    )
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(partitions.run(stop))
+    try:
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while len(await cluster.owners()) < 4:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(f"Expected all 4 partitions assigned after 0.2s settle, got {await cluster.owners()}")
+            await asyncio.sleep(0.02)
+        owners = await cluster.owners()
+        assert len(owners) == 4
+        assert sum(1 for _s, h in owners.values() if h == "worker-1") == 2
+        assert sum(1 for _s, h in owners.values() if h == "worker-2") == 2
+    finally:
+        stop.set()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    # Verify stop exits immediately during an active long settle window (no stall on settle or reconcile_interval).
+    cluster2 = _ClusterFixture(tmp_path / "loop-stop", partitions=4)
+    base_now2 = cluster2.now
+    base_mono2 = asyncio.get_running_loop().time()
+    cluster2.clock = lambda: base_now2 + timedelta(seconds=asyncio.get_running_loop().time() - base_mono2)
+    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster2.write_liveness("worker-1")
+    _s2, partitions2 = cluster2.make_services(
+        credentials_enforced=False,
+        reconcile_interval_seconds=60.0,
+        initial_spread_settle_seconds=30.0,
+        initial_spread_max_wait_seconds=60.0,
+    )
+    stop2 = asyncio.Event()
+    run_task2 = asyncio.create_task(partitions2.run(stop2))
+    await asyncio.sleep(0.05)
+    assert len(await cluster2.owners()) == 1
+    t0 = asyncio.get_running_loop().time()
+    stop2.set()
+    await asyncio.wait_for(run_task2, timeout=1.0)
+    assert (asyncio.get_running_loop().time() - t0) < 0.5

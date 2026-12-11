@@ -1590,3 +1590,55 @@ def test_f11_orphaned_work_takeover_logs_deferred_stable_agent_once_across_passe
     assert caplog.text.count("event=orphaned_work_takeover_deferred_stable_agent") == 1
 
 
+def test_c02_unowned_partition_during_settle_preserves_upgrade_seeded_and_persisted_ids(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C02: With only 1 starter partition usable during startup settle, both one-time upgrade seeding
+    and persisted stable ID resolution preserve an ID whose partition is currently unowned so
+    sessions.open claims it for this host, while foreign-owned and released partitions are not seeded."""
+
+    # 1. Upgrade seeding: host only owns starter partition 0, while prior ID hashes to unowned partition 5.
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c02_seed.db"))
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0})
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker)
+    prior_id_p5 = draw_agent_id(TEAM, {5}, 8, prefix="leadup")
+    _save_snapshot(store, owner_agent_id=prior_id_p5, agent_type="TeamLead", task_id="task_upgrade_p5")
+
+    lead_upgrade = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot")
+    res_seed = asyncio.run(resolve_stable_agent_id(lead_upgrade, host))
+    assert res_seed is not None
+    assert res_seed.agent_id == prior_id_p5
+    assert res_seed.action == "assigned"
+    assert res_seed.partition == 5
+
+    # 2. Subsequent restart during settle: partition 5 is still unowned, host has starter partition 0.
+    # Persisted ID must return immediately (kept_pending_partition) without waiting for settle expiry!
+    lead_restart = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot2")
+    with caplog.at_level(logging.INFO):
+        res_persisted = asyncio.run(
+            asyncio.wait_for(
+                resolve_stable_agent_id(lead_restart, host, wait_timeout=None, poll_interval=5.0),
+                timeout=1.0,
+            )
+        )
+    assert res_persisted is not None
+    assert res_persisted.agent_id == prior_id_p5
+    assert res_persisted.action == "kept_pending_partition"
+    assert res_persisted.partition == 5
+    assert "event=stable_agent_id_kept_unowned_partition" in caplog.text
+
+    # 3. Upgrade seeding must NOT reuse a prior ID whose partition is owned by another live host or RELEASED.
+    store2 = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c02_foreign.db"))
+    tracker2 = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0})
+    tracker2.set_record(6, _owned_part(6, "worker-other", state=OWNED, sequence=1))
+    host2 = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker2)
+    prior_id_p6 = draw_agent_id(TEAM, {6}, 8, prefix="leadfor")
+    _save_snapshot(store2, owner_agent_id=prior_id_p6, agent_type="TeamLead", task_id="task_foreign_p6")
+    lead_foreign = _make_agent(store2, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot3")
+    res_foreign = asyncio.run(resolve_stable_agent_id(lead_foreign, host2))
+    assert res_foreign is not None
+    assert res_foreign.agent_id != prior_id_p6
+    assert res_foreign.partition == 0
+
+
