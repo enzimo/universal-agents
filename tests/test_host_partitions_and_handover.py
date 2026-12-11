@@ -1505,3 +1505,251 @@ async def test_f14_agent_instantiation_service_and_universal_agent_partition_id_
         assert "id" not in early_agent.model_fields_set
     finally:
         configure_process_host(None)
+
+
+@pytest.mark.asyncio
+async def test_a3_c03_renew_for_partitions_handles_ownership_race_escalation_and_structural_refusals(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A3 + C03: _renew_for_partitions treats RequestRefused(invalid_body, /body/partitions) as a transient
+    ownership race (INFO on 1st, WARNING on 2nd-4th unchanged snapshot, ERROR on 5th, reset on ownership
+    change or success) while re-raising permanent structural refusals and other refusal codes/pointers."""
+
+    import logging
+    from custom_transport.protocol1.live import RequestRefused
+
+    cluster = _SignedCluster(tmp_path / "a3-c03")
+    host = _FakeMessageHost(cluster, "worker-1", credentials_issued=True)
+    host.credential_partitions = frozenset({0})
+
+    process = AgentProcessHost(
+        cluster.layout,
+        host.profile,
+        TEAM,
+        logger=logging.getLogger("test.a3.c03"),
+        drain_poll_seconds=0.01,
+    )
+    process.host = host  # type: ignore[assignment]
+    process.loop = asyncio.get_running_loop()
+    process._joined, process._stop = asyncio.Event(), asyncio.Event()
+    process._joined.set()
+    process._partition_wake = asyncio.Event()
+    process.partitions = HostPartitionTracker(host, TEAM)
+    for p in (0, 2):
+        k, raw = cluster.sign_partition_owner(p, state=OWNED, host="worker-1")
+        await process.partitions.apply_event(k, raw)
+
+    # 1. Transient ownership race: 1st -> INFO, 2nd-4th -> WARNING, 5th -> ERROR (with exc_info).
+    async def _always_refuse_partitions(*_args: Any, **_kwargs: Any) -> Any:
+        raise RequestRefused("host.renew", "invalid_body", "/body/partitions")
+
+    host.renew = _always_refuse_partitions  # type: ignore[method-assign]
+    with caplog.at_level(logging.INFO, logger="test.a3.c03"):
+        for _ in range(5):
+            assert await process._renew_for_partitions(frozenset({0, 2}), rotate_nats_key=False) is False
+
+    race_logs = [r for r in caplog.records if "event=agent_host_partition_renew_ownership_race" in r.getMessage()]
+    assert [r.levelno for r in race_logs] == [
+        logging.INFO,
+        logging.WARNING,
+        logging.WARNING,
+        logging.WARNING,
+        logging.ERROR,
+    ]
+    assert all(r.exc_info is None for r in race_logs[:4])
+    assert race_logs[4].exc_info is not None
+
+    # 2. Ownership change resets consecutive counter back to INFO (count=1).
+    caplog.clear()
+    k2, rel2 = cluster.sign_partition_owner(2, state=RELEASED, host="worker-1", reason="rebalanced")
+    await process.partitions.apply_event(k2, rel2)
+    with caplog.at_level(logging.INFO, logger="test.a3.c03"):
+        assert await process._renew_for_partitions(frozenset({0}), rotate_nats_key=True) is False
+    reset_logs = [r for r in caplog.records if "event=agent_host_partition_renew_ownership_race" in r.getMessage()]
+    assert len(reset_logs) == 1 and reset_logs[0].levelno == logging.INFO
+
+    # 3. Successful renewal resets tracking state so a future race on the same set starts at INFO again.
+    caplog.clear()
+
+    async def _succeed_renew(*, partitions: Optional[Sequence[int]] = None, rotate_nats_key: bool = False) -> Any:
+        host.credential_partitions = frozenset(partitions or ())
+        return RenewalOutcome(ok=True, outcome="ok", message="ok")
+
+    host.renew = _succeed_renew  # type: ignore[method-assign]
+    assert await process._renew_for_partitions(frozenset({0}), rotate_nats_key=True) is True
+    assert process._consecutive_partition_refusals == 0
+    assert process._last_partition_refusal_snapshot is None
+
+    host.renew = _always_refuse_partitions  # type: ignore[method-assign]
+    with caplog.at_level(logging.INFO, logger="test.a3.c03"):
+        assert await process._renew_for_partitions(frozenset({0}), rotate_nats_key=False) is False
+    after_ok_logs = [r for r in caplog.records if "event=agent_host_partition_renew_ownership_race" in r.getMessage()]
+    assert len(after_ok_logs) == 1 and after_ok_logs[0].levelno == logging.INFO
+
+    # 4. Structural refusals and unrelated RequestRefused codes/pointers MUST re-raise immediately.
+    # (a) Out-of-range partition number.
+    with pytest.raises(RequestRefused):
+        await process._renew_for_partitions(frozenset({999}), rotate_nats_key=False)
+
+    # (b) Host giving up (state == "drained").
+    host.state = "drained"  # type: ignore[attr-defined]
+    with pytest.raises(RequestRefused):
+        await process._renew_for_partitions(frozenset({0}), rotate_nats_key=False)
+    host.state = "accepting"  # type: ignore[attr-defined]
+
+    # (c) Certificate lacks partition-owning role (e.g. gateway role only).
+    orig_cert = host.live.identity.certificate
+    host.live.identity.certificate = SimpleNamespace(roles=frozenset({"gateway"}), teams=(TEAM,))
+    with pytest.raises(RequestRefused):
+        await process._renew_for_partitions(frozenset({0}), rotate_nats_key=False)
+
+    # (d) Certificate serves more than 1 team.
+    host.live.identity.certificate = SimpleNamespace(roles=frozenset({"worker_host"}), teams=(TEAM, "team_beta"))
+    with pytest.raises(RequestRefused):
+        await process._renew_for_partitions(frozenset({0}), rotate_nats_key=False)
+    host.live.identity.certificate = orig_cert
+
+    # (e) Different refusal pointer or code.
+    async def _refuse_other_pointer(*_args: Any, **_kwargs: Any) -> Any:
+        raise RequestRefused("host.renew", "invalid_body", "/body/profile_sha256")
+
+    host.renew = _refuse_other_pointer  # type: ignore[method-assign]
+    with pytest.raises(RequestRefused):
+        await process._renew_for_partitions(frozenset({0}), rotate_nats_key=False)
+
+
+@pytest.mark.asyncio
+async def test_c07_open_session_recovers_when_kept_unowned_partition_is_claimed_by_another_host(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: If two hosts keep stable IDs in the same unowned partition and the other host claims it first,
+    _open_session catches partition_not_owned when the tracker sees OWNED by another live host,
+    atomically reassigns the stable ID into this host's usable partition, rebuilds the unstarted work bridge,
+    and succeeds on the next sessions.open."""
+
+    import logging
+    from custom_agents.runtime_state_store import RuntimeStateStore
+    from custom_agents.stable_agent_identity import ROLE_WORKER, worker_identity_slot
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE, STABLE_IDENTITY_RETIRED
+
+    cluster = _SignedCluster(tmp_path / "c07-open-recover")
+    host = _FakeMessageHost(cluster, "worker-1", credentials_issued=False)
+    store = RuntimeStateStore(
+        storage_settings=StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "rt.db")))
+    )
+
+    # Persist a stable worker ID on worker-1 hashing to partition 5 (initially unowned).
+    slot = worker_identity_slot("worker-1", "researcher")
+    kept_id = draw_agent_id(TEAM, {5}, PARTITIONS, prefix="reskept")
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime="worker-1",
+        named_agent_type="researcher",
+        role=ROLE_WORKER,
+        candidate_agent_id=kept_id,
+    )
+
+    process = AgentProcessHost(
+        cluster.layout,
+        host.profile,
+        TEAM,
+        logger=logging.getLogger("test.c07.open"),
+        refused_retry_seconds=(0.01, 0.05),
+    )
+    process.host = host  # type: ignore[assignment]
+    process.loop = asyncio.get_running_loop()
+    process._joined, process._stop = asyncio.Event(), asyncio.Event()
+    process._joined.set()
+    process._partition_wake = asyncio.Event()
+    process.partitions = HostPartitionTracker(host, TEAM)
+
+    # worker-1 owns starter partition 0; worker-2 won partition 5!
+    k0, raw0 = cluster.sign_partition_owner(0, state=OWNED, host="worker-1")
+    k5, raw5 = cluster.sign_partition_owner(5, state=OWNED, host="worker-2")
+    await process.partitions.apply_event(k0, raw0)
+    await process.partitions.apply_event(k5, raw5)
+    assert process.partitions.usable_partitions == frozenset({0})
+
+    adopted_ids: list[str] = []
+    agent = SimpleNamespace(
+        id=kept_id,
+        name=f"Researcher-{kept_id[-4:]}",
+        team_id=TEAM,
+        named_agent_type="researcher",
+        is_team_lead=False,
+        model_fields_set=set(),
+        _worker_launch=None,
+        _runtime_loop=asyncio.get_running_loop(),
+        task_manager=SimpleNamespace(runtime_state_store=store),
+        _recovered_previous_agent_ids=[],
+        _protocol1_work_bridge=SimpleNamespace(agent_id=kept_id),
+    )
+
+    def _adopt(new_id: str) -> None:
+        adopted_ids.append(new_id)
+        agent.id = new_id
+
+    agent._adopt_agent_id = _adopt
+    rebuilt_bridges: list[str] = []
+
+    def _rebuild_bridge() -> Any:
+        rebuilt_bridges.append(str(agent.id))
+        return SimpleNamespace(agent_id=str(agent.id))
+
+    hosted = _HostedAgent(
+        agent,
+        "researcher",
+        DEFINITION,
+        work_bridge=agent._protocol1_work_bridge,
+        rebuild_work_bridge=_rebuild_bridge,
+    )
+    hosted.left = asyncio.Event()
+    process.agents[kept_id] = hosted
+
+    open_requests: list[str] = []
+
+    async def _fake_request(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert kind == "sessions.open"
+        req_agent = str(payload["agent"])
+        open_requests.append(req_agent)
+        req_part = agent_partition(TEAM, req_agent, PARTITIONS)
+        if req_part == 5:
+            return {"outcome": "partition_not_owned", "partition": 5, "message": "owned by worker-2"}
+        assert req_part == 0
+        sess_doc = {
+            "record": "agent_session",
+            "body": {
+                "session": f"s-{req_agent}-1",
+                "agent": req_agent,
+                "runtime": "worker-1",
+            },
+        }
+        return {"outcome": "ok", "session": sess_doc}
+
+    process._request = _fake_request  # type: ignore[method-assign]
+    process._take_session = lambda h, s, r: setattr(h, "session", s["body"]["session"])  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING, logger="test.c07.open"):
+        opened = await asyncio.wait_for(process._open_session(hosted), timeout=2.0)
+
+    assert opened is True
+    assert len(open_requests) == 2
+    assert open_requests[0] == kept_id
+    new_id = open_requests[1]
+    assert new_id != kept_id
+    assert agent_partition(TEAM, new_id, PARTITIONS) == 0
+    assert adopted_ids == [new_id]
+    assert rebuilt_bridges == [new_id]
+    assert hosted.work_bridge.agent_id == new_id
+    assert agent._protocol1_work_bridge.agent_id == new_id
+    assert kept_id not in process.agents and process.agents[new_id] is hosted
+    assert kept_id in agent._recovered_previous_agent_ids
+    old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=kept_id)
+    new_row = store.get_stable_agent_identity(team_id=TEAM, identity_slot=slot)
+    assert old_row is not None and old_row.status == STABLE_IDENTITY_RETIRED
+    assert new_row is not None and new_row.status == STABLE_IDENTITY_ACTIVE and new_row.agent_id == new_id
+    assert "event=agent_host_lost_partition_id_reassigned" in caplog.text

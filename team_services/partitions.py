@@ -913,8 +913,9 @@ class PartitionService:
             return False
         occupied = {agent.partition for agent in placements}
         if not any(p not in ownership and p not in occupied for p in range(self.partition_count)):
-            if len(ownership) >= self.partition_count:
-                self._clear_spread_window(settled=True)
+            # Nothing empty and unowned remains to spread; close the settle window even if occupied
+            # unowned partitions remain so _reconcile_loop never spins on a 0s expired deadline (C08).
+            self._clear_spread_window(settled=True)
             return False
         if not eligible:
             deadline = self._active_spread_deadline()

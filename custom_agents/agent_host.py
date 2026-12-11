@@ -103,7 +103,7 @@ from pydantic import TypeAdapter, ValidationError
 from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, STATE_RECORDS
 from custom_messages.wire.models import RecordId
-from custom_messages.wire.partitions import agent_partition, agent_record_key
+from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_LEASE_LOST,
@@ -125,7 +125,7 @@ from custom_transport.protocol1.host_partitions import (
 from custom_transport.protocol1.host_runtime import HOST_COMPONENTS_MAX, MessageHost
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_transport.protocol1.joining import AGENT_TYPE_PATTERN, HostProfile
-from custom_transport.protocol1.live import ServiceUnavailable, Unsupported
+from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable, Unsupported
 from custom_agents.agent_requests import (
     AgentUnreachable,
     AskBlocked,
@@ -141,6 +141,8 @@ from runtime_settings.instance_layout import InstanceLayout
 LEAD_HOST_RUNTIME = "lead"
 LEAD_HOST_ROLES = ("lead_host", "worker_host")
 STARTUP_AGENT_HOST_ROLES = ("worker_host",)
+_PARTITION_OWNING_ROLES = frozenset({"lead_host", "worker_host"})
+_PARTITION_REFUSAL_ERROR_THRESHOLD = 5
 AGENT_ADDRESS = "ctl.agent.{agent}"
 # The team's events, received once per process and handed to every agent it runs.
 SKILLS_EVENT_ADDRESS = "evt.skills_changed"
@@ -313,6 +315,7 @@ class _HostedAgent:
     close_reason: Optional[str] = None
     # Protocol 1 durable work bridge (control~ + agent~ pull receivers + durable outbox drainer).
     work_bridge: Optional[Any] = None
+    rebuild_work_bridge: Optional[Callable[[], Any]] = None
     work_task: Optional[asyncio.Task[Any]] = None
 
     def placement_key(self, team: str) -> str:
@@ -381,6 +384,8 @@ class AgentProcessHost:
     _handover_active: bool = False
     _completed_handovers: dict[int, tuple[datetime, int]] = field(default_factory=dict)
     _last_reported_rejected: frozenset[int] = frozenset()
+    _last_partition_refusal_snapshot: Optional[tuple[frozenset[int], frozenset[int], frozenset[int]]] = None
+    _consecutive_partition_refusals: int = 0
     _draws_lock: threading.Lock = field(default_factory=threading.Lock)
     _recent_draws: dict[str, int] = field(default_factory=dict)
     # Stable host-scoped protocol 1 durable outbox shared by all agents on this process (F7 / F14).
@@ -448,6 +453,7 @@ class AgentProcessHost:
         adapter: Optional[Any] = None,
         state: tuple[str, bool] = ("starting", True),
         work_bridge: Optional[Any] = None,
+        rebuild_work_bridge: Optional[Callable[[], Any]] = None,
     ) -> None:
         """Start the host on the first agent's connection, and open this agent's session; returns at once."""
 
@@ -460,8 +466,16 @@ class AgentProcessHost:
             setattr(agent, "_agent_host", self)
         except Exception:  # noqa: BLE001
             pass
-        hosted = _HostedAgent(agent, agent_type, definition, display_name=str(getattr(agent, "name", "") or "")[:80],
-                              state=state[0], accepting_work=state[1], work_bridge=work_bridge)
+        hosted = _HostedAgent(
+            agent,
+            agent_type,
+            definition,
+            display_name=str(getattr(agent, "name", "") or "")[:80],
+            state=state[0],
+            accepting_work=state[1],
+            work_bridge=work_bridge,
+            rebuild_work_bridge=rebuild_work_bridge,
+        )
         self.loop.call_soon_threadsafe(self._spawn, lambda: self._open(hosted), "open_session")
 
     def attach_work_bridge(self, agent_id: str, work_bridge: Any) -> None:
@@ -1445,10 +1459,10 @@ class AgentProcessHost:
         """Ask for a session until one opens (True), or the agent leaves, the host stops or no certificate can name it."""
 
         assert self.host is not None
-        agent_id = str(hosted.agent.id)
         refusals = unanswered = 0
         delay = self.refused_retry_seconds[0]
         while self._attached(hosted):
+            agent_id = str(hosted.agent.id)
             if not AGENT_TYPE_PATTERN.fullmatch(hosted.agent_type):
                 self._refused(hosted, TYPE_NOT_CERTIFIABLE_CODE,
                               f"Its type's name is longer than {AGENT_TYPE.cap} characters or has characters other than "
@@ -1472,6 +1486,12 @@ class AgentProcessHost:
             if body["outcome"] == "ok":
                 self._take_session(hosted, body["session"], refusals)
                 return True
+            if body.get("outcome") == "partition_not_owned" and await self._recover_lost_partition_agent_id(
+                hosted, body
+            ):
+                refusals = 0
+                delay = self.refused_retry_seconds[0]
+                continue
             refusal = await self._refusal(hosted, body, signed_with.agent_types)
             if refusal is None:
                 continue  # joined again for its type: open at once
@@ -1481,6 +1501,102 @@ class AgentProcessHost:
             self._refused(hosted, *refusal, retry_in=delay)
             await self._pause(hosted, delay)
         return False
+
+    async def _adopt_agent_id_on_loop(self, hosted: _HostedAgent, new_agent_id: str) -> None:
+        """Apply ``_adopt_agent_id`` (or assign ``agent.id``) on the agent's own event loop when distinct."""
+
+        def _apply() -> None:
+            adopt = getattr(hosted.agent, "_adopt_agent_id", None)
+            if callable(adopt):
+                adopt(new_agent_id)
+            else:
+                hosted.agent.id = new_agent_id
+
+        agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+        if agent_loop is None or agent_loop is asyncio.get_running_loop() or agent_loop.is_closed():
+            _apply()
+            return
+
+        async def _run() -> None:
+            _apply()
+
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_run(), agent_loop))
+
+    def _rebind_reassigned_agent_bridge(self, hosted: _HostedAgent, new_id: str) -> None:
+        if hosted.work_task is not None:
+            return
+        if hosted.rebuild_work_bridge is not None:
+            rebuilt = hosted.rebuild_work_bridge()
+            hosted.work_bridge = rebuilt
+            hosted.agent._protocol1_work_bridge = rebuilt
+        elif hosted.work_bridge is not None and hasattr(hosted.work_bridge, "agent_id"):
+            hosted.work_bridge.agent_id = new_id
+
+    async def _recover_lost_partition_agent_id(
+        self,
+        hosted: _HostedAgent,
+        body: Mapping[str, Any],
+    ) -> bool:
+        """Reassign a configured stable agent ID whose kept unowned partition was claimed by another host (C07)."""
+
+        tracker = self.partitions
+        if tracker is None or not tracker.usable_partitions or not self._attached(hosted):
+            return False
+        old_id = str(hosted.agent.id)
+        raw_part = body.get("partition")
+        part = (
+            int(raw_part)
+            if type(raw_part) is int
+            else agent_partition(self.team, old_id, tracker.partition_count_snapshot)
+        )
+        record = tracker.partition_record(part)
+        if record is None or record.state != OWNED or record.host == self.profile.runtime:
+            return False
+        from custom_agents.stable_agent_identity import resolve_stable_agent_id, stable_identity_slot
+
+        if stable_identity_slot(hosted.agent, host_runtime=self.profile.runtime) is None:
+            return False
+        try:
+            resolution = await resolve_stable_agent_id(hosted.agent, self, wait_timeout=0.0, logger=self.logger)
+        except Exception:
+            self.logger.warning(
+                "Could not reassign a stable agent ID after losing its unowned partition claim; retrying open. "
+                "event=agent_host_lost_partition_reassign_failed runtime=%s agent=%s partition=%s owner_host=%s",
+                self.profile.runtime,
+                old_id,
+                part,
+                record.host,
+                exc_info=True,
+            )
+            return False
+        if resolution is None or resolution.action != "reassigned":
+            return False
+        new_id = str(resolution.agent_id)
+        if not new_id or new_id == old_id:
+            return False
+        await self._adopt_agent_id_on_loop(hosted, new_id)
+        if self.agents.get(old_id) is not hosted:
+            return False
+        self.agents.pop(old_id, None)
+        self.agents[new_id] = hosted
+        hosted.display_name = str(getattr(hosted.agent, "name", "") or "")[:80]
+        self._rebind_reassigned_agent_bridge(hosted, new_id)
+        hosted.openings = 0
+        if hosted.refusal is not None:
+            hosted.refusal = None
+            self._components_changed()
+        self.logger.warning(
+            "Reassigned a stable agent ID after another host claimed its unowned partition; retrying sessions.open. "
+            "event=agent_host_lost_partition_id_reassigned runtime=%s old_agent=%s new_agent=%s "
+            "lost_partition=%s new_partition=%s owner_host=%s",
+            self.profile.runtime,
+            old_id,
+            new_id,
+            part,
+            resolution.partition if resolution.partition is not None else "-",
+            record.host,
+        )
+        return True
 
     def _take_session(self, hosted: _HostedAgent, session: dict[str, Any], refusals: int) -> None:
         assert self.host is not None and self.host.live is not None
@@ -2392,6 +2508,82 @@ class AgentProcessHost:
         finally:
             self._handover_active = False
 
+    def _reset_partition_refusal_tracking(self) -> None:
+        self._last_partition_refusal_snapshot = None
+        self._consecutive_partition_refusals = 0
+
+    def _is_transient_partition_refusal(self, working: frozenset[int], refused: RequestRefused) -> bool:
+        """Whether ``refused`` can be an ownership-changed race rather than a permanent structural refusal (C03)."""
+
+        if refused.code != "invalid_body" or refused.at != "/body/partitions":
+            return False
+        if self.host is None or self.partitions is None:
+            return False
+        if getattr(self.host, "state", None) == "drained":
+            return False
+        identity = getattr(self.host, "identity", None)
+        cert = getattr(identity, "certificate", None)
+        if cert is None:
+            return False
+        roles = frozenset(getattr(cert, "roles", ()) or ())
+        teams = tuple(getattr(cert, "teams", ()) or ())
+        if not (roles & _PARTITION_OWNING_ROLES) or len(teams) != 1:
+            return False
+        count = self.partitions.partition_count_snapshot
+        if not working or any(type(p) is not int or not 0 <= p < count for p in working):
+            return False
+        return True
+
+    def _record_partition_ownership_race(self, working: frozenset[int], refused: RequestRefused) -> None:
+        """Log a transient /body/partitions renewal race with bounded INFO -> WARNING -> ERROR escalation (A3, C03)."""
+
+        assert self.partitions is not None
+        snapshot = (
+            working,
+            self.partitions.owned_by_host,
+            frozenset(self.partitions.released_by_host),
+        )
+        if snapshot == self._last_partition_refusal_snapshot:
+            self._consecutive_partition_refusals += 1
+        else:
+            self._last_partition_refusal_snapshot = snapshot
+            self._consecutive_partition_refusals = 1
+        count = self._consecutive_partition_refusals
+        if count == 1:
+            self.logger.info(
+                "Partition renewal was refused because partition ownership changed concurrently; "
+                "retrying with updated ownership. event=agent_host_partition_renew_ownership_race "
+                "runtime=%s partitions=%s consecutive=%s code=%s at=%s",
+                self.profile.runtime,
+                sorted(working),
+                count,
+                refused.code,
+                refused.at,
+            )
+        elif count < _PARTITION_REFUSAL_ERROR_THRESHOLD:
+            self.logger.warning(
+                "Partition renewal was repeatedly refused for /body/partitions without a local ownership change; "
+                "retrying. event=agent_host_partition_renew_ownership_race "
+                "runtime=%s partitions=%s consecutive=%s code=%s at=%s",
+                self.profile.runtime,
+                sorted(working),
+                count,
+                refused.code,
+                refused.at,
+            )
+        else:
+            self.logger.error(
+                "Partition renewal failed repeatedly for /body/partitions without a local ownership change; "
+                "continuing to retry. event=agent_host_partition_renew_ownership_race "
+                "runtime=%s partitions=%s consecutive=%s code=%s at=%s",
+                self.profile.runtime,
+                sorted(working),
+                count,
+                refused.code,
+                refused.at,
+                exc_info=refused,
+            )
+
     async def _renew_for_partitions(self, desired: frozenset[int], *, rotate_nats_key: bool) -> bool:
         """Renew the host's credential for ``desired`` partitions, rejecting and dropping any that exceed the size limit."""
 
@@ -2400,8 +2592,15 @@ class AgentProcessHost:
         while not self._stop.is_set():
             current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
             step_rotate = rotate_nats_key or bool(current - working)
-            outcome = await self.host.renew(partitions=sorted(working), rotate_nats_key=step_rotate)
+            try:
+                outcome = await self.host.renew(partitions=sorted(working), rotate_nats_key=step_rotate)
+            except RequestRefused as refused:
+                if not self._is_transient_partition_refusal(working, refused):
+                    raise
+                self._record_partition_ownership_race(working, refused)
+                return False
             if outcome.ok:
+                self._reset_partition_refusal_tracking()
                 self.partitions.refresh_usable()
                 return True
             if outcome.credential_too_large:
@@ -2411,6 +2610,7 @@ class AgentProcessHost:
                 elif working:
                     drop = max(working)
                 else:
+                    self._reset_partition_refusal_tracking()
                     self.logger.error(
                         "Credential renewal exceeded max_credential_bytes even with no partitions; cannot shrink further. "
                         "event=agent_host_credential_too_large_empty runtime=%s message=%s",
@@ -2429,6 +2629,7 @@ class AgentProcessHost:
                 )
                 working = working - {drop}
                 continue
+            self._reset_partition_refusal_tracking()
             return False
         return False
 
@@ -2941,22 +3142,26 @@ def attach_agent(agent: Any, adapter: Any) -> None:
 
             from custom_agents.lease_loss_wind_down import is_winding_down
 
-            gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
-            work_bridge = build_agent_protocol1_work_bridge(
-                agent,
-                host,
-                inbox_ready=lambda: (
-                    not is_contract_draining(agent)
-                    and not is_winding_down(agent)
-                    and mailbox_has_room(agent)
-                ),
-                on_admitted=lambda: schedule_pending_work(agent),
-                gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
-                on_stopped=getattr(adapter, "record_stopped_receiver", None),
-                on_started=getattr(adapter, "clear_stopped_receiver", None),
-                is_closing=lambda: bool(getattr(adapter, "is_closing", False)),
-            )
+            def _build_work_bridge() -> Any:
+                gone_ids = tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
+                return build_agent_protocol1_work_bridge(
+                    agent,
+                    host,
+                    inbox_ready=lambda: (
+                        not is_contract_draining(agent)
+                        and not is_winding_down(agent)
+                        and mailbox_has_room(agent)
+                    ),
+                    on_admitted=lambda: schedule_pending_work(agent),
+                    gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
+                    on_stopped=getattr(adapter, "record_stopped_receiver", None),
+                    on_started=getattr(adapter, "clear_stopped_receiver", None),
+                    is_closing=lambda: bool(getattr(adapter, "is_closing", False)),
+                )
+
+            work_bridge = _build_work_bridge()
             agent._protocol1_work_bridge = work_bridge
+            rebuild_bridge: Optional[Callable[[], Any]] = _build_work_bridge
             if not getattr(agent, "_protocol1_default_edge", None):
                 agent._protocol1_default_edge = default_reply_edge_for_team(
                     host.layout, str(getattr(agent, "team_id", "") or host.team)
@@ -2970,13 +3175,30 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         agent, envelope=env, routing_key=route
                     )
                 )
+        else:
+            rebuild_bridge = None
         nc = _bind_adapter_connection(host, adapter)
         if nc is not None:
-            host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
-                        nc=nc, state=agent_record_state(agent), work_bridge=work_bridge)
+            host.attach(
+                agent,
+                agent_type=str(agent.named_agent_type),
+                definition=agent_definition_sha256(agent),
+                nc=nc,
+                state=agent_record_state(agent),
+                work_bridge=work_bridge,
+                rebuild_work_bridge=rebuild_bridge,
+            )
         else:
-            host.attach(agent, agent_type=str(agent.named_agent_type), definition=agent_definition_sha256(agent),
-                        nc=None, adapter=adapter, state=agent_record_state(agent), work_bridge=work_bridge)
+            host.attach(
+                agent,
+                agent_type=str(agent.named_agent_type),
+                definition=agent_definition_sha256(agent),
+                nc=None,
+                adapter=adapter,
+                state=agent_record_state(agent),
+                work_bridge=work_bridge,
+                rebuild_work_bridge=rebuild_bridge,
+            )
     except Exception:
         host.logger.exception("An agent could not join this process's protocol 1 host. event=agent_host_attach_failed "
                               "agent=%s", getattr(agent, "id", None))

@@ -1642,3 +1642,60 @@ def test_c02_unowned_partition_during_settle_preserves_upgrade_seeded_and_persis
     assert res_foreign.partition == 0
 
 
+def test_c07_concurrent_upgrade_seeding_conflict_draws_fresh_starter_id_without_traceback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: Two hosts of the same agent type concurrently seeding the same prior owner ID in an unowned
+    partition resolve cleanly: winner persists the seeded ID, loser catches the primary-key conflict,
+    logs concise INFO (no WARNING/ERROR traceback), and persists a fresh ID in its starter partition."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c07_seed_race.db"))
+    shared_prior_id = draw_agent_id(TEAM, {5}, 8, prefix="resseed")
+    _save_snapshot(store, owner_agent_id=shared_prior_id, agent_type="Researcher", task_id="task_seed_race")
+
+    # Simulate two hosts seeing the same unowned prior ID before either writes:
+    # host-1 owns starter partition 0, host-2 owns starter partition 1; partition 5 is unowned for both.
+    tracker_1 = _FakePartitionTracker(TEAM, "agent-res-1", usable={0})
+    tracker_2 = _FakePartitionTracker(TEAM, "agent-res-2", usable={1})
+    host_1 = _FakeHost(TEAM, "agent-res-1", tracker_1)
+    host_2 = _FakeHost(TEAM, "agent-res-2", tracker_2)
+
+    worker_1 = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="boot_w1")
+    worker_2 = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="boot_w2")
+
+    # First host wins the seeded ID claim.
+    res_1 = asyncio.run(resolve_stable_agent_id(worker_1, host_1))
+    assert res_1 is not None
+    assert res_1.agent_id == shared_prior_id
+    assert res_1.action == "assigned"
+
+    # Force host-2 to race (as if it read used_ids right before host-1 committed the INSERT).
+    orig_list = store.list_stable_agent_identities
+    first_call = True
+
+    def _stale_first_list(*args: Any, **kwargs: Any) -> Any:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            return []
+        return orig_list(*args, **kwargs)
+
+    store.list_stable_agent_identities = _stale_first_list  # type: ignore[method-assign]
+    with caplog.at_level(logging.INFO):
+        res_2 = asyncio.run(resolve_stable_agent_id(worker_2, host_2))
+    store.list_stable_agent_identities = orig_list  # type: ignore[method-assign]
+
+    assert res_2 is not None
+    assert res_2.action == "assigned"
+    assert res_2.agent_id != shared_prior_id
+    assert res_2.partition == 1
+    persisted_2 = store.get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=worker_identity_slot("agent-res-2", "Researcher"),
+    )
+    assert persisted_2 is not None and persisted_2.agent_id == res_2.agent_id
+    assert "event=stable_agent_id_seed_conflict" in caplog.text
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+

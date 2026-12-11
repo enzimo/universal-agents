@@ -2276,3 +2276,53 @@ async def test_reconcile_loop_wakes_at_settle_deadline_and_stops_promptly(tmp_pa
     stop2.set()
     await asyncio.wait_for(run_task2, timeout=1.0)
     assert (asyncio.get_running_loop().time() - t0) < 0.5
+
+
+@pytest.mark.asyncio
+async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_remain(tmp_path: Path) -> None:
+    """C08: When every empty unowned partition is assigned during settle and only occupied unowned
+    partitions remain (waiting for a compatible host), the settle window closes so _next_reconcile_timeout
+    never spins at 0.0."""
+
+    cluster = _ClusterFixture(tmp_path / "c08-occupied", partitions=2)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+
+    # Seed an occupied placement in partition 1 requiring a lead_host/TeamArchitect that is not yet online.
+    lead_agent = cluster.agent_in_partition(1, prefix="leadc08")
+    p_key = placement_key(TEAM, lead_agent)
+    doc = cluster.records.signed(
+        PLACEMENT,
+        p_key,
+        {
+            "team": TEAM,
+            "agent": lead_agent,
+            "agent_type": MANAGER_AGENT_TYPE,
+            "host": "lead-gone",
+            "host_epoch": 1,
+            "definition_sha256": DEFINITION_SHA,
+            "placed_at": format_timestamp(cluster.now),
+            "reason": "initial",
+            "handed_over": True,
+        },
+        sequence=1,
+        issued_at=cluster.now,
+    )
+    await cluster.records.put(PLACEMENT, p_key, doc)
+
+    _s, partitions = cluster.make_services(
+        credentials_enforced=False,
+        reconcile_interval_seconds=12.0,
+        initial_spread_settle_seconds=5.0,
+        initial_spread_max_wait_seconds=30.0,
+    )
+    # First reconcile starts settle and assigns starter partition 0 (the only empty partition) to worker-1.
+    await partitions.reconcile()
+    assert await cluster.owners() == {0: (OWNED, "worker-1")}
+
+    # Next reconcile past the settle deadline: no empty unowned partitions remain, only occupied partition 1.
+    cluster.advance(10.0)
+    await partitions.reconcile()
+    assert partitions._spread_settled is True
+    assert partitions._active_spread_deadline() is None
+    assert partitions._next_reconcile_timeout() == 12.0

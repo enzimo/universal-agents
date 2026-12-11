@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -150,6 +151,71 @@ def _partition_status(
     if record.state == OWNED and record.host != host_runtime:
         return "lost", str(record.host)
     return "pending", str(record.host)
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """Whether ``exc`` is a SQLite or PostgreSQL unique/primary-key constraint violation."""
+
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    return getattr(exc, "sqlstate", None) == "23505"
+
+
+async def _claim_first_stable_id(
+    store: Any,
+    host: Any,
+    *,
+    team_id: str,
+    identity_slot: str,
+    host_runtime: str,
+    agent_type: str,
+    role: str,
+    candidate: str,
+    seeded: Optional[str],
+    tracker: Any,
+    usable: frozenset[int],
+    now_iso: str,
+    logger: logging.Logger,
+) -> tuple[StableAgentIdentityRow, str]:
+    """Persist ``candidate``, falling back to a fresh starter draw if another host raced on the same seeded ID (C07)."""
+
+    try:
+        saved = await asyncio.to_thread(
+            store.claim_or_get_stable_agent_identity,
+            team_id=team_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=agent_type,
+            role=role,
+            candidate_agent_id=candidate,
+            now=now_iso,
+        )
+        return saved, candidate
+    except Exception as exc:
+        if seeded is None or candidate != seeded or not _is_unique_violation(exc) or tracker is None or not usable:
+            raise
+    used_ids = await asyncio.to_thread(_known_team_agent_ids, store, team_id)
+    used_ids.add(seeded)
+    fallback_candidate = _draw_unused_agent_id(host, exclude_ids=used_ids)
+    logger.info(
+        "Another host already claimed the upgrade-seeded agent ID; drawing a fresh stable ID in an owned partition. "
+        "event=stable_agent_id_seed_conflict team=%s slot=%s conflicted_agent_id=%s new_agent_id=%s",
+        team_id,
+        identity_slot,
+        seeded,
+        fallback_candidate,
+    )
+    saved = await asyncio.to_thread(
+        store.claim_or_get_stable_agent_identity,
+        team_id=team_id,
+        identity_slot=identity_slot,
+        host_runtime=host_runtime,
+        named_agent_type=agent_type,
+        role=role,
+        candidate_agent_id=fallback_candidate,
+        now=now_iso,
+    )
+    return saved, fallback_candidate
 
 
 def _known_team_agent_ids(store: Any, team_id: str) -> set[str]:
@@ -630,18 +696,23 @@ async def resolve_stable_agent_id(
         return None
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    saved: StableAgentIdentityRow = await asyncio.to_thread(
-        store.claim_or_get_stable_agent_identity,
+    saved, claimed_candidate = await _claim_first_stable_id(
+        store,
+        host,
         team_id=team_id,
         identity_slot=identity_slot,
         host_runtime=host_runtime,
-        named_agent_type=agent_type,
+        agent_type=agent_type,
         role=role,
-        candidate_agent_id=candidate,
-        now=now_iso,
+        candidate=candidate,
+        seeded=seeded,
+        tracker=tracker,
+        usable=usable,
+        now_iso=now_iso,
+        logger=logger,
     )
     part_out = _agent_partition(team_id, saved.agent_id, count) if tracker is not None and count > 0 else None
-    action = "assigned" if saved.agent_id == candidate else "reused"
+    action = "assigned" if saved.agent_id == claimed_candidate else "reused"
     logger.info(
         "Resolved configured agent stable ID. event=stable_agent_id_%s team=%s slot=%s "
         "agent_id=%s partition=%s seeded_from_upgrade=%s",
