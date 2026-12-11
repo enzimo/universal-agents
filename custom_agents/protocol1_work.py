@@ -6033,10 +6033,57 @@ class AgentProtocol1WorkBridge:
             taken_over=True,
             refresh_trust_fn=refresh_trust_fn,
         )
-        results = await asyncio.gather(
-            control_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
-            inbox_rx.run_until_empty(drain_stop, poll_interval=interval, quiescence_seconds=quiescence),
+        child_stop = asyncio.Event()
+        if drain_stop.is_set():
+            child_stop.set()
+
+        async def _forward_drain_stop() -> None:
+            await drain_stop.wait()
+            child_stop.set()
+
+        forward_task: Optional[asyncio.Task[None]] = (
+            None if child_stop.is_set() else asyncio.create_task(_forward_drain_stop())
         )
+        control_task = asyncio.create_task(
+            control_rx.run_until_empty(child_stop, poll_interval=interval, quiescence_seconds=quiescence),
+            name=f"gone_drain_control_{old_agent_id}",
+        )
+        inbox_task = asyncio.create_task(
+            inbox_rx.run_until_empty(child_stop, poll_interval=interval, quiescence_seconds=quiescence),
+            name=f"gone_drain_inbox_{old_agent_id}",
+        )
+        pair_tasks = (control_task, inbox_task)
+        try:
+            results = await asyncio.gather(*pair_tasks)
+        except BaseException:
+            # F1: Ensure a partial failure or cancellation stops and unsubscribes the sibling
+            # receiver before returning/raising so no consumer leaks across handover/key rotation.
+            child_stop.set()
+            for rx in (control_rx, inbox_rx):
+                mark_stopping = getattr(rx, "mark_stopping", None)
+                if callable(mark_stopping):
+                    mark_stopping()
+            pending = [task for task in pair_tasks if not task.done()]
+            if pending:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    for task in pending:
+                        task.cancel()
+                try:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in pending:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise
+            raise
+        finally:
+            if forward_task is not None:
+                if not forward_task.done():
+                    forward_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await forward_task
         completed = all(res is not False for res in results) and (
             any(res is True for res in results) or not drain_stop.is_set()
         )
@@ -6141,17 +6188,21 @@ class AgentProtocol1WorkBridge:
                 try:
                     if handle is not None:
                         handle.in_drain = True
-                    drained = await self.drain_gone_agent_consumers(
-                        old_agent_id,
-                        js=js,
-                        live=live,
-                        dead_letter_setter=dead_letter_setter,
-                        installation=installation,
-                        runtime_id=runtime_id,
-                        stop=attempt_stop,
-                        partition_count=partition_count,
-                        refresh_trust_fn=refresh_trust_fn,
-                    )
+                    try:
+                        drained = await self.drain_gone_agent_consumers(
+                            old_agent_id,
+                            js=js,
+                            live=live,
+                            dead_letter_setter=dead_letter_setter,
+                            installation=installation,
+                            runtime_id=runtime_id,
+                            stop=attempt_stop,
+                            partition_count=partition_count,
+                            refresh_trust_fn=refresh_trust_fn,
+                        )
+                    finally:
+                        if handle is not None:
+                            handle.in_drain = False
                     completed = (
                         bool(drained)
                         if drained is not None
@@ -6162,11 +6213,24 @@ class AgentProtocol1WorkBridge:
                             self._completed_gone_drains.add(old_agent_id)
                             self._deferred_unowned_gone_drains.pop(old_agent_id, None)
                         return
-                    if stop.is_set():
+                    is_closing = bool(
+                        (self._is_closing is not None and self._is_closing())
+                        or (self._active_drain_ctx is not None and self._active_drain_ctx.get("closing"))
+                    )
+                    if stop.is_set() or is_closing:
                         return
-                    if self._consume_gone_drain_stop_reason(handle, old_agent_id, partition) == "continue":
+                    action = self._consume_gone_drain_stop_reason(handle, old_agent_id, partition)
+                    if action == "return":
+                        return
+                    if action == "continue":
                         continue
-                    return
+                    if attempt_stop.is_set():
+                        return
+                    # F2: drain_gone_agent_consumers returned False unexpectedly while neither
+                    # stopped, closing, nor reclassified/deferred; retry via bounded backoff.
+                    raise RuntimeError(
+                        f"Gone-agent consumer drain for {old_agent_id} exited early before completing"
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 - retry transient drain failures with bounded backoff (F16)
@@ -6209,9 +6273,6 @@ class AgentProtocol1WorkBridge:
                     finally:
                         if handle is not None:
                             handle.in_backoff = False
-                finally:
-                    if handle is not None:
-                        handle.in_drain = False
         finally:
             if handle is not None and self._gone_drain_handles.get(old_agent_id) is handle:
                 self._gone_drain_handles.pop(old_agent_id, None)

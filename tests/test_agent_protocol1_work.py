@@ -4692,5 +4692,208 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     await asyncio.wait_for(run_task, timeout=2.0)
 
 
+@pytest.mark.asyncio
+async def test_f1_drain_gone_agent_consumers_partial_bind_failure_unsubscribes_sibling(
+    tmp_path: Path,
+) -> None:
+    """F1: If one consumer in drain_gone_agent_consumers fails to bind, the already-bound sibling
+    receiver is stopped and unsubscribed cleanly before drain_gone_agent_consumers raises."""
+
+    from unittest.mock import AsyncMock
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f1.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
+    old_partial = draw_agent_id(TEAM, [1], 8, prefix="oldf1", exclude_ids={lead_cur})
+    control_bound = asyncio.Event()
+
+    class _PartialBindFailJetStream(_OrderedBindJetStream):
+        async def pull_subscribe_bind(
+            self,
+            consumer: Optional[str] = None,
+            stream: Optional[str] = None,
+            *,
+            durable: Optional[str] = None,
+            **kwargs: Any,
+        ) -> Any:
+            name = durable or consumer or ""
+            if name == f"agent~{old_partial}":
+                await asyncio.wait_for(control_bound.wait(), timeout=2.0)
+                raise RuntimeError("transient inbox bind failure")
+            sub = await super().pull_subscribe_bind(consumer=consumer, stream=stream, durable=durable, **kwargs)
+            if name == f"control~{old_partial}":
+                control_bound.set()
+            return sub
+
+    js = _PartialBindFailJetStream(
+        batches_by_consumer={
+            f"control~{old_partial}": [],
+            f"agent~{old_partial}": [],
+        }
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=30.0,
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+
+    with pytest.raises(RuntimeError, match="transient inbox bind failure"):
+        await asyncio.wait_for(
+            bridge.drain_gone_agent_consumers(
+                old_partial,
+                js=js,
+                live=lead_live,
+                dead_letter_setter=DeadLetterSetter(lead_live),
+                installation=INSTALLATION,
+                runtime_id=lead_id.runtime,
+                partition_count=8,
+                poll_interval=0.01,
+                quiescence_seconds=30.0,
+            ),
+            timeout=2.0,
+        )
+
+    assert f"control~{old_partial}" in js.unsubscribed_consumers
+
+
+@pytest.mark.asyncio
+async def test_f2_run_gone_agent_drain_unexpected_false_retries_with_backoff_and_respects_handover(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F2: Unexpected drained=False with stop unset, not closing, and stop_reason=None logs a warning
+    and retries through bounded backoff (and still defers promptly on partition loss) instead of exiting silently."""
+
+    import logging
+    from unittest.mock import AsyncMock
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f2.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
+    old_retry = draw_agent_id(TEAM, [1], 8, prefix="oldf2a", exclude_ids={lead_cur})
+    old_defer = draw_agent_id(TEAM, [2], 8, prefix="oldf2b", exclude_ids={lead_cur, old_retry})
+
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{lead_cur}": [],
+            f"agent~{lead_cur}": [],
+        }
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    logger_name = "test.gone_drain.f2"
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=0.0,
+        drain_retry_backoff_seconds=(0.03, 0.25),
+        owns_outbox_drainer=False,
+        clock=clock,
+        logger=logging.getLogger(logger_name),
+    )
+
+    ready_ev = asyncio.Event()
+    ready_ev.set()
+    tracker = SimpleNamespace(
+        ready=ready_ev,
+        owned_by_host=frozenset({1, 2}),
+        released_by_host={},
+        rejected_partitions=frozenset(),
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+        credentials_issued=True,
+        credential_partitions=frozenset({1, 2}),
+    )
+
+    calls: dict[str, int] = {old_retry: 0, old_defer: 0}
+    defer_first_returned = asyncio.Event()
+
+    async def _early_false_drain(aid: str, **_kwargs: Any) -> bool:
+        calls[aid] += 1
+        if aid == old_retry:
+            return calls[aid] >= 2
+        if aid == old_defer:
+            if calls[aid] == 1:
+                defer_first_returned.set()
+                return False
+            return True
+        return True
+
+    bridge.drain_gone_agent_consumers = _early_false_drain  # type: ignore[method-assign]
+
+    stop = asyncio.Event()
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
+        for _ in range(50):
+            if bridge._active_drain_ctx is not None:
+                break
+            await asyncio.sleep(0.01)
+
+        # 1. Unexpected False on attempt 1 logs WARNING and retries with backoff until attempt 2 completes.
+        bridge.request_gone_agent_drains((old_retry,))
+        for _ in range(100):
+            if old_retry in bridge._completed_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+        assert old_retry in bridge._completed_gone_drains
+        assert old_retry not in bridge.active_gone_agent_drains()
+        assert calls[old_retry] == 2
+        assert any(
+            r.levelno == logging.WARNING
+            and "event=agent_gone_lead_drain_failed" in r.getMessage()
+            and f"old_agent_id={old_retry}" in r.getMessage()
+            for r in caplog.records
+        ), caplog.text
+
+        # 2. Unexpected False followed by partition loss during backoff defers promptly without a 2nd attempt.
+        bridge._drain_retry_backoff = (0.5, 0.5)
+        bridge.request_gone_agent_drains((old_defer,))
+        await asyncio.wait_for(defer_first_returned.wait(), timeout=2.0)
+        await asyncio.sleep(0.01)
+        tracker.owned_by_host = frozenset({1})
+        fake_host.credential_partitions = frozenset({1})
+        bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+        for _ in range(50):
+            if old_defer in bridge._deferred_unowned_gone_drains:
+                break
+            await asyncio.sleep(0.01)
+        assert old_defer in bridge._deferred_unowned_gone_drains
+        assert old_defer not in bridge.active_gone_agent_drains()
+        assert calls[old_defer] == 1
+
+        stop.set()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+
+
 
 
