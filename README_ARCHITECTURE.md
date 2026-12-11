@@ -2923,10 +2923,18 @@ permits once with the old public keys, re-signs them with the active `gateway`
 and `team-services` host certificates, converts vouched schedule contexts into
 `owner_vouched = 1` plus fresh permits, backfills `change_requests.token_digest`,
 reports any expired or unverifiable records to administrators without silently
-dropping rows, and writes `state/upgrades/authority-tokens.json`. From the next
-start on, the three removed 0.9 signing-key variables
+dropping rows, and writes `state/upgrades/authority-tokens.json`. Once that
+marker exists (and no pending report remains), the launchers automatically
+remove the three retired 0.9 signing-key variables
 (`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,
-`ACCESS_CONTEXT_VERIFY_KEYS`, and their `_FILE` forms) are refused at startup.
+`ACCESS_CONTEXT_VERIFY_KEYS`, and their `_FILE` forms) from `team.env` in place
+(`cleanup_removed_signing_key_env_file`,
+`event=upgrade_removed_signing_key_env_vars`, without deleting referenced key
+files on disk) and strip any leftover ambient container / Docker-secret signing
+keys in memory with a warning (`strip_ambient_removed_signing_key_env`,
+`event=upgrade_ignored_removed_signing_key_env_vars`) before starting services,
+while `build_process_env` and individually started runtime processes refuse
+those variables fail-closed.
 
 The secure tool broker checks every agent request before it runs anything
 (`secure_tool_broker/access_gate.py`), in both authorization modes: the calling

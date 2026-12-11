@@ -14,8 +14,15 @@ This module runs once at the first start of 0.10 (plan 13C.9, decision 90):
   (``InstanceLayout.authority_tokens_upgrade_path``) without touching NATS. If any
   removed 0.9 signing-key variable (or ``*_FILE`` form) is set, it is accepted once on
   this first start (the launcher withholds it from every runtime service) and startup
-  logs a warning naming the variables to remove before the next restart. From the next
-  start on, once the marker exists, removed signing-key variables are refused immediately.
+  logs ``event=authority_token_conversion_remove_old_keys``. Once marked complete (and
+  no pending report remains), the launcher removes retired signing-key lines from
+  ``team.env`` in place (``cleanup_removed_signing_key_env_file``,
+  ``event=upgrade_removed_signing_key_env_vars``) without deleting referenced key files.
+  On subsequent starts, the launchers self-heal any remaining ``team.env`` entries and
+  strip leftover container-environment / Docker-secret signing-key variables in memory
+  with a warning (``strip_ambient_removed_signing_key_env``,
+  ``event=upgrade_ignored_removed_signing_key_env_vars``), while ``build_process_env``
+  and individually started runtime processes refuse them fail-closed.
 - **Upgraded 0.9.x installs (marker missing, legacy rows present):** the headless
   launcher runs ``assistant_cli.py upgrade authority-tokens --config <path>`` after
   ``installation-authority`` is ready and before ``team-services``, ``secure_tool_broker``,
@@ -46,7 +53,7 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,7 +84,11 @@ from custom_messages.wire.kinds import AUTHORITY_TOKEN_MAX_SECONDS
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
 from env_secrets import get_env_with_file_fallback
-from runtime_settings.security import present_removed_signing_key_env_vars
+from internal_credentials import remove_env_file_keys
+from runtime_settings.security import (
+    present_removed_signing_key_env_vars,
+    removed_signing_key_env_names,
+)
 from storage.access_repository import AccessRepository
 from storage.change_ledger import (
     REQUEST_TERMINAL_STATE_VALUES,
@@ -2038,6 +2049,61 @@ def authority_tokens_upgrade_done(config: "GatewayInstanceConfig") -> bool:
     return _marker_matches_team(config.layout.authority_tokens_upgrade_path, str(config.manager.team_id))
 
 
+# 0.9 -> 0.10 upgrade cleanup (removable once pre-0.10 upgrade steps retire).
+def cleanup_removed_signing_key_env_file(
+    env_path: Path | None,
+    *,
+    logger: logging.Logger = LOGGER,
+) -> list[str]:
+    """Strip all 6 retired 0.9 signing-key vars from ``env_path`` in place after upgrade completes.
+
+    Preserves all other keys, comments, owner, symlinks, and file permissions via
+    ``internal_credentials.merge_env_file`` and never deletes referenced key files on disk.
+    Logs variable names only, never secret values or referenced file paths.
+    """
+
+    return remove_env_file_keys(
+        env_path,
+        removed_signing_key_env_names(),
+        description="retired 0.9 signing-key variable(s)",
+        log_context="after authority-tokens upgrade",
+        event="upgrade_removed_signing_key_env_vars",
+        logger=logger,
+    )
+
+
+# Ongoing post-upgrade container safeguard (removable once pre-0.10 upgrade steps retire).
+def strip_ambient_removed_signing_key_env(
+    env: MutableMapping[str, str],
+    *,
+    logger: logging.Logger = LOGGER,
+) -> list[str]:
+    """Strip all 6 retired 0.9 signing-key vars from ``env`` in place and warn the operator.
+
+    Runs in the launchers only once the authority-tokens upgrade is complete (and no pending
+    report remains), for containers whose Compose file, deployment environment, or Docker
+    secrets still export legacy ``ACCESS_GATEWAY_SIGNING_KEY`` / ``ACCESS_SCHEDULER_SIGNING_KEY``
+    / ``ACCESS_CONTEXT_VERIFY_KEYS`` (or ``*_FILE``). Emits a prominent WARNING naming only the
+    non-empty variables stripped (never secret values or file paths).
+    """
+
+    non_empty = present_removed_signing_key_env_vars(env)
+    for name in removed_signing_key_env_names():
+        env.pop(name, None)
+    if non_empty:
+        logger.warning(
+            "Ignoring retired 0.9 signing-key variable(s) from the container environment after "
+            "authority-tokens upgrade (%s). Protocol 1 authority tokens are now signed with "
+            "installation-authority host certificates; these variables were stripped before "
+            "starting runtime services. Remove them from your Compose file, deployment "
+            "environment, or Docker secrets. "
+            "event=upgrade_ignored_removed_signing_key_env_vars names=%s",
+            ", ".join(non_empty),
+            ",".join(non_empty),
+        )
+    return non_empty
+
+
 def upgrade_authority_tokens(
     config: "GatewayInstanceConfig",
     *,
@@ -2082,9 +2148,10 @@ def upgrade_authority_tokens(
             still_set = tuple(present_removed_signing_key_env_vars(source_env))
             if still_set:
                 LOGGER.warning(
-                    "Finished reporting converted 0.9 records. Remove these obsolete signing-key variables "
-                    "from team.env or Docker secrets before the next restart (future starts will refuse "
-                    "them): %s. event=authority_token_conversion_remove_old_keys variables=%s",
+                    "Finished reporting converted 0.9 records. Obsolete signing-key variables were set "
+                    "(%s); team.env entries are removed automatically at launch—remove any that come "
+                    "from your Compose file, deployment environment, or Docker secrets. "
+                    "event=authority_token_conversion_remove_old_keys variables=%s",
                     ", ".join(still_set),
                     ",".join(still_set),
                 )
@@ -2110,9 +2177,9 @@ def upgrade_authority_tokens(
         still_set = tuple(present_removed_signing_key_env_vars(source_env))
         if still_set:
             LOGGER.warning(
-                "No legacy 0.9 contexts or permits needed conversion. Remove these obsolete "
-                "signing-key variables from team.env or Docker secrets before the next restart "
-                "(future starts will refuse them): %s. "
+                "No legacy 0.9 contexts or permits needed conversion. Obsolete signing-key variables "
+                "were set (%s); team.env entries are removed automatically at launch—remove any that "
+                "come from your Compose file, deployment environment, or Docker secrets. "
                 "event=authority_token_conversion_remove_old_keys variables=%s",
                 ", ".join(still_set),
                 ",".join(still_set),
@@ -2220,9 +2287,10 @@ def upgrade_authority_tokens(
     still_set = tuple(present_removed_signing_key_env_vars(source_env))
     if still_set:
         LOGGER.warning(
-            "Converted stored 0.9 contexts and permits to protocol 1 authority tokens. Remove these obsolete "
-            "signing-key variables from team.env or Docker secrets before the next restart (future starts will "
-            "refuse them): %s. event=authority_token_conversion_remove_old_keys variables=%s",
+            "Converted stored 0.9 contexts and permits to protocol 1 authority tokens. Obsolete "
+            "signing-key variables were set (%s); team.env entries are removed automatically at "
+            "launch—remove any that come from your Compose file, deployment environment, or "
+            "Docker secrets. event=authority_token_conversion_remove_old_keys variables=%s",
             ", ".join(still_set),
             ",".join(still_set),
         )
@@ -2259,7 +2327,9 @@ __all__ = [
     "SigningIdentities",
     "acquire_signing_identities",
     "authority_tokens_upgrade_done",
+    "cleanup_removed_signing_key_env_file",
     "has_legacy_authority_records",
     "has_pending_authority_token_report",
+    "strip_ambient_removed_signing_key_env",
     "upgrade_authority_tokens",
 ]

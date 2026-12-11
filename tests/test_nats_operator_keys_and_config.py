@@ -783,7 +783,7 @@ def test_nats_auth_cleanup_helpers_env_file_and_ambient_stripping(
     # Read-only failure surfaces clear names-only guidance.
     env_file.write_text("NATS_USER=u\nNATS_PASSWORD=secret-ro\n", encoding="utf-8")
     monkeypatch.setattr(
-        "instance_upgrades.nats_auth_cleanup.merge_env_file",
+        "internal_credentials.merge_env_file",
         lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only file system")),
     )
     with pytest.raises(ValueError, match="NATS_USER, NATS_PASSWORD") as exc_info:

@@ -651,7 +651,10 @@ that the installation authority manages automatically, so `team.env` and Docker
 secrets no longer carry `ACCESS_GATEWAY_SIGNING_KEY`,
 `ACCESS_SCHEDULER_SIGNING_KEY`, or `ACCESS_CONTEXT_VERIFY_KEYS` (or their
 `_FILE` variants). After a 0.9 instance's first 0.10 start converts stored
-records, startup refuses those variables; see [Upgrading](upgrading.md).
+records, the launcher removes retired signing-key lines from `team.env`
+automatically and strips any leftover container-environment or Docker-secret
+signing-key variables with a warning (while individually started runtime
+processes refuse them directly); see [Upgrading](upgrading.md).
 
 ### Which process receives each secret
 

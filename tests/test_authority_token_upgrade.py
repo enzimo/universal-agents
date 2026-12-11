@@ -2815,7 +2815,8 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
        re-signs a waiting task and a schedule permit with real host certificates.
     3. Real team-services (started right after the hook) and a real gateway host reuse those
        certificates, and their AuthorityTokenVerifier resolves both converted tokens.
-    4. A second bundle start (run_bundle.main) with the old keys still set refuses with exit 2."""
+    4. After conversion completes, launch_headless automatically cleans the retired signing-key
+       lines from team.env while keeping direct build_process_env strictly fail-closed."""
 
     import asyncio
     import sys as _sys
@@ -3034,14 +3035,23 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         monkeypatch.setattr(launch_headless_module, "run_supervised", _verify_and_stop_in_supervised)
 
         # Real launch_headless.main() runs: prepare_authority_tokens_for_launch ->
-        # MessageServices(after_authority_ready=hook).start() -> real authority -> real converter -> real team-services.
+        # MessageServices(after_authority_ready=hook).start() -> real authority -> real converter ->
+        # auto-cleans team.env -> real team-services.
         assert launch_headless_module.main() == 0
         assert verified_certs.get("gateway") and verified_certs.get("team_services")
+        cleaned_env = env_file.read_text(encoding="utf-8")
+        assert "ACCESS_GATEWAY_SIGNING_KEY" not in cleaned_env
+        assert "ACCESS_SCHEDULER_SIGNING_KEY" not in cleaned_env
+        assert "SECURE_TOOL_BROKER_TOKEN=stb_live_upgrade" in cleaned_env
 
-        # Post-marker bundle start refuses the still-present old keys in team.env with exit code 2.
-        monkeypatch.setattr(_sys, "argv", ["run_bundle.py", "--config", str(config.config_path)])
-        monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
-        assert run_bundle_module.main() == 2
+        # Direct build_process_env without launcher stripping stays strictly fail-closed.
+        with pytest.raises(ValueError, match="ACCESS_GATEWAY_SIGNING_KEY"):
+            run_bundle_module.build_process_env(
+                config,
+                env_path=env_file,
+                base_env={"ACCESS_GATEWAY_SIGNING_KEY": gw_signer.env_private_value},
+                allow_legacy_signing_keys=False,
+            )
     finally:
         _stop_proc(nats_proc)
 
@@ -3228,3 +3238,481 @@ def test_c43_c44_upgrade_schedule_run_partial_stays_open_terminal_closes_and_own
         assert partial_state == "open"
     finally:
         forget_task_context_keys()
+
+
+def test_cleanup_removed_signing_key_env_file_and_strip_ambient_helpers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1 + ambient safeguard: cleanup_removed_signing_key_env_file strips all 6 retired
+    signing-key variables from team.env in place (preserving comments, other keys, mode, and
+    symlinks without deleting referenced key files or logging secrets), and
+    strip_ambient_removed_signing_key_env strips all 6 vars in memory with a names-only warning."""
+
+    import stat
+
+    from instance_upgrades.authority_tokens import (
+        cleanup_removed_signing_key_env_file,
+        strip_ambient_removed_signing_key_env,
+    )
+
+    test_logger = logging.getLogger("test.authority_signing_key_cleanup")
+
+    # Referenced key files on disk must NEVER be deleted.
+    gw_key_file = tmp_path / "gateway.key"
+    sched_key_file = tmp_path / "scheduler.key"
+    verify_key_file = tmp_path / "verify.json"
+    gw_key_file.write_text("gw-file-secret", encoding="utf-8")
+    sched_key_file.write_text("sched-file-secret", encoding="utf-8")
+    verify_key_file.write_text("[]", encoding="utf-8")
+
+    real_env = tmp_path / "real_team.env"
+    real_env.write_text(
+        "# Keep header comment\n"
+        "# ACCESS_GATEWAY_SIGNING_KEY=commented-example\n"
+        "OPENAI_API_KEY=sk-keep\n"
+        "ACCESS_GATEWAY_SIGNING_KEY=gw:super-secret-gw\n"
+        f"ACCESS_GATEWAY_SIGNING_KEY_FILE={gw_key_file}\n"
+        "export ACCESS_SCHEDULER_SIGNING_KEY=sched:super-secret-sched\n"
+        f"ACCESS_SCHEDULER_SIGNING_KEY_FILE={sched_key_file}\n"
+        "ACCESS_CONTEXT_VERIFY_KEYS=\n"
+        f"ACCESS_CONTEXT_VERIFY_KEYS_FILE={verify_key_file}\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb-keep\n",
+        encoding="utf-8",
+    )
+    os.chmod(real_env, 0o600)
+    symlink_env = tmp_path / "team.env"
+    symlink_env.symlink_to(real_env)
+
+    with caplog.at_level(logging.INFO, logger=test_logger.name):
+        removed = cleanup_removed_signing_key_env_file(symlink_env, logger=test_logger)
+
+    assert removed == [
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
+    ]
+    assert symlink_env.is_symlink()
+    assert symlink_env.resolve() == real_env.resolve()
+    assert stat.S_IMODE(real_env.stat().st_mode) == 0o600
+    assert real_env.read_text(encoding="utf-8") == (
+        "# Keep header comment\n"
+        "# ACCESS_GATEWAY_SIGNING_KEY=commented-example\n"
+        "OPENAI_API_KEY=sk-keep\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb-keep\n"
+    )
+    assert gw_key_file.read_text(encoding="utf-8") == "gw-file-secret"
+    assert sched_key_file.read_text(encoding="utf-8") == "sched-file-secret"
+    assert verify_key_file.read_text(encoding="utf-8") == "[]"
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+    for secret in ("super-secret-gw", "super-secret-sched", str(gw_key_file), str(sched_key_file)):
+        assert secret not in caplog.text
+
+    # Second run is a clean no-op without rewriting or changing mtime.
+    mtime_before = real_env.stat().st_mtime_ns
+    assert cleanup_removed_signing_key_env_file(symlink_env, logger=test_logger) == []
+    assert real_env.stat().st_mtime_ns == mtime_before
+
+    # None, missing path, and directory are safe no-ops.
+    assert cleanup_removed_signing_key_env_file(None, logger=test_logger) == []
+    assert cleanup_removed_signing_key_env_file(tmp_path / "does-not-exist.env", logger=test_logger) == []
+    assert cleanup_removed_signing_key_env_file(tmp_path, logger=test_logger) == []
+
+    # Unwritable env_path surfaces clear names-only ValueError without leaking secrets.
+    ro_env = tmp_path / "ro.env"
+    ro_env.write_text(
+        "ACCESS_GATEWAY_SIGNING_KEY=gw:secret-ro-value\n"
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE=/run/secrets/ro_sched\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "internal_credentials.merge_env_file",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only file system")),
+    )
+    with pytest.raises(
+        ValueError, match="ACCESS_GATEWAY_SIGNING_KEY, ACCESS_SCHEDULER_SIGNING_KEY_FILE"
+    ) as write_exc:
+        cleanup_removed_signing_key_env_file(ro_env, logger=test_logger)
+    assert "secret-ro-value" not in str(write_exc.value)
+    assert "/run/secrets/ro_sched" not in str(write_exc.value)
+
+    # Unreadable env_path surfaces ValueError cleanly.
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("permission denied"))
+        if self == ro_env
+        else open(self, encoding=kw.get("encoding", "utf-8")).read(),
+    )
+    with pytest.raises(ValueError, match="Could not read"):
+        cleanup_removed_signing_key_env_file(ro_env, logger=test_logger)
+
+    # Ambient strip pops all 6 vars (including whitespace-only ones) and warns only on non-empty vars.
+    caplog.clear()
+    ambient = {
+        "PATH": "/usr/bin",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE": "/run/secrets/gw_secret",
+        "ACCESS_SCHEDULER_SIGNING_KEY": "sched:secret-ambient-val",
+        "ACCESS_CONTEXT_VERIFY_KEYS": "   ",
+    }
+    with caplog.at_level(logging.WARNING, logger=test_logger.name):
+        stripped = strip_ambient_removed_signing_key_env(ambient, logger=test_logger)
+    assert stripped == ["ACCESS_GATEWAY_SIGNING_KEY_FILE", "ACCESS_SCHEDULER_SIGNING_KEY"]
+    assert ambient == {"PATH": "/usr/bin"}
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
+    assert "Compose file, deployment environment, or Docker secrets" in caplog.text
+    assert "/run/secrets/gw_secret" not in caplog.text
+    assert "secret-ambient-val" not in caplog.text
+
+    # Ambient strip with no retired vars is silent.
+    caplog.clear()
+    clean_ambient = {"PATH": "/usr/bin"}
+    with caplog.at_level(logging.WARNING, logger=test_logger.name):
+        assert strip_ambient_removed_signing_key_env(clean_ambient, logger=test_logger) == []
+    assert caplog.text == ""
+
+
+def test_prepare_authority_tokens_cleans_team_env_only_after_upgrade_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: prepare_authority_tokens_for_launch cleans team.env immediately on the no-legacy-rows
+    path and after the converter hook writes the completion marker on the deferred legacy-rows path,
+    but never modifies team.env if conversion fails, exits without writing the marker, or leaves a
+    pending report."""
+
+    import subprocess
+
+    # 1. Immediate no-legacy-rows path cleans team.env and leaves referenced key file intact.
+    imm_config = _make_config(tmp_path / "immediate")
+    imm_key_file = tmp_path / "imm_gw.key"
+    imm_key_file.write_text("gw:immediate-secret", encoding="utf-8")
+    imm_env_file = imm_config.layout.team_env_path
+    imm_env_file.write_text(
+        "# immediate comment\n"
+        f"ACCESS_GATEWAY_SIGNING_KEY_FILE={imm_key_file}\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb_imm\n",
+        encoding="utf-8",
+    )
+    imm_inherited = {
+        "SECURE_TOOL_BROKER_TOKEN": "stb_imm",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE": str(imm_key_file),
+    }
+    with caplog.at_level(logging.INFO, logger="docker.launch_headless"):
+        hook = prepare_authority_tokens_for_launch(
+            imm_config, imm_config.config_path, imm_inherited, env_path=imm_env_file
+        )
+    assert hook is None
+    assert authority_tokens_upgrade_done(imm_config) is True
+    assert imm_env_file.read_text(encoding="utf-8") == "# immediate comment\nSECURE_TOOL_BROKER_TOKEN=stb_imm\n"
+    assert imm_key_file.is_file()
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+
+    # 2. Deferred legacy-rows path: never cleans before conversion succeeds and writes marker.
+    def_config = _make_config(tmp_path / "deferred")
+    def_config.security_layer.sealbox.manage_service = False
+    manager_db = Path(def_config.manager_storage_settings.sqlite_path or "")
+    _init_09_sqlite(manager_db)
+    gw_signer = _Legacy09Signer("gateway", "gateway-def-clean")
+    now = datetime.now(timezone.utc)
+    ctx = gw_signer.sign_context(
+        context_id="task_context_def_clean",
+        team_id=TEAM,
+        person_id="ada",
+        issued_at=now - timedelta(hours=1),
+        expires_at=now + timedelta(days=2),
+    )
+    with sqlite3.connect(str(manager_db)) as conn:
+        conn.execute(
+            "INSERT INTO scheduled_messages (schedule_id, payload_json, schedule_json, schedule_name, next_fire_at, created_at, enabled, claim_team_id, owner_canonical_user_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("sched_def_clean", "{}", json.dumps(_schedule_dict(schedule_id="sched_def_clean", name="Def", owner_id="ada", task_context=ctx)), "Def", now.isoformat(), now.isoformat(), 1, TEAM, "ada"),
+        )
+        conn.commit()
+
+    def_key_file = tmp_path / "def_sched.key"
+    def_key_file.write_text("sched:deferred-secret", encoding="utf-8")
+    def_env_file = def_config.layout.team_env_path
+    original_def_env = (
+        f"ACCESS_GATEWAY_SIGNING_KEY={gw_signer.env_private_value}\n"
+        f"ACCESS_SCHEDULER_SIGNING_KEY_FILE={def_key_file}\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb_def\n"
+    )
+    def_env_file.write_text(original_def_env, encoding="utf-8")
+    def_inherited = {
+        "SECURE_TOOL_BROKER_TOKEN": "stb_def",
+        "ACCESS_GATEWAY_SIGNING_KEY": gw_signer.env_private_value,
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE": str(def_key_file),
+    }
+    def_hook = prepare_authority_tokens_for_launch(
+        def_config, def_config.config_path, def_inherited, env_path=def_env_file
+    )
+    assert def_hook is not None
+    # Before hook executes, team.env still holds the legacy keys.
+    assert def_env_file.read_text(encoding="utf-8") == original_def_env
+
+    # (a) Failed subprocess leaves team.env untouched.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "docker.launch_headless.subprocess.run",
+            lambda command, **_kw: subprocess.CompletedProcess(command, 1),
+        )
+        with pytest.raises(RuntimeError, match="exited with status 1"):
+            def_hook()
+    assert def_env_file.read_text(encoding="utf-8") == original_def_env
+
+    # (b) Exit 0 with no marker written (or with a pending report) leaves team.env untouched.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "docker.launch_headless.subprocess.run",
+            lambda command, **_kw: subprocess.CompletedProcess(command, 0),
+        )
+        def_hook()
+    assert def_env_file.read_text(encoding="utf-8") == original_def_env
+
+    # Marker + pending report -> still must NOT clean team.env.
+    marker = def_config.layout.authority_tokens_upgrade_path
+    pending = def_config.layout.authority_tokens_pending_report_path
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    pending.write_text(
+        json.dumps(
+            {
+                "team_id": TEAM,
+                "issues": [{"category": "unverifiable", "table": "scheduled_messages", "record_id": "s1", "reason": "bad"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "docker.launch_headless.subprocess.run",
+            lambda command, **_kw: subprocess.CompletedProcess(command, 0),
+        )
+        def_hook()
+    assert def_env_file.read_text(encoding="utf-8") == original_def_env
+
+    # (c) Successful subprocess that writes marker and leaves no pending report cleans team.env!
+    marker.unlink()
+    pending.unlink()
+
+    def _succeed_and_write_marker(command: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        marker.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    caplog.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr("docker.launch_headless.subprocess.run", _succeed_and_write_marker)
+        with caplog.at_level(logging.INFO, logger="docker.launch_headless"):
+            def_hook()
+    assert def_env_file.read_text(encoding="utf-8") == "SECURE_TOOL_BROKER_TOKEN=stb_def\n"
+    assert def_key_file.is_file()
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+
+
+def test_launchers_self_heal_team_env_strip_ambient_and_respect_env_source_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2 + C01/C03/C05: on a second start after the upgrade marker exists, both run_bundle.main()
+    and launch_headless.main() self-heal team.env (or an explicit --env file), strip ambient
+    container/Docker-secret signing-key variables with a warning without leaking them to child
+    processes, leave ignored team.env untouched under launch.secrets_source=environment, and never
+    clean/strip when a pending report remains."""
+
+    import sys as _sys
+
+    import docker.launch_headless as launch_headless_module
+    import docker.run_bundle as run_bundle_module
+    from runtime_settings.security import removed_signing_key_env_names
+
+    all_six = removed_signing_key_env_names()
+
+    def _clear_ambient() -> None:
+        for var in all_six:
+            monkeypatch.delenv(var, raising=False)
+
+    # --- 1. run_bundle.main() post-marker self-heal + ambient strip + clean handoff to launch_headless ---
+    bundle_cfg = _make_config(tmp_path / "bundle_heal")
+    bundle_cfg.security_layer.sealbox.manage_service = False
+    gw_secret_file = tmp_path / "bundle_gw.key"
+    sched_secret_file = tmp_path / "bundle_sched.key"
+    gw_secret_file.write_text("gw-bundle-secret", encoding="utf-8")
+    sched_secret_file.write_text("sched-bundle-secret", encoding="utf-8")
+
+    bundle_env_file = bundle_cfg.layout.team_env_path
+    bundle_env_file.write_text(
+        "# bundle comment\n"
+        f"ACCESS_GATEWAY_SIGNING_KEY_FILE={gw_secret_file}\n"
+        f"ACCESS_SCHEDULER_SIGNING_KEY_FILE={sched_secret_file}\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb_bundle_heal\n"
+        "TEAM_LOCAL_NATS_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    bundle_cfg.launch.env_file_path = str(bundle_env_file)
+    bundle_cfg.save()
+    bundle_marker = bundle_cfg.layout.authority_tokens_upgrade_path
+    bundle_marker.parent.mkdir(parents=True, exist_ok=True)
+    bundle_marker.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    # Write gateway-work and protocol1-ids markers so launch_headless runs cleanly in handoff.
+    bundle_cfg.layout.gateway_work_upgrade_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    bundle_cfg.layout.protocol1_ids_check_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+
+    _clear_ambient()
+    monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY_FILE", "/run/secrets/access_gateway_signing_key")
+    monkeypatch.setenv("ACCESS_SCHEDULER_SIGNING_KEY_FILE", "/run/secrets/access_scheduler_signing_key")
+    monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "bundle_services"))
+
+    captured_bundle: dict[str, Any] = {}
+    monkeypatch.setattr(
+        run_bundle_module,
+        "run_supervised_bundle",
+        lambda **kw: (captured_bundle.update(kw), 0)[1],
+    )
+    monkeypatch.setattr(_sys, "argv", ["run_bundle.py", "--config", str(bundle_cfg.config_path)])
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert run_bundle_module.main() == 0
+
+    assert bundle_env_file.read_text(encoding="utf-8") == (
+        "# bundle comment\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb_bundle_heal\n"
+        "TEAM_LOCAL_NATS_ENABLED=false\n"
+    )
+    assert gw_secret_file.is_file() and sched_secret_file.is_file()
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
+    assert "/run/secrets/access_gateway_signing_key" not in caplog.text
+    for var in all_six:
+        assert var not in captured_bundle["runtime_env"]
+
+    # Handoff to launch_headless.main() with captured runtime_env emits NO duplicate cleanup or warning.
+    caplog.clear()
+    _clear_ambient()
+    for k, v in captured_bundle["runtime_env"].items():
+        monkeypatch.setenv(k, v)
+
+    class _NoopMsgServices:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def start(self, *, stop_requested: Any = None) -> bool:
+            return True
+
+        def stop(self, _terminate: Any) -> None:
+            pass
+
+    captured_lh_supervised: dict[str, Any] = {}
+    monkeypatch.setattr(launch_headless_module, "MessageServices", _NoopMsgServices)
+    monkeypatch.setattr(launch_headless_module, "validate_memory_graph_embedding_preflight", lambda *a, **kw: None)
+    monkeypatch.setattr(launch_headless_module, "ensure_managed_sealbox_service", lambda *a, **kw: None)
+    monkeypatch.setattr(launch_headless_module, "ensure_openshell_gateway", lambda *a, **kw: None)
+    monkeypatch.setattr(launch_headless_module, "ensure_openshell_sandbox", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        launch_headless_module,
+        "run_supervised",
+        lambda **kw: (captured_lh_supervised.update(kw), 0)[1],
+    )
+    monkeypatch.setattr(
+        _sys,
+        "argv",
+        ["launch_headless.py", "--config", str(bundle_cfg.config_path), "--env", str(bundle_env_file)],
+    )
+    with caplog.at_level(logging.INFO):
+        assert launch_headless_module.main() == 0
+    assert "event=upgrade_removed_signing_key_env_vars" not in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" not in caplog.text
+    for svc_key in ("manager_env", "gateway_env", "secure_tool_broker_env", "activity_collector_env"):
+        for var in all_six:
+            assert var not in captured_lh_supervised[svc_key]
+
+    # --- 2. Direct launch_headless.main() self-heals explicit --env outside instance root + strips ambient ---
+    lh_cfg = _make_config(tmp_path / "lh_direct")
+    lh_cfg.security_layer.sealbox.manage_service = False
+    ignored_default_env = lh_cfg.layout.team_env_path
+    ignored_default_env.write_text("ACCESS_GATEWAY_SIGNING_KEY=keep-untouched\n", encoding="utf-8")
+    explicit_env = tmp_path / "external_override.env"
+    explicit_env.write_text(
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE=/run/secrets/gw\n"
+        "SECURE_TOOL_BROKER_TOKEN=stb_lh_direct\n"
+        "TEAM_LOCAL_NATS_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    lh_cfg.layout.authority_tokens_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
+    lh_cfg.layout.authority_tokens_upgrade_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    lh_cfg.layout.gateway_work_upgrade_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    lh_cfg.layout.protocol1_ids_check_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+
+    _clear_ambient()
+    monkeypatch.setenv("ACCESS_SCHEDULER_SIGNING_KEY_FILE", "/run/secrets/lh_sched")
+    monkeypatch.setattr(
+        _sys,
+        "argv",
+        ["launch_headless.py", "--config", str(lh_cfg.config_path), "--env", str(explicit_env)],
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert launch_headless_module.main() == 0
+    assert explicit_env.read_text(encoding="utf-8") == (
+        "SECURE_TOOL_BROKER_TOKEN=stb_lh_direct\nTEAM_LOCAL_NATS_ENABLED=false\n"
+    )
+    # Default team.env inside instance root was NOT touched when --env pointed elsewhere.
+    assert ignored_default_env.read_text(encoding="utf-8") == "ACCESS_GATEWAY_SIGNING_KEY=keep-untouched\n"
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
+    assert "ACCESS_SCHEDULER_SIGNING_KEY_FILE" not in os.environ
+
+    # --- 3. launch.secrets_source=environment: strips ambient with warning, touches no team.env ---
+    env_src_cfg = _make_config(tmp_path / "env_source")
+    env_src_cfg.launch.secrets_source = "environment"
+    env_src_cfg.launch.env_file_path = None
+    env_src_cfg.save()
+    leftover_team_env = env_src_cfg.layout.team_env_path
+    leftover_team_env.write_text("ACCESS_GATEWAY_SIGNING_KEY=untouched-file\n", encoding="utf-8")
+    leftover_mtime = leftover_team_env.stat().st_mtime_ns
+    env_src_cfg.layout.authority_tokens_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
+    env_src_cfg.layout.authority_tokens_upgrade_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+
+    _clear_ambient()
+    monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY_FILE", "/run/secrets/env_src_gw")
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "stb_env_src")
+    captured_bundle.clear()
+    monkeypatch.setattr(_sys, "argv", ["run_bundle.py", "--config", str(env_src_cfg.config_path)])
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert run_bundle_module.main() == 0
+    assert leftover_team_env.read_text(encoding="utf-8") == "ACCESS_GATEWAY_SIGNING_KEY=untouched-file\n"
+    assert leftover_team_env.stat().st_mtime_ns == leftover_mtime
+    assert "event=upgrade_removed_signing_key_env_vars" not in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
+    assert "ACCESS_GATEWAY_SIGNING_KEY_FILE" not in captured_bundle["runtime_env"]
+
+    # --- 4. Pending report present: neither team.env nor ambient env is cleaned/stripped yet ---
+    pend_cfg = _make_config(tmp_path / "pending_report")
+    pend_env_file = pend_cfg.layout.team_env_path
+    pend_original = "ACCESS_GATEWAY_SIGNING_KEY=gw-pend:111\nSECURE_TOOL_BROKER_TOKEN=stb_pend\n"
+    pend_env_file.write_text(pend_original, encoding="utf-8")
+    pend_cfg.launch.env_file_path = str(pend_env_file)
+    pend_cfg.save()
+    pend_cfg.layout.authority_tokens_upgrade_path.parent.mkdir(parents=True, exist_ok=True)
+    pend_cfg.layout.authority_tokens_upgrade_path.write_text(json.dumps({"team_id": TEAM}), encoding="utf-8")
+    pend_cfg.layout.authority_tokens_pending_report_path.write_text(
+        json.dumps(
+            {
+                "team_id": TEAM,
+                "issues": [{"category": "expired", "table": "scheduled_messages", "record_id": "s1", "reason": "exp"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _clear_ambient()
+    monkeypatch.setenv("ACCESS_SCHEDULER_SIGNING_KEY_FILE", "/run/secrets/pend_sched")
+    captured_bundle.clear()
+    monkeypatch.setattr(_sys, "argv", ["run_bundle.py", "--config", str(pend_cfg.config_path)])
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert run_bundle_module.main() == 0
+    assert pend_env_file.read_text(encoding="utf-8") == pend_original
+    assert captured_bundle["runtime_env"]["ACCESS_SCHEDULER_SIGNING_KEY_FILE"] == "/run/secrets/pend_sched"
+    assert "event=upgrade_removed_signing_key_env_vars" not in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" not in caplog.text

@@ -74,12 +74,12 @@ from assistant_gateway.config import (
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import (
-    REMOVED_SIGNING_KEY_ENV_VARS,
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
     reject_removed_secure_cli_env_var,
     reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
+    removed_signing_key_env_names,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
 from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS, reject_removed_nats_auth_env_vars
@@ -997,11 +997,10 @@ def _strip_removed_signing_keys(env: dict[str, str]) -> dict[str, str]:
     """Remove legacy task-context signing keys (and _FILE variants) from ``env`` and return what was removed."""
 
     extracted: dict[str, str] = {}
-    for name in REMOVED_SIGNING_KEY_ENV_VARS:
-        for key in (name, f"{name}_FILE"):
-            value = env.pop(key, None)
-            if value is not None:
-                extracted[key] = value
+    for key in removed_signing_key_env_names():
+        value = env.pop(key, None)
+        if value is not None:
+            extracted[key] = value
     return extracted
 
 
@@ -1010,26 +1009,30 @@ def prepare_authority_tokens_for_launch(
     config_path: Path,
     inherited_env: dict[str, str],
     *,
+    env_path: Path | None = None,
     python_executable: str | None = None,
     allow_unverifiable: bool = False,
 ) -> Callable[[], None] | None:
     """Enforce removal of old signing keys and, if 0.9 legacy rows exist, return the one-shot conversion hook.
 
     - Marker already present for this team (and no pending conversion report): refuse any removed
-      signing-key variable immediately.
+      signing-key variable still present in ``inherited_env`` immediately.
     - Marker missing and no legacy rows exist (fresh 0.10 install, an upgraded 0.9 instance with
       nothing to convert, or a pending conversion report whose rows are already converted): strip
       removed signing-key variables from ``inherited_env`` so runtime services never see them,
-      finish any pending report, write the marker without touching NATS, and log a warning naming
-      any removed variables that must be deleted before the next restart.
+      finish any pending report, write the marker without touching NATS, and strip retired
+      signing-key lines from ``env_path`` (``team.env``) in place once marked complete.
     - Marker missing and legacy rows exist (upgraded 0.9.x install): move the old signing/verify
       variables out of ``inherited_env`` (so no runtime service ever receives them) into the
       one-shot ``assistant_cli upgrade authority-tokens`` command that runs after
-      ``installation-authority`` is ready and before ``team-services`` starts.
+      ``installation-authority`` is ready and before ``team-services`` starts; once conversion
+      writes the marker and leaves no pending report, strip retired signing-key lines from
+      ``env_path`` in place.
     """
 
     from instance_upgrades.authority_tokens import (
         authority_tokens_upgrade_done,
+        cleanup_removed_signing_key_env_file,
         has_legacy_authority_records,
         has_pending_authority_token_report,
         upgrade_authority_tokens,
@@ -1043,6 +1046,8 @@ def prepare_authority_tokens_for_launch(
     if not has_legacy_authority_records(config, env=inherited_env):
         legacy_keys = _strip_removed_signing_keys(inherited_env)
         upgrade_authority_tokens(config, env={**inherited_env, **legacy_keys})
+        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
+            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
         return None
 
     legacy_keys = _strip_removed_signing_keys(inherited_env)
@@ -1060,6 +1065,7 @@ def prepare_authority_tokens_for_launch(
 
     def _run_authority_token_upgrade() -> None:
         if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
+            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
             return
         # Pass the current inherited_env (which includes local NATS updates applied after
         # build_process_env) plus the isolated legacy signing/verify keys only to this
@@ -1080,6 +1086,8 @@ def prepare_authority_tokens_for_launch(
                 f"Authority-token first-start conversion exited with status {result.returncode}; "
                 "see the error above."
             )
+        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
+            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
 
     return _run_authority_token_upgrade
 
@@ -3151,22 +3159,32 @@ def main() -> int:
 
     from instance_upgrades.authority_tokens import (
         authority_tokens_upgrade_done,
+        cleanup_removed_signing_key_env_file,
         has_pending_authority_token_report,
+        strip_ambient_removed_signing_key_env,
     )
 
+    authority_upgrade_complete = (
+        authority_tokens_upgrade_done(config)
+        and not has_pending_authority_token_report(config)
+    )
     try:
+        if authority_upgrade_complete:
+            # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
+            # clean retired signing-key lines from team.env and strip ambient container /
+            # Docker-secret signing-key vars with a warning before build_process_env runs.
+            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
+            strip_ambient_removed_signing_key_env(os.environ, logger=LOGGER)
         inherited_env = build_process_env(
             config,
             env_path=env_path,
-            allow_legacy_signing_keys=(
-                not authority_tokens_upgrade_done(config)
-                or has_pending_authority_token_report(config)
-            ),
+            allow_legacy_signing_keys=not authority_upgrade_complete,
         )
         authority_tokens_after_authority = prepare_authority_tokens_for_launch(
             config,
             config_path,
             inherited_env,
+            env_path=env_path,
             allow_unverifiable=bool(args.allow_unverifiable_authority_tokens),
         )
         gateway_work_after_authority = prepare_gateway_work_for_launch(

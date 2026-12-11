@@ -2762,8 +2762,10 @@ def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
     )
     if result.removed_keys_still_set:
         print(
-            "Remove these obsolete signing-key variables from team.env or Docker secrets before the next restart: "
+            "Obsolete 0.9 signing-key variables were set ("
             + ", ".join(result.removed_keys_still_set)
+            + "). team.env entries are removed automatically at launch; remove any that come from "
+            "your container environment or Docker secrets."
         )
 
 

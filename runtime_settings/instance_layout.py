@@ -858,8 +858,11 @@ class InstanceLayout:
 
         Written by ``instance_upgrades.authority_tokens`` once every store has been
         scanned and converted (or immediately on a fresh 0.10 install with no legacy rows).
-        While this file exists, startup refuses the removed task-context signing-key
-        environment variables (``runtime_settings.security.REMOVED_SIGNING_KEY_ENV_VARS``).
+        Once this file exists (and no pending report remains), the launchers automatically
+        remove retired 0.9 signing-key lines from ``team.env`` and strip leftover ambient
+        container / Docker-secret signing-key variables with a warning before starting
+        services, while ``build_process_env`` and individually started runtime processes
+        refuse ``runtime_settings.security.REMOVED_SIGNING_KEY_ENV_VARS`` fail-closed.
         Under ``state/``, so no agent tool or sandboxed code can reach it."""
 
         return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_UPGRADE_FILENAME

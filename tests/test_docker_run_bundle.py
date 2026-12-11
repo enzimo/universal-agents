@@ -444,12 +444,14 @@ def test_bundled_postgres_address_is_not_replaced_by_a_secret_file(tmp_path: Pat
     assert f"{INTERNAL_POSTGRES_HOST}:{INTERNAL_POSTGRES_PORT}" in child_env["POSTGRES_DSN"]
 
 
-def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_refuses_after(
+def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_cleans_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C36 + C38: an upgraded 0.9 bundle instance with legacy signing keys reaches launch_headless
-    for conversion (and forwards --allow-unverifiable-authority-tokens); once the upgrade marker
-    is written, bundle start refuses removed signing keys cleanly with exit code 2."""
+    """C36 + C38 + v0.10 auto-clean: an upgraded 0.9 bundle instance with legacy signing keys
+    reaches launch_headless for conversion (leaving team.env intact and forwarding
+    --allow-unverifiable-authority-tokens); once the upgrade marker is written, bundle start
+    self-heals team.env in place, strips ambient container/Docker-secret signing keys with a
+    warning before child handoff, and keeps direct build_process_env fail-closed."""
 
     import json
 
@@ -458,12 +460,12 @@ def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_ref
     env_file = config.layout.team_env_path
     config.launch.env_file_path = str(env_file)
     config_path = config.save()
-    env_file.write_text(
+    original_env = (
         "ACCESS_GATEWAY_SIGNING_KEY=gw-old:AAAA\n"
         "ACCESS_SCHEDULER_SIGNING_KEY=sched-old:BBBB\n"
-        "SECURE_TOOL_BROKER_TOKEN=stb_test\n",
-        encoding="utf-8",
+        "SECURE_TOOL_BROKER_TOKEN=stb_test\n"
     )
+    env_file.write_text(original_env, encoding="utf-8")
 
     captured: dict[str, object] = {}
 
@@ -478,14 +480,22 @@ def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_ref
         ["run_bundle.py", "--config", str(config_path), "--allow-unverifiable-authority-tokens"],
     )
     monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
-    monkeypatch.delenv("ACCESS_GATEWAY_SIGNING_KEY", raising=False)
-    monkeypatch.delenv("ACCESS_SCHEDULER_SIGNING_KEY", raising=False)
-    monkeypatch.delenv("ACCESS_CONTEXT_VERIFY_KEYS", raising=False)
+    for var in (
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
-    # 1. Pre-marker (upgraded 0.9 instance): reaches run_supervised_bundle / launch_headless.
+    # 1. Pre-marker (upgraded 0.9 instance): reaches run_supervised_bundle / launch_headless
+    #    without mutating team.env so legacy keys remain available for conversion.
     assert run_bundle_module.main() == 0
     assert captured["env_path"] == env_file.resolve()
     assert captured["allow_unverifiable_authority_tokens"] is True
+    assert env_file.read_text(encoding="utf-8") == original_env
 
     # build_launch_headless_command forwards the one-shot recovery flag to launch_headless.
     cmd = build_launch_headless_command(
@@ -500,19 +510,42 @@ def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_ref
     monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY", "gw-ambient:CCCC")
     pg_env = run_bundle_module._postgres_environment()
     assert "ACCESS_GATEWAY_SIGNING_KEY" not in pg_env
-    monkeypatch.delenv("ACCESS_GATEWAY_SIGNING_KEY", raising=False)
 
-    # 2. Post-marker: bundle main refuses removed signing keys cleanly with exit code 2.
+    # 2. Post-marker: bundle main self-heals team.env, strips ambient Docker-secret/container
+    #    signing keys with a warning, and passes zero signing keys in runtime_env.
     marker = config.layout.authority_tokens_upgrade_path
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"team_id": config.manager.team_id}), encoding="utf-8")
+    monkeypatch.setenv("ACCESS_SCHEDULER_SIGNING_KEY_FILE", "/run/secrets/sched_key")
     captured.clear()
-    with caplog.at_level(logging.ERROR, logger="docker.run_bundle"):
+    with caplog.at_level(logging.INFO, logger="docker.run_bundle"):
         code = run_bundle_module.main()
-    assert code == 2
-    assert captured == {}
-    assert "Bundle launch refused." in caplog.text
-    assert "ACCESS_GATEWAY_SIGNING_KEY" in caplog.text
+    assert code == 0
+    assert env_file.read_text(encoding="utf-8") == "SECURE_TOOL_BROKER_TOKEN=stb_test\n"
+    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
+    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
+    assert "gw-ambient:CCCC" not in caplog.text
+    assert "/run/secrets/sched_key" not in caplog.text
+    runtime_env = captured["runtime_env"]
+    assert isinstance(runtime_env, dict)
+    for var in (
+        "ACCESS_GATEWAY_SIGNING_KEY",
+        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
+        "ACCESS_SCHEDULER_SIGNING_KEY",
+        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
+        "ACCESS_CONTEXT_VERIFY_KEYS",
+        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
+    ):
+        assert var not in runtime_env
+
+    # Direct build_process_env without launcher stripping stays strictly fail-closed.
+    with pytest.raises(ValueError, match="ACCESS_GATEWAY_SIGNING_KEY"):
+        run_bundle_module.build_process_env(
+            config,
+            env_path=env_file,
+            base_env={"ACCESS_GATEWAY_SIGNING_KEY": "gw-ambient:CCCC"},
+            allow_legacy_signing_keys=False,
+        )
 
 
 def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_launch_headless(

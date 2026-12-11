@@ -410,16 +410,25 @@ REMOVED_SIGNING_KEY_ENV_VARS: tuple[str, ...] = (
 )
 
 
+def removed_signing_key_env_names() -> tuple[str, ...]:
+    """All 6 removed task-context signing-key variable names (base and ``_FILE`` forms)."""
+
+    return tuple(
+        key
+        for name in REMOVED_SIGNING_KEY_ENV_VARS
+        for key in (name, f"{name}_FILE")
+    )
+
+
 def present_removed_signing_key_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
     """Names of removed task-context signing-key variables (including _FILE forms) set in ``env``."""
 
     source = os.environ if env is None else env
-    present: list[str] = []
-    for name in REMOVED_SIGNING_KEY_ENV_VARS:
-        for key in (name, f"{name}_FILE"):
-            if str(source.get(key) or "").strip():
-                present.append(key)
-    return present
+    return [
+        key
+        for key in removed_signing_key_env_names()
+        if str(source.get(key) or "").strip()
+    ]
 
 
 def removed_signing_key_env_problems(env: Mapping[str, str] | None = None) -> list[str]:
