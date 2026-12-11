@@ -184,7 +184,7 @@ async def settle_person_with_deps(
         return outcome
 
     renew_task: asyncio.Task[None] | None = None
-    if not getattr(lease, "is_advisory", False):
+    if not lease.is_advisory:
         remaining = max(3.0, float(lease.expires_at) - time.time()) if lease.expires_at != float("inf") else 60.0
         renew_interval = max(1.0, min(20.0, remaining / 3.0))
 
