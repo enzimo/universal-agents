@@ -46,7 +46,7 @@ from docker.nats_service import (
     local_nats_enabled_from_env,
 )
 from instance_upgrades.protocol1_ids import load_saved_for_check
-from internal_credentials import _env_line_key, merge_env_file
+from internal_credentials import merge_env_file, remove_env_file_keys
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.transport import (
     REMOVED_NATS_AUTH_ENV_VARS,
@@ -235,37 +235,15 @@ def cleanup_bundled_nats_auth_env_file(
     ``internal_credentials.merge_env_file``. Logs variable names only, never values.
     """
 
-    if env_path is None or not env_path.is_file():
-        return []
-    removed_names = _all_removed_nats_auth_env_names()
-    removed_set = frozenset(removed_names)
-    found_order: list[str] = []
-    seen: set[str] = set()
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        key = _env_line_key(raw_line)
-        if key in removed_set and key not in seen:
-            found_order.append(key)
-            seen.add(key)
-    if not found_order:
-        return []
-    ordered_found = [name for name in removed_names if name in seen]
-    try:
-        merge_env_file(env_path, {}, remove_keys=removed_names)
-    except OSError as exc:
-        names_text = ", ".join(ordered_found)
-        raise ValueError(
-            f"Could not automatically remove retired shared NATS login variable(s) ({names_text}) "
-            f"from {env_path}: {exc}. Remove them manually from that file and restart."
-        ) from exc
-    logger.info(
-        "Removed retired shared NATS login variable(s) from %s during bundled NATS upgrade (%s). "
-        "event=upgrade_removed_nats_auth_env_vars path=%s names=%s",
+    return remove_env_file_keys(
         env_path,
-        ", ".join(ordered_found),
-        env_path,
-        ",".join(ordered_found),
+        _all_removed_nats_auth_env_names(),
+        description="retired shared NATS login variable(s)",
+        log_context="during bundled NATS upgrade",
+        event="upgrade_removed_nats_auth_env_vars",
+        logger=logger,
+        merger=merge_env_file,
     )
-    return ordered_found
 
 
 def strip_bundled_ambient_nats_auth_env(

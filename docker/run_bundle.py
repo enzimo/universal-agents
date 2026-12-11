@@ -555,6 +555,10 @@ def check_ids_then_upgrade_config(
     so a refused start changes nothing: not team.env, not the config file, not a store, not the
     message server. Once the check passed (its record exists), later starts only upgrade the
     file, unless a startup agent type does not fit, which stops them without reading the store.
+    The one deliberate exception is ``cleanup_removed_signing_key_env_file`` in ``main()``: it
+    runs before ``build_process_env`` only after a completed 0.10 authority-tokens upgrade
+    (which itself ran after an earlier 0.10 launch passed the id check) and removes only retired
+    0.9 signing-key variables that 0.10 never reads.
     """
 
     try:
@@ -867,21 +871,32 @@ def main() -> int:
 
     from instance_upgrades.authority_tokens import (
         authority_tokens_upgrade_done,
+        cleanup_removed_signing_key_env_file,
         has_pending_authority_token_report,
+        strip_ambient_removed_signing_key_env,
     )
 
     ambient_env = dict(os.environ)
     if early.bundled_local_nats:
         strip_bundled_ambient_nats_auth_env(ambient_env, logger=LOGGER)
+    authority_upgrade_complete = (
+        authority_tokens_upgrade_done(config)
+        and not has_pending_authority_token_report(config)
+    )
     try:
+        if authority_upgrade_complete:
+            # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
+            # runs before protocol1_ids/Postgres only after a recorded 0.10 authority-tokens
+            # upgrade (which runs only after an earlier 0.10 launch passed the id check),
+            # removes only retired signing-key lines 0.10 never reads, and strips ambient
+            # container / Docker-secret signing-key vars with a warning before child handoff.
+            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
+            strip_ambient_removed_signing_key_env(ambient_env, logger=LOGGER)
         effective_env = build_process_env(
             config,
             env_path=env_path,
             base_env=ambient_env,
-            allow_legacy_signing_keys=(
-                not authority_tokens_upgrade_done(config)
-                or has_pending_authority_token_report(config)
-            ),
+            allow_legacy_signing_keys=not authority_upgrade_complete,
             strip_removed_nats_auth=early.bundled_local_nats,
         )
     except ValueError as exc:

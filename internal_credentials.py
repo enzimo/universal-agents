@@ -11,7 +11,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote
 
 LOGGER = logging.getLogger(__name__)
@@ -333,6 +333,65 @@ def merge_env_file(
 
     _write_env_file_preserving_metadata(path, "\n".join(output).rstrip() + "\n")
     return merged
+
+
+def remove_env_file_keys(
+    env_path: Path | None,
+    names: Sequence[str],
+    *,
+    description: str,
+    log_context: str,
+    event: str,
+    logger: logging.Logger,
+    merger: Callable[..., dict[str, str]] | None = None,
+) -> list[str]:
+    """Strip assignment lines for ``names`` from ``env_path`` in place and log variable names only.
+
+    Preserves all other keys, comments, owner, symlinks, and file permissions via
+    ``merge_env_file``. Returns the removed variable names in ``names`` order, or ``[]`` without
+    rewriting when ``env_path`` is missing, not a regular file, or contains none of ``names``.
+    Converts ``OSError`` on read or write into ``ValueError`` with names-only remediation guidance.
+    """
+
+    if env_path is None or not env_path.is_file():
+        return []
+    removed_names = tuple(names)
+    removed_set = frozenset(removed_names)
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ValueError(
+            f"Could not read {env_path} to automatically remove {description}: {exc}. "
+            "Remove those variables manually from that file and restart."
+        ) from exc
+    seen: set[str] = set()
+    for raw_line in lines:
+        key = _env_line_key(raw_line)
+        if key in removed_set:
+            seen.add(key)
+    if not seen:
+        return []
+    ordered_found = [name for name in removed_names if name in seen]
+    merge_fn = merge_env_file if merger is None else merger
+    try:
+        merge_fn(env_path, {}, remove_keys=removed_names)
+    except OSError as exc:
+        names_text = ", ".join(ordered_found)
+        raise ValueError(
+            f"Could not automatically remove {description} ({names_text}) "
+            f"from {env_path}: {exc}. Remove them manually from that file and restart."
+        ) from exc
+    logger.info(
+        "Removed %s from %s %s (%s). event=%s path=%s names=%s",
+        description,
+        env_path,
+        log_context,
+        ", ".join(ordered_found),
+        event,
+        env_path,
+        ",".join(ordered_found),
+    )
+    return ordered_found
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
