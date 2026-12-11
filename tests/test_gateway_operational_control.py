@@ -368,3 +368,106 @@ def test_c32_refused_control_with_current_status_omits_status_change_and_delete_
     deleted_rendered = _render_objective_control_chat_text(deleted_result, deleted_reply)
     assert deleted_rendered == "Objective obj-1 was deleted."
     assert "is now" not in deleted_rendered
+
+
+@pytest.mark.asyncio
+async def test_item8_objective_control_chat_finds_objective_past_first_100_without_hydrating_blobs() -> None:
+    """Item 8: /pause objective <id> pages objectives.list via next_offset past the first 100
+    without hydrating unrelated details_file blobs, stops once found, and reports not-found cleanly."""
+
+    class _PagedObjectivesTeamCommands:
+        def __init__(self) -> None:
+            self.requests: list[tuple[str, dict[str, object], str]] = []
+
+        async def request(
+            self,
+            kind: str,
+            body: dict[str, object],
+            *,
+            person_id: str,
+            **_kwargs: object,
+        ) -> dict[str, object]:
+            self.requests.append((kind, dict(body), person_id))
+            if kind == "objectives.list":
+                offset = int(body.get("offset") or 0)
+                if offset == 0:
+                    return {
+                        "outcome": "ok",
+                        "objectives": [
+                            {
+                                "objective_id": f"obj_{i:03d}",
+                                "seen_version": f"ver_{i:03d}",
+                                "title": f"Closed {i}",
+                                "status": "satisfied",
+                                "details_file": {"blob_id": f"blob_{i:03d}"},
+                            }
+                            for i in range(100)
+                        ],
+                        "next_offset": 100,
+                    }
+                if offset == 100:
+                    return {
+                        "outcome": "ok",
+                        "objectives": [
+                            {
+                                "objective_id": f"obj_{i:03d}",
+                                "seen_version": f"ver_{i:03d}",
+                                "title": f"Objective {i}",
+                                "status": "active",
+                                "details_file": {"blob_id": f"blob_{i:03d}"},
+                            }
+                            for i in range(100, 120)
+                        ],
+                        "next_offset": 120,
+                    }
+                return {"outcome": "ok", "objectives": [], "next_offset": None}
+            if kind == "objectives.pause":
+                return {
+                    "outcome": "ok",
+                    "status": "paused",
+                    "seen_version": "ver_105_paused",
+                }
+            raise AssertionError(f"unexpected command {kind}")
+
+    class _ExplodingBlobs:
+        async def get(self, _ref: object) -> bytes:
+            raise AssertionError("blob hydration should not be called during objective_id lookup")
+
+    application, _sessions, _requests, _manager, _responses = _application()
+    paged_commands = _PagedObjectivesTeamCommands()
+    application._team_commands = paged_commands  # type: ignore[assignment]
+    application._blobs = _ExplodingBlobs()
+
+    # 1. Objective past index 100 (on page 2) is found, pauses with its exact seen_version,
+    #    stops paging early (never fetches offset=120), and never hydrates details_file blobs.
+    response = await application.stop(
+        GatewayStopControlRequest(
+            session_key="session_control",
+            action="pause_objective",
+            scope="objective",
+            target_objective_id="obj_105",
+            command_text="/pause objective obj_105",
+        )
+    )
+    assert "Objective obj_105 is now paused." in response.text
+    list_offsets = [body["offset"] for kind, body, _pid in paged_commands.requests if kind == "objectives.list"]
+    assert list_offsets == [0, 100]
+    pause_calls = [(body, pid) for kind, body, pid in paged_commands.requests if kind == "objectives.pause"]
+    assert len(pause_calls) == 1
+    assert pause_calls[0][0]["objective_id"] == "obj_105"
+    assert pause_calls[0][0]["seen_version"] == "ver_105"
+
+    # 2. Missing Objective pages through all pages until next_offset is None and reports not-found.
+    paged_commands.requests.clear()
+    missing_response = await application.stop(
+        GatewayStopControlRequest(
+            session_key="session_control",
+            action="pause_objective",
+            scope="objective",
+            target_objective_id="obj_does_not_exist",
+            command_text="/pause objective obj_does_not_exist",
+        )
+    )
+    assert "No Objective obj_does_not_exist was found for you" in missing_response.text
+    missing_offsets = [body["offset"] for kind, body, _pid in paged_commands.requests if kind == "objectives.list"]
+    assert missing_offsets == [0, 100, 120]

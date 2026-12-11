@@ -1061,6 +1061,38 @@ class GatewayOperationalControlApplication:
             offset = int(next_offset)
         return items
 
+    async def _find_objective_digest(self, person_id: str, objective_id: str) -> str | None:
+        """Find one Objective's ``seen_version`` by paging ``objectives.list`` past ``_OBJECTIVES_DISCOVERY_LIMIT``."""
+
+        offset = 0
+        for _ in range(_MAX_OBJECTIVES_LIST_PAGES):
+            reply = await self._team_commands.request(
+                "objectives.list",
+                {
+                    "offset": offset,
+                    "limit": _OBJECTIVES_LIST_LIMIT,
+                    "include_closed": True,
+                },
+                person_id=person_id,
+            )
+            if reply.get("outcome") != "ok":
+                raise TeamServicesUnavailable(
+                    str(reply.get("message") or "Objective inventory failed.")
+                )
+            for raw in reply.get("objectives") or ():
+                if isinstance(raw, Mapping) and str(raw.get("objective_id") or "") == objective_id:
+                    seen_version = str(raw.get("seen_version") or "").strip()
+                    if not seen_version:
+                        raise TeamServicesUnavailable(
+                            f"Objective {objective_id} did not include a version digest."
+                        )
+                    return seen_version
+            next_offset = reply.get("next_offset")
+            if next_offset is None or int(next_offset) <= offset:
+                break
+            offset = int(next_offset)
+        return None
+
     async def _execute_objective_control(
         self,
         *,
@@ -1131,11 +1163,10 @@ class GatewayOperationalControlApplication:
             return "Control incomplete: no Objective id was provided."
         expected_digest = str(request.expected_objective_digest or "").strip()
         if not expected_digest:
-            objectives = await self._fetch_objectives(person_id)
-            match = next((item for item in objectives if item.objective_id == objective_id), None)
-            if match is None:
+            matched_digest = await self._find_objective_digest(person_id, objective_id)
+            if matched_digest is None:
                 return f"No Objective {objective_id} was found for you, so nothing was done."
-            expected_digest = match.record_digest
+            expected_digest = matched_digest
         result, reply = await self._execute_objective_control(
             action=action,
             objective_id=objective_id,

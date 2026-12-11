@@ -184,9 +184,7 @@ async def settle_person_with_deps(
         return outcome
 
     renew_task: asyncio.Task[None] | None = None
-    if not getattr(lease, "is_advisory", False) and callable(
-        getattr(deps.departures, "renew_person_departure_lease", None)
-    ):
+    if not getattr(lease, "is_advisory", False):
         remaining = max(3.0, float(lease.expires_at) - time.time()) if lease.expires_at != float("inf") else 60.0
         renew_interval = max(1.0, min(20.0, remaining / 3.0))
 
@@ -493,18 +491,17 @@ def _forget_records_with_deps(
 ) -> None:
     """Removal: delete task records, objectives, memory-review jobs and sandbox; hold memory, conversations, and folder."""
 
-    if lease is not None and callable(getattr(deps.departures, "is_person_departure_lease_held", None)):
-        if not deps.departures.is_person_departure_lease_held(lease):
-            logger.error(
-                "Aborted removed-person record cleanup because the departure lease is no longer held. "
-                "event=person_departure_lease_lost_before_forget team=%s person_id=%s",
-                deps.team_id,
-                person_id,
-            )
-            outcome.problems.append(
-                f"Could not finish removing {person_id}'s data because the departure lock expired; retry shortly."
-            )
-            return
+    if lease is not None and not deps.departures.is_person_departure_lease_held(lease):
+        logger.error(
+            "Aborted removed-person record cleanup because the departure lease is no longer held. "
+            "event=person_departure_lease_lost_before_forget team=%s person_id=%s",
+            deps.team_id,
+            person_id,
+        )
+        outcome.problems.append(
+            f"Could not finish removing {person_id}'s data because the departure lock expired; retry shortly."
+        )
+        return
 
     store = deps.departures
     objective_ids = sorted(store.list_objective_ids_for_person(person_id))
@@ -533,18 +530,17 @@ def _forget_records_with_deps(
         security_layer_mode=deps.security_layer_mode,
         env=deps.env,
     )
-    if lease is not None and callable(getattr(deps.departures, "is_person_departure_lease_held", None)):
-        if not deps.departures.is_person_departure_lease_held(lease):
-            logger.error(
-                "Aborted removed-person hold step because the departure lease is no longer held. "
-                "event=person_departure_lease_lost_before_hold team=%s person_id=%s",
-                deps.team_id,
-                person_id,
-            )
-            outcome.problems.append(
-                f"Could not hold {person_id}'s personal data because the departure lock expired; retry shortly."
-            )
-            return
+    if lease is not None and not deps.departures.is_person_departure_lease_held(lease):
+        logger.error(
+            "Aborted removed-person hold step because the departure lease is no longer held. "
+            "event=person_departure_lease_lost_before_hold team=%s person_id=%s",
+            deps.team_id,
+            person_id,
+        )
+        outcome.problems.append(
+            f"Could not hold {person_id}'s personal data because the departure lock expired; retry shortly."
+        )
+        return
     _hold_records_with_deps(deps, person_id, outcome, person=person)
 
 

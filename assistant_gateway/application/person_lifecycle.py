@@ -158,6 +158,26 @@ class GatewayPersonRecords(Protocol):
     ) -> HeldPersonData:
         """Move the held folder back, run optional locked identity callback, and mark restored."""
 
+    def clear_purged_hold(self, person_id: str) -> None:
+        """Delete a stale ``purged_at`` hold row under ``person_departure_lock`` when re-adding a person."""
+
+    def record_pending_delivery_refs(self, person_id: str, *, actor_id: str) -> tuple[str, ...]:
+        """Compute and persist unconfirmed delivery references in the gateway store."""
+
+    def delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
+        """Return live and pending delivery references for ``person_id``."""
+
+    def list_pending_delivery_refs(self) -> list[PendingDepartureRefsRecord]:
+        """Return all unconfirmed departing-person delivery references waiting for retry."""
+
+    def confirm_delivery_refs_deleted(
+        self,
+        person_id: str,
+        *,
+        deleted_refs: Sequence[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Remove confirmed delivery references (or all when ``deleted_refs is None``)."""
+
 
 class PersonTeamDataRetryDisposition(StrEnum):
     """How ``person_lifecycle`` retries an unfinished ``team.delete_person_data`` call."""
@@ -230,7 +250,7 @@ class _Reply:
     def text(self) -> str:
         lines = [line for line in self.lines if line]
         if self.problems:
-            lines.append("Not done (see the gateway and manager logs): " + " ".join(self.problems))
+            lines.append("Not done (see the gateway and team services logs): " + " ".join(self.problems))
         return "\n".join(lines)
 
 
@@ -313,12 +333,7 @@ class GatewayPersonLifecycle:
             restored_change.append(self._identity.restore_user(actor=actor, person=person))
 
         try:
-            try:
-                restored = self._records.restore(person_id, on_folder_restored=_restore_identity)
-            except TypeError:
-                restored = self._records.restore(person_id)
-                if not restored.already_restored and not restored.problem:
-                    _restore_identity()
+            restored = self._records.restore(person_id, on_folder_restored=_restore_identity)
         except Exception:  # noqa: BLE001 - reported; nothing changed
             self._logger.exception(
                 "Could not restore a removed person's held folder or standing. "
@@ -330,7 +345,14 @@ class GatewayPersonLifecycle:
             return f"{person.display_name} ({person_id}) was already restored by another request."
         if restored.problem:
             return f"{restored.problem} Nothing was restored; {person.display_name} is still removed."
-        change = restored_change[0] if restored_change else self._identity.restore_user(actor=actor, person=person)
+        if not restored_change:
+            self._logger.error(
+                "Held folder restore succeeded without running the locked identity restore callback. "
+                "event=person_restore_identity_callback_skipped person_id=%s",
+                person_id,
+            )
+            return f"Their account could not be restored under lock. Nothing was restored; {person.display_name} is still removed."
+        change = restored_change[0]
         return await self._activated(actor, change, restored_folder=restored.folder_moved)
 
     async def after_added(
@@ -488,11 +510,8 @@ class GatewayPersonLifecycle:
             return 0
 
     def _clear_purged_hold(self, person_id: str) -> None:
-        clear_fn = getattr(self._records, "clear_purged_hold", None)
-        if clear_fn is None:
-            return
         try:
-            clear_fn(person_id)
+            self._records.clear_purged_hold(person_id)
         except Exception:  # noqa: BLE001 - logged; _hold_records_with_deps also guards stale purged_at
             self._logger.warning(
                 "Could not clear a stale purged hold row while re-adding a person. "
@@ -532,11 +551,8 @@ class GatewayPersonLifecycle:
         return forgotten
 
     def _record_departure_refs(self, person_id: str, *, actor_id: str) -> tuple[str, ...]:
-        recorder = getattr(self._records, "record_pending_delivery_refs", None)
-        if recorder is None:
-            return self._delivery_refs_for(person_id)
         try:
-            return tuple(recorder(person_id, actor_id=actor_id))
+            return tuple(self._records.record_pending_delivery_refs(person_id, actor_id=actor_id))
         except Exception:  # noqa: BLE001 - logged; still attempt immediate send with live refs
             self._logger.exception(
                 "Could not persist a departing person's delivery references before sending. "
@@ -546,11 +562,8 @@ class GatewayPersonLifecycle:
             return self._delivery_refs_for(person_id)
 
     def _delivery_refs_for(self, person_id: str) -> tuple[str, ...]:
-        getter = getattr(self._records, "delivery_refs_for", None)
-        if getter is None:
-            return ()
         try:
-            return tuple(getter(person_id))
+            return tuple(self._records.delivery_refs_for(person_id))
         except Exception:  # noqa: BLE001 - logged; team_services still deletes by person_ref/person_id
             self._logger.exception(
                 "Could not read a departing person's delivery references. "
@@ -560,11 +573,8 @@ class GatewayPersonLifecycle:
             return ()
 
     def _list_pending_delivery_refs(self) -> list[PendingDepartureRefsRecord]:
-        lister = getattr(self._records, "list_pending_delivery_refs", None)
-        if lister is None:
-            return []
         try:
-            return list(lister())
+            return list(self._records.list_pending_delivery_refs())
         except Exception:  # noqa: BLE001 - logged; next upkeep tick retries
             self._logger.exception(
                 "Could not list pending departed-person delivery references for retry. "
@@ -585,17 +595,8 @@ class GatewayPersonLifecycle:
         deleted_refs: Sequence[str] | None = None,
     ) -> None:
         self._clear_departure_refusal_state(person_id)
-        confirmer = getattr(self._records, "confirm_delivery_refs_deleted", None)
-        if confirmer is None:
-            return
         try:
-            if deleted_refs is None:
-                confirmer(person_id)
-            else:
-                try:
-                    confirmer(person_id, deleted_refs=deleted_refs)
-                except TypeError:
-                    confirmer(person_id)
+            self._records.confirm_delivery_refs_deleted(person_id, deleted_refs=deleted_refs)
         except Exception:  # noqa: BLE001 - logged; harmless on next retry
             self._logger.exception(
                 "Could not clear persisted departing-person delivery references after confirmation. "
@@ -948,7 +949,7 @@ def _work_lines(outcome: PersonWorkOutcomeV1 | None, *, removed: bool, withdrawn
         if removed:
             sandbox = " and their OpenShell sandbox" if outcome.sandbox_deleted else ""
             lines.append(
-                f"Deleted by the manager: {outcome.task_records_deleted} task record(s), "
+                f"Deleted by team services: {outcome.task_records_deleted} task record(s), "
                 f"{outcome.objectives_deleted} objective(s), {outcome.memory_review_jobs_deleted} memory-review "
                 f"job(s){sandbox}; {outcome.held_record_count} record(s) of memory, own knowledge pages and conversations are held."
             )

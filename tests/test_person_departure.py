@@ -2222,3 +2222,82 @@ def test_item3_pg_advisory_lease_held_detects_terminated_closed_and_unlocked_bac
     finally:
         with connect_postgres(dsn) as conn:
             conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_item4_restore_type_error_inside_identity_rolls_back_without_retrying_without_callback(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4 / C01: TypeError raised inside identity.restore_user rolls the held folder back,
+    leaves restored_at unset and person REMOVED, and never retries restore() without callback."""
+
+    _give_work(world, MIA)
+    world.remove(ADAM, MIA)
+    held_dir = world.layout.held_people_dir / person_folder_name(MIA)
+    assert held_dir.is_dir() and not world.layout.person_dir(MIA).exists()
+
+    restore_calls: list[bool] = []
+    orig_records_restore = world.lifecycle._records.restore
+
+    def _spy_restore(person_id: str, *, on_folder_restored: Any = None) -> Any:
+        restore_calls.append(on_folder_restored is not None)
+        return orig_records_restore(person_id, on_folder_restored=on_folder_restored)
+
+    def _boom_restore_user(**_kwargs: Any) -> Any:
+        raise TypeError("simulated bug inside identity.restore_user")
+
+    monkeypatch.setattr(world.lifecycle._records, "restore", _spy_restore)
+    monkeypatch.setattr(world.identity, "restore_user", _boom_restore_user)
+
+    reply = world.restore(ADAM, MIA)
+
+    assert "Nothing was restored; Mia is still removed." in reply
+    # restore() was called ONCE with the callback and NEVER retried without it.
+    assert restore_calls == [True]
+    # Folder rolled back to held_people, restored_at remains None, standing remains REMOVED.
+    assert held_dir.is_dir() and not world.layout.person_dir(MIA).exists()
+    hold = world.departures.hold_of(TEAM, MIA)
+    assert hold is not None and hold.restored_at is None
+    assert world.access.team_person(TEAM, MIA).standing is PersonStanding.REMOVED
+
+
+def test_c01_confirm_delivery_refs_type_error_does_not_clear_unconfirmed_refs(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C01: TypeError raised inside confirm_delivery_refs_deleted(deleted_refs=['r1']) must NOT
+    retry with deleted_refs=None and wipe unconfirmed ref 'r2'."""
+
+    world.gateway.record_pending_departure_refs(TEAM, MIA, ("r1", "r2"), actor_person_id=ADAM)
+    assert set(world.gateway.get_pending_departure_refs(TEAM, MIA)) == {"r1", "r2"}
+
+    calls: list[Any] = []
+    orig_confirm = world.lifecycle._records.confirm_delivery_refs_deleted
+
+    def _flaky_confirm(person_id: str, *, deleted_refs: Any = None) -> tuple[str, ...]:
+        calls.append(tuple(deleted_refs) if deleted_refs is not None else None)
+        if deleted_refs is not None:
+            raise TypeError("simulated TypeError inside store with partial deleted_refs")
+        return orig_confirm(person_id, deleted_refs=deleted_refs)
+
+    monkeypatch.setattr(world.lifecycle._records, "confirm_delivery_refs_deleted", _flaky_confirm)
+
+    world.lifecycle._confirm_delivery_refs_deleted(MIA, deleted_refs=("r1",))
+
+    # Must NOT fall back to deleted_refs=None!
+    assert calls == [("r1",)]
+    assert set(world.gateway.get_pending_departure_refs(TEAM, MIA)) == {"r1", "r2"}
+
+
+def test_item7_person_lifecycle_replies_name_team_services_not_manager(world: World) -> None:
+    """Item 7: removal summary and error replies refer to 'team services', never 'manager'."""
+
+    from assistant_gateway.application.person_lifecycle import _Reply
+
+    _give_work(world, MIA)
+    reply = world.remove(ADAM, MIA)
+
+    assert "Deleted by team services:" in reply
+    assert "Deleted by the manager:" not in reply
+
+    err_reply = _Reply(problems=["Something failed."]).text()
+    assert "see the gateway and team services logs" in err_reply
+    assert "manager logs" not in err_reply

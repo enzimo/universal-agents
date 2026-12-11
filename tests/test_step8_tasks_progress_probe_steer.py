@@ -1926,15 +1926,14 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Item 9 / C02 on real PostgreSQL: two threads submitting the same steer_id synchronize right
-    before the custody row lock; one wins (duplicate=False), one loses cleanly via
-    OutcomeAlreadyStored (duplicate=True, zero refusal/UniqueViolation fallback), and
-    exactly one outbox row and one person_steer row are persisted."""
+    """Item 9 / C02 / C09 on real PostgreSQL: two threads running ops.handle(frame) with the
+    same steer_id synchronize right before the custody row lock; one wins (duplicate=False),
+    one loses cleanly via OutcomeAlreadyStored (duplicate=True from _handle_steer, zero
+    refusal/UniqueViolation fallback), and one outbox row and one person_steer row exist."""
 
     import threading
 
     from storage.team_custody_repository import TEAM_PERSON_STEERS_TABLE
-    from team_services.outcomes import CommandOnce
 
     with backend_storage("postgres", tmp_path) as storage:
         env = _setup_env(storage, tmp_path)
@@ -1950,22 +1949,13 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
             now=clock.now,
             claim_by=("lead_1", "TeamArchitect", "lead"),
         )
-        claimed_row = repo.get(TEAM, "root_f14_pg_race")
-        assert claimed_row is not None
 
         steer_id = "steer_pg_concurrent_race"
         body = _steer_body(steer_id, "root_f14_pg_race", text="Concurrent PostgreSQL guidance")
-        frame = _verify(
-            env,
-            "tasks.steer",
-            body,
-            person_ref=env["alice_ref"],
-            command_id=steer_id,
-        )
 
-        # C02: Place the barrier immediately before the SELECT ... FOR UPDATE row lock inside
-        # accept_person_steering_session so both threads pass every unlocked check before either
-        # acquires the row lock.
+        # C02 / C09: Place the barrier immediately before the SELECT ... FOR UPDATE row lock inside
+        # accept_person_steering_session so both threads pass every unlocked check in _handle_steer
+        # before either acquires the row lock.
         barrier = threading.Barrier(2)
         orig_lock = repo._lock_root_and_open_claimed_direct_subtasks_on_conn
 
@@ -1975,49 +1965,30 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
 
         monkeypatch.setattr(repo, "_lock_root_and_open_claimed_direct_subtasks_on_conn", _barrier_lock)
 
-        replies: list[dict[str, Any]] = []
         refusal_errors: list[Exception] = []
-        errors: list[BaseException] = []
         results_lock = threading.Lock()
+        orig_refusal = ops._steer_refusal
+
+        def _recording_refusal(err: Exception, req_body: Mapping[str, Any]) -> dict[str, Any]:
+            with results_lock:
+                refusal_errors.append(err)
+            return orig_refusal(err, req_body)
+
+        monkeypatch.setattr(ops, "_steer_refusal", _recording_refusal)
+
+        replies: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
 
         def _worker() -> None:
             try:
-                once = CommandOnce.for_frame(
-                    repo,
-                    frame,
-                    team_id=TEAM,
-                    person_id="usr_alice",
-                    clock=lambda: clock.now,
-                    key_taken=lambda _e: {"outcome": "not_allowed", "message": "key taken"},
-                    not_stored={"outcome": "not_started", "message": "not stored"},
-                    logger=ops._logger,
-                    reply_for=lambda payload: {
-                        "outcome": "ok",
-                        "state": "accepted",
-                        "holds_sent": int(payload[1]) if isinstance(payload, tuple) and len(payload) >= 2 else 0,
-                        "duplicate": False,
-                    },
+                frame = _verify(
+                    env,
+                    "tasks.steer",
+                    body,
+                    person_ref=env["alice_ref"],
+                    command_id=steer_id,
                 )
-                assert once.stored_reply() is None
-                sent: list[Any] = []
-
-                def _attempt() -> dict[str, Any]:
-                    reply_val, entries, _req_id = steer["steering"].accept_guidance(
-                        row=claimed_row,
-                        body=body,
-                        command_outcome=once.outcome,
-                    )
-                    sent.extend(entries)
-                    return reply_val
-
-                def _refusal(err: Exception) -> dict[str, Any]:
-                    with results_lock:
-                        refusal_errors.append(err)
-                    return ops._steer_refusal(err, body)
-
-                reply = once.run(_attempt, _refusal)
-                if not sent and reply.get("outcome") == "ok":
-                    reply = {**reply, "duplicate": True}
+                reply = asyncio.run(ops.handle(frame))
                 with results_lock:
                     replies.append(reply)
             except BaseException as exc:  # noqa: BLE001 - captured for assertion
@@ -2034,7 +2005,7 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
 
         assert errors == []
         # Losing thread MUST serialize on FOR UPDATE and exit via OutcomeAlreadyStored,
-        # never hitting a UniqueViolation / refusal_for / operation_outcome_found_after_failure fallback.
+        # never hitting a UniqueViolation / _steer_refusal / operation_outcome_found_after_failure fallback.
         assert refusal_errors == []
         assert "operation_outcome_found_after_failure" not in caplog.text
         assert len(replies) == 2
