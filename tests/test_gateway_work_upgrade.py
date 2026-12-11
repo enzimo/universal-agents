@@ -3647,3 +3647,232 @@ def test_f4_mid_drain_retry_does_not_double_count_already_copied_seq_in_dlq_room
 
     # Deleting an already-expired sequence ignores NotFoundError cleanly.
     asyncio.run(gw_mod._jetstream_delete_message(fake_js, work_stream, 999))
+
+
+@pytest.mark.asyncio
+async def test_a4_c05_temporary_legacy_nats_connect_polls_quietly_and_fails_fast(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A4 + C05: _connect_temporary_legacy_nats waits on the server's own startup log markers
+    and uses a quiet startup error_cb so initial refusal emits zero ERROR/ConnectionRefusedError
+    tracebacks, while failing fast on early exit (including port-taken) or deadline expiry."""
+
+    import asyncio
+    import logging
+    import socket
+    from instance_upgrades import gateway_work as gw_mod
+
+    # 1. Early exit with port-already-in-use reports address-in-use even if another socket holds the port.
+    log_taken = tmp_path / "taken.log"
+    log_taken.write_text(
+        "[4242] 2026/12/11 01:00:00.000 [FTL] Error listening on port: 127.0.0.1:50057, "
+        "listen tcp 127.0.0.1:50057: bind: address already in use\n",
+        encoding="utf-8",
+    )
+    proc_taken = SimpleNamespace(pid=4242, returncode=1, poll=lambda: 1)
+    with pytest.raises(RuntimeError, match="address 127.0.0.1:50057 is already in use"):
+        await gw_mod._connect_temporary_legacy_nats(
+            proc=proc_taken,
+            port=50057,
+            token="tok",
+            log_path=log_taken,
+            timeout_seconds=5.0,
+            poll_interval_seconds=0.01,
+        )
+
+    # 2. Early exit with generic error fails fast with exit code and log tail.
+    log_exit = tmp_path / "exit.log"
+    log_exit.write_text("bad config syntax on line 1\n", encoding="utf-8")
+    proc_exit = SimpleNamespace(pid=4343, returncode=2, poll=lambda: 2)
+    with pytest.raises(RuntimeError, match=r"exited early \(code=2\): bad config syntax on line 1"):
+        await gw_mod._connect_temporary_legacy_nats(
+            proc=proc_exit,
+            port=50058,
+            token="tok",
+            log_path=log_exit,
+            timeout_seconds=5.0,
+            poll_interval_seconds=0.01,
+        )
+
+    # 3. Never becomes ready -> times out cleanly at deadline with bounded log tail and zero ERROR logs (F4).
+    log_slow = tmp_path / "slow.log"
+    log_slow.write_text("[4444] Starting nats-server\n", encoding="utf-8")
+    proc_slow = SimpleNamespace(pid=4444, returncode=None, poll=lambda: None)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match=r"did not become ready in time: \[4444\] Starting nats-server"):
+            await gw_mod._connect_temporary_legacy_nats(
+                proc=proc_slow,
+                port=50059,
+                token="tok",
+                log_path=log_slow,
+                timeout_seconds=0.08,
+                poll_interval_seconds=0.01,
+            )
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+    # 4. Log readiness appears, and even when real nats.connect hits ConnectionRefusedError on an
+    # unused port until deadline, quiet startup error_cb emits ZERO ERROR / ConnectionRefusedError tracebacks!
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = int(sock.getsockname()[1])
+
+    log_ready = tmp_path / "ready_refuse.log"
+    log_ready.write_text(
+        f"[4545] Listening for client connections on 127.0.0.1:{unused_port}\n"
+        "[4545] Server is ready\n",
+        encoding="utf-8",
+    )
+    proc_ready = SimpleNamespace(pid=4545, returncode=None, poll=lambda: None)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RuntimeError, match="did not accept connections"):
+            await gw_mod._connect_temporary_legacy_nats(
+                proc=proc_ready,
+                port=unused_port,
+                token="tok",
+                log_path=log_ready,
+                timeout_seconds=0.15,
+                poll_interval_seconds=0.02,
+            )
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert "ConnectionRefusedError" not in caplog.text
+
+    # 5. Delayed readiness lines written asynchronously -> waits cleanly and connects via mocked nats.connect.
+    log_delayed = tmp_path / "delayed.log"
+    log_delayed.write_text("[4646] Starting nats-server\n", encoding="utf-8")
+    proc_delayed = SimpleNamespace(pid=4646, returncode=None, poll=lambda: None)
+    connect_calls: list[dict[str, Any]] = []
+    fake_nc = SimpleNamespace(connected=True)
+
+    async def _write_ready_soon() -> None:
+        await asyncio.sleep(0.04)
+        with log_delayed.open("a", encoding="utf-8") as fh:
+            fh.write("[4646] Listening for client connections on 127.0.0.1:50060\n[4646] Server is ready\n")
+
+    import nats as _nats_mod
+
+    orig_connect = _nats_mod.connect
+
+    async def _fake_connect(**kwargs: Any) -> Any:
+        connect_calls.append(kwargs)
+        # Exercise startup error_cb before connect succeeds (must not log WARNING/ERROR)
+        err_cb = kwargs["error_cb"]
+        if len(connect_calls) == 1:
+            await err_cb(ConnectionRefusedError("transient startup refusal"))
+            raise ConnectionRefusedError("transient startup refusal")
+        return fake_nc
+
+    _nats_mod.connect = _fake_connect  # type: ignore[assignment]
+    caplog.clear()
+    writer_task = asyncio.create_task(_write_ready_soon())
+    try:
+        with caplog.at_level(logging.WARNING):
+            nc = await gw_mod._connect_temporary_legacy_nats(
+                proc=proc_delayed,
+                port=50060,
+                token="tok-delayed",
+                log_path=log_delayed,
+                timeout_seconds=2.0,
+                poll_interval_seconds=0.01,
+            )
+            assert nc is fake_nc
+            # Post-connect error_cb must still log at WARNING (never silently dropped).
+            await connect_calls[-1]["error_cb"](RuntimeError("post-connect disconnect"))
+    finally:
+        _nats_mod.connect = orig_connect  # type: ignore[assignment]
+        await writer_task
+
+    assert len(connect_calls) == 2
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and "event=gateway_work_upgrade_legacy_nats_error" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_a4_bundled_legacy_global_account_drain_emits_no_connection_refused_error(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A4 live against real nats-server 2.15.3: _drain_bundled_legacy_global_account mounts and drains
+    a real pre-0.10 $G JetStream store with zero nats-py ERROR / ConnectionRefusedError tracebacks."""
+
+    import logging
+    import shutil
+    import subprocess
+    from docker.nats_service import stop_local_nats
+    from instance_upgrades import gateway_work as gw_mod
+
+    nats_bin = shutil.which("nats-server")
+    if nats_bin is None:
+        pytest.skip("nats-server binary not on PATH")
+
+    # Seed a genuine pre-0.10 $G JetStream store containing 1 legacy work message.
+    seed_store = tmp_path / "bundled-nats-data"
+    seed_store.mkdir()
+    seed_port = gw_mod._pick_free_loopback_port()
+    seed_log = tmp_path / "seed.log"
+    seed_conf = tmp_path / "seed.conf"
+    seed_conf.write_text(
+        json.dumps({"host": "127.0.0.1", "port": seed_port, "jetstream": {"store_dir": str(seed_store)}}) + "\n",
+        encoding="utf-8",
+    )
+    with seed_log.open("wb") as fh:
+        seed_proc = subprocess.Popen(
+            [nats_bin, "-c", str(seed_conf)],
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        seed_nc = await gw_mod._connect_temporary_legacy_nats(
+            proc=seed_proc,
+            port=seed_port,
+            token="",
+            log_path=seed_log,
+            timeout_seconds=10.0,
+        )
+        try:
+            js = seed_nc.jetstream()
+            work_stream = f"{TEAM.upper()}_WORK"
+            await js.add_stream(name=work_stream, subjects=[f"{TEAM}.>"])
+            await js.publish(
+                f"{TEAM}.agent.lead_1.work",
+                json.dumps({"msg_content": {"message_class": "Task", "task_id": "t_live_g"}}).encode("utf-8"),
+            )
+            await seed_nc.flush()
+        finally:
+            await seed_nc.close()
+    finally:
+        stop_local_nats(seed_proc, logger=logging.getLogger("test.seed"))
+
+    legacy_g_dir = seed_store / "jetstream" / "$G"
+    assert legacy_g_dir.is_dir()
+
+    # Now drain the staged $G store through _drain_bundled_legacy_global_account and capture ERROR logs.
+    fake_dlq_js = _FakeStreamJS()
+    setter = DeadLetterSetter(_fake_live_host(fake_dlq_js))
+
+    async def _get_setter() -> Any:
+        return setter
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        set_aside, _del_c, del_s, issues = await gw_mod._drain_bundled_legacy_global_account(
+            legacy_g_dir=legacy_g_dir,
+            dlq_js=fake_dlq_js,
+            setter_factory=_get_setter,
+            team_id=TEAM,
+            subject_prefix=TEAM,
+            now=NOW,
+        )
+
+    assert set_aside == 1
+    assert del_s == 1
+    assert len(issues) == 1
+    assert not legacy_g_dir.exists()
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert "ConnectionRefusedError" not in caplog.text

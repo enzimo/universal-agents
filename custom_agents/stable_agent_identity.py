@@ -32,6 +32,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -137,7 +138,7 @@ def _partition_status(
     partition: int,
     host_runtime: str,
 ) -> tuple[str, Optional[str]]:
-    """Classify ``partition`` as ``usable``, ``lost`` (owned by another live host), or ``pending`` (C01)."""
+    """Classify ``partition`` as ``usable``, ``lost`` (owned by another live host), ``unowned``, or ``pending`` (C01, C02)."""
 
     if partition in tracker.usable_partitions:
         return "usable", host_runtime
@@ -145,9 +146,82 @@ def _partition_status(
     record = get_record(partition) if callable(get_record) else None
     from custom_messages.wire.partitions import OWNED
 
-    if record is not None and record.state == OWNED and record.host != host_runtime:
+    if record is None:
+        return "unowned", None
+    if record.state == OWNED and record.host != host_runtime:
         return "lost", str(record.host)
-    return "pending", None if record is None else str(record.host)
+    return "pending", str(record.host)
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    """Whether ``exc`` is a SQLite or PostgreSQL UNIQUE / PRIMARY KEY constraint violation (F5)."""
+
+    if isinstance(exc, sqlite3.IntegrityError):
+        err_name = str(getattr(exc, "sqlite_errorname", "") or "").upper()
+        if err_name in {"SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"}:
+            return True
+        if err_name:
+            return False
+        msg = str(exc).upper()
+        return "UNIQUE CONSTRAINT FAILED" in msg or "PRIMARY KEY" in msg
+    return getattr(exc, "sqlstate", None) == "23505"
+
+
+async def _claim_first_stable_id(
+    store: Any,
+    host: Any,
+    *,
+    team_id: str,
+    identity_slot: str,
+    host_runtime: str,
+    agent_type: str,
+    role: str,
+    candidate: str,
+    seeded: Optional[str],
+    tracker: Any,
+    usable: frozenset[int],
+    now_iso: str,
+    logger: logging.Logger,
+) -> tuple[StableAgentIdentityRow, str]:
+    """Persist ``candidate``, falling back to a fresh starter draw if another host raced on the same seeded ID (C07)."""
+
+    try:
+        saved = await asyncio.to_thread(
+            store.claim_or_get_stable_agent_identity,
+            team_id=team_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=agent_type,
+            role=role,
+            candidate_agent_id=candidate,
+            now=now_iso,
+        )
+        return saved, candidate
+    except Exception as exc:
+        if seeded is None or candidate != seeded or not _is_unique_violation(exc) or tracker is None or not usable:
+            raise
+    used_ids = await asyncio.to_thread(_known_team_agent_ids, store, team_id)
+    used_ids.add(seeded)
+    fallback_candidate = _draw_unused_agent_id(host, exclude_ids=used_ids)
+    logger.info(
+        "Another host already claimed the upgrade-seeded agent ID; drawing a fresh stable ID in an owned partition. "
+        "event=stable_agent_id_seed_conflict team=%s slot=%s conflicted_agent_id=%s new_agent_id=%s",
+        team_id,
+        identity_slot,
+        seeded,
+        fallback_candidate,
+    )
+    saved = await asyncio.to_thread(
+        store.claim_or_get_stable_agent_identity,
+        team_id=team_id,
+        identity_slot=identity_slot,
+        host_runtime=host_runtime,
+        named_agent_type=agent_type,
+        role=role,
+        candidate_agent_id=fallback_candidate,
+        now=now_iso,
+    )
+    return saved, fallback_candidate
 
 
 def _known_team_agent_ids(store: Any, team_id: str) -> set[str]:
@@ -165,8 +239,10 @@ def _seed_prior_agent_id_for_upgrade(
     usable: Collection[int],
     partition_count: int,
     used_ids: set[str],
+    tracker: Any = None,
+    host_runtime: str = "",
 ) -> Optional[str]:
-    """Reuse a unique prior runtime owner ID during one-time upgrade when valid in an owned partition (C10)."""
+    """Reuse a unique prior runtime owner ID during one-time upgrade when in an owned or unowned partition (C10, C02)."""
 
     peek_fn = getattr(store, "peek_task_runtime_by_role", None)
     if not callable(peek_fn):
@@ -180,7 +256,13 @@ def _seed_prior_agent_id_for_upgrade(
         owner_id = str(getattr(row, "owner_agent_id", "") or "").strip()
         if not _is_valid_agent_id(owner_id) or owner_id in used_ids:
             continue
-        if usable and _agent_partition(team_id, owner_id, partition_count) not in usable:
+        part = _agent_partition(team_id, owner_id, partition_count)
+        in_usable = (not usable) or (part in usable)
+        is_unowned = (
+            tracker is not None
+            and _partition_status(tracker, part, host_runtime)[0] == "unowned"
+        )
+        if not in_usable and not is_unowned:
             continue
         if owner_id not in candidates:
             candidates.append(owner_id)
@@ -410,6 +492,8 @@ async def _wait_for_persisted_partition_resolution(
             return status, owner
         if status == "lost" and tracker.usable_partitions:
             return status, owner
+        if status == "unowned" and tracker.usable_partitions:
+            return status, owner
         now_mono = time.monotonic()
         if max_wait is not None and (now_mono - start) >= max_wait:
             return status, owner
@@ -551,6 +635,22 @@ async def resolve_stable_agent_id(
                 previous_agent_id=old_id,
                 partition=new_part,
             )
+        if status == "unowned":
+            logger.info(
+                "Keeping persisted stable agent ID whose partition is currently unowned; sessions.open will claim it. "
+                "event=stable_agent_id_kept_unowned_partition team=%s slot=%s agent_id=%s partition=%d",
+                team_id,
+                identity_slot,
+                existing.agent_id,
+                part,
+            )
+            return StableAgentIdResolution(
+                agent_id=existing.agent_id,
+                identity_slot=identity_slot,
+                role=role,
+                action="kept_pending_partition",
+                partition=part,
+            )
         logger.warning(
             "Keeping persisted stable agent ID while its partition remains pending; sessions.open will retry. "
             "event=stable_agent_id_kept_pending_partition team=%s slot=%s agent_id=%s partition=%d owner_host=%s",
@@ -581,6 +681,8 @@ async def resolve_stable_agent_id(
             usable=usable,
             partition_count=count,
             used_ids=used_ids,
+            tracker=tracker,
+            host_runtime=host_runtime,
         )
         if tracker is not None and usable
         else None
@@ -600,18 +702,23 @@ async def resolve_stable_agent_id(
         return None
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    saved: StableAgentIdentityRow = await asyncio.to_thread(
-        store.claim_or_get_stable_agent_identity,
+    saved, claimed_candidate = await _claim_first_stable_id(
+        store,
+        host,
         team_id=team_id,
         identity_slot=identity_slot,
         host_runtime=host_runtime,
-        named_agent_type=agent_type,
+        agent_type=agent_type,
         role=role,
-        candidate_agent_id=candidate,
-        now=now_iso,
+        candidate=candidate,
+        seeded=seeded,
+        tracker=tracker,
+        usable=usable,
+        now_iso=now_iso,
+        logger=logger,
     )
     part_out = _agent_partition(team_id, saved.agent_id, count) if tracker is not None and count > 0 else None
-    action = "assigned" if saved.agent_id == candidate else "reused"
+    action = "assigned" if saved.agent_id == claimed_candidate else "reused"
     logger.info(
         "Resolved configured agent stable ID. event=stable_agent_id_%s team=%s slot=%s "
         "agent_id=%s partition=%s seeded_from_upgrade=%s",

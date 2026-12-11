@@ -69,7 +69,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Callable, Optional, Protocol
 
 from nats.js.errors import KeyWrongLastSequenceError
 
@@ -130,6 +130,17 @@ def _places(placement: Optional[VerifiedRecord], session: AgentSession) -> bool:
             and placement.body.placed_at == format_timestamp(session.started_at))
 
 
+class EnsurePartitionsFn(Protocol):
+    """Callback assigning unowned partitions while ``SessionService._changing`` is held."""
+
+    async def __call__(
+        self,
+        *,
+        partition: Optional[int] = None,
+        runtime: Optional[str] = None,
+    ) -> None: ...
+
+
 @dataclass
 class SessionService:
     records: StateRecords
@@ -141,8 +152,9 @@ class SessionService:
     # share this exact lock (CR-2), so partition release writes and sessions.open/close never race.
     _changing: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Optional callback (invoked while holding ``_changing``) to assign unowned partitions if
-    # a host asks to open a session before the partition watch processes its first liveness record.
-    ensure_partitions: Optional[Callable[[], Awaitable[None]]] = None
+    # a host asks to open a session before the partition watch processes its first liveness record
+    # or during the startup spread settle window (C01).
+    ensure_partitions: Optional[EnsurePartitionsFn] = None
     # Monotonic (sequence, digest) replay protection for partition_owner reads, shared with PartitionService (F13/SEC-07).
     held_partition_owners: dict[str, tuple[int, str]] = field(default_factory=dict)
 
@@ -265,7 +277,7 @@ class SessionService:
         partition = agent_partition(team, agent, self._partition_count())
         owner = await self._partition_owner(team, partition)
         if owner is None and self.ensure_partitions is not None:
-            await self.ensure_partitions()
+            await self.ensure_partitions(partition=partition, runtime=certificate.runtime)
             owner = await self._partition_owner(team, partition)
         if owner is None or owner.body.state != OWNED or owner.body.host != certificate.runtime:
             if owner is None:

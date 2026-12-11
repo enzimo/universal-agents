@@ -2030,6 +2030,123 @@ def _pick_free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _read_log_tail(log_path: Path, limit: int = 400) -> str:
+    if not log_path.exists():
+        return ""
+    text = await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")
+    return text.strip()[-limit:]
+
+
+async def _wait_for_temporary_legacy_nats_ready(
+    *,
+    proc: Any,
+    log_path: Path,
+    deadline: float,
+    poll_interval_seconds: float = 0.05,
+) -> None:
+    """Wait until the temporary pre-0.10 NATS drain server logs listening and ready for its own PID (C05, F4)."""
+
+    from docker.nats_service import _LISTENING, _PORT_TAKEN, _READY, _startup_output
+
+    loop = asyncio.get_running_loop()
+    pid = int(getattr(proc, "pid", 0) or 0)
+    while True:
+        code = proc.poll()
+        output = await asyncio.to_thread(_startup_output, log_path, 0, pid) if log_path.exists() else ""
+        if code is not None:
+            taken = _PORT_TAKEN.search(output)
+            if taken is not None:
+                raise RuntimeError(
+                    f"Temporary pre-0.10 NATS drain server exited early (code={code}): "
+                    f"address {taken.group(1)} is already in use"
+                )
+            detail = await _read_log_tail(log_path)
+            raise RuntimeError(f"Temporary pre-0.10 NATS drain server exited early (code={code}): {detail}")
+        if _LISTENING in output and _READY in output and proc.poll() is None:
+            return
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            detail = await _read_log_tail(log_path)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"Temporary pre-0.10 NATS drain server did not become ready in time{suffix}")
+        await asyncio.sleep(min(poll_interval_seconds, remaining))
+
+
+async def _connect_temporary_legacy_nats(
+    *,
+    proc: Any,
+    port: int,
+    token: str,
+    log_path: Path,
+    timeout_seconds: float = 15.0,
+    poll_interval_seconds: float = 0.05,
+) -> Any:
+    """Wait for temporary pre-0.10 NATS readiness via its own startup log, then connect quietly (A4, C05, F4)."""
+
+    import nats
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    await _wait_for_temporary_legacy_nats_ready(
+        proc=proc,
+        log_path=log_path,
+        deadline=deadline,
+        poll_interval_seconds=poll_interval_seconds,
+    )
+
+    connected = False
+
+    async def _error_cb(exc: Exception) -> None:
+        if not connected:
+            LOGGER.debug("Temporary pre-0.10 NATS drain client startup error while connecting: %s", exc)
+            return
+        LOGGER.warning(
+            "Temporary pre-0.10 NATS drain client error after connect. "
+            "event=gateway_work_upgrade_legacy_nats_error error=%s",
+            exc,
+        )
+
+    last_err: Exception | None = None
+    while True:
+        if proc.poll() is not None:
+            detail = await _read_log_tail(log_path)
+            raise RuntimeError(
+                f"Temporary pre-0.10 NATS drain server exited early (code={proc.returncode}): {detail}"
+            )
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            detail = await _read_log_tail(log_path)
+            suffix = f" (log: {detail})" if detail else ""
+            raise RuntimeError(
+                f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}{suffix}"
+            ) from last_err
+        try:
+            legacy_nc = await asyncio.wait_for(
+                nats.connect(
+                    servers=[f"nats://127.0.0.1:{port}"],
+                    token=token,
+                    allow_reconnect=False,
+                    max_reconnect_attempts=1,
+                    reconnect_time_wait=0.05,
+                    connect_timeout=max(0.1, min(1.0, remaining)),
+                    error_cb=_error_cb,
+                ),
+                timeout=max(0.1, min(1.5, remaining)),
+            )
+            connected = True
+            return legacy_nc
+        except Exception as exc:
+            last_err = exc
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                detail = await _read_log_tail(log_path)
+                suffix = f" (log: {detail})" if detail else ""
+                raise RuntimeError(
+                    f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}{suffix}"
+                ) from exc
+            await asyncio.sleep(min(poll_interval_seconds, remaining))
+
+
 async def _drain_bundled_legacy_global_account(
     *,
     legacy_g_dir: Path,
@@ -2043,7 +2160,6 @@ async def _drain_bundled_legacy_global_account(
 ) -> tuple[int, int, int, list[GatewayWorkUpgradeIssue]]:
     """Mount a pre-0.10 bundled ``jetstream/$G`` store on an authenticated ephemeral loopback nats-server and drain it (F2)."""
 
-    import nats
     import secrets
     import shutil
     import subprocess
@@ -2110,30 +2226,12 @@ async def _drain_bundled_legacy_global_account(
             log_handle.close()
 
         try:
-            deadline = asyncio.get_running_loop().time() + 15.0
-            last_err: Exception | None = None
-            while True:
-                if proc.poll() is not None:
-                    detail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-400:]
-                    raise RuntimeError(
-                        f"Temporary pre-0.10 NATS drain server exited early (code={proc.returncode}): {detail}"
-                    )
-                try:
-                    legacy_nc = await nats.connect(
-                        servers=[f"nats://127.0.0.1:{port}"],
-                        token=one_time_token,
-                        allow_reconnect=False,
-                        max_reconnect_attempts=0,
-                        connect_timeout=1.0,
-                    )
-                    break
-                except Exception as exc:
-                    last_err = exc
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise RuntimeError(
-                            f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}"
-                        ) from exc
-                    await asyncio.sleep(0.1)
+            legacy_nc = await _connect_temporary_legacy_nats(
+                proc=proc,
+                port=port,
+                token=one_time_token,
+                log_path=log_path,
+            )
 
             legacy_js = _jetstream_context(legacy_nc)
             set_aside, deleted_consumers, deleted_streams, issues = await _drain_and_delete_legacy_streams(

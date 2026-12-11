@@ -1590,3 +1590,139 @@ def test_f11_orphaned_work_takeover_logs_deferred_stable_agent_once_across_passe
     assert caplog.text.count("event=orphaned_work_takeover_deferred_stable_agent") == 1
 
 
+def test_c02_unowned_partition_during_settle_preserves_upgrade_seeded_and_persisted_ids(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C02: With only 1 starter partition usable during startup settle, both one-time upgrade seeding
+    and persisted stable ID resolution preserve an ID whose partition is currently unowned so
+    sessions.open claims it for this host, while foreign-owned and released partitions are not seeded."""
+
+    # 1. Upgrade seeding: host only owns starter partition 0, while prior ID hashes to unowned partition 5.
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c02_seed.db"))
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0})
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker)
+    prior_id_p5 = draw_agent_id(TEAM, {5}, 8, prefix="leadup")
+    _save_snapshot(store, owner_agent_id=prior_id_p5, agent_type="TeamLead", task_id="task_upgrade_p5")
+
+    lead_upgrade = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot")
+    res_seed = asyncio.run(resolve_stable_agent_id(lead_upgrade, host))
+    assert res_seed is not None
+    assert res_seed.agent_id == prior_id_p5
+    assert res_seed.action == "assigned"
+    assert res_seed.partition == 5
+
+    # 2. Subsequent restart during settle: partition 5 is still unowned, host has starter partition 0.
+    # Persisted ID must return immediately (kept_pending_partition) without waiting for settle expiry!
+    lead_restart = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot2")
+    with caplog.at_level(logging.INFO):
+        res_persisted = asyncio.run(
+            asyncio.wait_for(
+                resolve_stable_agent_id(lead_restart, host, wait_timeout=None, poll_interval=5.0),
+                timeout=1.0,
+            )
+        )
+    assert res_persisted is not None
+    assert res_persisted.agent_id == prior_id_p5
+    assert res_persisted.action == "kept_pending_partition"
+    assert res_persisted.partition == 5
+    assert "event=stable_agent_id_kept_unowned_partition" in caplog.text
+
+    # 3. Upgrade seeding must NOT reuse a prior ID whose partition is owned by another live host or RELEASED.
+    store2 = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c02_foreign.db"))
+    tracker2 = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable={0})
+    tracker2.set_record(6, _owned_part(6, "worker-other", state=OWNED, sequence=1))
+    host2 = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker2)
+    prior_id_p6 = draw_agent_id(TEAM, {6}, 8, prefix="leadfor")
+    _save_snapshot(store2, owner_agent_id=prior_id_p6, agent_type="TeamLead", task_id="task_foreign_p6")
+    lead_foreign = _make_agent(store2, agent_type="TeamLead", is_team_lead=True, initial_id="agent_boot3")
+    res_foreign = asyncio.run(resolve_stable_agent_id(lead_foreign, host2))
+    assert res_foreign is not None
+    assert res_foreign.agent_id != prior_id_p6
+    assert res_foreign.partition == 0
+
+
+def test_c07_concurrent_upgrade_seeding_conflict_draws_fresh_starter_id_without_traceback(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: Two hosts of the same agent type concurrently seeding the same prior owner ID in an unowned
+    partition resolve cleanly: winner persists the seeded ID, loser catches the primary-key conflict,
+    logs concise INFO (no WARNING/ERROR traceback), and persists a fresh ID in its starter partition."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c07_seed_race.db"))
+    shared_prior_id = draw_agent_id(TEAM, {5}, 8, prefix="resseed")
+    _save_snapshot(store, owner_agent_id=shared_prior_id, agent_type="Researcher", task_id="task_seed_race")
+
+    # Simulate two hosts seeing the same unowned prior ID before either writes:
+    # host-1 owns starter partition 0, host-2 owns starter partition 1; partition 5 is unowned for both.
+    tracker_1 = _FakePartitionTracker(TEAM, "agent-res-1", usable={0})
+    tracker_2 = _FakePartitionTracker(TEAM, "agent-res-2", usable={1})
+    host_1 = _FakeHost(TEAM, "agent-res-1", tracker_1)
+    host_2 = _FakeHost(TEAM, "agent-res-2", tracker_2)
+
+    worker_1 = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="boot_w1")
+    worker_2 = _make_agent(store, agent_type="Researcher", is_team_lead=False, initial_id="boot_w2")
+
+    # First host wins the seeded ID claim.
+    res_1 = asyncio.run(resolve_stable_agent_id(worker_1, host_1))
+    assert res_1 is not None
+    assert res_1.agent_id == shared_prior_id
+    assert res_1.action == "assigned"
+
+    # Force host-2 to race (as if it read used_ids right before host-1 committed the INSERT).
+    orig_list = store.list_stable_agent_identities
+    first_call = True
+
+    def _stale_first_list(*args: Any, **kwargs: Any) -> Any:
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            return []
+        return orig_list(*args, **kwargs)
+
+    store.list_stable_agent_identities = _stale_first_list  # type: ignore[method-assign]
+    with caplog.at_level(logging.INFO):
+        res_2 = asyncio.run(resolve_stable_agent_id(worker_2, host_2))
+    store.list_stable_agent_identities = orig_list  # type: ignore[method-assign]
+
+    assert res_2 is not None
+    assert res_2.action == "assigned"
+    assert res_2.agent_id != shared_prior_id
+    assert res_2.partition == 1
+    persisted_2 = store.get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=worker_identity_slot("agent-res-2", "Researcher"),
+    )
+    assert persisted_2 is not None and persisted_2.agent_id == res_2.agent_id
+    assert "event=stable_agent_id_seed_conflict" in caplog.text
+    assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
+
+
+def test_f5_is_unique_violation_distinguishes_unique_and_pk_from_other_integrity_errors(tmp_path: Path) -> None:
+    """F5: _is_unique_violation matches UNIQUE / PRIMARY KEY violations only, never CHECK or NOT NULL errors."""
+
+    import sqlite3
+    from custom_agents.stable_agent_identity import _is_unique_violation
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, val TEXT NOT NULL CHECK (val != 'bad'))")
+    conn.execute("INSERT INTO t (id, val) VALUES ('a', 'ok')")
+
+    with pytest.raises(sqlite3.IntegrityError) as pk_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('a', 'ok')")
+    assert _is_unique_violation(pk_err.value) is True
+
+    with pytest.raises(sqlite3.IntegrityError) as notnull_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('b', NULL)")
+    assert _is_unique_violation(notnull_err.value) is False
+
+    with pytest.raises(sqlite3.IntegrityError) as check_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('c', 'bad')")
+    assert _is_unique_violation(check_err.value) is False
+    conn.close()
+
+    assert _is_unique_violation(SimpleNamespace(sqlstate="23505")) is True  # type: ignore[arg-type]
+    assert _is_unique_violation(SimpleNamespace(sqlstate="23502")) is False  # type: ignore[arg-type]
+
+

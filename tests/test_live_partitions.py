@@ -927,3 +927,156 @@ async def test_live_several_gateways_join_and_connect_with_scoped_credentials(tm
                 await gw_alpha.close()
                 await gw_beta_only.close()
                 await gw_multi.close()
+
+
+@pytest.mark.asyncio
+async def test_live_startup_settle_window_spreads_staggered_hosts_zero_handovers_zero_revocations(
+    tmp_path: Path,
+) -> None:
+    """A1 on real operator-mode nats-server 2.15.3: staggered multi-host startup with settle > 0 gives
+    each joining host 1 usable starter partition immediately, lets sessions.open claim a single unowned
+    partition for the requesting host even when losing a runtime-name tie, and after settle spreads all
+    remaining partitions evenly in one pass with 0 rebalanced handovers and 0 NATS revocations."""
+
+    nats_dir = tmp_path / "nats"
+    nats_dir.mkdir()
+    with _operator_nats_server(nats_dir) as server:
+        layout = InstanceLayout.at(tmp_path / "instance")
+        svc_profile = team_services_profile(TEAM_A)
+        lead_profile = lead_host_profile(TEAM_A, ("TeamArchitect", "Researcher"), 8)
+        worker_a_profile = startup_agent_host_profile(TEAM_A, "agent-a", "Researcher")
+        worker_z_profile = startup_agent_host_profile(TEAM_A, "agent-z", "Researcher")
+        expected = {
+            profile.runtime: message_hosts.expected_host(layout, profile)
+            for profile in (svc_profile, lead_profile, worker_a_profile, worker_z_profile)
+        }
+        message_hosts.prepare_message_host_trust(layout, expected, partitions=PARTITIONS)
+
+        async with AsyncExitStack() as stack:
+            sys_key, sys_jwt = server.issue_system_user()
+            sys_nc = await nats.connect(server.url, **sys_key.login_options(sys_jwt), allow_reconnect=False)
+            stack.push_async_callback(sys_nc.close)
+
+            auth_nc = await _connect_operator_user(stack, server, AUTHORITY_RUNTIME)
+            svc_nc = await _connect_operator_user(stack, server, TEAM_SERVICES_RUNTIME)
+            worker_a_nc = await _connect_operator_user(stack, server, worker_a_profile.runtime)
+            worker_z_nc = await _connect_operator_user(stack, server, worker_z_profile.runtime)
+            lead_nc = await _connect_operator_user(stack, server, lead_profile.runtime)
+
+            revoker = OperatorModeRevoker(server.operator_signing, server.base_claims, sys_nc)
+            authority = InstallationAuthority(
+                layout,
+                host_keys.load_authority_keys(layout),
+                host_keys.load_host_keys(layout, AUTHORITY_RUNTIME),
+                partitions=PARTITIONS,
+                queues=TEST_QUEUE_LIMITS,
+                nats_account_signing_key=server.installation_signing,
+                nats_account_public_key=server.installation_account.public_key,
+                revoker=revoker,
+                credential_lifetime_seconds=300,
+            )
+            await authority.start(auth_nc, teams=[TEAM_A])
+
+            services = MessageHost(layout, svc_profile, svc_nc)
+            stop = asyncio.Event()
+            serving = asyncio.create_task(
+                serve_team(
+                    services,
+                    TEAM_A,
+                    stop,
+                    credential_lifetime_seconds=300,
+                    credentials_enforced=True,
+                    initial_spread_settle_seconds=1.5,
+                    initial_spread_max_wait_seconds=6.0,
+                )
+            )
+            # Wait for team services to start serving before agent hosts join.
+            await _until(lambda: services.records is not None and services.live is not None, timeout=10.0)
+            await flush_fully(svc_nc)
+
+            worker_a = AgentProcessHost(layout, worker_a_profile, TEAM_A)
+            worker_z = AgentProcessHost(layout, worker_z_profile, TEAM_A)
+            lead_host = AgentProcessHost(layout, lead_profile, TEAM_A)
+            try:
+                # 1. First host joins -> gets 1 starter partition immediately while remaining stay unowned.
+                worker_a.ensure_started(worker_a_nc)
+                usable_a = await worker_a.wait_for_usable_partition(timeout=10.0)
+                assert len(usable_a) == 1
+                owners_1 = await _read_all_owners(services, TEAM_A, PARTITIONS)
+                assert len(owners_1) == 1
+
+                # 2. Second host joins staggered -> immediately gets 1 starter partition (extends settle).
+                await asyncio.sleep(0.35)
+                worker_z.ensure_started(worker_z_nc)
+                usable_z = await worker_z.wait_for_usable_partition(timeout=10.0)
+                assert len(usable_z) == 1
+                assert usable_z.isdisjoint(usable_a)
+                owners_2 = await _read_all_owners(services, TEAM_A, PARTITIONS)
+                assert len(owners_2) == 2
+
+                # 3. worker-z (loses runtime-name tie against agent-a) requests sessions.open on an unowned
+                # partition -> assigns ONLY that partition immediately to worker-z (C01 + A1).
+                unowned_part = next(p for p in range(PARTITIONS) if p not in owners_2)
+                claim_agent_id = draw_agent_id(TEAM_A, [unowned_part], PARTITIONS, prefix="claimz")
+                assert worker_z.host is not None and worker_z.host.live is not None
+                open_reply = await worker_z.host.live.request(
+                    "sessions.open",
+                    {
+                        "request_id": "open-claim-unowned-1",
+                        "agent": claim_agent_id,
+                        "agent_type": "Researcher",
+                        "definition_sha256": DEFINITION,
+                    },
+                    {
+                        "installation": worker_z.host.identity.installation,
+                        "team": TEAM_A,
+                        "target": "team_services",
+                        "id": TEAM_A,
+                    },
+                    team=TEAM_A,
+                )
+                assert open_reply.raw["body"]["outcome"] == "ok"
+                owners_3 = await _read_all_owners(services, TEAM_A, PARTITIONS)
+                assert len(owners_3) == 3
+                assert owners_3[unowned_part].state == OWNED
+                assert owners_3[unowned_part].host == worker_z_profile.runtime
+
+                # 4. Third host joins staggered -> gets 1 starter partition immediately.
+                await asyncio.sleep(0.35)
+                lead_host.ensure_started(lead_nc)
+                usable_lead = await lead_host.wait_for_usable_partition(timeout=10.0)
+                assert len(usable_lead) == 1
+
+                # 5. After settle window expires (~1.5s), all PARTITIONS are spread evenly in one pass
+                # with 0 rebalanced handovers and 0 NATS key revocations!
+                await _until(
+                    lambda: (
+                        len(worker_a.usable_partitions())
+                        + len(worker_z.usable_partitions())
+                        + len(lead_host.usable_partitions())
+                    )
+                    == PARTITIONS,
+                    timeout=10.0,
+                )
+                final_owners = await _read_all_owners(services, TEAM_A, PARTITIONS)
+                assert len(final_owners) == PARTITIONS
+                assert all(body.state == OWNED for body in final_owners.values())
+                assert all(body.reason == "initial" for body in final_owners.values())
+                assert all(
+                    "previous_host" not in body.model_dump(exclude_unset=True)
+                    for body in final_owners.values()
+                )
+                counts = [
+                    sum(1 for body in final_owners.values() if body.host == runtime)
+                    for runtime in (worker_a_profile.runtime, worker_z_profile.runtime, lead_profile.runtime)
+                ]
+                assert sum(counts) == PARTITIONS
+                assert max(counts) - min(counts) <= 1
+                assert authority._ledger.revoked_nats_keys == {}
+                assert authority._active_nats_revocations(utc_now()) == {}
+            finally:
+                await lead_host.stop()
+                await worker_z.stop()
+                await worker_a.stop()
+                stop.set()
+                await asyncio.wait_for(serving, timeout=10.0)

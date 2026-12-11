@@ -71,6 +71,11 @@ RECONCILE_INTERVAL_SECONDS = 5.0
 WATCH_RETRY_SECONDS = 5.0
 NATS_REVOCATIONS_POLL_SECONDS = 0.25
 DEFAULT_CUT_OFF_GRACE_SECONDS = 30.0
+# Internal startup spread settle defaults used by run_team_services (not operator config settings).
+DEFAULT_INITIAL_SPREAD_SETTLE_SECONDS = 5.0
+DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS = 30.0
+DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS = 10.0
+_MIN_SETTLE_SLEEP_SECONDS = 0.005
 _PLACED_STEP = timedelta(milliseconds=1)
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,9 +193,18 @@ class PartitionService:
         nats_revocations_state_path: Optional[Path] = None,
         cut_off_grace_seconds: float = DEFAULT_CUT_OFF_GRACE_SECONDS,
         reconcile_interval_seconds: float = RECONCILE_INTERVAL_SECONDS,
+        initial_spread_settle_seconds: float = 0.0,
+        initial_spread_max_wait_seconds: float = 0.0,
+        empty_rebalance_grace_seconds: float = 0.0,
         max_credential_bytes: Optional[int] = None,
         held_partition_owners: Optional[dict[str, tuple[int, str]]] = None,
     ) -> None:
+        if initial_spread_settle_seconds < 0:
+            raise ValueError("initial_spread_settle_seconds must be >= 0")
+        if initial_spread_max_wait_seconds < 0:
+            raise ValueError("initial_spread_max_wait_seconds must be >= 0")
+        if empty_rebalance_grace_seconds < 0:
+            raise ValueError("empty_rebalance_grace_seconds must be >= 0")
         self.records = records
         self.trust = trust
         self.installation = installation
@@ -219,6 +233,14 @@ class PartitionService:
         self._pending_releases_event = asyncio.Event()
         self.cut_off_grace_seconds = float(cut_off_grace_seconds)
         self.reconcile_interval_seconds = float(reconcile_interval_seconds)
+        self.initial_spread_settle_seconds = float(initial_spread_settle_seconds)
+        self.initial_spread_max_wait_seconds = float(initial_spread_max_wait_seconds)
+        self.empty_rebalance_grace_seconds = float(empty_rebalance_grace_seconds)
+        self._spread_settled = self.initial_spread_settle_seconds <= 0.0
+        self._spread_window_started_at: Optional[datetime] = None
+        self._spread_last_host_change_at: Optional[datetime] = None
+        self._spread_seen_eligible: set[str] = set()
+        self._rebalance_grace_wakeup_at: Optional[datetime] = None
         self._max_credential_bytes = (
             contract_max_credential_bytes() if max_credential_bytes is None else int(max_credential_bytes)
         )
@@ -418,14 +440,43 @@ class PartitionService:
             if reader.changed():
                 self._woke.set()
 
+    def _active_spread_deadline(self) -> Optional[datetime]:
+        """Deadline when the active startup spread settle window ends, or ``None`` if inactive/settled."""
+
+        if self.initial_spread_settle_seconds <= 0.0 or self._spread_settled:
+            return None
+        if self._spread_window_started_at is None or self._spread_last_host_change_at is None:
+            return None
+        quiet_deadline = self._spread_last_host_change_at + timedelta(seconds=self.initial_spread_settle_seconds)
+        if self.initial_spread_max_wait_seconds > 0.0:
+            max_deadline = self._spread_window_started_at + timedelta(seconds=self.initial_spread_max_wait_seconds)
+            return min(quiet_deadline, max_deadline)
+        return quiet_deadline
+
+    def _next_reconcile_timeout(self) -> float:
+        """Seconds until the next scheduled reconcile pass, waking promptly for settle or rebalance-grace deadlines."""
+
+        timeout = self.reconcile_interval_seconds
+        now = self.clock()
+        for deadline in (self._active_spread_deadline(), self._rebalance_grace_wakeup_at):
+            if deadline is None:
+                continue
+            remaining = (deadline - now).total_seconds()
+            if remaining <= 0.0:
+                return 0.0
+            timeout = min(timeout, max(_MIN_SETTLE_SLEEP_SECONDS, remaining))
+        return max(0.0, timeout)
+
     async def _reconcile_loop(self, stop: asyncio.Event) -> None:
+        last_failed = False
         while not stop.is_set():
+            timeout = self.reconcile_interval_seconds if last_failed else self._next_reconcile_timeout()
             woke_task = asyncio.create_task(self._woke.wait())
             stop_task = asyncio.create_task(stop.wait())
             try:
                 done, pending = await asyncio.wait(
                     {woke_task, stop_task},
-                    timeout=self.reconcile_interval_seconds,
+                    timeout=timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for task in pending:
@@ -441,7 +492,9 @@ class PartitionService:
             self._woke.clear()
             try:
                 await self.reconcile()
+                last_failed = False
             except Exception:
+                last_failed = True
                 self.logger.exception(
                     "Partition ownership reconciliation failed; retrying on schedule. "
                     "event=partition_reconcile_failed team=%s",
@@ -456,7 +509,12 @@ class PartitionService:
         async with self._lock:
             await self._reconcile_locked()
 
-    async def ensure_unowned_assigned(self) -> None:
+    async def ensure_unowned_assigned(
+        self,
+        *,
+        partition: Optional[int] = None,
+        runtime: Optional[str] = None,
+    ) -> None:
         """Assign unowned partitions while the caller already holds ``self._lock`` (called from ``SessionService``)."""
 
         assert self._lock.locked(), "ensure_unowned_assigned requires the shared mutation lock"
@@ -465,7 +523,18 @@ class PartitionService:
         live_hosts = await self._read_live_hosts(now)
         ownership, raw_revisions = await self._read_ownership(now)
         placements = await self._read_placements(now)
-        await self._assign_unowned_locked(live_hosts, ownership, raw_revisions, placements, now)
+        prev_deadline = self._active_spread_deadline()
+        await self._assign_unowned_locked(
+            live_hosts,
+            ownership,
+            raw_revisions,
+            placements,
+            now,
+            requested_partition=partition,
+            preferred_runtime=runtime,
+        )
+        if self._active_spread_deadline() != prev_deadline:
+            self._woke.set()
 
     async def release_partition(
         self,
@@ -554,8 +623,10 @@ class PartitionService:
         await self._reconcile_stranded_placements_locked(live_hosts, ownership, placements, now)
         await self._advance_releases_locked(live_hosts, ownership, raw_revisions, placements, now)
         await self._release_draining_hosts_locked(live_hosts, ownership, placements, now)
-        await self._assign_unowned_locked(live_hosts, ownership, raw_revisions, placements, now)
-        await self._rebalance_empty_partitions_locked(live_hosts, ownership, placements, now)
+        self._rebalance_grace_wakeup_at = None
+        settling = await self._assign_unowned_locked(live_hosts, ownership, raw_revisions, placements, now)
+        if not settling:
+            await self._rebalance_empty_partitions_locked(live_hosts, ownership, placements, now)
         self._set_pending_releases(ownership)
 
     def _set_pending_releases(self, ownership: Mapping[int, PartitionRecord]) -> None:
@@ -827,6 +898,128 @@ class PartitionService:
                             continue
                     break
 
+    def _clear_spread_window(self, *, settled: bool) -> None:
+        if settled:
+            self._spread_settled = True
+        self._spread_window_started_at = None
+        self._spread_last_host_change_at = None
+
+    def _update_spread_window(
+        self,
+        eligible: list[LivePartitionHost],
+        ownership: Mapping[int, PartitionRecord],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> bool:
+        """Advance startup spread settle state and return ``True`` while remaining empty unowned partitions wait."""
+
+        if self.initial_spread_settle_seconds <= 0.0 or self._spread_settled:
+            return False
+        occupied = {agent.partition for agent in placements}
+        if not any(p not in ownership and p not in occupied for p in range(self.partition_count)):
+            # Nothing empty and unowned remains to spread; close the settle window even if occupied
+            # unowned partitions remain so _reconcile_loop never spins on a 0s expired deadline (C08).
+            self._clear_spread_window(settled=True)
+            return False
+        if not eligible:
+            deadline = self._active_spread_deadline()
+            if deadline is not None and now >= deadline:
+                self._clear_spread_window(settled=True)
+            return False
+
+        eligible_runtimes = {h.runtime for h in eligible}
+        self._record_spread_hosts(eligible_runtimes, now)
+        deadline = self._active_spread_deadline()
+        if deadline is not None and now < deadline:
+            return True
+
+        self._clear_spread_window(settled=True)
+        self.logger.info(
+            "Startup partition spread settle window completed; spreading remaining unowned partitions evenly. "
+            "event=partition_spread_settle_completed team=%s eligible_hosts=%s",
+            self.team,
+            len(eligible_runtimes),
+        )
+        return False
+
+    def _record_spread_hosts(self, eligible_runtimes: set[str], now: datetime) -> None:
+        if self._spread_window_started_at is None:
+            self._spread_window_started_at = now
+            self._spread_last_host_change_at = now
+            self._spread_seen_eligible = set(eligible_runtimes)
+            self.logger.info(
+                "Started startup partition spread settle window; giving each joining host one starter partition "
+                "before spreading remaining partitions. event=partition_spread_settle_started team=%s hosts=%s "
+                "settle_seconds=%s max_wait_seconds=%s",
+                self.team,
+                len(eligible_runtimes),
+                self.initial_spread_settle_seconds,
+                self.initial_spread_max_wait_seconds,
+            )
+            return
+        new_hosts = eligible_runtimes - self._spread_seen_eligible
+        if new_hosts:
+            self._spread_last_host_change_at = now
+            self._spread_seen_eligible.update(new_hosts)
+
+    async def _assign_partition_locked(
+        self,
+        partition: int,
+        target: LivePartitionHost,
+        *,
+        reason: str,
+        part_agents: list[PlacedAgent],
+        ownership: dict[int, PartitionRecord],
+        raw_revisions: dict[int, int],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> bool:
+        """Write an ``owned`` record for unowned ``partition`` on ``target`` via CAS and move any placed agents."""
+
+        key = partition_owner_key(self.team, partition, self.partition_count)
+        last_rev = raw_revisions.get(partition, 0)
+        body = {
+            "team": self.team,
+            "partition": partition,
+            "state": OWNED,
+            "host": target.runtime,
+            "host_epoch": target.certificate.membership_epoch,
+            "assigned_at": format_timestamp(now),
+            "reason": reason,
+        }
+        prev_held = self._held_partition_owners.get(key)
+        seq = rising_sequence(prev_held[0] if prev_held is not None else 0, now)
+        document = self.records.signed(PARTITION_OWNER, key, body, sequence=seq, issued_at=now)
+        try:
+            revision = await self.records.put(PARTITION_OWNER, key, document, last_revision=last_rev)
+        except KeyWrongLastSequenceError:
+            return False
+        verified = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
+        self._record_held_owner(key, verified)
+        ownership[partition] = PartitionRecord(partition, key, revision, verified)
+        raw_revisions[partition] = revision
+        self._clear_release_pre_epochs(partition)
+        to_move = [p for p in part_agents if p.host != target.runtime]
+        if to_move:
+            await self._move_placements_to_owner_locked(
+                to_move,
+                target_runtime=target.runtime,
+                target_epoch=target.certificate.membership_epoch,
+                reason=reason,
+                placements=placements,
+                now=now,
+            )
+        self.logger.info(
+            "Assigned an unowned partition to a host. event=partition_assigned team=%s partition=%s "
+            "host=%s host_epoch=%s agents_moved=%s",
+            self.team,
+            partition,
+            target.runtime,
+            target.certificate.membership_epoch,
+            len(to_move),
+        )
+        return True
+
     async def _assign_unowned_locked(
         self,
         live_hosts: Mapping[str, LivePartitionHost],
@@ -834,10 +1027,92 @@ class PartitionService:
         raw_revisions: dict[int, int],
         placements: list[PlacedAgent],
         now: datetime,
-    ) -> None:
+        *,
+        requested_partition: Optional[int] = None,
+        preferred_runtime: Optional[str] = None,
+    ) -> bool:
         eligible = [h for h in live_hosts.values() if h.eligible]
+        settling = self._update_spread_window(eligible, ownership, placements, now)
         if not eligible:
+            return settling
+        if requested_partition is not None:
+            await self._assign_requested_unowned_locked(
+                requested_partition,
+                preferred_runtime=preferred_runtime,
+                live_hosts=live_hosts,
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
+            )
+            return settling
+        if not settling:
+            await self._assign_all_unowned_locked(
+                eligible,
+                live_hosts=live_hosts,
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
+            )
+            return False
+        await self._assign_settling_unowned_locked(
+            eligible,
+            live_hosts=live_hosts,
+            ownership=ownership,
+            raw_revisions=raw_revisions,
+            placements=placements,
+            now=now,
+        )
+        return True
+
+    async def _assign_requested_unowned_locked(
+        self,
+        partition: int,
+        *,
+        preferred_runtime: Optional[str],
+        live_hosts: Mapping[str, LivePartitionHost],
+        ownership: dict[int, PartitionRecord],
+        raw_revisions: dict[int, int],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> None:
+        if not 0 <= partition < self.partition_count or partition in ownership:
             return
+        part_agents = [p for p in placements if p.partition == partition]
+        reason = "rebalanced" if part_agents else "initial"
+        target = await self._select_destination_host(
+            partition,
+            live_hosts=live_hosts,
+            ownership=ownership,
+            placements=placements,
+            moving_agents=part_agents,
+            exclude_hosts=set(),
+            preferred_runtime=preferred_runtime,
+            now=now,
+        )
+        if target is not None:
+            await self._assign_partition_locked(
+                partition,
+                target,
+                reason=reason,
+                part_agents=part_agents,
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
+            )
+
+    async def _assign_all_unowned_locked(
+        self,
+        eligible: list[LivePartitionHost],
+        *,
+        live_hosts: Mapping[str, LivePartitionHost],
+        ownership: dict[int, PartitionRecord],
+        raw_revisions: dict[int, int],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> None:
         for partition in range(self.partition_count):
             if partition in ownership:
                 continue
@@ -861,48 +1136,162 @@ class PartitionService:
                 reason = "initial"
             if target is None:
                 continue
-            key = partition_owner_key(self.team, partition, self.partition_count)
-            last_rev = raw_revisions.get(partition, 0)
-            body = {
-                "team": self.team,
-                "partition": partition,
-                "state": OWNED,
-                "host": target.runtime,
-                "host_epoch": target.certificate.membership_epoch,
-                "assigned_at": format_timestamp(now),
-                "reason": reason,
-            }
-            prev_held = self._held_partition_owners.get(key)
-            seq = rising_sequence(prev_held[0] if prev_held is not None else 0, now)
-            document = self.records.signed(PARTITION_OWNER, key, body, sequence=seq, issued_at=now)
-            try:
-                revision = await self.records.put(PARTITION_OWNER, key, document, last_revision=last_rev)
-            except KeyWrongLastSequenceError:
+            await self._assign_partition_locked(
+                partition,
+                target,
+                reason=reason,
+                part_agents=part_agents,
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
+            )
+
+    async def _assign_settling_unowned_locked(
+        self,
+        eligible: list[LivePartitionHost],
+        *,
+        live_hosts: Mapping[str, LivePartitionHost],
+        ownership: dict[int, PartitionRecord],
+        raw_revisions: dict[int, int],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> None:
+        """During the settle window, assign occupied partitions and 1 starter empty partition per zero-owned host."""
+
+        for partition in range(self.partition_count):
+            if partition in ownership:
                 continue
-            verified = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
-            self._record_held_owner(key, verified)
-            ownership[partition] = PartitionRecord(partition, key, revision, verified)
-            raw_revisions[partition] = revision
-            self._clear_release_pre_epochs(partition)
-            to_move = [p for p in part_agents if p.host != target.runtime]
-            if to_move:
-                await self._move_placements_to_owner_locked(
-                    to_move,
-                    target_runtime=target.runtime,
-                    target_epoch=target.certificate.membership_epoch,
-                    reason=reason,
+            part_agents = [p for p in placements if p.partition == partition]
+            if not part_agents:
+                continue
+            target = await self._select_destination_host(
+                partition,
+                live_hosts=live_hosts,
+                ownership=ownership,
+                placements=placements,
+                moving_agents=part_agents,
+                exclude_hosts=set(),
+                preferred_runtime=None,
+                now=now,
+            )
+            if target is not None:
+                await self._assign_partition_locked(
+                    partition,
+                    target,
+                    reason="rebalanced",
+                    part_agents=part_agents,
+                    ownership=ownership,
+                    raw_revisions=raw_revisions,
                     placements=placements,
                     now=now,
                 )
-            self.logger.info(
-                "Assigned an unowned partition to a host. event=partition_assigned team=%s partition=%s "
-                "host=%s host_epoch=%s agents_moved=%s",
-                self.team,
-                partition,
-                target.runtime,
-                target.certificate.membership_epoch,
-                len(to_move),
+        zero_owned = sorted(
+            (h for h in eligible if self._owned_count(h.runtime, ownership) == 0),
+            key=lambda h: h.runtime,
+        )
+        occupied_now = {p.partition for p in placements}
+        for host in zero_owned:
+            await self._assign_starter_partition_locked(
+                host,
+                occupied=occupied_now,
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
             )
+
+    async def _assign_starter_partition_locked(
+        self,
+        host: LivePartitionHost,
+        *,
+        occupied: set[int],
+        ownership: dict[int, PartitionRecord],
+        raw_revisions: dict[int, int],
+        placements: list[PlacedAgent],
+        now: datetime,
+    ) -> None:
+        for partition in range(self.partition_count):
+            if partition in ownership or partition in occupied:
+                continue
+            if partition in host.refused_partitions or not self._host_fits_partition(host, partition, ownership):
+                continue
+            if await self._assign_partition_locked(
+                partition,
+                host,
+                reason="initial",
+                part_agents=[],
+                ownership=ownership,
+                raw_revisions=raw_revisions,
+                placements=placements,
+                now=now,
+            ):
+                return
+
+    def _note_rebalance_grace_wakeup(self, expiry: datetime, now: datetime) -> None:
+        if expiry <= now:
+            return
+        if self._rebalance_grace_wakeup_at is None or expiry < self._rebalance_grace_wakeup_at:
+            self._rebalance_grace_wakeup_at = expiry
+
+    def _first_fitting_receiver(
+        self,
+        partition: int,
+        receivers: list[LivePartitionHost],
+        ownership: Mapping[int, PartitionRecord],
+    ) -> Optional[LivePartitionHost]:
+        for host in receivers:
+            if partition not in host.refused_partitions and self._host_fits_partition(host, partition, ownership):
+                return host
+        return None
+
+    def _candidate_rebalance_moves(
+        self,
+        source: LivePartitionHost,
+        receivers: list[LivePartitionHost],
+        counts: Mapping[str, int],
+        ownership: Mapping[int, PartitionRecord],
+        occupied: set[int],
+        now: datetime,
+    ) -> tuple[list[tuple[int, LivePartitionHost]], list[int]]:
+        """Return prioritized ``(partition, target)`` rebalance candidates and deferred recent partitions (F2)."""
+
+        all_empty = sorted(
+            (
+                p for p, rec in ownership.items()
+                if rec.state == OWNED
+                and rec.host == source.runtime
+                and rec.reason != "operator"
+                and p not in occupied
+            ),
+            reverse=True,
+        )
+        if not all_empty:
+            return [], []
+        grace = timedelta(seconds=self.empty_rebalance_grace_seconds)
+        if self.empty_rebalance_grace_seconds > 0.0:
+            mature_empty = [p for p in all_empty if (now - ownership[p].assigned_at) >= grace]
+            recent_empty = [p for p in all_empty if (now - ownership[p].assigned_at) < grace]
+        else:
+            mature_empty = all_empty
+            recent_empty = []
+
+        # 1. Prefer mature (past-grace) empty partitions for any eligible receiver (least-loaded first).
+        moves: list[tuple[int, LivePartitionHost]] = []
+        for partition in mature_empty:
+            target = self._first_fitting_receiver(partition, receivers, ownership)
+            if target is not None:
+                moves.append((partition, target))
+
+        # 2. Never let recent-assignment grace starve a zero-partition late joiner past wait_for_usable_partition (F2).
+        zero_receivers = [h for h in receivers if counts[h.runtime] == 0]
+        if zero_receivers and recent_empty:
+            for partition in recent_empty:
+                target = self._first_fitting_receiver(partition, zero_receivers, ownership)
+                if target is not None:
+                    moves.append((partition, target))
+
+        return moves, recent_empty
 
     async def _rebalance_empty_partitions_locked(
         self,
@@ -916,6 +1305,7 @@ class PartitionService:
             return
         occupied = {agent.partition for agent in placements}
         blocked_sources: set[str] = set()
+        grace = timedelta(seconds=self.empty_rebalance_grace_seconds)
         while True:
             counts = {h.runtime: self._owned_count(h.runtime, ownership) for h in eligible}
             candidates_from = [
@@ -932,24 +1322,9 @@ class PartitionService:
                 (h for h in eligible if h.runtime != source.runtime and counts[h.runtime] <= counts[source.runtime] - 2),
                 key=lambda h: (counts[h.runtime], h.runtime),
             )
-            empty_owned = sorted(
-                p for p, rec in ownership.items()
-                if rec.state == OWNED
-                and rec.host == source.runtime
-                and rec.reason != "operator"
-                and p not in occupied
-            )
+            moves, recent_empty = self._candidate_rebalance_moves(source, receivers, counts, ownership, occupied, now)
             moved = False
-            for partition in empty_owned:
-                target = next(
-                    (
-                        h for h in receivers
-                        if partition not in h.refused_partitions and self._host_fits_partition(h, partition, ownership)
-                    ),
-                    None,
-                )
-                if target is None:
-                    continue
+            for partition, target in moves:
                 started = await self._start_connected_handover_locked(
                     partition,
                     reason="rebalanced",
@@ -969,6 +1344,10 @@ class PartitionService:
                     blocked_sources.add(source.runtime)
                 break
             if not moved:
+                # Record earliest grace expiry for any deferred move so _reconcile_loop wakes promptly (F2).
+                for partition in recent_empty:
+                    if self._first_fitting_receiver(partition, receivers, ownership) is not None:
+                        self._note_rebalance_grace_wakeup(ownership[partition].assigned_at + grace, now)
                 blocked_sources.add(source.runtime)
 
     # -- handover primitives (all called with self._lock held) ------------------------------------
