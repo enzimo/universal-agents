@@ -1121,7 +1121,7 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
             claim_by=("lead_1", "TeamArchitect", "lead"),
         )
         # Transition claimed row to stop_requested=True.
-        repo.record_service_task_stop(team_id=TEAM, task_id="root_f14", now=clock.now + timedelta(seconds=1))
+        repo.record_service_task_stop(team_id=TEAM, task_id="root_f14", stop_id="stop_root_f14", now=clock.now + timedelta(seconds=1))
         stopping_row = repo.get(TEAM, "root_f14")
         assert stopping_row is not None and stopping_row.stop_requested
 
@@ -1452,3 +1452,420 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
             )
         )
     assert coord.consume_early_steers("task_not_yet_admitted") == []
+
+
+def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_propagates_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 1 / C06: _admit_request catches DeferDelivery (continuing later steers and on_admitted)
+    and propagates non-DeliveryRefused/non-DeferDelivery exceptions without UnboundLocalError."""
+
+    from datetime import timezone
+
+    from custom_agents import protocol1_work
+    from custom_agents.protocol1_work import DecodedProtocol1TaskRequest, build_agent_protocol1_work_bridge
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+    from tests.test_turn_action_outbox import _make_agent as _make_outbox_agent
+
+    def _decoded_req(task_id: str) -> tuple[DecodedProtocol1TaskRequest, ReplayAdmission]:
+        now_utc = datetime.now(timezone.utc)
+        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Hello")
+        decoded = DecodedProtocol1TaskRequest(
+            envelope=MessageEnvelope(
+                msg_content=task,
+                msg_header=MessageHeader(from_agent_id="gateway", to_routing_path="lead"),
+                msg_meta=MessageMeta(gateway_context=GatewayContext(delivery_ref=f"dr_{task_id}")),
+            ),
+            task_id=task_id,
+            root_task_id=task_id,
+            origin="person",
+            reply_target="edge",
+            reply_id="web",
+            delivery_ref=f"dr_{task_id}",
+            delivery_mode="interactive",
+            conversation_id=f"conv_{task_id}",
+            parallel_thread=False,
+            person_ref="p_alice",
+            canonical_user_id="alice",
+            stored_at=now_utc,
+        )
+        admission = ReplayAdmission(
+            receiver_scope=f"agent:{TEAM}:lead",
+            installation=INSTALLATION,
+            runtime="gw-1",
+            membership_epoch=1,
+            message_id=f"msg_{task_id}",
+            kind="task.request",
+            frame_digest="a" * 64,
+            idempotency_key=f"{task_id}:lead",
+            admitted_at_utc=now_utc,
+            keep_until_utc=now_utc + timedelta(hours=1),
+        )
+        return decoded, admission
+
+    def _buffered_steer(task_id: str, steer_id: str) -> DecodedTaskSteer:
+        return DecodedTaskSteer(
+            task_id=task_id,
+            steer_id=steer_id,
+            action_type="guidance",
+            guidance_text=f"Guidance {steer_id}",
+            guidance_source="lead_directive",
+            sender_agent_id="lead",
+            sender_runtime="lead-host",
+            sender_is_team_services=False,
+            sender_is_lead=True,
+            replied_message=None,
+            attachments=(),
+            person_steering_id=None,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+
+    def _setup_bridge(subdir: Path, task_id: str) -> tuple[Any, Any, list[str]]:
+        subdir.mkdir(parents=True, exist_ok=True)
+        agent = _make_outbox_agent(subdir)
+        agent.id = "lead"
+        agent.team_id = TEAM
+        admitted_calls: list[str] = []
+
+        async def _fake_handle_task_request(**kwargs: Any) -> ReplayStatus:
+            req: Task = kwargs["task_request"]
+            agent.task_manager.add_task(req, kwargs["msg_header"], kwargs["msg_meta"], owner_person_id="alice")
+            return ReplayStatus.NEW
+
+        agent._handle_task_request = _fake_handle_task_request
+        fake_host = SimpleNamespace(
+            team=TEAM,
+            profile=SimpleNamespace(runtime="lead-host-item1"),
+            host=None,
+        )
+        bridge = build_agent_protocol1_work_bridge(
+            agent,
+            fake_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: admitted_calls.append(task_id),
+            emit_claim_on_admit=False,
+        )
+        return agent, bridge, admitted_calls
+
+    async def _run() -> None:
+        # Case A: DeferDelivery on steer #1 is caught and logged; steer #2 replays and on_admitted() runs.
+        agent_a, bridge_a, admitted_a = _setup_bridge(tmp_path / "case_a", "task_item1_defer")
+        coord_a = agent_a._protocol1_control_coordinator
+        coord_a._early_steers["task_item1_defer"] = [
+            _buffered_steer("task_item1_defer", "steer_defer_1"),
+            _buffered_steer("task_item1_defer", "steer_ok_2"),
+        ]
+        applied_a: list[str] = []
+
+        async def _apply_a(_agent: Any, *, task_info: Any, decoded: Any, **_kwargs: Any) -> None:
+            del task_info
+            if decoded.steer_id == "steer_defer_1":
+                raise DeferDelivery(delay_seconds=1.0, reason="warming_up")
+            applied_a.append(decoded.steer_id)
+
+        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_a)
+        decoded_a, admission_a = _decoded_req("task_item1_defer")
+        with caplog.at_level(logging.WARNING):
+            status_a = await bridge_a._on_task_request(decoded_a, admission_a)
+        assert status_a is ReplayStatus.NEW
+        assert applied_a == ["steer_ok_2"]
+        assert admitted_a == ["task_item1_defer"]
+        assert "protocol1_admit_early_steer_deferred" in caplog.text
+
+        # Case B: RuntimeError on steer #1 propagates directly (no UnboundLocalError);
+        # steer #2 does not replay and on_admitted() does not run (A1 / C06).
+        agent_b, bridge_b, admitted_b = _setup_bridge(tmp_path / "case_b", "task_item1_err")
+        coord_b = agent_b._protocol1_control_coordinator
+        coord_b._early_steers["task_item1_err"] = [
+            _buffered_steer("task_item1_err", "steer_boom_1"),
+            _buffered_steer("task_item1_err", "steer_skipped_2"),
+        ]
+        applied_b: list[str] = []
+
+        async def _apply_b(_agent: Any, *, task_info: Any, decoded: Any, **_kwargs: Any) -> None:
+            del task_info
+            if decoded.steer_id == "steer_boom_1":
+                raise RuntimeError("boom_from_steer_replay")
+            applied_b.append(decoded.steer_id)
+
+        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_b)
+        decoded_b, admission_b = _decoded_req("task_item1_err")
+        with pytest.raises(RuntimeError, match="boom_from_steer_replay"):
+            await bridge_b._on_task_request(decoded_b, admission_b)
+        assert applied_b == []
+        assert admitted_b == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_item2_stop_root_tree_counts_only_own_stopped_by_stop_id(
+    backend: str, tmp_path: Path
+) -> None:
+    """Item 2 / C04 / C07: stop_root_tree and barrier rebuilds count only rows stopped by this command_id."""
+
+    from storage.team_custody_repository import NewTaskCustodyRequest, STATE_QUEUED
+    from team_services.tasks import TeamTaskStopper
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        custody_service = env["custody_service"]
+        stopper: TeamTaskStopper = env["stopper"]
+        clock: _FakeClock = env["clock"]
+
+        # C04: blank stop_id is rejected fast rather than silently storing NULL.
+        with pytest.raises(ValueError, match="stop_id"):
+            repo.record_service_task_stop(team_id=TEAM, task_id="any_missing", stop_id="   ", now=clock.now)
+
+        # 1. Cross-command stop (negative probe): rows withdrawn under someone_elses_cmd must NOT be
+        #    counted by stop_root_tree(command_id="req_mine") or its barrier rebuild.
+        _seed_task(repo, task_id="root_other", person_ref=env["alice_ref"], now=clock.now)
+        _seed_task(
+            repo,
+            task_id="child_other",
+            root_task_id="root_other",
+            parent_task_id="root_other",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+        )
+        stale_root = repo.get(TEAM, "root_other")
+        stale_child = repo.get(TEAM, "child_other")
+        assert stale_root is not None and stale_child is not None
+
+        async def _run() -> None:
+            await custody_service.stop_task_from_service(
+                "root_other", stop_id="someone_elses_cmd", reason="other stop", cascade_to_subtasks=True, now=clock.now
+            )
+            await custody_service.stop_task_from_service(
+                "child_other",
+                stop_id="someone_elses_cmd:child_other",
+                reason="other stop",
+                cascade_to_subtasks=True,
+                now=clock.now,
+            )
+            receipt = await stopper.stop_root_tree(
+                root_task_id="root_other",
+                open_rows=[stale_root, stale_child],
+                canonical_user_id="usr_alice",
+                command_id="req_mine",
+                reason="my stop",
+            )
+            assert receipt["state"] == "confirmed"
+            assert receipt["cancelled_task_count"] == 0
+            assert receipt["stop_signals_sent"] == 0
+            rebuilt = stopper.rebuild_receipts(command_id="req_mine", person_id="usr_alice")
+            assert len(rebuilt) == 1 and rebuilt[0]["cancelled_task_count"] == 0
+
+            # 2. Lead work.team stop of a child (C07 lower bound): claimed root is signalled, child
+            #    withdrawn by lead's own stop_id is NOT counted by req_cmd_2.
+            _seed_task(
+                repo,
+                task_id="root_lead_tree",
+                person_ref=env["alice_ref"],
+                now=clock.now,
+                claim_by=("lead_1", "TeamArchitect", "lead"),
+            )
+            _seed_task(
+                repo,
+                task_id="child_lead_stopped",
+                root_task_id="root_lead_tree",
+                parent_task_id="root_lead_tree",
+                person_ref=env["alice_ref"],
+                now=clock.now + timedelta(seconds=1),
+            )
+            stale_lt_root = repo.get(TEAM, "root_lead_tree")
+            stale_lt_child = repo.get(TEAM, "child_lead_stopped")
+            assert stale_lt_root is not None and stale_lt_child is not None
+            repo.record_task_stop_copy(
+                team_id=TEAM,
+                task_id="child_lead_stopped",
+                stop_id="lead_own_stop_1",
+                sender_agent_id="lead_1",
+                sender_is_team_services=False,
+                sender_is_lead=True,
+                now=clock.now + timedelta(seconds=2),
+            )
+            lead_receipt = await stopper.stop_root_tree(
+                root_task_id="root_lead_tree",
+                open_rows=[stale_lt_root, stale_lt_child],
+                canonical_user_id="usr_alice",
+                command_id="req_cmd_2",
+                reason="stop tree",
+            )
+            assert lead_receipt["state"] == "confirmed"
+            assert lead_receipt["cancelled_task_count"] == 0
+            assert lead_receipt["stop_signals_sent"] == 1
+
+            # 3. Positive same-command concurrent retry: rows withdrawn by req_mine_2 ARE counted.
+            _seed_task(repo, task_id="root_mine", person_ref=env["alice_ref"], now=clock.now)
+            _seed_task(
+                repo,
+                task_id="child_mine",
+                root_task_id="root_mine",
+                parent_task_id="root_mine",
+                person_ref=env["alice_ref"],
+                now=clock.now + timedelta(seconds=1),
+            )
+            stale_m_root = repo.get(TEAM, "root_mine")
+            stale_m_child = repo.get(TEAM, "child_mine")
+            assert stale_m_root is not None and stale_m_child is not None
+            await custody_service.stop_task_from_service(
+                "root_mine", stop_id="req_mine_2", reason="stop", cascade_to_subtasks=True, now=clock.now
+            )
+            await custody_service.stop_task_from_service(
+                "child_mine",
+                stop_id="req_mine_2:child_mine",
+                reason="stop",
+                cascade_to_subtasks=True,
+                now=clock.now,
+            )
+            mine_receipt = await stopper.stop_root_tree(
+                root_task_id="root_mine",
+                open_rows=[stale_m_root, stale_m_child],
+                canonical_user_id="usr_alice",
+                command_id="req_mine_2",
+                reason="stop",
+            )
+            assert mine_receipt["state"] == "confirmed"
+            assert mine_receipt["cancelled_task_count"] == 2
+
+        asyncio.run(_run())
+
+        # 4. C04: re-queueing a handed-back row clears stopped_by_stop_id alongside stop_requested_at.
+        _seed_task(
+            repo,
+            task_id="root_requeue",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="child_requeue",
+            root_task_id="root_requeue",
+            parent_task_id="root_requeue",
+            person_ref=env["alice_ref"],
+            now=clock.now + timedelta(seconds=1),
+            target_kind="pool",
+            target_id="Writer",
+            claim_by=("worker_1", "Writer", "worker"),
+        )
+        hb = repo.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="child_requeue",
+            sender_agent_id="worker_1",
+            handback_custody_token=1,
+            handback_id="hb_requeue_1",
+            disposition="not_started",
+            reason="drain",
+            now=clock.now + timedelta(seconds=2),
+        )
+        assert hb.applied is True
+        # Simulate a stale stop_requested_at/stopped_by_stop_id on the handed-back row and re-queue it.
+        p = repo.dialect.bind
+        with repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"UPDATE team_services_task_custody SET stop_requested_at = {p}, stopped_by_stop_id = {p} "
+                f"WHERE team_id = {p} AND task_id = {p}",
+                (clock.now.isoformat(), "stale_stop_id", TEAM, "child_requeue"),
+            )
+            conn.commit()
+        status, requeued, created = repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="child_requeue",
+                root_task_id="root_requeue",
+                parent_task_id="root_requeue",
+                request_id="req_requeue",
+                task_number=2,
+                origin="agent",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Writer",
+                dispatch_message_id="msg_requeue_2",
+                authority_token={"token_id": "tok_child_requeue"},
+                person_ref=env["alice_ref"],
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=clock.now + timedelta(hours=1),
+                now=clock.now + timedelta(seconds=3),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+                has_reassignment=True,
+                reassignment_prior_holder="worker_1",
+                reassignment_handback_id="hb_requeue_1",
+            ),
+        )
+        assert created is True and requeued is not None
+        assert requeued.state == STATE_QUEUED
+        assert requeued.stop_requested_at is None
+        assert requeued.stopped_by_stop_id is None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_item2_custody_schema_upgrades_stopped_by_stop_id_in_place(
+    backend: str, tmp_path: Path
+) -> None:
+    """Item 2 / A2: existing SQLite and PostgreSQL team_services_task_custody tables without
+    stopped_by_stop_id upgrade in place cleanly on store open."""
+
+    from team_services.tasks import TeamTaskStopper
+
+    with backend_storage(backend, tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        clock: _FakeClock = env["clock"]
+
+        _seed_task(repo, task_id="root_pre_upgrade", person_ref=env["alice_ref"], now=clock.now)
+        repo.record_service_task_stop(
+            team_id=TEAM,
+            task_id="root_pre_upgrade",
+            stop_id="old_cmd",
+            now=clock.now + timedelta(seconds=1),
+        )
+        # Simulate a pre-upgrade database that lacked the stopped_by_stop_id column.
+        with repo._connect() as conn:
+            conn.begin_write()
+            conn.execute("ALTER TABLE team_services_task_custody DROP COLUMN stopped_by_stop_id")
+            conn.commit()
+
+        # Opening a fresh TeamCustodyRepository runs ensure_team_custody_schema in place.
+        upgraded_repo = TeamCustodyRepository(storage)
+        pre_row = upgraded_repo.get(TEAM, "root_pre_upgrade")
+        assert pre_row is not None
+        assert pre_row.stopped_by_stop_id is None
+
+        # Pre-upgrade row (NULL stopped_by_stop_id) is never miscounted by a new stop_root_tree.
+        stopper: TeamTaskStopper = env["stopper"]
+        receipt = asyncio.run(
+            stopper.stop_root_tree(
+                root_task_id="root_pre_upgrade",
+                open_rows=[pre_row],
+                canonical_user_id="usr_alice",
+                command_id="req_post_upgrade",
+                reason="post-upgrade stop",
+            )
+        )
+        assert receipt["state"] == "confirmed"
+        assert receipt["cancelled_task_count"] == 0
+
+        # New stops after upgrade populate stopped_by_stop_id cleanly.
+        _seed_task(upgraded_repo, task_id="root_post_upgrade", person_ref=env["alice_ref"], now=clock.now)
+        stopped = upgraded_repo.record_service_task_stop(
+            team_id=TEAM,
+            task_id="root_post_upgrade",
+            stop_id="cmd_post_upgrade",
+            now=clock.now + timedelta(seconds=2),
+        )
+        assert stopped.action == "withdrawn"
+        assert stopped.record is not None and stopped.record.stopped_by_stop_id == "cmd_post_upgrade"

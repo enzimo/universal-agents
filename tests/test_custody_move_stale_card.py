@@ -529,7 +529,7 @@ def test_holds_task_custody_against_real_runtime_state_store(
     # 5. stop_requested while still claimed -> False
     agent_stop, _tm_stop, _ = _make_agent(db_path, agent_id="worker-stop", task_id="task-stop")
     _seed_claimed_custody(custody_repo, task_id="task-stop", holder_agent_id="worker-stop")
-    custody_repo.record_service_task_stop(team_id=TEAM, task_id="task-stop", now=NOW + timedelta(seconds=2))
+    custody_repo.record_service_task_stop(team_id=TEAM, task_id="task-stop", stop_id="stop_task_stop", now=NOW + timedelta(seconds=2))
     assert holds_task_custody(agent_stop, "task-stop") is False
 
     # 6. Local task still awaiting_custody -> False; absent task -> False
@@ -3726,7 +3726,7 @@ async def test_c21_custody_confirm_on_unarchived_terminal_task_withdraws_as_task
             awaiting_custody=True,
         )
         _seed_claimed_custody(custody_repo, task_id=task_id_2, holder_agent_id="worker-c")
-        custody_repo.record_service_task_stop(team_id=TEAM, task_id=task_id_2, now=NOW)
+        custody_repo.record_service_task_stop(team_id=TEAM, task_id=task_id_2, stop_id=f"stop_{task_id_2}", now=NOW)
         stop_row = custody_repo.get(TEAM, task_id_2)
         assert stop_row is not None and stop_row.stop_requested is True
 

@@ -284,6 +284,7 @@ _SELECT_COLUMNS = """
     prior_holder_agent_id,
     last_handback_id,
     stop_requested_at,
+    stopped_by_stop_id,
     custody_token,
     custody_sequence,
     custody_window_json,
@@ -380,6 +381,7 @@ class TeamTaskCustodyRecord:
     last_handback_id: Optional[str] = None
     holder_session_id: Optional[str] = None
     stop_requested_at: Optional[datetime] = None
+    stopped_by_stop_id: Optional[str] = None
     request_paused: bool = False
     request_paused_at: Optional[datetime] = None
     request_pause_reason: Optional[str] = None
@@ -608,6 +610,7 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         last_handback_id=None if row["last_handback_id"] is None else str(row["last_handback_id"]),
         holder_session_id=None if row["holder_session_id"] is None else str(row["holder_session_id"]),
         stop_requested_at=_opt_parse_utc(row["stop_requested_at"]),
+        stopped_by_stop_id=None if row["stopped_by_stop_id"] is None else str(row["stopped_by_stop_id"]),
         request_paused=bool(int(row["request_paused"] or 0)),
         request_paused_at=_opt_parse_utc(row["request_paused_at"]),
         request_pause_reason=(
@@ -792,6 +795,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             prior_holder_agent_id TEXT,
             last_handback_id TEXT,
             stop_requested_at TEXT,
+            stopped_by_stop_id TEXT,
             custody_token INTEGER NOT NULL DEFAULT 0,
             custody_sequence INTEGER NOT NULL DEFAULT 0,
             custody_window_json TEXT,
@@ -821,6 +825,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     ensure_column(conn, TEAM_CUSTODY_TABLE, "last_handback_id", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "holder_session_id", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "stop_requested_at", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "stopped_by_stop_id", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused_at", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_pause_reason", "TEXT")
@@ -1890,6 +1895,7 @@ class TeamCustodyRepository:
                                 holder_agent_type = NULL,
                                 holder_session_id = NULL,
                                 stop_requested_at = NULL,
+                                stopped_by_stop_id = NULL,
                                 custody_window_json = NULL,
                                 authority_token_json = {p},
                                 person_ref = {p},
@@ -1940,6 +1946,7 @@ class TeamCustodyRepository:
                                 holder_agent_type = NULL,
                                 holder_session_id = NULL,
                                 stop_requested_at = NULL,
+                                stopped_by_stop_id = NULL,
                                 custody_window_json = NULL,
                                 authority_token_json = {p},
                                 copy_expires_at = {p},
@@ -3922,6 +3929,7 @@ class TeamCustodyRepository:
         *,
         team_id: str,
         row: TeamTaskCustodyRecord,
+        stop_id: str,
         now_text: str,
         replay_status: ReplayStatus,
         build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
@@ -3931,12 +3939,18 @@ class TeamCustodyRepository:
 
         - Terminal rows return ``already_terminal`` unchanged.
         - Unclaimed rows (``queued`` or ``handed_back``) transition immediately to
-          ``STATE_WITHDRAWN`` with ``authority_token_json = NULL`` and ``team_view_delete_after = now``.
-        - Claimed rows stay ``STATE_CLAIMED`` with ``stop_requested_at`` set (preserving holder
-          and ``custody_token`` so the holder's cancelled ``task.result`` transitions cleanly)
-          and atomically enqueue ``task.stop`` via ``build_forward_stop_outbox``; departure passes
-          ``scrub_authority=True`` to scrub ``authority_token_json`` immediately.
+          ``STATE_WITHDRAWN`` with ``authority_token_json = NULL``, ``stopped_by_stop_id``
+          set to the first stopper, and ``team_view_delete_after = now``.
+        - Claimed rows stay ``STATE_CLAIMED`` with ``stop_requested_at`` and
+          ``stopped_by_stop_id`` set (preserving holder and ``custody_token`` so the holder's
+          cancelled ``task.result`` transitions cleanly) and atomically enqueue ``task.stop``
+          via ``build_forward_stop_outbox``; departure passes ``scrub_authority=True`` to scrub
+          ``authority_token_json`` immediately.
         """
+
+        normalized_stop_id = str(stop_id or "").strip()
+        if not normalized_stop_id:
+            raise ValueError("stop_id must be a non-empty string")
 
         p = self.dialect.bind
         if row.is_terminal:
@@ -3954,13 +3968,14 @@ class TeamCustodyRepository:
                         custody_window_json = NULL,
                         authority_token_json = NULL,
                         stop_requested_at = COALESCE(stop_requested_at, {p}),
+                        stopped_by_stop_id = COALESCE(stopped_by_stop_id, {p}),
                         team_view_sequence = team_view_sequence + 1,
                         team_view_dirty = 1,
                         team_view_delete_after = {p},
                         ended_at = {p},
                         updated_at = {p}
                     WHERE team_id = {p} AND task_id = {p}""",
-                (STATE_WITHDRAWN, now_text, now_text, now_text, now_text, team_id, row.task_id),
+                (STATE_WITHDRAWN, now_text, normalized_stop_id, now_text, now_text, now_text, team_id, row.task_id),
             )
             self._delete_pending_access_withdrawals_on_conn(conn, team_id, row.task_id)
             updated = self._select_one(conn, team_id, row.task_id)
@@ -3972,9 +3987,10 @@ class TeamCustodyRepository:
         conn.execute(
             f"""UPDATE {TEAM_CUSTODY_TABLE}
                 SET stop_requested_at = COALESCE(stop_requested_at, {p}),
+                    stopped_by_stop_id = COALESCE(stopped_by_stop_id, {p}),
                     updated_at = {p}{authority_clause}
                 WHERE team_id = {p} AND task_id = {p}""",
-            (now_text, now_text, team_id, row.task_id),
+            (now_text, normalized_stop_id, now_text, team_id, row.task_id),
         )
         updated = self._select_one(conn, team_id, row.task_id)
         assert updated is not None
@@ -4074,6 +4090,7 @@ class TeamCustodyRepository:
                             conn,
                             team_id=team_id,
                             row=row,
+                            stop_id=f"depart:{person_ref}:{row.task_id}",
                             now_text=now_text,
                             replay_status=ReplayStatus.NEW,
                             build_forward_stop_outbox=build_forward_stop_outbox,
@@ -4108,6 +4125,7 @@ class TeamCustodyRepository:
         *,
         team_id: str,
         task_id: str,
+        stop_id: str,
         authorization_mode: StopAuthorizationMode,
         now: datetime,
         sender_agent_id: Optional[str] = None,
@@ -4120,6 +4138,9 @@ class TeamCustodyRepository:
     ) -> CustodyStopResult:
         """Shared transactional entry point for both ``work.team`` stop copies and ``team_services`` stop commands (C06)."""
 
+        normalized_stop_id = str(stop_id or "").strip()
+        if not normalized_stop_id:
+            raise ValueError("stop_id must be a non-empty string")
         now_text = _iso_utc(now)
 
         with self._connect() as conn:
@@ -4231,6 +4252,7 @@ class TeamCustodyRepository:
                 conn,
                 team_id=team_id,
                 row=row,
+                stop_id=stop_id,
                 now_text=now_text,
                 replay_status=status,
                 build_forward_stop_outbox=build_forward_stop_outbox,
@@ -4244,6 +4266,7 @@ class TeamCustodyRepository:
         *,
         team_id: str,
         task_id: str,
+        stop_id: str,
         sender_agent_id: Optional[str],
         sender_is_team_services: bool,
         sender_is_lead: bool,
@@ -4257,6 +4280,7 @@ class TeamCustodyRepository:
         return self._record_task_stop(
             team_id=team_id,
             task_id=task_id,
+            stop_id=stop_id,
             authorization_mode="work_team_copy",
             now=now,
             sender_agent_id=sender_agent_id,
@@ -4272,6 +4296,7 @@ class TeamCustodyRepository:
         *,
         team_id: str,
         task_id: str,
+        stop_id: str,
         now: datetime,
         build_forward_stop_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
         scrub_authority: bool = False,
@@ -4281,6 +4306,7 @@ class TeamCustodyRepository:
         return self._record_task_stop(
             team_id=team_id,
             task_id=task_id,
+            stop_id=stop_id,
             authorization_mode="team_services_command",
             now=now,
             build_forward_stop_outbox=build_forward_stop_outbox,
@@ -5655,6 +5681,7 @@ class TeamCustodyRepository:
                 conn,
                 team_id=team_id,
                 row=rec,
+                stop_id=f"steer_decide:{person_steering_id}:{tid}",
                 now_text=now_text,
                 replay_status=ReplayStatus.NEW,
                 build_forward_stop_outbox=stop_builder,

@@ -172,6 +172,7 @@ from custom_transport.protocol1.durable_outbox import (
 )
 from custom_transport.nats_pull import delivery_count
 from custom_transport.protocol1.durable_receiver import (
+    DeferDelivery,
     DeliveryRefused,
     DurableConsumerSpec,
     DurableDelivery,
@@ -8924,8 +8925,6 @@ def build_agent_protocol1_work_bridge(
             if not getattr(agent, "is_team_lead", False) and (
                 is_contract_draining(agent) or getattr(agent, "_lease_loss_wind_down", None) is not None
             ):
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                 raise DeferDelivery(
                     delay_seconds=1.0,
                     reason="agent_draining_or_winding_down",
@@ -9016,6 +9015,7 @@ def build_agent_protocol1_work_bridge(
                         agent.task_manager, agent.task_manager.get_task_info, task_request.task_id
                     )
                     if admitted_info is not None:
+                        # Unlike runtime_recovery's C41 catch-all, unexpected replay exceptions propagate here (A1).
                         for buffered_steer in early_steers:
                             try:
                                 await apply_protocol1_task_steer(
@@ -9093,8 +9093,6 @@ def build_agent_protocol1_work_bridge(
                 or custody_coordinator.has_pending_pre_adoption_takeover(authority_root)
             ):
                 # C43 (Probe Q): Keep gateway task.answer durable in JetStream while takeover is pending!
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                 raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
             if parent_task_info is not None:
                 if parent_task_info.owner_person_id and decoded.canonical_user_id != parent_task_info.owner_person_id:
@@ -9136,8 +9134,6 @@ def build_agent_protocol1_work_bridge(
                 and issuer_agent != agent_id
                 and custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id)
             ):
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                 raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
             agent_logger.warning(
                 "Agent refused non-gateway task.answer for unknown task or invalid issuer. "
@@ -9265,8 +9261,6 @@ def build_agent_protocol1_work_bridge(
         parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
         if parent_task_info is None:
             if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                 raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
             agent_logger.info(
                 "Ignored stale question.closed for absent task without waking. "
@@ -9415,8 +9409,6 @@ def build_agent_protocol1_work_bridge(
         # C43 (Probe Q): Never acknowledge/admit a protocol 1 task.answer while its target task has
         # a pending pre-adoption takeover; keep it durable in JetStream until adoption completes.
         if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
-
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # Resolve pending blocking manager_escalation subtask first (C03), else TaskQuery wait.
         escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
@@ -9595,8 +9587,6 @@ def build_agent_protocol1_work_bridge(
             or (parent_task_id and custody_coordinator.has_pending_pre_adoption_takeover(parent_task_id))
             or (root_task_id and custody_coordinator.has_pending_pre_adoption_takeover(root_task_id))
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
-
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # A3 / C01 / C23: When this subtask carries forward_result_to_person, team_services'
         # verdict on work.team is the single authority. If the lead receives the worker's
@@ -9662,8 +9652,6 @@ def build_agent_protocol1_work_bridge(
                         oldest_key = next(iter(decision_ahead_deferrals))
                         decision_ahead_deferrals.pop(oldest_key, None)
                     decision_ahead_deferrals[decoded.task_id] = (attempts + 1, first_at)
-                    from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                     raise DeferDelivery(
                         delay_seconds=_DECISION_AHEAD_DEFER_DELAY_SECONDS,
                         reason="awaiting_decision_ahead_verdict",
@@ -9857,8 +9845,6 @@ def build_agent_protocol1_work_bridge(
             if isinstance(candidate, str) and candidate and candidate not in related_ids:
                 related_ids.append(candidate)
         if any(custody_coordinator.has_pending_pre_adoption_takeover(cid) for cid in related_ids):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
-
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # C16(3): check local stop state before redispatching and drop handbacks for stopped tasks.
         local_cancelled = await _run_task_manager_op(
@@ -10003,8 +9989,6 @@ def build_agent_protocol1_work_bridge(
                     lessons_content.parent_task_id
                     and custody_coordinator.has_pending_pre_adoption_takeover(lessons_content.parent_task_id)
                 ):
-                    from custom_transport.protocol1.durable_receiver import DeferDelivery
-
                     raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 enriched_lessons_meta = _derive_escalation_provenance_meta(
                     agent,
@@ -10113,8 +10097,6 @@ def build_agent_protocol1_work_bridge(
             and envelope_parent_id
             and custody_coordinator.has_pending_pre_adoption_takeover(envelope_parent_id)
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
-
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # TaskQuery clarification / runtime_pause / recovery_checkpoint from a delegated worker:
         # Real TaskQuery ids default to 'task_query_id_<hex>' (plus 'query_' in tests, C32).
@@ -10158,8 +10140,6 @@ def build_agent_protocol1_work_bridge(
             provenance.root_task_id
             and custody_coordinator.has_pending_pre_adoption_takeover(provenance.root_task_id)
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
-
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
         # Raw worker credential/signup form requests (cred_req_/signup_req_) are refused directly
         # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL (C32); Phase 4 mediated setup task.question

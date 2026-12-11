@@ -443,6 +443,7 @@ async def test_f7_maintain_sweeps_dead_holder_stop_requested_claimed_row(tmp_pat
     stop_res = repo.record_task_stop_copy(
         team_id="team_f7",
         task_id="t_dead_stop",
+        stop_id="stop_dead_stop",
         sender_agent_id="lead_1",
         sender_is_lead=True,
         sender_is_team_services=False,
@@ -497,6 +498,7 @@ def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_an
     res_lead = repo.record_task_stop_copy(
         team_id=team_id,
         task_id=t_lead,
+        stop_id="stop_early_lead",
         sender_agent_id="lead_1",
         sender_is_lead=True,
         sender_is_team_services=False,
@@ -527,6 +529,7 @@ def test_f8_early_stop_before_request_copy_withdraws_delayed_request_for_lead_an
     res_nonlead = repo.record_task_stop_copy(
         team_id=team_id,
         task_id=t_sub,
+        stop_id="stop_early_sub",
         sender_agent_id="specialist_1",
         sender_is_lead=False,
         sender_is_team_services=False,
@@ -877,6 +880,7 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
         stop_res = repo.record_task_stop_copy(
             team_id="team_f15",
             task_id=task_id,
+            stop_id=f"stop_{task_id}",
             sender_agent_id="lead_1",
             sender_is_lead=True,
             sender_is_team_services=False,
@@ -1365,6 +1369,7 @@ def test_sec5_sec6_hardening_invariants(tmp_path: Path) -> None:
     bad_stop = repo.record_task_stop_copy(
         team_id="team_sec6",
         task_id="t_bind",
+        stop_id="stop_bad_bind",
         sender_agent_id="lead_1",
         sender_is_lead=True,
         sender_is_team_services=False,
@@ -2043,6 +2048,7 @@ async def test_c56_dead_holder_sweep_isolates_row_errors_pages_and_keeps_maintai
         repo.record_task_stop_copy(
             team_id="team_c56",
             task_id=tid,
+            stop_id=f"stop_{tid}",
             sender_agent_id="lead_1",
             sender_is_lead=True,
             sender_is_team_services=False,
@@ -2863,6 +2869,7 @@ async def test_c57_f7_sweep_with_real_production_custody_window_open_until(
         repo.record_task_stop_copy(
             team_id="team_f7p",
             task_id=tid,
+            stop_id=f"stop_{tid}",
             sender_agent_id="lead_1",
             sender_is_lead=True,
             sender_is_team_services=False,

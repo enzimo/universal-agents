@@ -1171,6 +1171,7 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     stop_res = custody_repo.record_service_task_stop(
         team_id=TEAM_EX,
         task_id="child-c39-stop",
+        stop_id="stop_child_c39",
         now=now,
     )
     assert stop_res.record is not None and stop_res.record.is_terminal
