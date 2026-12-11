@@ -344,3 +344,127 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     lead._schedule_store.add(ran)
     await report_stuck_schedules(lead, now=NOW + 2 * HOUR)
     assert not repo.open_incidents("team", "schedule")
+
+
+@pytest.mark.asyncio
+async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_real_change(
+    tmp_path, caplog, monkeypatch
+):
+    """A live claim on an overdue blocked schedule emits undetermined=True so open incidents do not flap."""
+    from custom_agents.stuck_schedules import StuckSchedules, not_running, overdue_unclaimed
+
+    now = datetime.now(timezone.utc)
+    lead = make_lead(tmp_path)
+    add_schedule(lead, "blocked_job", due=now - 2 * HOUR)
+    record_block(lead, "blocked_job", SCHEDULE_EXECUTION_CHANGED)
+
+    # Unclaimed and overdue past review_interval -> opens one incident and notifies once.
+    await report_stuck_schedules(lead, now=now)
+    repo = StuckWorkRepository(lead.task_manager.storage_settings)
+    (open_incident,) = repo.open_incidents("team", "schedule")
+    assert open_incident.notified_at_utc is not None
+    assert len(notices(lead)) == 1
+    assert len(chats(lead)) == 1
+
+    # Worker briefly claims the blocked schedule before rejecting and releasing it; next_fire_at is unchanged.
+    claim = lead._schedule_store.claim_next_due(
+        claimer_agent_id="worker-1",
+        claimer_named_agent_type="BackgroundOperationsAgent",
+        claimer_team_id="team",
+    )
+    assert claim is not None and claim["schedule_id"] == "blocked_job"
+    row = lead._schedule_store.get_row("blocked_job")
+    schedule = lead._schedule_store.get_scheduled_message("blocked_job")
+    assert row is not None and schedule is not None
+
+    # UI card helpers keep their unclaimed semantics intact.
+    assert overdue_unclaimed(row, team_id="team", now=now) is False
+    assert not_running(lead._schedule_store, schedule, now=now) is None
+
+    # Findings emit undetermined=True so the already-open incident stays open without flapping.
+    findings = StuckSchedules(lead).findings(now)
+    assert len(findings) == 1
+    assert findings[0].subject_id == "blocked_job"
+    assert findings[0].undetermined is True
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await report_stuck_schedules(lead, now=now + timedelta(seconds=1))
+    assert "event=stuck_work_recovered" not in caplog.text
+    assert [i.incident_id for i in repo.open_incidents("team", "schedule")] == [open_incident.incident_id]
+    assert len(notices(lead)) == 1
+    assert len(chats(lead)) == 1
+
+    # Worker releases the claim after rejecting -> next pass keeps the same open incident with no duplicate notice.
+    assert lead._schedule_store.release_claim(
+        "blocked_job",
+        claim_token=str(claim["claim_token"]),
+        claimer_agent_id="worker-1",
+    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await report_stuck_schedules(lead, now=now + timedelta(seconds=2))
+    assert "event=stuck_work_notified" not in caplog.text
+    assert [i.incident_id for i in repo.open_incidents("team", "schedule")] == [open_incident.incident_id]
+    assert len(notices(lead)) == 1
+    assert len(chats(lead)) == 1
+
+    # Genuine recovery 1: advancing next_fire_at closes the incident as recovered.
+    ran = lead._schedule_store.get_scheduled_message("blocked_job")
+    assert ran is not None
+    ran.next_fire_at = (now + 20 * HOUR).isoformat()
+    lead._schedule_store.add(ran)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        await report_stuck_schedules(lead, now=now + timedelta(seconds=3))
+    assert "event=stuck_work_recovered" in caplog.text
+    assert not repo.open_incidents("team", "schedule")
+    assert len(notices(lead)) == 2
+    assert len(chats(lead)) == 2
+
+    # Genuine recovery 2, 3, 4: finishing (remaining_count=0), disabling, and removing all close open incidents.
+    for sched_id, mode, expected_title_part in (
+        ("finishing_job", "finish", "ran"),
+        ("disabled_job", "disable", "is no longer waiting"),
+        ("removed_job", "remove", "is no longer waiting"),
+    ):
+        add_schedule(lead, sched_id, schedule_name=sched_id, due=now - 2 * HOUR)
+        await report_stuck_schedules(lead, now=now)
+        assert any(i.subject_id == sched_id for i in repo.open_incidents("team", "schedule"))
+        if mode == "finish":
+            with lead._schedule_store._repository._connect() as conn:
+                conn.execute("UPDATE scheduled_messages SET remaining_count = 0 WHERE schedule_id = ?", (sched_id,))
+                conn.commit()
+            # Keep the finishing row retained (as when its last admitted run is still in progress).
+            with monkeypatch.context() as mp:
+                mp.setattr(lead._schedule_store, "prune_expired", lambda **_kw: 0)
+                await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
+        elif mode == "disable":
+            lead._schedule_store.set_enabled(sched_id, enabled=False)
+            await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
+        else:
+            lead._schedule_store.remove(sched_id)
+            await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
+        assert not any(i.subject_id == sched_id for i in repo.open_incidents("team", "schedule"))
+        assert any(sched_id in n.title and expected_title_part in n.title for n in notices(lead))
+
+
+@pytest.mark.asyncio
+async def test_normally_claimed_overdue_schedule_opens_no_incident(tmp_path):
+    """An overdue schedule with a live claim and no prior incident never opens or notifies a new incident."""
+    now = datetime.now(timezone.utc)
+    lead = make_lead(tmp_path)
+    add_schedule(lead, "normal_claimed", due=now - 2 * HOUR)
+
+    claim = lead._schedule_store.claim_next_due(
+        claimer_agent_id="worker-1",
+        claimer_named_agent_type="BackgroundOperationsAgent",
+        claimer_team_id="team",
+    )
+    assert claim is not None and claim["schedule_id"] == "normal_claimed"
+
+    await report_stuck_schedules(lead, now=now)
+    repo = StuckWorkRepository(lead.task_manager.storage_settings)
+    assert not repo.open_incidents("team", "schedule")
+    assert not notices(lead)
+    assert not chats(lead)

@@ -730,15 +730,37 @@ class InstallationAuthority:
         self._ledger.save(self.clock() if now is None else now)
 
     def _bound_revoke_until(self, nats_public_key: str, cert_max_ts: int, now: datetime) -> int:
-        """Bound ``revoke_until`` to the NATS user JWT lifetime instead of the 30-day certificate end (F15/FA-9/SEC-08)."""
+        """Bound ``revoke_until`` to the NATS user JWT lifetime instead of the 30-day certificate end (F15/FA-9/SEC-08).
+
+        When the ledger recorded ``recorded_jwt_exp`` for ``nats_public_key``, every
+        JWT ever minted for that key has ``iat <= exp <= recorded_jwt_exp`` and NATS
+        rejects every JWT whose ``iat <= revoke_until``. Returning
+        ``min(cert_max_ts, recorded_jwt_exp)`` without clamping up to ``now`` prevents
+        a 1-second wall-clock tick from invalidating an already-confirmed revocation
+        while releasing multiple partitions. If a key's expiry is already more than
+        ``CLOCK_SKEW_SECONDS`` in the past and its first push fails, upkeep's
+        ``_unconfirmed_nats_revocations`` cutoff intentionally skips retrying it
+        because NATS already rejects the expired JWT by ``exp``.
+
+        When no JWT expiry is recorded in the ledger, a key already banned and
+        confirmed in ``IssueLedger`` can never receive a new JWT (join, renewal, and
+        stored-renewal retries all refuse ``is_nats_key_revoked``), so reusing its
+        confirmed bound avoids per-second re-pushes without changing helper signatures.
+        """
 
         recorded_jwt_exp = self._ledger.nats_key_jwt_expiry(nats_public_key)
+        if recorded_jwt_exp is not None and recorded_jwt_exp > 0:
+            return min(cert_max_ts, recorded_jwt_exp)
+        # Banned keys cannot receive new JWTs, so an already-confirmed ban covers all prior iat values.
+        existing = self._ledger.revoked_nats_keys.get(nats_public_key)
+        if (
+            existing is not None
+            and existing > 0
+            and self._ledger.is_nats_revocation_confirmed(nats_public_key)
+        ):
+            return existing
         now_ts = int(now.timestamp())
-        if recorded_jwt_exp is not None:
-            jwt_cap = max(now_ts, recorded_jwt_exp)
-        else:
-            jwt_cap = now_ts + self.credential_lifetime_seconds + CLOCK_SKEW_SECONDS
-        return min(cert_max_ts, jwt_cap)
+        return min(cert_max_ts, now_ts + self.credential_lifetime_seconds + CLOCK_SKEW_SECONDS)
 
     def _max_revoke_until_by_nats_key(
         self,

@@ -2627,3 +2627,329 @@ def test_c06_launch_headless_message_hosts_to_approve_sets_explicit_gateway_edge
     )
     hosts = message_hosts_to_approve(fake_config, ())  # type: ignore[arg-type]
     assert hosts[GATEWAY_RUNTIME].edges == {"team_alpha": (GATEWAY_RUNTIME,)}
+
+
+@pytest.mark.asyncio
+async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_across_clock_ticks(
+    tmp_path: Path,
+) -> None:
+    """Real join and renew JWTs record exp >= iat, and 1-second wall-clock ticks never re-push confirmed keys."""
+
+    from custom_messages.wire.encoding import b64url_decode
+    from custom_messages.wire.frame import VerifiedFrame
+    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
+    from custom_transport.protocol1.joining import HostProfile
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+    from installation_authority.revocation import RevocationOutcome
+    from installation_authority.service import CertificateRequest
+
+    class _TrackingRevoker:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+
+        @property
+        def supports_instant_revocation(self) -> bool:
+            return True
+
+        async def revoke(
+            self,
+            nats_public_key: str,
+            *,
+            revoke_until: int,
+            all_revocations: dict[str, int] = {},  # noqa: B006
+            prune_before: int | None = None,
+        ) -> RevocationOutcome:
+            self.calls.append((nats_public_key, revoke_until))
+            merged = dict(all_revocations)
+            merged[nats_public_key] = max(merged.get(nats_public_key, 0), revoke_until)
+            if prune_before is not None:
+                merged = {k: v for k, v in merged.items() if k == nats_public_key or v >= prune_before}
+            return RevocationOutcome(
+                revoked=True,
+                revoked_at=merged[nats_public_key],
+                detail="ok",
+                confirmed_revocations=merged,
+            )
+
+    def _decode_jwt_claims(token: str) -> dict[str, Any]:
+        return json.loads(b64url_decode(token.split(".")[1]).decode("utf-8"))
+
+    layout = InstanceLayout.at(tmp_path / "inst-jwt-ticks")
+    auth_keys, _ = ensure_authority_keys(layout, "install-ticks")
+    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    w_keys, _ = ensure_host_keys(layout, "worker-1")
+    acct = NatsSigningKey.generate("account")
+    t0 = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    clock_now = t0
+    revoker = _TrackingRevoker()
+    profile = HostProfile("worker-1", ("team_a",), ("worker_host",), ("researcher",), 4, "connected")
+    write_expected_hosts(
+        layout.trust_expected_hosts_path,
+        {
+            "worker-1": ExpectedHost(
+                "worker-1",
+                w_keys.key_id,
+                w_keys.public_key_text,
+                frozenset({"worker_host"}),
+                frozenset({"team_a"}),
+                agent_types=frozenset({"researcher"}),
+                session_limit=4,
+            )
+        },
+    )
+    bundle = BootstrapBundle("install-ticks", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
+    write_bundle(layout.trust_bootstrap_path, bundle)
+    authority = InstallationAuthority(
+        layout,
+        auth_keys,
+        auth_host_keys,
+        partitions=8,
+        queues=TEST_QUEUE_LIMITS,
+        clock=lambda: clock_now,
+        credential_lifetime_seconds=300,
+        nats_account_public_key=acct.public_key,
+        nats_account_signing_key=acct,
+        revoker=revoker,
+    )
+    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), t0)
+    authority._revocations = authority.revocations_record(sequence=1, revocation_epoch=1, entries=[], issued=t0)
+    authority._teams = ("team_a",)
+    authority._started = True
+    authority.live = SimpleNamespace()  # type: ignore[assignment]
+    bucket = _Bucket()
+    authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
+    authority._bucket_keys = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda prefix: [k for k in bucket.values if k.startswith(prefix.removesuffix(">"))]
+    )
+    authority._read_host_partition_ownership = AsyncMock(return_value=({"team_a": {0: 100, 1: 100}}, {}))  # type: ignore[method-assign]
+
+    # 1. Real answer_join mints a JWT for k_join and persists recorded_jwt_exp >= iat.
+    k_join = NatsSigningKey.generate("user").public_key
+    join_req = {
+        "runtime": "worker-1",
+        "teams": ["team_a"],
+        "roles": ["worker_host"],
+        "agent_types": ["researcher"],
+        "session_limit": 4,
+        "connection_class": "connected",
+        "deployment": "local",
+        "application_key": {"key_id": w_keys.key_id, "public_key": w_keys.public_key_text},
+        "nats_public_key": k_join,
+        "profile_sha256": profile.digest(),
+        "contract_sha256": authority.contract_sha256,
+    }
+    join_reply = await authority.answer_join(SimpleNamespace(raw={"body": join_req}))  # type: ignore[arg-type]
+    assert join_reply["outcome"] == "ok"
+    join_claims = _decode_jwt_claims(join_reply["connection"]["jwt"])
+    assert authority._ledger.nats_key_jwt_expiry(k_join) == int(join_claims["exp"])
+    assert int(join_claims["exp"]) >= int(join_claims["iat"])
+
+    # 2. Real answer_renew (same key, gaining partitions) mints a fresh JWT and updates recorded_jwt_exp.
+    clock_now = t0 + timedelta(seconds=60)
+    cert1 = authority._trust.store.host_certificate("install-ticks", "worker-1", 1)
+    assert cert1 is not None
+    renew_body = {
+        "renew_id": "renew-active-1",
+        "certificate_id": cert1.certificate_id,
+        "membership_epoch": 1,
+        "partitions": [0, 1],
+        "profile_sha256": profile.digest(),
+        "contract_sha256": authority.contract_sha256,
+    }
+    verified_renew = VerifiedFrame(
+        frame=SimpleNamespace(idempotency_key="worker-1|renew-active-1", kind="host.renew"),  # type: ignore[arg-type]
+        body=renew_body,
+        raw={"body": renew_body},
+        certificate=cert1,
+        session=None,
+        authority=None,
+        replay_key="rk-1",
+        frame_digest="fd-1",
+    )
+    renew_reply = await authority._renew(verified_renew, give_up=False)
+    assert renew_reply["outcome"] == "ok"
+    renew_claims = _decode_jwt_claims(renew_reply["connection"]["jwt"])
+    renew_exp = int(renew_claims["exp"])
+    assert authority._ledger.nats_key_jwt_expiry(k_join) == renew_exp >= int(renew_claims["iat"])
+
+    # Active JWT: revoke_cut_off_host_nats_key across 2 partitions separated by 1s pushes once with revoke_until >= iat.
+    clock_now = t0 + timedelta(seconds=120)
+    out_active_1 = await authority.revoke_cut_off_host_nats_key(
+        "worker-1", host_epoch=2, partition=0, team="team_a", release_sequence=200, released_at=clock_now, now=clock_now
+    )
+    out_active_2 = await authority.revoke_cut_off_host_nats_key(
+        "worker-1",
+        host_epoch=2,
+        partition=1,
+        team="team_a",
+        release_sequence=200,
+        released_at=clock_now,
+        now=clock_now + timedelta(seconds=1),
+    )
+    assert len(out_active_1) == 1 and out_active_1[0].revoked is True
+    assert out_active_2 == []
+    assert revoker.calls == [(k_join, renew_exp)]
+    assert revoker.calls[0][1] >= int(renew_claims["iat"])
+    assert revoker.calls[0][1] >= int(join_claims["iat"])
+
+    # 3. Expired JWT (recorded_jwt_exp < now_ts): a second worker joins, its JWT expires, then multi-partition
+    # host_lost runs across 3 consecutive seconds — must push once with revoke_until == jwt_exp >= jwt_iat.
+    w2_keys, _ = ensure_host_keys(layout, "worker-2")
+    k_exp = NatsSigningKey.generate("user").public_key
+    profile2 = HostProfile("worker-2", ("team_a",), ("worker_host",), ("researcher",), 4, "connected")
+    write_expected_hosts(
+        layout.trust_expected_hosts_path,
+        {
+            "worker-2": ExpectedHost(
+                "worker-2",
+                w2_keys.key_id,
+                w2_keys.public_key_text,
+                frozenset({"worker_host"}),
+                frozenset({"team_a"}),
+                agent_types=frozenset({"researcher"}),
+                session_limit=4,
+            )
+        },
+    )
+    clock_now = t0 + timedelta(seconds=200)
+    join2_reply = await authority.answer_join(
+        SimpleNamespace(
+            raw={
+                "body": {
+                    "runtime": "worker-2",
+                    "teams": ["team_a"],
+                    "roles": ["worker_host"],
+                    "agent_types": ["researcher"],
+                    "session_limit": 4,
+                    "connection_class": "connected",
+                    "deployment": "local",
+                    "application_key": {"key_id": w2_keys.key_id, "public_key": w2_keys.public_key_text},
+                    "nats_public_key": k_exp,
+                    "profile_sha256": profile2.digest(),
+                    "contract_sha256": authority.contract_sha256,
+                }
+            }
+        )  # type: ignore[arg-type]
+    )
+    assert join2_reply["outcome"] == "ok"
+    exp_claims = _decode_jwt_claims(join2_reply["connection"]["jwt"])
+    w2_jwt_exp = int(exp_claims["exp"])
+    assert authority._ledger.nats_key_jwt_expiry(k_exp) == w2_jwt_exp >= int(exp_claims["iat"])
+
+    # Advance well past JWT expiry + CLOCK_SKEW_SECONDS, then release 3 partitions on consecutive seconds.
+    after_exp = datetime.fromtimestamp(w2_jwt_exp + CLOCK_SKEW_SECONDS + 120, tz=timezone.utc)
+    revoker.calls.clear()
+    out_exp_0 = await authority.revoke_cut_off_host_nats_key(
+        "worker-2", host_epoch=1, partition=0, team="team_a", released_at=after_exp, now=after_exp
+    )
+    out_exp_1 = await authority.revoke_cut_off_host_nats_key(
+        "worker-2",
+        host_epoch=1,
+        partition=1,
+        team="team_a",
+        released_at=after_exp,
+        now=after_exp + timedelta(seconds=1),
+    )
+    out_exp_2 = await authority.revoke_cut_off_host_nats_key(
+        "worker-2",
+        host_epoch=1,
+        partition=2,
+        team="team_a",
+        released_at=after_exp,
+        now=after_exp + timedelta(seconds=2),
+    )
+    assert len(out_exp_0) == 1 and out_exp_0[0].revoked is True
+    assert out_exp_1 == [] and out_exp_2 == []
+    assert revoker.calls == [(k_exp, w2_jwt_exp)]
+    assert revoker.calls[0][1] >= int(exp_claims["iat"])
+
+    # 4. Pre-existing ledger with confirmed revoke_until > recorded_jwt_exp (written by older code clamping to now):
+    # must neither downgrade the stored timestamp nor re-push across 1-second ticks.
+    k_legacy = NatsSigningKey.generate("user").public_key
+    w3_keys, _ = ensure_host_keys(layout, "worker-3")
+    req3 = CertificateRequest(
+        runtime="worker-3",
+        teams=("team_a",),
+        roles=("worker_host",),
+        agent_types=("researcher",),
+        session_limit=4,
+        connection_class="connected",
+        key_id=w3_keys.key_id,
+        public_key=w3_keys.public_key_text,
+        nats_public_key=k_legacy,
+    )
+    cert3 = authority.certificate_record(req3, epoch=1, revocation_epoch=1, issued=t0)
+    authority._trust.add(json.dumps(cert3).encode(), now=t0)
+    legacy_exp = int(t0.timestamp()) + 300
+    legacy_clamped = legacy_exp + 500
+    authority._ledger.record_nats_key_jwt_expiry(k_legacy, legacy_exp)
+    authority._ledger.record_confirmed_nats_revocation(k_legacy, legacy_clamped)
+    t_tick = datetime.fromtimestamp(legacy_clamped + 1, tz=timezone.utc)
+    revoker.calls.clear()
+    assert (
+        await authority.revoke_cut_off_host_nats_key(
+            "worker-3", host_epoch=1, partition=0, team="team_a", released_at=t_tick, now=t_tick
+        )
+        == []
+    )
+    assert (
+        await authority.revoke_cut_off_host_nats_key(
+            "worker-3",
+            host_epoch=1,
+            partition=1,
+            team="team_a",
+            released_at=t_tick,
+            now=t_tick + timedelta(seconds=1),
+        )
+        == []
+    )
+    assert revoker.calls == []
+    assert authority._ledger.revoked_nats_keys[k_legacy] == legacy_clamped
+    assert authority._ledger.confirmed_nats_revocations[k_legacy] == legacy_clamped
+
+    # 5. If a newer JWT is recorded for a key above its earlier confirmation, revocation DOES re-push.
+    newer_exp = legacy_clamped + 300
+    authority._ledger.record_nats_key_jwt_expiry(k_legacy, newer_exp)
+    out_newer = await authority.revoke_cut_off_host_nats_key(
+        "worker-3", host_epoch=1, partition=0, team="team_a", released_at=t_tick, now=t_tick
+    )
+    assert len(out_newer) == 1 and out_newer[0].revoked is True
+    assert revoker.calls == [(k_legacy, newer_exp)]
+
+    # 6. No-recorded-expiry branch (C04): once banned and confirmed, subsequent 1-second ticks do not re-push.
+    k_no_exp = NatsSigningKey.generate("user").public_key
+    w4_keys, _ = ensure_host_keys(layout, "worker-4")
+    req4 = CertificateRequest(
+        runtime="worker-4",
+        teams=("team_a",),
+        roles=("worker_host",),
+        agent_types=("researcher",),
+        session_limit=4,
+        connection_class="connected",
+        key_id=w4_keys.key_id,
+        public_key=w4_keys.public_key_text,
+        nats_public_key=k_no_exp,
+    )
+    cert4 = authority.certificate_record(req4, epoch=1, revocation_epoch=1, issued=t0)
+    authority._trust.add(json.dumps(cert4).encode(), now=t0)
+    assert authority._ledger.nats_key_jwt_expiry(k_no_exp) is None
+    revoker.calls.clear()
+    out_no_exp_0 = await authority.revoke_cut_off_host_nats_key(
+        "worker-4", host_epoch=1, partition=0, team="team_a", released_at=t_tick, now=t_tick
+    )
+    expected_no_exp_until = int(t_tick.timestamp()) + authority.credential_lifetime_seconds + CLOCK_SKEW_SECONDS
+    assert len(out_no_exp_0) == 1 and out_no_exp_0[0].revoked is True
+    assert revoker.calls == [(k_no_exp, expected_no_exp_until)]
+    assert (
+        await authority.revoke_cut_off_host_nats_key(
+            "worker-4",
+            host_epoch=1,
+            partition=1,
+            team="team_a",
+            released_at=t_tick,
+            now=t_tick + timedelta(seconds=1),
+        )
+        == []
+    )
+    assert revoker.calls == [(k_no_exp, expected_no_exp_until)]
+    assert authority._ledger.confirmed_nats_revocations[k_no_exp] == expected_no_exp_until

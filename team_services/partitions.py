@@ -1465,49 +1465,64 @@ class PartitionService:
         known_certs: Optional[list[HostCertificate]] = None,
     ) -> list[int]:
         released: list[int] = []
+        released_epochs: set[int] = set()
         certs = await self._load_host_certificates(runtime, now) if known_certs is None else known_certs
         max_known_epoch = max((c.membership_epoch for c in certs), default=0)
-        for partition in sorted(ownership):
-            rec = ownership[partition]
-            if rec.host != runtime:
-                continue
-            if rec.state == RELEASED and rec.reason == reason:
-                continue
-            # Preserve rec.host_epoch in the record so InstallationAuthority's host_lost watcher
-            # (C17) never skips the original epoch or revokes a freshly rejoined host; track
-            # max_known_epoch separately in _release_pre_epochs for clock-skew-safe waiting (C19).
-            body = {
-                "team": self.team,
-                "partition": partition,
-                "state": RELEASED,
-                "host": runtime,
-                "host_epoch": rec.host_epoch,
-                "assigned_at": format_timestamp(now),
-                "reason": reason,
-            }
-            seq = rising_sequence(rec.record.document.sequence, now)
-            document = self.records.signed(PARTITION_OWNER, rec.key, body, sequence=seq, issued_at=now)
-            try:
-                revision = await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
-            except KeyWrongLastSequenceError:
-                continue
-            verified = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
-            self._record_held_owner(rec.key, verified)
-            updated = PartitionRecord(partition, rec.key, revision, verified)
-            ownership[partition] = updated
-            after_certs = await self._load_host_certificates(runtime, now)
-            post_max_epoch = max([rec.host_epoch, max_known_epoch, *(c.membership_epoch for c in after_certs)])
-            self._release_pre_epochs[(partition, runtime, updated.assigned_at)] = post_max_epoch
-            released.append(partition)
-            self.logger.warning(
-                "Released a partition for a cut-off or retired host. event=partition_released_host_lost "
-                "team=%s partition=%s host=%s host_epoch=%s reason=%s",
-                self.team,
-                partition,
-                runtime,
-                rec.host_epoch,
-                reason,
-            )
+        try:
+            for partition in sorted(ownership):
+                rec = ownership[partition]
+                if rec.host != runtime:
+                    continue
+                if rec.state == RELEASED and rec.reason == reason:
+                    continue
+                # Preserve rec.host_epoch in the record so InstallationAuthority's host_lost watcher
+                # (C17) never skips the original epoch or revokes a freshly rejoined host; track
+                # max_known_epoch separately in _release_pre_epochs for clock-skew-safe waiting (C19).
+                body = {
+                    "team": self.team,
+                    "partition": partition,
+                    "state": RELEASED,
+                    "host": runtime,
+                    "host_epoch": rec.host_epoch,
+                    "assigned_at": format_timestamp(now),
+                    "reason": reason,
+                }
+                seq = rising_sequence(rec.record.document.sequence, now)
+                document = self.records.signed(PARTITION_OWNER, rec.key, body, sequence=seq, issued_at=now)
+                try:
+                    revision = await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
+                except KeyWrongLastSequenceError:
+                    continue
+                released.append(partition)
+                released_epochs.add(rec.host_epoch)
+                verified = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
+                self._record_held_owner(rec.key, verified)
+                updated = PartitionRecord(partition, rec.key, revision, verified)
+                ownership[partition] = updated
+                after_certs = await self._load_host_certificates(runtime, now)
+                post_max_epoch = max([rec.host_epoch, max_known_epoch, *(c.membership_epoch for c in after_certs)])
+                self._release_pre_epochs[(partition, runtime, updated.assigned_at)] = post_max_epoch
+                self.logger.debug(
+                    "Released a partition for a cut-off or retired host. event=partition_released_host_lost "
+                    "team=%s partition=%s host=%s host_epoch=%s reason=%s",
+                    self.team,
+                    partition,
+                    runtime,
+                    rec.host_epoch,
+                    reason,
+                )
+        finally:
+            if released:
+                self.logger.warning(
+                    "Released partitions for a cut-off or retired host. event=partitions_released_host_lost "
+                    "team=%s host=%s count=%d partitions=%s host_epochs=%s reason=%s",
+                    self.team,
+                    runtime,
+                    len(released),
+                    ",".join(str(p) for p in released),
+                    ",".join(str(epoch) for epoch in sorted(released_epochs)),
+                    reason,
+                )
         return released
 
     async def _is_release_ready_locked(

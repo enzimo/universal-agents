@@ -5,7 +5,13 @@ Replaced the self-addressed TeamLead review task (removed 2026-10-04; see
 scheduler loop (``scheduled_runtime._scheduler_pass``).
 
 A schedule is stuck when it is enabled, overdue by more than the claim window,
-not paused, expired or finishing, and nobody holds a live claim on it. A
+not paused, expired or finishing, and nobody holds a live claim on it. When an
+enabled overdue schedule currently holds a live claim whose ``next_fire_at`` has
+not advanced yet (for example, a worker briefly claiming a blocked schedule
+before rejecting it and releasing the claim), ``StuckSchedules.findings`` emits
+an ``undetermined=True`` finding so ``report_stuck_work`` keeps any already-open
+incident open instead of flapping between recovered and notified, while opening
+no new incident for normally claimed runs. A
 finishing schedule (``schedule_store.is_finishing``) keeps its last run's past
 due time while that run works; it is not waiting for anything. Its reason is the
 block the scheduled-worker controller recorded, or
@@ -71,8 +77,8 @@ def _utc(value: str | None) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def overdue_unclaimed(row: dict[str, Any], *, team_id: str, now: datetime) -> bool:
-    """Enabled, past due beyond the claim window, not paused, expired or finishing, unclaimed."""
+def _is_overdue(row: dict[str, Any], *, team_id: str, now: datetime) -> bool:
+    """Enabled, past due beyond the claim window, not paused, expired or finishing."""
     if row.get("claim_team_id") != team_id or not row.get("enabled") or is_finishing(row):
         return False
     due = _utc(row.get("next_fire_at"))
@@ -80,10 +86,18 @@ def overdue_unclaimed(row: dict[str, Any], *, team_id: str, now: datetime) -> bo
         return False
     pause = _utc(row.get("paused_until"))
     expiry = _utc(row.get("expires_at_utc"))
-    if (pause and pause > now) or (expiry and expiry <= now):
-        return False
+    return not ((pause and pause > now) or (expiry and expiry <= now))
+
+
+def _has_live_claim(row: dict[str, Any], *, now: datetime) -> bool:
+    """Whether a worker currently holds an unexpired claim lease on ``row``."""
     lease = _utc(row.get("claim_expires_at"))
-    return not (row.get("claimed_by_agent_id") and lease and lease > now)
+    return bool(row.get("claimed_by_agent_id") and lease and lease > now)
+
+
+def overdue_unclaimed(row: dict[str, Any], *, team_id: str, now: datetime) -> bool:
+    """Enabled, past due beyond the claim window, not paused, expired or finishing, unclaimed."""
+    return _is_overdue(row, team_id=team_id, now=now) and not _has_live_claim(row, now=now)
 
 
 def schedule_block_reason(store: Any, schedule: Any, *, row: dict[str, Any] | None = None) -> str:
@@ -177,8 +191,9 @@ class StuckSchedules:
     def findings(self, now: datetime) -> list[StuckFinding]:
         found: list[StuckFinding] = []
         for row in self.store.get_all_enabled():
-            if not overdue_unclaimed(row, team_id=self.agent.team_id, now=now):
+            if not _is_overdue(row, team_id=self.agent.team_id, now=now):
                 continue
+            claimed = _has_live_claim(row, now=now)
             schedule = self.store.get_scheduled_message(row["schedule_id"])
             if schedule is None:
                 continue
@@ -201,6 +216,7 @@ class StuckSchedules:
                         ),
                     ),
                     chat_route=self.chat_route(schedule),
+                    undetermined=claimed,
                 )
             )
         return found

@@ -169,6 +169,16 @@ class _RefusalBackoff:
     next_retry_at: float | None = None
 
 
+@dataclass
+class _GuidanceLogState:
+    """Per-guidance log deduplication state so unchanged retries log at DEBUG."""
+
+    published: bool = False
+    last_publish_task_id: str | None = None
+    last_held_reason: str | None = None
+    reason_changed_since_publish: bool = False
+
+
 @dataclass(frozen=True)
 class _Attempt:
     outcome: GuidanceDelivery
@@ -278,6 +288,8 @@ class GatewayThreadGuidance:
         self._transient_refusal_counts: dict[str, int] = {}
         # Per-guidance memory that the person already got a stuck notice (cleared only on release or pruning).
         self._stuck_notified: set[str] = set()
+        # Per-guidance publish/held log deduplication state (cleared on settle or pruning in retry_held).
+        self._log_state: dict[str, _GuidanceLogState] = {}
 
     # Building held guidance -------------------------------------------------
 
@@ -336,20 +348,22 @@ class GatewayThreadGuidance:
                 earlier.append(record)
         return earlier
 
+    def _prune_stale_state(self, active_ids: set[str]) -> None:
+        keep = active_ids | self._in_flight
+        for mapping in (
+            self._refusal_state,
+            self._transient_refusal_counts,
+            self._log_state,
+        ):
+            for stale_id in [k for k in mapping if k not in keep]:
+                mapping.pop(stale_id, None)
+        self._stuck_notified.intersection_update(keep)
+
     async def retry_held(self) -> None:
         """Send every held message again, oldest first, and settle what it can."""
 
         records = await asyncio.to_thread(self._requests.held_guidance)
-        active_ids = {held.correlation_id for held in records}
-        for stale_id in list(self._refusal_state):
-            if stale_id not in active_ids and stale_id not in self._in_flight:
-                self._refusal_state.pop(stale_id, None)
-        for stale_id in list(self._transient_refusal_counts):
-            if stale_id not in active_ids and stale_id not in self._in_flight:
-                self._transient_refusal_counts.pop(stale_id, None)
-        for stale_id in list(self._stuck_notified):
-            if stale_id not in active_ids and stale_id not in self._in_flight:
-                self._stuck_notified.discard(stale_id)
+        self._prune_stale_state({held.correlation_id for held in records})
         for held in records:
             if held.correlation_id not in self._in_flight:
                 await self._send_and_settle(held, notify=True)
@@ -599,16 +613,12 @@ class GatewayThreadGuidance:
                     type(exc).__name__,
                 )
 
-        self._logger.info(
-            "Gateway sending guidance via svc.team.tasks.steer. "
-            "event=gateway_task_steering_publish correlation_id=%s target_correlation_id=%s "
-            "target_task_id=%s session_key=%s steering_type=%s attachment_count=%d",
-            held.correlation_id,
-            target.correlation_id,
-            target.active_task_id,
-            held.session_key,
-            steering.steering_type.value,
-            len(wire_attachments),
+        self._log_steering_publish(
+            held,
+            target_correlation_id=target.correlation_id,
+            target_task_id=target.active_task_id,
+            steering_type=steering.steering_type.value,
+            attachment_count=len(wire_attachments),
         )
         try:
             reply = await self._team_commands.request(
@@ -674,6 +684,53 @@ class GatewayThreadGuidance:
 
     # Settling ---------------------------------------------------------------
 
+    def _log_steering_publish(
+        self,
+        held: HeldGuidanceRecord,
+        *,
+        target_correlation_id: str,
+        target_task_id: str,
+        steering_type: str,
+        attachment_count: int,
+    ) -> None:
+        state = self._log_state.setdefault(held.correlation_id, _GuidanceLogState())
+        emit_info = (
+            not state.published
+            or state.last_publish_task_id != target_task_id
+            or state.reason_changed_since_publish
+        )
+        state.published = True
+        state.last_publish_task_id = target_task_id
+        state.reason_changed_since_publish = False
+        log_fn = self._logger.info if emit_info else self._logger.debug
+        log_fn(
+            "Gateway sending guidance via svc.team.tasks.steer. "
+            "event=gateway_task_steering_publish correlation_id=%s target_correlation_id=%s "
+            "target_task_id=%s session_key=%s steering_type=%s attachment_count=%d",
+            held.correlation_id,
+            target_correlation_id,
+            target_task_id,
+            held.session_key,
+            steering_type,
+            attachment_count,
+        )
+
+    def _log_guidance_held(self, held: HeldGuidanceRecord, reason: str) -> None:
+        state = self._log_state.setdefault(held.correlation_id, _GuidanceLogState())
+        prev_reason = state.last_held_reason
+        reason_changed = prev_reason != reason
+        if prev_reason is not None and reason_changed:
+            state.reason_changed_since_publish = True
+        state.last_held_reason = reason
+        log_fn = self._logger.info if reason_changed else self._logger.debug
+        log_fn(
+            "Guidance stays held for its running request. event=gateway_guidance_held "
+            "correlation_id=%s target_correlation_id=%s reason=%s",
+            held.correlation_id,
+            held.target_correlation_id,
+            reason,
+        )
+
     async def _settle(
         self,
         held: HeldGuidanceRecord,
@@ -683,19 +740,14 @@ class GatewayThreadGuidance:
     ) -> None:
         status = _released_status(attempt)
         if status is None:
-            self._logger.info(
-                "Guidance stays held for its running request. event=gateway_guidance_held "
-                "correlation_id=%s target_correlation_id=%s reason=%s",
-                held.correlation_id,
-                held.target_correlation_id,
-                attempt.outcome.value,
-            )
+            self._log_guidance_held(held, attempt.outcome.value)
             return
         released = await asyncio.to_thread(
             self._requests.release_guidance, held.correlation_id, status=status
         )
         self._refusal_state.pop(held.correlation_id, None)
         self._transient_refusal_counts.pop(held.correlation_id, None)
+        self._log_state.pop(held.correlation_id, None)
         was_stuck_notified = held.correlation_id in self._stuck_notified
         self._stuck_notified.discard(held.correlation_id)
         if not released:

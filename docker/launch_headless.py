@@ -936,12 +936,19 @@ def scoped_environment(
     scoped = environment_for(process, env, renamed=renamed)
     if broker_root and caller_label:
         scoped[BROKER_TOKEN_ENV] = derive_caller_token(broker_root, caller_label)
-    withheld = withheld_names(process, env, renamed=renamed)
+    withheld = sorted(withheld_names(process, env, renamed=renamed))
     LOGGER.info(
-        "Scoped a process environment. event=process_environment_scoped process=%s withheld=%s",
+        "Scoped a process environment. event=process_environment_scoped process=%s withheld_count=%d",
         process,
-        ",".join(sorted(withheld)) or "-",
+        len(withheld),
     )
+    if LOGGER.isEnabledFor(logging.DEBUG):
+        LOGGER.debug(
+            "Withheld environment variables while scoping process. "
+            "event=process_environment_scoped_withheld process=%s withheld=%s",
+            process,
+            ",".join(withheld) or "-",
+        )
     return scoped
 
 

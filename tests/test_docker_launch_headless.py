@@ -1091,6 +1091,53 @@ def test_each_agent_process_is_told_its_host(tmp_path: Path, monkeypatch) -> Non
         assert hosts[runtime].agent_types == {lh.startup_agent_type(label)}
 
 
+def test_scoped_environment_logs_count_at_info_and_withheld_names_at_debug_without_values(caplog) -> None:
+    """scoped_environment logs concise withheld_count at INFO and full variable names (never values) at DEBUG."""
+
+    env = {
+        "NORMAL": "plain-value",
+        "OPENAI_API_KEY": "super-secret-model-value",
+        "VAULT_TOKEN": "super-secret-vault-value",
+    }
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="docker.launch_headless"):
+        scoped = scoped_environment("gateway", env)
+    assert scoped == {"NORMAL": "plain-value"}
+    info_records = [r for r in caplog.records if r.levelno == logging.INFO and "event=process_environment_scoped " in r.getMessage()]
+    assert len(info_records) == 1
+    info_msg = info_records[0].getMessage()
+    assert "process=gateway" in info_msg
+    assert "withheld_count=2" in info_msg
+    assert "OPENAI_API_KEY" not in info_msg
+    assert "VAULT_TOKEN" not in info_msg
+    assert "super-secret-model-value" not in caplog.text
+    assert "super-secret-vault-value" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="docker.launch_headless"):
+        scoped_environment("gateway", env)
+    debug_records = [
+        r for r in caplog.records if r.levelno == logging.DEBUG and "event=process_environment_scoped_withheld" in r.getMessage()
+    ]
+    assert len(debug_records) == 1
+    debug_msg = debug_records[0].getMessage()
+    assert "process=gateway" in debug_msg
+    assert "withheld=OPENAI_API_KEY,VAULT_TOKEN" in debug_msg
+    assert "super-secret-model-value" not in caplog.text
+    assert "super-secret-vault-value" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="docker.launch_headless"):
+        scoped_environment("gateway", {"NORMAL": "plain-value"})
+    zero_info = [r for r in caplog.records if r.levelno == logging.INFO and "event=process_environment_scoped " in r.getMessage()]
+    zero_debug = [
+        r for r in caplog.records if r.levelno == logging.DEBUG and "event=process_environment_scoped_withheld" in r.getMessage()
+    ]
+    assert len(zero_info) == 1 and "withheld_count=0" in zero_info[0].getMessage()
+    assert len(zero_debug) == 1 and "withheld=-" in zero_debug[0].getMessage()
+
+
 # -- /upgrade: the supervisor runs export requests ----------------------------------------
 
 
