@@ -397,3 +397,133 @@ async def test_unconfirmed_older_guidance_keeps_its_order_after_gateway_restart(
     assert next_team_services.steers
     assert all(body["text"] == "First guidance" for body, _p, _r in next_team_services.steers)
     assert next_gateway.request_repository.get_held_guidance(second.correlation_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_held_guidance_retry_logs_info_on_first_and_transitions_debug_on_unchanged_and_cleans_up(
+    tmp_path: Path, caplog
+) -> None:
+    """Publish and held logs emit INFO on first attempt and reason changes, DEBUG on unchanged retries, and clean up."""
+
+    import logging
+    from assistant_gateway.application.team_commands import TeamCommandRefused
+
+    class _ScriptedTeamServices:
+        def __init__(self, responses: list[object]) -> None:
+            self._responses = list(responses)
+            self.calls = 0
+
+        async def command(self, kind, body, *, person_ref, request_id, timeout=None, attempts=None):
+            del kind, person_ref, request_id, timeout, attempts
+            self.calls += 1
+            nxt = self._responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            if nxt == "accepted":
+                return {"outcome": "ok", "steer_id": body["steer_id"], "state": "accepted"}
+            return nxt
+
+    scripted = _ScriptedTeamServices(
+        [
+            {"outcome": "not_started", "message": "not started yet"},
+            {"outcome": "not_started", "message": "still not started"},
+            {"outcome": "retry_later", "message": "unconfirmed"},
+            {"outcome": "retry_later", "message": "still unconfirmed"},
+            {"outcome": "retry_later", "message": "still unconfirmed"},
+            {"outcome": "not_started", "message": "back to not started"},
+            TeamCommandRefused("temporary error", code="handler_failed"),
+            "accepted",
+        ]
+    )
+    gateway = UserGateway(_config(tmp_path), team_services=scripted)
+    tg = gateway._thread_guidance
+    session = gateway.application.start_new_session()
+
+    def _events(level: int) -> list[str]:
+        found: list[str] = []
+        for rec in caplog.records:
+            if rec.levelno != level:
+                continue
+            msg = rec.getMessage()
+            for name in (
+                "gateway_task_steering_publish",
+                "gateway_guidance_held",
+                "gateway_guidance_settled",
+                "gateway_held_guidance_send_failed",
+            ):
+                if f"event={name}" in msg:
+                    found.append(name)
+        return found
+
+    # 1. First attempt -> not_started: both publish and held logged at INFO.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        first = await _send_task_steering(
+            gateway, "Focus on step 2", session_key=session.session_key, target_task_id="task_running"
+        )
+    corr = first.correlation_id
+    assert corr in tg._log_state
+    assert _events(logging.INFO) == ["gateway_task_steering_publish", "gateway_guidance_held"]
+    assert _events(logging.DEBUG) == []
+
+    # 2. Unchanged retry (still not_started): both publish and held demoted to DEBUG.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == []
+    assert _events(logging.DEBUG) == ["gateway_task_steering_publish", "gateway_guidance_held"]
+
+    # 3. Transition not_started -> unconfirmed: held logs at INFO (publish ran before reply so DEBUG).
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == ["gateway_guidance_held"]
+    assert _events(logging.DEBUG) == ["gateway_task_steering_publish"]
+
+    # 4. Retry immediately after reason transition (still unconfirmed): publish logs at INFO once, held at DEBUG.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == ["gateway_task_steering_publish"]
+    assert _events(logging.DEBUG) == ["gateway_guidance_held"]
+
+    # 5. Subsequent unchanged unconfirmed retry: both demoted to DEBUG.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == []
+    assert _events(logging.DEBUG) == ["gateway_task_steering_publish", "gateway_guidance_held"]
+
+    # 6. Transition back unconfirmed -> not_started: held logs at INFO.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == ["gateway_guidance_held"]
+    assert _events(logging.DEBUG) == ["gateway_task_steering_publish"]
+
+    # 7. Transient unsigned refusal keeps WARNING alert unchanged and logs held transition at INFO.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.WARNING) == ["gateway_held_guidance_send_failed"]
+    assert _events(logging.INFO) == ["gateway_task_steering_publish", "gateway_guidance_held"]
+
+    # 8. Accepted -> settled logs INFO and cleans up per-correlation log state.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        await tg.retry_held()
+    assert _events(logging.INFO) == ["gateway_task_steering_publish", "gateway_guidance_settled"]
+    assert corr not in tg._log_state
+
+    # 9. Stale log-state entries for guidance rows that disappear before retry_held() are pruned.
+    scripted2 = _ScriptedTeamServices([{"outcome": "not_started", "message": "waiting"}])
+    gateway2 = UserGateway(_config(tmp_path / "stale"), team_services=scripted2)
+    session2 = gateway2.application.start_new_session()
+    held_resp = await _send_task_steering(
+        gateway2, "Stale guidance", session_key=session2.session_key, target_task_id="task_stale"
+    )
+    stale_corr = held_resp.correlation_id
+    assert stale_corr in gateway2._thread_guidance._log_state
+    gateway2.request_repository.release_held_guidance(stale_corr, status="accepted")
+    await gateway2._thread_guidance.retry_held()
+    assert stale_corr not in gateway2._thread_guidance._log_state

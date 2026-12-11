@@ -24,8 +24,10 @@ How it works:
   told gets a "working again" notice and message, and the incident closes.
   A source may close it with no message instead (``recovery`` returns
   None), when the work ended and nothing will run again. A finding marked
-  ``undetermined`` (the source could not read what it needs this pass)
-  leaves its open incident as it is.
+  ``undetermined`` (the source cannot decide this pass whether it is stuck—for
+  example, a record it needs could not be read, or the work is held by a live
+  claim whose outcome is not known yet) leaves its open incident as it is and
+  opens no new one.
 - Inbox notices are stored once per notice id (``send_runtime_notice_once``),
   in both authorization modes. Chat messages are ``UserNotification``\\ s sent
   through the gateway like any proactive message; this is the one place
@@ -110,9 +112,10 @@ class StuckFinding:
     # key=value diagnostics added to the ``event=stuck_work_notified`` warning;
     # never shown to people.
     log_detail: str = ""
-    # The source could not decide this pass whether it is stuck (a record it
-    # needs could not be read): an open incident for it stays exactly as it
-    # is, neither told nor closed, and no new one opens.
+    # The source cannot decide this pass whether it is stuck (for example, a
+    # record it needs could not be read, or the work is held by a live claim
+    # whose outcome is not known yet): an open incident for it stays exactly as
+    # it is, neither told nor closed, and no new one opens.
     undetermined: bool = False
 
 

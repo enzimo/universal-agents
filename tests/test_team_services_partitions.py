@@ -2338,3 +2338,128 @@ async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_re
     assert partitions._spread_settled is True
     assert partitions._active_spread_deadline() is None
     assert partitions._next_reconcile_timeout() == 12.0
+
+
+@pytest.mark.asyncio
+async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_partial_failure_c01(
+    tmp_path: Path, caplog
+) -> None:
+    """C01: _release_host_all_locked logs per-partition details at DEBUG and one summary WARNING per lost host
+    with distinct host_epochs, including already-put partitions if a later cert reload raises."""
+
+    import logging
+
+    cluster = _ClusterFixture(tmp_path / "c01-summary", partitions=4)
+    cluster.issue_host("worker-lost", roles=("worker_host",), agent_types=("researcher",))
+    # Seed partitions 0,1 at host_epoch=1 and partitions 2,3 at host_epoch=2 for worker-lost.
+    for partition, epoch in ((0, 1), (1, 1), (2, 2), (3, 2)):
+        key = partition_owner_key(TEAM, partition)
+        doc = cluster.records.signed(
+            PARTITION_OWNER,
+            key,
+            {
+                "team": TEAM,
+                "partition": partition,
+                "state": OWNED,
+                "host": "worker-lost",
+                "host_epoch": epoch,
+                "assigned_at": format_timestamp(cluster.now),
+                "reason": "initial",
+            },
+            sequence=1,
+            issued_at=cluster.now,
+        )
+        await cluster.records.put(PARTITION_OWNER, key, doc)
+
+    _sessions, partitions = cluster.make_services(credentials_enforced=False)
+
+    # Zero-partition host produces no summary warning.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        assert await partitions.release_cut_off_host("worker-none", reason="host_lost") == []
+    assert not [r for r in caplog.records if "partitions_released_host_lost" in r.getMessage()]
+
+    # Releasing 4 partitions emits 1 summary WARNING with count, partitions, and distinct host_epochs, plus 4 DEBUG lines.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        released = await partitions.release_cut_off_host("worker-lost", reason="host_lost")
+    assert released == [0, 1, 2, 3]
+    summary_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "event=partitions_released_host_lost" in r.getMessage()
+    ]
+    assert len(summary_warnings) == 1
+    summary_msg = summary_warnings[0].getMessage()
+    assert f"team={TEAM}" in summary_msg
+    assert "host=worker-lost" in summary_msg
+    assert "count=4" in summary_msg
+    assert "partitions=0,1,2,3" in summary_msg
+    assert "host_epochs=1,2" in summary_msg
+    assert "reason=host_lost" in summary_msg
+
+    per_partition_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "event=partition_released_host_lost" in r.getMessage()
+    ]
+    assert per_partition_warnings == []
+    per_partition_debugs = [
+        r for r in caplog.records
+        if r.levelno == logging.DEBUG and "event=partition_released_host_lost" in r.getMessage()
+    ]
+    assert len(per_partition_debugs) == 4
+
+    # Re-calling when already RELEASED emits no duplicate summary warning.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await partitions.release_cut_off_host("worker-lost", reason="host_lost") == []
+    assert not [r for r in caplog.records if "partitions_released_host_lost" in r.getMessage()]
+
+    # Partial failure after records.put succeeds: _load_host_certificates raises post-put on partition 0,
+    # and the finally block still logs the summary WARNING containing partition 0 and its host_epoch.
+    cluster2 = _ClusterFixture(tmp_path / "c01-partial", partitions=2)
+    cluster2.issue_host("worker-partial", roles=("worker_host",), agent_types=("researcher",))
+    for partition in (0, 1):
+        key = partition_owner_key(TEAM, partition)
+        doc = cluster2.records.signed(
+            PARTITION_OWNER,
+            key,
+            {
+                "team": TEAM,
+                "partition": partition,
+                "state": OWNED,
+                "host": "worker-partial",
+                "host_epoch": 3,
+                "assigned_at": format_timestamp(cluster2.now),
+                "reason": "initial",
+            },
+            sequence=1,
+            issued_at=cluster2.now,
+        )
+        await cluster2.records.put(PARTITION_OWNER, key, doc)
+
+    _s2, partitions2 = cluster2.make_services(credentials_enforced=False)
+    real_load_certs = partitions2._load_host_certificates
+    load_calls = 0
+
+    async def fail_after_first_put(runtime: str, now: datetime) -> list[Any]:
+        nonlocal load_calls
+        load_calls += 1
+        if load_calls == 2:
+            raise RuntimeError("certificate reload failed after put")
+        return await real_load_certs(runtime, now)
+
+    partitions2._load_host_certificates = fail_after_first_put  # type: ignore[method-assign]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="certificate reload failed after put"):
+        await partitions2.release_cut_off_host("worker-partial", reason="host_lost")
+    partial_warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING and "event=partitions_released_host_lost" in r.getMessage()
+    ]
+    assert len(partial_warnings) == 1
+    partial_msg = partial_warnings[0].getMessage()
+    assert "host=worker-partial" in partial_msg
+    assert "count=1" in partial_msg
+    assert "partitions=0" in partial_msg
+    assert "host_epochs=3" in partial_msg
+    assert (await cluster2.owners())[0] == (RELEASED, "worker-partial")
