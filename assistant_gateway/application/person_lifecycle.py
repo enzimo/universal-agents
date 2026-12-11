@@ -523,7 +523,7 @@ class GatewayPersonLifecycle:
     def _hold(self, person_id: str, until: datetime, reply: _Reply) -> HeldPersonData | None:
         try:
             held = self._records.hold(person_id, until=until)
-        except Exception:  # noqa: BLE001 - reported; the manager then keeps memory, own knowledge pages and conversations in place
+        except Exception:  # noqa: BLE001 - reported; team services then keeps memory, own knowledge pages and conversations in place
             self._logger.exception(
                 "Could not record the hold of a removed person's data. event=person_hold_failed person_id=%s",
                 person_id,

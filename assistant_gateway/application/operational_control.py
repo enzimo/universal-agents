@@ -1088,10 +1088,46 @@ class GatewayOperationalControlApplication:
                         )
                     return seen_version
             next_offset = reply.get("next_offset")
-            if next_offset is None or int(next_offset) <= offset:
-                break
-            offset = int(next_offset)
-        return None
+            if next_offset is None:
+                return None
+            try:
+                parsed_next = int(next_offset)
+            except (TypeError, ValueError) as exc:
+                self._logger.warning(
+                    "Objective list lookup received an invalid next_offset cursor. "
+                    "event=gateway_objective_lookup_invalid_cursor objective_id=%s offset=%s next_offset=%r",
+                    objective_id,
+                    offset,
+                    next_offset,
+                )
+                raise TeamServicesUnavailable(
+                    f"Could not finish searching for Objective {objective_id}; "
+                    "team services returned an invalid page cursor."
+                ) from exc
+            if parsed_next <= offset:
+                self._logger.warning(
+                    "Objective list lookup stopped because next_offset did not advance. "
+                    "event=gateway_objective_lookup_stalled_cursor objective_id=%s offset=%s next_offset=%s",
+                    objective_id,
+                    offset,
+                    parsed_next,
+                )
+                raise TeamServicesUnavailable(
+                    f"Could not finish searching for Objective {objective_id}; "
+                    "team services returned a non-advancing page cursor."
+                )
+            offset = parsed_next
+        self._logger.warning(
+            "Objective list lookup reached the maximum page limit while more pages remained. "
+            "event=gateway_objective_lookup_page_cap_reached objective_id=%s max_pages=%s next_offset=%s",
+            objective_id,
+            _MAX_OBJECTIVES_LIST_PAGES,
+            offset,
+        )
+        raise TeamServicesUnavailable(
+            f"Could not finish searching for Objective {objective_id}; "
+            f"Objective listing exceeded {_MAX_OBJECTIVES_LIST_PAGES} pages."
+        )
 
     async def _execute_objective_control(
         self,

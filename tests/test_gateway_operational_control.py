@@ -471,3 +471,80 @@ async def test_item8_objective_control_chat_finds_objective_past_first_100_witho
     assert "No Objective obj_does_not_exist was found for you" in missing_response.text
     missing_offsets = [body["offset"] for kind, body, _pid in paged_commands.requests if kind == "objectives.list"]
     assert missing_offsets == [0, 100, 120]
+
+
+@pytest.mark.asyncio
+async def test_f1_objective_lookup_raises_unavailable_on_stalled_cursor_and_page_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F1: _find_objective_digest never falsely reports 'not found' when next_offset stalls or hits page cap."""
+
+    import logging
+    from assistant_gateway.application import operational_control
+
+    # 1. Non-advancing cursor (next_offset <= offset) -> warning response, NOT 'not found'.
+    class _StalledCursorCommands:
+        async def request(self, kind: str, body: dict[str, object], **_kwargs: object) -> dict[str, object]:
+            assert kind == "objectives.list"
+            return {
+                "outcome": "ok",
+                "objectives": [{"objective_id": "obj_other", "seen_version": "v1"}],
+                "next_offset": int(body.get("offset") or 0),
+            }
+
+    app_stalled, _sessions, reqs_stalled, _mgr, _resp = _application()
+    app_stalled._team_commands = _StalledCursorCommands()  # type: ignore[assignment]
+    with caplog.at_level(logging.WARNING):
+        res_stalled = await app_stalled.stop(
+            GatewayStopControlRequest(
+                session_key="session_control",
+                action="pause_objective",
+                scope="objective",
+                target_objective_id="obj_target",
+                command_text="/pause objective obj_target",
+            )
+        )
+    assert res_stalled.message_level == "warning"
+    assert "non-advancing page cursor" in res_stalled.text
+    assert "No Objective" not in res_stalled.text
+    assert reqs_stalled.statuses == [("corr_control", "failed")]
+    assert "event=gateway_objective_lookup_stalled_cursor" in caplog.text
+
+    # 2. Page-cap exhaustion while next_offset is still non-None -> warning response, NOT 'not found'.
+    monkeypatch.setattr(operational_control, "_MAX_OBJECTIVES_LIST_PAGES", 2)
+
+    class _EndlessPagesCommands:
+        def __init__(self) -> None:
+            self.offsets: list[int] = []
+
+        async def request(self, kind: str, body: dict[str, object], **_kwargs: object) -> dict[str, object]:
+            assert kind == "objectives.list"
+            offset = int(body.get("offset") or 0)
+            self.offsets.append(offset)
+            return {
+                "outcome": "ok",
+                "objectives": [{"objective_id": f"obj_p{offset}", "seen_version": f"v{offset}"}],
+                "next_offset": offset + 1,
+            }
+
+    app_cap, _sessions2, reqs_cap, _mgr2, _resp2 = _application()
+    endless = _EndlessPagesCommands()
+    app_cap._team_commands = endless  # type: ignore[assignment]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res_cap = await app_cap.stop(
+            GatewayStopControlRequest(
+                session_key="session_control",
+                action="pause_objective",
+                scope="objective",
+                target_objective_id="obj_beyond_cap",
+                command_text="/pause objective obj_beyond_cap",
+            )
+        )
+    assert endless.offsets == [0, 1]
+    assert res_cap.message_level == "warning"
+    assert "exceeded 2 pages" in res_cap.text
+    assert "No Objective" not in res_cap.text
+    assert reqs_cap.statuses == [("corr_control", "failed")]
+    assert "event=gateway_objective_lookup_page_cap_reached" in caplog.text
