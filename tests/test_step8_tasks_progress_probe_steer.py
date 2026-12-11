@@ -1737,6 +1737,53 @@ def test_item2_stop_root_tree_counts_only_own_stopped_by_stop_id(
             assert mine_receipt["state"] == "confirmed"
             assert mine_receipt["cancelled_task_count"] == 2
 
+            # 3b. C08: _merge_prior_barriers unseen_ids branch must NOT count a child stopped by another command.
+            from team_services.people import CommandPerson
+
+            _seed_task(
+                repo,
+                task_id="root_merge_x",
+                person_ref=env["alice_ref"],
+                now=clock.now,
+                claim_by=("lead_1", "TeamArchitect", "lead"),
+            )
+            _seed_task(
+                repo,
+                task_id="child_merge_r",
+                root_task_id="root_merge_x",
+                parent_task_id="root_merge_x",
+                person_ref=env["alice_ref"],
+                now=clock.now + timedelta(seconds=1),
+            )
+            # Attempt 1 of req_merge_x wrote its barrier for root + child_merge_r, then crashed before stopping R.
+            assert stopper._record_restart_barrier(
+                root_task_id="root_merge_x",
+                task_ids=["root_merge_x", "child_merge_r"],
+                canonical_user_id="usr_alice",
+                command_id="req_merge_x",
+                reason="first attempt",
+                now=clock.now + timedelta(seconds=2),
+            )
+            # Another command withdrew child_merge_r before req_merge_x retried.
+            await custody_service.stop_task_from_service(
+                "child_merge_r",
+                stop_id="other_cmd:child_merge_r",
+                reason="other stop",
+                cascade_to_subtasks=True,
+                now=clock.now + timedelta(seconds=3),
+            )
+            alice = CommandPerson(person_id="usr_alice", team_id=TEAM, roles=("member",))
+            merged_receipts = await stopper.stop_matching(
+                person=alice,
+                selector={"by": "task", "task_id": "root_merge_x"},
+                command_id="req_merge_x",
+                reason="retry stop",
+            )
+            assert len(merged_receipts) == 1
+            assert merged_receipts[0]["root_task_id"] == "root_merge_x"
+            assert merged_receipts[0]["cancelled_task_count"] == 0
+            assert merged_receipts[0]["stop_signals_sent"] == 1
+
         asyncio.run(_run())
 
         # 4. C04: re-queueing a handed-back row clears stopped_by_stop_id alongside stop_requested_at.
@@ -1869,3 +1916,139 @@ def test_item2_custody_schema_upgrades_stopped_by_stop_id_in_place(
         )
         assert stopped.action == "withdrawn"
         assert stopped.record is not None and stopped.record.stopped_by_stop_id == "cmd_post_upgrade"
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_f14_concurrent_same_steer_id_two_threads_postgres(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 9 / C02 on real PostgreSQL: two threads submitting the same steer_id synchronize right
+    before the custody row lock; one wins (duplicate=False), one loses cleanly via
+    OutcomeAlreadyStored (duplicate=True, zero refusal/UniqueViolation fallback), and
+    exactly one outbox row and one person_steer row are persisted."""
+
+    import threading
+
+    from storage.team_custody_repository import TEAM_PERSON_STEERS_TABLE
+    from team_services.outcomes import CommandOnce
+
+    with backend_storage("postgres", tmp_path) as storage:
+        env = _setup_env(storage, tmp_path)
+        steer = _steer_env(env)
+        repo: TeamCustodyRepository = env["custody_repo"]
+        ops: TaskOperations = steer["ops"]
+        clock: _FakeClock = env["clock"]
+
+        _seed_task(
+            repo,
+            task_id="root_f14_pg_race",
+            person_ref=env["alice_ref"],
+            now=clock.now,
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        claimed_row = repo.get(TEAM, "root_f14_pg_race")
+        assert claimed_row is not None
+
+        steer_id = "steer_pg_concurrent_race"
+        body = _steer_body(steer_id, "root_f14_pg_race", text="Concurrent PostgreSQL guidance")
+        frame = _verify(
+            env,
+            "tasks.steer",
+            body,
+            person_ref=env["alice_ref"],
+            command_id=steer_id,
+        )
+
+        # C02: Place the barrier immediately before the SELECT ... FOR UPDATE row lock inside
+        # accept_person_steering_session so both threads pass every unlocked check before either
+        # acquires the row lock.
+        barrier = threading.Barrier(2)
+        orig_lock = repo._lock_root_and_open_claimed_direct_subtasks_on_conn
+
+        def _barrier_lock(*args: Any, **kwargs: Any) -> Any:
+            barrier.wait(timeout=15)
+            return orig_lock(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "_lock_root_and_open_claimed_direct_subtasks_on_conn", _barrier_lock)
+
+        replies: list[dict[str, Any]] = []
+        refusal_errors: list[Exception] = []
+        errors: list[BaseException] = []
+        results_lock = threading.Lock()
+
+        def _worker() -> None:
+            try:
+                once = CommandOnce.for_frame(
+                    repo,
+                    frame,
+                    team_id=TEAM,
+                    person_id="usr_alice",
+                    clock=lambda: clock.now,
+                    key_taken=lambda _e: {"outcome": "not_allowed", "message": "key taken"},
+                    not_stored={"outcome": "not_started", "message": "not stored"},
+                    logger=ops._logger,
+                    reply_for=lambda payload: {
+                        "outcome": "ok",
+                        "state": "accepted",
+                        "holds_sent": int(payload[1]) if isinstance(payload, tuple) and len(payload) >= 2 else 0,
+                        "duplicate": False,
+                    },
+                )
+                assert once.stored_reply() is None
+                sent: list[Any] = []
+
+                def _attempt() -> dict[str, Any]:
+                    reply_val, entries, _req_id = steer["steering"].accept_guidance(
+                        row=claimed_row,
+                        body=body,
+                        command_outcome=once.outcome,
+                    )
+                    sent.extend(entries)
+                    return reply_val
+
+                def _refusal(err: Exception) -> dict[str, Any]:
+                    with results_lock:
+                        refusal_errors.append(err)
+                    return ops._steer_refusal(err, body)
+
+                reply = once.run(_attempt, _refusal)
+                if not sent and reply.get("outcome") == "ok":
+                    reply = {**reply, "duplicate": True}
+                with results_lock:
+                    replies.append(reply)
+            except BaseException as exc:  # noqa: BLE001 - captured for assertion
+                with results_lock:
+                    errors.append(exc)
+
+        with caplog.at_level(logging.WARNING):
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=30)
+            t2.join(timeout=30)
+
+        assert errors == []
+        # Losing thread MUST serialize on FOR UPDATE and exit via OutcomeAlreadyStored,
+        # never hitting a UniqueViolation / refusal_for / operation_outcome_found_after_failure fallback.
+        assert refusal_errors == []
+        assert "operation_outcome_found_after_failure" not in caplog.text
+        assert len(replies) == 2
+        assert all(r["outcome"] == "ok" and r["state"] == "accepted" for r in replies)
+        assert sorted(bool(r["duplicate"]) for r in replies) == [False, True]
+
+        with repo._connect() as conn:
+            outbox_count = conn.execute(
+                "SELECT COUNT(*) FROM protocol1_durable_outbox WHERE kind = %s",
+                ("task.steer",),
+            ).fetchone()[0]
+            steer_count = conn.execute(
+                f"SELECT COUNT(*) FROM {TEAM_PERSON_STEERS_TABLE} WHERE team_id = %s AND steer_id = %s",
+                (TEAM, steer_id),
+            ).fetchone()[0]
+        assert outbox_count == 1
+        assert steer_count == 1

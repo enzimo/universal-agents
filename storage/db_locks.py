@@ -32,6 +32,7 @@ from id_generation import new_id
 
 _TABLE_IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 _HELD_LOCKS = threading.local()
+_LOGGER = logging.getLogger(__name__)
 
 DEFAULT_LOCK_POLL_SECONDS = 0.02
 
@@ -251,10 +252,44 @@ def acquire_pg_advisory_lease(
         raise
 
 
-def is_pg_advisory_lease_held(lease: PostgresAdvisoryLease) -> bool:
+def is_pg_advisory_lease_held(
+    lease: PostgresAdvisoryLease,
+    *,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Verify the lock connection is open and PostgreSQL still holds this session advisory lock."""
+
     if lease.released or lease.conn is None:
         return False
-    return not bool(getattr(lease.conn, "closed", False))
+    if bool(getattr(lease.conn, "closed", False)):
+        return False
+    unsigned_key = lease.advisory_key & 0xFFFFFFFFFFFFFFFF
+    classid = (unsigned_key >> 32) & 0xFFFFFFFF
+    objid = unsigned_key & 0xFFFFFFFF
+    try:
+        row = lease.conn.execute(
+            "SELECT 1 FROM pg_locks "
+            "WHERE locktype = 'advisory' "
+            "  AND pid = pg_backend_pid() "
+            "  AND objsubid = 1 "
+            "  AND granted "
+            "  AND classid = %s::oid "
+            "  AND objid = %s::oid",
+            (classid, objid),
+        ).fetchone()
+        lease.conn.commit()
+        return row is not None
+    except Exception as exc:
+        (logger or _LOGGER).warning(
+            "PostgreSQL advisory lease check failed; treating lock as lost. "
+            "event=pg_advisory_lease_check_failed lock_key=%s error_type=%s error=%s",
+            lease.lock_key,
+            type(exc).__name__,
+            exc,
+        )
+        with contextlib.suppress(Exception):
+            lease.conn.rollback()
+        return False
 
 
 def release_pg_advisory_lease(

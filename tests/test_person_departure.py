@@ -2099,3 +2099,126 @@ def test_restore_during_nats_reconnect_reports_unconfirmed_and_sweep_restores_he
     # Repeat sweep is a clean no-op once the held rows are back.
     second = world.run(settle_departed_people_with_deps(world.departure_deps))
     assert second.problems == []
+
+
+@pytest.mark.postgres
+def test_item3_pg_advisory_lease_held_detects_terminated_closed_and_unlocked_backend_postgres(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Item 3 / C05 on real PostgreSQL: is_pg_advisory_lease_held verifies pg_locks (positive & negative keys),
+    keeps the lock connection idle, and returns False on pg_terminate_backend, close(), or unlock."""
+
+    import logging
+    import os
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.config import resolve_storage_settings
+    from storage.db_locks import (
+        acquire_pg_advisory_lease,
+        is_pg_advisory_lease_held,
+        pg_advisory_key,
+        release_pg_advisory_lease,
+    )
+    from storage.person_departure_repository import PersonDepartureRepository
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN required")
+
+    # Find one positive and one negative signed int64 advisory key so both MSB=0 and MSB=1 are verified.
+    pos_key_name = next(f"pos_{i}" for i in range(200) if pg_advisory_key("item3", f"pos_{i}") > 0)
+    neg_key_name = next(f"neg_{i}" for i in range(200) if pg_advisory_key("item3", f"neg_{i}") < 0)
+
+    test_logger = logging.getLogger("test.item3.pg_locks")
+
+    # 1. Positive and negative keys both report held=True and keep connection state == 'idle'.
+    for key_name in (pos_key_name, neg_key_name):
+        lease = acquire_pg_advisory_lease(
+            lambda: connect_postgres(dsn),
+            namespace="item3",
+            lock_key=key_name,
+            owner_prefix="item3",
+            timeout_seconds=2.0,
+            timeout_exc_cls=TimeoutError,
+            timeout_message="timeout",
+        )
+        try:
+            assert lease.conn.closed is False
+            assert is_pg_advisory_lease_held(lease, logger=test_logger) is True
+            pid_row = lease.conn.execute("SELECT pg_backend_pid()").fetchone()
+            lease.conn.commit()
+            assert pid_row is not None
+            backend_pid = int(pid_row[0])
+            with connect_postgres(dsn) as observer:
+                state_row = observer.execute(
+                    "SELECT state FROM pg_stat_activity WHERE pid = %s",
+                    (backend_pid,),
+                ).fetchone()
+            assert state_row is not None and state_row[0] == "idle"
+        finally:
+            release_pg_advisory_lease(lease, logger=test_logger, event_name="test_item3_release")
+        assert is_pg_advisory_lease_held(lease, logger=test_logger) is False
+
+    # 2. Explicit unlock on the same connection causes pg_locks check to return False.
+    unlock_lease = acquire_pg_advisory_lease(
+        lambda: connect_postgres(dsn),
+        namespace="item3",
+        lock_key=f"unlock_{uuid4().hex[:8]}",
+        owner_prefix="item3",
+        timeout_seconds=2.0,
+        timeout_exc_cls=TimeoutError,
+        timeout_message="timeout",
+    )
+    try:
+        assert is_pg_advisory_lease_held(unlock_lease, logger=test_logger) is True
+        unlock_lease.conn.execute("SELECT pg_advisory_unlock(%s)", (unlock_lease.advisory_key,))
+        unlock_lease.conn.commit()
+        assert is_pg_advisory_lease_held(unlock_lease, logger=test_logger) is False
+    finally:
+        release_pg_advisory_lease(unlock_lease, logger=test_logger, event_name="test_item3_unlock")
+
+    # 3. Client-side close() flips PostgresConnection.closed to True and returns False.
+    close_lease = acquire_pg_advisory_lease(
+        lambda: connect_postgres(dsn),
+        namespace="item3",
+        lock_key=f"close_{uuid4().hex[:8]}",
+        owner_prefix="item3",
+        timeout_seconds=2.0,
+        timeout_exc_cls=TimeoutError,
+        timeout_message="timeout",
+    )
+    try:
+        assert is_pg_advisory_lease_held(close_lease, logger=test_logger) is True
+        close_lease.conn.close()
+        assert close_lease.conn.closed is True
+        assert is_pg_advisory_lease_held(close_lease, logger=test_logger) is False
+    finally:
+        release_pg_advisory_lease(close_lease, logger=test_logger, event_name="test_item3_close")
+
+    # 4. Server-side pg_terminate_backend on a real PersonDepartureRepository lock returns False and logs warning (C05).
+    schema = f"item3_lock_{uuid4().hex[:12]}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    try:
+        settings = resolve_storage_settings(
+            {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+        )
+        dep_repo = PersonDepartureRepository(settings)
+        with dep_repo.person_departure_lock(TEAM, MIA) as lease:
+            assert dep_repo.is_person_departure_lease_held(lease) is True
+            assert lease._pg_lease is not None
+            pid_row = lease._pg_lease.conn.execute("SELECT pg_backend_pid()").fetchone()
+            lease._pg_lease.conn.commit()
+            assert pid_row is not None
+            lock_pid = int(pid_row[0])
+            with connect_postgres(dsn) as killer:
+                killer.execute("SELECT pg_terminate_backend(%s)", (lock_pid,))
+                killer.commit()
+            with caplog.at_level(logging.WARNING, logger="storage.db_locks"):
+                assert dep_repo.is_person_departure_lease_held(lease) is False
+            assert "event=pg_advisory_lease_check_failed" in caplog.text
+            assert lease.lock_key in caplog.text
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
