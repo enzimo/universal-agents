@@ -1753,3 +1753,182 @@ async def test_c07_open_session_recovers_when_kept_unowned_partition_is_claimed_
     assert old_row is not None and old_row.status == STABLE_IDENTITY_RETIRED
     assert new_row is not None and new_row.status == STABLE_IDENTITY_ACTIVE and new_row.agent_id == new_id
     assert "event=agent_host_lost_partition_id_reassigned" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rename_and_wait_settles(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C09: Once TaskManager holds tasks (or _runtime_identity_frozen is set), _recover_lost_partition_agent_id
+    must refuse in-place renaming without mutating agent_stable_identities or agent.id; adopt failures are
+    caught cleanly; wait_for_initial_identity_settlement bounds startup wait and wakes on settle or exit."""
+
+    import concurrent.futures
+    import logging
+    from custom_agents.agent_host import wait_for_initial_identity_settlement
+    from custom_agents.runtime_state_store import RuntimeStateStore
+    from custom_agents.stable_agent_identity import ROLE_LEAD, lead_identity_slot
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE
+
+    cluster = _SignedCluster(tmp_path / "c09-guard")
+    cluster.issue_host("lead", roles=("lead_host", "worker_host"), agent_types=("TeamLead",), session_limit=4)
+    host = _FakeMessageHost(cluster, "lead", credentials_issued=False)
+    host.profile = HostProfile("lead", (TEAM,), ("lead_host", "worker_host"), ("TeamLead",), 4)
+    db_path = str(tmp_path / "c09.db")
+    store = RuntimeStateStore(
+        storage_settings=StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    )
+
+    slot = lead_identity_slot("lead")
+    kept_id = draw_agent_id(TEAM, {5}, PARTITIONS, prefix="leadc09")
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime="lead",
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=kept_id,
+    )
+
+    # Real TaskManager holding 1 task under kept_id (proving set_owner_identity would raise ValueError!).
+    tm = TaskManager(db_path=db_path)
+    tm.set_owner_identity(kept_id, "Lead", TEAM, "TeamLead")
+    tm.add_task(
+        Task(task_id="task_c09_1", task_type=MessageMetaType.REQUEST, problem_statement="Active work"),
+        MessageHeader(from_agent_id="gateway", to_routing_path=kept_id),
+        MessageMeta(),
+        owner_person_id="usr_alice",
+    )
+    assert len(tm.task_state.tasks) == 1
+
+    process = AgentProcessHost(
+        cluster.layout,
+        host.profile,
+        TEAM,
+        logger=logging.getLogger("test.c09.guard"),
+        refused_retry_seconds=(0.01, 0.05),
+    )
+    process.host = host  # type: ignore[assignment]
+    process.loop = asyncio.get_running_loop()
+    process._joined, process._stop = asyncio.Event(), asyncio.Event()
+    process._joined.set()
+    process._partition_wake = asyncio.Event()
+    process.partitions = HostPartitionTracker(host, TEAM)
+    k0, raw0 = cluster.sign_partition_owner(0, state=OWNED, host="lead")
+    k5, raw5 = cluster.sign_partition_owner(5, state=OWNED, host="worker-2")
+    await process.partitions.apply_event(k0, raw0)
+    await process.partitions.apply_event(k5, raw5)
+
+    agent = SimpleNamespace(
+        id=kept_id,
+        name=f"Lead-{kept_id[-4:]}",
+        team_id=TEAM,
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_fields_set=set(),
+        _worker_launch=None,
+        _runtime_loop=asyncio.get_running_loop(),
+        task_manager=tm,
+        _recovered_previous_agent_ids=[],
+    )
+    hosted = _HostedAgent(agent, "TeamLead", DEFINITION)
+    hosted.left = asyncio.Event()
+    process.agents[kept_id] = hosted
+
+    # 1. Populated TaskManager: _recover_lost_partition_agent_id refuses cleanly without touching DB or agent.id.
+    with caplog.at_level(logging.WARNING, logger="test.c09.guard"):
+        ok1 = await process._recover_lost_partition_agent_id(
+            hosted, {"outcome": "partition_not_owned", "partition": 5}
+        )
+        ok2 = await process._recover_lost_partition_agent_id(
+            hosted, {"outcome": "partition_not_owned", "partition": 5}
+        )
+    assert ok1 is False and ok2 is False
+    assert agent.id == kept_id
+    active_row = store.get_stable_agent_identity(team_id=TEAM, identity_slot=slot)
+    assert active_row is not None and active_row.agent_id == kept_id and active_row.status == STABLE_IDENTITY_ACTIVE
+    skip_logs = [
+        r for r in caplog.records if "event=agent_host_lost_partition_rename_skipped_after_startup" in r.getMessage()
+    ]
+    assert len(skip_logs) == 1  # deduplicated per (agent, partition, owner_host)
+
+    # 2. _runtime_identity_frozen=True with empty TaskManager also skips cleanly.
+    empty_agent = SimpleNamespace(
+        id=kept_id,
+        name="Lead",
+        team_id=TEAM,
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_fields_set=set(),
+        _worker_launch=None,
+        _runtime_loop=asyncio.get_running_loop(),
+        _runtime_identity_frozen=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, task_state=SimpleNamespace(tasks={})),
+    )
+    hosted_frozen = _HostedAgent(empty_agent, "TeamLead", DEFINITION)
+    hosted_frozen.left = asyncio.Event()
+    process.agents[kept_id] = hosted_frozen
+    assert await process._recover_lost_partition_agent_id(
+        hosted_frozen, {"outcome": "partition_not_owned", "partition": 5}
+    ) is False
+    assert empty_agent.id == kept_id
+
+    # 3. _adopt_agent_id raising is caught and returns False instead of crashing _open_session.
+    caplog.clear()
+    failing_agent = SimpleNamespace(
+        id=kept_id,
+        name="Lead",
+        team_id=TEAM,
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_fields_set=set(),
+        _worker_launch=None,
+        _runtime_loop=asyncio.get_running_loop(),
+        task_manager=SimpleNamespace(runtime_state_store=store, task_state=SimpleNamespace(tasks={})),
+        _adopt_agent_id=lambda _nid: (_ for _ in ()).throw(ValueError("simulated adopt failure")),
+    )
+    hosted_fail = _HostedAgent(failing_agent, "TeamLead", DEFINITION)
+    hosted_fail.left = asyncio.Event()
+    process.agents[kept_id] = hosted_fail
+    with caplog.at_level(logging.WARNING, logger="test.c09.guard"):
+        assert await process._apply_reassigned_agent_id(
+            hosted_fail,
+            old_id=kept_id,
+            new_id="lead_new_fail",
+            lost_partition=5,
+            new_partition=0,
+            owner_host="worker-2",
+        ) is False
+    assert hosted_fail.adopting_new_id is None
+    assert "event=agent_host_lost_partition_adopt_failed" in caplog.text
+
+    # 4. wait_for_initial_identity_settlement skips when not pending, wakes on settle, and wakes on _should_exit.
+    no_wait_agent = SimpleNamespace(_protocol1_pending_unowned_claim=False)
+    await asyncio.wait_for(wait_for_initial_identity_settlement(no_wait_agent, timeout_seconds=5.0), timeout=0.2)
+
+    fut_ok: concurrent.futures.Future[None] = concurrent.futures.Future()
+    waiting_agent = SimpleNamespace(
+        _protocol1_pending_unowned_claim=True,
+        _protocol1_identity_settled=fut_ok,
+        _should_exit=asyncio.Event(),
+    )
+    asyncio.get_running_loop().call_later(0.03, fut_ok.set_result, None)
+    await asyncio.wait_for(wait_for_initial_identity_settlement(waiting_agent, timeout_seconds=5.0), timeout=0.5)
+    assert waiting_agent._protocol1_pending_unowned_claim is False
+
+    fut_exit: concurrent.futures.Future[None] = concurrent.futures.Future()
+    exit_ev = asyncio.Event()
+    exiting_agent = SimpleNamespace(
+        _protocol1_pending_unowned_claim=True,
+        _protocol1_identity_settled=fut_exit,
+        _should_exit=exit_ev,
+    )
+    asyncio.get_running_loop().call_later(0.03, exit_ev.set)
+    await asyncio.wait_for(wait_for_initial_identity_settlement(exiting_agent, timeout_seconds=5.0), timeout=0.5)
+    assert exiting_agent._protocol1_pending_unowned_claim is False

@@ -8454,7 +8454,25 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   `handover_seconds`; 3: old host renews with `new_nats_public_key` omitting the partition
   and authority revokes the old key where supported; 4: `owned` written for the new host
   with group placement moves after revocation or `credential_lifetime_seconds +
-  clock_skew_seconds`). Cut-off and retired hosts release all partitions at once, while a
+  clock_skew_seconds`). On fresh or upgraded starts in `run-team-services`, `PartitionService`
+  uses an internal startup spread settle window (5.0 s quiet window after the last host join,
+  30.0 s maximum cap; 0.0 s default on `PartitionService` and `serve_team` for deterministic
+  tests): while settling, each newly joined host owning zero partitions immediately receives
+  one starter partition so `wait_for_usable_partition()` unblocks without delay, occupied
+  partitions assign immediately, and `sessions.open` on an unowned partition immediately claims
+  only that partition for the requesting host (paired with `stable_agent_identity.py` keeping
+  unique unowned prior/persisted IDs and `AgentProcessHost` settling lost unowned claims before
+  runtime recovery); once the settle window expires, remaining unowned partitions spread evenly
+  across all joined hosts in one pass with zero startup handovers or NATS revocations. Hosts
+  joining after the 30 s startup cap still trigger one-at-a-time connected empty-partition
+  rebalancing (preserving Protocol 1.0's no-overlapping-release invariant); empty rebalancing
+  iterates from the highest partition number downward and skips partitions assigned within a
+  10.0 s recent-assignment grace window (`empty_rebalance_grace_seconds`) to mitigate the
+  draw-to-open race. On the host side, `AgentProcessHost._renew_for_partitions` treats verified
+  transient `RequestRefused(invalid_body, /body/partitions)` responses as ownership-changed
+  races (concise `INFO`, escalating to `WARNING` on unchanged repeats and `ERROR` after 5
+  consecutive unchanged failures) while re-raising structural refusals. Cut-off and retired
+  hosts release all partitions at once, while a
   host on another contract keeps occupied partitions until its agents finish draining so
   control commands stay reachable. A forged host record in `UA1_HOSTS` cannot immediately
   evict a live host before its last verified liveness record expires. If a receiving host

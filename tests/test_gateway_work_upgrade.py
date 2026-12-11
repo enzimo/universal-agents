@@ -3790,3 +3790,89 @@ async def test_a4_c05_temporary_legacy_nats_connect_polls_quietly_and_fails_fast
         r.levelno == logging.WARNING and "event=gateway_work_upgrade_legacy_nats_error" in r.getMessage()
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_live_a4_bundled_legacy_global_account_drain_emits_no_connection_refused_error(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A4 live against real nats-server 2.15.3: _drain_bundled_legacy_global_account mounts and drains
+    a real pre-0.10 $G JetStream store with zero nats-py ERROR / ConnectionRefusedError tracebacks."""
+
+    import logging
+    import shutil
+    import subprocess
+    from docker.nats_service import stop_local_nats
+    from instance_upgrades import gateway_work as gw_mod
+
+    nats_bin = shutil.which("nats-server")
+    if nats_bin is None:
+        pytest.skip("nats-server binary not on PATH")
+
+    # Seed a genuine pre-0.10 $G JetStream store containing 1 legacy work message.
+    seed_store = tmp_path / "bundled-nats-data"
+    seed_store.mkdir()
+    seed_port = gw_mod._pick_free_loopback_port()
+    seed_log = tmp_path / "seed.log"
+    seed_conf = tmp_path / "seed.conf"
+    seed_conf.write_text(
+        json.dumps({"host": "127.0.0.1", "port": seed_port, "jetstream": {"store_dir": str(seed_store)}}) + "\n",
+        encoding="utf-8",
+    )
+    with seed_log.open("wb") as fh:
+        seed_proc = subprocess.Popen(
+            [nats_bin, "-c", str(seed_conf)],
+            stdout=fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        seed_nc = await gw_mod._connect_temporary_legacy_nats(
+            proc=seed_proc,
+            port=seed_port,
+            token="",
+            log_path=seed_log,
+            timeout_seconds=10.0,
+        )
+        try:
+            js = seed_nc.jetstream()
+            work_stream = f"{TEAM.upper()}_WORK"
+            await js.add_stream(name=work_stream, subjects=[f"{TEAM}.>"])
+            await js.publish(
+                f"{TEAM}.agent.lead_1.work",
+                json.dumps({"msg_content": {"message_class": "Task", "task_id": "t_live_g"}}).encode("utf-8"),
+            )
+            await seed_nc.flush()
+        finally:
+            await seed_nc.close()
+    finally:
+        stop_local_nats(seed_proc, logger=logging.getLogger("test.seed"))
+
+    legacy_g_dir = seed_store / "jetstream" / "$G"
+    assert legacy_g_dir.is_dir()
+
+    # Now drain the staged $G store through _drain_bundled_legacy_global_account and capture ERROR logs.
+    fake_dlq_js = _FakeStreamJS()
+    setter = DeadLetterSetter(_fake_live_host(fake_dlq_js))
+
+    async def _get_setter() -> Any:
+        return setter
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        set_aside, _del_c, del_s, issues = await gw_mod._drain_bundled_legacy_global_account(
+            legacy_g_dir=legacy_g_dir,
+            dlq_js=fake_dlq_js,
+            setter_factory=_get_setter,
+            team_id=TEAM,
+            subject_prefix=TEAM,
+            now=NOW,
+        )
+
+    assert set_aside == 1
+    assert del_s == 1
+    assert len(issues) == 1
+    assert not legacy_g_dir.exists()
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+    assert "ConnectionRefusedError" not in caplog.text
