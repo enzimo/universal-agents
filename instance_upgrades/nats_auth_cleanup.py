@@ -46,7 +46,7 @@ from docker.nats_service import (
     local_nats_enabled_from_env,
 )
 from instance_upgrades.protocol1_ids import load_saved_for_check
-from internal_credentials import merge_env_file, remove_env_file_keys
+from internal_credentials import remove_env_file_keys
 from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.transport import (
     REMOVED_NATS_AUTH_ENV_VARS,
@@ -242,7 +242,6 @@ def cleanup_bundled_nats_auth_env_file(
         log_context="during bundled NATS upgrade",
         event="upgrade_removed_nats_auth_env_vars",
         logger=logger,
-        merger=merge_env_file,
     )
 
 

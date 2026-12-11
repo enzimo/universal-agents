@@ -11,7 +11,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 from urllib.parse import quote
 
 LOGGER = logging.getLogger(__name__)
@@ -343,7 +343,6 @@ def remove_env_file_keys(
     log_context: str,
     event: str,
     logger: logging.Logger,
-    merger: Callable[..., dict[str, str]] | None = None,
 ) -> list[str]:
     """Strip assignment lines for ``names`` from ``env_path`` in place and log variable names only.
 
@@ -372,9 +371,8 @@ def remove_env_file_keys(
     if not seen:
         return []
     ordered_found = [name for name in removed_names if name in seen]
-    merge_fn = merge_env_file if merger is None else merger
     try:
-        merge_fn(env_path, {}, remove_keys=removed_names)
+        merge_env_file(env_path, {}, remove_keys=removed_names)
     except OSError as exc:
         names_text = ", ".join(ordered_found)
         raise ValueError(

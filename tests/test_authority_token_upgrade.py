@@ -3328,7 +3328,7 @@ def test_cleanup_removed_signing_key_env_file_and_strip_ambient_helpers(
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "instance_upgrades.authority_tokens.merge_env_file",
+        "internal_credentials.merge_env_file",
         lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("read-only file system")),
     )
     with pytest.raises(

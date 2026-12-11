@@ -2186,7 +2186,7 @@ they are; each needs to be linked to its tool once.
     ```
 
     When upgrading from 0.9, see [Upgrading](upgrading.md) for the one-time
-    authority-token conversion and removal of obsolete signing-key variables.
+    authority-token conversion and automatic cleanup of obsolete signing-key variables.
 
 2. Start Universal Agents. If installed MCP connection records still carry
     credential binding data (every install from before this version that has

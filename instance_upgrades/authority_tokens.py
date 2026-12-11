@@ -14,8 +14,15 @@ This module runs once at the first start of 0.10 (plan 13C.9, decision 90):
   (``InstanceLayout.authority_tokens_upgrade_path``) without touching NATS. If any
   removed 0.9 signing-key variable (or ``*_FILE`` form) is set, it is accepted once on
   this first start (the launcher withholds it from every runtime service) and startup
-  logs a warning naming the variables to remove before the next restart. From the next
-  start on, once the marker exists, removed signing-key variables are refused immediately.
+  logs ``event=authority_token_conversion_remove_old_keys``. Once marked complete (and
+  no pending report remains), the launcher removes retired signing-key lines from
+  ``team.env`` in place (``cleanup_removed_signing_key_env_file``,
+  ``event=upgrade_removed_signing_key_env_vars``) without deleting referenced key files.
+  On subsequent starts, the launchers self-heal any remaining ``team.env`` entries and
+  strip leftover container-environment / Docker-secret signing-key variables in memory
+  with a warning (``strip_ambient_removed_signing_key_env``,
+  ``event=upgrade_ignored_removed_signing_key_env_vars``), while ``build_process_env``
+  and individually started runtime processes refuse them fail-closed.
 - **Upgraded 0.9.x installs (marker missing, legacy rows present):** the headless
   launcher runs ``assistant_cli.py upgrade authority-tokens --config <path>`` after
   ``installation-authority`` is ready and before ``team-services``, ``secure_tool_broker``,
@@ -77,7 +84,7 @@ from custom_messages.wire.kinds import AUTHORITY_TOKEN_MAX_SECONDS
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
 from env_secrets import get_env_with_file_fallback
-from internal_credentials import merge_env_file, remove_env_file_keys
+from internal_credentials import remove_env_file_keys
 from runtime_settings.security import (
     present_removed_signing_key_env_vars,
     removed_signing_key_env_names,
@@ -2062,7 +2069,6 @@ def cleanup_removed_signing_key_env_file(
         log_context="after authority-tokens upgrade",
         event="upgrade_removed_signing_key_env_vars",
         logger=logger,
-        merger=merge_env_file,
     )
 
 
