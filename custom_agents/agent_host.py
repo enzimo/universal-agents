@@ -163,6 +163,8 @@ SESSION_REFUSED_CODE = "session_refused"  # an outcome this release does not kno
 TYPE_NOT_GRANTED_CODE = "session_type_not_granted"
 # Its type's name does not fit a certificate (``joining.AGENT_TYPE_PATTERN``).
 TYPE_NOT_CERTIFIABLE_CODE = "agent_type_not_certifiable"
+# The agent's partition could not be included in this host's scoped NATS credential (C11).
+PARTITION_CREDENTIAL_UNAVAILABLE_CODE = "partition_credential_unavailable"
 # More agents without a session than a host record lists: the last component stands for the rest.
 MORE_AGENTS_COMPONENT, MORE_AGENTS_CODE = "more-agents", "sessions_refused"
 # Each code above in words, for people who see an agent without a session (a restart's review).
@@ -172,6 +174,7 @@ WITHOUT_SESSION_REASONS = {
     REFUSAL_CODES["limit_reached"]: "its host already runs as many agents as it may",
     REFUSAL_CODES["runtime_error"]: "the team services could not open its session",
     REFUSAL_CODES["partition_not_owned"]: "its partition is not owned by its host",
+    PARTITION_CREDENTIAL_UNAVAILABLE_CODE: "its partition credential is not available on its host",
     SESSION_REFUSED_CODE: "its session was refused",
     TYPE_NOT_GRANTED_CODE: "its host was not granted its type",
     TYPE_NOT_CERTIFIABLE_CODE: "its type's name cannot have a session",
@@ -1442,6 +1445,24 @@ class AgentProcessHost:
         self._sync_directory(hosted)
         await self._hold_session(hosted)
 
+    async def _release_unserved_session(self, hosted: _HostedAgent) -> None:
+        """Close a session that opened before its partition credential was ready, keeping the agent attached (C11)."""
+
+        assert self.host is not None
+        session = hosted.session
+        agent_id = str(hosted.agent.id)
+        hosted.session = None
+        if self.host.live is not None:
+            self.host.live.identity = self.host.live.identity.without_session(agent_id)
+        if session is None or session in hosted.closed_sessions:
+            return
+        if session not in hosted.closing_sessions:
+            self._pending_closes[session] = (agent_id, "failed")
+            hosted.closing_sessions.add(session)
+        await self._try_close(session)
+        if session not in self._pending_closes:
+            hosted.closed_sessions.add(session)
+
     async def _hold_session(self, hosted: _HostedAgent) -> None:
         """Open the agent's session, asking again until it opens, the agent leaves or the host stops; then serve it."""
 
@@ -1450,34 +1471,55 @@ class AgentProcessHost:
             return
         hosted.opening = True
         try:
-            opened = await self._open_session(hosted)
+            retry_delay = self.refused_retry_seconds[0]
+            cred_failures = 0
+            while self._attached(hosted):
+                opened = await self._open_session(hosted)
+                agent_id = str(hosted.agent.id)
+                if not opened:
+                    return
+                if self._cleanup_needed and self._cleanup_wake is not None:
+                    self._cleanup_wake.set()
+                if self.agents.get(agent_id) is not hosted:  # the agent left while its session was opening
+                    await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
+                    return
+                cred_failure = await self._ensure_partition_credential_for_agent(hosted)
+                if cred_failure is not None:
+                    if self.agents.get(agent_id) is not hosted:
+                        await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
+                        return
+                    if not self._attached(hosted):
+                        await self._release_unserved_session(hosted)
+                        return
+                    code, message, allow_immediate_retry = cred_failure
+                    if allow_immediate_retry and cred_failures == 0:
+                        wait_delay = 0.0
+                    else:
+                        if cred_failures > 0:
+                            retry_delay = min(retry_delay * 2, self.refused_retry_seconds[1])
+                        wait_delay = retry_delay
+                    cred_failures += 1
+                    self._refused(hosted, code, message, retry_in=wait_delay)
+                    await self._release_unserved_session(hosted)
+                    if wait_delay > 0.0:
+                        await self._pause(hosted, wait_delay)
+                    continue
+                assert self.host.live is not None
+                if hosted.subscription is None:
+                    receiver = Receiver(self.host.identity.installation, self.team, "agent", agent_id, self.profile.runtime)
+                    hosted.subscription = await self.host.live.serve(AGENT_ADDRESS, receiver, self._handler_for(hosted),
+                                                                     agent=agent_id)
+                if self.agents.get(agent_id) is not hosted:
+                    # Detach may have completed while serve was subscribing. Close that new
+                    # subscription too and never publish a record after the removal.
+                    await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
+                    return
+                hosted.written = None  # its record names the session it holds now
+                await self._write_record(hosted)
+                self._start_work_bridge(hosted)
+                return
         finally:
             hosted.opening = False
-        agent_id = str(hosted.agent.id)
-        if not opened:
-            return
-        if self._cleanup_needed and self._cleanup_wake is not None:
-            self._cleanup_wake.set()
-        if self.agents.get(agent_id) is not hosted:  # the agent left while its session was opening
-            await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
-            return
-        if not await self._ensure_partition_credential_for_agent(hosted):
-            if self.agents.get(agent_id) is not hosted:
-                await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
-            return
-        assert self.host.live is not None
-        if hosted.subscription is None:
-            receiver = Receiver(self.host.identity.installation, self.team, "agent", agent_id, self.profile.runtime)
-            hosted.subscription = await self.host.live.serve(AGENT_ADDRESS, receiver, self._handler_for(hosted),
-                                                             agent=agent_id)
-        if self.agents.get(agent_id) is not hosted:
-            # Detach may have completed while serve was subscribing. Close that new
-            # subscription too and never publish a record after the removal.
-            await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
-            return
-        hosted.written = None  # its record names the session it holds now
-        await self._write_record(hosted)
-        self._start_work_bridge(hosted)
 
     async def _refresh_partition_record_from_kv(self, partition: int) -> Optional[OwnedPartition]:
         """Actively read and verify ``partition``'s ownership record from ``UA1_PLACEMENT`` into ``self.partitions`` (F1, F3)."""
@@ -1517,24 +1559,31 @@ class AgentProcessHost:
             and part in frozenset(getattr(host, "credential_partitions", frozenset()))
         )
 
-    async def _ensure_partition_credential_for_agent(self, hosted: _HostedAgent) -> bool:
-        """Wait for the host's rotated NATS JWT to include this agent's partition before serving it (F1)."""
+    async def _ensure_partition_credential_for_agent(
+        self,
+        hosted: _HostedAgent,
+    ) -> Optional[tuple[str, str, bool]]:
+        """Wait for the host's rotated NATS JWT to include this agent's partition before serving it (F1, C11, C13).
+
+        Returns ``None`` when the credential is ready, or ``(refusal_code, message, allow_immediate_retry)``
+        when waiting cannot succeed.
+        """
 
         host = self.host
         tracker = self.partitions
         if host is None or tracker is None or not getattr(host, "credentials_issued", False):
-            return True
+            return None
         assert self._stop is not None
         agent_id = str(hosted.agent.id)
         part = agent_partition(self.team, agent_id, tracker.partition_count_snapshot)
         if self._partition_credential_ready(part):
-            return True
+            return None
         if self._credential_changed is None:
             self._credential_changed = asyncio.Event()
 
         while self._attached(hosted):
             if self._partition_credential_ready(part):
-                return True
+                return None
             if part in tracker.rejected_partitions:
                 self.logger.warning(
                     "Partition %s was rejected as credential_too_large after sessions.open; "
@@ -1545,21 +1594,36 @@ class AgentProcessHost:
                     agent_id,
                     part,
                 )
-                return False
+                return (
+                    PARTITION_CREDENTIAL_UNAVAILABLE_CODE,
+                    f"Partition {part} did not fit this host's NATS credential.",
+                    False,
+                )
             record = tracker.partition_record(part)
             if record is None or record.state != OWNED or record.host != self.profile.runtime:
                 record = await self._refresh_partition_record_from_kv(part)
             if record is not None and record.state == OWNED and record.host != self.profile.runtime:
-                return False
-            if self._task is None or self._task.done():
-                await self._sync_partitions_once()
-                if self._partition_credential_ready(part):
-                    return True
-            elif self._partition_wake is not None:
+                self.logger.warning(
+                    "Partition %s became owned by another host before this host's NATS credential rotated; "
+                    "closing the unserved session and retrying. "
+                    "event=agent_host_partition_owner_changed_before_credential "
+                    "runtime=%s agent=%s partition=%s owner_host=%s",
+                    part,
+                    self.profile.runtime,
+                    agent_id,
+                    part,
+                    record.host,
+                )
+                return (
+                    REFUSAL_CODES["partition_not_owned"],
+                    f"Partition {part} is now owned by host {record.host}.",
+                    True,
+                )
+            if self._partition_wake is not None:
                 self._partition_wake.set()
             self._credential_changed.clear()
             if self._partition_credential_ready(part):
-                return True
+                return None
             waiters: list[asyncio.Event] = [self._credential_changed, self._stop, self._drain_started]
             if hosted.left is not None:
                 waiters.append(hosted.left)
@@ -1567,7 +1631,7 @@ class AgentProcessHost:
                 await asyncio.wait_for(_first_of(*waiters), timeout=0.25)
             except asyncio.TimeoutError:
                 pass
-        return False
+        return (PARTITION_CREDENTIAL_UNAVAILABLE_CODE, "Host stopped or agent detached before credential rotated.", False)
 
     def _attached(self, hosted: _HostedAgent) -> bool:
         """Whether to keep asking for the agent's session: it is attached, the host runs and does not drain."""
@@ -2845,6 +2909,8 @@ class AgentProcessHost:
             if outcome.ok:
                 self._reset_partition_refusal_tracking()
                 self.partitions.refresh_usable()
+                if self._credential_changed is not None:
+                    self._credential_changed.set()
                 return True
             if outcome.credential_too_large:
                 newly_added = sorted(working - current)
@@ -2862,6 +2928,8 @@ class AgentProcessHost:
                     )
                     return False
                 self.partitions.mark_rejected(drop)
+                if self._credential_changed is not None:
+                    self._credential_changed.set()
                 self.logger.warning(
                     "Partition %s did not fit this host's NATS credential; marking it unhealthy and renewing without it. "
                     "event=agent_host_partition_credential_too_large runtime=%s partition=%s message=%s",
@@ -3402,7 +3470,16 @@ async def _freeze_runtime_identity_atomically(agent: Any, *, rename_grace_second
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0.0:
             with lock:
+                still_renaming = bool(getattr(agent, "_runtime_identity_renaming", False))
                 setattr(agent, "_runtime_identity_frozen", True)
+            if still_renaming:
+                _LOGGER.warning(
+                    "Forced runtime identity freeze while an in-place stable-ID rename was still active; "
+                    "the pending rename will be rejected on the agent loop. "
+                    "event=agent_runtime_identity_freeze_forced_during_rename agent=%s grace_seconds=%.2f",
+                    getattr(agent, "id", None),
+                    float(rename_grace_seconds),
+                )
             return
         await asyncio.sleep(min(0.01, remaining))
 

@@ -696,7 +696,10 @@ async def test_live_operator_mode_full_lifecycle_handover_step2_rotation_and_cro
                 return sorted(owned)
 
             # worker-1 owns all 8 partitions initially.
-            await _wait_until(lambda: _partitions_of(w1_host, w1_rt), timeout=15.0)
+            async def _w1_owns_all() -> bool:
+                return len(await _partitions_of(w1_host, w1_rt)) == PARTITIONS
+
+            await _wait_until(_w1_owns_all, timeout=15.0)
             w1_initial_parts = await _partitions_of(w1_host, w1_rt)
             assert len(w1_initial_parts) == PARTITIONS
             # Renew worker-1 requesting all 8 owned partitions so its JWT grants access to them.
