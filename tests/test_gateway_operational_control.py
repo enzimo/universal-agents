@@ -548,3 +548,33 @@ async def test_f1_objective_lookup_raises_unavailable_on_stalled_cursor_and_page
     assert "No Objective" not in res_cap.text
     assert reqs_cap.statuses == [("corr_control", "failed")]
     assert "event=gateway_objective_lookup_page_cap_reached" in caplog.text
+
+    # 3. Non-integer next_offset cursor (C12) -> warning response, NOT 'not found' or unhandled ValueError.
+    class _InvalidCursorCommands:
+        async def request(self, kind: str, body: dict[str, object], **_kwargs: object) -> dict[str, object]:
+            del body
+            assert kind == "objectives.list"
+            return {
+                "outcome": "ok",
+                "objectives": [{"objective_id": "obj_other", "seen_version": "v1"}],
+                "next_offset": "abc",
+            }
+
+    app_invalid, _sessions3, reqs_invalid, _mgr3, _resp3 = _application()
+    app_invalid._team_commands = _InvalidCursorCommands()  # type: ignore[assignment]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res_invalid = await app_invalid.stop(
+            GatewayStopControlRequest(
+                session_key="session_control",
+                action="pause_objective",
+                scope="objective",
+                target_objective_id="obj_bad_cursor",
+                command_text="/pause objective obj_bad_cursor",
+            )
+        )
+    assert res_invalid.message_level == "warning"
+    assert "invalid page cursor" in res_invalid.text
+    assert "No Objective" not in res_invalid.text
+    assert reqs_invalid.statuses == [("corr_control", "failed")]
+    assert "event=gateway_objective_lookup_invalid_cursor" in caplog.text
