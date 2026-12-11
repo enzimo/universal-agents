@@ -8482,7 +8482,30 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   blocking a zero-partition late joiner from receiving its first partition immediately. On the host side, `AgentProcessHost._renew_for_partitions` treats verified
   transient `RequestRefused(invalid_body, /body/partitions)` responses as ownership-changed
   races (concise `INFO`, escalating to `WARNING` on unchanged repeats and `ERROR` after 5
-  consecutive unchanged failures) while re-raising structural refusals. Cut-off and retired
+  consecutive unchanged failures) while re-raising structural refusals. Under operator-mode
+  NATS (`credentials_issued=True`), `AgentProtocol1WorkBridge` gates taken-over gone-lead
+  consumer drains (`control~<old>` and `agent~<old>` in `UA1_PART_<team>~<p>`) on the host's
+  live NATS credential partitions and `HostPartitionTracker` ownership
+  (`classify_gone_drain_partition`): partitions granted in `host.credential_partitions` (and
+  neither released, rejected, nor unowned after tracker catch-up) drain normally; partitions
+  owned by the host while awaiting tracker readiness or credential renewal wait without
+  calling JetStream until granted or lost; and unowned, released, or rejected partitions are
+  never bound or inspected, log once at `WARNING`
+  (`event=agent_gone_lead_drain_skipped_unowned_partition`), are kept in an in-memory deferred
+  map for the current process lifetime (automatically resuming if this process later acquires
+  that partition), and are excluded from `active_gone_agent_drains()` so
+  `prune_departed_agent_rows()` can prune stale dead lead status rows instead of deadlocking
+  (across a lead process restart, pruned rows are not rediscovered, while any non-empty
+  leftover consumers remain observable through `installation_authority`
+  `event=agent_consumers_kept`). Before any handover or partition-shrinking key rotation,
+  `AgentProcessHost._execute_handover` (early in step 2) and `_renew_for_partitions` (for
+  every `current - working` shrink, with `_is_renewal_paused()` keeping routine `renew_if_due`
+  from bypassing it) await `stop_gone_agent_drains_for_partitions()` so active gone-lead
+  drains unsubscribe cleanly before `host.renew(rotate_nats_key=True)` with zero NATS
+  permissions violations; `rejoin()` rotates the adapter before `on_credential` fires (a brief
+  bounded window shared with the host's own receivers), after which
+  `notify_credential_partitions_changed()` immediately stops active gone-lead drains and holds
+  them pending until credentials re-grant. Cut-off and retired
   hosts release all partitions at once, while a
   host on another contract keeps occupied partitions until its agents finish draining so
   control commands stay reachable. A forged host record in `UA1_HOSTS` cannot immediately

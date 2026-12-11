@@ -287,7 +287,7 @@ class PullRunner:
 
         from nats.js.errors import NotFoundError
 
-        if stop.is_set() or self._stopping or self._is_closing():
+        if stop.is_set() or self._is_closing():
             return False
 
         try:

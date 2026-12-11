@@ -4478,4 +4478,161 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
     await asyncio.wait_for(shared_task, timeout=2.0)
 
 
+@pytest.mark.asyncio
+async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unrelated_partition_churn(
+    tmp_path: Path,
+) -> None:
+    """C08 & C09: a timed-out stop shields unsubscribe, defers the gone lead for pruning/resumption,
+    and retry backoff is not bypassed by unrelated partition-change notifications."""
+
+    from unittest.mock import AsyncMock
+    from custom_messages.wire.partitions import agent_partition
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+
+    clock = _FakeClock()
+    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c08_c09.db")))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+
+    lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
+    old_slow_stop = draw_agent_id(TEAM, [2], 8, prefix="oldslow", exclude_ids={lead_cur})
+    old_backoff = draw_agent_id(TEAM, [3], 8, prefix="oldbo", exclude_ids={lead_cur, old_slow_stop})
+    assert agent_partition(TEAM, old_slow_stop, 8) == 2
+    assert agent_partition(TEAM, old_backoff, 8) == 3
+
+    js = _OrderedBindJetStream(
+        batches_by_consumer={
+            f"control~{lead_cur}": [],
+            f"agent~{lead_cur}": [],
+            f"control~{old_slow_stop}": [],
+            f"agent~{old_slow_stop}": [],
+            f"control~{old_backoff}": [],
+            f"agent~{old_backoff}": [],
+        }
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    )
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id=lead_cur,
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: lead_id,
+        on_task_request=AsyncMock(),
+        gone_agent_ids=(),
+        drain_poll_interval=0.01,
+        drain_quiescence_seconds=0.0,
+        drain_retry_backoff_seconds=(0.25, 0.25),
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+
+    ready_ev = asyncio.Event()
+    ready_ev.set()
+    tracker = SimpleNamespace(
+        ready=ready_ev,
+        owned_by_host=frozenset({1, 2, 3}),
+        released_by_host={},
+        rejected_partitions=frozenset(),
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+        credentials_issued=True,
+        credential_partitions=frozenset({1, 2, 3}),
+    )
+
+    # C08: slow unsubscribe outlives wait_for timeout -> shielded drain finishes winding down cleanly,
+    # defers old_slow_stop (unblocking active_gone_agent_drains), and resumes when partition 2 returns.
+    slow_entered = asyncio.Event()
+    slow_unsub_done = asyncio.Event()
+    slow_cancelled = False
+    slow_calls = 0
+    backoff_calls = 0
+    backoff_first_failed = asyncio.Event()
+
+    async def _custom_drain(aid: str, **kwargs: Any) -> bool:
+        nonlocal slow_cancelled, slow_calls, backoff_calls
+        if aid == old_slow_stop:
+            slow_calls += 1
+            if slow_calls == 1:
+                slow_entered.set()
+                drain_stop: asyncio.Event = kwargs["stop"]
+                try:
+                    await drain_stop.wait()
+                    await asyncio.sleep(0.08)
+                except asyncio.CancelledError:
+                    slow_cancelled = True
+                    raise
+                finally:
+                    slow_unsub_done.set()
+                return False
+            return True
+        if aid == old_backoff:
+            backoff_calls += 1
+            if backoff_calls == 1:
+                backoff_first_failed.set()
+                raise RuntimeError("transient JetStream outage")
+            return True
+        return True
+
+    bridge.drain_gone_agent_consumers = _custom_drain  # type: ignore[method-assign]
+
+    stop = asyncio.Event()
+    run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
+    for _ in range(50):
+        if bridge._active_drain_ctx is not None:
+            break
+        await asyncio.sleep(0.01)
+
+    bridge.request_gone_agent_drains((old_slow_stop,))
+    await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+
+    # Handover releases partition 2 with a stop timeout shorter than the 80ms unsubscribe!
+    tracker.owned_by_host = frozenset({1, 3})
+    tracker.released_by_host = {2: SimpleNamespace(partition=2)}
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(bridge.stop_gone_agent_drains_for_partitions({2}), timeout=0.02)
+
+    await asyncio.wait_for(slow_unsub_done.wait(), timeout=2.0)
+    await asyncio.sleep(0.02)
+    assert slow_cancelled is False
+    assert old_slow_stop in bridge._deferred_unowned_gone_drains
+    assert old_slow_stop not in bridge.active_gone_agent_drains()
+
+    # Re-acquiring partition 2 resumes old_slow_stop and completes it cleanly!
+    tracker.released_by_host = {}
+    tracker.owned_by_host = frozenset({1, 2, 3})
+    fake_host.credential_partitions = frozenset({1, 2, 3})
+    bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+    for _ in range(100):
+        if old_slow_stop in bridge._completed_gone_drains:
+            break
+        await asyncio.sleep(0.01)
+    assert old_slow_stop in bridge._completed_gone_drains
+    assert slow_calls == 2
+
+    # C09: unrelated partition-change notifications during backoff sleep do NOT bypass retry backoff!
+    bridge.request_gone_agent_drains((old_backoff,))
+    await asyncio.wait_for(backoff_first_failed.wait(), timeout=2.0)
+    for _ in range(5):
+        bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
+        await asyncio.sleep(0.015)
+    assert backoff_calls == 1, "Unrelated partition notifications must not bypass retry backoff"
+
+    for _ in range(100):
+        if old_backoff in bridge._completed_gone_drains:
+            break
+        await asyncio.sleep(0.01)
+    assert old_backoff in bridge._completed_gone_drains
+    assert backoff_calls == 2
+
+    stop.set()
+    await asyncio.wait_for(run_task, timeout=2.0)
+
+
+
 

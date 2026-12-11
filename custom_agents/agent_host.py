@@ -81,6 +81,15 @@ Why it is shaped this way:
   (``exited``, removing their placements), its record says ``drained`` and it renews only to give its agents up
   (``MessageHost.finish_drain``). A process that never joined drains its agents the same
   way, with no record to write.
+- **Gone-lead drains follow partition ownership.** Hosted ``AgentProtocol1WorkBridge``
+  instances receive tracker access on start, receive partition/credential change notifications
+  from ``_on_credential_changed``, ``_wake_partitions``, and post-ready ``_partition_coordinator``,
+  and have active gone-lead drains on departing partitions stopped and unsubscribed before
+  handover and shrinking-renewal NATS key rotation (with ``_is_renewal_paused`` preventing
+  routine ``renew_if_due`` from dropping partitions ahead of the coordinator). During
+  ``rejoin()``, adapter rotation precedes ``on_credential`` (the same brief window faced by
+  own receivers), after which bridge notification stops active drains and waits in ``pending``
+  until credentials re-grant.
 """
 
 from __future__ import annotations
