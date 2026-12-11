@@ -103,7 +103,7 @@ from pydantic import TypeAdapter, ValidationError
 from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, STATE_RECORDS
 from custom_messages.wire.models import RecordId
-from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key
+from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key, partition_owner_key
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_LEASE_LOST,
@@ -320,6 +320,7 @@ class _HostedAgent:
     # Resolved once initial sessions.open either succeeds, completes a pre-recovery C07 rename,
     # receives a non-partition_not_owned refusal, or exits (C09).
     identity_settled: Optional[concurrent.futures.Future[None]] = None
+    identity_lock: threading.Lock = field(default_factory=threading.Lock)
     adopting_new_id: Optional[str] = None
     skipped_lost_rename_key: Optional[tuple[str, int, str]] = None
 
@@ -386,6 +387,7 @@ class AgentProcessHost:
     partition_wait_seconds: float = PARTITION_WAIT_SECONDS
     partition_retry_seconds: float = PARTITION_RETRY_SECONDS
     _partition_wake: Optional[asyncio.Event] = None
+    _credential_changed: Optional[asyncio.Event] = None
     _handover_active: bool = False
     _completed_handovers: dict[int, tuple[datetime, int]] = field(default_factory=dict)
     _last_reported_rejected: frozenset[int] = frozenset()
@@ -431,6 +433,7 @@ class AgentProcessHost:
             self._joined, self._stop = asyncio.Event(), asyncio.Event()
             self._cleanup_wake = asyncio.Event()
             self._partition_wake = asyncio.Event()
+            self._credential_changed = asyncio.Event()
             self.host = MessageHost(
                 self.layout,
                 self.profile,
@@ -472,8 +475,10 @@ class AgentProcessHost:
         except Exception:  # noqa: BLE001
             pass
         identity_settled: concurrent.futures.Future[None] = concurrent.futures.Future()
+        identity_lock = threading.Lock()
         try:
             setattr(agent, "_protocol1_identity_settled", identity_settled)
+            setattr(agent, "_protocol1_identity_lock", identity_lock)
         except Exception:  # noqa: BLE001
             pass
         hosted = _HostedAgent(
@@ -486,6 +491,7 @@ class AgentProcessHost:
             work_bridge=work_bridge,
             rebuild_work_bridge=rebuild_work_bridge,
             identity_settled=identity_settled,
+            identity_lock=identity_lock,
         )
         self.loop.call_soon_threadsafe(self._spawn, lambda: self._open(hosted), "open_session")
 
@@ -1455,6 +1461,10 @@ class AgentProcessHost:
         if self.agents.get(agent_id) is not hosted:  # the agent left while its session was opening
             await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
             return
+        if not await self._ensure_partition_credential_for_agent(hosted):
+            if self.agents.get(agent_id) is not hosted:
+                await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
+            return
         assert self.host.live is not None
         if hosted.subscription is None:
             receiver = Receiver(self.host.identity.installation, self.team, "agent", agent_id, self.profile.runtime)
@@ -1468,6 +1478,96 @@ class AgentProcessHost:
         hosted.written = None  # its record names the session it holds now
         await self._write_record(hosted)
         self._start_work_bridge(hosted)
+
+    async def _refresh_partition_record_from_kv(self, partition: int) -> Optional[OwnedPartition]:
+        """Actively read and verify ``partition``'s ownership record from ``UA1_PLACEMENT`` into ``self.partitions`` (F1, F3)."""
+
+        host = self.host
+        tracker = self.partitions
+        if host is None or tracker is None:
+            return None
+        records = getattr(host, "records", None)
+        raw_fn = getattr(records, "raw", None)
+        if not callable(raw_fn):
+            return tracker.partition_record(partition)
+        key = partition_owner_key(self.team, partition, tracker.partition_count_snapshot)
+        try:
+            stored = await raw_fn("partition_owner", key)
+            raw_bytes = None if stored is None else stored[1]
+            await tracker.apply_event(key, raw_bytes)
+        except Exception:
+            self.logger.debug(
+                "Could not refresh partition_owner record from KV; relying on watch. "
+                "event=agent_host_partition_record_refresh_failed runtime=%s partition=%s",
+                self.profile.runtime,
+                partition,
+                exc_info=True,
+            )
+        return tracker.partition_record(partition)
+
+    def _partition_credential_ready(self, part: int) -> bool:
+        """Whether ``part`` is owned and active on the host's already-rotated NATS credential (F1)."""
+
+        host = self.host
+        tracker = self.partitions
+        if host is None or tracker is None:
+            return True
+        return (
+            part in tracker.usable_partitions
+            and part in frozenset(getattr(host, "credential_partitions", frozenset()))
+        )
+
+    async def _ensure_partition_credential_for_agent(self, hosted: _HostedAgent) -> bool:
+        """Wait for the host's rotated NATS JWT to include this agent's partition before serving it (F1)."""
+
+        host = self.host
+        tracker = self.partitions
+        if host is None or tracker is None or not getattr(host, "credentials_issued", False):
+            return True
+        assert self._stop is not None
+        agent_id = str(hosted.agent.id)
+        part = agent_partition(self.team, agent_id, tracker.partition_count_snapshot)
+        if self._partition_credential_ready(part):
+            return True
+        if self._credential_changed is None:
+            self._credential_changed = asyncio.Event()
+
+        while self._attached(hosted):
+            if self._partition_credential_ready(part):
+                return True
+            if part in tracker.rejected_partitions:
+                self.logger.warning(
+                    "Partition %s was rejected as credential_too_large after sessions.open; "
+                    "not subscribing or writing UA1_AGENTS for this agent. "
+                    "event=agent_host_partition_credential_rejected_for_session runtime=%s agent=%s partition=%s",
+                    part,
+                    self.profile.runtime,
+                    agent_id,
+                    part,
+                )
+                return False
+            record = tracker.partition_record(part)
+            if record is None or record.state != OWNED or record.host != self.profile.runtime:
+                record = await self._refresh_partition_record_from_kv(part)
+            if record is not None and record.state == OWNED and record.host != self.profile.runtime:
+                return False
+            if self._task is None or self._task.done():
+                await self._sync_partitions_once()
+                if self._partition_credential_ready(part):
+                    return True
+            elif self._partition_wake is not None:
+                self._partition_wake.set()
+            self._credential_changed.clear()
+            if self._partition_credential_ready(part):
+                return True
+            waiters: list[asyncio.Event] = [self._credential_changed, self._stop, self._drain_started]
+            if hosted.left is not None:
+                waiters.append(hosted.left)
+            try:
+                await asyncio.wait_for(_first_of(*waiters), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
+        return False
 
     def _attached(self, hosted: _HostedAgent) -> bool:
         """Whether to keep asking for the agent's session: it is attached, the host runs and does not drain."""
@@ -1522,8 +1622,15 @@ class AgentProcessHost:
                 refusals += 1
                 if refusals > 1:
                     delay = min(delay * 2, self.refused_retry_seconds[1])
-                self._refused(hosted, *refusal, retry_in=delay)
-                await self._pause(hosted, delay)
+                wait_delay = delay
+                if (
+                    body.get("outcome") == "partition_not_owned"
+                    and hosted.identity_settled is not None
+                    and not hosted.identity_settled.done()
+                ):
+                    wait_delay = min(delay, 0.25)
+                self._refused(hosted, *refusal, retry_in=wait_delay)
+                await self._pause(hosted, wait_delay)
             return False
         finally:
             self._settle_identity(hosted)
@@ -1541,9 +1648,11 @@ class AgentProcessHost:
         return not bool(tasks)
 
     async def _adopt_agent_id_on_loop(self, hosted: _HostedAgent, new_agent_id: str) -> None:
-        """Apply ``_adopt_agent_id`` (or assign ``agent.id``) on the agent's own event loop when distinct."""
+        """Apply ``_adopt_agent_id`` (or assign ``agent.id``) on the agent's own event loop when distinct (F3)."""
 
         def _apply() -> None:
+            if not self._can_rename_in_place(hosted):
+                raise RuntimeError("Agent runtime identity froze before in-place adoption could run")
             adopt = getattr(hosted.agent, "_adopt_agent_id", None)
             if callable(adopt):
                 adopt(new_agent_id)
@@ -1570,12 +1679,51 @@ class AgentProcessHost:
         elif hosted.work_bridge is not None and hasattr(hosted.work_bridge, "agent_id"):
             hosted.work_bridge.agent_id = new_id
 
+    def _try_begin_in_place_rename(
+        self,
+        hosted: _HostedAgent,
+        *,
+        old_id: str,
+        part: int,
+        owner_host: str,
+    ) -> bool:
+        """Atomically check ``_can_rename_in_place`` and mark ``_runtime_identity_renaming`` under ``identity_lock`` (F3)."""
+
+        with hosted.identity_lock:
+            if not self._can_rename_in_place(hosted):
+                skip_key = (old_id, part, owner_host)
+                if hosted.skipped_lost_rename_key != skip_key:
+                    hosted.skipped_lost_rename_key = skip_key
+                    self.logger.warning(
+                        "Skipping in-place stable agent ID reassignment because runtime state or tasks are already "
+                        "loaded under the current ID; restart the agent process so startup recovery reassigns it. "
+                        "event=agent_host_lost_partition_rename_skipped_after_startup runtime=%s agent=%s "
+                        "partition=%s owner_host=%s",
+                        self.profile.runtime,
+                        old_id,
+                        part,
+                        owner_host,
+                    )
+                return False
+            try:
+                setattr(hosted.agent, "_runtime_identity_renaming", True)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
+    def _end_in_place_rename(self, hosted: _HostedAgent) -> None:
+        with hosted.identity_lock:
+            try:
+                setattr(hosted.agent, "_runtime_identity_renaming", False)
+            except Exception:  # noqa: BLE001
+                pass
+
     async def _recover_lost_partition_agent_id(
         self,
         hosted: _HostedAgent,
         body: Mapping[str, Any],
     ) -> bool:
-        """Reassign a configured stable agent ID whose kept unowned partition was claimed by another host (C07, C09)."""
+        """Reassign a configured stable agent ID whose kept unowned partition was claimed by another host (C07, C09, F3)."""
 
         tracker = self.partitions
         if tracker is None or not tracker.usable_partitions or not self._attached(hosted):
@@ -1589,52 +1737,45 @@ class AgentProcessHost:
         )
         record = tracker.partition_record(part)
         if record is None or record.state != OWNED or record.host == self.profile.runtime:
+            # Refresh directly from UA1_PLACEMENT so KV watch lag never delays lost-claim detection (F3).
+            record = await self._refresh_partition_record_from_kv(part)
+        if record is None or record.state != OWNED or record.host == self.profile.runtime:
             return False
         from custom_agents.stable_agent_identity import resolve_stable_agent_id, stable_identity_slot
 
         if stable_identity_slot(hosted.agent, host_runtime=self.profile.runtime) is None:
             return False
-        if not self._can_rename_in_place(hosted):
-            skip_key = (old_id, part, str(record.host))
-            if hosted.skipped_lost_rename_key != skip_key:
-                hosted.skipped_lost_rename_key = skip_key
+        if not self._try_begin_in_place_rename(hosted, old_id=old_id, part=part, owner_host=str(record.host)):
+            return False
+        try:
+            try:
+                resolution = await resolve_stable_agent_id(hosted.agent, self, wait_timeout=0.0, logger=self.logger)
+            except Exception:
                 self.logger.warning(
-                    "Skipping in-place stable agent ID reassignment because runtime state or tasks are already "
-                    "loaded under the current ID; restart the agent process so startup recovery reassigns it. "
-                    "event=agent_host_lost_partition_rename_skipped_after_startup runtime=%s agent=%s "
-                    "partition=%s owner_host=%s",
+                    "Could not reassign a stable agent ID after losing its unowned partition claim; retrying open. "
+                    "event=agent_host_lost_partition_reassign_failed runtime=%s agent=%s partition=%s owner_host=%s",
                     self.profile.runtime,
                     old_id,
                     part,
                     record.host,
+                    exc_info=True,
                 )
-            return False
-        try:
-            resolution = await resolve_stable_agent_id(hosted.agent, self, wait_timeout=0.0, logger=self.logger)
-        except Exception:
-            self.logger.warning(
-                "Could not reassign a stable agent ID after losing its unowned partition claim; retrying open. "
-                "event=agent_host_lost_partition_reassign_failed runtime=%s agent=%s partition=%s owner_host=%s",
-                self.profile.runtime,
-                old_id,
-                part,
-                record.host,
-                exc_info=True,
+                return False
+            if resolution is None or resolution.action != "reassigned":
+                return False
+            new_id = str(resolution.agent_id)
+            if not new_id or new_id == old_id:
+                return False
+            return await self._apply_reassigned_agent_id(
+                hosted,
+                old_id=old_id,
+                new_id=new_id,
+                lost_partition=part,
+                new_partition=resolution.partition,
+                owner_host=str(record.host),
             )
-            return False
-        if resolution is None or resolution.action != "reassigned":
-            return False
-        new_id = str(resolution.agent_id)
-        if not new_id or new_id == old_id:
-            return False
-        return await self._apply_reassigned_agent_id(
-            hosted,
-            old_id=old_id,
-            new_id=new_id,
-            lost_partition=part,
-            new_partition=resolution.partition,
-            owner_host=str(record.host),
-        )
+        finally:
+            self._end_in_place_rename(hosted)
 
     async def _apply_reassigned_agent_id(
         self,
@@ -2338,6 +2479,8 @@ class AgentProcessHost:
 
         if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
             self._work_outbox.notify_identity_renewed()
+        if self._credential_changed is not None:
+            self._credential_changed.set()
         tracker = self.partitions
         if tracker is None:
             return
@@ -3208,44 +3351,87 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         agent.id = new_agent_id
 
 
-async def wait_for_initial_identity_settlement(agent: Any, *, timeout_seconds: float = 3.0) -> None:
-    """Boundedly wait for an unowned-partition stable ID claim to settle before loading ID-keyed state (C09)."""
-
-    if not bool(getattr(agent, "_protocol1_pending_unowned_claim", False)):
+async def _await_future_or_exit(
+    fut: concurrent.futures.Future[Any],
+    should_exit: Any,
+    timeout_seconds: float,
+) -> None:
+    if fut.done():
+        return
+    wrapped = asyncio.wrap_future(fut)
+    if isinstance(should_exit, asyncio.Event):
+        exit_task: asyncio.Task[Any] = asyncio.create_task(should_exit.wait())
+        try:
+            await asyncio.wait(
+                {wrapped, exit_task},
+                timeout=max(0.0, float(timeout_seconds)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            if not exit_task.done():
+                exit_task.cancel()
+                try:
+                    await exit_task
+                except asyncio.CancelledError:
+                    pass
         return
     try:
-        fut = getattr(agent, "_protocol1_identity_settled", None)
-        if not isinstance(fut, concurrent.futures.Future) or fut.done():
+        await asyncio.wait_for(wrapped, timeout=max(0.0, float(timeout_seconds)))
+    except asyncio.TimeoutError:
+        pass
+
+
+async def _freeze_runtime_identity_atomically(agent: Any, *, rename_grace_seconds: float = 5.0) -> None:
+    """Atomically set ``_runtime_identity_frozen=True`` without racing an in-progress C07 rename (F3)."""
+
+    lock = getattr(agent, "_protocol1_identity_lock", None)
+    should_exit = getattr(agent, "_should_exit", None)
+    deadline = asyncio.get_running_loop().time() + max(0.0, float(rename_grace_seconds))
+    while True:
+        if isinstance(lock, threading.Lock):
+            with lock:
+                renaming = bool(getattr(agent, "_runtime_identity_renaming", False))
+                if not renaming:
+                    setattr(agent, "_runtime_identity_frozen", True)
+                    return
+        else:
+            setattr(agent, "_runtime_identity_frozen", True)
             return
-        should_exit = getattr(agent, "_should_exit", None)
         if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
             return
-        wrapped = asyncio.wrap_future(fut)
-        if isinstance(should_exit, asyncio.Event):
-            exit_task: asyncio.Task[Any] = asyncio.create_task(should_exit.wait())
-            try:
-                await asyncio.wait(
-                    {wrapped, exit_task},
-                    timeout=max(0.0, float(timeout_seconds)),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            finally:
-                if not exit_task.done():
-                    exit_task.cancel()
-                    try:
-                        await exit_task
-                    except asyncio.CancelledError:
-                        pass
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0.0:
+            with lock:
+                setattr(agent, "_runtime_identity_frozen", True)
             return
-        try:
-            await asyncio.wait_for(wrapped, timeout=max(0.0, float(timeout_seconds)))
-        except asyncio.TimeoutError:
-            pass
+        await asyncio.sleep(min(0.01, remaining))
+
+
+async def wait_for_initial_identity_settlement(
+    agent: Any,
+    *,
+    timeout_seconds: float = 6.0,
+    freeze: bool = False,
+) -> None:
+    """Boundedly wait for an unowned-partition stable ID claim to settle before loading ID-keyed state (C09, F3)."""
+
+    try:
+        if bool(getattr(agent, "_protocol1_pending_unowned_claim", False)):
+            fut = getattr(agent, "_protocol1_identity_settled", None)
+            should_exit = getattr(agent, "_should_exit", None)
+            if (
+                isinstance(fut, concurrent.futures.Future)
+                and not fut.done()
+                and not (isinstance(should_exit, asyncio.Event) and should_exit.is_set())
+            ):
+                await _await_future_or_exit(fut, should_exit, timeout_seconds)
     finally:
         try:
             setattr(agent, "_protocol1_pending_unowned_claim", False)
         except Exception:  # noqa: BLE001
             pass
+    if freeze:
+        await _freeze_runtime_identity_atomically(agent)
 
 
 def attach_agent(agent: Any, adapter: Any) -> None:

@@ -240,6 +240,7 @@ class PartitionService:
         self._spread_window_started_at: Optional[datetime] = None
         self._spread_last_host_change_at: Optional[datetime] = None
         self._spread_seen_eligible: set[str] = set()
+        self._rebalance_grace_wakeup_at: Optional[datetime] = None
         self._max_credential_bytes = (
             contract_max_credential_bytes() if max_credential_bytes is None else int(max_credential_bytes)
         )
@@ -453,12 +454,14 @@ class PartitionService:
         return quiet_deadline
 
     def _next_reconcile_timeout(self) -> float:
-        """Seconds until the next scheduled reconcile pass, waking promptly when a settle deadline arrives."""
+        """Seconds until the next scheduled reconcile pass, waking promptly for settle or rebalance-grace deadlines."""
 
         timeout = self.reconcile_interval_seconds
-        deadline = self._active_spread_deadline()
-        if deadline is not None:
-            remaining = (deadline - self.clock()).total_seconds()
+        now = self.clock()
+        for deadline in (self._active_spread_deadline(), self._rebalance_grace_wakeup_at):
+            if deadline is None:
+                continue
+            remaining = (deadline - now).total_seconds()
             if remaining <= 0.0:
                 return 0.0
             timeout = min(timeout, max(_MIN_SETTLE_SLEEP_SECONDS, remaining))
@@ -620,6 +623,7 @@ class PartitionService:
         await self._reconcile_stranded_placements_locked(live_hosts, ownership, placements, now)
         await self._advance_releases_locked(live_hosts, ownership, raw_revisions, placements, now)
         await self._release_draining_hosts_locked(live_hosts, ownership, placements, now)
+        self._rebalance_grace_wakeup_at = None
         settling = await self._assign_unowned_locked(live_hosts, ownership, raw_revisions, placements, now)
         if not settling:
             await self._rebalance_empty_partitions_locked(live_hosts, ownership, placements, now)
@@ -1224,6 +1228,71 @@ class PartitionService:
             ):
                 return
 
+    def _note_rebalance_grace_wakeup(self, expiry: datetime, now: datetime) -> None:
+        if expiry <= now:
+            return
+        if self._rebalance_grace_wakeup_at is None or expiry < self._rebalance_grace_wakeup_at:
+            self._rebalance_grace_wakeup_at = expiry
+
+    def _first_fitting_receiver(
+        self,
+        partition: int,
+        receivers: list[LivePartitionHost],
+        ownership: Mapping[int, PartitionRecord],
+    ) -> Optional[LivePartitionHost]:
+        for host in receivers:
+            if partition not in host.refused_partitions and self._host_fits_partition(host, partition, ownership):
+                return host
+        return None
+
+    def _candidate_rebalance_moves(
+        self,
+        source: LivePartitionHost,
+        receivers: list[LivePartitionHost],
+        counts: Mapping[str, int],
+        ownership: Mapping[int, PartitionRecord],
+        occupied: set[int],
+        now: datetime,
+    ) -> tuple[list[tuple[int, LivePartitionHost]], list[int]]:
+        """Return prioritized ``(partition, target)`` rebalance candidates and deferred recent partitions (F2)."""
+
+        all_empty = sorted(
+            (
+                p for p, rec in ownership.items()
+                if rec.state == OWNED
+                and rec.host == source.runtime
+                and rec.reason != "operator"
+                and p not in occupied
+            ),
+            reverse=True,
+        )
+        if not all_empty:
+            return [], []
+        grace = timedelta(seconds=self.empty_rebalance_grace_seconds)
+        if self.empty_rebalance_grace_seconds > 0.0:
+            mature_empty = [p for p in all_empty if (now - ownership[p].assigned_at) >= grace]
+            recent_empty = [p for p in all_empty if (now - ownership[p].assigned_at) < grace]
+        else:
+            mature_empty = all_empty
+            recent_empty = []
+
+        # 1. Prefer mature (past-grace) empty partitions for any eligible receiver (least-loaded first).
+        moves: list[tuple[int, LivePartitionHost]] = []
+        for partition in mature_empty:
+            target = self._first_fitting_receiver(partition, receivers, ownership)
+            if target is not None:
+                moves.append((partition, target))
+
+        # 2. Never let recent-assignment grace starve a zero-partition late joiner past wait_for_usable_partition (F2).
+        zero_receivers = [h for h in receivers if counts[h.runtime] == 0]
+        if zero_receivers and recent_empty:
+            for partition in recent_empty:
+                target = self._first_fitting_receiver(partition, zero_receivers, ownership)
+                if target is not None:
+                    moves.append((partition, target))
+
+        return moves, recent_empty
+
     async def _rebalance_empty_partitions_locked(
         self,
         live_hosts: Mapping[str, LivePartitionHost],
@@ -1236,6 +1305,7 @@ class PartitionService:
             return
         occupied = {agent.partition for agent in placements}
         blocked_sources: set[str] = set()
+        grace = timedelta(seconds=self.empty_rebalance_grace_seconds)
         while True:
             counts = {h.runtime: self._owned_count(h.runtime, ownership) for h in eligible}
             candidates_from = [
@@ -1252,29 +1322,9 @@ class PartitionService:
                 (h for h in eligible if h.runtime != source.runtime and counts[h.runtime] <= counts[source.runtime] - 2),
                 key=lambda h: (counts[h.runtime], h.runtime),
             )
-            grace = timedelta(seconds=self.empty_rebalance_grace_seconds)
-            empty_owned = sorted(
-                (
-                    p for p, rec in ownership.items()
-                    if rec.state == OWNED
-                    and rec.host == source.runtime
-                    and rec.reason != "operator"
-                    and p not in occupied
-                    and (self.empty_rebalance_grace_seconds <= 0.0 or (now - rec.assigned_at) >= grace)
-                ),
-                reverse=True,
-            )
+            moves, recent_empty = self._candidate_rebalance_moves(source, receivers, counts, ownership, occupied, now)
             moved = False
-            for partition in empty_owned:
-                target = next(
-                    (
-                        h for h in receivers
-                        if partition not in h.refused_partitions and self._host_fits_partition(h, partition, ownership)
-                    ),
-                    None,
-                )
-                if target is None:
-                    continue
+            for partition, target in moves:
                 started = await self._start_connected_handover_locked(
                     partition,
                     reason="rebalanced",
@@ -1294,6 +1344,10 @@ class PartitionService:
                     blocked_sources.add(source.runtime)
                 break
             if not moved:
+                # Record earliest grace expiry for any deferred move so _reconcile_loop wakes promptly (F2).
+                for partition in recent_empty:
+                    if self._first_fitting_receiver(partition, receivers, ownership) is not None:
+                        self._note_rebalance_grace_wakeup(ownership[partition].assigned_at + grace, now)
                 blocked_sources.add(source.runtime)
 
     # -- handover primitives (all called with self._lock held) ------------------------------------

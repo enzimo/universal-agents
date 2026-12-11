@@ -8462,13 +8462,16 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   partitions assign immediately, and `sessions.open` on an unowned partition immediately claims
   only that partition for the requesting host (paired with `stable_agent_identity.py` keeping
   unique unowned prior/persisted IDs and `AgentProcessHost` settling lost unowned claims before
-  runtime recovery); once the settle window expires, remaining unowned partitions spread evenly
+  runtime recovery and refreshing/rotating the host's scoped NATS JWT for the claimed partition
+  before serving control subjects or writing `UA1_AGENTS`); once the settle window expires,
+  remaining unowned partitions spread evenly
   across all joined hosts in one pass with zero startup handovers or NATS revocations. Hosts
   joining after the 30 s startup cap still trigger one-at-a-time connected empty-partition
   rebalancing (preserving Protocol 1.0's no-overlapping-release invariant); empty rebalancing
   iterates from the highest partition number downward and skips partitions assigned within a
-  10.0 s recent-assignment grace window (`empty_rebalance_grace_seconds`) to mitigate the
-  draw-to-open race. On the host side, `AgentProcessHost._renew_for_partitions` treats verified
+  10.0 s recent-assignment grace window (`empty_rebalance_grace_seconds`) for hosts that already
+  own at least one partition (scheduling a reconcile wake-up when grace expires), while never
+  blocking a zero-partition late joiner from receiving its first partition immediately. On the host side, `AgentProcessHost._renew_for_partitions` treats verified
   transient `RequestRefused(invalid_body, /body/partitions)` responses as ownership-changed
   races (concise `INFO`, escalating to `WARNING` on unchanged repeats and `ERROR` after 5
   consecutive unchanged failures) while re-raising structural refusals. Cut-off and retired

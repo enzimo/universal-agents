@@ -2171,8 +2171,10 @@ async def test_startup_settle_max_wait_cap_single_host_and_established_cluster_r
 async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_invariant(
     tmp_path: Path,
 ) -> None:
-    """A2 + C04: Empty-partition rebalancing skips recently assigned partitions during empty_rebalance_grace_seconds,
-    then releases from highest partition downward one connected handover at a time per host."""
+    """A2 + C04 + F2: A zero-partition late joiner receives its first empty partition immediately
+    (highest partition downward) even during empty_rebalance_grace_seconds; once it owns >= 1 partition,
+    remaining recent empty partitions defer until grace expiry (scheduling _rebalance_grace_wakeup_at),
+    then release highest-downward strictly one connected handover at a time per host."""
 
     cluster = _ClusterFixture(tmp_path / "rev-rebalance", partitions=6)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
@@ -2180,21 +2182,19 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     _s, partitions = cluster.make_services(
         credentials_enforced=True,
         instant_revocation=True,
+        reconcile_interval_seconds=60.0,
         empty_rebalance_grace_seconds=10.0,
     )
     await partitions.reconcile()
     assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
 
-    # Late joiner arrives 3s after initial assignment (< 10s grace): no empty partition released yet.
+    # Late joiner arrives 3s after initial assignment (< 10s grace) with 0 partitions:
+    # F2 guarantees zero-partition receivers immediately get the highest empty partition (5),
+    # strictly 1 connected release at a time, preserving partition 0 on worker-1.
     cluster.advance(3)
     cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
-    await partitions.reconcile()
-    assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
-
-    # After 10s grace elapses: releases highest empty partition first (5), and strictly 1 connected release at a time.
-    cluster.advance(8)
     await partitions.reconcile()
     owners = await cluster.owners()
     released = [p for p, (state, _host) in owners.items() if state == RELEASED]
@@ -2206,7 +2206,9 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     owners_still = await cluster.owners()
     assert [p for p, (state, _host) in owners_still.items() if state == RELEASED] == [5]
 
-    # Complete step 3 for partition 5 -> moves to worker-2, and next rebalance starts partition 4 (highest remaining).
+    # Complete step 3 for partition 5 at t=4s -> moves to worker-2!
+    # Now worker-2 owns 1 partition (no longer zero-owned), so remaining recent empty partitions (0..4)
+    # are deferred until t=10s grace expiry, and _rebalance_grace_wakeup_at schedules wakeup in ~6s (not 60s!).
     old_key = cluster.host_keys["worker-1"].nats_public_key
     cluster.advance(1)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
@@ -2214,9 +2216,19 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     cluster.write_liveness("worker-1")
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
-    owners_after = await cluster.owners()
-    assert owners_after[5] == (OWNED, "worker-2")
-    assert [p for p, (state, _host) in owners_after.items() if state == RELEASED] == [4]
+    owners_after_first = await cluster.owners()
+    assert owners_after_first[5] == (OWNED, "worker-2")
+    assert [p for p, (state, _host) in owners_after_first.items() if state == RELEASED] == []
+    assert partitions._rebalance_grace_wakeup_at is not None
+    assert 5.5 <= partitions._next_reconcile_timeout() <= 6.5
+
+    # Once grace expires (t=10s+): next rebalance starts partition 4 (highest remaining) and clears wakeup!
+    cluster.advance(7)
+    await partitions.reconcile()
+    owners_after_grace = await cluster.owners()
+    assert owners_after_grace[5] == (OWNED, "worker-2")
+    assert [p for p, (state, _host) in owners_after_grace.items() if state == RELEASED] == [4]
+    assert partitions._rebalance_grace_wakeup_at is None
 
 
 @pytest.mark.asyncio

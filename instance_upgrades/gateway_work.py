@@ -2030,6 +2030,13 @@ def _pick_free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _read_log_tail(log_path: Path, limit: int = 400) -> str:
+    if not log_path.exists():
+        return ""
+    text = await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")
+    return text.strip()[-limit:]
+
+
 async def _wait_for_temporary_legacy_nats_ready(
     *,
     proc: Any,
@@ -2037,7 +2044,7 @@ async def _wait_for_temporary_legacy_nats_ready(
     deadline: float,
     poll_interval_seconds: float = 0.05,
 ) -> None:
-    """Wait until the temporary pre-0.10 NATS drain server logs listening and ready for its own PID (C05)."""
+    """Wait until the temporary pre-0.10 NATS drain server logs listening and ready for its own PID (C05, F4)."""
 
     from docker.nats_service import _LISTENING, _PORT_TAKEN, _READY, _startup_output
 
@@ -2053,17 +2060,15 @@ async def _wait_for_temporary_legacy_nats_ready(
                     f"Temporary pre-0.10 NATS drain server exited early (code={code}): "
                     f"address {taken.group(1)} is already in use"
                 )
-            detail = (
-                (await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")).strip()[-400:]
-                if log_path.exists()
-                else ""
-            )
+            detail = await _read_log_tail(log_path)
             raise RuntimeError(f"Temporary pre-0.10 NATS drain server exited early (code={code}): {detail}")
         if _LISTENING in output and _READY in output and proc.poll() is None:
             return
         remaining = deadline - loop.time()
         if remaining <= 0:
-            raise RuntimeError("Temporary pre-0.10 NATS drain server did not become ready in time")
+            detail = await _read_log_tail(log_path)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"Temporary pre-0.10 NATS drain server did not become ready in time{suffix}")
         await asyncio.sleep(min(poll_interval_seconds, remaining))
 
 
@@ -2076,7 +2081,7 @@ async def _connect_temporary_legacy_nats(
     timeout_seconds: float = 15.0,
     poll_interval_seconds: float = 0.05,
 ) -> Any:
-    """Wait for temporary pre-0.10 NATS readiness via its own startup log, then connect quietly (A4, C05)."""
+    """Wait for temporary pre-0.10 NATS readiness via its own startup log, then connect quietly (A4, C05, F4)."""
 
     import nats
 
@@ -2104,18 +2109,16 @@ async def _connect_temporary_legacy_nats(
     last_err: Exception | None = None
     while True:
         if proc.poll() is not None:
-            detail = (
-                (await asyncio.to_thread(log_path.read_text, encoding="utf-8", errors="replace")).strip()[-400:]
-                if log_path.exists()
-                else ""
-            )
+            detail = await _read_log_tail(log_path)
             raise RuntimeError(
                 f"Temporary pre-0.10 NATS drain server exited early (code={proc.returncode}): {detail}"
             )
         remaining = deadline - loop.time()
         if remaining <= 0:
+            detail = await _read_log_tail(log_path)
+            suffix = f" (log: {detail})" if detail else ""
             raise RuntimeError(
-                f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}"
+                f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}{suffix}"
             ) from last_err
         try:
             legacy_nc = await asyncio.wait_for(
@@ -2136,8 +2139,10 @@ async def _connect_temporary_legacy_nats(
             last_err = exc
             remaining = deadline - loop.time()
             if remaining <= 0:
+                detail = await _read_log_tail(log_path)
+                suffix = f" (log: {detail})" if detail else ""
                 raise RuntimeError(
-                    f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}"
+                    f"Temporary pre-0.10 NATS drain server did not accept connections: {last_err}{suffix}"
                 ) from exc
             await asyncio.sleep(min(poll_interval_seconds, remaining))
 

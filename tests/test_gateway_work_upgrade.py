@@ -3695,13 +3695,13 @@ async def test_a4_c05_temporary_legacy_nats_connect_polls_quietly_and_fails_fast
             poll_interval_seconds=0.01,
         )
 
-    # 3. Never becomes ready -> times out cleanly at deadline with zero ERROR logs.
+    # 3. Never becomes ready -> times out cleanly at deadline with bounded log tail and zero ERROR logs (F4).
     log_slow = tmp_path / "slow.log"
     log_slow.write_text("[4444] Starting nats-server\n", encoding="utf-8")
     proc_slow = SimpleNamespace(pid=4444, returncode=None, poll=lambda: None)
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        with pytest.raises(RuntimeError, match="did not become ready in time"):
+        with pytest.raises(RuntimeError, match=r"did not become ready in time: \[4444\] Starting nats-server"):
             await gw_mod._connect_temporary_legacy_nats(
                 proc=proc_slow,
                 port=50059,

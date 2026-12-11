@@ -1699,3 +1699,30 @@ def test_c07_concurrent_upgrade_seeding_conflict_draws_fresh_starter_id_without_
     assert not any(rec.levelno >= logging.WARNING for rec in caplog.records)
 
 
+def test_f5_is_unique_violation_distinguishes_unique_and_pk_from_other_integrity_errors(tmp_path: Path) -> None:
+    """F5: _is_unique_violation matches UNIQUE / PRIMARY KEY violations only, never CHECK or NOT NULL errors."""
+
+    import sqlite3
+    from custom_agents.stable_agent_identity import _is_unique_violation
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, val TEXT NOT NULL CHECK (val != 'bad'))")
+    conn.execute("INSERT INTO t (id, val) VALUES ('a', 'ok')")
+
+    with pytest.raises(sqlite3.IntegrityError) as pk_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('a', 'ok')")
+    assert _is_unique_violation(pk_err.value) is True
+
+    with pytest.raises(sqlite3.IntegrityError) as notnull_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('b', NULL)")
+    assert _is_unique_violation(notnull_err.value) is False
+
+    with pytest.raises(sqlite3.IntegrityError) as check_err:
+        conn.execute("INSERT INTO t (id, val) VALUES ('c', 'bad')")
+    assert _is_unique_violation(check_err.value) is False
+    conn.close()
+
+    assert _is_unique_violation(SimpleNamespace(sqlstate="23505")) is True  # type: ignore[arg-type]
+    assert _is_unique_violation(SimpleNamespace(sqlstate="23502")) is False  # type: ignore[arg-type]
+
+

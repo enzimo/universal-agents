@@ -4627,10 +4627,9 @@ class UniversalAgent(BaseModel):
             # This process's protocol 1 host gives the agent a session; it never waits for it,
             # except a brief bounded wait when an unowned stable ID claim may reassign before recovery (C09).
             attach_agent(self, adapter)
-            await wait_for_initial_identity_settlement(self)
+            await wait_for_initial_identity_settlement(self, freeze=True)
             if self._should_exit.is_set():
                 return
-            self._runtime_identity_frozen = True
             self._bind_task_manager_authority_verifier()
             # Prepare shared schedule state first; start the scheduler only after
             # bootstrap below, and retain any store opened by earlier setup.

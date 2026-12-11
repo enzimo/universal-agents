@@ -154,10 +154,16 @@ def _partition_status(
 
 
 def _is_unique_violation(exc: BaseException) -> bool:
-    """Whether ``exc`` is a SQLite or PostgreSQL unique/primary-key constraint violation."""
+    """Whether ``exc`` is a SQLite or PostgreSQL UNIQUE / PRIMARY KEY constraint violation (F5)."""
 
     if isinstance(exc, sqlite3.IntegrityError):
-        return True
+        err_name = str(getattr(exc, "sqlite_errorname", "") or "").upper()
+        if err_name in {"SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_PRIMARYKEY"}:
+            return True
+        if err_name:
+            return False
+        msg = str(exc).upper()
+        return "UNIQUE CONSTRAINT FAILED" in msg or "PRIMARY KEY" in msg
     return getattr(exc, "sqlstate", None) == "23505"
 
 

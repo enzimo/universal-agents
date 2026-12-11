@@ -1556,3 +1556,248 @@ async def test_live_f10_agent_process_host_rebalance_automatic_key_rotation(tmp_
                 )
     finally:
         _stop_proc(proc)
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_f1_unowned_partition_claim_renews_scoped_jwt_before_serve_and_write_record(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Live F1 proof on real operator-mode NATS 2.15.3:
+    When an agent whose ID hashes to a currently unowned partition attaches during startup settle,
+    sessions.open claims that partition and _hold_session renews + rotates the host's scoped NATS JWT
+    BEFORE subscribing to ctl.agent.<id>.<p> and writing $KV.UA1_AGENTS, producing zero NATS permissions
+    violations and zero 5s _write_record stalls."""
+
+    import logging
+    from types import SimpleNamespace
+    from custom_agents.agent_host import definition_sha256
+    from custom_transport.protocol1.host_partitions import draw_agent_id
+
+    layout = InstanceLayout.at(tmp_path / "instance-f1")
+    operator_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    w1_rt = "worker-f1-claim"
+    w1_profile = startup_agent_host_profile(TEAM, w1_rt, "Researcher")
+    ts_profile = team_services_profile(TEAM)
+    hosts = {
+        w1_rt: message_hosts.expected_host(layout, w1_profile),
+        TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, ts_profile),
+    }
+    installation = message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+    )
+
+    proc, nats_url, _ = _start_operator_nats(
+        tmp_path / "nats-f1",
+        operator_keys=operator_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    try:
+        async with AsyncExitStack() as stack:
+            await _start_authority_pair(
+                stack,
+                layout,
+                nats_url,
+                installation=installation,
+                op_keys=operator_keys,
+                signing_keys=signing_keys,
+                credential_lifetime_seconds=300,
+            )
+
+            ts_adapter = _build_host_adapter(nats_url, TEAM_SERVICES_RUNTIME, jetstream=False)
+            ts_host = MessageHost(layout, ts_profile, None, adapter=ts_adapter)
+            stop_ts = asyncio.Event()
+            ts_task = asyncio.create_task(
+                serve_team(
+                    ts_host,
+                    TEAM,
+                    stop_ts,
+                    credential_lifetime_seconds=300,
+                    credentials_enforced=True,
+                    initial_spread_settle_seconds=4.0,
+                    initial_spread_max_wait_seconds=15.0,
+                )
+            )
+
+            async def _stop_ts() -> None:
+                stop_ts.set()
+                await asyncio.gather(ts_task, return_exceptions=True)
+                await ts_adapter.close()
+
+            stack.push_async_callback(_stop_ts)
+            await _wait_until(lambda: ts_host.live is not None, timeout=15.0)
+
+            w1_adapter = _build_host_adapter(nats_url, w1_rt)
+            aph1 = AgentProcessHost(
+                layout,
+                w1_profile,
+                TEAM,
+                adapter=w1_adapter,
+                partition_retry_seconds=0.2,
+            )
+            aph1.ensure_started(None, adapter=w1_adapter)
+
+            async def _close_aph(aph: AgentProcessHost, ad: NatsTransportAdapter) -> None:
+                await aph.stop()
+                await ad.close()
+
+            stack.push_async_callback(_close_aph, aph1, w1_adapter)
+            starter = await aph1.wait_for_usable_partition(timeout=15.0)
+            assert len(starter) == 1
+            starter_part = next(iter(starter))
+            claim_part = next(p for p in range(PARTITIONS) if p != starter_part)
+            claim_id = draw_agent_id(TEAM, [claim_part], PARTITIONS, prefix="claimf1")
+
+            stand_in = SimpleNamespace(
+                id=claim_id,
+                name="Researcher-f1",
+                named_agent_type="Researcher",
+                team_id=TEAM,
+                known_agents=SimpleNamespace(agent_map={}),
+                _logger=logging.getLogger("test.f1.stand_in"),
+                _runtime_loop=asyncio.get_running_loop(),
+            )
+            caplog.clear()
+            t0 = asyncio.get_running_loop().time()
+            with caplog.at_level(logging.ERROR):
+                aph1.attach(
+                    stand_in,
+                    agent_type="Researcher",
+                    definition=definition_sha256("ab" * 32),
+                    adapter=w1_adapter,
+                    state=("idle", True),
+                )
+                await _wait_until(
+                    lambda: (
+                        claim_id in aph1.agents
+                        and aph1.agents[claim_id].session is not None
+                        and aph1.agents[claim_id].subscription is not None
+                        and aph1.agents[claim_id].written is not None
+                    ),
+                    timeout=10.0,
+                )
+            elapsed = asyncio.get_running_loop().time() - t0
+            assert elapsed < 4.5, f"Expected fast serve+write without 5s stall, took {elapsed:.2f}s"
+            assert aph1.host is not None
+            assert claim_part in aph1.host.credential_partitions
+            assert claim_part in aph1.usable_partitions()
+            assert "Permissions Violation" not in caplog.text
+            assert not any(r.levelno >= logging.ERROR for r in caplog.records), caplog.text
+    finally:
+        _stop_proc(proc)
+
+
+@needs_nats_server
+@pytest.mark.asyncio
+async def test_live_f2_late_joiner_after_spread_gets_usable_partition_within_wait_despite_rebalance_grace(
+    tmp_path: Path,
+) -> None:
+    """Live F2 proof on real operator-mode NATS 2.15.3:
+    A worker joining 0.1s after the startup spread completes (when all partitions are freshly assigned
+    and empty_rebalance_grace_seconds=10.0 is active) still receives a usable partition promptly,
+    well within PARTITION_WAIT_SECONDS."""
+
+    layout = InstanceLayout.at(tmp_path / "instance-f2")
+    operator_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
+    w1_rt, w2_rt = "worker-f2-1", "worker-f2-2"
+    w1_profile = startup_agent_host_profile(TEAM, w1_rt, "Researcher")
+    w2_profile = startup_agent_host_profile(TEAM, w2_rt, "Researcher")
+    ts_profile = team_services_profile(TEAM)
+    hosts = {
+        w1_rt: message_hosts.expected_host(layout, w1_profile),
+        w2_rt: message_hosts.expected_host(layout, w2_profile),
+        TEAM_SERVICES_RUNTIME: message_hosts.expected_host(layout, ts_profile),
+    }
+    installation = message_hosts.prepare_message_host_trust(
+        layout, hosts, partitions=PARTITIONS, credential_lifetime_seconds=300
+    )
+
+    proc, nats_url, _ = _start_operator_nats(
+        tmp_path / "nats-f2",
+        operator_keys=operator_keys,
+        account_signing_keys=signing_keys,
+        partitions=PARTITIONS,
+    )
+    try:
+        async with AsyncExitStack() as stack:
+            await _start_authority_pair(
+                stack,
+                layout,
+                nats_url,
+                installation=installation,
+                op_keys=operator_keys,
+                signing_keys=signing_keys,
+                credential_lifetime_seconds=300,
+            )
+
+            ts_adapter = _build_host_adapter(nats_url, TEAM_SERVICES_RUNTIME, jetstream=False)
+            ts_host = MessageHost(layout, ts_profile, None, adapter=ts_adapter)
+            stop_ts = asyncio.Event()
+            ts_task = asyncio.create_task(
+                serve_team(
+                    ts_host,
+                    TEAM,
+                    stop_ts,
+                    credential_lifetime_seconds=300,
+                    credentials_enforced=True,
+                    initial_spread_settle_seconds=0.4,
+                    initial_spread_max_wait_seconds=2.0,
+                    empty_rebalance_grace_seconds=10.0,
+                )
+            )
+
+            async def _stop_ts() -> None:
+                stop_ts.set()
+                await asyncio.gather(ts_task, return_exceptions=True)
+                await ts_adapter.close()
+
+            stack.push_async_callback(_stop_ts)
+            await _wait_until(lambda: ts_host.live is not None, timeout=15.0)
+
+            async def _close_aph(aph: AgentProcessHost, ad: NatsTransportAdapter) -> None:
+                await aph.stop()
+                await ad.close()
+
+            # Host 1 joins, settles (~0.4s), and owns ALL PARTITIONS freshly assigned (<0.2s ago).
+            w1_adapter = _build_host_adapter(nats_url, w1_rt)
+            aph1 = AgentProcessHost(
+                layout,
+                w1_profile,
+                TEAM,
+                adapter=w1_adapter,
+                handover_seconds=0.5,
+                partition_retry_seconds=0.2,
+                drain_poll_seconds=0.1,
+            )
+            aph1.ensure_started(None, adapter=w1_adapter)
+            stack.push_async_callback(_close_aph, aph1, w1_adapter)
+            await _wait_until(
+                lambda: len(aph1.usable_partitions()) == PARTITIONS,
+                timeout=15.0,
+            )
+
+            # Host 2 joins 0.1s after spread completes, while all partitions on Host 1 are < 10s old!
+            await asyncio.sleep(0.1)
+            w2_adapter = _build_host_adapter(nats_url, w2_rt)
+            aph2 = AgentProcessHost(
+                layout,
+                w2_profile,
+                TEAM,
+                adapter=w2_adapter,
+                handover_seconds=0.5,
+                partition_retry_seconds=0.2,
+                drain_poll_seconds=0.1,
+            )
+            t0 = asyncio.get_running_loop().time()
+            aph2.ensure_started(None, adapter=w2_adapter)
+            stack.push_async_callback(_close_aph, aph2, w2_adapter)
+
+            usable_2 = await aph2.wait_for_usable_partition(timeout=6.0)
+            elapsed = asyncio.get_running_loop().time() - t0
+            assert len(usable_2) >= 1, "Zero-partition late joiner was starved by empty_rebalance_grace_seconds"
+            assert elapsed < 6.0, f"Late joiner took {elapsed:.2f}s (expected well within PARTITION_WAIT_SECONDS)"
+            assert usable_2.isdisjoint(aph1.usable_partitions())
+    finally:
+        _stop_proc(proc)
