@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, List, Optional, Protocol
+from typing import Any, List, Optional, Protocol, Sequence
 
 from .backends import STORAGE_BACKEND_POSTGRES
 
@@ -85,7 +85,16 @@ class ActivityCollectorRepository(Protocol):
         top_level_task_id: Optional[str] = None,
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        exclude_activity_types: Optional[Sequence[str]] = None,
     ) -> List[TaskActivityEvent]: ...
+
+    def find_latest_top_level_task_id(
+        self,
+        *,
+        conversation_id: str,
+        team_id: Optional[str] = None,
+        created_after: Optional[str] = None,
+    ) -> Optional[str]: ...
 
     def get_health(self) -> ActivityCollectorHealth: ...
 
@@ -160,6 +169,7 @@ class _RelationalActivityCollectorRepository:
         top_level_task_id: Optional[str] = None,
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        exclude_activity_types: Optional[Sequence[str]] = None,
     ) -> List[TaskActivityEvent]:
         query_parts = [f"SELECT {_SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1"]
         params: list[object] = []
@@ -178,6 +188,11 @@ class _RelationalActivityCollectorRepository:
         if agent_id:
             query_parts.append(f"AND agent_id = {self._dialect.bind}")
             params.append(agent_id)
+        excluded = [str(value).strip() for value in (exclude_activity_types or ()) if str(value).strip()]
+        if excluded:
+            placeholders = ", ".join(self._dialect.bind for _ in excluded)
+            query_parts.append(f"AND activity_type NOT IN ({placeholders})")
+            params.extend(excluded)
         query_parts.append(f"ORDER BY created_at DESC, sequence DESC LIMIT {self._dialect.bind}")
         params.append(max(1, int(limit)))
         try:
@@ -187,6 +202,42 @@ class _RelationalActivityCollectorRepository:
         except Exception as exc:
             self._logger.error("Failed to query activity events: %s", exc)
             return []
+
+    def find_latest_top_level_task_id(
+        self,
+        *,
+        conversation_id: str,
+        team_id: Optional[str] = None,
+        created_after: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve the newest root task id for ``conversation_id`` within a bounded time window."""
+
+        normalized_conv = str(conversation_id or "").strip()
+        if not normalized_conv:
+            return None
+        query_parts = [
+            "SELECT top_level_task_id FROM activity_events",
+            "WHERE top_level_task_id IS NOT NULL AND top_level_task_id != ''",
+        ]
+        params: list[object] = []
+        if created_after:
+            query_parts.append(f"AND created_at >= {self._dialect.bind}")
+            params.append(created_after)
+        if team_id:
+            query_parts.append(f"AND team_id = {self._dialect.bind}")
+            params.append(team_id)
+        query_parts.append(f"AND conversation_id = {self._dialect.bind}")
+        params.append(normalized_conv)
+        query_parts.append("ORDER BY created_at DESC, sequence DESC LIMIT 1")
+        try:
+            with self._connect() as conn:
+                row = conn.execute(" ".join(query_parts), params).fetchone()
+            if not row or not row[0]:
+                return None
+            return str(row[0]).strip() or None
+        except Exception as exc:
+            self._logger.error("Failed to resolve latest top_level_task_id for conversation: %s", exc)
+            return None
 
     def get_health(self) -> ActivityCollectorHealth:
         try:
