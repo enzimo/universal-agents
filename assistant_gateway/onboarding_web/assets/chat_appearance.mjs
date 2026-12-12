@@ -193,6 +193,44 @@ function renderSettingsAppearance() {
     themeSection.appendChild(customize);
     appearanceState.settingsAppearanceContent.appendChild(themeSection);
     appearanceState.settingsAppearanceContent.appendChild(renderAnimationSetting(next));
+    appearanceState.settingsAppearanceContent.appendChild(renderLiveWorkingStatusSetting());
+  }
+
+// Per-browser Live Working Status switch: saved in localStorage, never PUT to the server.
+function renderLiveWorkingStatusSetting() {
+    var section = document.createElement("section");
+    section.className = "settings-appearance-mode settings-animation-setting settings-live-progress-setting";
+    var heading = document.createElement("h4");
+    heading.id = "settings-live-progress-label";
+    heading.textContent = "Live Working Status";
+    var copy = document.createElement("p");
+    copy.className = "settings-animation-copy";
+    copy.textContent = "Show TeamLead's live thinking steps and agent delegation progress in a temporary bubble while a reply is running. Saved in this browser.";
+    var toggle = document.createElement("label");
+    toggle.className = "toggle";
+    var input = document.createElement("input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-labelledby", "settings-live-progress-label");
+    input.setAttribute("data-setting", "live-working-status");
+    input.checked = typeof operations.getLiveWorkingStatus === "function"
+      ? Boolean(operations.getLiveWorkingStatus())
+      : true;
+    var knob = document.createElement("span");
+    lifecycle.listen(input, "change", function () {
+      if (typeof operations.setLiveWorkingStatus === "function") {
+        operations.setLiveWorkingStatus(input.checked);
+      }
+    });
+    toggle.appendChild(input);
+    toggle.appendChild(knob);
+    var row = document.createElement("div");
+    row.className = "settings-animation-row";
+    row.appendChild(heading);
+    row.appendChild(toggle);
+    section.appendChild(row);
+    section.appendChild(copy);
+    return section;
   }
 
 // Interface animation: panels, message effects and the activity mesh. It
