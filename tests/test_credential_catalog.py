@@ -1073,6 +1073,62 @@ def test_api_request_redacts_secrets_before_max_response_bytes_cut(
     assert "S" not in err_cut.content["text"]
 
 
+def test_api_request_preserves_web_api_notes_while_redacting_secrets_inside_them(
+    sealbox_store: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _save_linked_credential(sealbox_store, scope=TEST_OWNER_SCOPE, token="CC-AUTOMATION-SECRET-VALUE")
+    account = AccountLinkV1(
+        link_id="account_link_control_center",
+        team_id=TEST_TEAM_ID,
+        tool_id="http:control-center",
+        owner_kind=LinkOwnerKind.PERSON,
+        owner_id=TEST_CANONICAL_USER_ID,
+        credential_key="example_api",
+        injections=(_header("Authorization", template="Bearer {value}"),),
+        created_by=SubjectRefV1(kind=SubjectKind.USER, id=TEST_CANONICAL_USER_ID),
+        created_at_utc=LINK_CREATED_AT,
+    )
+    body = json.dumps(
+        {
+            "notes": [
+                {
+                    "id": "n1",
+                    "title": "Launch checklist",
+                    "note": "Plain text with CC-AUTOMATION-SECRET-VALUE and ghp_abcdefghijklmnopqrstuvwxyz123456",
+                    "token": "nested-token",
+                }
+            ],
+            "secretNotes": "must stay hidden",
+            "tasks": [{"id": "t1", "title": "Verify in web UI"}],
+        }
+    ).encode("utf-8")
+    _capture_requests(monkeypatch, body)
+
+    result = credential_catalog.api_request(
+        {"url": "https://control-center.example.test/api/automation/workspace"},
+        context=_linked_context(account),
+    )
+
+    assert result.status == "success", result
+    assert result.content["json"] == {
+        "notes": [
+            {
+                "id": "n1",
+                "title": "Launch checklist",
+                "note": "Plain text with [REDACTED] and [REDACTED]",
+                "token": "[REDACTED]",
+            }
+        ],
+        "secretNotes": "[REDACTED]",
+        "tasks": [{"id": "t1", "title": "Verify in web UI"}],
+    }
+    dumped = json.dumps(result.content, sort_keys=True)
+    assert "CC-AUTOMATION-SECRET-VALUE" not in dumped
+    assert "ghp_abcdefghijklmnopqrstuvwxyz123456" not in dumped
+    assert "nested-token" not in dumped
+
+
 def test_api_request_refuses_agent_supplied_gate_header_query_and_injection_collisions(
     sealbox_store: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,

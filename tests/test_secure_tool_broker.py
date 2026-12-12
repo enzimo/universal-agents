@@ -1183,3 +1183,41 @@ def test_redaction_still_hides_real_tokens_beside_paging_bookmarks() -> None:
     }
     # A bookmark key shows its value, but a credential-shaped value is still hidden.
     assert redacted["nextPageToken"] == "[REDACTED]"
+
+
+def test_redaction_keeps_vault_notes_hidden_by_default_but_allows_web_api_notes() -> None:
+    payload = {
+        "notes": [
+            {
+                "id": "n1",
+                "title": "Weekly review",
+                "note": "Check ghp_abcdefghijklmnopqrstuvwxyz123456 before shipping",
+                "apiKey": "plain-nested-secret",
+            }
+        ],
+        "secretNotes": "still hidden",
+        "passwordNotes": "still hidden",
+        "tasks": [{"id": "t1", "title": "Ship"}],
+    }
+    # Default (Bitwarden / vault / broker diagnostic) behavior hides `notes` wholesale.
+    vault_redacted = redact_json(payload)
+    assert vault_redacted["notes"] == "[REDACTED]"
+    assert vault_redacted["secretNotes"] == "[REDACTED]"
+    assert vault_redacted["passwordNotes"] == "[REDACTED]"
+    parsed, _ = parse_and_redact_stdout(json.dumps({"notes": "bitwarden-secret-note"}))
+    assert parsed == {"notes": "[REDACTED]"}
+
+    # Web API mode keeps `notes` readable while redacting nested secret keys,
+    # compound secret-note keys, and token-shaped values inside note text.
+    web_redacted = redact_json(payload, redact_vault_notes=False)
+    assert web_redacted["secretNotes"] == "[REDACTED]"
+    assert web_redacted["passwordNotes"] == "[REDACTED]"
+    assert web_redacted["tasks"] == [{"id": "t1", "title": "Ship"}]
+    assert web_redacted["notes"] == [
+        {
+            "id": "n1",
+            "title": "Weekly review",
+            "note": "Check [REDACTED] before shipping",
+            "apiKey": "[REDACTED]",
+        }
+    ]

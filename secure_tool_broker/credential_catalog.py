@@ -5378,7 +5378,13 @@ def _api_response_result(
         except json.JSONDecodeError:
             parsed_json = None
     if parsed_json is not None:
-        content["json"] = redact_json(_redact_known_secret_values(parsed_json, secret_values))
+        # Web API responses often return ordinary user data under `notes`; keep
+        # recursing into it instead of wiping the key while still redacting
+        # injected secrets, secret-shaped values, and nested secret keys.
+        content["json"] = redact_json(
+            _redact_known_secret_values(parsed_json, secret_values),
+            redact_vault_notes=False,
+        )
     elif already_redacted:
         content["text"] = text
     else:

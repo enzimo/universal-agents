@@ -21,7 +21,6 @@ SECRET_KEY_MARKERS = frozenset(
         "sessions",
         "key",
         "keys",
-        "notes",
         # Bitwarden CLI `bw unlock --response` returns the session under
         # `data.raw`; broker diagnostics must never render that value.
         "raw",
@@ -30,6 +29,13 @@ SECRET_KEY_MARKERS = frozenset(
         "value",
     }
 )
+# Bitwarden vault items store private secret notes under `notes`, so vault and
+# broker-diagnostic redaction hides `notes` by default. Generic `http:*` web
+# APIs (such as Control Center workspaces or release notes) return ordinary
+# user content under `notes`, so web API responses recurse into `notes` instead
+# of hiding the whole field while still redacting nested secret keys, known
+# credentials, and token-shaped values inside it.
+VAULT_SECRET_KEY_MARKERS = frozenset({"notes"})
 NON_SECRET_KEY_NAMES = frozenset(
     {
         # GitHub Projects v2 stores board status and custom fields here. These
@@ -103,7 +109,7 @@ def _is_paging_bookmark_key(key_tokens: list[str]) -> bool:
     )
 
 
-def _is_secret_key(key: Any) -> bool:
+def _is_secret_key(key: Any, *, redact_vault_notes: bool = True) -> bool:
     key_text = str(key)
     normalized = re.sub(r"[^A-Za-z0-9]+", "", key_text).lower()
     if normalized in NON_SECRET_KEY_NAMES:
@@ -112,20 +118,21 @@ def _is_secret_key(key: Any) -> bool:
     if _is_paging_bookmark_key(key_tokens):
         # The bookmark suffix must not override a credential-marked prefix.
         key_tokens = key_tokens[:-1]
-    return any(token in SECRET_KEY_MARKERS for token in key_tokens)
+    markers = SECRET_KEY_MARKERS | VAULT_SECRET_KEY_MARKERS if redact_vault_notes else SECRET_KEY_MARKERS
+    return any(token in markers for token in key_tokens)
 
 
-def redact_json(value: Any) -> Any:
+def redact_json(value: Any, *, redact_vault_notes: bool = True) -> Any:
     if isinstance(value, dict):
         redacted: dict[str, Any] = {}
         for key, child in value.items():
-            if _is_secret_key(key):
+            if _is_secret_key(key, redact_vault_notes=redact_vault_notes):
                 redacted[key] = "[REDACTED]"
             else:
-                redacted[key] = redact_json(child)
+                redacted[key] = redact_json(child, redact_vault_notes=redact_vault_notes)
         return redacted
     if isinstance(value, list):
-        return [redact_json(child) for child in value]
+        return [redact_json(child, redact_vault_notes=redact_vault_notes) for child in value]
     if isinstance(value, str):
         return redact_text(value)
     return value
