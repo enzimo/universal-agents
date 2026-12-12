@@ -222,6 +222,7 @@ install_docker() {
     run --detach
     --name "$container_name"
     --restart unless-stopped
+    --stop-timeout 35
     --label io.universal-agents.installer.managed=true
     --publish "$bind_host:$web_port:18090"
     --publish "$bind_host:$broker_port:18600"

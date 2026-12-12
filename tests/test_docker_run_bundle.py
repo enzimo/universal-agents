@@ -25,6 +25,10 @@ from docker.nats_service import (
     local_nats_url,
 )
 from docker.run_bundle import (
+    BUNDLE_HEADLESS_SHUTDOWN_TIMEOUT_SECONDS,
+    BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS,
+    BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS,
+    BUNDLE_STOP_GRACE_SECONDS,
     INTERNAL_POSTGRES_HOST,
     INTERNAL_POSTGRES_PORT,
     build_bundle_runtime_env,
@@ -310,7 +314,9 @@ def test_the_bundles_nats_start_hands_the_headless_launcher_its_store_folder(
     monkeypatch.setattr("docker.run_bundle.start_postgres", lambda: None)
     monkeypatch.setattr("docker.run_bundle.seed_postgres_from_targets", lambda targets: None)
     monkeypatch.setattr("docker.run_bundle.build_launch_headless_command", lambda *args, **kwargs: ["headless"])
-    monkeypatch.setattr("docker.run_bundle.terminate_process", lambda process, name: process.terminate())
+    monkeypatch.setattr(
+        "docker.run_bundle.terminate_process", lambda process, name, **_kwargs: process.terminate()
+    )
     monkeypatch.setattr("docker.run_bundle.time.sleep", lambda _seconds: None)
 
     # The runtime environment main() builds when the bundle runs its own NATS.
@@ -819,3 +825,80 @@ def test_run_bundle_external_nats_refuses_before_any_disk_mutation(
     assert not (instance_root / "state" / "upgrades" / "protocol1-ids.json").exists()
     assert "external-account-setup" in caplog.text
     assert expected_signal in caplog.text
+
+
+def test_compose_install_and_run_bundle_shutdown_budget_fit_stop_grace_period() -> None:
+    """docker-compose.yml, install.sh, and run_bundle.py share one 35s stop-grace budget (A1, C01, C02)."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    compose = yaml.safe_load((repo_root / "docker-compose.yml").read_text(encoding="utf-8"))
+    grace_raw = str(compose["services"]["ua"]["stop_grace_period"]).strip()
+    assert grace_raw == f"{BUNDLE_STOP_GRACE_SECONDS}s"
+    grace_seconds = float(grace_raw[:-1])
+
+    assert BUNDLE_HEADLESS_SHUTDOWN_TIMEOUT_SECONDS == 25.0
+    assert BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS == 4.0
+    assert BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS == 4.0
+    # 1s main-loop poll sleep + sequential headless, NATS, and Postgres shutdown timeouts.
+    total_budget = (
+        1.0
+        + BUNDLE_HEADLESS_SHUTDOWN_TIMEOUT_SECONDS
+        + BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS
+        + BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS
+    )
+    assert total_budget <= grace_seconds
+
+    install_sh = (repo_root / "install.sh").read_text(encoding="utf-8")
+    assert f"--stop-timeout {BUNDLE_STOP_GRACE_SECONDS}" in install_sh
+
+
+def test_run_supervised_bundle_terminates_headless_nats_postgres_with_budgeted_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_supervised_bundle stops bundle-headless (25s), nats (4s), then postgres (4s) in order (A1, C01)."""
+
+    config = _make_config(
+        tmp_path,
+        manager_storage_backend="postgres",
+        manager_storage_postgres_dsn="postgresql://team:secret@127.0.0.1:5432/team_agents",
+    )
+    config.save()
+
+    class _FakeProc:
+        def __init__(self, name: str, exit_code: int | None = None) -> None:
+            self.name = name
+            self._code = exit_code
+
+        def poll(self) -> int | None:
+            return self._code
+
+    pg_proc = _FakeProc("postgres")
+    nats_proc = _FakeProc("nats")
+    headless_proc = _FakeProc("headless", exit_code=0)
+    terminated: list[tuple[str, float | None]] = []
+
+    monkeypatch.setattr(run_bundle_module, "start_postgres", lambda: pg_proc)
+    monkeypatch.setattr(run_bundle_module, "check_ids_then_upgrade_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module, "start_local_nats", lambda **_kw: nats_proc)
+    monkeypatch.setattr(run_bundle_module, "seed_postgres_from_targets", lambda _targets: None)
+    monkeypatch.setattr(run_bundle_module, "build_launch_headless_command", lambda *_a, **_kw: ["headless"])
+    monkeypatch.setattr(run_bundle_module.subprocess, "Popen", lambda *_a, **_kw: headless_proc)
+    monkeypatch.setattr(run_bundle_module.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        run_bundle_module,
+        "terminate_process",
+        lambda process, name, *, timeout_seconds=None: terminated.append((name, timeout_seconds)),
+    )
+
+    runtime_env = {
+        "NATS_URL": local_nats_url(),
+        "NATS_SERVERS": local_nats_url(),
+        "POSTGRES_DSN": "postgresql://team:secret@127.0.0.1:5432/team_agents",
+    }
+    assert run_supervised_bundle(config=config, runtime_env=runtime_env, env_path=None, gateway_args=[]) == 0
+    assert terminated == [
+        ("bundle-headless", 25.0),
+        ("nats", 4.0),
+        ("postgres", 4.0),
+    ]

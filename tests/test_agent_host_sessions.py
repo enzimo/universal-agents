@@ -927,3 +927,250 @@ async def test_pending_sign_unrecoverable_reuses_hosted_agent_runtime_state_stor
     )
     assert calls == [(env.team, "absent-stable-agent")]
     assert host._stable_identity_repo is None
+
+
+def _make_stale_record_tracker(
+    *,
+    ready: bool = True,
+    owned: Iterable[int] = (),
+    released: Iterable[int] = (),
+    rejected: Iterable[int] = (),
+) -> SimpleNamespace:
+    ready_ev = asyncio.Event()
+    if ready:
+        ready_ev.set()
+    return SimpleNamespace(
+        ready=ready_ev,
+        owned_by_host=frozenset(owned),
+        released_by_host={p: SimpleNamespace(partition=p) for p in released},
+        rejected_partitions=frozenset(rejected),
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_record_delete_defers_quietly_until_credential_partitions_covers_partition(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: Under operator-mode NATS, stale deletes defer at DEBUG while ownership is unsettled or ours, then delete once covered."""
+
+    process, _ = _process()
+    monkeypatch.setattr(process, "has_operator_credentials", lambda: True)
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+
+    agent_id = "agent_stale_defer"
+    key = agent_record_key(TEAM, agent_id)
+    part = agent_partition(TEAM, agent_id, DEFAULT_PARTITION_COUNT)
+    mine = StoredRecord(5, SimpleNamespace(signer=SimpleNamespace(runtime="lead")))  # type: ignore[arg-type]
+
+    records = process.host.records  # type: ignore[union-attr]
+    delete_calls: list[str] = []
+
+    async def keys(record: str, prefix: str) -> list[str]:
+        return [key]
+
+    async def read_report(record: str, k: str, *, now: datetime) -> Optional[StoredRecord]:
+        return mine if k == key else None
+
+    async def delete(record: str, k: str, *, last_revision: int) -> bool:
+        delete_calls.append(k)
+        return True
+
+    records.keys, records.read_report, records.delete = keys, read_report, delete
+
+    # 1. Startup before HostPartitionTracker exists -> defer quietly at DEBUG, re-arm cleanup.
+    process.partitions = None
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._remove_earlier_records()
+    assert delete_calls == []
+    assert process._record_cleanup_needed is True
+    assert "event=agent_record_remove_deferred" in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+    # 2. Tracker exists but not ready yet -> still defer quietly.
+    caplog.clear()
+    process.partitions = _make_stale_record_tracker(ready=False)  # type: ignore[assignment]
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._remove_earlier_records()
+    assert delete_calls == []
+    assert process._record_cleanup_needed is True
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+    # 3. Tracker ready and partition owned by us (awaiting JWT rotation) -> still defer quietly.
+    caplog.clear()
+    process.partitions = _make_stale_record_tracker(ready=True, owned={part})  # type: ignore[assignment]
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._remove_earlier_records()
+    assert delete_calls == []
+    assert process._record_cleanup_needed is True
+    assert "event=agent_record_remove_deferred" in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+    # 4. Credential rotation adds part -> retry deletes cleanly and clears _record_cleanup_needed.
+    caplog.clear()
+    process.host.credential_partitions = frozenset({part})  # type: ignore[attr-defined]
+    with caplog.at_level(logging.INFO, logger=agent_host.__name__):
+        await process._remove_earlier_records()
+    assert delete_calls == [key]
+    assert process._record_cleanup_needed is False
+    assert "event=agent_record_stale_removed" in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["other_host_or_unowned", "released", "rejected"])
+async def test_stale_record_delete_stops_retrying_and_skips_reads_on_unowned_partition(
+    case: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2 + C04: Unowned, released (off-credential), or rejected partitions skip before read_report and stop retrying."""
+
+    process, _ = _process()
+    monkeypatch.setattr(process, "has_operator_credentials", lambda: True)
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+
+    agent_id = f"agent_stale_{case}"
+    key = agent_record_key(TEAM, agent_id)
+    part = agent_partition(TEAM, agent_id, DEFAULT_PARTITION_COUNT)
+    other_part = (part + 1) % DEFAULT_PARTITION_COUNT
+
+    if case == "other_host_or_unowned":
+        process.partitions = _make_stale_record_tracker(ready=True, owned={other_part})  # type: ignore[assignment]
+    elif case == "released":
+        process.partitions = _make_stale_record_tracker(ready=True, released={part})  # type: ignore[assignment]
+    else:
+        process.partitions = _make_stale_record_tracker(ready=True, owned={part}, rejected={part})  # type: ignore[assignment]
+
+    records = process.host.records  # type: ignore[union-attr]
+    read_calls: list[str] = []
+    delete_calls: list[str] = []
+
+    async def keys(record: str, prefix: str) -> list[str]:
+        return [key]
+
+    async def read_report(record: str, k: str, *, now: datetime) -> Optional[StoredRecord]:
+        read_calls.append(k)
+        return StoredRecord(5, SimpleNamespace(signer=SimpleNamespace(runtime="lead")))  # type: ignore[arg-type]
+
+    async def delete(record: str, k: str, *, last_revision: int) -> bool:
+        delete_calls.append(k)
+        return True
+
+    records.keys, records.read_report, records.delete = keys, read_report, delete
+
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._remove_earlier_records()
+    assert read_calls == []
+    assert delete_calls == []
+    assert process._record_cleanup_needed is False
+    assert "event=agent_record_remove_skipped_unowned" in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_stale_record_delete_allows_handover_step2_when_released_but_still_on_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C04: Partition in both credential_partitions and released_by_host stays granted for handover step 2 deletes."""
+
+    process, _ = _process()
+    monkeypatch.setattr(process, "has_operator_credentials", lambda: True)
+
+    agent_id = "agent_handover_step2"
+    key = agent_record_key(TEAM, agent_id)
+    part = agent_partition(TEAM, agent_id, DEFAULT_PARTITION_COUNT)
+    process.host.credential_partitions = frozenset({part})  # type: ignore[attr-defined]
+    process.partitions = _make_stale_record_tracker(ready=True, released={part})  # type: ignore[assignment]
+    process.host.records.values[key] = {"record": "agent", "key": key}  # type: ignore[union-attr]
+
+    outcome = await process._remove_record(key, agent_id)
+    assert outcome == "removed"
+    assert process.host.records.removed == [key]  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_stale_record_remove_record_and_finish_departure_gate_on_credential_partitions(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: Direct _remove_record and _finish_departure defer on owned/unsettled and clear on unowned without calling records.delete."""
+
+    process, _ = _process()
+    monkeypatch.setattr(process, "has_operator_credentials", lambda: True)
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+
+    # Case 1: Departing agent on our partition awaiting rotation -> _finish_departure keeps pending quietly, then completes once rotated.
+    agent_owned = "agent_depart_owned"
+    key_owned = agent_record_key(TEAM, agent_owned)
+    part_owned = agent_partition(TEAM, agent_owned, DEFAULT_PARTITION_COUNT)
+    process.partitions = _make_stale_record_tracker(ready=True, owned={part_owned})  # type: ignore[assignment]
+    process.host.records.values[key_owned] = {"record": "agent", "key": key_owned}  # type: ignore[union-attr]
+    hosted_owned = _hosted(agent_owned)
+    process._pending_departures[agent_owned] = (hosted_owned, "exited")
+
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._finish_departure(agent_owned)
+    assert process.host.records.removed == []  # type: ignore[union-attr]
+    assert agent_owned in process._pending_departures
+    assert "event=agent_record_exit_pending" not in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+    process.host.credential_partitions = frozenset({part_owned})  # type: ignore[attr-defined]
+    await process._finish_departure(agent_owned)
+    assert process.host.records.removed == [key_owned]  # type: ignore[union-attr]
+    assert agent_owned not in process._pending_departures
+
+    # Case 2: Departing agent on another host's partition -> _remove_record skips without delete and _finish_departure clears pending.
+    agent_unowned = "agent_depart_unowned"
+    key_unowned = agent_record_key(TEAM, agent_unowned)
+    part_unowned = agent_partition(TEAM, agent_unowned, DEFAULT_PARTITION_COUNT)
+    other_part = (part_unowned + 1) % DEFAULT_PARTITION_COUNT
+    process.host.credential_partitions = frozenset({other_part})  # type: ignore[attr-defined]
+    process.partitions = _make_stale_record_tracker(ready=True, owned={other_part})  # type: ignore[assignment]
+    process.host.records.values[key_unowned] = {"record": "agent", "key": key_unowned}  # type: ignore[union-attr]
+    hosted_unowned = _hosted(agent_unowned)
+    process._pending_departures[agent_unowned] = (hosted_unowned, "exited")
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=agent_host.__name__):
+        await process._finish_departure(agent_unowned)
+    assert key_unowned not in process.host.records.removed  # type: ignore[union-attr]
+    assert agent_unowned not in process._pending_departures
+    assert "event=agent_record_remove_skipped_unowned" in caplog.text
+    assert all(rec.levelno < logging.WARNING for rec in caplog.records)
+
+    # Case 3 (C06): Deferred departure stops retrying once the 180s TTL expires the record, even while off-credential.
+    agent_expired = "agent_depart_ttl_expired"
+    key_expired = agent_record_key(TEAM, agent_expired)
+    part_expired = agent_partition(TEAM, agent_expired, DEFAULT_PARTITION_COUNT)
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+    process.partitions = _make_stale_record_tracker(ready=True, owned={part_expired})  # type: ignore[assignment]
+    process.host.records.values[key_expired] = {"record": "agent", "key": key_expired}  # type: ignore[union-attr]
+    process._pending_departures[agent_expired] = (_hosted(agent_expired), "exited")
+
+    await process._finish_departure(agent_expired)
+    assert agent_expired in process._pending_departures
+    process.host.records.values.pop(key_expired, None)  # type: ignore[union-attr]
+    await process._finish_departure(agent_expired)
+    assert agent_expired not in process._pending_departures
+    assert key_expired not in process.host.records.removed  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_stale_record_delete_runs_normally_when_operator_credentials_not_enforced() -> None:
+    """A2: Without operator credentials enforced, stale deletes proceed even if credential_partitions is empty."""
+
+    process, _ = _process()
+    assert process.has_operator_credentials() is False
+    process.host.credentials_issued = False  # type: ignore[attr-defined]
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+    process.partitions = _make_stale_record_tracker(ready=True, owned=())  # type: ignore[assignment]
+
+    agent_id = "agent_non_operator"
+    key = agent_record_key(TEAM, agent_id)
+    process.host.records.values[key] = {"record": "agent", "key": key}  # type: ignore[union-attr]
+
+    async def keys(record: str, prefix: str) -> list[str]:
+        return [key]
+
+    process.host.records.keys = keys  # type: ignore[union-attr]
+    await process._remove_earlier_records()
+    assert process.host.records.removed == [key]  # type: ignore[union-attr]
+    assert process._record_cleanup_needed is False

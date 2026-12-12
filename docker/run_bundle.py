@@ -71,6 +71,14 @@ INTERNAL_POSTGRES_PORT = 5432
 POSTGRES_USER = "postgres"
 POSTGRES_PM_STATUS_LINE_INDEX = 7
 POSTGRES_PM_STATUS_READY = "ready"
+# Shutdown timeout budget matched to Docker's 35s stop grace (docker-compose.yml
+# stop_grace_period and install.sh --stop-timeout): 1s poll lag + 25s headless +
+# 4s NATS + 4s Postgres = 34s <= 35s, giving team-services time to release its
+# lease before NATS and Postgres stop.
+BUNDLE_STOP_GRACE_SECONDS = 35
+BUNDLE_HEADLESS_SHUTDOWN_TIMEOUT_SECONDS = 25.0
+BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS = 4.0
+BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS = 4.0
 
 
 @dataclass(frozen=True)
@@ -816,11 +824,23 @@ def run_supervised_bundle(
         return exit_code if exit_name is not None else 0
     finally:
         if launcher is not None:
-            terminate_process(launcher, "bundle-headless")
+            terminate_process(
+                launcher,
+                "bundle-headless",
+                timeout_seconds=BUNDLE_HEADLESS_SHUTDOWN_TIMEOUT_SECONDS,
+            )
         if nats is not None:
-            terminate_process(nats, "nats")
+            terminate_process(
+                nats,
+                "nats",
+                timeout_seconds=BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS,
+            )
         if postgres is not None:
-            terminate_process(postgres, "postgres")
+            terminate_process(
+                postgres,
+                "postgres",
+                timeout_seconds=BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS,
+            )
 
 
 def main() -> int:

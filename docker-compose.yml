@@ -38,6 +38,7 @@ services:
       - searxng
       - crawl4ai
     command: ["run"]
+    stop_grace_period: 35s
     logging:
       driver: json-file
       options:

@@ -2063,11 +2063,17 @@ its history. Steps with linked requests cannot use this correction.
   refreshes must not advance the event cursor or rewind older-page navigation.
 - Web Chat fills the browser window's height, with about 6 px around and
   between its panes (owner's request, 2026-11-19: more threads in view; it
-  was capped at 1100 px with 12-16 px gaps). The sidebar keeps 10 px padding
-  and 8 px between its parts, and the activity mesh stays above the account
-  area. Below 900 px the sidebar is `min(496px, 64vh)` tall so its list keeps
-  multiple active rows above the bottom-settled headers; a max-height alone left
-  the list 0 px tall there.
+  was capped at 1100 px with 12-16 px gaps). On wide desktop viewports
+  `.chat-app` expands up to `min(1670px, 100%)` (~15% wider than the earlier
+  1450 px cap) with a proportional sidebar track
+  `clamp(300px, 20.66%, 345px)` (~15% wider up to 345 px without narrowing
+  the conversation pane on 1280–1440 px laptops), message bubbles cap at
+  `min(875px, 88%)`, and inline broker cards match at `min(875px, 100%)`.
+  The sidebar keeps 10 px padding and 8 px between its parts, and the
+  activity mesh stays above the account area. Below 900 px `.chat-app`
+  collapses to a single column (`1fr`) and the sidebar is
+  `min(496px, 64vh)` tall so its list keeps multiple active rows above the
+  bottom-settled headers; a max-height alone left the list 0 px tall there.
 - The thread list sits below New Chat as the sidebar's flexible region,
   split into two stacked containers (`chat_thread_list.mjs`): a scrollable
   primary container (`.thread-list-primary`) for **Needs you** (a highlighted
@@ -2123,9 +2129,9 @@ its history. Steps with linked requests cannot use this correction.
   triangles, counting the ones working now; when the thread has older turns
   the leftmost is drawn hollow with a dotted outline.
   - The triangles of the agents working on the thread's current request
-    pulsate noticeably in and out (`1.25 s`, scaling `0.84` to `1.22` with a
-    stronger dual drop-shadow glow); the triangle's own colour never fades, so
-    its contrast holds through the pulse, including at the 50% peak. Without
+    pulse gently in and out (`1.6 s` `ease-in-out`, scaling `0.92` to `1.12`
+    with a softer single drop-shadow glow); the triangle's own colour never
+    fades, so its contrast holds through the pulse, including at the 50% peak. Without
     motion (the system's reduced motion or Interface Animation off) the
     triangles stay static with a steady drop-shadow glow, which is also the
     working mark. A busy row (this page's reply wait or the server's
