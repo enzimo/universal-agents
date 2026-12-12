@@ -2073,6 +2073,8 @@ def test_unrecoverable_pending_sign_real_handle_agent_outbox_expired_settles_wit
     task_req_body = _load_example_body("task.request", "delegation.json")
     setup_body = _load_example_body("tool.setup.request", "full.json")
     setup_auth = _signed_root_authority(gw, root_task_id=setup_body["root_task_id"], issued_at=clock.now)
+    form_body = _load_example_body("credential.form.request", "collect.json")
+    form_auth = _signed_root_authority(gw, root_task_id=form_body["root_task_id"], issued_at=clock.now)
 
     e_notify = outbox.enqueue(
         kind="person.notify", team=TEAM, body=notify_body, audience=edge_aud, agent="gone-1"
@@ -2102,11 +2104,26 @@ def test_unrecoverable_pending_sign_real_handle_agent_outbox_expired_settles_wit
         authority=setup_auth,
         correlation={"agent_id": "gone-4", "reply_edge": "gateway", "setup_request_id": setup_body["setup_request_id"]},
     )
+    e_form = outbox.enqueue(
+        kind="credential.form.request",
+        team=TEAM,
+        body=form_body,
+        audience=edge_aud,
+        agent="gone-5",
+        authority=form_auth,
+        correlation={"agent_id": "gone-5", "reply_edge": "gateway", "form_id": form_body["form_id"]},
+    )
 
     with caplog.at_level(logging.WARNING):
         handled = asyncio.run(outbox.drain_once())
-    assert handled == 4
-    for entry_id in (e_notify.message_id, e_result.message_id, e_req.message_id, e_setup.message_id):
+    assert handled == 5
+    for entry_id in (
+        e_notify.message_id,
+        e_result.message_id,
+        e_req.message_id,
+        e_setup.message_id,
+        e_form.message_id,
+    ):
         row = repo.get(entry_id)
         assert row is not None
         assert row.status == STATUS_EXPIRED

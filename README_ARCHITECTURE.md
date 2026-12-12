@@ -8093,6 +8093,20 @@ loss", and what the NATS login needs in the Docker guide's "Message host trust".
   `UA1_AGENTS`; `event=bucket_read_keys_expired`). After 10 seconds spent waiting it
   raises `BucketReadTimedOut`.
 
+  During `$SYS.REQ.CLAIMS.UPDATE` account reloads, JetStream can briefly answer with
+  503 No Responders (retried with bounded backoff by `retry_kv_no_responders`) or drop
+  a single 5 s consumer-create / `STREAM.INFO` reply. Because `watch_keys` creates an
+  ephemeral ordered consumer (whose failed `add_consumer` leaves no local subscription)
+  and `_subjects_page` is a read-only `STREAM.INFO` query, `retry_kv_read` allows at
+  most one retry (`KV_TIMEOUT_MAX_RETRIES = 1`, `event=protocol1_kv_timeout_retry` /
+  `event=protocol1_kv_timeout_exhausted`) on transient `nats.errors.TimeoutError` /
+  `asyncio.TimeoutError` unless the NATS connection is closed or draining. KV write
+  mutations (`put`, `create`, `update`, `delete`) never retry `TimeoutError`. In
+  `team_services.partitions.PartitionService._reconcile_loop`, a single transient
+  timeout logs a concise `WARNING` (`event=partition_reconcile_timeout`) without a
+  traceback and escalates consecutive failures (`>= 2`) or non-timeout errors to
+  `ERROR` with traceback (`event=partition_reconcile_failed`).
+
   One stream information reply lists at most 100,000 subjects, sorted, from an offset the
   request names, and says how many match. Deleted keys count, because their delete markers
   stay: every worker launch leaves a placement key and a session key behind in
@@ -8728,6 +8742,16 @@ durable frames through persistent SQLite/PostgreSQL outboxes
 `UA1_TEAM_WORK_<team>`, backoff on JetStream `10077`) and pull receivers
 (`custom_transport.protocol1.durable_receiver` on `PullRunner(bind_only=True)` with
 atomic domain + replay-ledger transactions in `storage.protocol1_replay_ledger`).
+When an agent-signed `pending_sign` outbox row belongs to a retired, unknown, or
+non-local agent ID that will never obtain a signing session on the host (never
+re-signed under another `agent_id`, preserving sign-once / `idempotency_key` integrity),
+`AgentProcessHost._pending_sign_unrecoverable` lets `Protocol1DurableOutbox` expire it
+once through `_expire_entry` and `on_expired` (`last_error_code=pending_sign_unrecoverable`)
+instead of warning every 60 s for up to 7 days. Active local stable identities
+(`agent_stable_identities`), attached or renaming agents, host-signed rows, expired
+host certificates, shutdown/draining hosts, and rows still within the 120 s startup
+attach grace window (`PENDING_SIGN_ATTACH_GRACE_SECONDS`, giving configured startup
+agents time to join and attach before evaluating unhosted rows) always keep waiting.
 Kept `credential.form.result` and `tool.setup.result` sends sign and publish directly to the
 currently known lead with `/audience/id` in their idempotency key so resending to a
 replacement lead inside NATS's 600-second duplicate window is never dropped; recovered

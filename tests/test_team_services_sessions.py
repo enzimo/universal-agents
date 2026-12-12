@@ -333,3 +333,76 @@ async def test_concurrent_release_and_sessions_open_cannot_place_agent_in_releas
     assert reply["outcome"] == "partition_not_owned"
     assert reply["partition"] == part
     assert records.puts == []
+
+
+@pytest.mark.asyncio
+async def test_sign_placements_again_emits_debug_per_key_and_one_info_summary(caplog) -> None:
+    """A2: _sign_placements_again logs per-key at DEBUG, emits one INFO summary when count > 0 (also on partial failure), and zero INFO when count == 0."""
+
+    class _ResignRecords(_Records):
+        def __init__(self, epochs_by_key: dict[str, int], *, current_epoch: int, fail_on_key: Optional[str] = None) -> None:
+            super().__init__([])
+            self.epochs_by_key = epochs_by_key
+            self.current_epoch = current_epoch
+            self.fail_on_key = fail_on_key
+
+        def writer(self) -> SimpleNamespace:
+            return SimpleNamespace(certificate=SimpleNamespace(membership_epoch=self.current_epoch))
+
+        async def keys(self, record: str, prefix: str, *, team: Optional[str] = None) -> list[str]:
+            if record == PLACEMENT:
+                return [k for k in self.epochs_by_key if k.startswith(prefix)]
+            return []
+
+        async def read_report(self, record: str, key: str, *, now: datetime, held: Any = None) -> Optional[StoredRecord]:
+            if record != PLACEMENT or key not in self.epochs_by_key:
+                return None
+            ep = self.epochs_by_key[key]
+            return StoredRecord(
+                10,
+                SimpleNamespace(
+                    signer=SimpleNamespace(membership_epoch=ep),
+                    document=SimpleNamespace(sequence=5, body={"team": TEAM, "agent": key.split(".", 1)[1]}),
+                ),  # type: ignore[arg-type]
+            )
+
+        async def put(self, record: str, key: str, document: dict, *, last_revision: Optional[int] = None) -> int:
+            if self.fail_on_key == key:
+                raise RuntimeError("transient kv failure mid-pass")
+            return await super().put(record, key, document, last_revision=last_revision)
+
+    # 1. Re-signs 3 placements from epochs 1 and 2 under epoch 3 -> 3 DEBUG lines, 1 INFO summary.
+    rec1 = _ResignRecords(
+        {f"{TEAM}.a1": 2, f"{TEAM}.a2": 1, f"{TEAM}.a3": 2, f"{TEAM}.a4": 3},
+        current_epoch=3,
+    )
+    with caplog.at_level(logging.DEBUG, logger="team_services.sessions"):
+        await _service(rec1)._sign_placements_again(TEAM)
+    info_lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    debug_lines = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(info_lines) == 1
+    assert "event=placements_signed_again" in info_lines[0]
+    assert "count=3" in info_lines[0]
+    assert "previous_epochs=1,2" in info_lines[0]
+    assert "membership_epoch=3" in info_lines[0]
+    assert sum(1 for m in debug_lines if "event=placement_signed_again" in m) == 3
+
+    # 2. Zero placements needing re-sign -> zero INFO lines.
+    caplog.clear()
+    rec_zero = _ResignRecords({f"{TEAM}.a1": 3, f"{TEAM}.a2": 3}, current_epoch=3)
+    with caplog.at_level(logging.DEBUG, logger="team_services.sessions"):
+        await _service(rec_zero)._sign_placements_again(TEAM)
+    assert [r for r in caplog.records if r.levelno == logging.INFO] == []
+
+    # 3. Partial-pass failure after first placement -> finally still emits INFO summary with count=1.
+    caplog.clear()
+    rec_partial = _ResignRecords({f"{TEAM}.a1": 1, f"{TEAM}.a2": 2}, current_epoch=3, fail_on_key=f"{TEAM}.a2")
+    with caplog.at_level(logging.DEBUG, logger="team_services.sessions"):
+        with pytest.raises(RuntimeError, match="transient kv failure mid-pass"):
+            await _service(rec_partial)._sign_placements_again(TEAM)
+    partial_infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(partial_infos) == 1
+    assert "event=placements_signed_again" in partial_infos[0]
+    assert "count=1" in partial_infos[0]
+    assert "previous_epochs=1" in partial_infos[0]
+    assert "membership_epoch=3" in partial_infos[0]

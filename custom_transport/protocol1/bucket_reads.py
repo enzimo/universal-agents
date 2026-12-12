@@ -61,6 +61,15 @@ does not apply to it; the architecture boundary test lists this module among the
 subscribers for that reason. A listing's consumer leaves the server a few seconds after
 the listing ends; a watch's consumer stays for ``WATCH_INACTIVE_SECONDS`` so a short
 disconnection does not remove it.
+
+Transient reloads during ``$SYS.REQ.CLAIMS.UPDATE`` can briefly return 503 No Responders
+(retried by ``retry_kv_no_responders``) or a single 5 s timeout on consumer creation or
+stream-info reads. Because ``watch_keys`` creates an ephemeral ordered consumer (whose
+``add_consumer`` fails before client subscription creation, leaving no local leak) and
+``_subjects_page`` issues a read-only ``STREAM.INFO`` query, ``retry_kv_read`` allows at
+most one retry (``KV_TIMEOUT_MAX_RETRIES = 1``) on ``nats.errors.TimeoutError`` /
+``asyncio.TimeoutError`` unless the NATS connection is closed or draining. KV write
+mutations (``put``, ``create``, ``update``, ``delete``) never retry ``TimeoutError``.
 """
 
 from __future__ import annotations
@@ -73,7 +82,13 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, Awaitable, Callable, Collection, Optional, TypeVar
 
-from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError, NoRespondersError
+from nats.errors import (
+    BadSubscriptionError,
+    ConnectionClosedError,
+    ConnectionDrainingError,
+    NoRespondersError,
+    TimeoutError as NatsTimeoutError,
+)
 from nats.js.api import DeliverPolicy
 from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
 from nats.js.kv import KV_DEL, KV_MARKER_REASON, KV_OP, KV_PURGE
@@ -87,6 +102,9 @@ _T = TypeVar("_T")
 KV_NO_RESPONDERS_ATTEMPTS = 4
 KV_NO_RESPONDERS_BASE_DELAY_SECONDS = 0.05
 KV_NO_RESPONDERS_MAX_DELAY_SECONDS = 0.25
+# Bounded single retry on transient TimeoutError for idempotent KV read/subscribe calls (never KV writes).
+KV_TIMEOUT_MAX_RETRIES = 1
+KV_TIMEOUT_RETRY_DELAY_SECONDS = 0.1
 
 # How long a read may wait for messages before its first values have all arrived.
 FIRST_VALUES_SECONDS = 10.0
@@ -180,6 +198,83 @@ async def retry_kv_no_responders(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+def is_transient_kv_timeout(exc: BaseException) -> bool:
+    """Whether ``exc`` is a transient NATS or asyncio timeout on a JetStream KV call."""
+
+    return isinstance(exc, (NatsTimeoutError, asyncio.TimeoutError))
+
+
+def _connection_closed_or_draining(js: Any) -> bool:
+    nc = getattr(js, "_nc", None)
+    if nc is None:
+        return False
+    return bool(getattr(nc, "is_closed", False) or getattr(nc, "is_draining", False))
+
+
+async def retry_kv_read(
+    js: Any,
+    operation: Callable[[], Awaitable[_T]],
+    *,
+    bucket: str,
+    action: str,
+    key: Optional[str] = None,
+    attempts: int = KV_NO_RESPONDERS_ATTEMPTS,
+    base_delay_seconds: float = KV_NO_RESPONDERS_BASE_DELAY_SECONDS,
+    max_delay_seconds: float = KV_NO_RESPONDERS_MAX_DELAY_SECONDS,
+    logger: logging.Logger = _LOGGER,
+) -> _T:
+    """Run an idempotent JetStream KV read/subscribe with 503 No Responders backoff and at most 1 timeout retry.
+
+    Never used for KV write mutations (``put``, ``create``, ``update``, ``delete``). Skips timeout
+    retry immediately when the underlying NATS connection is closed or draining.
+    """
+
+    max_retries = max(0, int(KV_TIMEOUT_MAX_RETRIES))
+    timeout_retries = 0
+    while True:
+        try:
+            return await retry_kv_no_responders(
+                operation,
+                bucket=bucket,
+                action=action,
+                key=key,
+                attempts=attempts,
+                base_delay_seconds=base_delay_seconds,
+                max_delay_seconds=max_delay_seconds,
+                logger=logger,
+            )
+        except Exception as exc:
+            if not is_transient_kv_timeout(exc) or _connection_closed_or_draining(js):
+                raise
+            if timeout_retries >= max_retries:
+                logger.warning(
+                    "JetStream KV read exhausted transient timeout retries. "
+                    "event=protocol1_kv_timeout_exhausted bucket=%s action=%s key=%s "
+                    "retries=%d error=%s",
+                    bucket,
+                    action,
+                    key or "-",
+                    timeout_retries,
+                    type(exc).__name__,
+                )
+                raise
+            timeout_retries += 1
+            delay = max(0.0, float(KV_TIMEOUT_RETRY_DELAY_SECONDS))
+            logger.warning(
+                "JetStream KV read hit transient timeout; retrying once. "
+                "event=protocol1_kv_timeout_retry bucket=%s action=%s key=%s "
+                "retry=%d max_retries=%d delay_seconds=%.3f error=%s",
+                bucket,
+                action,
+                key or "-",
+                timeout_retries,
+                max_retries,
+                delay,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+
+
 class BucketReadTimedOut(Exception):
     """A read's first values did not all arrive in time; the bucket's contents are unknown.
 
@@ -237,7 +332,8 @@ async def watch_keys(js: Any, bucket: str, keys: str = ">", *,
     subject = bucket_subject(bucket, keys)
     key_start = len(bucket_subject(bucket, ""))
     queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=QUEUE_SIZE)
-    subscription = await retry_kv_no_responders(
+    subscription = await retry_kv_read(
+        js,
         lambda: js.subscribe(
             subject,
             stream=bucket_stream_name(bucket),
@@ -367,7 +463,8 @@ async def _subjects_page(js: Any, stream: str, subject: str, offset: int) -> tup
     """
 
     request = json.dumps({"subjects_filter": subject, "offset": offset}).encode()
-    reply = await retry_kv_no_responders(
+    reply = await retry_kv_read(
+        js,
         lambda: js._api_request(f"{js._prefix}.STREAM.INFO.{stream}", request, timeout=js._timeout),
         bucket=stream,
         action="stream_info",

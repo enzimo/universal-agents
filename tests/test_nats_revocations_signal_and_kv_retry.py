@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from nats.errors import AuthorizationError, ConnectionClosedError, NoRespondersError
+from nats.errors import AuthorizationError, ConnectionClosedError, NoRespondersError, TimeoutError as NatsTimeoutError
 from nats.js.errors import (
     BadRequestError,
     KeyNotFoundError,
@@ -35,6 +35,7 @@ from custom_transport.protocol1 import host_keys
 from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
 from custom_transport.protocol1.bucket_reads import (
     is_transient_kv_no_responders,
+    is_transient_kv_timeout,
     list_keys,
     retry_kv_no_responders,
 )
@@ -773,6 +774,55 @@ async def test_state_records_lock_and_bucket_reads_retry_transient_no_responders
     assert counts["delete"] >= 2
     assert counts["subscribe"] == 2
     assert counts["api"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_exc", [NatsTimeoutError(), asyncio.TimeoutError()])
+async def test_state_records_kv_write_mutations_never_retry_timeout_error(
+    tmp_path: Path,
+    timeout_exc: Exception,
+) -> None:
+    """A3: KV write mutations (put, create, update, delete) never retry TimeoutError."""
+
+    assert is_transient_kv_timeout(timeout_exc) is True
+    assert is_transient_kv_timeout(ConnectionClosedError()) is False
+    assert is_transient_kv_timeout(NoRespondersError()) is False
+
+    _authority, trust, _now = _make_trust_fixture(tmp_path)
+    counts = {"put": 0, "create": 0, "update": 0, "delete": 0}
+
+    class _TimeoutWriteBucket:
+        async def put(self, key: str, data: bytes) -> int:
+            counts["put"] += 1
+            raise timeout_exc
+
+        async def create(self, key: str, data: bytes) -> int:
+            counts["create"] += 1
+            raise timeout_exc
+
+        async def update(self, key: str, data: bytes, last: int) -> int:
+            counts["update"] += 1
+            raise timeout_exc
+
+        async def delete(self, key: str, last: int) -> None:
+            counts["delete"] += 1
+            raise timeout_exc
+
+    class _TimeoutJS:
+        async def key_value(self, name: str) -> Any:
+            return _TimeoutWriteBucket()
+
+    records = StateRecords(_TimeoutJS(), lambda: None, trust)  # type: ignore[arg-type]
+    with pytest.raises(type(timeout_exc)):
+        await records.put("host", "worker-1", {"dummy": 1})
+    with pytest.raises(type(timeout_exc)):
+        await records.put("host", "worker-1", {"dummy": 1}, last_revision=0)
+    with pytest.raises(type(timeout_exc)):
+        await records.put("host", "worker-1", {"dummy": 1}, last_revision=3)
+    with pytest.raises(type(timeout_exc)):
+        await records.delete("host", "worker-1", last_revision=3)
+
+    assert counts == {"put": 1, "create": 1, "update": 1, "delete": 1}
 
 
 # -- Live operator-mode NATS 2.15.3 test ---------------------------------------------------------

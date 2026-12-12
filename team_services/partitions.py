@@ -51,6 +51,7 @@ from custom_messages.wire.permissions import HostPlacement
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import is_transient_kv_timeout
 from custom_transport.protocol1.contract_files import max_credential_bytes as contract_max_credential_bytes
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.nats_jwt import fits_credential_limit
@@ -468,9 +469,9 @@ class PartitionService:
         return max(0.0, timeout)
 
     async def _reconcile_loop(self, stop: asyncio.Event) -> None:
-        last_failed = False
+        consecutive_failures = 0
         while not stop.is_set():
-            timeout = self.reconcile_interval_seconds if last_failed else self._next_reconcile_timeout()
+            timeout = self.reconcile_interval_seconds if consecutive_failures > 0 else self._next_reconcile_timeout()
             woke_task = asyncio.create_task(self._woke.wait())
             stop_task = asyncio.create_task(stop.wait())
             try:
@@ -492,14 +493,25 @@ class PartitionService:
             self._woke.clear()
             try:
                 await self.reconcile()
-                last_failed = False
-            except Exception:
-                last_failed = True
-                self.logger.exception(
-                    "Partition ownership reconciliation failed; retrying on schedule. "
-                    "event=partition_reconcile_failed team=%s",
-                    self.team,
-                )
+                consecutive_failures = 0
+            except Exception as exc:
+                consecutive_failures += 1
+                if is_transient_kv_timeout(exc) and consecutive_failures == 1:
+                    self.logger.warning(
+                        "Partition ownership reconciliation hit a transient timeout; retrying on schedule. "
+                        "event=partition_reconcile_timeout team=%s consecutive_failures=%d error_type=%s error=%s",
+                        self.team,
+                        consecutive_failures,
+                        type(exc).__name__,
+                        exc,
+                    )
+                else:
+                    self.logger.exception(
+                        "Partition ownership reconciliation failed; retrying on schedule. "
+                        "event=partition_reconcile_failed team=%s consecutive_failures=%d",
+                        self.team,
+                        consecutive_failures,
+                    )
 
     # -- public operations ------------------------------------------------------------------------
 
@@ -583,30 +595,47 @@ class PartitionService:
             epoch = self.records.writer().certificate.membership_epoch
             now = self.clock()
             ownership, _raw_revisions = await self._read_ownership(now)
-            for rec in ownership.values():
-                signer = rec.record.signer
-                if signer is None or signer.membership_epoch == epoch:
-                    continue
-                document = self.records.signed(
-                    PARTITION_OWNER,
-                    rec.key,
-                    dict(rec.record.document.body),
-                    sequence=rising_sequence(rec.record.document.sequence, now),
-                    issued_at=now,
-                )
-                try:
-                    await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
-                except KeyWrongLastSequenceError:
-                    continue
-                verified_resigned = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
-                self._record_held_owner(rec.key, verified_resigned)
-                self.logger.info(
-                    "Signed a partition ownership record again under the current certificate. "
-                    "event=partition_owner_signed_again key=%s previous_epoch=%s membership_epoch=%s",
-                    rec.key,
-                    signer.membership_epoch,
-                    epoch,
-                )
+            resigned_count = 0
+            previous_epochs: set[int] = set()
+            try:
+                for rec in ownership.values():
+                    signer = rec.record.signer
+                    if signer is None or signer.membership_epoch == epoch:
+                        continue
+                    document = self.records.signed(
+                        PARTITION_OWNER,
+                        rec.key,
+                        dict(rec.record.document.body),
+                        sequence=rising_sequence(rec.record.document.sequence, now),
+                        issued_at=now,
+                    )
+                    try:
+                        await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
+                    except KeyWrongLastSequenceError:
+                        continue
+                    resigned_count += 1
+                    previous_epochs.add(signer.membership_epoch)
+                    verified_resigned = self.trust.store.verify(
+                        json.dumps(document).encode(), record=PARTITION_OWNER, now=now
+                    )
+                    self._record_held_owner(rec.key, verified_resigned)
+                    self.logger.debug(
+                        "Signed a partition ownership record again under the current certificate. "
+                        "event=partition_owner_signed_again key=%s previous_epoch=%s membership_epoch=%s",
+                        rec.key,
+                        signer.membership_epoch,
+                        epoch,
+                    )
+            finally:
+                if resigned_count > 0:
+                    self.logger.info(
+                        "Signed partition ownership records again under the current certificate. "
+                        "event=partition_owners_signed_again team=%s count=%d previous_epochs=%s membership_epoch=%s",
+                        self.team,
+                        resigned_count,
+                        ",".join(str(prev) for prev in sorted(previous_epochs)),
+                        epoch,
+                    )
 
     # -- reconciliation phases (all called with self._lock held) ----------------------------------
 

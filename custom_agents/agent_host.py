@@ -689,6 +689,41 @@ class AgentProcessHost:
             return True  # Concurrent dict mutation: fail safe and wait for next tick.
         return any(getattr(hosted, "adopting_new_id", None) == agent_id for hosted in hosted_values)
 
+    def _warn_stable_identity_lookup_once(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+        error_type: str,
+        error: Any,
+    ) -> None:
+        if self._stable_identity_lookup_warned:
+            return
+        self._stable_identity_lookup_warned = True
+        self.logger.warning(
+            "Could not query stable agent identity for pending_sign check; keeping entries waiting. "
+            "event=agent_host_stable_identity_lookup_failed runtime=%s team=%s agent=%s error_type=%s error=%s",
+            self.profile.runtime,
+            team_id,
+            agent_id,
+            error_type,
+            error,
+        )
+
+    def _existing_stable_identity_store(self) -> Optional[Any]:
+        """Reuse an already-open runtime-state store from any hosted agent when available (C07)."""
+
+        try:
+            hosted_values = list(self.agents.values())
+        except RuntimeError:
+            return None
+        for hosted in hosted_values:
+            tm = getattr(hosted.agent, "task_manager", None)
+            store = getattr(tm, "runtime_state_store", None) if tm is not None else None
+            if store is not None and callable(getattr(store, "get_stable_agent_identity_by_agent_id", None)):
+                return store
+        return None
+
     def _is_active_local_stable_agent(self, team_id: str, agent_id: str) -> Optional[bool]:
         """Return True if ``agent_id`` is an active persisted stable identity on this host, None on lookup error."""
 
@@ -697,38 +732,37 @@ class AgentProcessHost:
 
         repo = self._stable_identity_repo
         if repo is None:
+            repo = self._existing_stable_identity_store()
+        if repo is None:
             storage = self._work_outbox_storage
             if not isinstance(storage, StorageSettings):
-                return False
+                self._warn_stable_identity_lookup_once(
+                    team_id=team_id,
+                    agent_id=agent_id,
+                    error_type="unsupported_storage",
+                    error=f"outbox storage {type(storage).__name__} is not StorageSettings",
+                )
+                return None
             try:
                 repo = create_runtime_state_repository(storage, logger=self.logger)
                 self._stable_identity_repo = repo
             except Exception as exc:  # noqa: BLE001 - fail closed on storage lookup errors
-                if not self._stable_identity_lookup_warned:
-                    self._stable_identity_lookup_warned = True
-                    self.logger.warning(
-                        "Could not open stable agent identity store for pending_sign check; keeping entries waiting. "
-                        "event=agent_host_stable_identity_lookup_failed runtime=%s team=%s error_type=%s error=%s",
-                        self.profile.runtime,
-                        team_id,
-                        type(exc).__name__,
-                        exc,
-                    )
+                self._warn_stable_identity_lookup_once(
+                    team_id=team_id,
+                    agent_id=agent_id,
+                    error_type=type(exc).__name__,
+                    error=exc,
+                )
                 return None
         try:
             row = repo.get_stable_agent_identity_by_agent_id(team_id=team_id, agent_id=agent_id)
         except Exception as exc:  # noqa: BLE001 - fail closed on storage lookup errors
-            if not self._stable_identity_lookup_warned:
-                self._stable_identity_lookup_warned = True
-                self.logger.warning(
-                    "Could not query stable agent identity for pending_sign check; keeping entries waiting. "
-                    "event=agent_host_stable_identity_lookup_failed runtime=%s team=%s agent=%s error_type=%s error=%s",
-                    self.profile.runtime,
-                    team_id,
-                    agent_id,
-                    type(exc).__name__,
-                    exc,
-                )
+            self._warn_stable_identity_lookup_once(
+                team_id=team_id,
+                agent_id=agent_id,
+                error_type=type(exc).__name__,
+                error=exc,
+            )
             return None
         return bool(
             row is not None
@@ -763,24 +797,27 @@ class AgentProcessHost:
             return None
         if self._is_agent_hosted_or_adopting(agent_id):
             return None
-        active_local_stable = self._is_active_local_stable_agent(entry.team_id, agent_id)
-        if active_local_stable is None or active_local_stable:
-            return None
+        # Compute the cheap departed/grace candidate first so rows still inside startup grace never hit storage (C07).
+        candidate_reason: Optional[str] = None
         if self._is_departed_agent_id(agent_id):
-            return (
+            candidate_reason = (
                 f"Pending-sign agent {agent_id!r} departed or was reassigned on host "
                 f"{self.profile.runtime!r}; entry cannot obtain a signing session."
             )
-        if self._joined_at is None:
+        elif self._joined_at is not None:
+            grace = timedelta(seconds=max(0.0, float(self.pending_sign_attach_grace_seconds)))
+            if (now - self._joined_at) >= grace and (now - entry.created_at_utc) >= grace:
+                candidate_reason = (
+                    f"Pending-sign agent {agent_id!r} is not hosted on {self.profile.runtime!r} "
+                    f"after startup attach grace ({int(self.pending_sign_attach_grace_seconds)}s); "
+                    "entry cannot obtain a signing session."
+                )
+        if candidate_reason is None:
             return None
-        grace = timedelta(seconds=max(0.0, float(self.pending_sign_attach_grace_seconds)))
-        if (now - self._joined_at) >= grace and (now - entry.created_at_utc) >= grace:
-            return (
-                f"Pending-sign agent {agent_id!r} is not hosted on {self.profile.runtime!r} "
-                f"after startup attach grace ({int(self.pending_sign_attach_grace_seconds)}s); "
-                "entry cannot obtain a signing session."
-            )
-        return None
+        active_local_stable = self._is_active_local_stable_agent(entry.team_id, agent_id)
+        if active_local_stable is None or active_local_stable:
+            return None
+        return candidate_reason
 
     def _start_work_outbox_tasks(self) -> None:
         if (
