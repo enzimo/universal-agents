@@ -32,6 +32,8 @@ LIVE_PROGRESS_DEFAULT_CACHE_TTL_SECONDS = 2.0
 LIVE_PROGRESS_MAX_STEPS = 30
 _MAX_CACHE_ENTRIES = 512
 _MAX_DELEGATION_ROOTS = 512
+_MAX_LOGGED_MISMATCHES = 256
+_OUTAGE_WARN_INTERVAL_SECONDS = 60.0
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RESPONDED_QUEUE_STATUSES = frozenset({"finished", "failed", "cancelled"})
 _ALLOWED_STEP_KINDS = frozenset({"thinking", "step", "delegation"})
@@ -215,6 +217,101 @@ class WebChatLiveProgressService:
         # root_task_id -> None (delegation observed from collector, no tasks.progress yet)
         # or (delegated_total, delegated_responded) sticky from last tasks.progress answer (C03).
         self._delegation_roots: OrderedDict[str, tuple[int, int] | None] = OrderedDict()
+        # Outage warning throttling per backend ("collector" / "tasks_progress") (C15).
+        self._outage_warned_at: dict[str, float] = {}
+        # (expected_root, reply_root) pairs already logged at info level (C14).
+        self._logged_root_mismatches: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    def _log_backend_failure(
+        self,
+        backend: str,
+        *,
+        event: str,
+        message: str,
+        session_key: str,
+        conversation_id: str | None,
+        root_task_id: str | None,
+        error: object,
+    ) -> None:
+        now = self._monotonic()
+        last_warned = self._outage_warned_at.get(backend)
+        if last_warned is None or (now - last_warned) >= _OUTAGE_WARN_INTERVAL_SECONDS:
+            self._outage_warned_at[backend] = now
+            self._logger.warning(
+                "%s event=%s session_key=%s conversation_id=%s top_level_task_id=%s error=%s",
+                message,
+                event,
+                session_key,
+                conversation_id or "-",
+                root_task_id or "-",
+                error,
+            )
+            return
+        self._logger.debug(
+            "%s event=%s session_key=%s conversation_id=%s top_level_task_id=%s error=%s",
+            message,
+            event,
+            session_key,
+            conversation_id or "-",
+            root_task_id or "-",
+            error,
+        )
+
+    def _log_backend_recovered(
+        self,
+        backend: str,
+        *,
+        event: str,
+        message: str,
+        session_key: str,
+        conversation_id: str | None,
+        root_task_id: str | None,
+    ) -> None:
+        if backend not in self._outage_warned_at:
+            return
+        self._outage_warned_at.pop(backend, None)
+        self._logger.info(
+            "%s event=%s session_key=%s conversation_id=%s top_level_task_id=%s",
+            message,
+            event,
+            session_key,
+            conversation_id or "-",
+            root_task_id or "-",
+        )
+
+    def _log_root_mismatch(
+        self,
+        *,
+        session_key: str,
+        conversation_id: str | None,
+        expected_root: str,
+        reply_root: str,
+    ) -> None:
+        pair = (expected_root, reply_root)
+        if pair in self._logged_root_mismatches:
+            self._logged_root_mismatches.move_to_end(pair)
+            self._logger.debug(
+                "Ignored tasks.progress reply for a different root task in the same conversation. "
+                "event=web_chat_live_progress_root_mismatch session_key=%s conversation_id=%s "
+                "expected_root_task_id=%s reply_root_task_id=%s",
+                session_key,
+                conversation_id or "-",
+                expected_root,
+                reply_root,
+            )
+            return
+        self._logged_root_mismatches[pair] = None
+        while len(self._logged_root_mismatches) > _MAX_LOGGED_MISMATCHES:
+            self._logged_root_mismatches.popitem(last=False)
+        self._logger.info(
+            "Ignored tasks.progress reply for a different root task in the same conversation. "
+            "event=web_chat_live_progress_root_mismatch session_key=%s conversation_id=%s "
+            "expected_root_task_id=%s reply_root_task_id=%s",
+            session_key,
+            conversation_id or "-",
+            expected_root,
+            reply_root,
+        )
 
     def _remember_delegation_root(
         self, root_task_id: str, counts: tuple[int, int] | None
@@ -342,17 +439,27 @@ class WebChatLiveProgressService:
                 limit=LIVE_PROGRESS_MAX_STEPS,
             )
         except Exception as exc:
-            self._logger.warning(
-                "Activity collector conversation-progress lookup failed; falling back to tasks.progress. "
-                "event=web_chat_live_progress_collector_unavailable session_key=%s conversation_id=%s "
-                "top_level_task_id=%s error=%s",
-                session_key,
-                conversation_id or "-",
-                root_task_id,
-                exc,
+            self._log_backend_failure(
+                "collector",
+                event="web_chat_live_progress_collector_unavailable",
+                message="Activity collector conversation-progress lookup failed; falling back to tasks.progress.",
+                session_key=session_key,
+                conversation_id=conversation_id,
+                root_task_id=root_task_id,
+                error=exc,
             )
             return None
-        return payload if isinstance(payload, dict) else None
+        if isinstance(payload, dict):
+            self._log_backend_recovered(
+                "collector",
+                event="web_chat_live_progress_collector_recovered",
+                message="Activity collector conversation-progress lookup recovered.",
+                session_key=session_key,
+                conversation_id=conversation_id,
+                root_task_id=root_task_id,
+            )
+            return payload
+        return None
 
     async def _fetch_active_progress(
         self,
@@ -418,14 +525,47 @@ class WebChatLiveProgressService:
                     owner_canonical_user_id=owner_canonical_user_id,
                 )
             except Exception as exc:
-                self._logger.warning(
-                    "tasks.progress lookup failed for Web Chat live progress. "
-                    "event=web_chat_live_progress_task_progress_failed session_key=%s "
-                    "conversation_id=%s top_level_task_id=%s error=%s",
-                    session_key,
-                    conversation_id,
-                    root_task_id or "-",
-                    exc,
+                self._log_backend_failure(
+                    "tasks_progress",
+                    event="web_chat_live_progress_task_progress_unavailable",
+                    message="tasks.progress lookup failed for Web Chat live progress.",
+                    session_key=session_key,
+                    conversation_id=conversation_id,
+                    root_task_id=root_task_id,
+                    error=exc,
+                )
+                tp_reply = None
+            else:
+                if tp_reply is None:
+                    self._log_backend_failure(
+                        "tasks_progress",
+                        event="web_chat_live_progress_task_progress_unavailable",
+                        message="tasks.progress lookup did not return an ok progress reply.",
+                        session_key=session_key,
+                        conversation_id=conversation_id,
+                        root_task_id=root_task_id,
+                        error="no_reply_or_non_ok",
+                    )
+                else:
+                    self._log_backend_recovered(
+                        "tasks_progress",
+                        event="web_chat_live_progress_task_progress_recovered",
+                        message="tasks.progress lookup recovered for Web Chat live progress.",
+                        session_key=session_key,
+                        conversation_id=conversation_id,
+                        root_task_id=root_task_id,
+                    )
+
+        # Ignore tasks.progress replies about another open root in the same conversation
+        # (for example, a scheduled run posting into this thread or a winding-down stopped run) (C14).
+        if tp_reply is not None and root_task_id:
+            tp_root = str(tp_reply.get("root_task_id") or "").strip()
+            if tp_root and tp_root != root_task_id:
+                self._log_root_mismatch(
+                    session_key=session_key,
+                    conversation_id=conversation_id,
+                    expected_root=root_task_id,
+                    reply_root=tp_root,
                 )
                 tp_reply = None
 

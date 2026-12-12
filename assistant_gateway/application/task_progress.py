@@ -299,7 +299,7 @@ class GatewayTaskProgressService:
             TeamCommandRefused,
             TimeoutError,
         ) as exc:
-            self._logger.warning(
+            self._logger.debug(
                 "Structured live task progress query did not complete. "
                 "event=gateway_live_task_progress_unavailable session_key=%s conversation_id=%s error=%s",
                 session_key,
@@ -307,7 +307,24 @@ class GatewayTaskProgressService:
                 exc,
             )
             return None
-        if not isinstance(reply, Mapping) or str(reply.get("outcome") or "") != "ok":
+        if not isinstance(reply, Mapping):
+            self._logger.debug(
+                "Structured live task progress reply was not a mapping. "
+                "event=gateway_live_task_progress_non_ok session_key=%s conversation_id=%s outcome=%s",
+                session_key,
+                conversation_id,
+                "invalid",
+            )
+            return None
+        outcome = str(reply.get("outcome") or "")
+        if outcome != "ok":
+            self._logger.debug(
+                "Structured live task progress reply returned non-ok outcome. "
+                "event=gateway_live_task_progress_non_ok session_key=%s conversation_id=%s outcome=%s",
+                session_key,
+                conversation_id,
+                outcome or "missing",
+            )
             return None
         return dict(reply)
 

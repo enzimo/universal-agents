@@ -701,3 +701,235 @@ async def test_task_progress_service_query_conversation_progress() -> None:
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_live_progress_ignores_tasks_progress_reply_for_different_root_task(
+    tmp_path,
+) -> None:
+    """C14: ignore tasks.progress replies for another open root in the same conversation."""
+
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-sched",
+        conversation_id="conv-sched",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-mine",
+        session_key="website:web-chat:alice-sched",
+        conversation_id="conv-sched",
+        owner="user-alice",
+        active_task_id="root-mine",
+    )
+
+    clock = _FakeClock()
+    collector = _StubCollectorSource(
+        payload={
+            "conversation_id": "conv-sched",
+            "top_level_task_id": "root-mine",
+            "stage": "waiting",
+            "delegated_total": 1,
+            "delegated_responded": 0,
+            "steps": [
+                {
+                    "id": "evt-mine",
+                    "kind": "delegation",
+                    "activity_type": "delegated",
+                    "stage": "delegating",
+                    "summary": "Delegated to researcher.",
+                }
+            ],
+        }
+    )
+    other_root_reply = {
+        "outcome": "ok",
+        "state": "active",
+        "root_task_id": "root-OTHER",
+        "root_state": "in_progress",
+        "plan_phase": "Scheduled digest from another root",
+        "children": [
+            {"task_id": f"other-{i}", "state": "completed", "queue_status": "finished"}
+            for i in range(5)
+        ],
+    }
+    tp = _StubTaskProgressQuery(reply=other_root_reply)
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=collector,
+        task_progress=tp,
+        cache_ttl_seconds=0.0,
+        monotonic=clock,
+    )
+
+    snap = await service.get_progress(
+        session_key="website:web-chat:alice-sched",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap is not None
+    assert snap.top_level_task_id == "root-mine"
+    assert snap.source == "activity_collector"
+    assert (snap.delegated_total, snap.delegated_responded) == (1, 0)
+    assert [s.summary for s in snap.steps] == ["Delegated to researcher."]
+
+    # Once tasks.progress answers for root-mine (2, 1), a subsequent mismatch keeps sticky (2, 1).
+    tp.reply = {
+        "outcome": "ok",
+        "state": "active",
+        "root_task_id": "root-mine",
+        "root_state": "in_progress",
+        "children": [
+            {"task_id": "c1", "state": "completed", "queue_status": "finished"},
+            {"task_id": "c2", "state": "in_progress", "queue_status": "running"},
+        ],
+    }
+    snap_match = await service.get_progress(
+        session_key="website:web-chat:alice-sched",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_match is not None
+    assert snap_match.source == "merged"
+    assert (snap_match.delegated_total, snap_match.delegated_responded) == (2, 1)
+
+    tp.reply = other_root_reply
+    snap_after = await service.get_progress(
+        session_key="website:web-chat:alice-sched",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_after is not None
+    assert snap_after.source == "activity_collector"
+    assert (snap_after.delegated_total, snap_after.delegated_responded) == (2, 1)
+
+    # Even when collector is unreachable, a mismatched tasks.progress root must not supply fallback steps.
+    collector.error = RuntimeError("collector offline")
+    snap_down = await service.get_progress(
+        session_key="website:web-chat:alice-sched",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_down is not None
+    assert snap_down.source == "unavailable"
+    assert snap_down.steps == ()
+    assert (snap_down.delegated_total, snap_down.delegated_responded) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
+    tmp_path, caplog
+) -> None:
+    """C15: throttle repeated outage warnings to once per cooldown and log recovery once at info."""
+
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-log",
+        conversation_id="conv-log",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-log",
+        session_key="website:web-chat:alice-log",
+        conversation_id="conv-log",
+        owner="user-alice",
+        active_task_id="root-log",
+    )
+
+    clock = _FakeClock()
+    collector = _StubCollectorSource(error=RuntimeError("collector down"))
+    tp = _StubTaskProgressQuery(reply=None)
+    logger = logging.getLogger("test.web_chat_live_progress.c15")
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=collector,
+        task_progress=tp,
+        cache_ttl_seconds=0.0,
+        monotonic=clock,
+        logger=logger,
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        for _ in range(5):
+            await service.get_progress(
+                session_key="website:web-chat:alice-log",
+                owner_canonical_user_id="user-alice",
+            )
+            clock.advance(2.0)
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        # Only one warning for collector and one warning for tasks.progress across 5 polls.
+        assert len(warnings) == 2
+
+        # Recover both backends: one info log per backend, then none on subsequent healthy poll.
+        collector.error = None
+        collector.payload = {
+            "delegated_total": 1,
+            "delegated_responded": 0,
+            "stage": "running",
+            "steps": [],
+        }
+        tp.reply = {
+            "outcome": "ok",
+            "state": "active",
+            "root_task_id": "root-log",
+            "children": [{"task_id": "c1", "state": "in_progress", "queue_status": "running"}],
+        }
+        await service.get_progress(
+            session_key="website:web-chat:alice-log",
+            owner_canonical_user_id="user-alice",
+        )
+        await service.get_progress(
+            session_key="website:web-chat:alice-log",
+            owner_canonical_user_id="user-alice",
+        )
+        recovered_infos = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.INFO and "recovered" in r.getMessage()
+        ]
+        assert len(recovered_infos) == 2
+
+    # Non-ok tasks.progress reply logs at DEBUG with outcome.
+    tp_logger = logging.getLogger("test.task_progress.c15")
+
+    class _NonOkCommands:
+        async def request(self, kind: str, body: dict[str, Any], *, person_id=None, attempts=1):
+            return {"outcome": "not_found"}
+
+    svc = GatewayTaskProgressService(
+        settings=GatewayTaskProgressSettings(
+            default_session_key="s1",
+            default_owner_canonical_user_id="user-alice",
+        ),
+        sessions=SimpleNamespace(),  # type: ignore[arg-type]
+        request_context=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_id="mgr"),  # type: ignore[arg-type]
+        id_generator=SimpleNamespace(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        team_commands=_NonOkCommands(),  # type: ignore[arg-type]
+        logger=tp_logger,
+    )
+    with caplog.at_level(logging.DEBUG, logger=tp_logger.name):
+        assert (
+            await svc.query_conversation_progress(
+                session_key="website:web-chat:s1",
+                conversation_id="conv-1",
+                owner_canonical_user_id="user-alice",
+            )
+            is None
+        )
+    assert any(
+        r.levelno == logging.DEBUG and "outcome=not_found" in r.getMessage()
+        for r in caplog.records
+    )
