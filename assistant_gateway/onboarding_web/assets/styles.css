@@ -4676,11 +4676,11 @@ body.is-theme-customizing {
 }
 
 .chat-app {
-  width: min(1450px, 100%);
+  width: min(1670px, 100%);
   height: calc(100vh - 12px);
   height: calc(100dvh - 12px);
   display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
+  grid-template-columns: clamp(300px, 20.66%, 345px) minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -7286,7 +7286,7 @@ body.is-theme-customizing {
    background (secure_tool_broker/auth_pages.py BROKER_CARD_THEME), so the frame
    reads as part of the card. */
 .message-transient-notice.broker-card {
-  max-width: min(760px, 100%);
+  max-width: min(875px, 100%);
   padding: 14px 16px 10px;
   border-color: var(--inner-line);
   background: #ffffff;
@@ -7358,7 +7358,7 @@ body.is-theme-customizing {
 }
 
 .message-bubble {
-  max-width: min(760px, 86%);
+  max-width: min(875px, 88%);
   border: 1px solid var(--inner-line);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.32);
@@ -10068,11 +10068,11 @@ body.is-theme-customizing {
    light enough to read as a line, in dark mode, and the ocean accent in
    light mode. */
 
-/* The agent trail's working triangles pulsate in and out (scale + enhanced
-   glow); their own colour never fades, so contrast holds through the pulse. */
+/* The agent trail's working triangles pulse gently in and out (scale + soft
+   single glow); their own colour never fades, so contrast holds through the pulse. */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-ui-motion="on"] .trail-tri.is-working {
-    animation: trail-pulse 1.25s ease-in-out infinite;
+    animation: trail-pulse 1.6s ease-in-out infinite;
     will-change: transform, filter;
   }
 }
@@ -10080,13 +10080,13 @@ body.is-theme-customizing {
 @keyframes trail-pulse {
   0%,
   100% {
-    transform: scale(0.84);
-    filter: drop-shadow(0 0 1.5px currentColor);
+    transform: scale(0.92);
+    filter: drop-shadow(0 0 1.2px currentColor);
   }
 
   50% {
-    transform: scale(1.22);
-    filter: drop-shadow(0 0 4.5px currentColor) drop-shadow(0 0 7px currentColor);
+    transform: scale(1.12);
+    filter: drop-shadow(0 0 3.5px currentColor);
   }
 }
 

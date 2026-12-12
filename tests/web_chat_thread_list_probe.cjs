@@ -117,17 +117,66 @@ function inView(page) {
       const box = document.querySelector(".chat-app").getBoundingClientRect();
       const side = document.querySelector(".chat-sidebar").getBoundingClientRect();
       const main = document.querySelector(".chat-main").getBoundingClientRect();
-      return { top: box.top, height: box.height, gap: main.left - side.right, scroll: document.documentElement.scrollHeight - innerHeight };
+      return {
+        top: box.top,
+        height: box.height,
+        width: Math.round(box.width),
+        sideWidth: Math.round(side.width),
+        mainWidth: Math.round(main.width),
+        gap: main.left - side.right,
+        scroll: document.documentElement.scrollHeight - innerHeight,
+      };
     });
     assert.equal(app.height, 868, "the app fills the window less 6 px on each side");
     assert.equal(app.top, 6);
     assert.equal(Math.round(app.gap), 6);
+    assert.equal(app.sideWidth, 300, "at 1280px proportional sidebar stays at 300px floor so main pane never shrinks");
+    assert.equal(app.mainWidth, 962, "at 1280px main pane keeps its full 962px baseline width");
     const wideView = await inView(wide.page);
     assert.ok(wideView.twoLineRows >= 7 && wideView.rows >= 8, JSON.stringify(wideView));
     for (const header of ["Needs you", "Pinned", "Recent", "Snoozed", "Dismissed"]) assert.ok(wideView.headers.includes(header), header);
     assert.deepEqual(wideView.cutWaiting, [], "waiting labels fit their line (C24)");
     await wide.page.screenshot({ path: path.join(shots, "thread-list-1280x880.png") });
     checked.push(`1280x880: ${wideView.twoLineRows} two-line rows (${wideView.rows} visible rows) and all five headers in view, app 868 px tall, 6 px gaps`);
+
+    // A4 + C03: laptop 1440x900 keeps the main pane at or above the old 300px-sidebar baseline,
+    // while wide desktop 1800x900 widens .chat-app (1670px), sidebar (345px), main pane (1319px),
+    // and message bubbles (875px) by ~15% each.
+    const measureDesktop = async viewport => {
+      const session = await openChat(browser, baseUrl, viewport);
+      const metrics = await session.page.evaluate(() => {
+        const box = document.querySelector(".chat-app").getBoundingClientRect();
+        const side = document.querySelector(".chat-sidebar").getBoundingClientRect();
+        const main = document.querySelector(".chat-main").getBoundingClientRect();
+        const list = document.querySelector("#message-list");
+        const probeBubble = document.createElement("article");
+        probeBubble.className = "message-bubble is-assistant";
+        probeBubble.textContent = "A".repeat(400);
+        list.appendChild(probeBubble);
+        const bubbleWidth = Math.round(probeBubble.getBoundingClientRect().width);
+        const bubbleMaxWidth = getComputedStyle(probeBubble).maxWidth;
+        probeBubble.remove();
+        return {
+          appWidth: Math.round(box.width),
+          sideWidth: Math.round(side.width),
+          mainWidth: Math.round(main.width),
+          bubbleWidth,
+          bubbleMaxWidth,
+        };
+      });
+      assert.deepEqual(session.errors, []);
+      await session.context.close();
+      return metrics;
+    };
+    const laptop = await measureDesktop({ width: 1440, height: 900 });
+    assert.equal(laptop.sideWidth, 300, `1440x900 sidebar floor: ${JSON.stringify(laptop)}`);
+    assert.ok(laptop.mainWidth >= 1122, `1440x900 main pane must not shrink below baseline 1122px: ${JSON.stringify(laptop)}`);
+    const desktop = await measureDesktop({ width: 1800, height: 900 });
+    assert.equal(desktop.appWidth, 1670, `1800x900 .chat-app max-width: ${JSON.stringify(desktop)}`);
+    assert.equal(desktop.sideWidth, 345, `1800x900 sidebar +15%: ${JSON.stringify(desktop)}`);
+    assert.equal(desktop.mainWidth, 1319, `1800x900 main pane +15%: ${JSON.stringify(desktop)}`);
+    assert.equal(desktop.bubbleWidth, 875, `1800x900 message bubble +15% cap: ${JSON.stringify(desktop)}`);
+    checked.push(`desktop widths: 1440x900 sidebar ${laptop.sideWidth}px / main ${laptop.mainWidth}px; 1800x900 app ${desktop.appWidth}px, sidebar ${desktop.sideWidth}px, main ${desktop.mainWidth}px, bubble ${desktop.bubbleWidth}px`);
 
     // Sidebar visual polish: monogram badges, no left dot, unread/attention
     // border glow, concise footer connection status, bottom-settled Snoozed /

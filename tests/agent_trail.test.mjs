@@ -193,13 +193,16 @@ test("an agent type named like an object member gets a colour and the row still 
   assert.deepEqual(trailColors(() => "#ffffff"), trailColors(PERSON_COLOR));
 });
 
-test("styles.css pulses working triangles with scale and glow only when motion is enabled, keeping steady glow otherwise", () => {
+test("styles.css pulses working triangles gently with scale and single glow only when motion is enabled, keeping steady glow otherwise", () => {
   const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
   assert.match(css, /\.trail-tri\.is-working\s*\{[^}]*filter:\s*drop-shadow\([^)]*currentColor\)/);
-  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*:root\[data-ui-motion="on"\]\s*\.trail-tri\.is-working\s*\{[^}]*animation:\s*trail-pulse\b/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*:root\[data-ui-motion="on"\]\s*\.trail-tri\.is-working\s*\{[^}]*animation:\s*trail-pulse\s+1\.6s\s+ease-in-out\s+infinite/);
   const keyframe = css.match(/@keyframes\s+trail-pulse\s*\{[\s\S]*?\n\}/);
   assert.ok(keyframe, "trail-pulse keyframes exist");
-  assert.match(keyframe[0], /transform:\s*scale\(0\.\d+\)/, "scales in at trough");
-  assert.match(keyframe[0], /transform:\s*scale\(1\.\d+\)/, "scales out at peak");
-  assert.match(keyframe[0], /drop-shadow\([^)]*currentColor\)\s+drop-shadow\([^)]*currentColor\)/, "enhanced dual glow at peak");
+  const troughScale = keyframe[0].match(/transform:\s*scale\((0\.\d+)\)/);
+  const peakScale = keyframe[0].match(/transform:\s*scale\((1\.\d+)\)/);
+  assert.ok(troughScale && Number(troughScale[1]) >= 0.90 && Number(troughScale[1]) < 1, `soft trough scale: ${keyframe[0]}`);
+  assert.ok(peakScale && Number(peakScale[1]) > 1 && Number(peakScale[1]) <= 1.15, `soft peak scale: ${keyframe[0]}`);
+  assert.match(keyframe[0], /50%\s*\{[^}]*filter:\s*drop-shadow\([^)]*currentColor\);/, "single gentle glow at peak");
+  assert.doesNotMatch(keyframe[0], /drop-shadow\([^)]*\)\s+drop-shadow\(/, "no overpowering dual drop-shadow");
 });

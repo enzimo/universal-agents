@@ -2615,6 +2615,9 @@ class AgentProcessHost:
         assert self.host is not None and self.host.records is not None
         if agent_id in self.agents:
             return "absent"  # a new attachment using this id owns its record now
+        stored = await self.host.records.read_report("agent", key, now=self.host.clock())
+        if stored is None or stored.record.signer is None or stored.record.signer.runtime != self.profile.runtime:
+            return "absent"
         assert self.host.live is not None
         part = agent_partition(self.team, agent_id, self.host.live.trust.store.partition_count)
         gate = self._agent_record_delete_partition_state(
@@ -2640,9 +2643,6 @@ class AgentProcessHost:
                 part,
             )
             return "skipped_unowned"
-        stored = await self.host.records.read_report("agent", key, now=self.host.clock())
-        if stored is None or stored.record.signer is None or stored.record.signer.runtime != self.profile.runtime:
-            return "absent"
         if not await self.host.records.delete("agent", key, last_revision=stored.revision):
             raise RuntimeError("the agent record changed during removal")
         return "removed"

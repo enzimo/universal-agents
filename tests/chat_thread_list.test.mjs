@@ -395,3 +395,14 @@ test("every THREAD_MONOGRAM_PALETTE entry exceeds WCAG AA/AAA contrast and CIE76
     }
   }
 });
+
+test("styles.css widens desktop Web Chat panes by ~15% proportionally while preserving narrow single-column collapse (A4, C03)", () => {
+  const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.chat-app\s*\{[^}]*width:\s*min\(1670px,\s*100%\);[^}]*grid-template-columns:\s*clamp\(300px,\s*20\.66%,\s*345px\)\s+minmax\(0,\s*1fr\);/s,
+  );
+  assert.match(css, /\.message-bubble\s*\{[^}]*max-width:\s*min\(875px,\s*88%\);/s);
+  assert.match(css, /\.message-transient-notice\.broker-card\s*\{[^}]*max-width:\s*min\(875px,\s*100%\);/s);
+  assert.match(css, /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.chat-app\s*\{[^}]*grid-template-columns:\s*1fr;/);
+});

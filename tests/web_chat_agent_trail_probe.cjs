@@ -216,15 +216,20 @@ async function main() {
       await page.evaluate(() => { document.documentElement.dataset.uiMotion = "on"; });
       const activePulse = await pulseState();
       assert.ok(activePulse.length && activePulse.every(s => s.name === "trail-pulse" && s.glow), JSON.stringify(activePulse));
-      // Pin the running animation at its exact 50% peak (625ms of 1250ms: scale 1.22 + peak glow) (C05).
-      await page.evaluate(() => {
+      // Pin the running animation at its exact 50% peak (800ms of 1600ms: scale 1.12 + gentle single glow) (A3, C05).
+      const durations = await page.evaluate(() => {
+        const found = [];
         document.querySelectorAll(".trail-tri.is-working").forEach(svg => {
           svg.getAnimations().forEach(anim => {
+            const duration = Number(anim.effect?.getTiming().duration || 0);
+            found.push(duration);
             anim.pause();
-            anim.currentTime = 625;
+            anim.currentTime = duration / 2;
           });
         });
+        return found;
       });
+      assert.ok(durations.length > 0 && durations.every(d => d === 1600), `${scheme} pulse duration: ${JSON.stringify(durations)}`);
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const peakGeometry = await page.evaluate(sel => {
         const row = document.querySelector(sel);
@@ -241,7 +246,7 @@ async function main() {
         label.style.color = "transparent";
         return { titleBottom: titleBox.bottom, tris, labelClip: { x: box.x, y: box.y, width: box.width, height: box.height }, labelColor: color };
       }, ROW("vectors"));
-      assert.ok(peakGeometry.tris.every(t => t.transform !== "none" && t.transform.includes("1.22")), `${scheme} peak scale: ${JSON.stringify(peakGeometry.tris)}`);
+      assert.ok(peakGeometry.tris.every(t => t.transform !== "none" && t.transform.includes("1.12")), `${scheme} peak scale: ${JSON.stringify(peakGeometry.tris)}`);
       assert.ok(peakGeometry.tris.every(t => t.top >= peakGeometry.titleBottom - 1), `${scheme} peak triangle must not overlap title line: ${JSON.stringify(peakGeometry)}`);
       const peakPixels = await readPixels(page, peakGeometry.labelClip);
       const labelLum = luminance(peakGeometry.labelColor);

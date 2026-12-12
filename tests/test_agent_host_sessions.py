@@ -1136,6 +1136,22 @@ async def test_stale_record_remove_record_and_finish_departure_gate_on_credentia
     assert "event=agent_record_remove_skipped_unowned" in caplog.text
     assert all(rec.levelno < logging.WARNING for rec in caplog.records)
 
+    # Case 3 (C06): Deferred departure stops retrying once the 180s TTL expires the record, even while off-credential.
+    agent_expired = "agent_depart_ttl_expired"
+    key_expired = agent_record_key(TEAM, agent_expired)
+    part_expired = agent_partition(TEAM, agent_expired, DEFAULT_PARTITION_COUNT)
+    process.host.credential_partitions = frozenset()  # type: ignore[attr-defined]
+    process.partitions = _make_stale_record_tracker(ready=True, owned={part_expired})  # type: ignore[assignment]
+    process.host.records.values[key_expired] = {"record": "agent", "key": key_expired}  # type: ignore[union-attr]
+    process._pending_departures[agent_expired] = (_hosted(agent_expired), "exited")
+
+    await process._finish_departure(agent_expired)
+    assert agent_expired in process._pending_departures
+    process.host.records.values.pop(key_expired, None)  # type: ignore[union-attr]
+    await process._finish_departure(agent_expired)
+    assert agent_expired not in process._pending_departures
+    assert key_expired not in process.host.records.removed  # type: ignore[union-attr]
+
 
 @pytest.mark.asyncio
 async def test_stale_record_delete_runs_normally_when_operator_credentials_not_enforced() -> None:
