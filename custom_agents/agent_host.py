@@ -61,7 +61,10 @@ Why it is shaped this way:
   README "State records"), computed with the partition count of the host's trust store,
   which checks every agent record's key against the same count; a two-part key an earlier release wrote is left to
   expire within three minutes. Exits write `exiting`, close every session returned to the attachment, and conditionally
-  remove its verified record. Cancellation retains that work for upkeep.
+  remove its verified record. Under operator-mode NATS, stale-record and departure deletes are gated on
+  ``host.credential_partitions`` so unowned partitions never hit permission-violation timeouts (deferring quietly at
+  DEBUG while ownership is ours or unsettled, and letting the three-minute TTL expire records on partitions owned by
+  another host, released, or rejected). Cancellation retains that work for upkeep.
 - **The requests an agent works for.** The record names the people's requests its model
   turns run for (``requests``, ``custom_agents.working_requests``), and those reported since
   the last write, once, so a turn shorter than the two-second interval still reaches a
@@ -2365,7 +2368,9 @@ class AgentProcessHost:
                         return
                     if hosted.session == session:
                         break
-                await self._remove_record(self._record_key(agent_id), agent_id)
+                outcome = await self._remove_record(self._record_key(agent_id), agent_id)
+                if outcome == "deferred":
+                    return  # wait for credential_partitions to cover this partition; upkeep will retry
                 if hosted.subscription is not None:
                     return  # its session is closed; upkeep still removes the address
             except Exception:
@@ -2548,15 +2553,99 @@ class AgentProcessHost:
         if str(hosted.agent.id) in self.agents:
             self._spawn(lambda: self._write_record(hosted), "write_agent_record")
 
-    async def _remove_record(self, key: str, agent_id: str) -> None:
+    def _operator_credentials_enforced(self) -> bool:
+        """Whether operator-mode NATS credentials scope ``UA1_AGENTS`` deletes to ``credential_partitions``."""
+
+        host = self.host
+        if host is None:
+            return False
+        return bool(getattr(host, "credentials_issued", False) or self.has_operator_credentials())
+
+    def _agent_record_delete_partition_state(
+        self,
+        partition: int,
+        *,
+        operator_credentials_enforced: Optional[bool] = None,
+    ) -> str:
+        """Classify whether this host may delete a ``UA1_AGENTS`` record on ``partition``.
+
+        Unlike ``custom_agents.protocol1_work.classify_gone_drain_partition``, which treats
+        ``released_by_host`` as unowned before checking ``credential_partitions``, record deletes
+        check ``credential_partitions`` first so handover step 2 (``_close(..., "handed_over")``)
+        still deletes while the partition is both released and on the active NATS credential.
+
+        Returns ``"granted"``, ``"defer"`` (wait for JWT rotation / tracker catch-up), or
+        ``"skip"`` (let the 180s ``UA1_AGENTS`` TTL expire the record without retrying).
+        """
+
+        enforced = (
+            self._operator_credentials_enforced()
+            if operator_credentials_enforced is None
+            else operator_credentials_enforced
+        )
+        if not enforced:
+            return "granted"
+        assert self.host is not None
+        # MessageHost publishes credential_partitions before the NATS reconnect finishes,
+        # so a delete during a rotation can still fail once; _record_upkeep retries it.
+        credential_partitions = frozenset(getattr(self.host, "credential_partitions", frozenset()) or ())
+        if partition in credential_partitions:
+            return "granted"
+        tracker = self.partitions
+        if tracker is None:
+            return "defer"
+        ready_ev = getattr(tracker, "ready", None)
+        if ready_ev is not None and not ready_ev.is_set():
+            return "defer"
+        if partition in frozenset(getattr(tracker, "rejected_partitions", ()) or ()):
+            return "skip"
+        if partition in frozenset(getattr(tracker, "released_by_host", ()) or ()):
+            return "skip"
+        if partition in frozenset(getattr(tracker, "owned_by_host", ()) or ()):
+            return "defer"
+        return "skip"
+
+    async def _remove_record(
+        self,
+        key: str,
+        agent_id: str,
+        *,
+        operator_credentials_enforced: Optional[bool] = None,
+    ) -> str:
         assert self.host is not None and self.host.records is not None
         if agent_id in self.agents:
-            return  # a new attachment using this id owns its record now
+            return "absent"  # a new attachment using this id owns its record now
+        assert self.host.live is not None
+        part = agent_partition(self.team, agent_id, self.host.live.trust.store.partition_count)
+        gate = self._agent_record_delete_partition_state(
+            part, operator_credentials_enforced=operator_credentials_enforced
+        )
+        if gate == "defer":
+            self.logger.debug(
+                "Deferring UA1_AGENTS record delete until NATS credentials cover its partition. "
+                "event=agent_record_remove_deferred runtime=%s agent=%s key=%s partition=%s",
+                self.profile.runtime,
+                agent_id,
+                key,
+                part,
+            )
+            return "deferred"
+        if gate == "skip":
+            self.logger.debug(
+                "Skipping UA1_AGENTS record delete for an unowned partition; letting TTL expire it. "
+                "event=agent_record_remove_skipped_unowned runtime=%s agent=%s key=%s partition=%s",
+                self.profile.runtime,
+                agent_id,
+                key,
+                part,
+            )
+            return "skipped_unowned"
         stored = await self.host.records.read_report("agent", key, now=self.host.clock())
         if stored is None or stored.record.signer is None or stored.record.signer.runtime != self.profile.runtime:
-            return
+            return "absent"
         if not await self.host.records.delete("agent", key, last_revision=stored.revision):
             raise RuntimeError("the agent record changed during removal")
+        return "removed"
 
     async def _record_upkeep(self) -> None:
         """Retry interrupted exits and startup cleanup, and refresh unchanged records."""
@@ -2630,6 +2719,7 @@ class AgentProcessHost:
 
         assert self.host is not None and self.host.records is not None
         self._record_cleanup_needed = False
+        enforced = self._operator_credentials_enforced()
         try:
             keys = await self.host.records.keys("agent", f"{self.team}.")
         except Exception:
@@ -2637,19 +2727,38 @@ class AgentProcessHost:
             self.logger.warning("Earlier agent records could not be listed; upkeep will try again. "
                                 "event=agent_record_listing_failed runtime=%s", self.profile.runtime, exc_info=True)
             return
+        assert self.host.live is not None
+        partition_count = self.host.live.trust.store.partition_count
         for key in keys:
             agent_id = key.rsplit(".", 1)[-1]
             if key != self._record_key(agent_id) or agent_id in self.agents:
                 continue  # a running agent's own, or no agent record key of this release: it expires on its own
+            part = agent_partition(self.team, agent_id, partition_count)
+            if self._agent_record_delete_partition_state(part, operator_credentials_enforced=enforced) == "skip":
+                self.logger.debug(
+                    "Skipping stale UA1_AGENTS record on an unowned partition; letting TTL expire it. "
+                    "event=agent_record_remove_skipped_unowned runtime=%s agent=%s key=%s partition=%s",
+                    self.profile.runtime,
+                    agent_id,
+                    key,
+                    part,
+                )
+                continue
             try:
-                await self._remove_earlier_record(key, agent_id)
+                await self._remove_earlier_record(key, agent_id, operator_credentials_enforced=enforced)
             except Exception:
                 self._record_cleanup_needed = True
                 # One record that cannot be read or removed never keeps the agents from their sessions.
                 self.logger.exception("An earlier agent record could not be removed. "
                                       "event=agent_record_stale_remove_failed runtime=%s key=%s", self.profile.runtime, key)
 
-    async def _remove_earlier_record(self, key: str, agent_id: str) -> None:
+    async def _remove_earlier_record(
+        self,
+        key: str,
+        agent_id: str,
+        *,
+        operator_credentials_enforced: Optional[bool] = None,
+    ) -> None:
         """Remove the record when it verifies as one this host wrote; one that does not verify is left and logged."""
 
         assert self.host is not None and self.host.records is not None
@@ -2667,7 +2776,14 @@ class AgentProcessHost:
             return
         if agent_id in self.agents:
             return
-        await self._remove_record(key, agent_id)
+        outcome = await self._remove_record(
+            key, agent_id, operator_credentials_enforced=operator_credentials_enforced
+        )
+        if outcome == "deferred":
+            self._record_cleanup_needed = True
+            return
+        if outcome != "removed":
+            return
         self.logger.info("Removed an agent record an earlier run of this host left behind. "
                          "event=agent_record_stale_removed runtime=%s agent=%s", self.profile.runtime, agent_id)
 

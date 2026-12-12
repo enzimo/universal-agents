@@ -8922,7 +8922,12 @@ removed, since agent ids are new at every start; a host's start also removes the
 its earlier run left, read verified as its own (one that does not verify is left and
 logged). Unfinished removals and failed startup listings retry during upkeep. Removal
 checks the current signed record and deletes only that exact bucket revision, so a
-concurrent replacement survives. An unchanged record is signed again every minute with
+concurrent replacement survives. Under operator-mode NATS, stale-record and departure
+deletes are gated on `host.credential_partitions`: when the partition is not yet on the
+active NATS credential, the host defers quietly at DEBUG while ownership is ours or
+unsettled (retrying during upkeep once credential rotation covers it) and skips retries
+for partitions owned by another host, released, or rejected so the three-minute bucket
+TTL expires them without hitting NATS permission-violation timeouts. An unchanged record is signed again every minute with
 the current certificate; this also repairs removed records. A missing placement is
 reopened through the team services, which own placements. A record whose ownership
 cannot be verified is left in place rather than deleted on the strength of its key alone.
