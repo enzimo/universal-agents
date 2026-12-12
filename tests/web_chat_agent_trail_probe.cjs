@@ -47,6 +47,8 @@ const contrast = (a, b) => { const [hi, lo] = [a, b].sort((x, y) => y - x); retu
 async function measureRow(page, selector) {
   const triangles = await page.evaluate(sel => {
     const row = document.querySelector(sel);
+    // Bring scrolled rows fully inside .thread-list-primary before sampling pixels.
+    row.scrollIntoView({ block: "nearest" });
     const found = [...row.querySelectorAll(".trail-tri")].map(svg => {
       const box = svg.getBoundingClientRect();
       return { who: svg.dataset.who, hollow: svg.classList.contains("is-hollow"),
@@ -201,17 +203,66 @@ async function main() {
     checked.push("motion off: steady glow; the second line does not clip it");
     checked.push("hover card footer: the trail and the agent types that worked");
 
-    // C07: the pulse runs only with motion allowed and Interface Animation on.
-    const { context, page, errors } = await openChat(browser, baseUrl, "dark", { reducedMotion: "no-preference" });
-    const animation = () => page.evaluate(() => [...new Set([...document.querySelectorAll(".trail-tri.is-working")]
-      .map(svg => getComputedStyle(svg).animationName))]);
-    await page.evaluate(() => { document.documentElement.dataset.uiMotion = "on"; });
-    assert.deepEqual(await animation(), ["trail-pulse"]);
-    await page.evaluate(() => { document.documentElement.dataset.uiMotion = "off"; });
-    assert.deepEqual(await animation(), ["none"]);
-    assert.deepEqual(errors, []);
-    await context.close();
-    checked.push("pulse: on with motion allowed and Interface Animation on, off when either is off");
+    // C07 + C05: the pulse runs (with scale transform and glow) only with motion
+    // allowed and Interface Animation on, and at its 50% peak does not overlap
+    // the title line or push adjacent working label contrast below 4.5:1.
+    const peakReport = {};
+    for (const scheme of ["light", "dark"]) {
+      const { context, page, errors } = await openChat(browser, baseUrl, scheme, { reducedMotion: "no-preference" });
+      const pulseState = () => page.evaluate(() => [...document.querySelectorAll(".trail-tri.is-working")].map(svg => {
+        const style = getComputedStyle(svg);
+        return { name: style.animationName, transform: style.transform, glow: style.filter.includes("drop-shadow") };
+      }));
+      await page.evaluate(() => { document.documentElement.dataset.uiMotion = "on"; });
+      const activePulse = await pulseState();
+      assert.ok(activePulse.length && activePulse.every(s => s.name === "trail-pulse" && s.glow), JSON.stringify(activePulse));
+      // Pin the running animation at its exact 50% peak (625ms of 1250ms: scale 1.22 + peak glow) (C05).
+      await page.evaluate(() => {
+        document.querySelectorAll(".trail-tri.is-working").forEach(svg => {
+          svg.getAnimations().forEach(anim => {
+            anim.pause();
+            anim.currentTime = 625;
+          });
+        });
+      });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const peakGeometry = await page.evaluate(sel => {
+        const row = document.querySelector(sel);
+        row.scrollIntoView({ block: "nearest" });
+        const titleBox = row.querySelector(".thread-title-line").getBoundingClientRect();
+        const tris = [...row.querySelectorAll(".trail-tri.is-working")].map(svg => ({
+          transform: getComputedStyle(svg).transform,
+          top: svg.getBoundingClientRect().top,
+        }));
+        const label = row.querySelector(".thread-detail-text");
+        const box = label.getBoundingClientRect();
+        const color = getComputedStyle(label).color.match(/[\d.]+/g).slice(0, 3).map(Number);
+        label.dataset.probeColor = label.style.color;
+        label.style.color = "transparent";
+        return { titleBottom: titleBox.bottom, tris, labelClip: { x: box.x, y: box.y, width: box.width, height: box.height }, labelColor: color };
+      }, ROW("vectors"));
+      assert.ok(peakGeometry.tris.every(t => t.transform !== "none" && t.transform.includes("1.22")), `${scheme} peak scale: ${JSON.stringify(peakGeometry.tris)}`);
+      assert.ok(peakGeometry.tris.every(t => t.top >= peakGeometry.titleBottom - 1), `${scheme} peak triangle must not overlap title line: ${JSON.stringify(peakGeometry)}`);
+      const peakPixels = await readPixels(page, peakGeometry.labelClip);
+      const labelLum = luminance(peakGeometry.labelColor);
+      const worstPeakLabel = Math.min(...peakPixels.map(pixel => contrast(labelLum, luminance(pixel))));
+      await page.evaluate(sel => {
+        const label = document.querySelector(sel + " .thread-detail-text");
+        label.style.color = label.dataset.probeColor || "";
+        document.querySelectorAll(".trail-tri.is-working").forEach(svg => {
+          svg.getAnimations().forEach(anim => anim.play());
+        });
+      }, ROW("vectors"));
+      assert.ok(worstPeakLabel >= 4.5, `${scheme} working label contrast at peak glow: ${worstPeakLabel}`);
+      peakReport[scheme] = round(worstPeakLabel);
+
+      await page.evaluate(() => { document.documentElement.dataset.uiMotion = "off"; });
+      const stoppedPulse = await pulseState();
+      assert.ok(stoppedPulse.length && stoppedPulse.every(s => s.name === "none" && s.transform === "none" && s.glow), JSON.stringify(stoppedPulse));
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    checked.push("pulse: scale + glow active with motion on, static with motion off; peak-pulse working label contrast >= 4.5: " + JSON.stringify(peakReport));
   } finally {
     await browser.close();
   }

@@ -2087,6 +2087,10 @@ h1 {
   box-shadow: 0 0 0 2px var(--dark-focus);
 }
 
+:root[data-color-mode="dark"] .thread-list-settled {
+  border-top-color: var(--dark-border-subtle);
+}
+
 :root[data-color-mode="dark"] .thread-woke-badge {
   border-color: rgba(98, 213, 243, 0.48);
   color: var(--dark-focus);
@@ -5712,13 +5716,38 @@ body.is-theme-customizing {
   padding: 4px;
 }
 
+/* Thread list: scrollable active sections (.thread-list-primary) above
+   bottom-settled Snoozed and Dismissed sections (.thread-list-settled) with a
+   subtle divider and bounded internal scroll when expanded. */
 .thread-list {
-  display: grid;
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
-  align-content: start;
-  gap: 4px;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
+}
+
+.thread-list-primary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 2px 6px;
+}
+
+.thread-list-settled {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: max(68px, 38%);
+  overflow-y: auto;
+  margin-top: auto;
+  border-top: 1px solid rgba(28, 69, 60, 0.16);
+  padding: 6px 2px 0;
 }
 
 /* The thread list's status line (chat_thread_status.mjs): a live region above
@@ -5760,7 +5789,15 @@ body.is-theme-customizing {
    closes its rows. */
 .thread-section {
   display: grid;
+  gap: 3px;
+}
+
+.thread-list-settled .thread-section {
   gap: 1px;
+}
+
+.thread-list-settled .thread-section-header {
+  min-height: 24px;
 }
 
 .thread-section-header {
@@ -5817,14 +5854,18 @@ body.is-theme-customizing {
 
 .thread-section-rows {
   display: grid;
-  gap: 2px;
+  gap: 5px;
+}
+
+.thread-list-settled .thread-section-rows {
+  gap: 1px;
 }
 
 .thread-section-rows[hidden] {
   display: none;
 }
 
-/* Needs you: a highlighted box in the attention gold the unread dot uses.
+/* Needs you: a highlighted box in the attention gold the unread border uses.
    In the light theme its pale fill is nearly opaque and its text a darker
    amber, so the waiting reason reads at 4.5:1 or more whatever the mesh
    behind it (review F8: --amber over the glass measured 1.0-1.6:1). */
@@ -5832,7 +5873,7 @@ body.is-theme-customizing {
   border: 1px solid rgba(146, 64, 14, 0.45);
   border-radius: 10px;
   background: rgba(255, 251, 235, 0.94);
-  padding: 2px 4px 4px;
+  padding: 4px 4px 6px;
 }
 
 .thread-section.is-needs-you .thread-section-header,
@@ -6426,7 +6467,7 @@ body.is-theme-customizing {
 
 .thread-row {
   display: grid;
-  grid-template-columns: 12px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -6436,17 +6477,9 @@ body.is-theme-customizing {
 }
 
 .thread-row.is-renaming {
-  grid-template-columns: 12px minmax(0, 1fr) 30px 30px;
+  grid-template-columns: minmax(0, 1fr) 30px 30px;
   gap: 2px;
-}
-
-/* The unsaved New Chat row has no indicator: its button takes the row. */
-.thread-row.is-unsaved {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.thread-row.is-unsaved .thread-button {
-  padding-left: 12px;
+  padding-left: 6px;
 }
 
 .thread-row:hover,
@@ -6469,20 +6502,25 @@ body.is-theme-customizing {
     0 0 16px rgba(255, 214, 10, 0.32);
 }
 
-/* Two lines: the title, a Woke mark and the time since the last message,
-   then what the thread waits on or its latest message. */
+/* Two lines for active sections (monogram + title + Woke + age, then agent
+   trail + detail), or compact single line for settled Snoozed/Dismissed rows. */
 .thread-button {
   min-width: 0;
   display: grid;
-  gap: 1px;
+  gap: 2px;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   font: inherit;
-  padding: 4px 8px 5px 2px;
+  padding: 5px 8px;
   text-align: left;
+}
+
+.thread-row.is-compact .thread-button {
+  gap: 0;
+  padding: 3px 8px;
 }
 
 .thread-line {
@@ -6494,8 +6532,46 @@ body.is-theme-customizing {
 
 .thread-title-line {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  gap: 7px;
+}
+
+.thread-row.is-compact .thread-title-line {
   gap: 6px;
+}
+
+/* Deterministic two-letter monogram badge next to each thread title
+   (chat_thread_list.mjs): opaque deep-tinted pills in dark mode and pastel
+   pills in light mode so contrast holds over any animated mesh behind the row. */
+.thread-monogram {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  border: 1px solid var(--badge-border-light);
+  border-radius: 5px;
+  background: var(--badge-bg-light);
+  color: var(--badge-fg-light);
+  font-size: 0.62rem;
+  font-weight: 820;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+:root[data-color-mode="dark"] .thread-monogram {
+  border-color: var(--badge-border-dark);
+  background: var(--badge-bg-dark);
+  color: var(--badge-fg-dark);
+}
+
+.thread-row.is-compact .thread-monogram {
+  flex-basis: 18px;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  font-size: 0.58rem;
 }
 
 .thread-title {
@@ -6507,6 +6583,11 @@ body.is-theme-customizing {
   font-weight: 780;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.thread-row.is-compact .thread-title {
+  font-size: 0.82rem;
+  font-weight: 680;
 }
 
 .thread-age {
@@ -6535,7 +6616,7 @@ body.is-theme-customizing {
 .thread-detail {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   overflow: visible;
   color: var(--muted);
   font-size: 0.78rem;
@@ -6595,17 +6676,19 @@ body.is-theme-customizing {
 
 /* Working: a steady glow, which is also the mark without motion. */
 .trail-tri.is-working {
-  filter: drop-shadow(0 0 2px currentColor);
+  filter: drop-shadow(0 0 2.5px currentColor);
+  transform-origin: center;
 }
 
 .thread-detail.is-waiting {
   font-weight: 700;
 }
 
-/* Who works now, in the team lead's gold (the approved mockup), at 4.5:1 or
-   more on the light theme's pale backing; dark mode uses the gold itself. */
+/* Who works now, in the team lead's gold (the approved mockup), deep enough
+   on the light theme's pale backing to hold >= 4.5:1 even beside a working
+   triangle's peak pulse glow (plan review C05); dark mode uses gold itself. */
 .thread-detail.is-working .thread-detail-text {
-  color: #6b5000;
+  color: #5c4300;
   font-weight: 700;
 }
 
@@ -6617,49 +6700,6 @@ body.is-theme-customizing {
 .thread-row.is-active .thread-button,
 .thread-row.is-active .thread-title {
   color: var(--ocean);
-}
-
-.thread-active-indicator {
-  width: 12px;
-  height: 100%;
-  min-height: 18px;
-  display: grid;
-  place-items: center;
-  opacity: 0;
-  pointer-events: none;
-}
-
-/* The dot shows only an unread reply; work shows in the agent trail. */
-.thread-row.has-unread .thread-active-indicator {
-  opacity: 1;
-}
-
-.thread-active-indicator::before {
-  content: "";
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: var(--ocean-mid);
-  box-shadow: 0 0 0 4px rgba(2, 132, 199, 0.14);
-}
-
-.thread-row.has-unread .thread-active-indicator::before {
-  width: 7px;
-  height: 7px;
-  background: var(--green-bright);
-  box-shadow:
-    0 0 0 3px rgba(32, 240, 90, 0.22),
-    0 0 14px rgba(32, 240, 90, 0.48);
-  animation: none;
-  opacity: 1;
-  transform: none;
-}
-
-.thread-row.has-attention .thread-active-indicator::before {
-  background: var(--yellow-bright);
-  box-shadow:
-    0 0 0 3px rgba(255, 214, 10, 0.28),
-    0 0 14px rgba(255, 214, 10, 0.52);
 }
 
 /* The hover preview (chat_thread_preview.mjs): the thread's last turns beside
@@ -6811,7 +6851,8 @@ body.is-theme-customizing {
 
 .thread-menu-item:hover,
 .thread-menu-item:focus-visible,
-.thread-menu-item:focus {
+.thread-menu-item:focus,
+.thread-menu-item.has-submenu[aria-expanded="true"] {
   background: rgba(2, 132, 199, 0.14);
   color: var(--ocean);
   outline: none;
@@ -6904,7 +6945,8 @@ body.is-theme-customizing {
 }
 
 :root[data-color-mode="dark"] .thread-menu-item:hover,
-:root[data-color-mode="dark"] .thread-menu-item:focus {
+:root[data-color-mode="dark"] .thread-menu-item:focus,
+:root[data-color-mode="dark"] .thread-menu-item.has-submenu[aria-expanded="true"] {
   background: var(--dark-raised);
   color: var(--ocean-light);
 }
@@ -9113,9 +9155,9 @@ body.is-theme-customizing {
 
   /* The app grows with its content here, so the sidebar gets a real height:
      a max-height alone left the thread list 0 px tall (plan review C10, C22).
-     About four two-line rows fit, and the list scrolls. */
+     Enough room for multiple active rows above the bottom-settled headers. */
   .chat-sidebar {
-    height: min(460px, 60vh);
+    height: min(496px, 64vh);
   }
 
   .message-form {
@@ -10025,22 +10067,25 @@ body.is-theme-customizing {
    light enough to read as a line, in dark mode, and the ocean accent in
    light mode. */
 
-/* The agent trail's working triangles pulse their glow (agent_trail.mjs);
-   their own colour never fades, so they keep their contrast through it. */
+/* The agent trail's working triangles pulsate in and out (scale + enhanced
+   glow); their own colour never fades, so contrast holds through the pulse. */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-ui-motion="on"] .trail-tri.is-working {
-    animation: trail-pulse 1.4s ease-in-out infinite;
+    animation: trail-pulse 1.25s ease-in-out infinite;
+    will-change: transform, filter;
   }
 }
 
 @keyframes trail-pulse {
   0%,
   100% {
-    filter: drop-shadow(0 0 1px currentColor);
+    transform: scale(0.84);
+    filter: drop-shadow(0 0 1.5px currentColor);
   }
 
   50% {
-    filter: drop-shadow(0 0 5px currentColor);
+    transform: scale(1.22);
+    filter: drop-shadow(0 0 4.5px currentColor) drop-shadow(0 0 7px currentColor);
   }
 }
 

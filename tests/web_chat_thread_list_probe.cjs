@@ -41,7 +41,7 @@ const contrast = (a, b) => { const [hi, lo] = [luminance(a), luminance(b)].sort(
 // drawn behind it (the glass over the mesh). For each selector, up to eight
 // elements in view are measured: their text (and their children's) is made
 // transparent, the box is captured, and every fifth pixel is compared with
-// the text colour. Elements scrolled out of the list are skipped.
+// the text colour. Elements scrolled out of their scroll region are skipped.
 async function worstContrast(page, selectors) {
   const result = {};
   for (const [name, selector] of Object.entries(selectors)) {
@@ -49,7 +49,9 @@ async function worstContrast(page, selectors) {
       const list = document.querySelector("#thread-list").getBoundingClientRect();
       return [...document.querySelectorAll(sel)].filter(node => {
         const box = node.getBoundingClientRect();
-        const inList = !node.closest("#thread-list") || (box.top >= list.top && box.bottom <= list.bottom);
+        const region = node.closest(".thread-list-primary, .thread-list-settled");
+        const bounds = region ? region.getBoundingClientRect() : list;
+        const inList = !node.closest("#thread-list") || (box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1);
         return box.height > 0 && !node.closest("[hidden]") && inList;
       }).slice(0, 8).map(node => {
         const box = node.getBoundingClientRect();
@@ -82,13 +84,15 @@ async function worstContrast(page, selectors) {
   return result;
 }
 
-// What lies fully inside the thread list's visible box.
+// What lies fully inside its scroll region in the thread list.
 function inView(page) {
   return page.evaluate(() => {
     const list = document.querySelector("#thread-list").getBoundingClientRect();
     const inside = node => {
       const box = node.getBoundingClientRect();
-      return box.height > 0 && box.top >= list.top - 1 && box.bottom <= list.bottom + 1;
+      const region = node.closest(".thread-list-primary, .thread-list-settled");
+      const bounds = region ? region.getBoundingClientRect() : list;
+      return box.height > 0 && !node.closest("[hidden]") && box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1;
     };
     return {
       listHeight: Math.round(list.height),
@@ -119,11 +123,119 @@ function inView(page) {
     assert.equal(app.top, 6);
     assert.equal(Math.round(app.gap), 6);
     const wideView = await inView(wide.page);
-    assert.ok(wideView.twoLineRows >= 8, JSON.stringify(wideView));
+    assert.ok(wideView.twoLineRows >= 7 && wideView.rows >= 8, JSON.stringify(wideView));
     for (const header of ["Needs you", "Pinned", "Recent", "Snoozed", "Dismissed"]) assert.ok(wideView.headers.includes(header), header);
     assert.deepEqual(wideView.cutWaiting, [], "waiting labels fit their line (C24)");
     await wide.page.screenshot({ path: path.join(shots, "thread-list-1280x880.png") });
-    checked.push(`1280x880: ${wideView.twoLineRows} two-line rows and all five headers in view, app 868 px tall, 6 px gaps`);
+    checked.push(`1280x880: ${wideView.twoLineRows} two-line rows (${wideView.rows} visible rows) and all five headers in view, app 868 px tall, 6 px gaps`);
+
+    // Sidebar visual polish: monogram badges, no left dot, unread/attention
+    // border glow, concise footer connection status, bottom-settled Snoozed /
+    // Dismissed with compact 1-line rows and hover preview, and C01 scroll persistence.
+    const polish = await wide.page.evaluate(() => {
+      const list = document.querySelector("#thread-list").getBoundingClientRect();
+      const primary = document.querySelector(".thread-list-primary");
+      const settled = document.querySelector(".thread-list-settled");
+      const settledBox = settled.getBoundingClientRect();
+      const activeRows = [...primary.querySelectorAll(".thread-row")];
+      const badges = activeRows.map(row => {
+        const badge = row.querySelector(".thread-monogram");
+        return badge ? { text: badge.textContent, hidden: badge.getAttribute("aria-hidden") } : null;
+      });
+      const conn = document.querySelector("#chat-connection-status");
+      const primaryStyle = getComputedStyle(primary);
+      const activeRowsStyle = getComputedStyle(primary.querySelector(".thread-section-rows"));
+      const settledRowsStyle = getComputedStyle(settled.querySelector(".thread-section-rows"));
+      // Temporarily verify .has-unread and .has-attention border glow without any dot.
+      const sampleRow = document.querySelector('.thread-row[data-session-key="website:web-chat:onboarding"]');
+      sampleRow.classList.add("has-unread");
+      const unreadBorder = getComputedStyle(sampleRow).borderColor;
+      const unreadShadow = getComputedStyle(sampleRow).boxShadow;
+      sampleRow.classList.add("has-attention");
+      const attentionBorder = getComputedStyle(sampleRow).borderColor;
+      sampleRow.classList.remove("has-unread", "has-attention");
+      return {
+        dots: document.querySelectorAll(".thread-active-indicator").length,
+        badgesOk: badges.every(b => b && b.text.length >= 1 && b.text.length <= 2 && b.hidden === "true"),
+        badgeCount: badges.length,
+        connText: conn.textContent,
+        connTitle: conn.title,
+        settledFlushBottom: Math.abs(settledBox.bottom - list.bottom) <= 2,
+        settledDivider: parseFloat(getComputedStyle(settled).borderTopWidth) >= 1,
+        sectionGap: parseFloat(primaryStyle.rowGap || primaryStyle.gap),
+        activeRowGap: parseFloat(activeRowsStyle.rowGap || activeRowsStyle.gap),
+        settledRowGap: parseFloat(settledRowsStyle.rowGap || settledRowsStyle.gap),
+        unreadBorder,
+        unreadShadow,
+        attentionBorder,
+      };
+    });
+    assert.equal(polish.dots, 0, "left dot indicator removed");
+    assert.equal(polish.badgesOk, true, "every row renders a crisp aria-hidden monogram badge");
+    assert.ok(["Connected", "Disconnected"].includes(polish.connText), `concise footer status: ${polish.connText}`);
+    assert.equal(polish.connText, "Connected", "connected after live stream starts");
+    assert.ok(polish.connTitle.length > 0, "full connection state kept in title tooltip");
+    assert.equal(polish.settledFlushBottom, true, "Snoozed/Dismissed settled at bottom of #thread-list");
+    assert.equal(polish.settledDivider, true, "settled container has subtle top divider");
+    assert.ok(polish.sectionGap >= 10 && polish.activeRowGap >= 4 && polish.activeRowGap > polish.settledRowGap, JSON.stringify(polish));
+    assert.ok(polish.unreadBorder.includes("32, 240, 90") && polish.unreadShadow !== "none", JSON.stringify(polish));
+    assert.ok(polish.attentionBorder.includes("255, 214, 10"), JSON.stringify(polish));
+
+    // Bottom-anchoring still holds when primary has few visible rows (collapse Needs you + Recent).
+    await wide.page.click('.thread-section.is-needs-you .thread-section-header');
+    await wide.page.click('.thread-section.is-recent .thread-section-header');
+    const sparseSettled = await wide.page.evaluate(() => {
+      const list = document.querySelector("#thread-list").getBoundingClientRect();
+      const settled = document.querySelector(".thread-list-settled").getBoundingClientRect();
+      return Math.abs(settled.bottom - list.bottom) <= 2;
+    });
+    assert.equal(sparseSettled, true, "Snoozed/Dismissed stay anchored at bottom when primary is sparse");
+    await wide.page.click('.thread-section.is-needs-you .thread-section-header');
+    await wide.page.click('.thread-section.is-recent .thread-section-header');
+
+    // Expand Snoozed and Dismissed: verify compact 1-line rows, bounded height, and hover preview.
+    await wide.page.click('.thread-section.is-snoozed .thread-section-header');
+    await wide.page.click('.thread-section.is-dismissed .thread-section-header');
+    await wide.page.waitForTimeout(150);
+    const expandedSettled = await wide.page.evaluate(() => {
+      const list = document.querySelector("#thread-list").getBoundingClientRect();
+      const settled = document.querySelector(".thread-list-settled").getBoundingClientRect();
+      const activeHeight = document.querySelector('.thread-list-primary .thread-row:not(.is-compact)').getBoundingClientRect().height;
+      const settledRows = [...document.querySelectorAll(".thread-list-settled .thread-row")];
+      return {
+        bounded: settled.height <= list.height * 0.45,
+        count: settledRows.length,
+        allCompact: settledRows.every(r => r.classList.contains("is-compact") && !r.querySelector(".thread-detail")),
+        allHaveMonogramAndAge: settledRows.every(r => r.querySelector(".thread-monogram") && r.querySelector(".thread-age")),
+        compactHeight: Math.round(settledRows[0].getBoundingClientRect().height),
+        activeHeight: Math.round(activeHeight),
+      };
+    });
+    assert.equal(expandedSettled.bounded, true, JSON.stringify(expandedSettled));
+    assert.ok(expandedSettled.count >= 4 && expandedSettled.allCompact && expandedSettled.allHaveMonogramAndAge, JSON.stringify(expandedSettled));
+    assert.ok(expandedSettled.compactHeight < expandedSettled.activeHeight - 10, JSON.stringify(expandedSettled));
+    // Hover preview card still works on compact 1-line settled rows.
+    await wide.page.hover('.thread-row[data-session-key="website:web-chat:budget"] .thread-button');
+    await wide.page.waitForSelector(".thread-preview .thread-preview-turn", { timeout: 5000 });
+    await wide.page.mouse.move(700, 600);
+    await wide.page.waitForTimeout(100);
+    // Collapse Snoozed and Dismissed back to default.
+    await wide.page.click('.thread-section.is-snoozed .thread-section-header');
+    await wide.page.click('.thread-section.is-dismissed .thread-section-header');
+
+    // C01: scrolling .thread-list-primary survives a list redraw (window focus).
+    const scrollPreserved = await wide.page.evaluate(() => {
+      const primary = document.querySelector(".thread-list-primary");
+      primary.scrollTop = 72;
+      const before = primary.scrollTop;
+      window.dispatchEvent(new Event("focus"));
+      const after = document.querySelector(".thread-list-primary").scrollTop;
+      primary.scrollTop = 0;
+      return { before, after, sameNode: document.querySelector(".thread-list-primary") === primary };
+    });
+    assert.ok(scrollPreserved.before > 0 && scrollPreserved.after === scrollPreserved.before && scrollPreserved.sameNode, JSON.stringify(scrollPreserved));
+    checked.push(`polish: ${polish.badgeCount} monogram badges, 0 left dots, unread/attention borders, footer '${polish.connText}', bottom-settled compact rows (${expandedSettled.compactHeight}px vs ${expandedSettled.activeHeight}px) with hover preview, scroll preserved across redraw`);
+
     // C19: the light theme's backing behind the list takes none of its height,
     // so the same rows and all five headers fit there too.
     const lightLayout = await openChat(browser, baseUrl, { width: 1280, height: 880 }, { colorScheme: "light", reducedMotion: "reduce" });
@@ -131,23 +243,43 @@ function inView(page) {
     await lightLayout.page.waitForTimeout(400);
     assert.equal(await lightLayout.page.evaluate(() => document.documentElement.dataset.colorMode), "light");
     const lightView = await inView(lightLayout.page);
-    assert.ok(lightView.twoLineRows >= 8, JSON.stringify(lightView));
+    assert.ok(lightView.twoLineRows >= 7 && lightView.rows >= 8, JSON.stringify(lightView));
     for (const header of ["Needs you", "Pinned", "Recent", "Snoozed", "Dismissed"]) assert.ok(lightView.headers.includes(header), "light: " + header);
     assert.equal(lightView.listHeight, wideView.listHeight, "the list is as tall in light as in dark");
     assert.deepEqual(lightLayout.errors, []);
     await lightLayout.context.close();
     checked.push(`1280x880 light: ${lightView.twoLineRows} two-line rows and all five headers in view, list ${lightView.listHeight} px as in dark`);
 
-    // A8: right-click, arrows into Snooze's choices, Escape back to the row.
+    // A8 + C02 + C07: right-click, hover Snooze opens submenu, diagonal move
+    // across Dismiss into bottom choice keeps it open, resting on Dismiss closes
+    // it, click-opened submenu stays open when pointer leaves menu, plus arrows/Escape.
     await wide.page.click('.thread-row[data-session-key="website:web-chat:offsite"] .thread-button', { button: "right" });
     assert.equal(await wide.page.locator(".thread-menu").count(), 1);
     assert.deepEqual(await wide.page.locator(".thread-menu .thread-menu-label").allTextContents(),
       ["Pin to top", "Snooze", "Dismiss", "Rename", "Delete"]);
-    await wide.page.keyboard.press("ArrowDown");
-    await wide.page.keyboard.press("ArrowRight");
-    await wide.page.waitForTimeout(150);
-    await wide.page.screenshot({ path: path.join(shots, "thread-menu.png") });
+    const snoozeItem = wide.page.locator('.thread-menu-item:has-text("Snooze")');
+    const dismissItem = wide.page.locator('.thread-menu-item:has-text("Dismiss")');
+    await snoozeItem.hover();
+    await wide.page.waitForSelector(".thread-menu.is-submenu");
+    // Diagonal move across Dismiss into the last submenu choice ("Pick a time…") within grace delay (C02).
+    const dismissBox = await dismissItem.boundingBox();
+    const pickBox = await wide.page.locator('.thread-menu.is-submenu .thread-menu-item').last().boundingBox();
+    await wide.page.mouse.move(dismissBox.x + dismissBox.width * 0.75, dismissBox.y + dismissBox.height * 0.5);
+    await wide.page.mouse.move(pickBox.x + pickBox.width * 0.5, pickBox.y + pickBox.height * 0.5);
+    await wide.page.waitForTimeout(240);
+    assert.equal(await wide.page.locator(".thread-menu.is-submenu").count(), 1, "diagonal move across Dismiss into submenu keeps it open (C02)");
+    // Resting on Dismiss closes the submenu after the grace delay.
+    await dismissItem.hover();
+    await wide.page.waitForTimeout(260);
+    assert.equal(await wide.page.locator(".thread-menu.is-submenu").count(), 0, "resting on Dismiss closes submenu");
+    // Clicking Snooze opens & focuses submenu; moving pointer off the menu keeps it open (C07).
+    await snoozeItem.click();
+    await wide.page.waitForSelector(".thread-menu.is-submenu");
+    await wide.page.mouse.move(700, 600);
+    await wide.page.waitForTimeout(260);
+    assert.equal(await wide.page.locator(".thread-menu.is-submenu").count(), 1, "click-opened submenu stays open when mouse leaves menu (C07)");
     assert.ok(await wide.page.evaluate(() => Boolean(document.activeElement.closest(".thread-menu.is-submenu"))));
+    await wide.page.screenshot({ path: path.join(shots, "thread-menu.png") });
     await wide.page.keyboard.press("Escape");
     await wide.page.keyboard.press("Escape");
     assert.equal(await wide.page.evaluate(() => document.activeElement.closest(".thread-row")?.dataset.sessionKey), "website:web-chat:offsite");
@@ -353,6 +485,7 @@ function inView(page) {
         // Who works now, in the team lead's gold (lead ruling on review C22).
         working: ".thread-detail.is-working .thread-detail-text",
         title: ".thread-title",
+        monogram: ".thread-monogram",
       });
       assert.equal(await themed.page.evaluate(() => document.documentElement.dataset.colorMode), scheme);
       assert.deepEqual(themed.errors, []);

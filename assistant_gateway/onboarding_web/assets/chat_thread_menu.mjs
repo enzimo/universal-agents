@@ -228,10 +228,6 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
         clearSubmenuCloseTimer();
         openSubmenu(sessionKey, item, button, { focusFirst: false });
       });
-      lifecycle.listen(button, "pointerleave", event => {
-        if (event.pointerType !== "mouse" || !state || !state.submenu) return;
-        scheduleSubmenuClose();
-      });
     } else {
       lifecycle.listen(button, "click", () => choose(sessionKey, item));
       if (!isSubmenu) {
@@ -332,9 +328,6 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     lifecycle.listen(submenu, "pointerenter", event => {
       if (event.pointerType === "mouse") clearSubmenuCloseTimer();
     });
-    lifecycle.listen(submenu, "pointerleave", event => {
-      if (event.pointerType === "mouse") scheduleSubmenuClose();
-    });
     state.submenu = submenu;
     state.submenuOwner = owner;
     owner.setAttribute("aria-expanded", "true");
@@ -351,11 +344,22 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     if (focusOwner) state.submenuOwner.focus();
   }
 
+  function snapshotScrolls() {
+    const positions = new Map();
+    if (!threadList) return positions;
+    const record = node => {
+      if (node && typeof node.scrollTop === "number") positions.set(node, node.scrollTop);
+    };
+    record(threadList);
+    if (threadList.children) [...threadList.children].forEach(record);
+    return positions;
+  }
+
   // Open the menu for one thread at `point`. Opening it again moves it.
   function open(thread, point) {
     close({ restoreFocus: false });
     const menu = menuElement("Chat actions for " + thread.title);
-    state = { sessionKey: thread.sessionKey, menu, submenu: null, dialog: null };
+    state = { sessionKey: thread.sessionKey, menu, submenu: null, dialog: null, scrolls: snapshotScrolls() };
     threadMenuItems(thread, now(), snoozeHint).forEach(item => itemButton(thread.sessionKey, item, menu));
     handleKeys(menu, false);
     place(menu, point);
@@ -456,7 +460,12 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     const movesList = target === document || target === threadList
       || (target && typeof target.contains === "function" && target.contains(threadList))
       || (typeof threadList.contains === "function" && threadList.contains(target));
-    if (movesList) closeKeepingFocus();
+    if (movesList) {
+      // Ignore a trailing async scroll event whose scrollTop has not changed
+      // since the menu opened (e.g. a row scrolled into view right before contextmenu).
+      if (state.scrolls && state.scrolls.has(target) && target.scrollTop === state.scrolls.get(target)) return;
+      closeKeepingFocus();
+    }
   }, { capture: true });
 
   return { open, close, isOpen, openFor };

@@ -335,10 +335,16 @@ test("the open chat scrolling leaves the menu open; the thread list scrolling or
   menu.open(THREAD, { x: 0, y: 0 });
   scroll(messages);
   assert.equal(menu.isOpen(), true, "a message arriving in the open chat does not close it");
-  // Scrolling an inner wrapper (.thread-list-primary / .thread-list-settled) closes the menu too.
+  // Scrolling an inner wrapper (.thread-list-primary / .thread-list-settled) closes the menu too,
+  // while a trailing scroll event with unchanged scrollTop right after opening does not.
   const primary = document.createElement("div");
   primary.className = "thread-list-primary";
+  primary.scrollTop = 40;
   list.appendChild(primary);
+  menu.open(THREAD, { x: 0, y: 0 });
+  scroll(primary);
+  assert.equal(menu.isOpen(), true, "unchanged scrollTop right after open leaves menu open");
+  primary.scrollTop = 64;
   scroll(primary);
   assert.equal(menu.isOpen(), false);
   assert.equal(document.activeElement, rows.get("alpha"), "focus goes back to the row after inner list scroll");
@@ -415,7 +421,7 @@ test("each Snooze choice is described by the note, which arrow keys never reach 
 
 const mousePointer = type => Object.assign(new Event(type), { pointerType: "mouse" });
 
-test("mouse hover on Snooze opens its submenu, survives crossing the gap or diagonally across Dismiss, and closes when resting on a sibling (C02)", () => {
+test("mouse hover on Snooze opens its submenu, survives crossing the gap or diagonally across Dismiss, and closes only when resting on a sibling (C02, C07)", () => {
   const { document, runTimers, menu } = fixture();
   menu.open(THREAD, { x: 0, y: 0 });
   const [opened] = openMenus(document);
@@ -433,14 +439,13 @@ test("mouse hover on Snooze opens its submenu, survives crossing the gap or diag
   assert.equal(document.activeElement, pin, "hover open does not yank keyboard focus");
   const submenu = openMenus(document)[1];
 
-  // Moving across the 4px gap into the submenu cancels the close timer.
+  // Moving off Snooze across the 4px gap into the submenu keeps it open.
   snooze.dispatchEvent(mousePointer("pointerleave"));
   submenu.dispatchEvent(mousePointer("pointerenter"));
   runTimers(SUBMENU_CLOSE_DELAY_MS);
   assert.equal(openMenus(document).length, 2, "submenu stays open after crossing the gap");
 
   // Moving diagonally from Snooze across Dismiss into the submenu keeps it open (C02).
-  submenu.dispatchEvent(mousePointer("pointerleave"));
   dismiss.dispatchEvent(mousePointer("pointerenter"));
   submenu.dispatchEvent(mousePointer("pointerenter"));
   runTimers(SUBMENU_CLOSE_DELAY_MS);
@@ -451,6 +456,13 @@ test("mouse hover on Snooze opens its submenu, survives crossing the gap or diag
   assert.equal(openMenus(document)[1], submenu, "reuses existing submenu without flicker");
   assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0]);
 
+  // Moving the pointer off the menu does not close a click-opened submenu or move focus (C07).
+  submenu.dispatchEvent(mousePointer("pointerleave"));
+  snooze.dispatchEvent(mousePointer("pointerleave"));
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 2, "submenu stays open after mouse leaves menu");
+  assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0], "focus stays inside submenu");
+
   // Resting on a sibling item closes the submenu after the grace delay.
   dismiss.dispatchEvent(mousePointer("pointerenter"));
   assert.equal(openMenus(document).length, 2, "still within grace delay");
@@ -459,18 +471,18 @@ test("mouse hover on Snooze opens its submenu, survives crossing the gap or diag
   assert.equal(snooze.getAttribute("aria-expanded"), "false");
 });
 
-test("pointer-driven close of a focused submenu returns focus to Snooze so Escape still closes the menu (C03)", () => {
+test("pointer-driven close of a focused submenu on sibling hover returns focus to Snooze so Escape still closes the menu (C03, C07)", () => {
   const { document, focused, rows, addRow, runTimers, menu } = fixture();
   addRow("alpha");
   menu.open(THREAD, { x: 0, y: 0 });
   const [opened] = openMenus(document);
-  const snooze = byClass(opened, "thread-menu-item")[1];
+  const [, snooze, dismiss] = byClass(opened, "thread-menu-item");
   snooze.click();
   const submenu = openMenus(document)[1];
   assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0], "click focused first submenu choice");
 
-  // Pointer leaves the submenu and the grace timer expires.
-  submenu.dispatchEvent(mousePointer("pointerleave"));
+  // Pointer moves onto a sibling top-level item and settles past the grace delay.
+  dismiss.dispatchEvent(mousePointer("pointerenter"));
   runTimers(SUBMENU_CLOSE_DELAY_MS);
   assert.equal(openMenus(document).length, 1);
   assert.equal(document.activeElement, snooze, "focus returns to Snooze instead of falling to document.body");
