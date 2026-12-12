@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 import time
@@ -12,11 +13,14 @@ from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrappe
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from knowledge_base.sensitive_content import SensitiveContentRules
 
+LOGGER = logging.getLogger(__name__)
+
 _FINGERPRINT_EDGE_CHARS = 64
 THINKING_DEFAULT_MAX_CHARS = 180
 THINKING_DEFAULT_DEBOUNCE_SECONDS = 1.5
 _MAX_THINKING_BUFFER_CHARS = 2048
 _MIN_BOUNDARY_FLUSH_CHARS = 24
+_THINKING_SCAN_LOOKBACK_CHARS = 128
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _UNCLOSED_FENCE_RE = re.compile(r"```.*$", re.DOTALL)
@@ -24,7 +28,60 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?](?:\s+|$)|\n\n|\r?\n)")
+_LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
 _SENSITIVE_CONTENT_RULES = SensitiveContentRules()
+
+
+def _collapse_thinking_text(raw_text: Any) -> str:
+    """Strip code fences, ANSI escapes, control chars, and collapse whitespace."""
+
+    text = str(raw_text or "")
+    if not text.strip():
+        return ""
+    text = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    text = _UNCLOSED_FENCE_RE.sub(" ", text)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = _CONTROL_CHARS_RE.sub(" ", text)
+    text = text.replace("`", "")
+    text = _MARKDOWN_LINE_PREFIX_RE.sub("", text)
+    collapsed = " ".join(text.split())
+    if not collapsed or not any(ch.isalnum() for ch in collapsed):
+        return ""
+    return collapsed
+
+
+def _truncate_thinking_text(collapsed: str, *, max_chars: int) -> str:
+    limit = max(20, int(max_chars))
+    if len(collapsed) <= limit:
+        return collapsed
+    cutoff = collapsed[: limit - 1]
+    last_space = cutoff.rfind(" ")
+    if last_space >= limit // 2:
+        cutoff = cutoff[:last_space]
+    return cutoff.rstrip(" ,;:-") + "…"
+
+
+def _sanitize_thinking_with_findings(
+    raw_text: Any,
+    *,
+    max_chars: int = THINKING_DEFAULT_MAX_CHARS,
+    lookback: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """Return ``(sanitized_snippet, blocked_kinds)``; snippet is empty if blocked or noise."""
+
+    collapsed = _collapse_thinking_text(raw_text)
+    if not collapsed:
+        return "", ()
+    # Scan the full collapsed text (and optional look-back bridge) before truncation
+    # so secrets split across the length cutoff or across adjacent flushes are caught.
+    texts_to_scan = [collapsed]
+    if lookback:
+        texts_to_scan.append(f"{lookback} {collapsed}")
+    scan = _SENSITIVE_CONTENT_RULES.scan(*texts_to_scan)
+    if scan.is_blocked:
+        kinds = tuple(sorted({finding.kind for finding in scan.blocked}))
+        return "", kinds
+    return _truncate_thinking_text(collapsed, max_chars=max_chars), ()
 
 
 def sanitize_thinking_snippet(
@@ -40,63 +97,44 @@ def sanitize_thinking_snippet(
     and trims cleanly to ``max_chars`` characters.
     """
 
-    text = str(raw_text or "")
-    if not text.strip():
-        return ""
-    text = _FENCED_CODE_BLOCK_RE.sub(" ", text)
-    text = _UNCLOSED_FENCE_RE.sub(" ", text)
-    text = _ANSI_ESCAPE_RE.sub("", text)
-    text = _CONTROL_CHARS_RE.sub(" ", text)
-    text = text.replace("`", "")
-    text = _MARKDOWN_LINE_PREFIX_RE.sub("", text)
-    collapsed = " ".join(text.split())
-    if not collapsed or not any(ch.isalnum() for ch in collapsed):
-        return ""
-    # Scan the full collapsed text before truncation so a secret split across
-    # the length boundary is still caught and dropped.
-    if _SENSITIVE_CONTENT_RULES.scan(collapsed).is_blocked:
-        return ""
-    limit = max(20, int(max_chars))
-    if len(collapsed) <= limit:
-        return collapsed
-    cutoff = collapsed[: limit - 1]
-    last_space = cutoff.rfind(" ")
-    if last_space >= limit // 2:
-        cutoff = cutoff[:last_space]
-    return cutoff.rstrip(" ,;:-") + "…"
+    snippet, _ = _sanitize_thinking_with_findings(raw_text, max_chars=max_chars)
+    return snippet
 
 
 def _has_unclosed_code_fence(text: str) -> bool:
     return text.count("```") % 2 == 1
 
 
-def _last_boundary_end(text: str) -> int:
-    """End offset of the latest sentence or paragraph boundary after enough text."""
+def _last_boundary_end(text: str, *, min_chars: int = _MIN_BOUNDARY_FLUSH_CHARS) -> int:
+    """End offset of the latest sentence or paragraph boundary after ``min_chars``."""
 
     best = 0
     for match in _SENTENCE_BOUNDARY_RE.finditer(text):
         end = match.end()
-        if end >= _MIN_BOUNDARY_FLUSH_CHARS:
+        if end >= min_chars:
             best = end
     return best
 
 
+def _last_whitespace_split(text: str) -> int:
+    """Offset after the last whitespace run so a trailing partial token stays buffered."""
+
+    match = _LAST_WHITESPACE_RE.search(text)
+    return match.end() if match is not None else 0
+
+
 def _extract_reasoning_delta(kwargs: Dict[str, Any]) -> str:
-    """Read one reasoning delta from Strands normalized or raw event kwargs without double counting."""
+    """Read normalized ``reasoningText`` only (C09).
+
+    Strands ``process_stream`` emits ``ModelStreamChunkEvent`` (raw ``event``)
+    and ``ReasoningTextStreamEvent`` (``reasoningText``) as two separate
+    callback invocations for every reasoning delta, so reading only
+    ``reasoningText`` matches ``TerminalReasoningCallbackHandler`` and avoids
+    counting every delta twice.
+    """
 
     reasoning_text = kwargs.get("reasoningText")
-    if reasoning_text:
-        return str(reasoning_text)
-    event = kwargs.get("event")
-    if not isinstance(event, dict):
-        return ""
-    delta = event.get("contentBlockDelta", {}).get("delta", {})
-    if not isinstance(delta, dict):
-        return ""
-    reasoning = delta.get("reasoningContent")
-    if isinstance(reasoning, dict) and reasoning.get("text"):
-        return str(reasoning["text"])
-    return ""
+    return str(reasoning_text) if reasoning_text else ""
 
 
 def _input_fingerprint(raw_input: Any) -> tuple[int, str, str]:
@@ -138,6 +176,8 @@ class ActivityPhaseCallbackHandler:
         self._thinking_started_at: Optional[float] = None
         self._last_thinking_emit: Optional[float] = None
         self._last_thinking_summary: str = ""
+        self._thinking_lookback: str = ""
+        self._thinking_suppressed_for_message: bool = False
         self.previous_tool_use: Optional[Dict[str, Any]] = None
         # The call streaming now, (toolUseId, tool_name) and its (len, head, tail) fingerprint:
         # its chunks emit once in O(1). Only that call is remembered, and a finished message clears
@@ -162,6 +202,8 @@ class ActivityPhaseCallbackHandler:
             self._flush_thinking(force=True)
             if message_ended or turn_completed:
                 self._thinking_started_at = None
+                self._thinking_lookback = ""
+                self._thinking_suppressed_for_message = False
         if not has_tool_use:
             return
         unwrapped = self._unwrapper.unwrap(current_tool_use)
@@ -184,24 +226,50 @@ class ActivityPhaseCallbackHandler:
             details={"tool_name": tool_name},
         )
 
+    def _suppress_thinking_for_message(self, reasons: tuple[str, ...]) -> None:
+        self._thinking_suppressed_for_message = True
+        self._thinking_buffer = ""
+        self._thinking_lookback = ""
+        LOGGER.info(
+            "Dropped sensitive TeamLead thinking snippet for the rest of this message. "
+            "event=thinking_snippet_dropped task_id=%s reasons=%s",
+            self.task_id or "-",
+            ",".join(reasons) if reasons else "blocked",
+        )
+
     def _handle_reasoning_delta(self, delta: str) -> None:
+        if self._thinking_suppressed_for_message:
+            return
         now = self._monotonic()
         if self._thinking_started_at is None:
             self._thinking_started_at = now
         self._thinking_buffer += delta
         if len(self._thinking_buffer) > _MAX_THINKING_BUFFER_CHARS:
-            self._thinking_buffer = self._thinking_buffer[-_MAX_THINKING_BUFFER_CHARS:]
+            overflow = self._thinking_buffer[:-_MAX_THINKING_BUFFER_CHARS]
+            _, blocked = _sanitize_thinking_with_findings(
+                overflow,
+                max_chars=self.thinking_max_chars,
+                lookback=self._thinking_lookback,
+            )
+            if blocked:
+                self._suppress_thinking_for_message(blocked)
+                return
+            trimmed = self._thinking_buffer[-_MAX_THINKING_BUFFER_CHARS:]
+            first_space = next((idx for idx, ch in enumerate(trimmed) if ch.isspace()), -1)
+            self._thinking_buffer = trimmed[first_space:].lstrip() if first_space >= 0 else ""
         if _has_unclosed_code_fence(self._thinking_buffer):
             return
         has_paragraph = "\n\n" in self._thinking_buffer
-        boundary_end = _last_boundary_end(self._thinking_buffer)
         if self._last_thinking_emit is None:
+            eager_boundary = _last_boundary_end(self._thinking_buffer)
             time_ready = (now - self._thinking_started_at) >= self.thinking_debounce_seconds
-            first_boundary = has_paragraph or boundary_end > 0 or len(self._thinking_buffer) >= self.thinking_max_chars
+            first_boundary = has_paragraph or eager_boundary > 0 or len(self._thinking_buffer) >= self.thinking_max_chars
             if first_boundary or time_ready:
+                boundary_end = _last_boundary_end(self._thinking_buffer, min_chars=1) if time_ready else eager_boundary
                 self._flush_thinking(force=False, now=now, boundary_end=boundary_end)
             return
         if (now - self._last_thinking_emit) >= self.thinking_debounce_seconds:
+            boundary_end = _last_boundary_end(self._thinking_buffer, min_chars=1)
             self._flush_thinking(force=False, now=now, boundary_end=boundary_end)
 
     def _flush_thinking(
@@ -211,6 +279,9 @@ class ActivityPhaseCallbackHandler:
         now: Optional[float] = None,
         boundary_end: int = 0,
     ) -> None:
+        if self._thinking_suppressed_for_message:
+            self._thinking_buffer = ""
+            return
         if not self._thinking_buffer.strip():
             if force:
                 self._thinking_buffer = ""
@@ -218,10 +289,27 @@ class ActivityPhaseCallbackHandler:
         if not force and boundary_end > 0 and boundary_end < len(self._thinking_buffer):
             raw_chunk = self._thinking_buffer[:boundary_end]
             self._thinking_buffer = self._thinking_buffer[boundary_end:].lstrip()
+        elif not force and boundary_end == 0:
+            # Never split a trailing partial word/token during a timed flush (C10).
+            split_at = _last_whitespace_split(self._thinking_buffer)
+            if split_at == 0:
+                return
+            raw_chunk = self._thinking_buffer[:split_at]
+            self._thinking_buffer = self._thinking_buffer[split_at:]
         else:
             raw_chunk = self._thinking_buffer
             self._thinking_buffer = ""
-        snippet = sanitize_thinking_snippet(raw_chunk, max_chars=self.thinking_max_chars)
+        snippet, blocked = _sanitize_thinking_with_findings(
+            raw_chunk,
+            max_chars=self.thinking_max_chars,
+            lookback=self._thinking_lookback,
+        )
+        if blocked:
+            self._suppress_thinking_for_message(blocked)
+            return
+        raw_collapsed = _collapse_thinking_text(raw_chunk)
+        if raw_collapsed:
+            self._thinking_lookback = raw_collapsed[-_THINKING_SCAN_LOOKBACK_CHARS:]
         if not snippet or snippet == self._last_thinking_summary:
             return
         emit_time = self._monotonic() if now is None else now

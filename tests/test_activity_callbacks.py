@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from strands.types._events import ModelStreamChunkEvent, ReasoningTextStreamEvent
 
 from custom_agents.activity_callbacks import (
     ActivityPhaseCallbackHandler,
@@ -160,7 +161,7 @@ def test_team_lead_emits_debounced_sanitized_thinking_and_tool_phase() -> None:
     assert emitted[3]["details"] == {"tool_name": "web_search"}
 
 
-def test_team_lead_handles_raw_event_dedupe_no_double_count_and_sensitive_drop() -> None:
+def test_team_lead_real_strands_stream_sequence_never_doubles_text() -> None:
     emitted: list[dict[str, Any]] = []
     clock = _FakeClock()
     handler = ActivityPhaseCallbackHandler(
@@ -170,46 +171,120 @@ def test_team_lead_handles_raw_event_dedupe_no_double_count_and_sensitive_drop()
         monotonic=clock,
     )
 
-    # Both reasoningText and raw event in the same callback call must not double-count.
-    handler(
-        reasoningText="Comparing findings from two workers before replying.",
-        event={
-            "contentBlockDelta": {
-                "delta": {
-                    "reasoningContent": {
-                        "text": "Comparing findings from two workers before replying."
-                    }
-                }
-            }
-        },
+    pieces = [
+        "I need to check ",
+        "the schedule list first. ",
+        "Then I will reply.",
+    ]
+    for index, piece in enumerate(pieces):
+        if index > 0:
+            clock.advance(1.6)
+        raw_chunk = ModelStreamChunkEvent(
+            chunk={"contentBlockDelta": {"delta": {"reasoningContent": {"text": piece}}}}
+        )
+        raw_chunk.prepare(invocation_state={})
+        handler(**raw_chunk.as_dict())
+
+        normalized = ReasoningTextStreamEvent(
+            delta={"reasoningContent": {"text": piece}},
+            reasoning_text=piece,
+        )
+        normalized.prepare(invocation_state={})
+        handler(**normalized.as_dict())
+    handler(complete=True)
+
+    summaries = [event["summary"] for event in emitted]
+    assert summaries == [
+        "I need to check the schedule list first.",
+        "Then I will reply.",
+    ]
+    combined = " ".join(summaries)
+    assert combined.count("I need to check") == 1
+    assert combined.count("the schedule list first.") == 1
+    assert combined.count("Then I will reply.") == 1
+
+
+def test_team_lead_deduplicates_consecutive_thinking_and_ignores_raw_only_event() -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-2b",
+        is_team_lead=True,
+        monotonic=clock,
     )
+
+    handler(reasoningText="Comparing findings from two workers before replying.")
     assert len(emitted) == 1
-    assert emitted[0]["summary"] == "Comparing findings from two workers before replying."
 
     # Identical consecutive summary is deduplicated.
     clock.advance(2.0)
     handler(reasoningText="Comparing findings from two workers before replying.")
     assert len(emitted) == 1
 
-    # Sensitive reasoning chunk is dropped silently.
-    clock.advance(2.0)
-    handler(reasoningText="Bearer " + "x" * 32 + " is stored in env.")
-    handler(complete=True)
-    assert len(emitted) == 1
-
-    # Raw event fallback works when reasoningText is absent.
+    # Raw chunk without reasoningText is ignored so Strands streams never double-count.
     clock.advance(2.0)
     handler(
         event={
             "contentBlockDelta": {
-                "delta": {
-                    "reasoningContent": {"text": "Synthesizing final answer from verified data."}
-                }
+                "delta": {"reasoningContent": {"text": "Raw chunk ignored."}}
             }
         }
     )
-    assert len(emitted) == 2
-    assert emitted[1]["summary"] == "Synthesizing final answer from verified data."
+    handler(complete=True)
+    assert len(emitted) == 1
+
+
+def test_team_lead_split_secret_across_timed_deltas_never_leaks_tail(caplog: pytest.LogCaptureFixture) -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-secret",
+        is_team_lead=True,
+        thinking_debounce_seconds=1.5,
+        monotonic=clock,
+    )
+
+    secret_key = (
+        "sk-proj-"
+        "1aBc2dEf3gHi4jKl5mNo6pQr7sTu8vWx9yZa0bCd"
+        "8tUv1wXy4zAb3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"
+    )
+    part1 = "The user pasted their key " + secret_key[:28]
+    part2 = secret_key[28:54]
+    part3 = secret_key[54:] + " and wants me to test it."
+
+    with caplog.at_level(logging.INFO, logger="custom_agents.activity_callbacks"):
+        handler(reasoningText=part1)
+        clock.advance(2.0)
+        handler(reasoningText=part2)
+        clock.advance(2.0)
+        handler(reasoningText=part3)
+        clock.advance(2.0)
+        # Even later benign text in the same message stays suppressed after a blocked scan.
+        handler(reasoningText="After testing I will summarize the result.")
+        handler(message={"role": "assistant", "content": []})
+
+    for event in emitted:
+        summary = event["summary"]
+        for offset in range(0, len(secret_key) - 15):
+            assert secret_key[offset : offset + 16] not in summary
+        assert "After testing I will summarize" not in summary
+
+    # Structured drop log records task_id and reason without leaking the secret.
+    drop_logs = [rec.getMessage() for rec in caplog.records if "thinking_snippet_dropped" in rec.getMessage()]
+    assert len(drop_logs) == 1
+    assert "task_id=root-task-secret" in drop_logs[0]
+    assert secret_key[:16] not in drop_logs[0]
+
+    # A fresh model message after message_ended resumes normal thinking emission.
+    clock.advance(2.0)
+    handler(reasoningText="Preparing the clean summary for the next step.")
+    assert any(
+        event["summary"] == "Preparing the clean summary for the next step."
+        for event in emitted
+    )
 
 
 def test_team_lead_no_reasoning_model_emits_only_tool_phase() -> None:
