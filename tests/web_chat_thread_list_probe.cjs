@@ -283,11 +283,22 @@ function inView(page) {
     await wide.page.keyboard.press("Escape");
     await wide.page.keyboard.press("Escape");
     assert.equal(await wide.page.evaluate(() => document.activeElement.closest(".thread-row")?.dataset.sessionKey), "website:web-chat:offsite");
-    // The keyboard: Shift+F10 on the focused row, then Pin.
+    // The keyboard: Shift+F10 on the focused row (scrolled to bottom of Recent), then Pin.
     await wide.page.keyboard.press("Shift+F10");
     await wide.page.keyboard.press("Enter");
     await wide.page.waitForTimeout(400);
     assert.equal(await wide.page.locator('.thread-section.is-pinned .thread-row[data-session-key="website:web-chat:offsite"]').count(), 1);
+    // C08: pinning a scrolled-down Recent row keeps the moved focused row visible in .thread-list-primary.
+    const pinnedFocus = await wide.page.evaluate(() => {
+      const primary = document.querySelector(".thread-list-primary").getBoundingClientRect();
+      const active = document.activeElement;
+      const box = active.getBoundingClientRect();
+      return {
+        key: active.closest(".thread-row")?.dataset.sessionKey || "",
+        inView: box.height > 0 && box.top >= primary.top - 1 && box.bottom <= primary.bottom + 1,
+      };
+    });
+    assert.deepEqual(pinnedFocus, { key: "website:web-chat:offsite", inView: true }, JSON.stringify(pinnedFocus));
     // Rename and Delete from the menu.
     await wide.page.click('.thread-row[data-session-key="website:web-chat:backup"] .thread-button', { button: "right" });
     await wide.page.click('.thread-menu-item:has-text("Rename")');

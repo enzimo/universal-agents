@@ -2215,6 +2215,35 @@ function threadSectionCollapse() {
     return sharedState.sectionCollapse;
   }
 
+// Whether `node` lies inside the visible area of its thread-list scroll region.
+function isThreadListTargetVisible(node) {
+    if (!node || typeof node.getBoundingClientRect !== "function") {
+      return false;
+    }
+    var container = (typeof node.closest === "function"
+      && (node.closest(".thread-list-primary") || node.closest(".thread-list-settled")))
+      || sharedState.threadList;
+    if (!container || typeof container.getBoundingClientRect !== "function") {
+      return false;
+    }
+    var box = node.getBoundingClientRect();
+    var bounds = container.getBoundingClientRect();
+    return box.height > 0 && box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1;
+  }
+
+// Focus `node` without jumping scroll when the person had scrolled away (F3),
+// while keeping a previously visible focused target in view when an action
+// such as Pin or Restore moves it out of its scroll container's viewport (C08).
+function focusThreadListElement(node, wasVisible) {
+    if (!node) {
+      return;
+    }
+    node.focus({ preventScroll: true });
+    if (wasVisible && typeof node.scrollIntoView === "function" && !isThreadListTargetVisible(node)) {
+      node.scrollIntoView({ block: "nearest" });
+    }
+  }
+
 // What has keyboard focus in the list, read before the list is drawn again:
 // a section header (by section), or a thread's row or rename field (by
 // session key) with the rows shown just after and before it and its section,
@@ -2228,7 +2257,7 @@ function focusedThreadListTarget() {
     var header = active.closest(".thread-section-header");
     if (header) {
       var section = header.closest(".thread-section");
-      return section ? { section: String(section.dataset.section || "") } : null;
+      return section ? { section: String(section.dataset.section || ""), wasVisible: isThreadListTargetVisible(header) } : null;
     }
     var row = active.closest(".thread-row");
     if (!row || !row.dataset.sessionKey) {
@@ -2242,6 +2271,7 @@ function focusedThreadListTarget() {
       next: index >= 0 && shown[index + 1] ? String(shown[index + 1].dataset.sessionKey || "") : "",
       previous: index > 0 ? String(shown[index - 1].dataset.sessionKey || "") : "",
       rowSection: rowSection ? String(rowSection.dataset.section || "") : "",
+      wasVisible: isThreadListTargetVisible(active),
     };
   }
 
@@ -2253,9 +2283,10 @@ function restoreThreadListFocus(target) {
     if (!target) {
       return;
     }
+    var wasVisible = Boolean(target.wasVisible);
     if (target.section) {
       // A section that is no longer drawn (its last chat moved) hands focus to New Chat.
-      (sectionHeader(target.section) || sharedState.newThreadButton).focus({ preventScroll: true });
+      focusThreadListElement(sectionHeader(target.section) || sharedState.newThreadButton, wasVisible);
       return;
     }
     var row = threadRowElement(target.sessionKey);
@@ -2266,12 +2297,12 @@ function restoreThreadListFocus(target) {
     for (var index = 0; index < candidates.length; index += 1) {
       var button = candidates[index] ? threadRowButton(candidates[index]) : null;
       if (button && !button.closest("[hidden]")) {
-        button.focus({ preventScroll: true });
+        focusThreadListElement(button, wasVisible);
         return;
       }
     }
     var fallback = target.rowSection ? sectionHeader(target.rowSection) : null;
-    (fallback || sharedState.newThreadButton).focus({ preventScroll: true });
+    focusThreadListElement(fallback || sharedState.newThreadButton, wasVisible);
   }
 
 // Rows a person can see now: not inside a collapsed section.

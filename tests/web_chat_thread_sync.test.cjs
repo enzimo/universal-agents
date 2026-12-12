@@ -681,6 +681,7 @@ function domHarness() {
     closeIconMarkup: () => "",
   };
   loadFunctions(sandbox, [
+    "isThreadListTargetVisible", "focusThreadListElement",
     "focusedThreadListTarget", "restoreThreadListFocus", "visibleThreadRows", "sectionHeader", "threadRowElement",
     "threadRowButton", "appendRenameControls", "threadTrailView", "threadIsBusy",
   ]);
@@ -713,22 +714,59 @@ test("a focused section header or row is focused again after the list is drawn a
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
   headerOf(list, "snoozed").focus();
   const header = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...header }, { section: "snoozed" });
+  assert.deepEqual({ ...header }, { section: "snoozed", wasVisible: false });
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
   sandbox.restoreThreadListFocus(header);
   assert.equal(document.activeElement, headerOf(list, "snoozed"));
 
   rowButton(list, "alpha").focus();
   const row = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...row }, { sessionKey: "alpha", next: "", previous: "", rowSection: "recent" });
+  assert.deepEqual({ ...row }, { sessionKey: "alpha", next: "", previous: "", rowSection: "recent", wasVisible: false });
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
   const focusCalls = [];
+  const scrollCalls = [];
   const redrawnAlpha = rowButton(list, "alpha");
   const origFocus = redrawnAlpha.focus.bind(redrawnAlpha);
   redrawnAlpha.focus = options => { focusCalls.push(options); origFocus(options); };
+  redrawnAlpha.scrollIntoView = options => { scrollCalls.push(options); };
   sandbox.restoreThreadListFocus(row);
   assert.equal(document.activeElement, redrawnAlpha);
   assert.deepEqual(focusCalls.map(opts => ({ ...opts })), [{ preventScroll: true }], "restoring focus after redraw does not jump scrollTop (F3)");
+  assert.deepEqual(scrollCalls, [], "off-screen row stays off-screen when user scrolled away (F3)");
+});
+
+test("a previously visible focused row moved off-screen by Pin/Restore scrolls back into view (C08)", () => {
+  const { sandbox, document, list } = domHarness();
+  drawSections(document, list, { recent: ["alpha", "beta"] });
+  const primary = list.querySelector(".thread-list-primary");
+  primary.getBoundingClientRect = () => ({ top: 100, bottom: 400, height: 300 });
+  const beforeBtn = rowButton(list, "beta");
+  beforeBtn.getBoundingClientRect = () => ({ top: 340, bottom: 390, height: 50 });
+  beforeBtn.focus();
+  const target = sandbox.focusedThreadListTarget();
+  assert.equal(target.wasVisible, true);
+
+  // Redraw after Pin moves beta above the scrolled viewport.
+  drawSections(document, list, { pinned: ["beta"], recent: ["alpha"] });
+  const movedBtn = rowButton(list, "beta");
+  movedBtn.getBoundingClientRect = () => ({ top: 20, bottom: 70, height: 50 });
+  const focusCalls = [];
+  const scrollCalls = [];
+  const origFocus = movedBtn.focus.bind(movedBtn);
+  movedBtn.focus = options => { focusCalls.push(options); origFocus(options); };
+  movedBtn.scrollIntoView = options => { scrollCalls.push(options); };
+  sandbox.restoreThreadListFocus(target);
+  assert.equal(document.activeElement, movedBtn);
+  assert.deepEqual(focusCalls.map(opts => ({ ...opts })), [{ preventScroll: true }]);
+  assert.deepEqual(scrollCalls.map(opts => ({ ...opts })), [{ block: "nearest" }], "moved row scrolls back into view");
+
+  // If the previously visible row is still in view after redraw, no scrollIntoView is called.
+  const stillBtn = rowButton(list, "beta");
+  stillBtn.getBoundingClientRect = () => ({ top: 150, bottom: 200, height: 50 });
+  const noScrollCalls = [];
+  stillBtn.scrollIntoView = options => { noScrollCalls.push(options); };
+  sandbox.restoreThreadListFocus(target);
+  assert.deepEqual(noScrollCalls, []);
 });
 
 test("a row that moves out of view or goes away hands focus on, never to the page (F4)", () => {
@@ -737,7 +775,7 @@ test("a row that moves out of view or goes away hands focus on, never to the pag
   drawSections(document, list, { recent: ["a", "b", "c"], dismissed: [] });
   rowButton(list, "b").focus();
   let target = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...target }, { sessionKey: "b", next: "c", previous: "a", rowSection: "recent" });
+  assert.deepEqual({ ...target }, { sessionKey: "b", next: "c", previous: "a", rowSection: "recent", wasVisible: false });
   drawSections(document, list, { recent: ["a", "c"], dismissed: ["b"] });
   sandbox.restoreThreadListFocus(target);
   assert.equal(document.activeElement, rowButton(list, "c"));
