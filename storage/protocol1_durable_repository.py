@@ -1140,6 +1140,7 @@ class Protocol1DurableOutboxRepository:
         *,
         expired_at_utc: datetime,
         reason: str,
+        error_code: str = "expired",
     ) -> Optional[DurableOutboxEntry]:
         """Mark an active entry ``expired`` without re-signing; caller reports failure afterwards."""
 
@@ -1159,7 +1160,7 @@ class Protocol1DurableOutboxRepository:
                       AND status IN ({active_in})""",
                 (
                     STATUS_EXPIRED,
-                    "expired",
+                    error_code,
                     reason[:500],
                     ts,
                     ts,

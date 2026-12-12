@@ -592,3 +592,236 @@ async def test_a_start_removes_only_the_earlier_agent_records_that_verify_as_its
     assert records.removed == [agent_record_key(TEAM, "old_1")]
     assert "event=agent_host_record_refused" in caplog.text and f"key={agent_record_key(TEAM, 'forged')}" in caplog.text
     assert "event=agent_record_stale_remove_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_detector_covers_grace_cert_stable_identities_and_stop(
+    tmp_path, caplog
+) -> None:
+    """A1 + C01: AgentProcessHost only expires truly unhosted pending_sign rows and protects active local stable IDs and shutdown."""
+
+    from datetime import timedelta
+    from pathlib import Path
+
+    from custom_transport.protocol1.durable_outbox import REASON_PENDING_SIGN_UNRECOVERABLE
+    from custom_transport.protocol1.host_keys import HostKeys
+    from custom_transport.protocol1.identity import HostIdentity
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PENDING_SIGN
+    from storage.runtime_state_repository import create_runtime_state_repository
+    from tests import message_contract_support as fixtures
+
+    installation = "install_example"
+    team = "team_example"
+    base_time = datetime(2026, 10, 22, 4, 30, 0, tzinfo=timezone.utc)
+    now = [base_time]
+
+    store = fixtures.trust_store()
+    lead_cert = store.host_certificate(installation, "lead-host-1", 3)
+    assert lead_cert is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    valid_identity = HostIdentity(lead_keys, lead_cert, sessions={}, session_records={})
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "host.db")))
+    runtime_repo = create_runtime_state_repository(storage)
+
+    # Seed persisted stable identities:
+    # 1. Active local stable agent on lead-host-1 (must stay waiting even past grace or after detach)
+    runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=team,
+        identity_slot="lead:lead-host-1",
+        host_runtime="lead-host-1",
+        named_agent_type="TeamArchitect",
+        role="lead",
+        candidate_agent_id="stable-local-lead",
+    )
+    # 2. Retired local stable agent (e.g. after C07 reassignment or config removal)
+    runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=team,
+        identity_slot="worker:lead-host-1:Researcher",
+        host_runtime="lead-host-1",
+        named_agent_type="Researcher",
+        role="worker",
+        candidate_agent_id="stable-retired-old",
+    )
+    runtime_repo.retire_stable_agent_identity(team_id=team, identity_slot="worker:lead-host-1:Researcher")
+    # 3. Active stable agent belonging to a DIFFERENT host runtime
+    runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=team,
+        identity_slot="worker:other-host:Analyst",
+        host_runtime="other-host",
+        named_agent_type="Analyst",
+        role="worker",
+        candidate_agent_id="stable-other-host",
+    )
+
+    class _FakeMsgHost:
+        def __init__(self) -> None:
+            self.identity = valid_identity
+            self.nc = SimpleNamespace(jetstream=lambda: SimpleNamespace())
+            self.live = SimpleNamespace(identity=valid_identity, trust=store)
+
+        def clock(self) -> datetime:
+            return now[0]
+
+    msg_host = _FakeMsgHost()
+    host = AgentProcessHost(
+        layout=InstanceLayout.at(tmp_path / "inst"),
+        profile=HostProfile("lead-host-1", (team,), ("lead_host", "worker_host"), ("TeamArchitect", "Researcher"), 4),
+        team=team,
+        host=msg_host,  # type: ignore[arg-type]
+        loop=asyncio.get_running_loop(),
+        _joined=asyncio.Event(),
+        _stop=asyncio.Event(),
+    )
+    host._joined_at = now[0]
+    host._joined.set()
+
+    expired_seen: list[str] = []
+
+    async def _record_expired(entry: Any) -> None:
+        expired_seen.append(entry.message_id)
+
+    outbox = host.ensure_work_outbox(storage, on_expired=_record_expired)
+
+    valid_notice = (
+        Path(__file__).resolve().parents[1]
+        / "contracts"
+        / "messages"
+        / "v1"
+        / "examples"
+        / "valid"
+        / "person.notify"
+        / "agent.json"
+    )
+    import json as _json
+
+    notice_body = dict(_json.loads(valid_notice.read_text(encoding="utf-8"))["body"])
+    edge_aud = {"installation": installation, "team": team, "target": "edge", "id": "gateway"}
+
+    def _enqueue(agent_id: Optional[str], created_offset: float = 0.0) -> Any:
+        saved_now = now[0]
+        now[0] = base_time + timedelta(seconds=created_offset)
+        try:
+            return outbox.enqueue(
+                kind="person.notify",
+                team=team,
+                body=notice_body,
+                audience=edge_aud,
+                agent=agent_id,
+            )
+        finally:
+            now[0] = saved_now
+
+    # Attach one agent waiting for session renewal and one agent mid-rename adopting "adopting-new".
+    hosted_waiting = _hosted("attached-waiting")
+    hosted_renaming = _hosted("renaming-old")
+    hosted_renaming.adopting_new_id = "adopting-new"
+    host.agents["attached-waiting"] = hosted_waiting
+    host.agents["renaming-old"] = hosted_renaming
+
+    e_unknown_prior = _enqueue("prior-boot-unknown", created_offset=-600.0)
+    e_unknown_fresh = _enqueue("fresh-unknown", created_offset=10.0)
+    e_stable_local = _enqueue("stable-local-lead", created_offset=-600.0)
+    e_stable_retired = _enqueue("stable-retired-old", created_offset=-600.0)
+    e_stable_other = _enqueue("stable-other-host", created_offset=-600.0)
+    e_attached = _enqueue("attached-waiting", created_offset=-600.0)
+    e_adopting = _enqueue("adopting-new", created_offset=-600.0)
+    assert e_unknown_prior.status == STATUS_PENDING_SIGN
+
+    # 1. Host-signed entry (agent=None) always returns None from detector.
+    assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, None, now[0] + timedelta(seconds=600)) is None
+
+    # 2. Within startup attach grace (host uptime = 30s < 120s), even old prior-boot unknown entry keeps waiting.
+    now[0] = base_time + timedelta(seconds=30)
+    assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, "prior-boot-unknown", now[0]) is None
+
+    # 3. Past host uptime grace (130s), fresh entry whose own age is 120s-10s=120s? At +125s entry age is 115s < 120s -> waits.
+    now[0] = base_time + timedelta(seconds=125)
+    assert host._pending_sign_unrecoverable(e_unknown_fresh, valid_identity, "fresh-unknown", now[0]) is None
+
+    # 4. Expired host certificate -> never expires even past grace.
+    expired_moment = lead_cert.expires_at + timedelta(hours=1)
+    assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, "prior-boot-unknown", expired_moment) is None
+
+    # 5. Draining host -> never expires.
+    host._drain_started.set()
+    assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, "prior-boot-unknown", base_time + timedelta(seconds=300)) is None
+    host._drain_started.clear()
+
+    # 6. Active local stable ID, attached agent, and adopting_new_id all keep waiting past grace.
+    now[0] = base_time + timedelta(seconds=300)
+    assert host._pending_sign_unrecoverable(e_stable_local, valid_identity, "stable-local-lead", now[0]) is None
+    assert host._pending_sign_unrecoverable(e_attached, valid_identity, "attached-waiting", now[0]) is None
+    assert host._pending_sign_unrecoverable(e_adopting, valid_identity, "adopting-new", now[0]) is None
+
+    # 7. Stable identity lookup error fails closed (returns None) and logs once.
+    orig_repo = host._stable_identity_repo
+
+    class _BrokenRepo:
+        def get_stable_agent_identity_by_agent_id(self, **_kw: Any) -> Any:
+            raise RuntimeError("sqlite busy")
+
+    host._stable_identity_repo = _BrokenRepo()
+    with caplog.at_level(logging.WARNING, logger=agent_host.__name__):
+        assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, "prior-boot-unknown", now[0]) is None
+        assert host._pending_sign_unrecoverable(e_unknown_prior, valid_identity, "prior-boot-unknown", now[0]) is None
+    assert sum(1 for r in caplog.records if "event=agent_host_stable_identity_lookup_failed" in r.message) == 1
+    host._stable_identity_repo = orig_repo
+
+    # 8. Retired stable ID, unknown prior-boot ID, and active stable ID on another host expire cleanly once!
+    await outbox.drain_once()
+    for exp_entry in (e_unknown_prior, e_stable_retired, e_stable_other):
+        row = outbox.get_entry(exp_entry.message_id)
+        assert row is not None
+        assert row.status == STATUS_EXPIRED
+        assert row.last_error_code == REASON_PENDING_SIGN_UNRECOVERABLE
+        assert row.failure_reported_at_utc is not None
+        assert exp_entry.message_id in expired_seen
+    for kept_entry in (e_stable_local, e_attached, e_adopting):
+        row = outbox.get_entry(kept_entry.message_id)
+        assert row is not None
+        assert row.status == STATUS_PENDING_SIGN
+
+    # 9. Departed ephemeral worker expires immediately without waiting 120s; detaching an active local stable agent does NOT expire it.
+    now[0] = base_time + timedelta(seconds=310)
+    hosted_ephemeral = _hosted("ephemeral-w1")
+    host.agents["ephemeral-w1"] = hosted_ephemeral
+    e_ephemeral = outbox.enqueue(kind="person.notify", team=team, body=notice_body, audience=edge_aud, agent="ephemeral-w1")
+    # Close ephemeral worker while host stays running -> departs immediately.
+    await host._close("ephemeral-w1", "exited")
+    assert host._pending_sign_unrecoverable(e_ephemeral, valid_identity, "ephemeral-w1", now[0]) is not None
+    await outbox.publish_entry(e_ephemeral.message_id)
+    ephem_row = outbox.get_entry(e_ephemeral.message_id)
+    assert ephem_row is not None and ephem_row.status == STATUS_EXPIRED
+
+    # Even if stable-local-lead detaches while host stays running, active local stable identity protects its row.
+    host.agents["stable-local-lead"] = _hosted("stable-local-lead")
+    await host._close("stable-local-lead", "exited")
+    assert host._pending_sign_unrecoverable(e_stable_local, valid_identity, "stable-local-lead", now[0]) is None
+
+    # 10. C01(a): stop() sets _stopping before awaiting _close, so a drain tick mid-stop NEVER expires rows!
+    host.agents["ephemeral-mid-stop"] = _hosted("ephemeral-mid-stop")
+    e_mid_stop = outbox.enqueue(
+        kind="person.notify", team=team, body=notice_body, audience=edge_aud, agent="ephemeral-mid-stop"
+    )
+    orig_close = host._close
+
+    async def _close_with_drain_tick(agent_id: str, reason: str, *, hosted: Any = None) -> None:
+        await orig_close(agent_id, reason, hosted=hosted)
+        if agent_id == "ephemeral-mid-stop":
+            # Simulate a background drainer tick firing after _close popped the agent, before _stop.set().
+            assert host._stop is not None and not host._stop.is_set()
+            await outbox.drain_once()
+
+    host._close = _close_with_drain_tick  # type: ignore[method-assign]
+    await host.stop()
+    mid_stop_row = outbox.get_entry(e_mid_stop.message_id)
+    assert mid_stop_row is not None
+    assert mid_stop_row.status == STATUS_PENDING_SIGN

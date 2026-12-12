@@ -110,7 +110,7 @@ import rfc8785
 from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.encoding import b64url, format_timestamp
-from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, STATE_RECORDS
+from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE, STATE_RECORDS
 from custom_messages.wire.models import RecordId
 from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key, partition_owner_key
 from custom_agents.contract_drain import drain_agent, holds_work
@@ -210,6 +210,10 @@ SESSION_CLEANUP_SECONDS = 10.0
 PARTITION_WAIT_SECONDS = 10.0
 # How long the partition coordinator waits before retrying a failed step-3 or credential renewal.
 PARTITION_RETRY_SECONDS = 2.0
+# Startup attach grace window before an absent non-stable agent's pending_sign outbox entry
+# is declared unrecoverable (internal constant; not an operator configuration setting).
+PENDING_SIGN_ATTACH_GRACE_SECONDS = 120.0
+_MAX_DEPARTED_AGENT_IDS = 1024
 _MAX_RECENT_DRAWS = 256
 _LOGGER = logging.getLogger(__name__)
 
@@ -415,6 +419,13 @@ class AgentProcessHost:
     _work_outbox_task: Optional[asyncio.Task[Any]] = None
     _work_upkeep_task: Optional[asyncio.Task[Any]] = None
     work_upkeep_interval_seconds: float = 3600.0
+    pending_sign_attach_grace_seconds: float = PENDING_SIGN_ATTACH_GRACE_SECONDS
+    _stopping: bool = False
+    _joined_at: Optional[datetime] = None
+    _departed_agents_lock: threading.Lock = field(default_factory=threading.Lock)
+    _departed_agent_ids: dict[str, None] = field(default_factory=dict)
+    _stable_identity_repo: Optional[Any] = None
+    _stable_identity_lookup_warned: bool = False
 
     # -- the agent's side (called on the agent's own loop) --------------------------------
 
@@ -481,6 +492,7 @@ class AgentProcessHost:
         assert self.loop is not None
         with self._draws_lock:
             self._recent_draws.pop(str(agent.id), None)
+        self._clear_departed_agent_id(str(agent.id))
         # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
         try:
             setattr(agent, "_agent_host", self)
@@ -621,6 +633,8 @@ class AgentProcessHost:
                 owner_scope=self.work_outbox_scope(),
                 identity_provider=_identity_provider,
                 can_sign=_can_sign,
+                pending_sign_unrecoverable=self._pending_sign_unrecoverable,
+                clock=self._host_clock,
                 on_expired=_dispatch_on_expired,
                 run_on_js_loop=host_loop_runner(self),
                 logger=self.logger,
@@ -633,6 +647,140 @@ class AgentProcessHost:
                 except RuntimeError:
                     pass
             return outbox
+
+    def _host_clock(self) -> datetime:
+        from custom_transport.protocol1.live import utc_now
+
+        msg_host = self.host
+        clock = getattr(msg_host, "clock", None)
+        if callable(clock):
+            return clock()
+        return utc_now()
+
+    def _record_departed_agent_id(self, agent_id: str) -> None:
+        if not agent_id:
+            return
+        with self._departed_agents_lock:
+            self._departed_agent_ids.pop(agent_id, None)
+            self._departed_agent_ids[agent_id] = None
+            while len(self._departed_agent_ids) > _MAX_DEPARTED_AGENT_IDS:
+                self._departed_agent_ids.pop(next(iter(self._departed_agent_ids)))
+
+    def _clear_departed_agent_id(self, agent_id: str) -> None:
+        if not agent_id:
+            return
+        with self._departed_agents_lock:
+            self._departed_agent_ids.pop(agent_id, None)
+
+    def _is_departed_agent_id(self, agent_id: str) -> bool:
+        with self._departed_agents_lock:
+            return agent_id in self._departed_agent_ids
+
+    def _is_agent_hosted_or_adopting(self, agent_id: str) -> bool:
+        if agent_id in self.agents:
+            return True
+        for _ in range(2):
+            try:
+                hosted_values = list(self.agents.values())
+                break
+            except RuntimeError:
+                continue
+        else:
+            return True  # Concurrent dict mutation: fail safe and wait for next tick.
+        return any(getattr(hosted, "adopting_new_id", None) == agent_id for hosted in hosted_values)
+
+    def _is_active_local_stable_agent(self, team_id: str, agent_id: str) -> Optional[bool]:
+        """Return True if ``agent_id`` is an active persisted stable identity on this host, None on lookup error."""
+
+        from storage.config import StorageSettings
+        from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE, create_runtime_state_repository
+
+        repo = self._stable_identity_repo
+        if repo is None:
+            storage = self._work_outbox_storage
+            if not isinstance(storage, StorageSettings):
+                return False
+            try:
+                repo = create_runtime_state_repository(storage, logger=self.logger)
+                self._stable_identity_repo = repo
+            except Exception as exc:  # noqa: BLE001 - fail closed on storage lookup errors
+                if not self._stable_identity_lookup_warned:
+                    self._stable_identity_lookup_warned = True
+                    self.logger.warning(
+                        "Could not open stable agent identity store for pending_sign check; keeping entries waiting. "
+                        "event=agent_host_stable_identity_lookup_failed runtime=%s team=%s error_type=%s error=%s",
+                        self.profile.runtime,
+                        team_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                return None
+        try:
+            row = repo.get_stable_agent_identity_by_agent_id(team_id=team_id, agent_id=agent_id)
+        except Exception as exc:  # noqa: BLE001 - fail closed on storage lookup errors
+            if not self._stable_identity_lookup_warned:
+                self._stable_identity_lookup_warned = True
+                self.logger.warning(
+                    "Could not query stable agent identity for pending_sign check; keeping entries waiting. "
+                    "event=agent_host_stable_identity_lookup_failed runtime=%s team=%s agent=%s error_type=%s error=%s",
+                    self.profile.runtime,
+                    team_id,
+                    agent_id,
+                    type(exc).__name__,
+                    exc,
+                )
+            return None
+        return bool(
+            row is not None
+            and row.status == STABLE_IDENTITY_ACTIVE
+            and row.host_runtime == self.profile.runtime
+        )
+
+    def _pending_sign_unrecoverable(
+        self,
+        entry: Any,
+        identity: Any,
+        agent_id: Optional[str],
+        now: datetime,
+    ) -> Optional[str]:
+        """Return a plain-language reason when an agent-signed ``pending_sign`` outbox row can never sign here."""
+
+        if not agent_id:
+            return None
+        if (
+            self._stopping
+            or self._joined is None
+            or not self._joined.is_set()
+            or (self._stop is not None and self._stop.is_set())
+            or self._draining is not None
+            or self._drain_started.is_set()
+        ):
+            return None
+        cert = identity.certificate
+        if entry.team_id not in cert.teams and entry.team_id != INSTALLATION_SCOPE:
+            return None
+        if not cert.valid_at(now):
+            return None
+        if self._is_agent_hosted_or_adopting(agent_id):
+            return None
+        active_local_stable = self._is_active_local_stable_agent(entry.team_id, agent_id)
+        if active_local_stable is None or active_local_stable:
+            return None
+        if self._is_departed_agent_id(agent_id):
+            return (
+                f"Pending-sign agent {agent_id!r} departed or was reassigned on host "
+                f"{self.profile.runtime!r}; entry cannot obtain a signing session."
+            )
+        if self._joined_at is None:
+            return None
+        grace = timedelta(seconds=max(0.0, float(self.pending_sign_attach_grace_seconds)))
+        if (now - self._joined_at) >= grace and (now - entry.created_at_utc) >= grace:
+            return (
+                f"Pending-sign agent {agent_id!r} is not hosted on {self.profile.runtime!r} "
+                f"after startup attach grace ({int(self.pending_sign_attach_grace_seconds)}s); "
+                "entry cannot obtain a signing session."
+            )
+        return None
 
     def _start_work_outbox_tasks(self) -> None:
         if (
@@ -897,6 +1045,7 @@ class AgentProcessHost:
     async def stop(self) -> None:
         """On the host's loop, when the process ends: close every session and stop the upkeep."""
 
+        self._stopping = True
         try:
             for agent_id in list(self.agents):
                 await self._close(agent_id, "exited")
@@ -974,6 +1123,7 @@ class AgentProcessHost:
             self._spawn(lambda: reader.run(self.host, stop), "team_view_reader")
         self._spawn(lambda: team_agents.run(stop), "team_view")
         self._spawn(self._serve_events, "team_events")
+        self._joined_at = self._host_clock()
         self._joined.set()
         self.logger.info("This process joined as a protocol 1 host. event=agent_host_joined runtime=%s",
                          self.profile.runtime)
@@ -1439,6 +1589,7 @@ class AgentProcessHost:
             return
         if hosted.left is None:
             hosted.left = asyncio.Event()
+        self._clear_departed_agent_id(agent_id)
         self.agents[agent_id] = hosted
         if self._draining is None:
             waits = [asyncio.ensure_future(self._joined.wait()), asyncio.ensure_future(self._drain_started.wait())]
@@ -1885,6 +2036,8 @@ class AgentProcessHost:
             return False
         self.agents.pop(old_id, None)
         self.agents[new_id] = hosted
+        self._record_departed_agent_id(old_id)
+        self._clear_departed_agent_id(new_id)
         hosted.display_name = str(getattr(hosted.agent, "name", "") or "")[:80]
         self._rebind_reassigned_agent_bridge(hosted, new_id)
         hosted.openings = 0
@@ -2114,6 +2267,7 @@ class AgentProcessHost:
         return handle
 
     async def _close(self, agent_id: str, reason: str, *, hosted: Optional[_HostedAgent] = None) -> None:
+        popped_old_key: Optional[str] = None
         if hosted is None:
             hosted = self.agents.pop(agent_id, None)
             if hosted is None:
@@ -2121,10 +2275,20 @@ class AgentProcessHost:
                 for old_key, candidate in list(self.agents.items()):
                     if candidate.adopting_new_id == agent_id:
                         hosted = self.agents.pop(old_key, None)
+                        popped_old_key = old_key
                         break
         self.agents.pop(agent_id, None)
         if hosted is not None:
             self._settle_identity(hosted)
+            if (
+                not self._stopping
+                and (self._stop is None or not self._stop.is_set())
+                and self._draining is None
+                and not self._drain_started.is_set()
+            ):
+                self._record_departed_agent_id(agent_id)
+                if popped_old_key is not None:
+                    self._record_departed_agent_id(popped_old_key)
         if hosted is None or self.host is None or self.host.live is None:
             return
         self._pending_departures[agent_id] = (hosted, reason)
