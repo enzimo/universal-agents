@@ -2255,7 +2255,7 @@ function restoreThreadListFocus(target) {
     }
     if (target.section) {
       // A section that is no longer drawn (its last chat moved) hands focus to New Chat.
-      (sectionHeader(target.section) || sharedState.newThreadButton).focus();
+      (sectionHeader(target.section) || sharedState.newThreadButton).focus({ preventScroll: true });
       return;
     }
     var row = threadRowElement(target.sessionKey);
@@ -2266,12 +2266,12 @@ function restoreThreadListFocus(target) {
     for (var index = 0; index < candidates.length; index += 1) {
       var button = candidates[index] ? threadRowButton(candidates[index]) : null;
       if (button && !button.closest("[hidden]")) {
-        button.focus();
+        button.focus({ preventScroll: true });
         return;
       }
     }
     var fallback = target.rowSection ? sectionHeader(target.rowSection) : null;
-    (fallback || sharedState.newThreadButton).focus();
+    (fallback || sharedState.newThreadButton).focus({ preventScroll: true });
   }
 
 // Rows a person can see now: not inside a collapsed section.

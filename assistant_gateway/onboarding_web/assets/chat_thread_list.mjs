@@ -124,7 +124,10 @@ export const THREAD_MONOGRAM_PALETTE = Object.freeze([
 ]);
 
 const MONOGRAM_FALLBACK = "CH";
-const MONOGRAM_WORD = /[\p{L}\p{N}]+/gu;
+// Keep combining marks and internal apostrophes inside words so contractions
+// ("Let's", "Alice's") and accented text stay single words.
+const MONOGRAM_WORD = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['\u2019][\p{L}\p{N}\p{M}]+)*/gu;
+const MONOGRAM_LETTER = /[\p{L}\p{N}]\p{M}*/gu;
 
 function hashMonogramSeed(text) {
   let value = 2166136261;
@@ -139,14 +142,18 @@ function hashMonogramSeed(text) {
 // from the thread's own key (`colorSeed`), falling back to the title when the
 // row is not saved yet (plan review C04).
 export function threadMonogram(title, colorSeed = "") {
-  const words = String(title || "").match(MONOGRAM_WORD) || [];
+  const normalizedTitle = String(title || "").normalize("NFC");
+  const words = normalizedTitle.match(MONOGRAM_WORD) || [];
   let initials = MONOGRAM_FALLBACK;
   if (words.length >= 2) {
-    initials = (Array.from(words[0])[0] + Array.from(words[1])[0]).toUpperCase();
+    const first = (words[0].toUpperCase().match(MONOGRAM_LETTER) || [])[0] || "";
+    const second = (words[1].toUpperCase().match(MONOGRAM_LETTER) || [])[0] || "";
+    initials = (first + second) || MONOGRAM_FALLBACK;
   } else if (words.length === 1) {
-    initials = Array.from(words[0]).slice(0, 2).join("").toUpperCase();
+    const letters = words[0].toUpperCase().match(MONOGRAM_LETTER) || [];
+    initials = letters.slice(0, 2).join("") || MONOGRAM_FALLBACK;
   }
-  const seed = String(colorSeed || "").trim() || String(title || "").trim().toLowerCase() || "chat";
+  const seed = String(colorSeed || "").trim() || normalizedTitle.trim().toLowerCase() || "chat";
   const colorIndex = hashMonogramSeed(seed) % THREAD_MONOGRAM_PALETTE.length;
   return { initials, colorIndex, colors: THREAD_MONOGRAM_PALETTE[colorIndex] };
 }

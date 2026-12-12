@@ -233,8 +233,8 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
       if (!isSubmenu) {
         lifecycle.listen(button, "pointerenter", event => {
           if (event.pointerType !== "mouse" || !state || !state.submenu) return;
-          // Use the same grace delay as leaving Snooze so a diagonal move
-          // across Dismiss into the lower submenu choices keeps it open (C02).
+          // Delay closing on sibling hover so a diagonal move across Dismiss
+          // into the lower submenu choices keeps the submenu open (C02).
           scheduleSubmenuClose();
         });
       }
@@ -269,12 +269,20 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
   }
 
   function handleKeys(menu, isSubmenu) {
+    const move = step => {
+      moveFocus(menu, step);
+      // Moving parent-menu keyboard focus off Snooze closes any hover-opened
+      // submenu so only the newly focused item is highlighted.
+      if (!isSubmenu && state && state.submenu && document.activeElement !== state.submenuOwner) {
+        closeSubmenu({ focusOwner: false });
+      }
+    };
     lifecycle.listen(menu, "keydown", event => {
       const keys = {
-        ArrowDown: () => moveFocus(menu, 1),
-        ArrowUp: () => moveFocus(menu, -1),
-        Home: () => moveFocus(menu, "first"),
-        End: () => moveFocus(menu, "last"),
+        ArrowDown: () => move(1),
+        ArrowUp: () => move(-1),
+        Home: () => move("first"),
+        End: () => move("last"),
         Escape: () => (isSubmenu ? closeSubmenu() : close()),
         ArrowLeft: () => isSubmenu && closeSubmenu(),
         ArrowRight: () => {

@@ -722,8 +722,13 @@ test("a focused section header or row is focused again after the list is drawn a
   const row = sandbox.focusedThreadListTarget();
   assert.deepEqual({ ...row }, { sessionKey: "alpha", next: "", previous: "", rowSection: "recent" });
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
+  const focusCalls = [];
+  const redrawnAlpha = rowButton(list, "alpha");
+  const origFocus = redrawnAlpha.focus.bind(redrawnAlpha);
+  redrawnAlpha.focus = options => { focusCalls.push(options); origFocus(options); };
   sandbox.restoreThreadListFocus(row);
-  assert.equal(document.activeElement, rowButton(list, "alpha"));
+  assert.equal(document.activeElement, redrawnAlpha);
+  assert.deepEqual(focusCalls.map(opts => ({ ...opts })), [{ preventScroll: true }], "restoring focus after redraw does not jump scrollTop (F3)");
 });
 
 test("a row that moves out of view or goes away hands focus on, never to the page (F4)", () => {

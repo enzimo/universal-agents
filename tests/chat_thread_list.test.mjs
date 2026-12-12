@@ -324,6 +324,16 @@ test("threadMonogram derives deterministic two-letter initials from title and st
   assert.equal(threadMonogram("  ... 🎉  ", "k5").initials, "CH");
   assert.equal(threadMonogram("", "k6").initials, "CH");
   assert.equal(threadMonogram("École publique", "k7").initials, "ÉP");
+  // Contractions, NFD combining marks, and uppercase expansions stay clean 2-letter initials (F2).
+  assert.equal(threadMonogram("Let's review Q4", "k8").initials, "LR");
+  assert.equal(threadMonogram("Alice\u2019s onboarding", "k9").initials, "AO");
+  assert.equal(threadMonogram("e\u0301cole publique", "k10").initials, "ÉP");
+  assert.equal(threadMonogram("ß foo", "k11").initials, "SF");
+  assert.equal(threadMonogram("ﬁle plan", "k12").initials, "FP");
+  assert.equal(threadMonogram("O'Brien", "k13").initials, "OB");
+  assert.equal(threadMonogram("ß", "k14").initials, "SS");
+  assert.equal(threadMonogram("ﬁle", "k15").initials, "FI");
+  assert.equal(threadMonogram("ﬃ", "k16").initials, "FF");
 
   // Renaming a thread updates initials but preserves its per-thread colour.
   const before = threadMonogram("Draft onboarding email", "website:web-chat:onboarding");

@@ -493,3 +493,46 @@ test("pointer-driven close of a focused submenu on sibling hover returns focus t
   assert.equal(document.activeElement, rows.get("alpha"));
   assert.deepEqual(focused, ["alpha"]);
 });
+
+test("parent-menu keyboard navigation closes a hover-opened Snooze submenu when moving off Snooze (F1)", () => {
+  const { document, menu } = fixture();
+  menu.open(THREAD, { x: 0, y: 0 });
+  const [opened] = openMenus(document);
+  const [pin, snooze, dismiss, , del] = byClass(opened, "thread-menu-item");
+  assert.equal(document.activeElement, pin);
+
+  // Hover Snooze: submenu opens without moving keyboard focus off Pin.
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  assert.equal(snooze.getAttribute("aria-expanded"), "true");
+
+  // ArrowDown moves focus onto Snooze itself: submenu stays open.
+  key(opened, "ArrowDown");
+  assert.equal(document.activeElement, snooze);
+  assert.equal(openMenus(document).length, 2);
+
+  // ArrowDown moves focus off Snooze onto Dismiss: submenu closes without yanking focus back.
+  key(opened, "ArrowDown");
+  assert.equal(document.activeElement, dismiss);
+  assert.equal(openMenus(document).length, 1);
+  assert.equal(snooze.getAttribute("aria-expanded"), "false");
+
+  // Same for ArrowUp / Home / End when hovering Snooze.
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "End");
+  assert.equal(document.activeElement, del);
+  assert.equal(openMenus(document).length, 1);
+
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "Home");
+  assert.equal(document.activeElement, pin);
+  assert.equal(openMenus(document).length, 1);
+
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "ArrowUp");
+  assert.equal(document.activeElement, del);
+  assert.equal(openMenus(document).length, 1);
+});

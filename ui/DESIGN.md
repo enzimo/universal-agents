@@ -2139,8 +2139,8 @@ its history. Steps with linked requests cannot use this correction.
     in dark): "Web Research Agent working", "Team lead and Web Research
     Agent working", cut with an ellipsis and the full "Working: ..." as the
     line's title (owner-approved mockup, lead ruling on review C22). A
-    waiting reason wins over it and holds >= 4.5:1 even beside the peak pulse
-    glow in both themes.
+    waiting reason wins over it; the working-agent label holds >= 4.5:1 even
+    beside the peak pulse glow in both themes.
   - Colours keep at least 3:1 against every row background in both themes.
     Each colour's lightness is moved within its own hue: resting triangles to
     about 3.2:1 (a quieter look, like the mockup's half-strength triangles),
@@ -2184,8 +2184,9 @@ its history. Steps with linked requests cannot use this correction.
   submenu automatically without stealing keyboard focus, moving across the
   gap or diagonally across Dismiss into the submenu keeps it open via a
   180 ms grace timer, resting on another top-level item closes the submenu
-  (returning focus to Snooze if the submenu held focus), and moving off the
-  menu leaves a click- or keyboard-opened submenu open; click, touch, arrow
+  (returning focus to Snooze if the submenu held focus), moving keyboard
+  focus in the main menu off Snooze closes any open submenu, and moving the
+  pointer off the menu leaves an open submenu open; click, touch, arrow
   keys, Home, End, ArrowRight, ArrowLeft and Escape all keep working. Each
   Snooze choice is described by the note, which arrow keys do not reach. Pick
   a time opens a small labelled dialog with a date and time field, Snooze and

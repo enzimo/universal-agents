@@ -6550,6 +6550,7 @@ body.is-theme-customizing {
   display: inline-grid;
   place-items: center;
   box-sizing: border-box;
+  overflow: hidden;
   border: 1px solid var(--badge-border-light);
   border-radius: 5px;
   background: var(--badge-bg-light);
