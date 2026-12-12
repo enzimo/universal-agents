@@ -283,20 +283,40 @@ function inView(page) {
     await wide.page.keyboard.press("Escape");
     await wide.page.keyboard.press("Escape");
     assert.equal(await wide.page.evaluate(() => document.activeElement.closest(".thread-row")?.dataset.sessionKey), "website:web-chat:offsite");
-    // The keyboard: Shift+F10 on the focused row (scrolled to bottom of Recent), then Pin.
+    // C08: constrain .thread-list-primary so Pinned sits above the scrolled
+    // viewport while offsite is visible at the bottom, then Pin by keyboard and
+    // verify the moved focused row is scrolled back into view.
+    const beforePin = await wide.page.evaluate(() => {
+      const primary = document.querySelector(".thread-list-primary");
+      primary.style.maxHeight = "180px";
+      primary.scrollTop = primary.scrollHeight;
+      const pRect = primary.getBoundingClientRect();
+      const pinnedRect = document.querySelector(".thread-section.is-pinned").getBoundingClientRect();
+      const rowBtn = document.querySelector('.thread-row[data-session-key="website:web-chat:offsite"] .thread-button');
+      rowBtn.scrollIntoView({ block: "nearest" });
+      rowBtn.focus({ preventScroll: true });
+      const rowRect = rowBtn.getBoundingClientRect();
+      return {
+        pinnedAbove: pinnedRect.bottom < pRect.top,
+        rowVisible: rowRect.top >= pRect.top - 1 && rowRect.bottom <= pRect.bottom + 1,
+      };
+    });
+    assert.deepEqual(beforePin, { pinnedAbove: true, rowVisible: true }, JSON.stringify(beforePin));
     await wide.page.keyboard.press("Shift+F10");
     await wide.page.keyboard.press("Enter");
     await wide.page.waitForTimeout(400);
     assert.equal(await wide.page.locator('.thread-section.is-pinned .thread-row[data-session-key="website:web-chat:offsite"]').count(), 1);
-    // C08: pinning a scrolled-down Recent row keeps the moved focused row visible in .thread-list-primary.
     const pinnedFocus = await wide.page.evaluate(() => {
-      const primary = document.querySelector(".thread-list-primary").getBoundingClientRect();
+      const primary = document.querySelector(".thread-list-primary");
+      const pRect = primary.getBoundingClientRect();
       const active = document.activeElement;
       const box = active.getBoundingClientRect();
-      return {
+      const result = {
         key: active.closest(".thread-row")?.dataset.sessionKey || "",
-        inView: box.height > 0 && box.top >= primary.top - 1 && box.bottom <= primary.bottom + 1,
+        inView: box.height > 0 && box.top >= pRect.top - 1 && box.bottom <= pRect.bottom + 1,
       };
+      primary.style.maxHeight = "";
+      return result;
     });
     assert.deepEqual(pinnedFocus, { key: "website:web-chat:offsite", inView: true }, JSON.stringify(pinnedFocus));
     // Rename and Delete from the menu.
