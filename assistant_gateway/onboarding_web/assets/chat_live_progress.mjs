@@ -208,7 +208,6 @@ export function createLiveProgressController({
   let followBottom = true;
   let lastObservedScrollTop = 0;
   let programmaticTargetTop = null;
-  let mutatingDom = false;
   let renderedStepsById = new Map();
   let placeholderNode = null;
 
@@ -306,7 +305,7 @@ export function createLiveProgressController({
   }
 
   function handleViewportScroll() {
-    if (!dom || mutatingDom) return;
+    if (!dom) return;
     const { viewport } = dom;
     const currentTop = viewport.scrollTop;
     const movingUp = currentTop < lastObservedScrollTop - 1;
@@ -480,42 +479,40 @@ export function createLiveProgressController({
     const nextIds = new Set();
     let changed = false;
 
-    mutatingDom = true;
-    try {
-      snapshot.steps.forEach((step) => {
-        nextIds.add(step.id);
-        const existing = renderedStepsById.get(step.id);
-        if (existing) {
-          if (existing.textNode.textContent !== step.summary) {
-            existing.textNode.textContent = step.summary;
-            changed = true;
-          }
-          if (existing.kind !== step.kind) {
-            existing.item.classList.remove(`is-${existing.kind}`);
-            existing.item.classList.add(`is-${step.kind}`);
-            existing.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
-            existing.kind = step.kind;
-            changed = true;
-          }
-        } else {
-          const created = createStepItem(documentRef, step, false);
-          renderedStepsById.set(step.id, created);
-          stepsList.appendChild(created.item);
+    // .live-progress-viewport uses overflow-anchor: none in styles.css so evicting
+    // older steps from the top of the 30-step window does not shift scrollTop and
+    // falsely cancel followBottom on the next paint's scroll event (C20, C21).
+    snapshot.steps.forEach((step) => {
+      nextIds.add(step.id);
+      const existing = renderedStepsById.get(step.id);
+      if (existing) {
+        if (existing.textNode.textContent !== step.summary) {
+          existing.textNode.textContent = step.summary;
           changed = true;
         }
-      });
-
-      for (const [id, entry] of Array.from(renderedStepsById.entries())) {
-        if (!nextIds.has(id)) {
-          if (entry.item.parentNode === stepsList) {
-            stepsList.removeChild(entry.item);
-          }
-          renderedStepsById.delete(id);
+        if (existing.kind !== step.kind) {
+          existing.item.classList.remove(`is-${existing.kind}`);
+          existing.item.classList.add(`is-${step.kind}`);
+          existing.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
+          existing.kind = step.kind;
           changed = true;
         }
+      } else {
+        const created = createStepItem(documentRef, step, false);
+        renderedStepsById.set(step.id, created);
+        stepsList.appendChild(created.item);
+        changed = true;
       }
-    } finally {
-      mutatingDom = false;
+    });
+
+    for (const [id, entry] of Array.from(renderedStepsById.entries())) {
+      if (!nextIds.has(id)) {
+        if (entry.item.parentNode === stepsList) {
+          stepsList.removeChild(entry.item);
+        }
+        renderedStepsById.delete(id);
+        changed = true;
+      }
     }
 
     if (changed) {
