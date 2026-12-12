@@ -189,6 +189,7 @@ export function createLiveProgressController({
   storage = defaultStorage(),
   getContext,
   onVisibilityChange = () => {},
+  onEnabledChange = () => {},
   onUnauthorized = () => {},
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   maxBackoffMs = MAX_BACKOFF_INTERVAL_MS,
@@ -207,6 +208,7 @@ export function createLiveProgressController({
   let followBottom = true;
   let lastObservedScrollTop = 0;
   let programmaticTargetTop = null;
+  let mutatingDom = false;
   let renderedStepsById = new Map();
   let placeholderNode = null;
 
@@ -219,12 +221,12 @@ export function createLiveProgressController({
     const root = doc.createElement("section");
     root.className = "live-progress-bubble";
     root.setAttribute("data-live-progress-bubble", "true");
-    root.setAttribute("role", "status");
-    root.setAttribute("aria-live", "polite");
     root.setAttribute("aria-label", "TeamLead live working status");
 
     const header = doc.createElement("div");
     header.className = "live-progress-header";
+    header.setAttribute("role", "status");
+    header.setAttribute("aria-live", "polite");
 
     const dot = doc.createElement("span");
     dot.className = "live-progress-indicator-dot";
@@ -245,6 +247,8 @@ export function createLiveProgressController({
     const delegation = doc.createElement("div");
     delegation.className = "live-progress-delegation";
     delegation.setAttribute("data-live-progress-delegation", "true");
+    delegation.setAttribute("role", "status");
+    delegation.setAttribute("aria-live", "polite");
     delegation.hidden = true;
 
     const delegationIconWrap = doc.createElement("span");
@@ -268,6 +272,7 @@ export function createLiveProgressController({
     const stepsList = doc.createElement("ol");
     stepsList.className = "live-progress-steps";
     stepsList.setAttribute("data-live-progress-steps", "true");
+    stepsList.setAttribute("aria-live", "off");
     viewport.appendChild(stepsList);
 
     root.appendChild(header);
@@ -301,7 +306,7 @@ export function createLiveProgressController({
   }
 
   function handleViewportScroll() {
-    if (!dom) return;
+    if (!dom || mutatingDom) return;
     const { viewport } = dom;
     const currentTop = viewport.scrollTop;
     const movingUp = currentTop < lastObservedScrollTop - 1;
@@ -475,37 +480,42 @@ export function createLiveProgressController({
     const nextIds = new Set();
     let changed = false;
 
-    snapshot.steps.forEach((step) => {
-      nextIds.add(step.id);
-      const existing = renderedStepsById.get(step.id);
-      if (existing) {
-        if (existing.textNode.textContent !== step.summary) {
-          existing.textNode.textContent = step.summary;
+    mutatingDom = true;
+    try {
+      snapshot.steps.forEach((step) => {
+        nextIds.add(step.id);
+        const existing = renderedStepsById.get(step.id);
+        if (existing) {
+          if (existing.textNode.textContent !== step.summary) {
+            existing.textNode.textContent = step.summary;
+            changed = true;
+          }
+          if (existing.kind !== step.kind) {
+            existing.item.classList.remove(`is-${existing.kind}`);
+            existing.item.classList.add(`is-${step.kind}`);
+            existing.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
+            existing.kind = step.kind;
+            changed = true;
+          }
+        } else {
+          const created = createStepItem(documentRef, step, false);
+          renderedStepsById.set(step.id, created);
+          stepsList.appendChild(created.item);
           changed = true;
         }
-        if (existing.kind !== step.kind) {
-          existing.item.classList.remove(`is-${existing.kind}`);
-          existing.item.classList.add(`is-${step.kind}`);
-          existing.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
-          existing.kind = step.kind;
-          changed = true;
-        }
-      } else {
-        const created = createStepItem(documentRef, step, false);
-        renderedStepsById.set(step.id, created);
-        stepsList.appendChild(created.item);
-        changed = true;
-      }
-    });
+      });
 
-    for (const [id, entry] of Array.from(renderedStepsById.entries())) {
-      if (!nextIds.has(id)) {
-        if (entry.item.parentNode === stepsList) {
-          stepsList.removeChild(entry.item);
+      for (const [id, entry] of Array.from(renderedStepsById.entries())) {
+        if (!nextIds.has(id)) {
+          if (entry.item.parentNode === stepsList) {
+            stepsList.removeChild(entry.item);
+          }
+          renderedStepsById.delete(id);
+          changed = true;
         }
-        renderedStepsById.delete(id);
-        changed = true;
       }
+    } finally {
+      mutatingDom = false;
     }
 
     if (changed) {
@@ -737,12 +747,12 @@ export function createLiveProgressController({
     }
   }
 
-  function setEnabled(nextEnabled) {
-    const normalized = writeLiveWorkingStatusPreference(nextEnabled, storage);
+  function applyEnabledState(normalized) {
     if (enabled === normalized) {
       return enabled;
     }
     enabled = normalized;
+    onEnabledChange(enabled);
     if (!enabled) {
       activeSessionKey = "";
       lastBusy = false;
@@ -752,6 +762,18 @@ export function createLiveProgressController({
     }
     sync({ notify: true });
     return enabled;
+  }
+
+  function setEnabled(nextEnabled) {
+    const normalized = writeLiveWorkingStatusPreference(nextEnabled, storage);
+    return applyEnabledState(normalized);
+  }
+
+  function handleStorageChange(event) {
+    if (event && event.key !== null && event.key !== undefined && event.key !== LIVE_WORKING_STATUS_STORAGE_KEY) {
+      return;
+    }
+    applyEnabledState(readLiveWorkingStatusPreference(storage));
   }
 
   function stop() {
@@ -765,6 +787,9 @@ export function createLiveProgressController({
     lifecycle.listen(documentRef, "visibilitychange", () => {
       sync({ notify: true });
     });
+  }
+  if (browser && lifecycle && typeof lifecycle.listen === "function") {
+    lifecycle.listen(browser, "storage", handleStorageChange);
   }
 
   return {

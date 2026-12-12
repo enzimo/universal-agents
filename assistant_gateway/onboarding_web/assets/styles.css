@@ -10679,6 +10679,7 @@ dialog::after {
 .live-progress-viewport {
   max-height: 11.5rem;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   padding-right: 4px;

@@ -168,12 +168,20 @@ function makeFakeDocument({ reducedMotion = false, uiMotion = "on" } = {}) {
       (listeners.get(type) || []).forEach((fn) => fn(event));
     },
   };
+  const browserListeners = new Map();
   const browser = {
     AbortController,
     matchMedia(query) {
       return {
         matches: query.includes("prefers-reduced-motion: reduce") ? reducedMotion : false,
       };
+    },
+    addEventListener(type, fn) {
+      if (!browserListeners.has(type)) browserListeners.set(type, []);
+      browserListeners.get(type).push(fn);
+    },
+    dispatchEvent(type, event = {}) {
+      (browserListeners.get(type) || []).forEach((fn) => fn(event));
     },
   };
   return { doc, browser };
@@ -719,4 +727,158 @@ test("Settings -> Appearance Live Working Status switch updates local preference
     globalThis.window = prevWindow;
     globalThis.document = prevDocument;
   }
+});
+
+test("C16: open request without pendingReply or serverBusy still polls and clears when closed", async () => {
+  const { doc, browser } = makeFakeDocument();
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+  const thread = {
+    sessionKey: "website:web-chat:long-delegation",
+    pendingReply: false,
+    serverBusy: false,
+    serverRequestOpen: true,
+  };
+  const fetches = [];
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch(url) {
+        fetches.push(url);
+        return jsonResponse({
+          active: true,
+          delegated_total: 3,
+          delegated_responded: 1,
+          steps: [{ id: "d1", kind: "delegation", summary: "Waiting on 2 workers." }],
+        });
+      },
+    },
+    getContext: () => ({
+      authenticated: true,
+      sessionKey: thread.sessionKey,
+      busy: Boolean(thread.pendingReply || thread.serverBusy || thread.serverRequestOpen),
+      serverBusy: Boolean(thread.serverBusy || thread.serverRequestOpen),
+    }),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+  assert.equal(fetches.length, 1);
+  assert.equal(controller.isVisible(), true);
+  const root = controller.getElement();
+  assert.ok(root.textContent.includes("Delegated work to 3 agents"));
+
+  // Request closes (serverRequestOpen -> false): bubble clears and polling stops.
+  thread.serverRequestOpen = false;
+  controller.sync();
+  assert.equal(controller.isVisible(), false);
+  assert.equal(controller.getElement(), null);
+  assert.equal(lifecycle.timers.size, 0);
+});
+
+test("C18: only concise status summary uses aria-live=polite; scrolling steps list has aria-live=off", async () => {
+  const { doc, browser } = makeFakeDocument();
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch() {
+        return jsonResponse({
+          active: true,
+          delegated_total: 2,
+          delegated_responded: 1,
+          steps: [{ id: "t1", kind: "thinking", summary: "Reviewing build metrics." }],
+        });
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-a11y", busy: true, serverBusy: true }),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+  const root = controller.getElement();
+  assert.equal(root.getAttribute("aria-live"), null, "root container must not be an aria-live region");
+  assert.equal(root.getAttribute("role"), null);
+
+  const header = root.querySelectorAll((n) => n.classList.contains("live-progress-header"))[0];
+  const delegation = root.querySelectorAll((n) => n.hasAttribute("data-live-progress-delegation"))[0];
+  const stepsList = root.querySelectorAll((n) => n.hasAttribute("data-live-progress-steps"))[0];
+  assert.equal(header.getAttribute("role"), "status");
+  assert.equal(header.getAttribute("aria-live"), "polite");
+  assert.equal(delegation.getAttribute("role"), "status");
+  assert.equal(delegation.getAttribute("aria-live"), "polite");
+  assert.equal(stepsList.getAttribute("aria-live"), "off");
+});
+
+test("C19: cross-tab storage event stops polling immediately without writing back and resumes when turned on", async () => {
+  const { doc, browser } = makeFakeDocument();
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+  let setItemCalls = 0;
+  const watchedStorage = {
+    getItem: (k) => storage.getItem(k),
+    setItem: (k, v) => {
+      setItemCalls += 1;
+      storage.setItem(k, v);
+    },
+  };
+  const enabledChanges = [];
+  let fetchCount = 0;
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage: watchedStorage,
+    requestClient: {
+      async fetch() {
+        fetchCount += 1;
+        return jsonResponse({
+          active: true,
+          delegated_total: 0,
+          delegated_responded: 0,
+          steps: [{ id: "s1", kind: "thinking", summary: "Working..." }],
+        });
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-tab", busy: true, serverBusy: true }),
+    onEnabledChange: (val) => enabledChanges.push(val),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+  assert.equal(fetchCount, 1);
+  assert.equal(controller.isVisible(), true);
+
+  // Another tab writes "false" to localStorage and the browser dispatches a storage event.
+  storage.setItem(LIVE_WORKING_STATUS_STORAGE_KEY, "false");
+  browser.dispatchEvent("storage", { key: LIVE_WORKING_STATUS_STORAGE_KEY, newValue: "false" });
+  assert.equal(controller.isEnabled(), false);
+  assert.equal(controller.isVisible(), false);
+  assert.equal(lifecycle.timers.size, 0);
+  assert.equal(setItemCalls, 0, "storage event handler must not write back to storage");
+  assert.deepEqual(enabledChanges, [false]);
+
+  // Unrelated storage key is ignored.
+  browser.dispatchEvent("storage", { key: "other.key", newValue: "true" });
+  assert.equal(controller.isEnabled(), false);
+
+  // Other tab turns it back on -> resumes polling immediately.
+  storage.setItem(LIVE_WORKING_STATUS_STORAGE_KEY, "true");
+  browser.dispatchEvent("storage", { key: LIVE_WORKING_STATUS_STORAGE_KEY, newValue: "true" });
+  await flushMicrotasks();
+  assert.equal(controller.isEnabled(), true);
+  assert.equal(fetchCount, 2);
+  assert.equal(controller.isVisible(), true);
+  assert.equal(setItemCalls, 0);
+  assert.deepEqual(enabledChanges, [false, true]);
 });

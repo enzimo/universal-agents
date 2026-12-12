@@ -63,6 +63,14 @@ class GatewayTaskProgressRequest:
     route: GatewayRequestRoute = GatewayRequestRoute()
 
 
+@dataclass(frozen=True)
+class TaskProgressQueryResult:
+    """Structured result of one ``tasks.progress`` query for live progress (C17)."""
+
+    reply: dict[str, Any] | None
+    failure_reason: str | None = None
+
+
 class GatewayOfflineTaskStatusCache(Protocol):
     """Runtime-neutral read-only cache port for offline cached status (C09)."""
 
@@ -275,11 +283,11 @@ class GatewayTaskProgressService:
         session_key: str,
         conversation_id: str,
         owner_canonical_user_id: str | None,
-    ) -> dict[str, Any] | None:
+    ) -> TaskProgressQueryResult:
         """Query raw structured ``tasks.progress`` state for one owner-verified conversation."""
 
         if not conversation_id:
-            return None
+            return TaskProgressQueryResult(reply=None, failure_reason="missing_conversation_id")
         body = self._progress_body(
             conversation_id=conversation_id,
             session_key=session_key,
@@ -299,14 +307,15 @@ class GatewayTaskProgressService:
             TeamCommandRefused,
             TimeoutError,
         ) as exc:
+            reason = f"{type(exc).__name__}: {exc}"
             self._logger.debug(
                 "Structured live task progress query did not complete. "
                 "event=gateway_live_task_progress_unavailable session_key=%s conversation_id=%s error=%s",
                 session_key,
                 conversation_id,
-                exc,
+                reason,
             )
-            return None
+            return TaskProgressQueryResult(reply=None, failure_reason=reason)
         if not isinstance(reply, Mapping):
             self._logger.debug(
                 "Structured live task progress reply was not a mapping. "
@@ -315,18 +324,19 @@ class GatewayTaskProgressService:
                 conversation_id,
                 "invalid",
             )
-            return None
+            return TaskProgressQueryResult(reply=None, failure_reason="invalid_reply")
         outcome = str(reply.get("outcome") or "")
         if outcome != "ok":
+            reason = f"outcome={outcome or 'missing'}"
             self._logger.debug(
                 "Structured live task progress reply returned non-ok outcome. "
-                "event=gateway_live_task_progress_non_ok session_key=%s conversation_id=%s outcome=%s",
+                "event=gateway_live_task_progress_non_ok session_key=%s conversation_id=%s %s",
                 session_key,
                 conversation_id,
-                outcome or "missing",
+                reason,
             )
-            return None
-        return dict(reply)
+            return TaskProgressQueryResult(reply=None, failure_reason=reason)
+        return TaskProgressQueryResult(reply=dict(reply), failure_reason=None)
 
 
 _QUEUE_STATUS_WORDS = {

@@ -110,14 +110,23 @@ const liveProgress = createLiveProgressController({
   requestClient,
   getContext: () => {
     const thread = activeThread();
+    // Match the server's running-request window (including after a gateway restart
+    // or long reply wait when serverRequestOpen stays true without busy_session_keys, C16).
+    const activeWork = Boolean(thread && (threadIsBusy(thread) || thread.serverRequestOpen));
     return {
       authenticated: Boolean(sharedState.authSessionActive),
       sessionKey: thread && thread.sessionKey ? thread.sessionKey : "",
-      busy: Boolean(thread && threadIsBusy(thread)),
-      serverBusy: Boolean(thread && thread.serverBusy),
+      busy: activeWork,
+      serverBusy: Boolean(thread && (thread.serverBusy || thread.serverRequestOpen)),
     };
   },
   onVisibilityChange: () => renderMessages(),
+  onEnabledChange: enabled => {
+    const toggle = document.querySelector('input[data-setting="live-working-status"]');
+    if (toggle && toggle.checked !== Boolean(enabled)) {
+      toggle.checked = Boolean(enabled);
+    }
+  },
   onUnauthorized: response => authentication.handleUnauthorizedResponse(response),
 });
 shellState.liveProgress = liveProgress;

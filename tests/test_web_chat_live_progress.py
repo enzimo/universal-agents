@@ -15,6 +15,7 @@ from activity_collector.service import ActivityCollectorService
 from assistant_gateway.application.task_progress import (
     GatewayTaskProgressService,
     GatewayTaskProgressSettings,
+    TaskProgressQueryResult,
 )
 from assistant_gateway.application.team_commands import TeamServicesUnavailable
 from assistant_gateway.application.web_chat_live_progress import (
@@ -90,9 +91,11 @@ class _StubTaskProgressQuery:
         self,
         *,
         reply: dict[str, Any] | None = None,
+        failure_reason: str | None = None,
         delay_seconds: float = 0.0,
     ) -> None:
         self.reply = reply
+        self.failure_reason = failure_reason
         self.delay_seconds = delay_seconds
         self.calls: list[dict[str, Any]] = []
 
@@ -102,7 +105,7 @@ class _StubTaskProgressQuery:
         session_key: str,
         conversation_id: str,
         owner_canonical_user_id: str | None,
-    ) -> dict[str, Any] | None:
+    ) -> TaskProgressQueryResult:
         self.calls.append(
             {
                 "session_key": session_key,
@@ -112,7 +115,12 @@ class _StubTaskProgressQuery:
         )
         if self.delay_seconds > 0:
             await asyncio.sleep(self.delay_seconds)
-        return dict(self.reply) if self.reply is not None else None
+        if self.reply is not None:
+            return TaskProgressQueryResult(reply=dict(self.reply), failure_reason=None)
+        return TaskProgressQueryResult(
+            reply=None,
+            failure_reason=self.failure_reason or "TeamServicesUnavailable: offline",
+        )
 
 
 class _FakeWebGateway:
@@ -683,7 +691,10 @@ async def test_task_progress_service_query_conversation_progress() -> None:
         conversation_id="conv-1",
         owner_canonical_user_id="user-alice",
     )
-    assert result == {"outcome": "ok", "state": "active", "root_task_id": "r1", "children": []}
+    assert result == TaskProgressQueryResult(
+        reply={"outcome": "ok", "state": "active", "root_task_id": "r1", "children": []},
+        failure_reason=None,
+    )
     assert calls == [
         (
             "tasks.progress",
@@ -693,14 +704,13 @@ async def test_task_progress_service_query_conversation_progress() -> None:
     ]
 
     team_commands.error = TeamServicesUnavailable("offline")
-    assert (
-        await svc.query_conversation_progress(
-            session_key="website:web-chat:s1",
-            conversation_id="conv-1",
-            owner_canonical_user_id="user-alice",
-        )
-        is None
+    failed = await svc.query_conversation_progress(
+        session_key="website:web-chat:s1",
+        conversation_id="conv-1",
+        owner_canonical_user_id="user-alice",
     )
+    assert failed.reply is None
+    assert failed.failure_reason == "TeamServicesUnavailable: offline"
 
 
 @pytest.mark.asyncio
@@ -844,7 +854,7 @@ async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
 
     clock = _FakeClock()
     collector = _StubCollectorSource(error=RuntimeError("collector down"))
-    tp = _StubTaskProgressQuery(reply=None)
+    tp = _StubTaskProgressQuery(reply=None, failure_reason="TeamCommandRefused: access denied")
     logger = logging.getLogger("test.web_chat_live_progress.c15")
     service = WebChatLiveProgressService(
         session_repository=store.session_repository,
@@ -868,8 +878,10 @@ async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
             clock.advance(2.0)
 
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        # Only one warning for collector and one warning for tasks.progress across 5 polls.
+        # Only one warning for collector and one warning for tasks.progress across 5 polls,
+        # and the tasks.progress warning preserves the real underlying reason (C15, C17).
         assert len(warnings) == 2
+        assert any("TeamCommandRefused: access denied" in r.getMessage() for r in warnings)
 
         # Recover both backends: one info log per backend, then none on subsequent healthy poll.
         collector.error = None
@@ -921,14 +933,13 @@ async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
         logger=tp_logger,
     )
     with caplog.at_level(logging.DEBUG, logger=tp_logger.name):
-        assert (
-            await svc.query_conversation_progress(
-                session_key="website:web-chat:s1",
-                conversation_id="conv-1",
-                owner_canonical_user_id="user-alice",
-            )
-            is None
+        non_ok = await svc.query_conversation_progress(
+            session_key="website:web-chat:s1",
+            conversation_id="conv-1",
+            owner_canonical_user_id="user-alice",
         )
+        assert non_ok.reply is None
+        assert non_ok.failure_reason == "outcome=not_found"
     assert any(
         r.levelno == logging.DEBUG and "outcome=not_found" in r.getMessage()
         for r in caplog.records

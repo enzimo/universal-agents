@@ -18,6 +18,7 @@ from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_READ,
     RESOURCE_GATEWAY_SESSION,
 )
+from assistant_gateway.application.task_progress import TaskProgressQueryResult
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
     WebChatLiveProgressStepV1,
@@ -50,7 +51,7 @@ class GatewayTaskProgressQuery(Protocol):
         session_key: str,
         conversation_id: str,
         owner_canonical_user_id: str | None,
-    ) -> dict[str, Any] | None: ...
+    ) -> TaskProgressQueryResult: ...
 
 
 def _sanitize_text(value: Any, *, max_chars: int = 240) -> str:
@@ -519,7 +520,7 @@ class WebChatLiveProgressService:
         tp_reply: dict[str, Any] | None = None
         if should_query_task_progress and self._task_progress is not None and conversation_id:
             try:
-                tp_reply = await self._task_progress.query_conversation_progress(
+                tp_result = await self._task_progress.query_conversation_progress(
                     session_key=session_key,
                     conversation_id=conversation_id,
                     owner_canonical_user_id=owner_canonical_user_id,
@@ -532,10 +533,11 @@ class WebChatLiveProgressService:
                     session_key=session_key,
                     conversation_id=conversation_id,
                     root_task_id=root_task_id,
-                    error=exc,
+                    error=f"{type(exc).__name__}: {exc}",
                 )
                 tp_reply = None
             else:
+                tp_reply = tp_result.reply
                 if tp_reply is None:
                     self._log_backend_failure(
                         "tasks_progress",
@@ -544,7 +546,7 @@ class WebChatLiveProgressService:
                         session_key=session_key,
                         conversation_id=conversation_id,
                         root_task_id=root_task_id,
-                        error="no_reply_or_non_ok",
+                        error=tp_result.failure_reason or "unavailable",
                     )
                 else:
                     self._log_backend_recovered(
