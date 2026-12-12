@@ -592,3 +592,338 @@ async def test_a_start_removes_only_the_earlier_agent_records_that_verify_as_its
     assert records.removed == [agent_record_key(TEAM, "old_1")]
     assert "event=agent_host_record_refused" in caplog.text and f"key={agent_record_key(TEAM, 'forged')}" in caplog.text
     assert "event=agent_record_stale_remove_failed" in caplog.text
+
+
+def _make_pending_sign_host_env(tmp_path: Any) -> SimpleNamespace:
+    """Isolated fixture for AgentProcessHost._pending_sign_unrecoverable tests (A1, C01, C06, C07, C08)."""
+
+    import json as _json
+    from datetime import timedelta
+    from pathlib import Path
+
+    from custom_transport.protocol1.host_keys import HostKeys
+    from custom_transport.protocol1.identity import HostIdentity
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+    from tests import message_contract_support as fixtures
+
+    installation = "install_example"
+    team = "team_example"
+    base_time = datetime(2026, 10, 22, 4, 30, 0, tzinfo=timezone.utc)
+    now = [base_time]
+
+    store = fixtures.trust_store()
+    lead_cert = store.host_certificate(installation, "lead-host-1", 3)
+    assert lead_cert is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    valid_identity = HostIdentity(lead_keys, lead_cert, sessions={}, session_records={})
+
+    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "host.db")))
+    runtime_repo = create_runtime_state_repository(storage)
+
+    class _FakeMsgHost:
+        def __init__(self) -> None:
+            self.identity = valid_identity
+            self.nc = SimpleNamespace(jetstream=lambda: SimpleNamespace())
+            self.live = SimpleNamespace(identity=valid_identity, trust=store)
+
+        def clock(self) -> datetime:
+            return now[0]
+
+    msg_host = _FakeMsgHost()
+    host = AgentProcessHost(
+        layout=InstanceLayout.at(tmp_path / "inst"),
+        profile=HostProfile("lead-host-1", (team,), ("lead_host", "worker_host"), ("TeamArchitect", "Researcher"), 4),
+        team=team,
+        host=msg_host,  # type: ignore[arg-type]
+        loop=asyncio.get_running_loop(),
+        _joined=asyncio.Event(),
+        _stop=asyncio.Event(),
+    )
+    host._joined_at = now[0]
+    host._joined.set()
+
+    expired_seen: list[str] = []
+
+    async def _record_expired(entry: Any) -> None:
+        expired_seen.append(entry.message_id)
+
+    outbox = host.ensure_work_outbox(storage, on_expired=_record_expired)
+
+    valid_notice = (
+        Path(__file__).resolve().parents[1]
+        / "contracts"
+        / "messages"
+        / "v1"
+        / "examples"
+        / "valid"
+        / "person.notify"
+        / "agent.json"
+    )
+    notice_body = dict(_json.loads(valid_notice.read_text(encoding="utf-8"))["body"])
+    edge_aud = {"installation": installation, "team": team, "target": "edge", "id": "gateway"}
+
+    def _enqueue(agent_id: Optional[str], created_offset: float = 0.0) -> Any:
+        saved_now = now[0]
+        now[0] = base_time + timedelta(seconds=created_offset)
+        try:
+            return outbox.enqueue(
+                kind="person.notify",
+                team=team,
+                body=notice_body,
+                audience=edge_aud,
+                agent=agent_id,
+            )
+        finally:
+            now[0] = saved_now
+
+    return SimpleNamespace(
+        team=team,
+        base_time=base_time,
+        now=now,
+        lead_cert=lead_cert,
+        valid_identity=valid_identity,
+        runtime_repo=runtime_repo,
+        host=host,
+        outbox=outbox,
+        expired_seen=expired_seen,
+        enqueue=_enqueue,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_waits_for_host_signed_attached_grace_cert_and_drain(tmp_path) -> None:
+    """A1 + C07: host-signed, attached, adopting, within-grace, expired-cert, and draining rows keep waiting without touching storage."""
+
+    from datetime import timedelta
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host = env.host
+    lookup_calls = 0
+
+    class _CountingRepo:
+        def get_stable_agent_identity_by_agent_id(self, **_kw: Any) -> Any:
+            nonlocal lookup_calls
+            lookup_calls += 1
+            return None
+
+    host._stable_identity_repo = _CountingRepo()
+    hosted_waiting = _hosted("attached-waiting")
+    hosted_renaming = _hosted("renaming-old")
+    hosted_renaming.adopting_new_id = "adopting-new"
+    host.agents["attached-waiting"] = hosted_waiting
+    host.agents["renaming-old"] = hosted_renaming
+
+    e_old = env.enqueue("prior-boot-unknown", created_offset=-600.0)
+    e_fresh = env.enqueue("fresh-unknown", created_offset=10.0)
+    e_attached = env.enqueue("attached-waiting", created_offset=-600.0)
+    e_adopting = env.enqueue("adopting-new", created_offset=-600.0)
+
+    # Host-signed entry (agent=None) always waits.
+    assert host._pending_sign_unrecoverable(e_old, env.valid_identity, None, env.base_time + timedelta(seconds=600)) is None
+    # Within host uptime grace (30s < 120s) -> waits without querying storage (C07).
+    assert host._pending_sign_unrecoverable(e_old, env.valid_identity, "prior-boot-unknown", env.base_time + timedelta(seconds=30)) is None
+    # Past host uptime grace (125s) but entry age is 115s < 120s -> waits without querying storage (C07).
+    assert host._pending_sign_unrecoverable(e_fresh, env.valid_identity, "fresh-unknown", env.base_time + timedelta(seconds=125)) is None
+    # Expired host certificate -> waits.
+    assert host._pending_sign_unrecoverable(e_old, env.valid_identity, "prior-boot-unknown", env.lead_cert.expires_at + timedelta(hours=1)) is None
+    # Draining host -> waits.
+    host._drain_started.set()
+    assert host._pending_sign_unrecoverable(e_old, env.valid_identity, "prior-boot-unknown", env.base_time + timedelta(seconds=300)) is None
+    host._drain_started.clear()
+    # Attached agent and agent mid-rename adopting_new_id -> wait.
+    assert host._pending_sign_unrecoverable(e_attached, env.valid_identity, "attached-waiting", env.base_time + timedelta(seconds=300)) is None
+    assert host._pending_sign_unrecoverable(e_adopting, env.valid_identity, "adopting-new", env.base_time + timedelta(seconds=300)) is None
+    assert lookup_calls == 0  # C07: none of the non-expiring waits touched the runtime-state DB.
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_respects_stable_identities_and_fails_closed_on_errors(
+    tmp_path, caplog
+) -> None:
+    """C01 + C06: active local stable IDs stay pending past grace; retired/unknown/other-host expire once; lookup/storage errors fail closed."""
+
+    from datetime import timedelta
+
+    from custom_transport.protocol1.durable_outbox import REASON_PENDING_SIGN_UNRECOVERABLE
+    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PENDING_SIGN
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host, outbox = env.host, env.outbox
+
+    env.runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=env.team,
+        identity_slot="lead:lead-host-1",
+        host_runtime="lead-host-1",
+        named_agent_type="TeamArchitect",
+        role="lead",
+        candidate_agent_id="stable-local-lead",
+    )
+    env.runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=env.team,
+        identity_slot="worker:lead-host-1:Researcher",
+        host_runtime="lead-host-1",
+        named_agent_type="Researcher",
+        role="worker",
+        candidate_agent_id="stable-retired-old",
+    )
+    env.runtime_repo.retire_stable_agent_identity(team_id=env.team, identity_slot="worker:lead-host-1:Researcher")
+    env.runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=env.team,
+        identity_slot="worker:other-host:Analyst",
+        host_runtime="other-host",
+        named_agent_type="Analyst",
+        role="worker",
+        candidate_agent_id="stable-other-host",
+    )
+
+    e_unknown = env.enqueue("prior-boot-unknown", created_offset=-600.0)
+    e_stable_local = env.enqueue("stable-local-lead", created_offset=-600.0)
+    e_stable_retired = env.enqueue("stable-retired-old", created_offset=-600.0)
+    e_stable_other = env.enqueue("stable-other-host", created_offset=-600.0)
+    env.now[0] = env.base_time + timedelta(seconds=300)
+
+    # Unsupported storage fails closed and logs once (C06).
+    orig_storage = host._work_outbox_storage
+    host._work_outbox_storage = object()
+    with caplog.at_level(logging.WARNING, logger=agent_host.__name__):
+        assert host._pending_sign_unrecoverable(e_unknown, env.valid_identity, "prior-boot-unknown", env.now[0]) is None
+        assert host._pending_sign_unrecoverable(e_unknown, env.valid_identity, "prior-boot-unknown", env.now[0]) is None
+    assert sum(1 for r in caplog.records if "error_type=unsupported_storage" in r.message) == 1
+    host._work_outbox_storage = orig_storage
+    host._stable_identity_lookup_warned = False
+    caplog.clear()
+
+    # Broken repository fails closed and logs once (C01).
+    class _BrokenRepo:
+        def get_stable_agent_identity_by_agent_id(self, **_kw: Any) -> Any:
+            raise RuntimeError("sqlite busy")
+
+    host._stable_identity_repo = _BrokenRepo()
+    with caplog.at_level(logging.WARNING, logger=agent_host.__name__):
+        assert host._pending_sign_unrecoverable(e_unknown, env.valid_identity, "prior-boot-unknown", env.now[0]) is None
+        assert host._pending_sign_unrecoverable(e_unknown, env.valid_identity, "prior-boot-unknown", env.now[0]) is None
+    assert sum(1 for r in caplog.records if "event=agent_host_stable_identity_lookup_failed" in r.message) == 1
+    host._stable_identity_repo = None
+
+    # Real lookup: retired, unknown, and other-host expire cleanly once; active local stable ID keeps waiting.
+    await outbox.drain_once()
+    for exp_entry in (e_unknown, e_stable_retired, e_stable_other):
+        row = outbox.get_entry(exp_entry.message_id)
+        assert row is not None
+        assert row.status == STATUS_EXPIRED
+        assert row.last_error_code == REASON_PENDING_SIGN_UNRECOVERABLE
+        assert row.failure_reported_at_utc is not None
+        assert exp_entry.message_id in env.expired_seen
+    kept_row = outbox.get_entry(e_stable_local.message_id)
+    assert kept_row is not None and kept_row.status == STATUS_PENDING_SIGN
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_expires_departed_ephemeral_but_protects_detached_stable_agent(
+    tmp_path,
+) -> None:
+    """A1 + C01: departed ephemeral worker expires immediately without 120s wait, while detached active local stable agent keeps waiting."""
+
+    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PENDING_SIGN
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host, outbox = env.host, env.outbox
+
+    env.runtime_repo.claim_or_get_stable_agent_identity(
+        team_id=env.team,
+        identity_slot="lead:lead-host-1",
+        host_runtime="lead-host-1",
+        named_agent_type="TeamArchitect",
+        role="lead",
+        candidate_agent_id="stable-local-lead",
+    )
+
+    host.agents["ephemeral-w1"] = _hosted("ephemeral-w1")
+    host.agents["stable-local-lead"] = _hosted("stable-local-lead")
+    e_ephemeral = env.enqueue("ephemeral-w1", created_offset=0.0)
+    e_stable = env.enqueue("stable-local-lead", created_offset=0.0)
+
+    await host._close("ephemeral-w1", "exited")
+    await host._close("stable-local-lead", "exited")
+
+    assert host._pending_sign_unrecoverable(e_ephemeral, env.valid_identity, "ephemeral-w1", env.now[0]) is not None
+    assert host._pending_sign_unrecoverable(e_stable, env.valid_identity, "stable-local-lead", env.now[0]) is None
+
+    await outbox.drain_once()
+    ephem_row = outbox.get_entry(e_ephemeral.message_id)
+    stable_row = outbox.get_entry(e_stable.message_id)
+    assert ephem_row is not None and ephem_row.status == STATUS_EXPIRED
+    assert stable_row is not None and stable_row.status == STATUS_PENDING_SIGN
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_protects_rows_during_stop_mid_close_drain_tick(tmp_path) -> None:
+    """C01(a): stop() sets _stopping before closing agents so a drain tick between awaited closes never expires rows."""
+
+    from storage.protocol1_durable_repository import STATUS_PENDING_SIGN
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host, outbox = env.host, env.outbox
+
+    host.agents["ephemeral-mid-stop"] = _hosted("ephemeral-mid-stop")
+    e_mid_stop = env.enqueue("ephemeral-mid-stop", created_offset=-600.0)
+    orig_close = host._close
+    tick_ran = False
+
+    async def _close_with_drain_tick(agent_id: str, reason: str, *, hosted: Any = None) -> None:
+        nonlocal tick_ran
+        await orig_close(agent_id, reason, hosted=hosted)
+        if agent_id == "ephemeral-mid-stop":
+            assert host._stop is not None and not host._stop.is_set()
+            await outbox.drain_once()
+            tick_ran = True
+
+    host._close = _close_with_drain_tick  # type: ignore[method-assign]
+    await host.stop()
+    assert tick_ran is True
+    mid_stop_row = outbox.get_entry(e_mid_stop.message_id)
+    assert mid_stop_row is not None
+    assert mid_stop_row.status == STATUS_PENDING_SIGN
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_reuses_hosted_agent_runtime_state_store(tmp_path) -> None:
+    """C11: _is_active_local_stable_agent reuses a hosted agent's runtime_state_store without opening a second repository."""
+
+    from datetime import timedelta
+
+    from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host = env.host
+    calls: list[tuple[str, str]] = []
+
+    class _CountingStore:
+        def get_stable_agent_identity_by_agent_id(self, *, team_id: str, agent_id: str) -> Any:
+            calls.append((team_id, agent_id))
+            return SimpleNamespace(status=STABLE_IDENTITY_ACTIVE, host_runtime=host.profile.runtime)
+
+    hosted = _hosted("live-agent")
+    hosted.agent.task_manager = SimpleNamespace(runtime_state_store=_CountingStore())
+    host.agents["live-agent"] = hosted
+
+    e_absent = env.enqueue("absent-stable-agent", created_offset=-600.0)
+    assert host._stable_identity_repo is None
+    assert (
+        host._pending_sign_unrecoverable(
+            e_absent,
+            env.valid_identity,
+            "absent-stable-agent",
+            env.base_time + timedelta(seconds=300),
+        )
+        is None
+    )
+    assert calls == [(env.team, "absent-stable-agent")]
+    assert host._stable_identity_repo is None

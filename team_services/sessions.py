@@ -542,21 +542,36 @@ class SessionService:
 
     async def _sign_placements_again(self, team: str) -> None:
         epoch = self.records.writer().certificate.membership_epoch
-        for key in await self._placement_keys(team):
-            revision, placement = await self._placement(key)
-            if placement is None or placement.signer is None or placement.signer.membership_epoch == epoch:
-                continue
-            now = self.clock()
-            # The same placement, body unchanged (its placed_at names it), under the next sequence.
-            document = self.records.signed(PLACEMENT, key, dict(placement.document.body),
-                                           sequence=rising_sequence(placement.document.sequence, now), issued_at=now)
-            try:
-                await self.records.put(PLACEMENT, key, document, last_revision=revision)
-            except KeyWrongLastSequenceError:
-                continue  # another write came first; the next pass looks again
-            self.logger.info("Signed a placement again under the current certificate. event=placement_signed_again "
-                             "key=%s previous_epoch=%s membership_epoch=%s", key,
-                             placement.signer.membership_epoch, epoch)
+        resigned_count = 0
+        previous_epochs: set[int] = set()
+        try:
+            for key in await self._placement_keys(team):
+                revision, placement = await self._placement(key)
+                if placement is None or placement.signer is None or placement.signer.membership_epoch == epoch:
+                    continue
+                now = self.clock()
+                # The same placement, body unchanged (its placed_at names it), under the next sequence.
+                document = self.records.signed(PLACEMENT, key, dict(placement.document.body),
+                                               sequence=rising_sequence(placement.document.sequence, now), issued_at=now)
+                try:
+                    await self.records.put(PLACEMENT, key, document, last_revision=revision)
+                except KeyWrongLastSequenceError:
+                    continue  # another write came first; the next pass looks again
+                resigned_count += 1
+                previous_epochs.add(placement.signer.membership_epoch)
+                self.logger.debug("Signed a placement again under the current certificate. event=placement_signed_again "
+                                  "key=%s previous_epoch=%s membership_epoch=%s", key,
+                                  placement.signer.membership_epoch, epoch)
+        finally:
+            if resigned_count > 0:
+                self.logger.info(
+                    "Signed placements again under the current certificate. event=placements_signed_again "
+                    "team=%s count=%d previous_epochs=%s membership_epoch=%s",
+                    team,
+                    resigned_count,
+                    ",".join(str(prev) for prev in sorted(previous_epochs)),
+                    epoch,
+                )
 
     async def _delete_forgotten_sessions(self, team: str) -> None:
         kept = kept_for(AGENT_SESSION)

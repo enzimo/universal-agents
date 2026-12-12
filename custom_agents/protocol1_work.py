@@ -176,6 +176,7 @@ from custom_transport.protocol1.durable_outbox import (
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
+    REASON_PENDING_SIGN_UNRECOVERABLE,
     jetstream_for_host,
 )
 from custom_transport.nats_pull import delivery_count
@@ -7381,8 +7382,22 @@ async def handle_agent_outbox_expired(
         if len(parts) >= 7 and parts[4] == "work" and parts[5] == "edge":
             reply_edge = parts[6]
 
+    unrecoverable_pending_sign = entry.last_error_code == REASON_PENDING_SIGN_UNRECOVERABLE
     owner_agent = agent_lookup(source_agent_id)
     if entry.kind == "task.request":
+        if owner_agent is None and unrecoverable_pending_sign:
+            logger.warning(
+                "Skipping local delegation cleanup for unrecoverable pending_sign task.request because "
+                "no owner agent or team lead is hosted on this process. "
+                "event=agent_protocol1_outbox_expired_owner_absent team_id=%s kind=%s task_id=%s "
+                "message_id=%s source_agent_id=%s",
+                team_id,
+                entry.kind,
+                task_id or "-",
+                entry.message_id,
+                source_agent_id or "-",
+            )
+            return
         await _fail_expired_delegated_task_request(
             owner_agent,
             entry=entry,
@@ -7393,23 +7408,49 @@ async def handle_agent_outbox_expired(
         )
         return
     if entry.kind == "tool.setup.request":
-        await _fail_expired_tool_setup_run_piece(
-            owner_agent,
-            body=body,
-            task_id=task_id,
-            setup_request_id=setup_request_id,
-            logger=logger,
-        )
+        if owner_agent is None and unrecoverable_pending_sign:
+            logger.warning(
+                "Skipping local tool setup cleanup for unrecoverable pending_sign tool.setup.request "
+                "because no owner agent or team lead is hosted on this process. "
+                "event=agent_protocol1_outbox_expired_owner_absent team_id=%s kind=%s task_id=%s "
+                "message_id=%s source_agent_id=%s",
+                team_id,
+                entry.kind,
+                task_id or "-",
+                entry.message_id,
+                source_agent_id or "-",
+            )
+        else:
+            await _fail_expired_tool_setup_run_piece(
+                owner_agent,
+                body=body,
+                task_id=task_id,
+                setup_request_id=setup_request_id,
+                logger=logger,
+            )
     elif entry.kind == "credential.form.request":
-        await _fail_expired_credential_form_request(
-            owner_agent,
-            entry=entry,
-            body=body,
-            task_id=task_id,
-            form_id=form_id,
-            source_agent_id=source_agent_id,
-            logger=logger,
-        )
+        if owner_agent is None and unrecoverable_pending_sign:
+            logger.warning(
+                "Skipping local credential form cleanup for unrecoverable pending_sign credential.form.request "
+                "because no owner agent or team lead is hosted on this process. "
+                "event=agent_protocol1_outbox_expired_owner_absent team_id=%s kind=%s task_id=%s "
+                "message_id=%s source_agent_id=%s",
+                team_id,
+                entry.kind,
+                task_id or "-",
+                entry.message_id,
+                source_agent_id or "-",
+            )
+        else:
+            await _fail_expired_credential_form_request(
+                owner_agent,
+                entry=entry,
+                body=body,
+                task_id=task_id,
+                form_id=form_id,
+                source_agent_id=source_agent_id,
+                logger=logger,
+            )
 
     task_manager = getattr(owner_agent, "task_manager", None) if owner_agent is not None else None
     if task_manager is not None and task_id:
@@ -7491,6 +7532,19 @@ async def handle_agent_outbox_expired(
         owner_agent=owner_agent,
     )
     if signer_agent is None:
+        if unrecoverable_pending_sign:
+            logger.warning(
+                "Skipping person expiry notice for unrecoverable pending_sign entry because no agent "
+                "on this host holds a live session. "
+                "event=agent_protocol1_outbox_expired_no_live_signer team_id=%s kind=%s task_id=%s "
+                "message_id=%s runtime=%s",
+                team_id,
+                entry.kind,
+                task_id or "-",
+                entry.message_id,
+                identity.runtime,
+            )
+            return
         # Host has joined but not opened any agent session yet; raise so _report_expired retries with backoff (C76).
         raise RuntimeError(
             f"Host {identity.runtime!r} holds no live agent session to sign expiry notice for {entry.message_id}"

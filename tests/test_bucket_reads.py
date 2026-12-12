@@ -617,3 +617,66 @@ async def test_a_state_records_listing_raises_instead_of_reading_a_failed_read_a
     js = FakeJetStream([], bucket="UA1_PLACEMENT")
     assert await agent_records(js).keys("placement", "team_example.", team="team_example") == []
     assert js.subscribed[0][0] == "$KV.UA1_PLACEMENT.team_example.>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_exc", [NatsTimeoutError(), asyncio.TimeoutError()])
+async def test_watch_keys_and_subjects_page_recover_from_single_transient_timeout(
+    timeout_exc: Exception,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A3: idempotent watch_keys subscribe and _subjects_page stream_info recover from a single transient timeout with WARNING logs."""
+
+    monkeypatch.setattr(bucket_reads, "KV_TIMEOUT_RETRY_DELAY_SECONDS", 0.001)
+    js = FakeJetStream(timeout_exc, ["a"])
+    sub_attempts = 0
+    orig_subscribe = js.subscribe
+
+    async def flaky_subscribe(subject: str, **options: Any) -> FakeSubscription:
+        nonlocal sub_attempts
+        sub_attempts += 1
+        if sub_attempts == 1:
+            raise timeout_exc
+        return await orig_subscribe(subject, **options)
+
+    js.subscribe = flaky_subscribe  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger=bucket_reads.__name__):
+        task = await listing(js)
+        await js.send("a")
+        assert await task == ["a"]
+    assert sub_attempts == 2
+    assert len(js.asked) == 2
+    retry_logs = [r.getMessage() for r in caplog.records if "event=protocol1_kv_timeout_retry" in r.getMessage()]
+    assert len(retry_logs) == 2
+    assert any("action=subscribe" in m for m in retry_logs)
+    assert any("action=stream_info" in m for m in retry_logs)
+
+
+@pytest.mark.asyncio
+async def test_kv_read_timeout_retry_exhausts_after_one_retry_and_skips_closed_or_draining(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A3: transient timeout retry caps at 1 retry with exhausted WARNING log, and never retries when NATS connection is closed or draining."""
+
+    monkeypatch.setattr(bucket_reads, "KV_TIMEOUT_RETRY_DELAY_SECONDS", 0.001)
+
+    # 1. Persistent timeout exhausts after 1 retry (2 total attempts) and unsubscribes.
+    js_exhaust = FakeJetStream(NatsTimeoutError())
+    with caplog.at_level(logging.WARNING, logger=bucket_reads.__name__), pytest.raises(NatsTimeoutError):
+        await list_keys(js_exhaust, BUCKET)
+    assert len(js_exhaust.asked) == 2
+    assert js_exhaust.subscription.unsubscribed == 1
+    assert any("event=protocol1_kv_timeout_retry" in r.getMessage() for r in caplog.records)
+    assert any("event=protocol1_kv_timeout_exhausted" in r.getMessage() for r in caplog.records)
+
+    # 2. Closed or draining connection never retries TimeoutError at all (1 attempt only).
+    for flag in ("is_closed", "is_draining"):
+        caplog.clear()
+        js_closing = FakeJetStream(NatsTimeoutError(), ["a"])
+        js_closing._nc = SimpleNamespace(is_closed=(flag == "is_closed"), is_draining=(flag == "is_draining"))  # type: ignore[attr-defined]
+        with caplog.at_level(logging.WARNING, logger=bucket_reads.__name__), pytest.raises(NatsTimeoutError):
+            await list_keys(js_closing, BUCKET)
+        assert len(js_closing.asked) == 1
+        assert "event=protocol1_kv_timeout_retry" not in caplog.text

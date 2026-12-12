@@ -53,6 +53,7 @@ from custom_transport.protocol1.durable_outbox import (
     PERIODIC_WARNING_INTERVAL_SECONDS,
     REASON_EXPIRED,
     REASON_PENDING_SIGN,
+    REASON_PENDING_SIGN_UNRECOVERABLE,
     REASON_STREAM_FULL,
     REASON_TRANSPORT_ERROR,
     REASON_UNEXPECTED_ERROR,
@@ -1924,3 +1925,252 @@ def test_c20_wrong_team_raises_and_expired_pending_sign_runs_failure_handler(tmp
         json.loads(payload.decode("utf-8")).get("kind") == "person.notify"
         for _, payload, _ in js.stored
     )
+
+
+def test_pending_sign_unrecoverable_callback_expires_once_and_retries_report_cleanly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A1: pending_sign_unrecoverable expires orphaned pending_sign rows once via _expire_entry/on_expired."""
+
+    repo = _sqlite_repo(tmp_path, "unrecoverable.db")
+    clock = FakeClock(BASE_TIME)
+    js = FaultyJetStream()
+    store = fixtures.trust_store()
+    lead_cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert lead_cert is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    # Valid host cert, but no session for the retired agent_id.
+    no_session_identity = HostIdentity(lead_keys, lead_cert, sessions={}, session_records={})
+
+    unrecoverable_reason: list[str | None] = [None]
+    expired_calls: list[DurableOutboxEntry] = []
+    fail_first_report = [True]
+
+    async def _on_expired(entry: DurableOutboxEntry) -> None:
+        expired_calls.append(entry)
+        if fail_first_report[0]:
+            fail_first_report[0] = False
+            raise RuntimeError("transient expiry report failure")
+
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: no_session_identity,
+        pending_sign_unrecoverable=lambda _entry, _ident, _agent, _now: unrecoverable_reason[0],
+        on_expired=_on_expired,
+        clock=clock,
+    )
+
+    body = _load_example_body("person.notify", "agent.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    entry = outbox.enqueue(
+        kind="person.notify",
+        team=TEAM,
+        body=body,
+        audience=audience,
+        agent="retired-agent-1",
+        correlation={"agent_id": "retired-agent-1", "reply_edge": "gateway"},
+    )
+    assert entry.status == STATUS_PENDING_SIGN
+
+    # While callback returns None, entry stays pending_sign and defers with backoff.
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(outbox.drain_once()) == 1
+    still_pending = repo.get(entry.message_id)
+    assert still_pending is not None
+    assert still_pending.status == STATUS_PENDING_SIGN
+    assert still_pending.attempt_count == 1
+    assert expired_calls == []
+    assert "event=protocol1_outbox_pending_sign_deferred" in caplog.text
+
+    # Once callback flags it unrecoverable, it expires immediately via _expire_entry and invokes on_expired.
+    caplog.clear()
+    clock.advance(2.0)
+    unrecoverable_reason[0] = "Pending-sign agent 'retired-agent-1' is not hosted on 'lead-host-1'."
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(outbox.drain_once()) == 1
+    after_expire = repo.get(entry.message_id)
+    assert after_expire is not None
+    assert after_expire.status == STATUS_EXPIRED
+    assert after_expire.last_error_code == REASON_PENDING_SIGN_UNRECOVERABLE
+    assert expired_calls[0].last_error == unrecoverable_reason[0]
+    assert after_expire.failure_reported_at_utc is None  # first on_expired raised
+    assert after_expire.report_attempt_count == 1
+    assert len(expired_calls) == 1
+    assert "event=protocol1_outbox_expired" in caplog.text
+    assert "event=protocol1_outbox_pending_sign_deferred" not in caplog.text
+    assert js.stored == []
+
+    # Next drain retries only the unreported expiry callback, then settles cleanly with 0 further work.
+    caplog.clear()
+    clock.advance(2.0)
+    assert asyncio.run(outbox.drain_once()) == 1
+    settled = repo.get(entry.message_id)
+    assert settled is not None
+    assert settled.status == STATUS_EXPIRED
+    assert settled.failure_reported_at_utc is not None
+    assert len(expired_calls) == 2
+    assert "event=protocol1_outbox_pending_sign_deferred" not in caplog.text
+    clock.advance(600.0)
+    assert asyncio.run(outbox.drain_once()) == 0
+
+
+def test_unrecoverable_pending_sign_real_handle_agent_outbox_expired_settles_without_looping(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C02: real handle_agent_outbox_expired terminates cleanly for owner-less unrecoverable pending_sign entries."""
+
+    from custom_agents.protocol1_work import handle_agent_outbox_expired
+
+    repo = _sqlite_repo(tmp_path, "c02_unrecoverable.db")
+    clock = FakeClock(BASE_TIME)
+    js = FaultyJetStream()
+    store = fixtures.trust_store()
+    lead_cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert lead_cert is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    # Valid host cert, ZERO open agent sessions (no live signer, no live owner).
+    sessionless_identity = HostIdentity(lead_keys, lead_cert, sessions={}, session_records={})
+    holder: list[Protocol1DurableOutbox] = []
+
+    async def _on_expired(entry: DurableOutboxEntry) -> None:
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: holder[0],
+            agent_lookup=lambda _aid: None,
+        )
+
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: sessionless_identity,
+        pending_sign_unrecoverable=lambda _e, _i, _a, _n: "Unrecoverable orphaned pending_sign agent.",
+        on_expired=_on_expired,
+        clock=clock,
+    )
+    holder.append(outbox)
+
+    edge_aud = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    agent_aud = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker-99"}
+    gw = _gateway_identity()
+
+    notify_body = _load_example_body("person.notify", "agent.json")
+    result_body = _load_example_body("task.result", "completed.json")
+    result_body["delivery_ref"] = "dr_c02_result_ref_0001"
+    task_req_body = _load_example_body("task.request", "delegation.json")
+    setup_body = _load_example_body("tool.setup.request", "full.json")
+    setup_auth = _signed_root_authority(gw, root_task_id=setup_body["root_task_id"], issued_at=clock.now)
+    form_body = _load_example_body("credential.form.request", "collect.json")
+    form_auth = _signed_root_authority(gw, root_task_id=form_body["root_task_id"], issued_at=clock.now)
+
+    e_notify = outbox.enqueue(
+        kind="person.notify", team=TEAM, body=notify_body, audience=edge_aud, agent="gone-1"
+    )
+    e_result = outbox.enqueue(
+        kind="task.result",
+        team=TEAM,
+        body=result_body,
+        audience=edge_aud,
+        agent="gone-2",
+        correlation={"agent_id": "gone-2", "reply_edge": "gateway"},
+    )
+    e_req = outbox.enqueue(
+        kind="task.request",
+        team=TEAM,
+        body=task_req_body,
+        audience=agent_aud,
+        agent="gone-3",
+        correlation={"agent_id": "gone-3", "parent_task_id": task_req_body["work"]["parent_task_id"]},
+    )
+    e_setup = outbox.enqueue(
+        kind="tool.setup.request",
+        team=TEAM,
+        body=setup_body,
+        audience=edge_aud,
+        agent="gone-4",
+        authority=setup_auth,
+        correlation={"agent_id": "gone-4", "reply_edge": "gateway", "setup_request_id": setup_body["setup_request_id"]},
+    )
+    e_form = outbox.enqueue(
+        kind="credential.form.request",
+        team=TEAM,
+        body=form_body,
+        audience=edge_aud,
+        agent="gone-5",
+        authority=form_auth,
+        correlation={"agent_id": "gone-5", "reply_edge": "gateway", "form_id": form_body["form_id"]},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        handled = asyncio.run(outbox.drain_once())
+    assert handled == 5
+    for entry_id in (
+        e_notify.message_id,
+        e_result.message_id,
+        e_req.message_id,
+        e_setup.message_id,
+        e_form.message_id,
+    ):
+        row = repo.get(entry_id)
+        assert row is not None
+        assert row.status == STATUS_EXPIRED
+        assert row.last_error_code == REASON_PENDING_SIGN_UNRECOVERABLE
+        assert row.failure_reported_at_utc is not None
+        assert row.report_attempt_count == 0
+    assert "event=protocol1_outbox_expiry_report_failed" not in caplog.text
+    assert "event=agent_protocol1_outbox_expired_owner_absent" in caplog.text
+    assert "event=agent_protocol1_outbox_expired_no_live_signer" in caplog.text
+    # No repeated work or retry loops on later drains.
+    clock.advance(600.0)
+    assert asyncio.run(outbox.drain_once()) == 0
+
+    # When a live signer session IS open on the host, an unrecoverable task.result still enqueues person.notify.
+    live_outbox_holder: list[Protocol1DurableOutbox] = []
+    live_identity = _lead_identity()
+
+    async def _on_expired_live(entry: DurableOutboxEntry) -> None:
+        await handle_agent_outbox_expired(
+            entry,
+            team_id=TEAM,
+            outbox_provider=lambda: live_outbox_holder[0],
+            agent_lookup=lambda _aid: None,
+        )
+
+    live_outbox = Protocol1DurableOutbox(
+        _sqlite_repo(tmp_path, "c02_live_signer.db"),
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: live_identity,
+        pending_sign_unrecoverable=lambda _e, _i, agent, _n: (
+            "Orphaned worker agent." if agent == "gone-worker" else None
+        ),
+        on_expired=_on_expired_live,
+        clock=FakeClock(BASE_TIME),
+    )
+    live_outbox_holder.append(live_outbox)
+    e_worker_result = live_outbox.enqueue(
+        kind="task.result",
+        team=TEAM,
+        body=result_body,
+        audience=edge_aud,
+        agent="gone-worker",
+        correlation={"agent_id": "gone-worker", "reply_edge": "gateway"},
+    )
+    assert asyncio.run(live_outbox.drain_once()) == 1
+    assert asyncio.run(live_outbox.drain_once()) == 1  # publishes the newly enqueued person.notify
+    worker_row = live_outbox.repository.get(e_worker_result.message_id)
+    assert worker_row is not None and worker_row.status == STATUS_EXPIRED and worker_row.failure_reported_at_utc is not None
+    assert any(json.loads(payload.decode("utf-8")).get("kind") == "person.notify" for _, payload, _ in js.stored)

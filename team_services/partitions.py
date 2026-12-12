@@ -51,6 +51,7 @@ from custom_messages.wire.permissions import HostPlacement
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
+from custom_transport.protocol1.bucket_reads import is_transient_kv_timeout
 from custom_transport.protocol1.contract_files import max_credential_bytes as contract_max_credential_bytes
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.nats_jwt import fits_credential_limit
@@ -272,21 +273,46 @@ class PartitionService:
 
     # -- lifecycle & watches ----------------------------------------------------------------------
 
+    def _log_reconcile_failure(
+        self,
+        exc: BaseException,
+        consecutive_failures: int,
+        *,
+        initial: bool = False,
+    ) -> None:
+        prefix = "Initial partition" if initial else "Partition"
+        if is_transient_kv_timeout(exc) and consecutive_failures == 1:
+            self.logger.warning(
+                "%s ownership reconciliation hit a transient timeout; retrying on schedule. "
+                "event=partition_reconcile_timeout team=%s consecutive_failures=%d error_type=%s error=%s",
+                prefix,
+                self.team,
+                consecutive_failures,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        self.logger.exception(
+            "%s ownership reconciliation failed; retrying on schedule. "
+            "event=partition_reconcile_failed team=%s consecutive_failures=%d",
+            prefix,
+            self.team,
+            consecutive_failures,
+        )
+
     async def run(self, stop: asyncio.Event) -> None:
         """Watch ``UA1_HOSTS``, ``revocations.<installation>``, and (when enforced) ``UA1_CERTS`` until ``stop``."""
 
+        initial_failures = 0
         try:
             await self.reconcile()
-        except Exception:
-            self.logger.exception(
-                "Initial partition ownership reconciliation failed; retrying on schedule. "
-                "event=partition_reconcile_failed team=%s",
-                self.team,
-            )
+        except Exception as exc:
+            initial_failures = 1
+            self._log_reconcile_failure(exc, initial_failures, initial=True)
         tasks = [
             asyncio.create_task(self._watch_hosts(stop)),
             asyncio.create_task(self._watch_revocations(stop)),
-            asyncio.create_task(self._reconcile_loop(stop)),
+            asyncio.create_task(self._reconcile_loop(stop, initial_failures=initial_failures)),
         ]
         if self.credentials_enforced:
             tasks.append(asyncio.create_task(self._watch_certificates(stop)))
@@ -467,10 +493,10 @@ class PartitionService:
             timeout = min(timeout, max(_MIN_SETTLE_SLEEP_SECONDS, remaining))
         return max(0.0, timeout)
 
-    async def _reconcile_loop(self, stop: asyncio.Event) -> None:
-        last_failed = False
+    async def _reconcile_loop(self, stop: asyncio.Event, *, initial_failures: int = 0) -> None:
+        consecutive_failures = max(0, int(initial_failures))
         while not stop.is_set():
-            timeout = self.reconcile_interval_seconds if last_failed else self._next_reconcile_timeout()
+            timeout = self.reconcile_interval_seconds if consecutive_failures > 0 else self._next_reconcile_timeout()
             woke_task = asyncio.create_task(self._woke.wait())
             stop_task = asyncio.create_task(stop.wait())
             try:
@@ -492,14 +518,10 @@ class PartitionService:
             self._woke.clear()
             try:
                 await self.reconcile()
-                last_failed = False
-            except Exception:
-                last_failed = True
-                self.logger.exception(
-                    "Partition ownership reconciliation failed; retrying on schedule. "
-                    "event=partition_reconcile_failed team=%s",
-                    self.team,
-                )
+                consecutive_failures = 0
+            except Exception as exc:
+                consecutive_failures += 1
+                self._log_reconcile_failure(exc, consecutive_failures)
 
     # -- public operations ------------------------------------------------------------------------
 
@@ -583,30 +605,47 @@ class PartitionService:
             epoch = self.records.writer().certificate.membership_epoch
             now = self.clock()
             ownership, _raw_revisions = await self._read_ownership(now)
-            for rec in ownership.values():
-                signer = rec.record.signer
-                if signer is None or signer.membership_epoch == epoch:
-                    continue
-                document = self.records.signed(
-                    PARTITION_OWNER,
-                    rec.key,
-                    dict(rec.record.document.body),
-                    sequence=rising_sequence(rec.record.document.sequence, now),
-                    issued_at=now,
-                )
-                try:
-                    await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
-                except KeyWrongLastSequenceError:
-                    continue
-                verified_resigned = self.trust.store.verify(json.dumps(document).encode(), record=PARTITION_OWNER, now=now)
-                self._record_held_owner(rec.key, verified_resigned)
-                self.logger.info(
-                    "Signed a partition ownership record again under the current certificate. "
-                    "event=partition_owner_signed_again key=%s previous_epoch=%s membership_epoch=%s",
-                    rec.key,
-                    signer.membership_epoch,
-                    epoch,
-                )
+            resigned_count = 0
+            previous_epochs: set[int] = set()
+            try:
+                for rec in ownership.values():
+                    signer = rec.record.signer
+                    if signer is None or signer.membership_epoch == epoch:
+                        continue
+                    document = self.records.signed(
+                        PARTITION_OWNER,
+                        rec.key,
+                        dict(rec.record.document.body),
+                        sequence=rising_sequence(rec.record.document.sequence, now),
+                        issued_at=now,
+                    )
+                    try:
+                        await self.records.put(PARTITION_OWNER, rec.key, document, last_revision=rec.revision)
+                    except KeyWrongLastSequenceError:
+                        continue
+                    resigned_count += 1
+                    previous_epochs.add(signer.membership_epoch)
+                    verified_resigned = self.trust.store.verify(
+                        json.dumps(document).encode(), record=PARTITION_OWNER, now=now
+                    )
+                    self._record_held_owner(rec.key, verified_resigned)
+                    self.logger.debug(
+                        "Signed a partition ownership record again under the current certificate. "
+                        "event=partition_owner_signed_again key=%s previous_epoch=%s membership_epoch=%s",
+                        rec.key,
+                        signer.membership_epoch,
+                        epoch,
+                    )
+            finally:
+                if resigned_count > 0:
+                    self.logger.info(
+                        "Signed partition ownership records again under the current certificate. "
+                        "event=partition_owners_signed_again team=%s count=%d previous_epochs=%s membership_epoch=%s",
+                        self.team,
+                        resigned_count,
+                        ",".join(str(prev) for prev in sorted(previous_epochs)),
+                        epoch,
+                    )
 
     # -- reconciliation phases (all called with self._lock held) ----------------------------------
 

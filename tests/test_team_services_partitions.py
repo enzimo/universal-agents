@@ -2463,3 +2463,139 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
     assert "partitions=0" in partial_msg
     assert "host_epochs=3" in partial_msg
     assert (await cluster2.owners())[0] == (RELEASED, "worker-partial")
+
+
+@pytest.mark.asyncio
+async def test_partition_maintain_emits_debug_per_key_and_one_info_summary(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A2: PartitionService.maintain logs per-key at DEBUG, emits one INFO summary when count > 0 (also on partial failure), and zero INFO when count == 0."""
+
+    import logging
+
+    cluster = _ClusterFixture(tmp_path, partitions=4)
+    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
+    cluster.write_liveness("worker-1")
+    _sessions, partitions = cluster.make_services(credentials_enforced=False)
+    await partitions.reconcile()
+
+    # Renew team-services cert to epoch 2, then run maintain() -> 4 partition owners re-signed from epoch 1 -> 2.
+    cluster.ts_identity = cluster.issue_host("team-services", roles=("team_services",), agent_types=(), session_limit=0)
+    with caplog.at_level(logging.DEBUG, logger="team_services.partitions"):
+        await partitions.maintain()
+    info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(info_msgs) == 1
+    assert "event=partition_owners_signed_again" in info_msgs[0]
+    assert "count=4" in info_msgs[0]
+    assert "previous_epochs=1" in info_msgs[0]
+    assert "membership_epoch=2" in info_msgs[0]
+    assert sum(1 for m in debug_msgs if "event=partition_owner_signed_again" in m) == 4
+
+    # Running maintain() again at epoch 2 -> zero re-signs, zero INFO lines.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="team_services.partitions"):
+        await partitions.maintain()
+    assert [r for r in caplog.records if r.levelno == logging.INFO] == []
+
+    # Renew team-services cert to epoch 3, fail put on the 3rd partition -> finally still logs INFO summary with count=2.
+    cluster.ts_identity = cluster.issue_host("team-services", roles=("team_services",), agent_types=(), session_limit=0)
+    puts_seen = 0
+
+    async def fail_on_third_put(_record: str, _key: str, _doc: Any) -> None:
+        nonlocal puts_seen
+        puts_seen += 1
+        if puts_seen == 3:
+            raise RuntimeError("transient kv failure during maintain")
+
+    cluster.records.before_put_hook = fail_on_third_put
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="team_services.partitions"):
+        with pytest.raises(RuntimeError, match="transient kv failure during maintain"):
+            await partitions.maintain()
+    cluster.records.before_put_hook = None
+    partial_infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert len(partial_infos) == 1
+    assert "event=partition_owners_signed_again" in partial_infos[0]
+    assert "count=2" in partial_infos[0]
+    assert "previous_epochs=2" in partial_infos[0]
+    assert "membership_epoch=3" in partial_infos[0]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalates_repeated_or_other_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A3: _reconcile_loop logs a single transient timeout as WARNING without traceback, resets on success, and escalates consecutive timeouts (>= 2) or non-timeout errors to ERROR with traceback."""
+
+    import logging
+    from nats.errors import TimeoutError as NatsTimeoutError
+
+    cluster = _ClusterFixture(tmp_path, partitions=2)
+    _sessions, partitions = cluster.make_services(credentials_enforced=False, reconcile_interval_seconds=0.01)
+
+    outcomes: list[Any] = [
+        NatsTimeoutError(),      # 1st failure (single transient timeout) -> concise WARNING, no traceback
+        None,                    # success -> resets consecutive_failures to 0
+        asyncio.TimeoutError(),  # 1st failure after reset -> concise WARNING, no traceback
+        NatsTimeoutError(),      # 2nd consecutive timeout -> ERROR with traceback
+        None,                    # success -> resets consecutive_failures to 0
+        RuntimeError("boom"),    # non-timeout error on 1st failure -> ERROR with traceback
+    ]
+    stop = asyncio.Event()
+    calls = 0
+
+    async def scripted_reconcile() -> None:
+        nonlocal calls
+        if calls >= len(outcomes):
+            stop.set()
+            return
+        outcome = outcomes[calls]
+        calls += 1
+        if calls >= len(outcomes):
+            stop.set()
+        if isinstance(outcome, BaseException):
+            raise outcome
+
+    partitions.reconcile = scripted_reconcile  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="team_services.partitions"):
+        await asyncio.wait_for(partitions._reconcile_loop(stop), timeout=5.0)
+
+    warn_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    err_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(warn_records) == 2
+    for rec in warn_records:
+        assert "event=partition_reconcile_timeout" in rec.getMessage()
+        assert "consecutive_failures=1" in rec.getMessage()
+        assert rec.exc_info is None
+
+    assert len(err_records) == 2
+    assert "event=partition_reconcile_failed" in err_records[0].getMessage()
+    assert "consecutive_failures=2" in err_records[0].getMessage()
+    assert err_records[0].exc_info is not None
+    assert "event=partition_reconcile_failed" in err_records[1].getMessage()
+    assert "consecutive_failures=1" in err_records[1].getMessage()
+    assert err_records[1].exc_info is not None
+
+    # C09: initial reconcile timeout in run() logs concise WARNING and carries count=1 into _reconcile_loop
+    # so a consecutive loop timeout escalates immediately to ERROR with traceback (consecutive_failures=2).
+    caplog.clear()
+    cluster2 = _ClusterFixture(tmp_path / "c09-run", partitions=2)
+    _s2, partitions2 = cluster2.make_services(credentials_enforced=False, reconcile_interval_seconds=0.01)
+    stop2 = asyncio.Event()
+    run_calls = 0
+
+    async def two_timeouts() -> None:
+        nonlocal run_calls
+        run_calls += 1
+        if run_calls >= 2:
+            stop2.set()
+        raise NatsTimeoutError()
+
+    partitions2.reconcile = two_timeouts  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="team_services.partitions"):
+        await asyncio.wait_for(partitions2.run(stop2), timeout=5.0)
+    run_warns = [r for r in caplog.records if r.levelno == logging.WARNING and "partition_reconcile_timeout" in r.getMessage()]
+    run_errs = [r for r in caplog.records if r.levelno == logging.ERROR and "partition_reconcile_failed" in r.getMessage()]
+    assert len(run_warns) == 1 and "consecutive_failures=1" in run_warns[0].getMessage() and run_warns[0].exc_info is None
+    assert len(run_errs) == 1 and "consecutive_failures=2" in run_errs[0].getMessage() and run_errs[0].exc_info is not None

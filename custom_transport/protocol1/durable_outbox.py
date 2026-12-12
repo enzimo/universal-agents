@@ -98,8 +98,12 @@ REASON_TRANSPORT_ERROR: Final = "transport_error"
 REASON_UNEXPECTED_ERROR: Final = "unexpected_error"
 REASON_EXPIRED: Final = "expired"
 REASON_PENDING_SIGN: Final = "pending_sign"
+REASON_PENDING_SIGN_UNRECOVERABLE: Final = "pending_sign_unrecoverable"
 
 ExpiredCallback = Callable[[DurableOutboxEntry], Awaitable[None] | None]
+PendingSignUnrecoverableCallback = Callable[
+    [DurableOutboxEntry, HostIdentity, Optional[str], datetime], Optional[str]
+]
 
 
 class DurableOutboxError(RuntimeError):
@@ -358,6 +362,7 @@ class Protocol1DurableOutbox:
         owner_scope: str,
         identity_provider: Optional[Callable[[], HostIdentity]] = None,
         can_sign: Optional[Callable[[HostIdentity, str, Optional[str], datetime], bool]] = None,
+        pending_sign_unrecoverable: Optional[PendingSignUnrecoverableCallback] = None,
         clock: Callable[[], datetime] = utc_now,
         on_expired: Optional[ExpiredCallback] = None,
         partitions: Optional[int] = None,
@@ -373,6 +378,7 @@ class Protocol1DurableOutbox:
         self.owner_scope = owner_scope
         self._identity_provider = identity_provider
         self._can_sign = can_sign
+        self._pending_sign_unrecoverable = pending_sign_unrecoverable
         self._clock = clock
         self._on_expired = on_expired
         self._partitions = partitions
@@ -1417,7 +1423,7 @@ class Protocol1DurableOutbox:
         finally:
             self._release_in_flight(message_id, slot, result=outcome)
 
-    def _finalize_pending_sign_entry(
+    async def _finalize_pending_sign_entry(
         self,
         entry: DurableOutboxEntry,
         *,
@@ -1440,6 +1446,19 @@ class Protocol1DurableOutbox:
         agent = payload.get("agent")
         agent_str = str(agent) if isinstance(agent, str) and agent else None
         if not self._identity_covers(identity, team=entry.team_id, agent=agent_str, moment=now):
+            if self._pending_sign_unrecoverable is not None:
+                unrecoverable = self._pending_sign_unrecoverable(entry, identity, agent_str, now)
+                if unrecoverable:
+                    reason_text = (
+                        unrecoverable.strip()
+                        if isinstance(unrecoverable, str) and unrecoverable.strip()
+                        else "Pending-sign entry cannot obtain a signing session on this host."
+                    )
+                    return None, await self._expire_entry(
+                        entry,
+                        now,
+                        unrecoverable_reason=reason_text,
+                    )
             attempt = entry.attempt_count + 1
             delay = backoff_seconds_for_attempt(attempt)
             next_at = now + timedelta(seconds=delay)
@@ -1563,7 +1582,7 @@ class Protocol1DurableOutbox:
             return await self._expire_entry(entry, now)
 
         if entry.is_pending_sign:
-            finalized, deferred = self._finalize_pending_sign_entry(entry, now=now)
+            finalized, deferred = await self._finalize_pending_sign_entry(entry, now=now)
             if deferred is not None:
                 return deferred
             assert finalized is not None
@@ -1760,24 +1779,44 @@ class Protocol1DurableOutbox:
             reason=reason,
         )
 
-    async def _expire_entry(self, entry: DurableOutboxEntry, now: datetime) -> PublishAttemptResult:
+    async def _expire_entry(
+        self,
+        entry: DurableOutboxEntry,
+        now: datetime,
+        *,
+        unrecoverable_reason: Optional[str] = None,
+    ) -> PublishAttemptResult:
         token_expired = (
-            entry.authority_expires_at_utc is not None and now >= entry.authority_expires_at_utc
+            unrecoverable_reason is None
+            and entry.authority_expires_at_utc is not None
+            and now >= entry.authority_expires_at_utc
         )
-        why = (
-            "Authority token expired before JetStream accepted the saved frame."
-            if token_expired
-            else "Frame expired before JetStream accepted the saved frame."
-        )
+        if unrecoverable_reason is not None:
+            why = unrecoverable_reason
+            error_code = REASON_PENDING_SIGN_UNRECOVERABLE
+        elif token_expired:
+            why = "Authority token expired before JetStream accepted the saved frame."
+            error_code = REASON_EXPIRED
+        else:
+            why = "Frame expired before JetStream accepted the saved frame."
+            error_code = REASON_EXPIRED
         stream = stream_name_for_subject(
             entry.copy_subject if entry.copy_pending and entry.copy_subject else entry.primary_subject,
             partitions=self._partitions,
         )
-        expired_entry = self._repo.mark_expired(entry.message_id, expired_at_utc=now, reason=why) or entry
+        expired_entry = (
+            self._repo.mark_expired(
+                entry.message_id,
+                expired_at_utc=now,
+                reason=why,
+                error_code=error_code,
+            )
+            or entry
+        )
         self._logger.error(
             "Protocol 1 durable outbox entry expired unsent; frame was not re-signed. "
             "event=protocol1_outbox_expired message_id=%s kind=%s task_id=%s stream=%s "
-            "copy_published=%s token_expired=%s attempts=%d",
+            "copy_published=%s token_expired=%s attempts=%d reason=%s",
             expired_entry.message_id,
             expired_entry.kind,
             expired_entry.task_id or "-",
@@ -1785,13 +1824,14 @@ class Protocol1DurableOutbox:
             "true" if expired_entry.copy_published_at_utc is not None else "false",
             "true" if token_expired else "false",
             expired_entry.attempt_count,
+            why,
         )
         reported_entry = await self._report_expired(expired_entry)
         return PublishAttemptResult(
             entry=reported_entry,
             status=STATUS_EXPIRED,
             expired=True,
-            reason=REASON_EXPIRED,
+            reason=error_code,
         )
 
     def _log_expiry_report_failure(
@@ -1982,10 +2022,12 @@ __all__ = [
     "MAX_TRACESTATE_CHARS",
     "OUTBOX_BACKOFF_SECONDS",
     "PERIODIC_WARNING_INTERVAL_SECONDS",
+    "PendingSignUnrecoverableCallback",
     "Protocol1DurableOutbox",
     "PublishAttemptResult",
     "REASON_EXPIRED",
     "REASON_PENDING_SIGN",
+    "REASON_PENDING_SIGN_UNRECOVERABLE",
     "REASON_STREAM_FULL",
     "REASON_TRANSPORT_ERROR",
     "REASON_UNEXPECTED_ERROR",
