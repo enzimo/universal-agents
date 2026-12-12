@@ -44,10 +44,13 @@ import {
   formatThreadAgeWords,
   formatWaitingForAnotherRequest,
   groupThreadSections,
+  isSettledSection,
   messageSnippet,
   plainSnippet,
+  renderThreadMonogram,
   renderThreadSections,
   threadDetail,
+  threadSection,
 } from "./chat_thread_list.mjs";
 import { THREAD_MENU_ACTION, attachThreadMenuTriggers, createThreadMenu } from "./chat_thread_menu.mjs";
 import { createThreadPreview } from "./chat_thread_preview.mjs";
@@ -1925,24 +1928,31 @@ function renderThreads() {
     attention.refresh();
   }
 
-// One two-line row: the title, a Woke mark and the time since anything was
-// last posted, then the agent trail (agent_trail.mjs) and what the thread
-// waits on or its latest message. Rename and Delete live in the row's menu;
-// while renaming, the row shows the name field with Save and Cancel. Its name
-// for screen readers says the same in words: who works now ("Working: team
-// lead") or the reply marks the dot shows, and that the row has a menu
-// (review F9, F12, F18).
-function threadRow(thread) {
+// One row in the thread list: monogram badge, title, optional Woke pill, and
+// time since anything was last posted; active sections (Needs you, Pinned,
+// Recent) also show a second line with the agent trail (agent_trail.mjs) and
+// what the thread waits on or its latest message, while bottom-settled rows
+// (Snoozed, Dismissed) stay a compact single line. Rename and Delete live in
+// the row's menu; while renaming, the row shows the name field with Save and
+// Cancel. Its name for screen readers says the same in words: who works now
+// ("Working: team lead") or the unread/attention reply mark, and that the row
+// has a menu (review F9, F12, F18).
+function threadRow(thread, options) {
     var renaming = thread.id === sharedState.editingThreadId;
+    var compact = Boolean(
+      options && typeof options.compact === "boolean"
+        ? options.compact
+        : isSettledSection(threadSection(thread))
+    );
     var row = document.createElement("div");
     row.className = "thread-row"
+      + (compact ? " is-compact" : "")
       + (thread.id === sharedState.activeThreadId ? " is-active" : "")
       + (renaming ? " is-renaming" : "")
       + (thread.hasUnreadReply ? " has-unread" : "")
       + (thread.hasUnreadReply && thread.unreadReplyLevel === "attention" ? " has-attention" : "")
       + (thread.listState === LIST_STATE.WOKE ? " is-woke" : "");
     row.dataset.sessionKey = thread.sessionKey;
-    row.appendChild(threadActivityIndicator(thread));
     if (renaming) {
       appendRenameControls(row, thread);
       return row;
@@ -1956,7 +1966,9 @@ function threadRow(thread) {
     button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
     button.setAttribute("aria-describedby", THREAD_ROW_MENU_HINT_ID);
     var titleLine = uiElement("span", "thread-line thread-title-line");
-    var title = uiElement("span", "thread-title", fullThreadTitle(thread));
+    var titleText = fullThreadTitle(thread);
+    titleLine.appendChild(renderThreadMonogram(document, titleText, thread.sessionKey || thread.id));
+    var title = uiElement("span", "thread-title", titleText);
     titleLine.appendChild(title);
     var mark = threadReplyMark(thread);
     if (mark) {
@@ -1977,28 +1989,31 @@ function threadRow(thread) {
       titleLine.appendChild(ageWords);
     }
     button.appendChild(titleLine);
-    // Line 2: the agent trail, then what the thread waits on, else who works
-    // now (lead ruling on review C22), else its latest message.
-    var trail = threadTrailView(thread);
-    var detail = threadDetail(thread, sharedState.assistantName);
-    if ((!detail || (detail.kind !== "waiting" && detail.kind !== "waiting_request")) && trail.workingNames.length) {
-      var claimsSummary = formatLiveClaims(thread.claims, thread.claimsTotal);
-      var workText = workingLine(trail) + (claimsSummary ? " · " + claimsSummary.text : "");
-      var workDesc = workingLabel(trail) + (claimsSummary ? " · " + claimsSummary.description : "");
-      detail = { kind: "working", text: workText, description: workDesc };
-    }
-    if (detail || trail.triangles.length) {
-      var detailLine = uiElement("span", "thread-line thread-detail" + (detail ? " is-" + detail.kind : ""));
-      if (trail.triangles.length) detailLine.appendChild(renderTrail(document, trail));
-      if (detail) {
-        var detailText = uiElement("span", "thread-detail-text", detail.text);
-        // The row's hidden mark already says who works (threadReplyMark), so the
-        // visible words are not read twice.
-        if (detail.kind === "working") detailText.setAttribute("aria-hidden", "true");
-        detailLine.appendChild(detailText);
-        if (detail.description) detailLine.title = detail.description;
+    // Line 2 (active sections only): the agent trail, then what the thread
+    // waits on, else who works now (lead ruling on review C22), else its
+    // latest message. Snoozed and Dismissed stay compact single-line rows.
+    if (!compact) {
+      var trail = threadTrailView(thread);
+      var detail = threadDetail(thread, sharedState.assistantName);
+      if ((!detail || (detail.kind !== "waiting" && detail.kind !== "waiting_request")) && trail.workingNames.length) {
+        var claimsSummary = formatLiveClaims(thread.claims, thread.claimsTotal);
+        var workText = workingLine(trail) + (claimsSummary ? " · " + claimsSummary.text : "");
+        var workDesc = workingLabel(trail) + (claimsSummary ? " · " + claimsSummary.description : "");
+        detail = { kind: "working", text: workText, description: workDesc };
       }
-      button.appendChild(detailLine);
+      if (detail || trail.triangles.length) {
+        var detailLine = uiElement("span", "thread-line thread-detail" + (detail ? " is-" + detail.kind : ""));
+        if (trail.triangles.length) detailLine.appendChild(renderTrail(document, trail));
+        if (detail) {
+          var detailText = uiElement("span", "thread-detail-text", detail.text);
+          // The row's hidden mark already says who works (threadReplyMark), so the
+          // visible words are not read twice.
+          if (detail.kind === "working") detailText.setAttribute("aria-hidden", "true");
+          detailLine.appendChild(detailText);
+          if (detail.description) detailLine.title = detail.description;
+        }
+        button.appendChild(detailLine);
+      }
     }
     // The full title shows on keyboard focus; mouse users get the hover
     // card, which shows it in full (plan review C03). Focus the list moves
@@ -2079,23 +2094,14 @@ function threadMenuAction(sessionKey, action, detail) {
     }
   }
 
-// The dot beside a row. What it means is read inside the row's button
-// (threadReplyMark), where a screen reader announces it with the row.
-function threadActivityIndicator() {
-    var indicator = document.createElement("span");
-    indicator.className = "thread-active-indicator";
-    indicator.setAttribute("aria-hidden", "true");
-    return indicator;
-  }
-
-// Who works on the thread in words ("Working: team lead"), else the reply
-// dot in words, or "" when the row shows neither.
+// Who works on the thread in words ("Working: team lead"), plus the unread or
+// attention reply mark the row's highlight border shows, or "" when neither.
 function threadReplyMark(thread) {
     var working = workingLabel(threadTrailView(thread));
     var unread = !thread.hasUnreadReply ? ""
       : thread.unreadReplyLevel === "attention" ? "Reply needs attention" : "New reply";
     // Both, when someone works and a reply is unread: sighted people see the
-    // dot beside the pulsing triangles (review F5).
+    // highlight border alongside the pulsing triangles (review F5).
     return [working, unread].filter(Boolean).join(". ");
   }
 
@@ -2529,7 +2535,10 @@ function unsavedThreadRow() {
     var button = document.createElement("button");
     button.type = "button";
     button.className = "thread-button";
-    button.textContent = NEW_CHAT_TITLE;
+    var titleLine = uiElement("span", "thread-line thread-title-line");
+    titleLine.appendChild(renderThreadMonogram(document, NEW_CHAT_TITLE));
+    titleLine.appendChild(uiElement("span", "thread-title", NEW_CHAT_TITLE));
+    button.appendChild(titleLine);
     button.setAttribute("aria-current", "true");
     lifecycle.listen(button, "click", function () {
       sharedState.messageInput.focus();

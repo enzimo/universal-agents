@@ -7,6 +7,8 @@ import {
   NEEDS_YOU_DESCRIPTIONS,
   NEEDS_YOU_LABELS,
   SECTION_ORDER,
+  SETTLED_SECTIONS,
+  THREAD_MONOGRAM_PALETTE,
   THREAD_SECTION,
   createSectionCollapse,
   defaultThread,
@@ -16,12 +18,16 @@ import {
   formatWaitingForAnotherRequest,
   groupThreadSections,
   isOrdinaryMessage,
+  isSettledSection,
   messageSnippet,
   plainSnippet,
+  renderThreadMonogram,
   renderThreadSections,
   snoozeChoices,
   threadDetail,
+  threadMonogram,
 } from "../assistant_gateway/onboarding_web/assets/chat_thread_list.mjs";
+import { contrastRatio, relativeLuminance } from "../assistant_gateway/onboarding_web/assets/agent_trail.mjs";
 import { byClass, fakeDocument } from "./fake_dom.mjs";
 
 const EXAMPLES = JSON.parse(readFileSync(new URL("./fixtures/web_chat_ordinary_messages.json", import.meta.url), "utf8")).rows;
@@ -254,4 +260,105 @@ test("thread status line shows waiting for another request with title and end ti
   );
   assert.equal(detailClaims.kind, "claims");
   assert.equal(detailClaims.text, "1 live claim: file:team/q4.md");
+});
+
+test("renderThreadSections partitions primary and settled sections and preserves wrappers and scrollTop on redraw (C01)", () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "ua.webchat.sections.test");
+  const groups = groupThreadSections([
+    thread("need", { needsYou: "question" }),
+    thread("pin", { pinned: true }),
+    thread("rec"),
+    thread("snz", { listState: LIST_STATE.SNOOZED }),
+    thread("dis", { listState: LIST_STATE.DISMISSED }),
+  ]);
+  const contexts = [];
+  const renderRow = (item, ctx) => {
+    contexts.push([item.id, ctx.compact, ctx.sectionId]);
+    return Object.assign(document.createElement("div"), { className: "thread-row", textContent: item.id });
+  };
+  renderThreadSections({ document, container, groups, collapse, renderRow });
+
+  assert.equal(container.children.length, 2);
+  const [primary, settled] = container.children;
+  assert.equal(primary.className, "thread-list-primary");
+  assert.equal(settled.className, "thread-list-settled");
+  assert.deepEqual(byClass(primary, "thread-section").map(s => s.dataset.section), ["needs_you", "pinned", "recent"]);
+  assert.deepEqual(byClass(settled, "thread-section").map(s => s.dataset.section), ["snoozed", "dismissed"]);
+  assert.deepEqual(contexts, [
+    ["need", false, "needs_you"],
+    ["pin", false, "pinned"],
+    ["rec", false, "recent"],
+    ["snz", true, "snoozed"],
+    ["dis", true, "dismissed"],
+  ]);
+
+  // Simulate user scrolling both containers, then redrawing on a live update.
+  primary.scrollTop = 180;
+  settled.scrollTop = 42;
+  renderThreadSections({ document, container, groups, collapse, renderRow });
+  assert.equal(container.children[0], primary, "primary wrapper node is reused");
+  assert.equal(container.children[1], settled, "settled wrapper node is reused");
+  assert.equal(primary.scrollTop, 180, "primary scrollTop is preserved across redraws");
+  assert.equal(settled.scrollTop, 42, "settled scrollTop is preserved across redraws");
+
+  // When no settled threads remain, the settled wrapper is removed cleanly.
+  const onlyPrimary = groupThreadSections([thread("rec")]);
+  renderThreadSections({ document, container, groups: onlyPrimary, collapse, renderRow });
+  assert.equal(container.children.length, 1);
+  assert.equal(container.children[0], primary);
+  assert.equal(primary.scrollTop, 180);
+
+  assert.equal(isSettledSection(THREAD_SECTION.SNOOZED), true);
+  assert.equal(isSettledSection(THREAD_SECTION.DISMISSED), true);
+  assert.equal(isSettledSection(THREAD_SECTION.RECENT), false);
+  assert.equal(SETTLED_SECTIONS.size, 2);
+});
+
+test("threadMonogram derives deterministic two-letter initials from title and stable colour from thread key (C04)", () => {
+  assert.equal(threadMonogram("Plan the team offsite", "k1").initials, "PT");
+  assert.equal(threadMonogram("Weekly infrastructure report", "k2").initials, "WI");
+  assert.equal(threadMonogram("Updates", "k3").initials, "UP");
+  assert.equal(threadMonogram("A", "k4").initials, "A");
+  assert.equal(threadMonogram("  ... 🎉  ", "k5").initials, "CH");
+  assert.equal(threadMonogram("", "k6").initials, "CH");
+  assert.equal(threadMonogram("École publique", "k7").initials, "ÉP");
+
+  // Renaming a thread updates initials but preserves its per-thread colour.
+  const before = threadMonogram("Draft onboarding email", "website:web-chat:onboarding");
+  const after = threadMonogram("Final welcome guide", "website:web-chat:onboarding");
+  assert.equal(before.initials, "DO");
+  assert.equal(after.initials, "FW");
+  assert.equal(after.colorIndex, before.colorIndex);
+  assert.deepEqual(after.colors, before.colors);
+
+  // Different threads with the same title hash by key and produce distinct colours across keys.
+  const indices = new Set(
+    Array.from({ length: 24 }, (_, i) => threadMonogram("New Chat", `website:web-chat:new-${i}`).colorIndex),
+  );
+  assert.ok(indices.size >= 6, "different session keys spread across palette entries");
+
+  // Render helper sets aria-hidden, initials, and both theme CSS variables.
+  const document = fakeDocument();
+  const badge = renderThreadMonogram(document, "Plan the team offsite", "website:web-chat:offsite");
+  assert.equal(badge.className, "thread-monogram");
+  assert.equal(badge.getAttribute("aria-hidden"), "true");
+  assert.equal(badge.textContent, "PT");
+  const style = badge.getAttribute("style");
+  assert.match(style, /--badge-bg-light: #[0-9a-f]{6}/);
+  assert.match(style, /--badge-fg-dark: #[0-9a-f]{6}/);
+});
+
+test("every THREAD_MONOGRAM_PALETTE entry exceeds WCAG AA/AAA contrast in both dark and light themes", () => {
+  assert.ok(THREAD_MONOGRAM_PALETTE.length >= 10);
+  for (const [index, entry] of THREAD_MONOGRAM_PALETTE.entries()) {
+    for (const theme of ["dark", "light"]) {
+      const { bg, fg, border } = entry[theme];
+      const fgBg = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
+      const fgBorder = contrastRatio(relativeLuminance(fg), relativeLuminance(border));
+      assert.ok(fgBg >= 7.0, `palette[${index}].${theme} fg/bg contrast ${fgBg.toFixed(2)} < 7.0`);
+      assert.ok(fgBorder >= 4.5, `palette[${index}].${theme} fg/border contrast ${fgBorder.toFixed(2)} < 4.5`);
+    }
+  }
 });

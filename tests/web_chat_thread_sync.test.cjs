@@ -322,7 +322,7 @@ function listHarness() {
     renderActiveThreadCoordinationStatus() {},
     shellState: { threadPreview: { refresh() {} } },
   };
-  loadFunctions(sandbox, ["renderThreads", "unsavedThreadRow", "focusedThreadListTarget", "restoreThreadListFocus", "restoreWokeThreadWhenRead"]);
+  loadFunctions(sandbox, ["renderThreads", "unsavedThreadRow", "focusedThreadListTarget", "restoreThreadListFocus", "restoreWokeThreadWhenRead", "uiElement"]);
   const click = target => listeners.filter(item => item.target === target && item.type === "click")
     .forEach(item => item.handler());
   return { sandbox, rows: () => sandbox.sharedState.threadList.children, click, focused: () => focused };
@@ -338,7 +338,12 @@ test("with no thread yet the list shows one unsaved New Chat row, once the serve
   const [row] = rows();
   assert.equal(row.className, "thread-row is-active is-unsaved");
   assert.equal(row.children.length, 1, "no rename or archive: there is nothing to keep yet");
-  assert.equal(row.children[0].textContent, NEW_CHAT_TITLE);
+  const titleLine = row.children[0].children[0];
+  assert.equal(titleLine.className, "thread-line thread-title-line");
+  assert.equal(titleLine.children[0].className, "thread-monogram");
+  assert.equal(titleLine.children[0].textContent, "NC");
+  assert.equal(titleLine.children[1].className, "thread-title");
+  assert.equal(titleLine.children[1].textContent, NEW_CHAT_TITLE);
   click(row.children[0]);
   assert.equal(focused(), 1, "choosing it puts the cursor in the composer");
   // Drawing again replaces it rather than adding a second one.
@@ -754,15 +759,15 @@ test("a row that moves out of view or goes away hands focus on, never to the pag
   assert.equal(document.activeElement, headerOf(list, "recent"));
 });
 
-test("a row tells screen readers about its menu, its reply mark and its age in words (F9, F12, F18)", () => {
-  const { sandbox, document } = domHarness();
+test("a row tells screen readers about its menu, its reply mark and its age in words, with monogram badge and no left dot (F9, F12, F18)", () => {
+  const { sandbox } = domHarness();
   Object.assign(sandbox, {
     LIST_STATE: threadList.LIST_STATE,
     sharedState: { ...sandbox.sharedState, activeThreadId: "", editingThreadId: "", assistantName: "Ava" },
     scheduleThreadTitleTooltip() {},
     hideThreadTitleTooltip() {},
   });
-  loadFunctions(sandbox, ["threadRow", "threadActivityIndicator", "threadReplyMark", "threadAgeWords", "threadIsBusy",
+  loadFunctions(sandbox, ["threadRow", "threadReplyMark", "threadAgeWords", "threadIsBusy",
     "threadTrailView", "lastActivityTimestamp", "uiElement"]);
   const now = Date.now();
   const thread = {
@@ -770,20 +775,43 @@ test("a row tells screen readers about its menu, its reply mark and its age in w
     unreadReplyLevel: "normal", lastActivityAt: now - 5 * 60 * 1000, lastMessage: { role: "assistant", text: "Renewed." },
   };
   const row = sandbox.threadRow(thread);
-  const [indicator, button] = row.children;
-  assert.equal(indicator.getAttribute("aria-hidden"), "true", "the dot itself is not read");
+  assert.equal(fakeDom.byClass(row, "thread-active-indicator").length, 0, "the left dot is removed");
+  assert.ok(row.className.includes("has-unread"), "unread highlight border class stays");
+  assert.equal(row.children.length, 1);
+  const [button] = row.children;
   assert.equal(button.getAttribute("aria-keyshortcuts"), "Shift+F10 ContextMenu");
   assert.equal(button.getAttribute("aria-describedby"), THREAD_ROW_MENU_HINT_ID);
   assert.equal(button.getAttribute("aria-haspopup"), null, "Enter opens the chat, not a menu");
+  const badge = fakeDom.byClass(button, "thread-monogram")[0];
+  assert.ok(badge, "monogram badge is rendered");
+  assert.equal(badge.textContent, "RT");
+  assert.equal(badge.getAttribute("aria-hidden"), "true");
   const hidden = fakeDom.byClass(button, "sr-only").map(node => node.textContent);
   assert.deepEqual(hidden, ["New reply", "active 5 minutes ago"]);
   const age = fakeDom.byClass(button, "thread-age")[0];
   assert.equal(age.getAttribute("aria-hidden"), "true", "the short age is read in words instead");
   assert.equal(age.textContent, "5m");
+  // Attention unread keeps .has-attention without any dot.
+  const attention = sandbox.threadRow({ ...thread, unreadReplyLevel: "attention" });
+  assert.ok(attention.className.includes("has-unread") && attention.className.includes("has-attention"));
+  assert.equal(fakeDom.byClass(attention, "thread-active-indicator").length, 0);
   // A thread the team works in says who, instead of a busy dot (A5, A6).
   const busy = sandbox.threadRow({ ...thread, serverBusy: true });
-  assert.deepEqual(fakeDom.byClass(busy.children[1], "sr-only").map(node => node.textContent)[0],
+  assert.deepEqual(fakeDom.byClass(busy.children[0], "sr-only").map(node => node.textContent)[0],
     "Working: team lead. New reply", "and its unread reply (review F5)");
+  // Snoozed and Dismissed rows render compact 1-line (badge + title + age, no detail line).
+  const snoozed = sandbox.threadRow({ ...thread, listState: "snoozed", hasUnreadReply: false });
+  assert.ok(snoozed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(snoozed, "thread-detail").length, 0);
+  assert.equal(fakeDom.byClass(snoozed, "thread-monogram")[0].textContent, "RT");
+  assert.equal(fakeDom.byClass(snoozed, "thread-age")[0].textContent, "5m");
+  const dismissed = sandbox.threadRow({ ...thread, listState: "dismissed", hasUnreadReply: false });
+  assert.ok(dismissed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(dismissed, "thread-detail").length, 0);
+  // A snoozed thread that needs the person routes to Needs you and keeps its full 2-line waiting card.
+  const urgentSnoozed = sandbox.threadRow({ ...thread, listState: "snoozed", needsYou: "question", hasUnreadReply: false });
+  assert.ok(!urgentSnoozed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(urgentSnoozed, "thread-detail").length, 1);
 });
 
 const TRAIL = {
@@ -801,11 +829,11 @@ function trailRow(overrides) {
     scheduleThreadTitleTooltip() {},
     hideThreadTitleTooltip() {},
   });
-  loadFunctions(sandbox, ["threadRow", "threadActivityIndicator", "threadReplyMark", "threadAgeWords", "threadIsBusy",
+  loadFunctions(sandbox, ["threadRow", "threadReplyMark", "threadAgeWords", "threadIsBusy",
     "threadTrailView", "lastActivityTimestamp", "uiElement"]);
   const row = sandbox.threadRow({ id: "delta", sessionKey: "delta", title: "Compare databases", trail: TRAIL, working: [],
     trailAtSend: null, lastMessage: { role: "assistant", text: "Here is the comparison." }, ...overrides });
-  const [, button] = row.children;
+  const [button] = row.children;
   const line = fakeDom.byClass(button, "thread-detail")[0];
   const triangles = line ? fakeDom.byTag(line, "svg") : [];
   return {
