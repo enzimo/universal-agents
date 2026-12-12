@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   LONG_PRESS_MS,
+  SUBMENU_CLOSE_DELAY_MS,
   THREAD_MENU_ACTION,
   attachThreadMenuTriggers,
   createThreadMenu,
@@ -334,6 +335,21 @@ test("the open chat scrolling leaves the menu open; the thread list scrolling or
   menu.open(THREAD, { x: 0, y: 0 });
   scroll(messages);
   assert.equal(menu.isOpen(), true, "a message arriving in the open chat does not close it");
+  // Scrolling an inner wrapper (.thread-list-primary / .thread-list-settled) closes the menu too,
+  // while a trailing scroll event with unchanged scrollTop right after opening does not.
+  const primary = document.createElement("div");
+  primary.className = "thread-list-primary";
+  primary.scrollTop = 40;
+  list.appendChild(primary);
+  menu.open(THREAD, { x: 0, y: 0 });
+  scroll(primary);
+  assert.equal(menu.isOpen(), true, "unchanged scrollTop right after open leaves menu open");
+  primary.scrollTop = 64;
+  scroll(primary);
+  assert.equal(menu.isOpen(), false);
+  assert.equal(document.activeElement, rows.get("alpha"), "focus goes back to the row after inner list scroll");
+
+  menu.open(THREAD, { x: 0, y: 0 });
   scroll(list);
   assert.equal(menu.isOpen(), false);
   assert.equal(document.activeElement, rows.get("alpha"), "focus goes back to the row");
@@ -342,7 +358,7 @@ test("the open chat scrolling leaves the menu open; the thread list scrolling or
   window.dispatchEvent(new Event("resize"));
   assert.equal(menu.isOpen(), false);
   assert.equal(document.activeElement, rows.get("alpha"));
-  assert.deepEqual(focused, ["alpha", "alpha"]);
+  assert.deepEqual(focused, ["alpha", "alpha", "alpha"]);
 });
 
 test("Tab closes the menu and gives focus back to the row, so the page moves on from there (C26)", () => {
@@ -401,4 +417,122 @@ test("each Snooze choice is described by the note, which arrow keys never reach 
   assert.ok(note.id);
   for (const item of byClass(submenu, "thread-menu-item")) assert.equal(item.getAttribute("aria-describedby"), note.id);
   assert.equal(byClass(openMenus(document)[0], "thread-menu-item")[0].getAttribute("aria-describedby"), null);
+});
+
+const mousePointer = type => Object.assign(new Event(type), { pointerType: "mouse" });
+
+test("mouse hover on Snooze opens its submenu, survives crossing the gap or diagonally across Dismiss, and closes only when resting on a sibling (C02, C07)", () => {
+  const { document, runTimers, menu } = fixture();
+  menu.open(THREAD, { x: 0, y: 0 });
+  const [opened] = openMenus(document);
+  const [pin, snooze, dismiss] = byClass(opened, "thread-menu-item");
+  assert.equal(document.activeElement, pin);
+
+  // Touch pointerenter never triggers hover open.
+  snooze.dispatchEvent(Object.assign(new Event("pointerenter"), { pointerType: "touch" }));
+  assert.equal(openMenus(document).length, 1);
+
+  // Mouse hover opens submenu without stealing keyboard focus.
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  assert.equal(snooze.getAttribute("aria-expanded"), "true");
+  assert.equal(document.activeElement, pin, "hover open does not yank keyboard focus");
+  const submenu = openMenus(document)[1];
+
+  // Moving off Snooze across the 4px gap into the submenu keeps it open.
+  snooze.dispatchEvent(mousePointer("pointerleave"));
+  submenu.dispatchEvent(mousePointer("pointerenter"));
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 2, "submenu stays open after crossing the gap");
+
+  // Moving diagonally from Snooze across Dismiss into the submenu keeps it open (C02).
+  dismiss.dispatchEvent(mousePointer("pointerenter"));
+  submenu.dispatchEvent(mousePointer("pointerenter"));
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 2, "diagonal move across Dismiss into submenu keeps it open");
+
+  // Clicking Snooze while already hover-open reuses the submenu and focuses its first item.
+  snooze.click();
+  assert.equal(openMenus(document)[1], submenu, "reuses existing submenu without flicker");
+  assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0]);
+
+  // Moving the pointer off the menu does not close a click-opened submenu or move focus (C07).
+  submenu.dispatchEvent(mousePointer("pointerleave"));
+  snooze.dispatchEvent(mousePointer("pointerleave"));
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 2, "submenu stays open after mouse leaves menu");
+  assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0], "focus stays inside submenu");
+
+  // Resting on a sibling item closes the submenu after the grace delay.
+  dismiss.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2, "still within grace delay");
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 1, "submenu closes after resting on sibling");
+  assert.equal(snooze.getAttribute("aria-expanded"), "false");
+});
+
+test("pointer-driven close of a focused submenu on sibling hover returns focus to Snooze so Escape still closes the menu (C03, C07)", () => {
+  const { document, focused, rows, addRow, runTimers, menu } = fixture();
+  addRow("alpha");
+  menu.open(THREAD, { x: 0, y: 0 });
+  const [opened] = openMenus(document);
+  const [, snooze, dismiss] = byClass(opened, "thread-menu-item");
+  snooze.click();
+  const submenu = openMenus(document)[1];
+  assert.equal(document.activeElement, byClass(submenu, "thread-menu-item")[0], "click focused first submenu choice");
+
+  // Pointer moves onto a sibling top-level item and settles past the grace delay.
+  dismiss.dispatchEvent(mousePointer("pointerenter"));
+  runTimers(SUBMENU_CLOSE_DELAY_MS);
+  assert.equal(openMenus(document).length, 1);
+  assert.equal(document.activeElement, snooze, "focus returns to Snooze instead of falling to document.body");
+
+  // Escape on the main menu still closes the menu back to the thread row.
+  key(opened, "Escape");
+  assert.equal(openMenus(document).length, 0);
+  assert.equal(document.activeElement, rows.get("alpha"));
+  assert.deepEqual(focused, ["alpha"]);
+});
+
+test("parent-menu keyboard navigation closes a hover-opened Snooze submenu when moving off Snooze (F1)", () => {
+  const { document, menu } = fixture();
+  menu.open(THREAD, { x: 0, y: 0 });
+  const [opened] = openMenus(document);
+  const [pin, snooze, dismiss, , del] = byClass(opened, "thread-menu-item");
+  assert.equal(document.activeElement, pin);
+
+  // Hover Snooze: submenu opens without moving keyboard focus off Pin.
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  assert.equal(snooze.getAttribute("aria-expanded"), "true");
+
+  // ArrowDown moves focus onto Snooze itself: submenu stays open.
+  key(opened, "ArrowDown");
+  assert.equal(document.activeElement, snooze);
+  assert.equal(openMenus(document).length, 2);
+
+  // ArrowDown moves focus off Snooze onto Dismiss: submenu closes without yanking focus back.
+  key(opened, "ArrowDown");
+  assert.equal(document.activeElement, dismiss);
+  assert.equal(openMenus(document).length, 1);
+  assert.equal(snooze.getAttribute("aria-expanded"), "false");
+
+  // Same for ArrowUp / Home / End when hovering Snooze.
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "End");
+  assert.equal(document.activeElement, del);
+  assert.equal(openMenus(document).length, 1);
+
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "Home");
+  assert.equal(document.activeElement, pin);
+  assert.equal(openMenus(document).length, 1);
+
+  snooze.dispatchEvent(mousePointer("pointerenter"));
+  assert.equal(openMenus(document).length, 2);
+  key(opened, "ArrowUp");
+  assert.equal(document.activeElement, del);
+  assert.equal(openMenus(document).length, 1);
 });

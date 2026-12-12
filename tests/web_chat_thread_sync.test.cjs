@@ -322,7 +322,7 @@ function listHarness() {
     renderActiveThreadCoordinationStatus() {},
     shellState: { threadPreview: { refresh() {} } },
   };
-  loadFunctions(sandbox, ["renderThreads", "unsavedThreadRow", "focusedThreadListTarget", "restoreThreadListFocus", "restoreWokeThreadWhenRead"]);
+  loadFunctions(sandbox, ["renderThreads", "unsavedThreadRow", "focusedThreadListTarget", "restoreThreadListFocus", "restoreWokeThreadWhenRead", "uiElement"]);
   const click = target => listeners.filter(item => item.target === target && item.type === "click")
     .forEach(item => item.handler());
   return { sandbox, rows: () => sandbox.sharedState.threadList.children, click, focused: () => focused };
@@ -338,7 +338,12 @@ test("with no thread yet the list shows one unsaved New Chat row, once the serve
   const [row] = rows();
   assert.equal(row.className, "thread-row is-active is-unsaved");
   assert.equal(row.children.length, 1, "no rename or archive: there is nothing to keep yet");
-  assert.equal(row.children[0].textContent, NEW_CHAT_TITLE);
+  const titleLine = row.children[0].children[0];
+  assert.equal(titleLine.className, "thread-line thread-title-line");
+  assert.equal(titleLine.children[0].className, "thread-monogram");
+  assert.equal(titleLine.children[0].textContent, "NC");
+  assert.equal(titleLine.children[1].className, "thread-title");
+  assert.equal(titleLine.children[1].textContent, NEW_CHAT_TITLE);
   click(row.children[0]);
   assert.equal(focused(), 1, "choosing it puts the cursor in the composer");
   // Drawing again replaces it rather than adding a second one.
@@ -676,6 +681,7 @@ function domHarness() {
     closeIconMarkup: () => "",
   };
   loadFunctions(sandbox, [
+    "isThreadListTargetVisible", "focusThreadListElement",
     "focusedThreadListTarget", "restoreThreadListFocus", "visibleThreadRows", "sectionHeader", "threadRowElement",
     "threadRowButton", "appendRenameControls", "threadTrailView", "threadIsBusy",
   ]);
@@ -708,17 +714,59 @@ test("a focused section header or row is focused again after the list is drawn a
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
   headerOf(list, "snoozed").focus();
   const header = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...header }, { section: "snoozed" });
+  assert.deepEqual({ ...header }, { section: "snoozed", wasVisible: false });
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
   sandbox.restoreThreadListFocus(header);
   assert.equal(document.activeElement, headerOf(list, "snoozed"));
 
   rowButton(list, "alpha").focus();
   const row = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...row }, { sessionKey: "alpha", next: "", previous: "", rowSection: "recent" });
+  assert.deepEqual({ ...row }, { sessionKey: "alpha", next: "", previous: "", rowSection: "recent", wasVisible: false });
   drawSections(document, list, { recent: ["alpha"], snoozed: ["beta"] });
+  const focusCalls = [];
+  const scrollCalls = [];
+  const redrawnAlpha = rowButton(list, "alpha");
+  const origFocus = redrawnAlpha.focus.bind(redrawnAlpha);
+  redrawnAlpha.focus = options => { focusCalls.push(options); origFocus(options); };
+  redrawnAlpha.scrollIntoView = options => { scrollCalls.push(options); };
   sandbox.restoreThreadListFocus(row);
-  assert.equal(document.activeElement, rowButton(list, "alpha"));
+  assert.equal(document.activeElement, redrawnAlpha);
+  assert.deepEqual(focusCalls.map(opts => ({ ...opts })), [{ preventScroll: true }], "restoring focus after redraw does not jump scrollTop (F3)");
+  assert.deepEqual(scrollCalls, [], "off-screen row stays off-screen when user scrolled away (F3)");
+});
+
+test("a previously visible focused row moved off-screen by Pin/Restore scrolls back into view (C08)", () => {
+  const { sandbox, document, list } = domHarness();
+  drawSections(document, list, { recent: ["alpha", "beta"] });
+  const primary = list.querySelector(".thread-list-primary");
+  primary.getBoundingClientRect = () => ({ top: 100, bottom: 400, height: 300 });
+  const beforeBtn = rowButton(list, "beta");
+  beforeBtn.getBoundingClientRect = () => ({ top: 340, bottom: 390, height: 50 });
+  beforeBtn.focus();
+  const target = sandbox.focusedThreadListTarget();
+  assert.equal(target.wasVisible, true);
+
+  // Redraw after Pin moves beta above the scrolled viewport.
+  drawSections(document, list, { pinned: ["beta"], recent: ["alpha"] });
+  const movedBtn = rowButton(list, "beta");
+  movedBtn.getBoundingClientRect = () => ({ top: 20, bottom: 70, height: 50 });
+  const focusCalls = [];
+  const scrollCalls = [];
+  const origFocus = movedBtn.focus.bind(movedBtn);
+  movedBtn.focus = options => { focusCalls.push(options); origFocus(options); };
+  movedBtn.scrollIntoView = options => { scrollCalls.push(options); };
+  sandbox.restoreThreadListFocus(target);
+  assert.equal(document.activeElement, movedBtn);
+  assert.deepEqual(focusCalls.map(opts => ({ ...opts })), [{ preventScroll: true }]);
+  assert.deepEqual(scrollCalls.map(opts => ({ ...opts })), [{ block: "nearest" }], "moved row scrolls back into view");
+
+  // If the previously visible row is still in view after redraw, no scrollIntoView is called.
+  const stillBtn = rowButton(list, "beta");
+  stillBtn.getBoundingClientRect = () => ({ top: 150, bottom: 200, height: 50 });
+  const noScrollCalls = [];
+  stillBtn.scrollIntoView = options => { noScrollCalls.push(options); };
+  sandbox.restoreThreadListFocus(target);
+  assert.deepEqual(noScrollCalls, []);
 });
 
 test("a row that moves out of view or goes away hands focus on, never to the page (F4)", () => {
@@ -727,7 +775,7 @@ test("a row that moves out of view or goes away hands focus on, never to the pag
   drawSections(document, list, { recent: ["a", "b", "c"], dismissed: [] });
   rowButton(list, "b").focus();
   let target = sandbox.focusedThreadListTarget();
-  assert.deepEqual({ ...target }, { sessionKey: "b", next: "c", previous: "a", rowSection: "recent" });
+  assert.deepEqual({ ...target }, { sessionKey: "b", next: "c", previous: "a", rowSection: "recent", wasVisible: false });
   drawSections(document, list, { recent: ["a", "c"], dismissed: ["b"] });
   sandbox.restoreThreadListFocus(target);
   assert.equal(document.activeElement, rowButton(list, "c"));
@@ -754,15 +802,15 @@ test("a row that moves out of view or goes away hands focus on, never to the pag
   assert.equal(document.activeElement, headerOf(list, "recent"));
 });
 
-test("a row tells screen readers about its menu, its reply mark and its age in words (F9, F12, F18)", () => {
-  const { sandbox, document } = domHarness();
+test("a row tells screen readers about its menu, its reply mark and its age in words, with monogram badge and no left dot (F9, F12, F18)", () => {
+  const { sandbox } = domHarness();
   Object.assign(sandbox, {
     LIST_STATE: threadList.LIST_STATE,
     sharedState: { ...sandbox.sharedState, activeThreadId: "", editingThreadId: "", assistantName: "Ava" },
     scheduleThreadTitleTooltip() {},
     hideThreadTitleTooltip() {},
   });
-  loadFunctions(sandbox, ["threadRow", "threadActivityIndicator", "threadReplyMark", "threadAgeWords", "threadIsBusy",
+  loadFunctions(sandbox, ["threadRow", "threadReplyMark", "threadAgeWords", "threadIsBusy",
     "threadTrailView", "lastActivityTimestamp", "uiElement"]);
   const now = Date.now();
   const thread = {
@@ -770,20 +818,43 @@ test("a row tells screen readers about its menu, its reply mark and its age in w
     unreadReplyLevel: "normal", lastActivityAt: now - 5 * 60 * 1000, lastMessage: { role: "assistant", text: "Renewed." },
   };
   const row = sandbox.threadRow(thread);
-  const [indicator, button] = row.children;
-  assert.equal(indicator.getAttribute("aria-hidden"), "true", "the dot itself is not read");
+  assert.equal(fakeDom.byClass(row, "thread-active-indicator").length, 0, "the left dot is removed");
+  assert.ok(row.className.includes("has-unread"), "unread highlight border class stays");
+  assert.equal(row.children.length, 1);
+  const [button] = row.children;
   assert.equal(button.getAttribute("aria-keyshortcuts"), "Shift+F10 ContextMenu");
   assert.equal(button.getAttribute("aria-describedby"), THREAD_ROW_MENU_HINT_ID);
   assert.equal(button.getAttribute("aria-haspopup"), null, "Enter opens the chat, not a menu");
+  const badge = fakeDom.byClass(button, "thread-monogram")[0];
+  assert.ok(badge, "monogram badge is rendered");
+  assert.equal(badge.textContent, "RT");
+  assert.equal(badge.getAttribute("aria-hidden"), "true");
   const hidden = fakeDom.byClass(button, "sr-only").map(node => node.textContent);
   assert.deepEqual(hidden, ["New reply", "active 5 minutes ago"]);
   const age = fakeDom.byClass(button, "thread-age")[0];
   assert.equal(age.getAttribute("aria-hidden"), "true", "the short age is read in words instead");
   assert.equal(age.textContent, "5m");
+  // Attention unread keeps .has-attention without any dot.
+  const attention = sandbox.threadRow({ ...thread, unreadReplyLevel: "attention" });
+  assert.ok(attention.className.includes("has-unread") && attention.className.includes("has-attention"));
+  assert.equal(fakeDom.byClass(attention, "thread-active-indicator").length, 0);
   // A thread the team works in says who, instead of a busy dot (A5, A6).
   const busy = sandbox.threadRow({ ...thread, serverBusy: true });
-  assert.deepEqual(fakeDom.byClass(busy.children[1], "sr-only").map(node => node.textContent)[0],
+  assert.deepEqual(fakeDom.byClass(busy.children[0], "sr-only").map(node => node.textContent)[0],
     "Working: team lead. New reply", "and its unread reply (review F5)");
+  // Snoozed and Dismissed rows render compact 1-line (badge + title + age, no detail line).
+  const snoozed = sandbox.threadRow({ ...thread, listState: "snoozed", hasUnreadReply: false });
+  assert.ok(snoozed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(snoozed, "thread-detail").length, 0);
+  assert.equal(fakeDom.byClass(snoozed, "thread-monogram")[0].textContent, "RT");
+  assert.equal(fakeDom.byClass(snoozed, "thread-age")[0].textContent, "5m");
+  const dismissed = sandbox.threadRow({ ...thread, listState: "dismissed", hasUnreadReply: false });
+  assert.ok(dismissed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(dismissed, "thread-detail").length, 0);
+  // A snoozed thread that needs the person routes to Needs you and keeps its full 2-line waiting card.
+  const urgentSnoozed = sandbox.threadRow({ ...thread, listState: "snoozed", needsYou: "question", hasUnreadReply: false });
+  assert.ok(!urgentSnoozed.className.includes("is-compact"));
+  assert.equal(fakeDom.byClass(urgentSnoozed, "thread-detail").length, 1);
 });
 
 const TRAIL = {
@@ -801,11 +872,11 @@ function trailRow(overrides) {
     scheduleThreadTitleTooltip() {},
     hideThreadTitleTooltip() {},
   });
-  loadFunctions(sandbox, ["threadRow", "threadActivityIndicator", "threadReplyMark", "threadAgeWords", "threadIsBusy",
+  loadFunctions(sandbox, ["threadRow", "threadReplyMark", "threadAgeWords", "threadIsBusy",
     "threadTrailView", "lastActivityTimestamp", "uiElement"]);
   const row = sandbox.threadRow({ id: "delta", sessionKey: "delta", title: "Compare databases", trail: TRAIL, working: [],
     trailAtSend: null, lastMessage: { role: "assistant", text: "Here is the comparison." }, ...overrides });
-  const [, button] = row.children;
+  const [button] = row.children;
   const line = fakeDom.byClass(button, "thread-detail")[0];
   const triangles = line ? fakeDom.byTag(line, "svg") : [];
   return {

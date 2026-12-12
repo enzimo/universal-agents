@@ -489,13 +489,15 @@ chats into sections:
   snoozed or dismissed the chat.
 - **Pinned**: chats you pinned. They stay at the top until you unpin them.
 - **Recent**: everything else, newest first.
-- **Snoozed** and **Dismissed**: chats you set aside. Both start collapsed;
+- **Snoozed** and **Dismissed**: chats you set aside, anchored at the bottom
+  of the list. Both start collapsed and show compact one-line rows when opened;
   select a header to open or close it. The page remembers this in your browser.
 
-Each row shows the chat's name and how long ago anything was last posted in it
-(now, 5m, 3h, 2d), and below it a short row of triangles, then what the chat is
-waiting on, who is working on it, or the latest message (**You:** or the
-assistant's name).
+Each active row shows a colored two-letter badge derived from the chat's name,
+the chat's name, how long ago anything was last posted in it (now, 5m, 3h, 2d),
+and below it a short row of triangles, then what the chat is waiting on, who is
+working on it, or the latest message (**You:** or the assistant's name). Unread
+replies highlight the row with a green border (gold when attention is needed).
 
 The triangles are the chat's turns, oldest first: a grey one for each request
 you sent, followed by one for each kind of agent that worked on it, in that

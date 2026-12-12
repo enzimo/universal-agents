@@ -204,7 +204,9 @@ export function createThreadPreview({ document, window, lifecycle, requestClient
     pressed = rowKey(event);
     hide();
   });
-  lifecycle.listen(list, "scroll", hide);
+  // Capture scroll events from inner scroll regions (.thread-list-primary and
+  // .thread-list-settled) as well as the list itself, since scroll does not bubble.
+  lifecycle.listen(list, "scroll", hide, { capture: true });
   lifecycle.listen(list, "contextmenu", hide);
   lifecycle.listen(window, "blur", hide);
   // Escape closes the card (or one about to show) wherever focus is, and it

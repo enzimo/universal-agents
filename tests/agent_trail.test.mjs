@@ -1,5 +1,6 @@
 // Web Chat's agent trail (assistant_gateway/onboarding_web/assets/agent_trail.mjs): A4, A5, A6 colours.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { AGENT_TYPE_COLORS, TEAM_LEAD_COLOR, agentColor } from "../assistant_gateway/onboarding_web/assets/activity_mesh.mjs";
@@ -190,4 +191,15 @@ test("an agent type named like an object member gets a colour and the row still 
   }
   assert.deepEqual(trailColors(undefined), trailColors(PERSON_COLOR));
   assert.deepEqual(trailColors(() => "#ffffff"), trailColors(PERSON_COLOR));
+});
+
+test("styles.css pulses working triangles with scale and glow only when motion is enabled, keeping steady glow otherwise", () => {
+  const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.trail-tri\.is-working\s*\{[^}]*filter:\s*drop-shadow\([^)]*currentColor\)/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*no-preference\)\s*\{\s*:root\[data-ui-motion="on"\]\s*\.trail-tri\.is-working\s*\{[^}]*animation:\s*trail-pulse\b/);
+  const keyframe = css.match(/@keyframes\s+trail-pulse\s*\{[\s\S]*?\n\}/);
+  assert.ok(keyframe, "trail-pulse keyframes exist");
+  assert.match(keyframe[0], /transform:\s*scale\(0\.\d+\)/, "scales in at trough");
+  assert.match(keyframe[0], /transform:\s*scale\(1\.\d+\)/, "scales out at peak");
+  assert.match(keyframe[0], /drop-shadow\([^)]*currentColor\)\s+drop-shadow\([^)]*currentColor\)/, "enhanced dual glow at peak");
 });

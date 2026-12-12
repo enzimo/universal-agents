@@ -7,6 +7,8 @@ import {
   NEEDS_YOU_DESCRIPTIONS,
   NEEDS_YOU_LABELS,
   SECTION_ORDER,
+  SETTLED_SECTIONS,
+  THREAD_MONOGRAM_PALETTE,
   THREAD_SECTION,
   createSectionCollapse,
   defaultThread,
@@ -16,12 +18,16 @@ import {
   formatWaitingForAnotherRequest,
   groupThreadSections,
   isOrdinaryMessage,
+  isSettledSection,
   messageSnippet,
   plainSnippet,
+  renderThreadMonogram,
   renderThreadSections,
   snoozeChoices,
   threadDetail,
+  threadMonogram,
 } from "../assistant_gateway/onboarding_web/assets/chat_thread_list.mjs";
+import { contrastRatio, relativeLuminance } from "../assistant_gateway/onboarding_web/assets/agent_trail.mjs";
 import { byClass, fakeDocument } from "./fake_dom.mjs";
 
 const EXAMPLES = JSON.parse(readFileSync(new URL("./fixtures/web_chat_ordinary_messages.json", import.meta.url), "utf8")).rows;
@@ -254,4 +260,138 @@ test("thread status line shows waiting for another request with title and end ti
   );
   assert.equal(detailClaims.kind, "claims");
   assert.equal(detailClaims.text, "1 live claim: file:team/q4.md");
+});
+
+test("renderThreadSections partitions primary and settled sections and preserves wrappers and scrollTop on redraw (C01)", () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "ua.webchat.sections.test");
+  const groups = groupThreadSections([
+    thread("need", { needsYou: "question" }),
+    thread("pin", { pinned: true }),
+    thread("rec"),
+    thread("snz", { listState: LIST_STATE.SNOOZED }),
+    thread("dis", { listState: LIST_STATE.DISMISSED }),
+  ]);
+  const contexts = [];
+  const renderRow = (item, ctx) => {
+    contexts.push([item.id, ctx.compact, ctx.sectionId]);
+    return Object.assign(document.createElement("div"), { className: "thread-row", textContent: item.id });
+  };
+  renderThreadSections({ document, container, groups, collapse, renderRow });
+
+  assert.equal(container.children.length, 2);
+  const [primary, settled] = container.children;
+  assert.equal(primary.className, "thread-list-primary");
+  assert.equal(settled.className, "thread-list-settled");
+  assert.deepEqual(byClass(primary, "thread-section").map(s => s.dataset.section), ["needs_you", "pinned", "recent"]);
+  assert.deepEqual(byClass(settled, "thread-section").map(s => s.dataset.section), ["snoozed", "dismissed"]);
+  assert.deepEqual(contexts, [
+    ["need", false, "needs_you"],
+    ["pin", false, "pinned"],
+    ["rec", false, "recent"],
+    ["snz", true, "snoozed"],
+    ["dis", true, "dismissed"],
+  ]);
+
+  // Simulate user scrolling both containers, then redrawing on a live update.
+  primary.scrollTop = 180;
+  settled.scrollTop = 42;
+  renderThreadSections({ document, container, groups, collapse, renderRow });
+  assert.equal(container.children[0], primary, "primary wrapper node is reused");
+  assert.equal(container.children[1], settled, "settled wrapper node is reused");
+  assert.equal(primary.scrollTop, 180, "primary scrollTop is preserved across redraws");
+  assert.equal(settled.scrollTop, 42, "settled scrollTop is preserved across redraws");
+
+  // When no settled threads remain, the settled wrapper is removed cleanly.
+  const onlyPrimary = groupThreadSections([thread("rec")]);
+  renderThreadSections({ document, container, groups: onlyPrimary, collapse, renderRow });
+  assert.equal(container.children.length, 1);
+  assert.equal(container.children[0], primary);
+  assert.equal(primary.scrollTop, 180);
+
+  assert.equal(isSettledSection(THREAD_SECTION.SNOOZED), true);
+  assert.equal(isSettledSection(THREAD_SECTION.DISMISSED), true);
+  assert.equal(isSettledSection(THREAD_SECTION.RECENT), false);
+  assert.equal(SETTLED_SECTIONS.size, 2);
+});
+
+test("threadMonogram derives deterministic two-letter initials from title and stable colour from thread key (C04)", () => {
+  assert.equal(threadMonogram("Plan the team offsite", "k1").initials, "PT");
+  assert.equal(threadMonogram("Weekly infrastructure report", "k2").initials, "WI");
+  assert.equal(threadMonogram("Updates", "k3").initials, "UP");
+  assert.equal(threadMonogram("A", "k4").initials, "A");
+  assert.equal(threadMonogram("  ... 🎉  ", "k5").initials, "CH");
+  assert.equal(threadMonogram("", "k6").initials, "CH");
+  assert.equal(threadMonogram("École publique", "k7").initials, "ÉP");
+  // Contractions, NFD combining marks, and uppercase expansions stay clean 2-letter initials (F2).
+  assert.equal(threadMonogram("Let's review Q4", "k8").initials, "LR");
+  assert.equal(threadMonogram("Alice\u2019s onboarding", "k9").initials, "AO");
+  assert.equal(threadMonogram("e\u0301cole publique", "k10").initials, "ÉP");
+  assert.equal(threadMonogram("ß foo", "k11").initials, "SF");
+  assert.equal(threadMonogram("ﬁle plan", "k12").initials, "FP");
+  assert.equal(threadMonogram("O'Brien", "k13").initials, "OB");
+  assert.equal(threadMonogram("ß", "k14").initials, "SS");
+  assert.equal(threadMonogram("ﬁle", "k15").initials, "FI");
+  assert.equal(threadMonogram("ﬃ", "k16").initials, "FF");
+
+  // Renaming a thread updates initials but preserves its per-thread colour.
+  const before = threadMonogram("Draft onboarding email", "website:web-chat:onboarding");
+  const after = threadMonogram("Final welcome guide", "website:web-chat:onboarding");
+  assert.equal(before.initials, "DO");
+  assert.equal(after.initials, "FW");
+  assert.equal(after.colorIndex, before.colorIndex);
+  assert.deepEqual(after.colors, before.colors);
+
+  // Different threads with the same title hash by key and produce distinct colours across keys.
+  const indices = new Set(
+    Array.from({ length: 24 }, (_, i) => threadMonogram("New Chat", `website:web-chat:new-${i}`).colorIndex),
+  );
+  assert.ok(indices.size >= 6, "different session keys spread across palette entries");
+
+  // Render helper sets aria-hidden, initials, and both theme CSS variables.
+  const document = fakeDocument();
+  const badge = renderThreadMonogram(document, "Plan the team offsite", "website:web-chat:offsite");
+  assert.equal(badge.className, "thread-monogram");
+  assert.equal(badge.getAttribute("aria-hidden"), "true");
+  assert.equal(badge.textContent, "PT");
+  const style = badge.getAttribute("style");
+  assert.match(style, /--badge-bg-light: #[0-9a-f]{6}/);
+  assert.match(style, /--badge-fg-dark: #[0-9a-f]{6}/);
+});
+
+function hexLab(hex) {
+  const linear = offset => {
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  const [r, g, b] = [1, 3, 5].map(linear);
+  const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+  const y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000;
+  const z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883;
+  const f = t => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
+}
+
+function cie76(firstHex, secondHex) {
+  const [l1, a1, b1] = hexLab(firstHex);
+  const [l2, a2, b2] = hexLab(secondHex);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
+test("every THREAD_MONOGRAM_PALETTE entry exceeds WCAG AA/AAA contrast and CIE76 >= 10 separation in both themes (C06)", () => {
+  assert.ok(THREAD_MONOGRAM_PALETTE.length >= 12);
+  for (const theme of ["dark", "light"]) {
+    for (let i = 0; i < THREAD_MONOGRAM_PALETTE.length; i += 1) {
+      const { bg, fg, border } = THREAD_MONOGRAM_PALETTE[i][theme];
+      const fgBg = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
+      const fgBorder = contrastRatio(relativeLuminance(fg), relativeLuminance(border));
+      assert.ok(fgBg >= 7.0, `palette[${i}].${theme} fg/bg contrast ${fgBg.toFixed(2)} < 7.0`);
+      assert.ok(fgBorder >= 4.5, `palette[${i}].${theme} fg/border contrast ${fgBorder.toFixed(2)} < 4.5`);
+      for (let j = i + 1; j < THREAD_MONOGRAM_PALETTE.length; j += 1) {
+        const deltaE = cie76(bg, THREAD_MONOGRAM_PALETTE[j][theme].bg);
+        assert.ok(deltaE >= 10.0, `palette[${i}] vs [${j}] ${theme} CIE76 ${deltaE.toFixed(2)} < 10.0`);
+      }
+    }
+  }
 });

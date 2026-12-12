@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createPageLifecycle } from "../assistant_gateway/onboarding_web/assets/browser_lifecycle.mjs";
-import { createLiveEvents } from "../assistant_gateway/onboarding_web/assets/chat_live_events.mjs";
+import { LIVE_STATUS, createLiveEvents } from "../assistant_gateway/onboarding_web/assets/chat_live_events.mjs";
 
 function harness(overrides = {}) {
-  const timers = new Map(), sources = [], applied = [], statuses = [];
+  const timers = new Map(), sources = [], applied = [], statuses = [], details = [];
   let id = 0, cursor = "saved", unauthorized = 0;
   const browser = new EventTarget();
   Object.assign(browser, {
@@ -22,7 +23,8 @@ function harness(overrides = {}) {
     isAuthenticated: () => true,
     applyPage(payload) { applied.push(payload); cursor = payload.next_cursor; },
     resetHistory: async () => { cursor = "reset"; }, checkSession: async () => true,
-    onUnauthorized() { unauthorized++; }, onStatus: status => statuses.push(status),
+    onUnauthorized() { unauthorized++; },
+    onStatus: (status, detail = "") => { statuses.push(status); details.push(detail); },
     ...overrides,
   };
   const live = createLiveEvents(options);
@@ -31,7 +33,7 @@ function harness(overrides = {}) {
     assert.ok(found, `missing ${delay}ms timer`);
     timers.delete(found[0]); found[1].callback();
   }
-  return { live, lifecycle, sources, applied, statuses, fire, options, browser,
+  return { live, lifecycle, sources, applied, statuses, details, fire, options, browser,
     get cursor() { return cursor; }, get unauthorized() { return unauthorized; } };
 }
 const page = (cursor, messages = []) => ({ status: "ok", messages, next_cursor: cursor });
@@ -40,13 +42,17 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 test("a silent or stalled connection is closed and retried without a page reload", () => {
   const h = harness(); h.live.start(); h.live.start();
   assert.equal(h.sources.length, 1);
+  assert.equal(h.statuses.at(-1), LIVE_STATUS.DISCONNECTED);
+  assert.equal(h.details.at(-1), "Connecting live updates…");
   h.fire(15000);
   assert.equal(h.sources[0].closed, true);
-  assert.match(h.statuses.at(-1), /disconnected/);
+  assert.equal(h.statuses.at(-1), LIVE_STATUS.DISCONNECTED);
+  assert.equal(h.details.at(-1), "Updates disconnected. Reconnecting…");
   h.fire(1000);
   h.sources[1].page(page("delivered", [{ message_type: "access_review" }]));
   assert.equal(h.cursor, "delivered");
-  assert.match(h.statuses.at(-1), /connected/);
+  assert.equal(h.statuses.at(-1), LIVE_STATUS.CONNECTED);
+  assert.equal(h.details.at(-1), "Live updates connected");
 });
 
 test("reconnection replays from the applied cursor and ignores late events from the old connection", () => {
@@ -133,11 +139,18 @@ test("a failed page application replays the same cursor instead of losing its me
 test("failed history recovery waits before reconnecting", async () => {
   const h = harness({ resetHistory: async () => { throw new Error("unavailable"); } });
   h.live.start(); h.sources[0].page({ status: "cursor_reset_required" });
+  assert.equal(h.statuses.at(-1), LIVE_STATUS.DISCONNECTED);
+  assert.equal(h.details.at(-1), "Restoring chat history…");
   await settle();
   assert.equal(h.sources.length, 1);
-  assert.match(h.statuses.at(-1), /disconnected/);
+  assert.equal(h.statuses.at(-1), LIVE_STATUS.DISCONNECTED);
   h.fire(1000);
   assert.match(h.sources[1].url, /after=saved$/);
+});
+
+test("chat.html initial footer connection status is concise Disconnected with detail title", () => {
+  const html = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/chat.html", import.meta.url), "utf8");
+  assert.match(html, /id="chat-connection-status"[^>]*title="Connecting live updates…">Disconnected<\/p>/);
 });
 
 test("focus during history recovery cannot race the replacement snapshot", async () => {

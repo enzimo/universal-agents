@@ -2065,41 +2065,54 @@ its history. Steps with linked requests cannot use this correction.
   between its panes (owner's request, 2026-11-19: more threads in view; it
   was capped at 1100 px with 12-16 px gaps). The sidebar keeps 10 px padding
   and 8 px between its parts, and the activity mesh stays above the account
-  area. Below 900 px the sidebar is `min(460px, 60vh)` tall so its list keeps
-  a few rows; a max-height alone left the list 0 px tall there.
-- The thread list sits below New Chat as the sidebar's flexible, scrolling
-  region, in sections (`chat_thread_list.mjs`): **Needs you** (a highlighted
+  area. Below 900 px the sidebar is `min(496px, 64vh)` tall so its list keeps
+  multiple active rows above the bottom-settled headers; a max-height alone left
+  the list 0 px tall there.
+- The thread list sits below New Chat as the sidebar's flexible region,
+  split into two stacked containers (`chat_thread_list.mjs`): a scrollable
+  primary container (`.thread-list-primary`) for **Needs you** (a highlighted
   box in attention gold, Ember in dark mode, for threads waiting on the
-  person), **Pinned**, **Recent**, then **Snoozed** and **Dismissed**. In the
-  light theme the status line and the list sit on a pale backing (about 82%
-  cover; owner's choice, 2026-11-20), while the rest of the sidebar stays
-  glassy, because the glass shows a mid-dark band of the mesh where the list's
-  text measured 1.0 to 2.5:1 (review F8). On it the Needs you box has a
-  nearly opaque pale fill and dark amber text (#8a4508), and the status
-  line's failure a pale fill. Measured in Chromium against what is drawn
-  behind the text (worst pixel, motion off), light: waiting reason 6.1,
-  Needs you header 5.9, status line 5.3, section headers 6.5, ages 6.8,
-  snippets 6.9, titles 7.0; dark mode, which has no backing, 6.3 or more.
-  The browser probe holds all of them to 4.5:1. Each
-  header is a button with the section's count and a chevron; it opens and
-  closes its rows in place and keeps focus. Snoozed and Dismissed start
-  collapsed; the person's choices are kept in this browser. Needs you,
-  Pinned, Snoozed and Dismissed show only when they hold a thread.
-- Each thread row has two lines: the title, a **Woke** pill when a snooze
-  ended and the person has not opened the thread yet, and the time since
-  anything was last posted in it, cards included (now, 5m, 3h, 2d, 3w, 1y;
-  the list is ordered by the same time, so it is not the snippet's time);
-  then the agent trail (below) and, after it, what the thread waits on
-  (gold/Ember, with the full sentence as its title), else who works on the
-  thread's request now, else the latest message as "You: ..." or
-  "<assistant name>: ...". The waiting reasons are short enough to fit
-  beside six triangles at the usual sidebar width: at 1280 by 880 the words
-  have 178 px there, and the longest reason, "Waiting for your answer",
-  measures 170 px in the probe's fonts, about 5% to spare for a slightly
-  wider system font ("Finish the setup page" replaced "Needs you to finish
-  setup", 180 px, review C21/C23). The snippet is plain text: no Markdown
-  markers, inline code as written, never a system card or a slash command.
-  Ages move on once a minute in place.
+  person), **Pinned**, and **Recent** with generous vertical spacing between
+  sections (`12 px`) and rows (`5 px`); and a bottom-settled container
+  (`.thread-list-settled`) for **Snoozed** and **Dismissed**, separated by a
+  subtle divider, anchored at the bottom of `#thread-list` above the activity
+  mesh/footer even when Recent has few rows, and capped at `max(68px, 38%)`
+  with its own internal scroll when expanded so active threads stay visible.
+  Both containers are reused across redraws so scrolling positions survive
+  live updates and tab focus. In the light theme the status line and the list
+  sit on a pale backing (about 82% cover; owner's choice, 2026-11-20), while
+  the rest of the sidebar stays glassy, because the glass shows a mid-dark
+  band of the mesh where the list's text measured 1.0 to 2.5:1 (review F8).
+  On it the Needs you box has a nearly opaque pale fill and dark amber text
+  (#8a4508), and the status line's failure a pale fill. The browser probe
+  holds every text element and monogram badge in the list to 4.5:1 or more
+  against the pixels drawn behind it in both themes. Each header is a button
+  with the section's count and a chevron; it opens and closes its rows in
+  place and keeps focus. Snoozed and Dismissed start collapsed; the person's
+  choices are kept in this browser. Needs you, Pinned, Snoozed and Dismissed
+  show only when they hold a thread.
+- Active rows (**Needs you**, **Pinned**, **Recent**) have two roomy lines:
+  line 1 shows a deterministic two-letter colored monogram badge
+  (`.thread-monogram`, `20 × 20 px`, `aria-hidden="true"`, letters derived
+  from the thread title and stable per-thread color hashed from the thread's
+  key across 12 perceptually separated hues with > 7:1 contrast in both
+  themes), the title, a **Woke** pill when a snooze ended and the person has
+  not opened the thread yet, and the time since anything was last posted in
+  it, cards included (now, 5m, 3h, 2d, 3w, 1y; the list is ordered by the
+  same time, so it is not the snippet's time); line 2 shows the agent trail
+  (below) and, after it, what the thread waits on (gold/Ember, with the full
+  sentence as its title), else who works on the thread's request now, else
+  the latest message as "You: ..." or "<assistant name>: ...". Bottom-settled
+  **Snoozed** and **Dismissed** rows render as tightly packed single-line
+  rows (`.is-compact`, `18 × 18 px` monogram badge, title, and age only, no
+  second detail line and `1 px` row gap) while keeping the full hover preview
+  card on mouse rest. Unread replies and replies needing attention use the
+  green (`.has-unread`) and gold (`.has-attention`) border glow around the
+  row with no separate left dot column. The waiting reasons are short enough
+  to fit beside six triangles at the usual sidebar width ("Finish the setup
+  page" replaced "Needs you to finish setup", review C21/C23). The snippet is
+  plain text: no Markdown markers, inline code as written, never a system
+  card or a slash command. Ages move on once a minute in place.
 - **Agent trail** (`agent_trail.mjs`; owner's request 2026-11-19, rule
   2026-11-20): one small triangle per turn, oldest first, alternating up and
   down and overlapping, before the second line's words. The person's turns
@@ -2110,22 +2123,24 @@ its history. Steps with linked requests cannot use this correction.
   triangles, counting the ones working now; when the thread has older turns
   the leftmost is drawn hollow with a dotted outline.
   - The triangles of the agents working on the thread's current request
-    pulse their glow (1.4 s); the triangle's own colour never fades, so its
-    contrast holds through the pulse. Without motion (the system's reduced
-    motion or Interface Animation off) the glow stays steady, which is also
-    the working mark. A busy row (this page's reply wait or the server's
+    pulsate noticeably in and out (`1.25 s`, scaling `0.84` to `1.22` with a
+    stronger dual drop-shadow glow); the triangle's own colour never fades, so
+    its contrast holds through the pulse, including at the 50% peak. Without
+    motion (the system's reduced motion or Interface Animation off) the
+    triangles stay static with a steady drop-shadow glow, which is also the
+    working mark. A busy row (this page's reply wait or the server's
     busy mark), or one the server says someone works on, always pulses
     something: the current request's team-lead triangle, else a team-lead
     triangle added at the end. Right after this page sends a new request
     the row shows its turn and a pulsing team-lead triangle until the
     server's trail catches up; guidance and slash commands add no turn.
   - While someone works, the second line names them in words after the
-    trail, in the team lead's gold (`#6b5000` in the light theme, `#f6c84c`
+    trail, in the team lead's gold (`#5c4300` in the light theme, `#f6c84c`
     in dark): "Web Research Agent working", "Team lead and Web Research
     Agent working", cut with an ellipsis and the full "Working: ..." as the
     line's title (owner-approved mockup, lead ruling on review C22). A
-    waiting reason wins over it. Measured worst pixel: 5.7:1 light, 4.5:1
-    or more dark.
+    waiting reason wins over it; the working-agent label holds >= 4.5:1 even
+    beside the peak pulse glow in both themes.
   - Colours keep at least 3:1 against every row background in both themes.
     Each colour's lightness is moved within its own hue: resting triangles to
     about 3.2:1 (a quieter look, like the mockup's half-strength triangles),
@@ -2140,16 +2155,16 @@ its history. Steps with linked requests cannot use this correction.
     worked in the thread, then the turn count ("Team lead, Web Research
     Agent, Memory Review Agent · 12 turns").
 - A row's name for screen readers is its title, who works ("Working: team
-  lead, Web Research Agent") and the unread-reply dot in words ("New
+  lead, Web Research Agent") and the unread-reply highlight in words ("New
   reply", "Reply needs attention"; both when someone works and a reply is
   unread, "Working: Web Research Agent. Reply needs attention", because
-  sighted people see the dot beside the pulsing triangles; the dot and the triangles themselves are
-  hidden from them, and so are the visible working words, which would say it
-  twice), Woke, the age in words ("active 5 minutes ago") and the second
-  line. Each row's button carries `aria-keyshortcuts="Shift+F10
-  ContextMenu"` and a hidden description saying the row has a menu, because
-  the menu is the only way to rename or delete; no `aria-haspopup`, since
-  Enter opens the chat.
+  sighted people see the highlight border alongside the pulsing triangles;
+  the monogram badge and the triangles themselves are hidden from them, and
+  so are the visible working words, which would say it twice), Woke, the age
+  in words ("active 5 minutes ago") and, on active rows, the second line.
+  Each row's button carries `aria-keyshortcuts="Shift+F10 ContextMenu"` and a
+  hidden description saying the row has a menu, because the menu is the only
+  way to rename or delete; no `aria-haspopup`, since Enter opens the chat.
 - Keyboard focus never falls to the page when the list is drawn again: it
   stays on the same row or header; when a row moved into a collapsed section
   or went away (Dismiss, Snooze, Delete) it goes to the row that took its
@@ -2165,17 +2180,23 @@ its history. Steps with linked requests cannot use this correction.
   Until next week, each with its time; then Pick a time... and the note
   **Comes back early if the team posts.**), Dismiss or Restore, Rename and
   Delete (danger color). It is a compact frosted list placed where it opened
-  with Snooze's choices beside it; arrow keys, Home and End move through it,
-  Escape closes it and gives focus back to the row. Each Snooze choice is
-  described by the note, which arrow keys do not reach. Pick a time opens a
-  small labelled dialog with a date and time field, Snooze and Cancel; Tab
-  and Shift+Tab stay inside it (a hidden focusable guard at each end sends
-  focus to the other end, so Tab still moves between the field's own parts),
-  and switching to another app closes the menu but keeps the dialog and the
-  time chosen in it. Delete keeps
-  the archive behaviour: it hides the thread without deleting its messages.
-  While renaming, the row shows the name field with Save and Cancel icons;
-  Enter saves and Escape cancels.
+  with Snooze's choices beside it; hovering Snooze with a mouse opens its
+  submenu automatically without stealing keyboard focus, moving across the
+  gap or diagonally across Dismiss into the submenu keeps it open via a
+  180 ms grace timer, resting on another top-level item closes the submenu
+  (returning focus to Snooze if the submenu held focus), moving keyboard
+  focus in the main menu off Snooze closes any open submenu, and moving the
+  pointer off the menu leaves an open submenu open; click, touch, arrow
+  keys, Home, End, ArrowRight, ArrowLeft and Escape all keep working. Each
+  Snooze choice is described by the note, which arrow keys do not reach. Pick
+  a time opens a small labelled dialog with a date and time field, Snooze and
+  Cancel; Tab and Shift+Tab stay inside it (a hidden focusable guard at each
+  end sends focus to the other end, so Tab still moves between the field's
+  own parts), and switching to another app closes the menu but keeps the
+  dialog and the time chosen in it. Delete keeps the archive behaviour: it
+  hides the thread without deleting its messages. While renaming, the row
+  shows the name field with Save and Cancel icons; Enter saves and Escape
+  cancels.
 - What happened to a change from the menu shows in one line above the list,
   outside the part that scrolls (`chat_thread_status.mjs`, review F5): a
   polite live region present from page load. A failure names the chat in
@@ -2943,9 +2964,11 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
 ### Chat live connection
 
 - Keep one authenticated server-sent event connection per open Chat page. Show
-  **Live updates connected**, **Connecting live updates…**, or
-  **Updates disconnected. Reconnecting…** beside the account controls. Status
-  changes use a polite announcement; repeated heartbeats do not repeat it.
+  concise **Connected** or **Disconnected** beside the account controls (with
+  the full state detail such as "Live updates connected", "Connecting live
+  updates…", "Updates disconnected. Reconnecting…", or "Restoring chat
+  history…" in the element's `title` attribute). Status changes use a polite
+  announcement; repeated heartbeats do not repeat it.
 - Reconnect after a missing heartbeat or connection failure and resume from the
   last successfully applied durable event page. Refresh saved history when the
   server rejects the cursor. Never create a conversation during recovery.

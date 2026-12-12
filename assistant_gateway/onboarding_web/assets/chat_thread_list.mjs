@@ -57,10 +57,124 @@ export const NEEDS_YOU_DESCRIPTIONS = Object.freeze({
   credential: "A form in this chat is waiting for a sign-in or key you enter.",
 });
 
-// Sections that start collapsed until the person opens them.
-const COLLAPSED_BY_DEFAULT = new Set([THREAD_SECTION.SNOOZED, THREAD_SECTION.DISMISSED]);
+// Sections that settle to the bottom of the list, start collapsed, and show
+// compact one-line rows.
+export const SETTLED_SECTIONS = Object.freeze(new Set([THREAD_SECTION.SNOOZED, THREAD_SECTION.DISMISSED]));
+const COLLAPSED_BY_DEFAULT = SETTLED_SECTIONS;
 // Sections shown even when empty: Recent is where new chats appear.
 const ALWAYS_SHOWN = new Set([THREAD_SECTION.RECENT]);
+
+export function isSettledSection(sectionId) {
+  return SETTLED_SECTIONS.has(sectionId);
+}
+
+// Curated theme-paired monogram badge colours: opaque deep-tinted fills with
+// light text in dark mode and soft pastel fills with deep dark text in light
+// mode, spread across 12 distinct hues (CIE76 Delta-E >= 10 between every pair
+// in both themes; > 7:1 fg/bg and >= 4.5:1 fg/border contrast; plan review C06).
+export const THREAD_MONOGRAM_PALETTE = Object.freeze([
+  Object.freeze({
+    dark: Object.freeze({ bg: "#5c1a22", fg: "#ffe8eb", border: "#993440" }),
+    light: Object.freeze({ bg: "#fccdd4", fg: "#59131c", border: "#e6919e" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#592b0e", fg: "#ffecdf", border: "#964d24" }),
+    light: Object.freeze({ bg: "#fdd8b0", fg: "#52250a", border: "#e8a872" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#4d3c09", fg: "#fff5d4", border: "#85661a" }),
+    light: Object.freeze({ bg: "#fced9a", fg: "#4a3304", border: "#dec45d" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#2d470e", fg: "#eefad8", border: "#507824" }),
+    light: Object.freeze({ bg: "#daf2a0", fg: "#263d0b", border: "#a9cf63" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#0e4a28", fg: "#dffce9", border: "#227a4a" }),
+    light: Object.freeze({ bg: "#baf0cf", fg: "#0b4223", border: "#73cf99" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#0a4352", fg: "#dcf9fc", border: "#1f738a" }),
+    light: Object.freeze({ bg: "#b2ebf5", fg: "#083d4a", border: "#6bc6d9" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#143766", fg: "#e5f2ff", border: "#2d64ab" }),
+    light: Object.freeze({ bg: "#c2deff", fg: "#0c325e", border: "#7fb0f0" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#29266e", fg: "#eaeaff", border: "#4d4aa8" }),
+    light: Object.freeze({ bg: "#d2d0ff", fg: "#1e1a61", border: "#9894eb" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#481c66", fg: "#f4e8ff", border: "#7c3ea6" }),
+    light: Object.freeze({ bg: "#e6c4fc", fg: "#3a1659", border: "#bd8ce8" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#61174d", fg: "#ffe8fa", border: "#9e3380" }),
+    light: Object.freeze({ bg: "#fcbee8", fg: "#541348", border: "#e680c7" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#3f362d", fg: "#f7f0eb", border: "#6e5d52" }),
+    light: Object.freeze({ bg: "#e8dfd5", fg: "#382c24", border: "#c2b09f" }),
+  }),
+  Object.freeze({
+    dark: Object.freeze({ bg: "#2b3842", fg: "#ebf3f7", border: "#4d6373" }),
+    light: Object.freeze({ bg: "#dde4ea", fg: "#1f3240", border: "#a3b5c4" }),
+  }),
+]);
+
+const MONOGRAM_FALLBACK = "CH";
+// Keep combining marks and internal apostrophes inside words so contractions
+// ("Let's", "Alice's") and accented text stay single words.
+const MONOGRAM_WORD = /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['\u2019][\p{L}\p{N}\p{M}]+)*/gu;
+const MONOGRAM_LETTER = /[\p{L}\p{N}]\p{M}*/gu;
+
+function hashMonogramSeed(text) {
+  let value = 2166136261;
+  for (const character of String(text)) {
+    value ^= character.codePointAt(0);
+    value = Math.imul(value, 16777619);
+  }
+  return value >>> 0;
+}
+
+// Two-letter badge initials from the thread title and a stable colour chosen
+// from the thread's own key (`colorSeed`), falling back to the title when the
+// row is not saved yet (plan review C04).
+export function threadMonogram(title, colorSeed = "") {
+  const normalizedTitle = String(title || "").normalize("NFC");
+  const words = normalizedTitle.match(MONOGRAM_WORD) || [];
+  let initials = MONOGRAM_FALLBACK;
+  if (words.length >= 2) {
+    const first = (words[0].toUpperCase().match(MONOGRAM_LETTER) || [])[0] || "";
+    const second = (words[1].toUpperCase().match(MONOGRAM_LETTER) || [])[0] || "";
+    initials = (first + second) || MONOGRAM_FALLBACK;
+  } else if (words.length === 1) {
+    const letters = words[0].toUpperCase().match(MONOGRAM_LETTER) || [];
+    initials = letters.slice(0, 2).join("") || MONOGRAM_FALLBACK;
+  }
+  const seed = String(colorSeed || "").trim() || normalizedTitle.trim().toLowerCase() || "chat";
+  const colorIndex = hashMonogramSeed(seed) % THREAD_MONOGRAM_PALETTE.length;
+  return { initials, colorIndex, colors: THREAD_MONOGRAM_PALETTE[colorIndex] };
+}
+
+export function renderThreadMonogram(document, title, colorSeed = "") {
+  const { initials, colors } = threadMonogram(title, colorSeed);
+  const badge = document.createElement("span");
+  badge.className = "thread-monogram";
+  badge.setAttribute("aria-hidden", "true");
+  badge.setAttribute(
+    "style",
+    "--badge-bg-light: " + colors.light.bg
+      + "; --badge-fg-light: " + colors.light.fg
+      + "; --badge-border-light: " + colors.light.border
+      + "; --badge-bg-dark: " + colors.dark.bg
+      + "; --badge-fg-dark: " + colors.dark.fg
+      + "; --badge-border-dark: " + colors.dark.border,
+  );
+  badge.textContent = initials;
+  return badge;
+}
 
 // How much of a message the snippet reads: the gateway sends this many
 // characters of the latest message (LAST_MESSAGE_SQL_CHARACTERS), so live
@@ -318,12 +432,19 @@ export function createSectionCollapse(storage, key) {
   };
 }
 
-// Draw the sections into `container`: a header button with the count that
-// collapses its rows in place, then each row from `renderRow(thread)`.
-// `onToggle(id, collapsed)` is optional and only tells the caller.
+function directChildByClass(container, className) {
+  return [...container.children].find(
+    child => child.classList && child.classList.contains(className),
+  ) || null;
+}
+
+// Draw the sections into `container`, keeping `.thread-list-primary` (Needs
+// you, Pinned, Recent) and `.thread-list-settled` (Snoozed, Dismissed) alive
+// across redraws so each scrolling container preserves its scrollTop
+// (plan review C01). `onToggle(id, collapsed)` is optional.
 export function renderThreadSections({ document, container, groups, collapse, renderRow, onToggle }) {
-  container.replaceChildren();
-  groups.forEach(group => {
+  const buildSection = group => {
+    const compact = isSettledSection(group.id);
     const section = document.createElement("section");
     section.className = "thread-section is-" + group.id.replace(/_/g, "-");
     section.dataset.section = group.id;
@@ -343,7 +464,8 @@ export function renderThreadSections({ document, container, groups, collapse, re
     const rows = document.createElement("div");
     rows.className = "thread-section-rows";
     rows.hidden = collapsed;
-    group.threads.forEach(thread => rows.appendChild(renderRow(thread)));
+    const rowContext = { compact, sectionId: group.id };
+    group.threads.forEach(thread => rows.appendChild(renderRow(thread, rowContext)));
     // Opening or closing a section changes nothing else, so it happens in
     // place: the header keeps keyboard focus (plan review C18).
     header.addEventListener("click", () => {
@@ -353,6 +475,40 @@ export function renderThreadSections({ document, container, groups, collapse, re
       if (onToggle) onToggle(group.id, nowCollapsed);
     });
     section.append(header, rows);
-    container.appendChild(section);
+    return section;
+  };
+
+  const primaryGroups = groups.filter(group => !isSettledSection(group.id));
+  const settledGroups = groups.filter(group => isSettledSection(group.id));
+
+  let primary = directChildByClass(container, "thread-list-primary");
+  let settled = directChildByClass(container, "thread-list-settled");
+  // Drop any non-wrapper child (such as the unsaved New Chat placeholder).
+  [...container.children].forEach(child => {
+    if (child !== primary && child !== settled) child.remove();
   });
+
+  if (primaryGroups.length) {
+    if (!primary) {
+      primary = document.createElement("div");
+      primary.className = "thread-list-primary";
+      if (settled) container.insertBefore(primary, settled);
+      else container.appendChild(primary);
+    }
+    primary.replaceChildren(...primaryGroups.map(buildSection));
+  } else if (primary) {
+    primary.remove();
+    primary = null;
+  }
+
+  if (settledGroups.length) {
+    if (!settled) {
+      settled = document.createElement("div");
+      settled.className = "thread-list-settled";
+      container.appendChild(settled);
+    }
+    settled.replaceChildren(...settledGroups.map(buildSection));
+  } else if (settled) {
+    settled.remove();
+  }
 }
