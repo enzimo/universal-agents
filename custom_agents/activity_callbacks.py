@@ -32,6 +32,12 @@ _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 # flushed early before the rest of the token arrives (C11).
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
+# Hold back any trailing run of space/hyphen-separated digit or IBAN-like groups
+# during mid-sentence timed flushes so partial payment cards or IBANs cannot
+# emit before the remaining groups arrive and trigger Luhn/mod-97 blocking (F2).
+_TRAILING_SENSITIVE_GROUP_RE = re.compile(
+    r"(?:(?:\b[A-Z]{2}\d{2}(?:[ -][A-Z0-9]{1,4})*)|(?:\b\d[\d-]{0,18}(?:[ -]\d[\d-]{0,18})*))\s*$"
+)
 _SENSITIVE_CONTENT_RULES = SensitiveContentRules()
 
 
@@ -108,8 +114,8 @@ def sanitize_thinking_snippet(
     return snippet
 
 
-def _has_unclosed_code_fence(text: str) -> bool:
-    return text.count("```") % 2 == 1
+def _has_unclosed_code_fence(text: str, *, in_fenced_code_block: bool = False) -> bool:
+    return (text.count("```") + (1 if in_fenced_code_block else 0)) % 2 == 1
 
 
 def _last_boundary_end(text: str, *, min_chars: int = _MIN_BOUNDARY_FLUSH_CHARS) -> int:
@@ -124,9 +130,17 @@ def _last_boundary_end(text: str, *, min_chars: int = _MIN_BOUNDARY_FLUSH_CHARS)
 
 
 def _last_whitespace_split(text: str) -> int:
-    """Offset after the last whitespace run so a trailing partial token stays buffered."""
+    """Offset after the last safe whitespace run so trailing tokens and digit/IBAN runs stay buffered."""
 
-    match = _LAST_WHITESPACE_RE.search(text)
+    search_text = text
+    group_match = _TRAILING_SENSITIVE_GROUP_RE.search(text)
+    if group_match is not None:
+        search_text = text[: group_match.start()]
+        if not search_text:
+            return 0
+        if search_text[-1].isspace():
+            return len(search_text)
+    match = _LAST_WHITESPACE_RE.search(search_text)
     return match.end() if match is not None else 0
 
 
@@ -184,6 +198,7 @@ class ActivityPhaseCallbackHandler:
         self._last_thinking_emit: Optional[float] = None
         self._last_thinking_summary: str = ""
         self._thinking_lookback: str = ""
+        self._in_fenced_code_block: bool = False
         self._thinking_suppressed_for_message: bool = False
         self.previous_tool_use: Optional[Dict[str, Any]] = None
         # The call streaming now, (toolUseId, tool_name) and its (len, head, tail) fingerprint:
@@ -210,6 +225,7 @@ class ActivityPhaseCallbackHandler:
             if message_ended or turn_completed:
                 self._thinking_started_at = None
                 self._thinking_lookback = ""
+                self._in_fenced_code_block = False
                 self._thinking_suppressed_for_message = False
         if not has_tool_use:
             return
@@ -237,12 +253,25 @@ class ActivityPhaseCallbackHandler:
         self._thinking_suppressed_for_message = True
         self._thinking_buffer = ""
         self._thinking_lookback = ""
+        self._in_fenced_code_block = False
         LOGGER.info(
             "Dropped sensitive TeamLead thinking snippet for the rest of this message. "
             "event=thinking_snippet_dropped task_id=%s reasons=%s",
             self.task_id or "-",
             ",".join(reasons) if reasons else "blocked",
         )
+
+    def _consume_carried_code_fence(self) -> bool:
+        """Discard interior text of a >2KB fenced code block until its closing fence arrives (F1)."""
+
+        if not self._in_fenced_code_block:
+            return False
+        close_idx = self._thinking_buffer.find("```")
+        if close_idx < 0:
+            return True
+        self._thinking_buffer = self._thinking_buffer[close_idx + 3 :]
+        self._in_fenced_code_block = False
+        return False
 
     def _handle_reasoning_delta(self, delta: str) -> None:
         if self._thinking_suppressed_for_message:
@@ -251,20 +280,44 @@ class ActivityPhaseCallbackHandler:
         if self._thinking_started_at is None:
             self._thinking_started_at = now
         self._thinking_buffer += delta
+        if self._consume_carried_code_fence():
+            if len(self._thinking_buffer) > _MAX_THINKING_BUFFER_CHARS:
+                # Stay bounded inside a >2KB fenced code block while keeping enough tail
+                # to match a closing "```" split across delta boundaries.
+                self._thinking_buffer = self._thinking_buffer[-_MAX_THINKING_BUFFER_CHARS:]
+            return
         if len(self._thinking_buffer) > _MAX_THINKING_BUFFER_CHARS:
-            overflow = self._thinking_buffer[:-_MAX_THINKING_BUFFER_CHARS]
+            cut = len(self._thinking_buffer) - _MAX_THINKING_BUFFER_CHARS
+            trimmed = self._thinking_buffer[cut:]
+            first_space = next((idx for idx, ch in enumerate(trimmed) if ch.isspace()), -1)
+            if first_space >= 0:
+                keep_start = cut + first_space
+                while keep_start < len(self._thinking_buffer) and self._thinking_buffer[keep_start].isspace():
+                    keep_start += 1
+            else:
+                keep_start = len(self._thinking_buffer)
+            dropped = self._thinking_buffer[:keep_start]
+            kept = self._thinking_buffer[keep_start:]
+            # Scan the dropped overflow together with prior lookback and the leading seam
+            # of the kept tail so secrets spanning the 2048-char boundary cannot leak (F1).
             _, blocked = _sanitize_thinking_with_findings(
-                overflow,
+                dropped + kept[:_THINKING_SCAN_LOOKBACK_CHARS],
                 max_chars=self.thinking_max_chars,
                 lookback=self._thinking_lookback,
             )
             if blocked:
                 self._suppress_thinking_for_message(blocked)
                 return
-            trimmed = self._thinking_buffer[-_MAX_THINKING_BUFFER_CHARS:]
-            first_space = next((idx for idx, ch in enumerate(trimmed) if ch.isspace()), -1)
-            self._thinking_buffer = trimmed[first_space:].lstrip() if first_space >= 0 else ""
-        if _has_unclosed_code_fence(self._thinking_buffer):
+            self._thinking_lookback = (self._thinking_lookback + dropped)[-_THINKING_SCAN_LOOKBACK_CHARS:]
+            if dropped.count("```") % 2 == 1:
+                self._in_fenced_code_block = not self._in_fenced_code_block
+            self._thinking_buffer = kept
+            if self._consume_carried_code_fence():
+                return
+        if _has_unclosed_code_fence(
+            self._thinking_buffer,
+            in_fenced_code_block=self._in_fenced_code_block,
+        ):
             return
         has_paragraph = "\n\n" in self._thinking_buffer
         if self._last_thinking_emit is None:
@@ -288,6 +341,10 @@ class ActivityPhaseCallbackHandler:
     ) -> None:
         if self._thinking_suppressed_for_message:
             self._thinking_buffer = ""
+            return
+        if self._consume_carried_code_fence():
+            if force:
+                self._thinking_buffer = ""
             return
         if not self._thinking_buffer.strip():
             if force:

@@ -723,6 +723,28 @@ async def test_conversation_progress_survives_hundreds_of_worker_events_and_skip
         assert user_queue.empty()
         assert admin_queue.empty()
 
+        # Ingest THINKING-only batch via /api/activity/batch: must ALSO skip SSE refresh (C13, F7).
+        think_batch_item = _progress_event(
+            event_id="evt-flood-think-batch",
+            activity_type=TaskActivityType.THINKING,
+            stage=TaskActivityStage.RUNNING,
+            summary="Confirming worker assignments before delegating.",
+            created_at=(base + timedelta(milliseconds=500)).isoformat(),
+            sequence=2,
+            top_level_task_id="root-flood",
+            task_id="root-flood",
+            conversation_id="conv-flood",
+            user_visible=False,
+        )
+        r_think_batch = await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [think_batch_item.model_dump(mode="json")]},
+        )
+        assert r_think_batch.status == 202
+        assert user_queue.empty()
+        assert admin_queue.empty()
+
         # Ingest 3 delegations, waiting_on_agent, 1 completed child -> triggers SSE refresh.
         lead_and_children = [
             _progress_event(

@@ -429,6 +429,7 @@ export function createLiveProgressController({
       snapshot.delegatedTotal,
       snapshot.delegatedResponded,
     );
+    let nextTitle = "Working";
     if (delegation) {
       dom.delegation.hidden = false;
       dom.delegation.setAttribute("data-delegated-total", String(delegation.total));
@@ -439,14 +440,16 @@ export function createLiveProgressController({
       if (dom.delegationCounter.textContent !== delegation.respondedLabel) {
         dom.delegationCounter.textContent = delegation.respondedLabel;
       }
-      dom.title.textContent = delegation.responded < delegation.total
+      nextTitle = delegation.responded < delegation.total
         ? "Delegating"
         : "Synthesizing";
     } else {
       dom.delegation.hidden = true;
       dom.delegation.removeAttribute("data-delegated-total");
       dom.delegation.removeAttribute("data-delegated-responded");
-      dom.title.textContent = "Working";
+    }
+    if (dom.title.textContent !== nextTitle) {
+      dom.title.textContent = nextTitle;
     }
 
     const { stepsList } = dom;
@@ -658,6 +661,7 @@ export function createLiveProgressController({
     const snapshot = normalizeSnapshot(payload);
     if (!snapshot || !snapshot.active) {
       serverActive = false;
+      clearRenderedContent();
       setVisible(false);
       // Keep polling while thread stays busy in case the initial send hasn't recorded
       // its running request row yet; polling stops immediately once busy becomes false.

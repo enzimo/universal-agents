@@ -265,6 +265,28 @@ async def test_live_progress_http_auth_owner_scoping_and_idle_fast_path(tmp_path
         assert foreign.status == 404
         missing = await client.get("/api/web-chat/sessions/website:web-chat:nope/live-progress")
         assert missing.status == 404
+
+        # Same-owner non-Web-Chat session (e.g. Telegram) also returns 404 with zero backend calls (F7).
+        gateway.state_store.session_repository.create_session(
+            session_key="telegram:tg-chat-1:alice",
+            conversation_id="conv-alice-tg",
+            manager_agent_id="manager-1",
+            channel_name="telegram",
+            user_id="user-alice",
+            chat_id="tg-chat-1",
+            thread_id=None,
+            owner_canonical_user_id="user-alice",
+        )
+        _start_running_request(
+            gateway.state_store,
+            correlation_id="corr-alice-tg",
+            session_key="telegram:tg-chat-1:alice",
+            conversation_id="conv-alice-tg",
+            owner="user-alice",
+            active_task_id="task-alice-tg-root",
+        )
+        non_web = await client.get("/api/web-chat/sessions/telegram:tg-chat-1:alice/live-progress")
+        assert non_web.status == 404
         assert collector.calls == []
         assert tp.calls == []
 
@@ -944,3 +966,126 @@ async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
         r.levelno == logging.DEBUG and "outcome=not_found" in r.getMessage()
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_live_progress_skips_awaiting_lookup_when_running_and_keys_in_flight_by_root(
+    tmp_path,
+) -> None:
+    """F3 & F5: skip awaiting_reply_session_keys when running exists; separate in-flight tasks by root."""
+
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-f35",
+        conversation_id="conv-f35",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-root-1",
+        session_key="website:web-chat:alice-f35",
+        conversation_id="conv-f35",
+        owner="user-alice",
+        active_task_id="root-1",
+    )
+
+    awaiting_calls = 0
+
+    def _awaiting_keys() -> frozenset[str]:
+        nonlocal awaiting_calls
+        awaiting_calls += 1
+        return frozenset()
+
+    gate_root_1 = asyncio.Event()
+    started_root_1 = asyncio.Event()
+
+    class _RootAwareCollector:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.roots: list[str] = []
+
+        async def fetch_conversation_progress(
+            self,
+            *,
+            top_level_task_id: str,
+            conversation_id: str | None = None,
+            limit: int = 30,
+        ) -> dict[str, Any]:
+            self.roots.append(top_level_task_id)
+            if top_level_task_id == "root-1":
+                started_root_1.set()
+                await gate_root_1.wait()
+            return {
+                "top_level_task_id": top_level_task_id,
+                "stage": "running",
+                "delegated_total": 0,
+                "delegated_responded": 0,
+                "steps": [
+                    {
+                        "id": f"step-{top_level_task_id}",
+                        "kind": "thinking",
+                        "activity_type": "thinking",
+                        "stage": "running",
+                        "summary": f"Working on {top_level_task_id}",
+                    }
+                ],
+            }
+
+    collector = _RootAwareCollector()
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=_awaiting_keys,
+        activity_source=collector,
+        task_progress=_StubTaskProgressQuery(reply=None),
+        cache_ttl_seconds=0.0,
+    )
+
+    # Start poll for root-1 while it pauses on gate_root_1.
+    poll_1 = asyncio.create_task(
+        service.get_progress(
+            session_key="website:web-chat:alice-f35",
+            owner_canonical_user_id="user-alice",
+        )
+    )
+    await started_root_1.wait()
+    assert awaiting_calls == 0, "F3: awaiting_reply_session_keys must not run when a running request exists"
+
+    # Rapid follow-up request root-2 starts while root-1 fetch is still in flight (F5).
+    store.request_repository.finish_request("corr-root-1")
+    _start_running_request(
+        store,
+        correlation_id="corr-root-2",
+        session_key="website:web-chat:alice-f35",
+        conversation_id="conv-f35",
+        owner="user-alice",
+        active_task_id="root-2",
+    )
+    snap_2 = await service.get_progress(
+        session_key="website:web-chat:alice-f35",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_2 is not None
+    assert snap_2.top_level_task_id == "root-2"
+    assert snap_2.steps[0].summary == "Working on root-2"
+
+    gate_root_1.set()
+    snap_1 = await poll_1
+    assert snap_1 is not None
+    assert snap_1.top_level_task_id == "root-1"
+    assert collector.roots == ["root-1", "root-2"]
+    assert awaiting_calls == 0
+
+    # Once idle (running is None), awaiting_reply_session_keys IS consulted (off the event loop).
+    store.request_repository.finish_request("corr-root-2")
+    idle = await service.get_progress(
+        session_key="website:web-chat:alice-f35",
+        owner_canonical_user_id="user-alice",
+    )
+    assert idle is not None and idle.active is False
+    assert awaiting_calls == 1

@@ -106,10 +106,12 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       const thinkingStep = bubble.querySelector(".live-progress-step.is-thinking");
       const normalStep = bubble.querySelector(".live-progress-step.is-step");
       const icon = bubble.querySelector(".live-progress-icon");
+      const delRow = bubble.querySelector("[data-live-progress-delegation]");
       const delLabel = bubble.querySelector(".live-progress-delegation-label");
       const delCounter = bubble.querySelector(".live-progress-delegation-counter");
       const dot = bubble.querySelector(".live-progress-indicator-dot");
       const bubbleBox = bubble.getBoundingClientRect();
+      const delBox = delRow.getBoundingClientRect();
       const counterBox = delCounter.getBoundingClientRect();
       const s = el => getComputedStyle(el);
       return {
@@ -129,6 +131,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
         viewportClientHeight: viewport.clientHeight,
         viewportScrollHeight: viewport.scrollHeight,
         bubbleRect: { x: bubbleBox.x, y: bubbleBox.y, width: bubbleBox.width, height: bubbleBox.height },
+        delRect: { x: delBox.x, y: delBox.y, width: delBox.width, height: delBox.height },
         counterRect: { x: counterBox.x, y: counterBox.y, width: counterBox.width, height: counterBox.height },
       };
     });
@@ -153,6 +156,12 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       width: 24,
       height: 16,
     };
+    const delBgClip = {
+      x: Math.round(metrics.delRect.x + 28),
+      y: Math.round(metrics.delRect.y + 4),
+      width: 32,
+      height: Math.max(4, Math.round(metrics.delRect.height - 8)),
+    };
     const counterBgClip = {
       x: Math.round(metrics.counterRect.x + 4),
       y: Math.round(metrics.counterRect.y + 2),
@@ -164,6 +173,8 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       const style = Object.assign(document.createElement("style"), { id: "probe-hide-live-text" });
       style.textContent = `
         [data-live-progress-bubble] * { visibility: hidden !important; }
+        [data-live-progress-bubble] [data-live-progress-delegation] { visibility: visible !important; }
+        [data-live-progress-bubble] [data-live-progress-delegation] * { visibility: hidden !important; }
         [data-live-progress-bubble] .live-progress-delegation-counter { visibility: visible !important; color: transparent !important; }
       `;
       document.head.appendChild(style);
@@ -172,6 +183,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
 
     const surfacePixels = await readPixels(page, bubbleInnerClip);
     const outsidePixels = await readPixels(page, outsideClip);
+    const delPixels = await readPixels(page, delBgClip);
     const counterPixels = await readPixels(page, counterBgClip);
 
     await page.evaluate(() => document.getElementById("probe-hide-live-text").remove());
@@ -184,6 +196,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
     ];
     const surfaceBg = avgRgb(surfacePixels);
     const outsideBg = avgRgb(outsidePixels);
+    const delBg = avgRgb(delPixels);
     const counterBg = avgRgb(counterPixels);
 
     const fgContrast = (css, bgRgb) => {
@@ -198,6 +211,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       thinking: fgContrast(metrics.thinkingColor, surfaceBg),
       normalStep: fgContrast(metrics.normalStepColor, surfaceBg),
       icon: fgContrast(metrics.iconColor, surfaceBg),
+      delLabel: fgContrast(metrics.delLabelColor, delBg),
       delCounter: fgContrast(metrics.delCounterColor, counterBg),
       border: fgContrast(metrics.borderColor, outsideBg),
     };
@@ -206,6 +220,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
     assert.ok(ratios.meta >= 4.5, `${scheme} meta contrast ${ratios.meta}`);
     assert.ok(ratios.thinking >= 4.5, `${scheme} thinking contrast ${ratios.thinking}`);
     assert.ok(ratios.normalStep >= 4.5, `${scheme} step contrast ${ratios.normalStep}`);
+    assert.ok(ratios.delLabel >= 4.5, `${scheme} delegation label contrast ${ratios.delLabel}`);
     assert.ok(ratios.delCounter >= 4.5, `${scheme} counter contrast ${ratios.delCounter}`);
     assert.ok(ratios.icon >= 3.0, `${scheme} icon contrast ${ratios.icon}`);
     assert.ok(ratios.border >= 3.0, `${scheme} border contrast ${ratios.border}`);

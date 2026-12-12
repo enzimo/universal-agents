@@ -426,3 +426,105 @@ async def test_strands_turn_wires_is_team_lead_into_activity_callback() -> None:
     assert [e["activity_type"] for e in lead_emitted] == [TaskActivityType.THINKING]
     assert lead_emitted[0]["user_visible"] is False
     assert worker_emitted == []
+
+
+def test_overflow_trimming_blocks_secret_at_2048_char_seam_and_preserves_code_fence_parity() -> None:
+    """F1: 2048-char buffer overflow preserves seam lookback and >2KB code fence parity."""
+
+    # Case 1: secret spanning the 2048-char overflow boundary is blocked and suppressed.
+    clock_a = _FakeClock()
+    emitted_a: list[dict] = []
+    cb_a = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted_a.append(kw),
+        task_id="task-f1-seam",
+        is_team_lead=True,
+        monotonic=clock_a,
+    )
+    # Place a JWT right across the 2048-char trim seam (no sentence boundary, single burst).
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    prefix = "word " * 100  # 500 chars
+    tail_pad = " trailing" * 260  # > 2048 chars after the JWT so cut lands near the JWT
+    cb_a(reasoningText=prefix + jwt + tail_pad)
+    clock_a.advance(2.0)
+    cb_a(reasoningText=" safe follow-up prose after overflow.")
+    cb_a(complete=True)
+    combined_a = " ".join(e["summary"] for e in emitted_a)
+    assert "eyJhbGciOiJIUzI1Ni" not in combined_a
+    assert "SflKxwRJSMeKKF2Q" not in combined_a
+    assert emitted_a == []
+
+    # Case 2: >2048-char fenced code block never emits code interior and preserves fence parity.
+    clock_b = _FakeClock()
+    emitted_b: list[dict] = []
+    cb_b = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted_b.append(kw),
+        task_id="task-f1-fence",
+        is_team_lead=True,
+        monotonic=clock_b,
+    )
+    cb_b(reasoningText="Inspecting template before editing.\n```python\n")
+    for idx in range(180):
+        cb_b(reasoningText=f"secret_code_line_{idx} = 'internal_code_payload_{idx}'\n")
+        if idx % 40 == 0:
+            clock_b.advance(2.0)
+    # Close the >2KB code block, emit normal prose, then open a second code block.
+    clock_b.advance(2.0)
+    cb_b(reasoningText="```\nReady to summarize findings for the user.\n```bash\necho second_hidden_block\n```")
+    cb_b(complete=True)
+
+    summaries = [e["summary"] for e in emitted_b]
+    joined = " ".join(summaries)
+    assert "secret_code_line_" not in joined
+    assert "internal_code_payload_" not in joined
+    assert "second_hidden_block" not in joined
+    assert any("Ready to summarize findings for the user." in s for s in summaries)
+
+
+def test_timed_mid_sentence_flush_holds_back_split_card_number_and_iban() -> None:
+    """F2: space-separated payment card numbers and IBANs split across timed deltas never leak."""
+
+    # Payment card (valid Luhn Visa: 4532 0151 1283 0366) split across mid-sentence timed deltas.
+    clock_card = _FakeClock()
+    emitted_card: list[dict] = []
+    cb_card = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted_card.append(kw),
+        task_id="task-f2-card",
+        is_team_lead=True,
+        monotonic=clock_card,
+    )
+    cb_card(reasoningText="Reviewing recent billing invoices for this account. ")
+    clock_card.advance(2.0)
+    cb_card(reasoningText="Checking card 4532 0151 1283 ")
+    clock_card.advance(2.0)
+    cb_card(reasoningText="0366 before replying.")
+    cb_card(complete=True)
+    card_joined = " ".join(e["summary"] for e in emitted_card)
+    assert "4532" not in card_joined
+    assert "0151" not in card_joined
+    assert "1283" not in card_joined
+    assert "0366" not in card_joined
+
+    # Space-separated IBAN (valid mod-97 DE89 3704 0044 0532 0130 00) split across timed deltas.
+    clock_iban = _FakeClock()
+    emitted_iban: list[dict] = []
+    cb_iban = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted_iban.append(kw),
+        task_id="task-f2-iban",
+        is_team_lead=True,
+        monotonic=clock_iban,
+    )
+    cb_iban(reasoningText="Reviewing payout configuration for this vendor. ")
+    clock_iban.advance(2.0)
+    cb_iban(reasoningText="Verifying IBAN DE89 3704 0044 0532 ")
+    clock_iban.advance(2.0)
+    cb_iban(reasoningText="0130 00 for settlement.")
+    cb_iban(complete=True)
+    iban_joined = " ".join(e["summary"] for e in emitted_iban)
+    assert "DE89" not in iban_joined
+    assert "3704" not in iban_joined
+    assert "0532" not in iban_joined
+    assert "0130" not in iban_joined

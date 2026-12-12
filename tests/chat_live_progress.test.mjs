@@ -882,3 +882,152 @@ test("C19: cross-tab storage event stops polling immediately without writing bac
   assert.equal(setItemCalls, 0);
   assert.deepEqual(enabledChanges, [false, true]);
 });
+
+test("F4: unchanged 2s poll does not rewrite dom.title.textContent inside aria-live header", async () => {
+  const { doc, browser } = makeFakeDocument();
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+
+  const payloads = [
+    {
+      active: true,
+      delegated_total: 2,
+      delegated_responded: 0,
+      steps: [{ id: "s1", kind: "thinking", summary: "Waiting on specialists." }],
+    },
+    {
+      active: true,
+      delegated_total: 2,
+      delegated_responded: 0,
+      steps: [{ id: "s1", kind: "thinking", summary: "Waiting on specialists." }],
+    },
+    {
+      active: true,
+      delegated_total: 2,
+      delegated_responded: 2,
+      steps: [{ id: "s1", kind: "thinking", summary: "Ready to synthesize." }],
+    },
+  ];
+  let idx = 0;
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch() {
+        return jsonResponse(payloads[Math.min(idx++, payloads.length - 1)]);
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-f4", busy: true, serverBusy: true }),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+
+  const root = controller.getElement();
+  const titleEl = root.querySelectorAll((n) => n.classList.contains("live-progress-title"))[0];
+  assert.equal(titleEl.textContent, "Delegating");
+
+  // Wrap titleEl.textContent setter to count writes across unchanged vs changed polls.
+  let titleWrites = 0;
+  let backingText = titleEl.textContent;
+  Object.defineProperty(titleEl, "textContent", {
+    get() {
+      return backingText;
+    },
+    set(val) {
+      titleWrites += 1;
+      backingText = String(val ?? "");
+    },
+    configurable: true,
+  });
+
+  // Poll 2 has identical title ("Delegating") -> zero textContent writes (F4).
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(titleWrites, 0, "unchanged poll must not mutate dom.title.textContent");
+
+  // Poll 3 transitions title ("Delegating" -> "Synthesizing") -> exactly one write.
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(titleWrites, 1);
+  assert.equal(titleEl.textContent, "Synthesizing");
+});
+
+test("F6: active=false while busy stays true clears steps and resets followBottom for the next active run", async () => {
+  const { doc, browser } = makeFakeDocument({ reducedMotion: true, uiMotion: "off" });
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+
+  const payloads = [
+    {
+      active: true,
+      delegated_total: 0,
+      delegated_responded: 0,
+      steps: [
+        { id: "old-1", kind: "thinking", summary: "Run 1 step 1." },
+        { id: "old-2", kind: "step", summary: "Run 1 step 2." },
+      ],
+    },
+    {
+      active: false,
+      delegated_total: 0,
+      delegated_responded: 0,
+      steps: [],
+    },
+    {
+      active: true,
+      delegated_total: 0,
+      delegated_responded: 0,
+      steps: [{ id: "new-1", kind: "thinking", summary: "Run 2 fresh step." }],
+    },
+  ];
+  let idx = 0;
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch() {
+        return jsonResponse(payloads[Math.min(idx++, payloads.length - 1)]);
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-f6", busy: true, serverBusy: true }),
+  });
+
+  // Run 1 active -> user scrolls up so followBottom becomes false.
+  controller.sync();
+  await flushMicrotasks();
+  const viewport = controller.getElement().querySelectorAll(
+    (n) => n.hasAttribute("data-live-progress-viewport"),
+  )[0];
+  viewport.clientHeight = 100;
+  viewport.scrollHeight = 240;
+  viewport.scrollTop = 140;
+  viewport.dispatchEvent("scroll");
+  viewport.scrollTop = 20;
+  viewport.dispatchEvent("scroll");
+  assert.equal(controller.getState().followBottom, false);
+
+  // Poll 2 returns active: false while busy stays true -> hides bubble AND resets followBottom=true (F6).
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(controller.isVisible(), false);
+  assert.equal(controller.getState().followBottom, true);
+
+  // Poll 3 starts Run 2 active: true -> renders only Run 2 steps and auto-scrolls to bottom.
+  viewport.scrollHeight = 260;
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(controller.isVisible(), true);
+  assert.equal(controller.getState().followBottom, true);
+  assert.equal(viewport.scrollTop, 160);
+  const stepTexts = controller.getElement()
+    .querySelectorAll((n) => n.hasAttribute("data-step-id"))
+    .map((n) => n.textContent);
+  assert.deepEqual(stepTexts, ["Run 2 fresh step."]);
+});

@@ -214,7 +214,7 @@ class WebChatLiveProgressService:
         self._cache: OrderedDict[
             tuple[str, str], tuple[float, str | None, WebChatLiveProgressV1]
         ] = OrderedDict()
-        self._in_flight: dict[tuple[str, str], asyncio.Task[WebChatLiveProgressV1]] = {}
+        self._in_flight: dict[tuple[str, str, str | None], asyncio.Task[WebChatLiveProgressV1]] = {}
         # root_task_id -> None (delegation observed from collector, no tasks.progress yet)
         # or (delegated_total, delegated_responded) sticky from last tasks.progress answer (C03).
         self._delegation_roots: OrderedDict[str, tuple[int, int] | None] = OrderedDict()
@@ -370,7 +370,12 @@ class WebChatLiveProgressService:
             session_key=session.session_key,
             conversation_id=session.conversation_id,
         )
-        is_awaiting = session.session_key in self._awaiting_reply_session_keys()
+        is_awaiting = False
+        if running is None:
+            # Only check awaiting-reply sessions when no running request row is found,
+            # and offload the synchronous store lookup off the event loop (F3).
+            awaiting_keys = await asyncio.to_thread(self._awaiting_reply_session_keys)
+            is_awaiting = session.session_key in awaiting_keys
         cache_key = (owner_canonical_user_id, session.session_key)
         if running is None and not is_awaiting:
             self._cache.pop(cache_key, None)
@@ -401,7 +406,8 @@ class WebChatLiveProgressService:
             ):
                 return cached_snapshot
 
-        existing_task = self._in_flight.get(cache_key)
+        in_flight_key = (owner_canonical_user_id, session.session_key, root_task_id)
+        existing_task = self._in_flight.get(in_flight_key)
         if existing_task is not None and not existing_task.done():
             return await asyncio.shield(existing_task)
 
@@ -414,11 +420,20 @@ class WebChatLiveProgressService:
                 root_task_id=root_task_id,
             )
         )
-        self._in_flight[cache_key] = task
+        self._in_flight[in_flight_key] = task
 
         def _clear_in_flight(done_task: asyncio.Task[WebChatLiveProgressV1]) -> None:
-            if self._in_flight.get(cache_key) is done_task:
-                self._in_flight.pop(cache_key, None)
+            if self._in_flight.get(in_flight_key) is done_task:
+                self._in_flight.pop(in_flight_key, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    self._logger.debug(
+                        "In-flight live progress task failed. "
+                        "event=web_chat_live_progress_in_flight_failed session_key=%s error=%s",
+                        session.session_key,
+                        exc,
+                    )
 
         task.add_done_callback(_clear_in_flight)
         return await asyncio.shield(task)
