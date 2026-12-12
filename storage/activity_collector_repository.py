@@ -8,7 +8,7 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, List, Optional, Protocol
+from typing import Any, List, Optional, Protocol, Sequence
 
 from .backends import STORAGE_BACKEND_POSTGRES
 
@@ -73,6 +73,14 @@ class ActivityCollectorHealth:
     latest_created_at: Optional[str]
 
 
+@dataclass(frozen=True)
+class RootDelegationSummary:
+    conversation_id: Optional[str]
+    stage: Optional[str]
+    delegated_total: int
+    delegated_responded: int
+
+
 class ActivityCollectorRepository(Protocol):
     def upsert_events(self, events: List[TaskActivityEvent]) -> int: ...
 
@@ -85,7 +93,34 @@ class ActivityCollectorRepository(Protocol):
         top_level_task_id: Optional[str] = None,
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        exclude_activity_types: Optional[Sequence[str]] = None,
     ) -> List[TaskActivityEvent]: ...
+
+    def list_lead_progress_events(
+        self,
+        *,
+        top_level_task_id: str,
+        lead_step_types: Sequence[str],
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 30,
+    ) -> List[TaskActivityEvent]: ...
+
+    def summarize_root_delegations(
+        self,
+        *,
+        top_level_task_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> RootDelegationSummary: ...
+
+    def find_latest_top_level_task_id(
+        self,
+        *,
+        conversation_id: str,
+        team_id: Optional[str] = None,
+        created_after: Optional[str] = None,
+    ) -> Optional[str]: ...
 
     def get_health(self) -> ActivityCollectorHealth: ...
 
@@ -160,6 +195,7 @@ class _RelationalActivityCollectorRepository:
         top_level_task_id: Optional[str] = None,
         objective_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        exclude_activity_types: Optional[Sequence[str]] = None,
     ) -> List[TaskActivityEvent]:
         query_parts = [f"SELECT {_SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1"]
         params: list[object] = []
@@ -178,6 +214,11 @@ class _RelationalActivityCollectorRepository:
         if agent_id:
             query_parts.append(f"AND agent_id = {self._dialect.bind}")
             params.append(agent_id)
+        excluded = [str(value).strip() for value in (exclude_activity_types or ()) if str(value).strip()]
+        if excluded:
+            placeholders = ", ".join(self._dialect.bind for _ in excluded)
+            query_parts.append(f"AND activity_type NOT IN ({placeholders})")
+            params.extend(excluded)
         query_parts.append(f"ORDER BY created_at DESC, sequence DESC LIMIT {self._dialect.bind}")
         params.append(max(1, int(limit)))
         try:
@@ -187,6 +228,182 @@ class _RelationalActivityCollectorRepository:
         except Exception as exc:
             self._logger.error("Failed to query activity events: %s", exc)
             return []
+
+    def list_lead_progress_events(
+        self,
+        *,
+        top_level_task_id: str,
+        lead_step_types: Sequence[str],
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+        limit: int = 30,
+    ) -> List[TaskActivityEvent]:
+        """Return the newest ``limit`` TeamLead progress events in SQL so chatty workers cannot evict them (C12)."""
+
+        step_types = [str(value).strip() for value in lead_step_types if str(value).strip()]
+        if not top_level_task_id or not step_types:
+            return []
+        bind = self._dialect.bind
+        placeholders = ", ".join(bind for _ in step_types)
+        query_parts = [
+            f"SELECT {_SELECT_EVENT_COLUMNS} FROM activity_events",
+            f"WHERE top_level_task_id = {bind}",
+        ]
+        params: list[object] = [top_level_task_id]
+        if team_id:
+            query_parts.append(f"AND team_id = {bind}")
+            params.append(team_id)
+        if conversation_id:
+            query_parts.append(
+                f"AND (conversation_id IS NULL OR conversation_id = '' OR conversation_id = {bind})"
+            )
+            params.append(conversation_id)
+        query_parts.append(f"AND activity_type IN ({placeholders})")
+        params.extend(step_types)
+        # Structural lead rule (C02): root task events (THINKING allowed with user_visible=0)
+        # OR direct lead DELEGATED events whose parent_task_id is the root.
+        query_parts.append(
+            f"AND ((task_id = {bind} AND (activity_type = 'thinking' OR user_visible = 1)) "
+            f"OR (activity_type = 'delegated' AND parent_task_id = {bind} AND user_visible = 1))"
+        )
+        params.extend([top_level_task_id, top_level_task_id])
+        query_parts.append(f"ORDER BY created_at DESC, sequence DESC LIMIT {bind}")
+        params.append(max(1, int(limit)))
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(" ".join(query_parts), params).fetchall()
+            return [_event_from_row(row) for row in rows]
+        except Exception as exc:
+            self._logger.error("Failed to query TeamLead progress events: %s", exc)
+            return []
+
+    def summarize_root_delegations(
+        self,
+        *,
+        top_level_task_id: str,
+        team_id: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> RootDelegationSummary:
+        """Compute root stage and direct-child delegation counts in SQL without a fixed worker-crowded window (C12)."""
+
+        if not top_level_task_id:
+            return RootDelegationSummary(None, None, 0, 0)
+        bind = self._dialect.bind
+        base_clauses = [f"top_level_task_id = {bind}"]
+        base_params: list[object] = [top_level_task_id]
+        if team_id:
+            base_clauses.append(f"team_id = {bind}")
+            base_params.append(team_id)
+        if conversation_id:
+            base_clauses.append(
+                f"(conversation_id IS NULL OR conversation_id = '' OR conversation_id = {bind})"
+            )
+            base_params.append(conversation_id)
+        where_base = " AND ".join(base_clauses)
+
+        root_sql = (
+            f"SELECT conversation_id, stage FROM activity_events "
+            f"WHERE {where_base} AND task_id = {bind} "
+            f"ORDER BY created_at DESC, sequence DESC LIMIT 1"
+        )
+        child_sql = (
+            f"SELECT task_id, parent_task_id, activity_type, stage, details_json, conversation_id "
+            f"FROM activity_events WHERE {where_base} "
+            f"AND ((parent_task_id = {bind} AND activity_type = 'delegated') "
+            f"OR (task_id != {bind} AND (activity_type IN ('completed', 'failed', 'cancelled') "
+            f"OR stage IN ('completed', 'failed', 'cancelled'))))"
+        )
+        try:
+            with self._connect() as conn:
+                root_row = conn.execute(root_sql, [*base_params, top_level_task_id]).fetchone()
+                child_rows = conn.execute(
+                    child_sql, [*base_params, top_level_task_id, top_level_task_id]
+                ).fetchall()
+        except Exception as exc:
+            self._logger.error("Failed to summarize root delegations: %s", exc)
+            return RootDelegationSummary(conversation_id, None, 0, 0)
+
+        resolved_conv = conversation_id
+        root_stage: Optional[str] = None
+        if root_row is not None:
+            if not resolved_conv and root_row[0]:
+                resolved_conv = str(root_row[0]).strip() or None
+            root_stage = str(root_row[1]).strip() if root_row[1] else None
+
+        direct_children: set[str] = set()
+        terminal_tasks: set[str] = set()
+        terminal_names = {"completed", "failed", "cancelled"}
+        for row in child_rows:
+            task_id = str(row[0] or "").strip()
+            parent_task_id = str(row[1] or "").strip()
+            activity_type = str(row[2] or "").strip()
+            stage = str(row[3] or "").strip()
+            raw_details = row[4]
+            row_conv = str(row[5] or "").strip() or None
+            if not resolved_conv and row_conv:
+                resolved_conv = row_conv
+            if activity_type == "delegated" and parent_task_id == top_level_task_id:
+                subtask_id = ""
+                if isinstance(raw_details, str) and raw_details.strip():
+                    try:
+                        parsed = json.loads(raw_details)
+                        if isinstance(parsed, dict):
+                            subtask_id = str(parsed.get("subtask_id") or "").strip()
+                    except json.JSONDecodeError:
+                        subtask_id = ""
+                child_id = subtask_id or task_id
+                if child_id and child_id != top_level_task_id:
+                    direct_children.add(child_id)
+            elif parent_task_id == top_level_task_id and task_id and task_id != top_level_task_id:
+                direct_children.add(task_id)
+            if task_id and task_id != top_level_task_id and (
+                activity_type in terminal_names or stage in terminal_names
+            ):
+                terminal_tasks.add(task_id)
+
+        responded_children = direct_children & terminal_tasks
+        return RootDelegationSummary(
+            conversation_id=resolved_conv,
+            stage=root_stage,
+            delegated_total=len(direct_children),
+            delegated_responded=len(responded_children),
+        )
+
+    def find_latest_top_level_task_id(
+        self,
+        *,
+        conversation_id: str,
+        team_id: Optional[str] = None,
+        created_after: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve the newest root task id for ``conversation_id`` within a bounded time window."""
+
+        normalized_conv = str(conversation_id or "").strip()
+        if not normalized_conv:
+            return None
+        query_parts = [
+            "SELECT top_level_task_id FROM activity_events",
+            "WHERE top_level_task_id IS NOT NULL AND top_level_task_id != ''",
+        ]
+        params: list[object] = []
+        if created_after:
+            query_parts.append(f"AND created_at >= {self._dialect.bind}")
+            params.append(created_after)
+        if team_id:
+            query_parts.append(f"AND team_id = {self._dialect.bind}")
+            params.append(team_id)
+        query_parts.append(f"AND conversation_id = {self._dialect.bind}")
+        params.append(normalized_conv)
+        query_parts.append("ORDER BY created_at DESC, sequence DESC LIMIT 1")
+        try:
+            with self._connect() as conn:
+                row = conn.execute(" ".join(query_parts), params).fetchone()
+            if not row or not row[0]:
+                return None
+            return str(row[0]).strip() or None
+        except Exception as exc:
+            self._logger.error("Failed to resolve latest top_level_task_id for conversation: %s", exc)
+            return None
 
     def get_health(self) -> ActivityCollectorHealth:
         try:

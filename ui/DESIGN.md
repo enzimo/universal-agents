@@ -2984,3 +2984,44 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
 - An access request announcement goes only to the chat chosen for it (see Access
   Requests in Chat Channels). Live Chat delivery does not copy another channel's
   announcements into this transcript.
+
+### Live Working Status bubble
+
+- While the currently viewed thread is busy (reply wait, server busy mark, or
+  open request), Web Chat can show a temporary **Live Working Status** bubble
+  (`chat_live_progress.mjs`) as the last item inside `#message-list` beneath the
+  latest message. It is never persisted in the transcript and disappears cleanly
+  once the request finishes.
+- **Visual design and contrast:** The bubble uses a faint `1.5 px` dotted
+  outline, a bounded scrolling viewport (`max-height: 11.5 rem`,
+  `overflow-anchor: none`), and a soft top scroll fade (`mask-image` when
+  scrolled). Text holds at least `4.5:1` contrast and icons plus the dotted
+  border hold at least `3:1` contrast against the rendered surface in both
+  diffuse light and dark metallic themes (verified in Chromium by
+  `tests/web_chat_live_progress_probe.cjs`).
+- **Content and hierarchy:**
+  - Concise header showing `Working`, `Delegating`, or `Synthesizing` with a
+    small status dot that pulses only when reduced motion is not requested and
+    **Interface Animation** (`data-ui-motion="on"`) is enabled.
+  - Dedicated delegation row when TeamLead has delegated work:
+    `Delegated work to N agents` with a `Responded: X/N` counter pill.
+  - Scrollable list of condensed TeamLead-only steps (`thinking`, tool phase,
+    and delegation steps) with minimalist inline SVG icons (`createElementNS`)
+    and plain `textContent` rendering. When a model does not stream reasoning
+    tokens, the bubble still shows TeamLead tool phases and delegation counters
+    without fabricating fallback prose.
+  - Screen readers hear only the concise header and delegation summary
+    (`role="status"`, `aria-live="polite"`); the scrolling step list sets
+    `aria-live="off"` so thoughts can be read on demand without interrupting
+    every two seconds.
+- **Scroll and lifecycle:** New steps smoothly auto-scroll to the bottom when
+  motion is enabled (instant jump when reduced motion or **Interface Animation**
+  is off), and immediately yield whenever the person scrolls up to read earlier
+  steps. Interim messages (such as plan progress notices, access reviews, or
+  credential cards) arriving while the thread is still busy insert above the
+  same bubble DOM node via `replaceChildrenKeeping` without clearing it.
+- **Per-browser toggle:** Settings -> Appearance includes a **Live Working
+  Status** switch (`localStorage` key `ua.webchat.liveWorkingStatus.v1`, ON by
+  default, never written to `/api/web-chat/appearance`). Switching it OFF
+  immediately hides the bubble, stops all `/live-progress` polling in the active
+  tab, and propagates to other open tabs via the browser `storage` event.

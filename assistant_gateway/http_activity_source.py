@@ -67,6 +67,37 @@ class HttpGatewayActivitySource:
         recent_activity = payload.get("recent_activity")
         return list(recent_activity) if isinstance(recent_activity, list) else []
 
+    async def fetch_conversation_progress(
+        self,
+        *,
+        top_level_task_id: str,
+        conversation_id: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=self._timeout)
+        params: dict[str, str] = {
+            "top_level_task_id": str(top_level_task_id),
+            "limit": str(max(1, min(100, int(limit)))),
+        }
+        if conversation_id:
+            params["conversation_id"] = str(conversation_id)
+        async with self._session.get(
+            f"{self._base_url}/api/user/conversation-progress",
+            params=params,
+            headers={"Authorization": f"Bearer {self._token}"},
+        ) as response:
+            if response.status >= 300:
+                raise RuntimeError(
+                    f"activity collector returned HTTP {response.status}"
+                )
+            payload = await response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError("activity collector returned a non-object response")
+        return payload
+
     async def close(self) -> None:
         if self._session is not None:
             await self._session.close()

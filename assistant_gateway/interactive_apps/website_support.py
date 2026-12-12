@@ -156,6 +156,7 @@ WEB_CHAT_MODULE_ASSETS = (
     "chat_diagnostics.mjs",
     "chat_runtime_views.mjs",
     "chat_live_events.mjs",
+    "chat_live_progress.mjs",
     "chat_attention.mjs",
     "chat_links.mjs",
     "chat_access_review.mjs",

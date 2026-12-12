@@ -10584,3 +10584,217 @@ dialog::after {
     to { opacity: 1; }
   }
 }
+
+/* ---------- Live TeamLead working/thinking & delegation progress bubble ----------
+   Temporary status bubble mounted beneath the latest message while TeamLead
+   is busy (chat_live_progress.mjs). Subtle dotted outline, bounded height with
+   a soft top scroll fade, and WCAG AA contrast in both diffuse light and dark
+   metallic themes. Motion stays strictly inside prefers-reduced-motion:
+   no-preference and :root[data-ui-motion="on"]. */
+.live-progress-bubble {
+  justify-self: start;
+  width: min(740px, 88%);
+  max-width: min(875px, 88%);
+  display: grid;
+  gap: 8px;
+  padding: 11px 14px;
+  border: 1.5px dotted rgba(16, 32, 28, 0.76);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.42;
+  backdrop-filter: blur(8px) saturate(112%);
+}
+
+.live-progress-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.live-progress-indicator-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #075985;
+}
+
+.live-progress-title {
+  font-weight: 760;
+  font-size: 0.82rem;
+  letter-spacing: 0.01em;
+  color: var(--ink);
+}
+
+.live-progress-meta {
+  margin-left: auto;
+  font-size: 0.74rem;
+  font-weight: 640;
+  color: #26413a;
+}
+
+.live-progress-delegation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 6px 9px;
+  border: 1px solid rgba(7, 89, 133, 0.34);
+  border-radius: 8px;
+  background: rgba(7, 89, 133, 0.09);
+  color: #07476b;
+  font-size: 0.8rem;
+  font-weight: 660;
+}
+
+.live-progress-delegation[hidden] {
+  display: none;
+}
+
+.live-progress-delegation-icon {
+  display: inline-flex;
+  align-items: center;
+  color: #075985;
+}
+
+.live-progress-delegation-label {
+  color: #07476b;
+}
+
+.live-progress-delegation-counter {
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid rgba(7, 89, 133, 0.42);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #07476b;
+  font-size: 0.75rem;
+  font-weight: 760;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-progress-viewport {
+  max-height: 11.5rem;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-right: 4px;
+}
+
+.live-progress-viewport.has-top-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 22px, #000 100%);
+}
+
+.live-progress-steps {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.live-progress-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink);
+}
+
+.live-progress-step.is-thinking,
+.live-progress-step.is-placeholder {
+  color: #26413a;
+}
+
+.live-progress-step-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  color: #1d4b57;
+}
+
+.live-progress-step.is-delegation .live-progress-step-icon {
+  color: #075985;
+}
+
+.live-progress-icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.live-progress-step-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Dark metallic theme overrides (WCAG AA >= 4.5:1 text, >= 3:1 border/icons). */
+:root[data-color-mode="dark"] .live-progress-bubble {
+  border-color: rgba(173, 193, 200, 0.56);
+  background: rgba(11, 21, 27, 0.74);
+  color: var(--ink);
+}
+
+:root[data-color-mode="dark"] .live-progress-indicator-dot {
+  background: #e8c27a;
+}
+
+:root[data-color-mode="dark"] .live-progress-meta {
+  color: #c4d5dc;
+}
+
+:root[data-color-mode="dark"] .live-progress-delegation {
+  border-color: rgba(232, 194, 122, 0.44);
+  background: rgba(232, 194, 122, 0.14);
+  color: #f3d9a4;
+}
+
+:root[data-color-mode="dark"] .live-progress-delegation-icon,
+:root[data-color-mode="dark"] .live-progress-step.is-delegation .live-progress-step-icon {
+  color: #e8c27a;
+}
+
+:root[data-color-mode="dark"] .live-progress-delegation-label {
+  color: #f3d9a4;
+}
+
+:root[data-color-mode="dark"] .live-progress-delegation-counter {
+  border-color: rgba(232, 194, 122, 0.52);
+  background: rgba(11, 21, 27, 0.72);
+  color: #f7e4bc;
+}
+
+:root[data-color-mode="dark"] .live-progress-step.is-thinking,
+:root[data-color-mode="dark"] .live-progress-step.is-placeholder {
+  color: #c4d5dc;
+}
+
+:root[data-color-mode="dark"] .live-progress-step-icon {
+  color: #c9d9df;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-ui-motion="on"] .live-progress-indicator-dot {
+    animation: live-progress-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+@keyframes live-progress-pulse {
+  0%,
+  100% {
+    transform: scale(0.88);
+    opacity: 0.78;
+  }
+
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}

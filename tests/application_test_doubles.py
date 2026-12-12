@@ -457,8 +457,28 @@ class WebsiteApplicationDouble(CoreApplicationDouble):
             authorizer=private_authorizer,
             team_id=self._config.manager.team_id,
         )
+        from assistant_gateway.application.web_chat_live_progress import (
+            WebChatLiveProgressService,
+        )
+
+        async def _live_awaiting_reply_sessions() -> frozenset[str]:
+            return frozenset(getattr(candidate, "sessions_awaiting_reply", ()))
+
+        self._live_progress = WebChatLiveProgressService(
+            session_repository=candidate.session_repository,
+            request_repository=candidate.request_repository,
+            private_authorizer=private_authorizer,
+            team_id=self._config.manager.team_id,
+            awaiting_reply_session_keys=_live_awaiting_reply_sessions,
+            activity_source=getattr(candidate, "activity_source", None),
+            task_progress=getattr(candidate, "task_progress_query", None),
+        )
         candidate._transcript_service = transcript_service
         self._typed_facets = _LegacyTypedFacetDouble(candidate)
+
+    @property
+    def live_progress(self):
+        return self._live_progress
 
     @property
     def identity(self):

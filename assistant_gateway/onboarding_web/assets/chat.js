@@ -12,6 +12,7 @@ import { setAssistantName } from "./chat_assistant_name.mjs";
 import { createSignInGreeting } from "./chat_sign_in.mjs";
 import { createRuntimeViews } from "./chat_runtime_views.mjs";
 import { createLiveEvents } from "./chat_live_events.mjs";
+import { createLiveProgressController } from "./chat_live_progress.mjs";
 import { createChatAttention } from "./chat_attention.mjs";
 import { KNOWLEDGE_VIEW, readChatPageLink, readWorkspaceFileLink } from "./chat_links.mjs";
 import { isAccessReviewMessage } from "./chat_access_review.mjs";
@@ -102,9 +103,46 @@ const attention = createChatAttention({
     saveThreads(); renderThreads(); renderMessages(); ensureActiveThreadHistory();
   },
 });
-const appearance = createAppearance({ appearanceState, sharedState, lifecycle, requestClient, operations: { handleUnauthorizedResponse: (...args) => authentication.handleUnauthorizedResponse(...args) } });
+const liveProgress = createLiveProgressController({
+  browser: window,
+  document,
+  lifecycle,
+  requestClient,
+  getContext: () => {
+    const thread = activeThread();
+    // Match the server's running-request window (including after a gateway restart
+    // or long reply wait when serverRequestOpen stays true without busy_session_keys, C16).
+    const activeWork = Boolean(thread && (threadIsBusy(thread) || thread.serverRequestOpen));
+    return {
+      authenticated: Boolean(sharedState.authSessionActive),
+      sessionKey: thread && thread.sessionKey ? thread.sessionKey : "",
+      busy: activeWork,
+      serverBusy: Boolean(thread && (thread.serverBusy || thread.serverRequestOpen)),
+    };
+  },
+  onVisibilityChange: () => renderMessages(),
+  onEnabledChange: enabled => {
+    const toggle = document.querySelector('input[data-setting="live-working-status"]');
+    if (toggle && toggle.checked !== Boolean(enabled)) {
+      toggle.checked = Boolean(enabled);
+    }
+  },
+  onUnauthorized: response => authentication.handleUnauthorizedResponse(response),
+});
+shellState.liveProgress = liveProgress;
+const appearance = createAppearance({
+  appearanceState,
+  sharedState,
+  lifecycle,
+  requestClient,
+  operations: {
+    handleUnauthorizedResponse: (...args) => authentication.handleUnauthorizedResponse(...args),
+    getLiveWorkingStatus: () => liveProgress.isEnabled(),
+    setLiveWorkingStatus: enabled => liveProgress.setEnabled(enabled),
+  },
+});
 const diagnostics = createDiagnostics({ diagnosticsState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args) } });
-const authentication = createAuthentication({ authenticationState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args), clearOptimisticDeliveries: (...args) => clearOptimisticDeliveries(...args), clearPendingAttachments: (...args) => clearPendingAttachments(...args), clearThreadListOverlays: () => clearThreadListOverlays(), configurePrincipalState: (...args) => configurePrincipalState(...args), fetchSessions: (...args) => fetchSessions(...args), loadObjectives: (...args) => runtime_views.loadObjectives(...args), parseApiResponse: (...args) => parseApiResponse(...args), refreshContextDumpStatus: (...args) => diagnostics.refreshContextDumpStatus(...args), renderMessages: (...args) => renderMessages(...args), renderSettingsAppearance: (...args) => appearance.renderSettingsAppearance(...args), renderThreads: (...args) => renderThreads(...args), setAssistantName: (name) => setAssistantName(sharedState, document, name), showSignIn: () => signInGreeting.show(), stopSignIn: () => signInGreeting.stop(), startLiveEvents: () => { liveEvents.start(); activityMesh.start(); sharedState.settingsControls.startInboxCount(); }, stopLiveEvents: () => { liveEvents.stop(); attention.clear(); activityMesh.stop(); teamActivity.clear(); brokerCards.closeAll(); }, setObjectivesStatus: (...args) => runtime_views.setObjectivesStatus(...args) } });
+const authentication = createAuthentication({ authenticationState, sharedState, lifecycle, requestClient, operations: { activeThread: (...args) => activeThread(...args), clearOptimisticDeliveries: (...args) => clearOptimisticDeliveries(...args), clearPendingAttachments: (...args) => clearPendingAttachments(...args), clearThreadListOverlays: () => clearThreadListOverlays(), configurePrincipalState: (...args) => configurePrincipalState(...args), fetchSessions: (...args) => fetchSessions(...args), loadObjectives: (...args) => runtime_views.loadObjectives(...args), parseApiResponse: (...args) => parseApiResponse(...args), refreshContextDumpStatus: (...args) => diagnostics.refreshContextDumpStatus(...args), renderMessages: (...args) => renderMessages(...args), renderSettingsAppearance: (...args) => appearance.renderSettingsAppearance(...args), renderThreads: (...args) => renderThreads(...args), setAssistantName: (name) => setAssistantName(sharedState, document, name), showSignIn: () => signInGreeting.show(), stopSignIn: () => signInGreeting.stop(), startLiveEvents: () => { liveEvents.start(); activityMesh.start(); sharedState.settingsControls.startInboxCount(); liveProgress.sync(); }, stopLiveEvents: () => { liveEvents.stop(); liveProgress.stop(); attention.clear(); activityMesh.stop(); teamActivity.clear(); brokerCards.closeAll(); }, setObjectivesStatus: (...args) => runtime_views.setObjectivesStatus(...args) } });
 const runtime_views = createRuntimeViews({ runtime_viewsState, sharedState, lifecycle, requestClient, operations: { ensureRuntimeControlsSession: (...args) => authentication.ensureRuntimeControlsSession(...args), formatShortLocalTimestamp: (...args) => formatShortLocalTimestamp(...args), parseApiResponse: (...args) => parseApiResponse(...args), timestampElement: (...args) => timestampElement(...args), uiElement: (...args) => uiElement(...args) } });
 // The team's live status, carried by every live page and shown by the
 // activity mesh, Settings → Team and the Tasks view (team_activity.mjs).
@@ -1034,6 +1072,9 @@ function setThreadPending(thread, isPending) {
     }
     thread.pendingReply = Boolean(isPending);
     renderParallelSwitch();
+    if (typeof shellState !== "undefined" && shellState.liveProgress) {
+      shellState.liveProgress.sync();
+    }
   }
 
 // pendingReply is this page's own wait for a reply it sent; serverBusy is the
@@ -1126,6 +1167,9 @@ function applyThreadStates(payload) {
     if (busyChanged || openChanged) {
       renderParallelSwitch();
       renderActiveThreadCoordinationStatus();
+      if (typeof shellState !== "undefined" && shellState.liveProgress) {
+        shellState.liveProgress.sync();
+      }
     }
     // Redrawing the list replaces an open rename field; wait until it closes.
     // The revision stays stale, so the next page still reloads the list.
@@ -3352,6 +3396,13 @@ function renderMessages(options) {
         }
         nodes.push(createMessageBubble(item.value, thread));
       });
+    }
+    if (shellState.liveProgress) {
+      shellState.liveProgress.sync({ notify: false });
+      var liveProgressBubble = shellState.liveProgress.getElement();
+      if (liveProgressBubble) {
+        nodes.push(liveProgressBubble);
+      }
     }
     // Frames of cards no longer shown (the item left, another thread is open) close here.
     brokerCards.retainOnly(nodes.filter(function (node) {

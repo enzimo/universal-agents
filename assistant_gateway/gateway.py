@@ -1898,6 +1898,29 @@ class UserGateway:
         )
         from assistant_gateway.application.website_tasks import ThreadCoordinationCache
 
+        def awaiting_reply_sessions() -> frozenset[str]:
+            return self._request_service.session_keys_for(
+                self._manager_client.pending_response_correlation_ids()
+            )
+
+        async def awaiting_reply_sessions_async() -> frozenset[str]:
+            # Snapshot in-memory _response_queues on the event loop (C24), then
+            # offload only the SQLite request lookup to a worker thread (F3).
+            pending_ids = self._manager_client.pending_response_correlation_ids()
+            if not pending_ids:
+                return frozenset()
+            return await asyncio.to_thread(
+                self._request_service.session_keys_for,
+                pending_ids,
+            )
+
+        self._activity_source = (
+            activity_source or HttpGatewayActivitySource.from_gateway_config(config)
+        )
+        from assistant_gateway.application.web_chat_live_progress import (
+            WebChatLiveProgressService,
+        )
+
         website_sessions = WebsiteSessionApplication(
             sessions=self._session_service,
             session_repository=self.session_repository,
@@ -1907,13 +1930,21 @@ class UserGateway:
             manager_agent_id=config.manager.manager_agent_id,
             team_id=config.manager.team_id,
             # Sessions whose request still waits for the agent's reply.
-            awaiting_reply_session_keys=lambda: self._request_service.session_keys_for(
-                self._manager_client.pending_response_correlation_ids()
-            ),
+            awaiting_reply_session_keys=awaiting_reply_sessions,
             proactive_session_key=config.heartbeat.session_key,
             clock=self._clock,
             request_agents=self.request_agents,
             thread_coordination=ThreadCoordinationCache(website_team_commands, logger=logger),
+        )
+        website_live_progress = WebChatLiveProgressService(
+            session_repository=self.session_repository,
+            request_repository=self.request_repository,
+            private_authorizer=self._private_authorizer,
+            team_id=config.manager.team_id,
+            awaiting_reply_session_keys=awaiting_reply_sessions_async,
+            activity_source=self._activity_source,
+            task_progress=self._task_progress_service,
+            logger=logger,
         )
         website_operations = WebsiteOperationsApplication(
             team=self.team_presence,
@@ -2007,9 +2038,7 @@ class UserGateway:
                 person_changes=person_changes,
                 broker=self._secure_broker,
             ),
-        )
-        self._activity_source = (
-            activity_source or HttpGatewayActivitySource.from_gateway_config(config)
+            live_progress=website_live_progress,
         )
         activity_notice_routing = GatewayActivityNoticeRoutingApplication(
             sessions=self.session_repository,

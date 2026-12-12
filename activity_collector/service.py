@@ -8,7 +8,7 @@ import logging
 import hmac
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,7 +19,7 @@ from runtime_hosting.aiohttp import start_aiohttp_site
 from runtime_hosting.page_icon import favicon_link_tag
 from default_values import AGENT_DEFAULTS
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
-from custom_messages.enums import TaskActivityStage
+from custom_messages.enums import TaskActivityStage, TaskActivityType
 from storage.activity_collector_repository import (
     ActivityCollectorHealth,
     ActivityCollectorRepository,
@@ -36,6 +36,30 @@ from storage.retention_runner import (
 INGEST_TOKEN_HEADER = "X-Activity-Collector-Token"
 ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES = 1_048_576
 ACTIVITY_RETENTION_INTERVAL_SECONDS = 6 * 3600
+CONVERSATION_PROGRESS_DEFAULT_LIMIT = 30
+CONVERSATION_PROGRESS_MAX_LIMIT = 100
+CONVERSATION_PROGRESS_ROOT_LOOKUP_HOURS = 24
+_TERMINAL_ACTIVITY_STAGES = frozenset(
+    {
+        TaskActivityStage.COMPLETED,
+        TaskActivityStage.FAILED,
+        TaskActivityStage.CANCELLED,
+    }
+)
+_LEAD_STEP_ACTIVITY_TYPES = frozenset(
+    {
+        TaskActivityType.TASK_STARTED,
+        TaskActivityType.THINKING,
+        TaskActivityType.PLAN_UPDATED,
+        TaskActivityType.TOOL_PHASE,
+        TaskActivityType.DELEGATED,
+        TaskActivityType.WAITING_ON_AGENT,
+        TaskActivityType.WAITING_ON_USER,
+        TaskActivityType.RESUMED,
+        TaskActivityType.SYNTHESIZING,
+    }
+)
+_TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES = (TaskActivityType.THINKING.value,)
 
 
 @dataclass
@@ -258,6 +282,7 @@ class ActivityCollectorService:
         app.router.add_get("/api/user/team-summary", self._handle_user_summary)
         app.router.add_get("/api/user/recent-activity", self._handle_user_recent_activity)
         app.router.add_get("/api/user/objectives", self._handle_user_objectives)
+        app.router.add_get("/api/user/conversation-progress", self._handle_user_conversation_progress)
         app.router.add_get("/api/admin/agents", self._handle_admin_agents)
         app.router.add_get("/api/admin/tasks", self._handle_admin_tasks)
         app.router.add_get("/api/admin/objectives", self._handle_admin_objectives)
@@ -336,7 +361,8 @@ class ActivityCollectorService:
         event = TaskActivityEvent.model_validate(payload)
         inserted = self._repository.upsert_events([event])
         self._record_ingest(inserted=inserted, received=1)
-        self._broadcast_refresh()
+        if event.activity_type.value not in _TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES:
+            self._broadcast_refresh()
         return web.json_response({"accepted": 1, "inserted": inserted}, status=202)
 
     async def _handle_batch_events(self, request: web.Request) -> web.Response:
@@ -358,7 +384,10 @@ class ActivityCollectorService:
         events = [TaskActivityEvent.model_validate(item) for item in raw_events]
         inserted = self._repository.upsert_events(events)
         self._record_ingest(inserted=inserted, received=len(events))
-        self._broadcast_refresh()
+        # Skip dashboard SSE refreshes when every event in the batch is excluded
+        # from team-wide views (e.g. THINKING-only batches) (C13).
+        if any(event.activity_type.value not in _TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES for event in events):
+            self._broadcast_refresh()
         return web.json_response({"accepted": len(events), "inserted": inserted}, status=202)
 
     def _record_ingest(self, *, inserted: int, received: int) -> None:
@@ -379,6 +408,8 @@ class ActivityCollectorService:
         user_visible: Optional[bool] = None,
         objective_id: Optional[str] = None,
     ) -> list[TaskActivityEvent]:
+        # Exclude THINKING from every team-wide user/admin view so private request
+        # thoughts never leak across users or crowd plan_progress notices (C01).
         return list(
             reversed(
                 self._repository.list_recent_events(
@@ -386,9 +417,111 @@ class ActivityCollectorService:
                     team_id=self.config.team_id,
                     user_visible=user_visible,
                     objective_id=objective_id,
+                    exclude_activity_types=_TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES,
                 )
             )
         )
+
+    @staticmethod
+    def _is_lead_step_event(event: TaskActivityEvent, root_task_id: str) -> bool:
+        """Structural TeamLead-only filter (C02): survives lead replacement/takeover."""
+
+        if event.activity_type not in _LEAD_STEP_ACTIVITY_TYPES:
+            return False
+        if event.activity_type == TaskActivityType.THINKING:
+            return event.task_id == root_task_id
+        if not event.user_visible:
+            return False
+        if event.activity_type == TaskActivityType.DELEGATED:
+            # task_manager.py emits lead DELEGATED with task_id=subtask_id and parent_task_id=root.
+            return event.parent_task_id == root_task_id
+        return event.task_id == root_task_id
+
+    @staticmethod
+    def _step_kind(activity_type: TaskActivityType) -> str:
+        if activity_type == TaskActivityType.THINKING:
+            return "thinking"
+        if activity_type in {TaskActivityType.DELEGATED, TaskActivityType.WAITING_ON_AGENT}:
+            return "delegation"
+        return "step"
+
+    def _build_conversation_progress(
+        self,
+        *,
+        conversation_id: Optional[str],
+        top_level_task_id: Optional[str],
+        limit: int,
+    ) -> dict[str, Any]:
+        resolved_root = top_level_task_id
+        if not resolved_root and conversation_id:
+            cutoff = (
+                datetime.now(timezone.utc)
+                - timedelta(hours=CONVERSATION_PROGRESS_ROOT_LOOKUP_HOURS)
+            ).isoformat()
+            resolved_root = self._repository.find_latest_top_level_task_id(
+                conversation_id=conversation_id,
+                team_id=self.config.team_id,
+                created_after=cutoff,
+            )
+        if not resolved_root:
+            return {
+                "conversation_id": conversation_id,
+                "top_level_task_id": None,
+                "stage": None,
+                "is_terminal": False,
+                "delegated_total": 0,
+                "delegated_responded": 0,
+                "steps": [],
+            }
+
+        lead_events = list(
+            reversed(
+                self._repository.list_lead_progress_events(
+                    top_level_task_id=resolved_root,
+                    lead_step_types=tuple(item.value for item in _LEAD_STEP_ACTIVITY_TYPES),
+                    team_id=self.config.team_id,
+                    conversation_id=conversation_id,
+                    limit=limit,
+                )
+            )
+        )
+        summary = self._repository.summarize_root_delegations(
+            top_level_task_id=resolved_root,
+            team_id=self.config.team_id,
+            conversation_id=conversation_id,
+        )
+        resolved_conversation = summary.conversation_id or conversation_id
+        lead_steps: list[dict[str, Any]] = []
+        for event in lead_events:
+            if not resolved_conversation and event.conversation_id:
+                resolved_conversation = event.conversation_id
+            if not self._is_lead_step_event(event, resolved_root):
+                continue
+            details = event.details if isinstance(event.details, dict) else {}
+            tool_name = str(details.get("tool_name") or "").strip() or None
+            lead_steps.append(
+                {
+                    "id": event.activity_event_id,
+                    "created_at": event.created_at,
+                    "activity_type": event.activity_type.value,
+                    "stage": event.stage.value,
+                    "kind": self._step_kind(event.activity_type),
+                    "summary": event.summary,
+                    "tool_name": tool_name,
+                }
+            )
+
+        root_stage = summary.stage
+        root_is_terminal = root_stage in {stage.value for stage in _TERMINAL_ACTIVITY_STAGES}
+        return {
+            "conversation_id": resolved_conversation,
+            "top_level_task_id": resolved_root,
+            "stage": root_stage,
+            "is_terminal": root_is_terminal,
+            "delegated_total": summary.delegated_total,
+            "delegated_responded": summary.delegated_responded,
+            "steps": lead_steps[-limit:],
+        }
 
     def _list_agents(self, events: list[TaskActivityEvent]) -> list[CollectorAgentView]:
         agents: dict[str, CollectorAgentView] = {}
@@ -694,6 +827,26 @@ class ActivityCollectorService:
     async def _handle_user_objectives(self, request: web.Request) -> web.Response:
         payload = self._build_user_payload()
         return web.json_response({"objectives": payload["objectives"]})
+
+    async def _handle_user_conversation_progress(self, request: web.Request) -> web.Response:
+        conversation_id = str(request.query.get("conversation_id") or "").strip() or None
+        top_level_task_id = str(request.query.get("top_level_task_id") or "").strip() or None
+        if not conversation_id and not top_level_task_id:
+            raise web.HTTPBadRequest(
+                text="At least one of top_level_task_id or conversation_id is required."
+            )
+        raw_limit = str(request.query.get("limit") or CONVERSATION_PROGRESS_DEFAULT_LIMIT).strip()
+        try:
+            parsed_limit = int(raw_limit)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="limit must be an integer.") from exc
+        limit = max(1, min(CONVERSATION_PROGRESS_MAX_LIMIT, parsed_limit))
+        payload = self._build_conversation_progress(
+            conversation_id=conversation_id,
+            top_level_task_id=top_level_task_id,
+            limit=limit,
+        )
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
     async def _handle_admin_agents(self, request: web.Request) -> web.Response:
         return web.json_response({"agents": self._build_admin_payload()["agents"]})

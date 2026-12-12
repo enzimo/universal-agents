@@ -1,4 +1,5 @@
 from assistant_gateway.runtime_config import build_collector_runtime_settings
+from datetime import datetime, timedelta, timezone
 import logging
 
 import pytest
@@ -275,4 +276,563 @@ async def test_activity_collector_rejects_oversized_http_body(
         assert response.status == 413
         assert service._repository.list_recent_events(team_id="team_test") == []
     finally:
+        await client.close()
+
+
+def _progress_event(
+    *,
+    event_id: str,
+    activity_type: TaskActivityType,
+    stage: TaskActivityStage,
+    summary: str,
+    created_at: str,
+    sequence: int,
+    top_level_task_id: str = "root-1",
+    task_id: str = "root-1",
+    parent_task_id: str | None = None,
+    conversation_id: str | None = "conv-alice",
+    agent_id: str = "manager-1",
+    agent_name: str = "Lisa",
+    named_agent_type: str = "TeamArchitect",
+    manager_agent_id: str = "manager-1",
+    user_visible: bool = True,
+    details: dict | None = None,
+) -> TaskActivityEvent:
+    return TaskActivityEvent(
+        activity_event_id=event_id,
+        created_at=created_at,
+        sequence=sequence,
+        team_id="team_test",
+        manager_agent_id=manager_agent_id,
+        manager_name="Lisa",
+        top_level_task_id=top_level_task_id,
+        task_id=task_id,
+        parent_task_id=parent_task_id,
+        conversation_id=conversation_id,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        named_agent_type=named_agent_type,
+        activity_type=activity_type,
+        stage=stage,
+        summary=summary,
+        user_visible=user_visible,
+        details=details or {},
+    )
+
+
+@pytest.mark.asyncio
+async def test_thinking_events_excluded_from_team_wide_views_and_preserve_plan_progress_notices(
+    collector_config: GatewayInstanceConfig,
+) -> None:
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(collector_config),
+        logger=logging.getLogger("test.activity.collector.thinking_isolation"),
+    )
+    server = TestServer(service.build_app())
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        base = datetime.now(timezone.utc) - timedelta(minutes=2)
+        events = [
+            _progress_event(
+                event_id="evt-plan-notice",
+                activity_type=TaskActivityType.PLAN_UPDATED,
+                stage=TaskActivityStage.RUNNING,
+                summary="Step 1 finished cleanly.",
+                created_at=base.isoformat(),
+                sequence=1,
+                details={"notice_type": "plan_progress"},
+            )
+        ]
+        # Stream 40 THINKING events (both user_visible=False and a hostile user_visible=True).
+        for idx in range(40):
+            events.append(
+                _progress_event(
+                    event_id=f"evt-think-{idx}",
+                    activity_type=TaskActivityType.THINKING,
+                    stage=TaskActivityStage.RUNNING,
+                    summary=f"Private medical bill thought {idx}.",
+                    created_at=(base + timedelta(seconds=idx + 1)).isoformat(),
+                    sequence=idx + 2,
+                    user_visible=(idx == 39),
+                )
+            )
+        for offset in range(0, len(events), 20):
+            ingest = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer ingest-token"},
+                json={"events": [event.model_dump(mode="json") for event in events[offset : offset + 20]]},
+            )
+            assert ingest.status == 202
+
+        team_summary = await (
+            await client.get("/api/user/team-summary", headers={"Authorization": "Bearer user-token"})
+        ).json()
+        recent = await (
+            await client.get("/api/user/recent-activity", headers={"Authorization": "Bearer user-token"})
+        ).json()
+        admin_activity = await (
+            await client.get("/api/admin/activity", headers={"Authorization": "Bearer admin-token"})
+        ).json()
+        admin_agents = await (
+            await client.get("/api/admin/agents", headers={"Authorization": "Bearer admin-token"})
+        ).json()
+
+        for item in recent["recent_activity"]:
+            assert item["activity_type"] != TaskActivityType.THINKING.value
+            assert "medical bill" not in item["summary"]
+        assert any(item["activity_event_id"] == "evt-plan-notice" for item in recent["recent_activity"])
+        assert team_summary["tasks_in_progress"][0]["current_summary"] == "Step 1 finished cleanly."
+        for item in admin_activity["activity"]:
+            assert item["activity_type"] != TaskActivityType.THINKING.value
+        for agent in admin_agents["agents"]:
+            for item in agent["recent_activity"]:
+                assert item["activity_type"] != TaskActivityType.THINKING.value
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_conversation_progress_auth_validation_lead_filter_and_delegation_progression(
+    collector_config: GatewayInstanceConfig,
+) -> None:
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(collector_config),
+        logger=logging.getLogger("test.activity.collector.conversation_progress"),
+    )
+    server = TestServer(service.build_app())
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        # Auth & parameter validation.
+        unauth = await client.get("/api/user/conversation-progress?top_level_task_id=root-1")
+        assert unauth.status == 401
+        missing = await client.get(
+            "/api/user/conversation-progress",
+            headers={"Authorization": "Bearer user-token"},
+        )
+        assert missing.status == 400
+        bad_limit = await client.get(
+            "/api/user/conversation-progress?top_level_task_id=root-1&limit=abc",
+            headers={"Authorization": "Bearer user-token"},
+        )
+        assert bad_limit.status == 400
+
+        now = datetime.now(timezone.utc)
+        older_root_events = [
+            _progress_event(
+                event_id="evt-old-root",
+                activity_type=TaskActivityType.THINKING,
+                stage=TaskActivityStage.RUNNING,
+                summary="Old request thought that must not mix with new request.",
+                created_at=(now - timedelta(minutes=10)).isoformat(),
+                sequence=1,
+                top_level_task_id="root-old",
+                task_id="root-old",
+                conversation_id="conv-alice",
+                user_visible=False,
+            ),
+        ]
+        # New active root with:
+        # - TeamLead thinking + tool phase + 3 direct delegations (DELEGATED has task_id=child, parent_task_id=root)
+        # - Worker internal tool phase + worker sub-delegation (parent_task_id=child-1)
+        # - Takeover lead step where agent_id != manager_agent_id
+        batch_1 = [
+            *older_root_events,
+            _progress_event(
+                event_id="evt-lead-think-1",
+                activity_type=TaskActivityType.THINKING,
+                stage=TaskActivityStage.RUNNING,
+                summary="Breaking the task into three specialist checks.",
+                created_at=(now - timedelta(seconds=30)).isoformat(),
+                sequence=2,
+                top_level_task_id="root-1",
+                task_id="root-1",
+                user_visible=False,
+            ),
+            _progress_event(
+                event_id="evt-lead-tool-1",
+                activity_type=TaskActivityType.TOOL_PHASE,
+                stage=TaskActivityStage.RUNNING,
+                summary="Inspecting codebase.",
+                created_at=(now - timedelta(seconds=28)).isoformat(),
+                sequence=3,
+                top_level_task_id="root-1",
+                task_id="root-1",
+                details={"tool_name": "read_file"},
+            ),
+            _progress_event(
+                event_id="evt-del-1",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="Subtask created and sent to WebResearchAgent.",
+                created_at=(now - timedelta(seconds=25)).isoformat(),
+                sequence=4,
+                top_level_task_id="root-1",
+                task_id="child-1",
+                parent_task_id="root-1",
+                details={"subtask_id": "child-1", "to_named_agent_type": "WebResearchAgent"},
+            ),
+            _progress_event(
+                event_id="evt-del-2",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="Subtask created and sent to CodeAgent.",
+                created_at=(now - timedelta(seconds=24)).isoformat(),
+                sequence=5,
+                top_level_task_id="root-1",
+                task_id="child-2",
+                parent_task_id="root-1",
+                details={"subtask_id": "child-2", "to_named_agent_type": "CodeAgent"},
+            ),
+            _progress_event(
+                event_id="evt-del-3",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="Subtask created and sent to AnalystAgent.",
+                created_at=(now - timedelta(seconds=23)).isoformat(),
+                sequence=6,
+                top_level_task_id="root-1",
+                task_id="child-3",
+                parent_task_id="root-1",
+                details={"subtask_id": "child-3", "to_named_agent_type": "AnalystAgent"},
+            ),
+            # Worker internal step (must be excluded from steps).
+            _progress_event(
+                event_id="evt-worker-tool",
+                activity_type=TaskActivityType.TOOL_PHASE,
+                stage=TaskActivityStage.RUNNING,
+                summary="Worker internal secret step.",
+                created_at=(now - timedelta(seconds=22)).isoformat(),
+                sequence=7,
+                top_level_task_id="root-1",
+                task_id="child-1",
+                parent_task_id="root-1",
+                agent_id="worker-1",
+                agent_name="Worker One",
+                named_agent_type="WebResearchAgent",
+            ),
+            # Worker sub-delegation (parent_task_id=child-1 != root-1; must be excluded from steps AND N).
+            _progress_event(
+                event_id="evt-worker-subdel",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="Worker sub-delegated to helper.",
+                created_at=(now - timedelta(seconds=21)).isoformat(),
+                sequence=8,
+                top_level_task_id="root-1",
+                task_id="grandchild-1",
+                parent_task_id="child-1",
+                agent_id="worker-1",
+                agent_name="Worker One",
+                named_agent_type="WebResearchAgent",
+                details={"subtask_id": "grandchild-1"},
+            ),
+            # Lead step after lead replacement/takeover (agent_id != manager_agent_id, task_id == root-1).
+            _progress_event(
+                event_id="evt-lead-takeover",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting for specialist responses.",
+                created_at=(now - timedelta(seconds=20)).isoformat(),
+                sequence=9,
+                top_level_task_id="root-1",
+                task_id="root-1",
+                agent_id="manager-replacement-2",
+                manager_agent_id="manager-1",
+            ),
+        ]
+        await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in batch_1]},
+        )
+
+        # Stage 0/3.
+        resp0 = await client.get(
+            "/api/user/conversation-progress?top_level_task_id=root-1",
+            headers={"Authorization": "Bearer user-token"},
+        )
+        assert resp0.status == 200
+        assert resp0.headers.get("Cache-Control") == "no-store"
+        data0 = await resp0.json()
+        assert data0["top_level_task_id"] == "root-1"
+        assert data0["delegated_total"] == 3
+        assert data0["delegated_responded"] == 0
+        step_ids = [step["id"] for step in data0["steps"]]
+        assert "evt-lead-think-1" in step_ids
+        assert "evt-lead-tool-1" in step_ids
+        assert "evt-del-1" in step_ids
+        assert "evt-lead-takeover" in step_ids
+        assert "evt-worker-tool" not in step_ids
+        assert "evt-worker-subdel" not in step_ids
+        assert "evt-old-root" not in step_ids
+
+        # Stage 1/3 (including duplicate terminal events for child-1 from worker and lead).
+        batch_2 = [
+            _progress_event(
+                event_id="evt-child-1-done-worker",
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                summary="Task completed.",
+                created_at=(now - timedelta(seconds=15)).isoformat(),
+                sequence=10,
+                top_level_task_id="root-1",
+                task_id="child-1",
+                parent_task_id="root-1",
+                agent_id="worker-1",
+                named_agent_type="WebResearchAgent",
+            ),
+            _progress_event(
+                event_id="evt-child-1-done-lead",
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                summary="Task completed.",
+                created_at=(now - timedelta(seconds=14)).isoformat(),
+                sequence=11,
+                top_level_task_id="root-1",
+                task_id="child-1",
+                parent_task_id="root-1",
+            ),
+        ]
+        await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in batch_2]},
+        )
+        data1 = await (
+            await client.get(
+                "/api/user/conversation-progress?top_level_task_id=root-1",
+                headers={"Authorization": "Bearer user-token"},
+            )
+        ).json()
+        assert data1["delegated_total"] == 3
+        assert data1["delegated_responded"] == 1
+
+        # Stage 3/3 (failed + cancelled also count as responded; grandchild completion does not change N).
+        batch_3 = [
+            _progress_event(
+                event_id="evt-grandchild-done",
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                summary="Task completed.",
+                created_at=(now - timedelta(seconds=10)).isoformat(),
+                sequence=12,
+                top_level_task_id="root-1",
+                task_id="grandchild-1",
+                parent_task_id="child-1",
+                agent_id="worker-2",
+                named_agent_type="HelperAgent",
+            ),
+            _progress_event(
+                event_id="evt-child-2-failed",
+                activity_type=TaskActivityType.FAILED,
+                stage=TaskActivityStage.FAILED,
+                summary="Task failed.",
+                created_at=(now - timedelta(seconds=9)).isoformat(),
+                sequence=13,
+                top_level_task_id="root-1",
+                task_id="child-2",
+                parent_task_id="root-1",
+            ),
+            _progress_event(
+                event_id="evt-child-3-cancelled",
+                activity_type=TaskActivityType.CANCELLED,
+                stage=TaskActivityStage.CANCELLED,
+                summary="Task cancelled.",
+                created_at=(now - timedelta(seconds=8)).isoformat(),
+                sequence=14,
+                top_level_task_id="root-1",
+                task_id="child-3",
+                parent_task_id="root-1",
+            ),
+        ]
+        await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in batch_3]},
+        )
+        data3 = await (
+            await client.get(
+                "/api/user/conversation-progress?top_level_task_id=root-1",
+                headers={"Authorization": "Bearer user-token"},
+            )
+        ).json()
+        assert data3["delegated_total"] == 3
+        assert data3["delegated_responded"] == 3
+
+        # conversation_id-only fallback resolves newest root (root-1, not root-old) and returns empty for another conversation.
+        by_conv = await (
+            await client.get(
+                "/api/user/conversation-progress?conversation_id=conv-alice",
+                headers={"Authorization": "Bearer user-token"},
+            )
+        ).json()
+        assert by_conv["top_level_task_id"] == "root-1"
+        assert by_conv["delegated_total"] == 3
+        assert by_conv["delegated_responded"] == 3
+        assert all(step["id"] != "evt-old-root" for step in by_conv["steps"])
+
+        other_conv = await (
+            await client.get(
+                "/api/user/conversation-progress?conversation_id=conv-bob",
+                headers={"Authorization": "Bearer user-token"},
+            )
+        ).json()
+        assert other_conv["top_level_task_id"] is None
+        assert other_conv["steps"] == []
+        assert other_conv["delegated_total"] == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_conversation_progress_survives_hundreds_of_worker_events_and_skips_thinking_sse_refresh(
+    collector_config: GatewayInstanceConfig,
+) -> None:
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(collector_config),
+        logger=logging.getLogger("test.activity.collector.worker_flood"),
+    )
+    server = TestServer(service.build_app())
+    client = TestClient(server)
+    await client.start_server()
+    user_queue = service._broadcaster.subscribe("user")
+    admin_queue = service._broadcaster.subscribe("admin")
+    try:
+        base = datetime.now(timezone.utc) - timedelta(minutes=5)
+        # Ingest THINKING-only event: must NOT broadcast SSE refresh to dashboards (C13).
+        think_only = _progress_event(
+            event_id="evt-flood-think",
+            activity_type=TaskActivityType.THINKING,
+            stage=TaskActivityStage.RUNNING,
+            summary="Planning parallel work for three specialists.",
+            created_at=base.isoformat(),
+            sequence=1,
+            top_level_task_id="root-flood",
+            task_id="root-flood",
+            conversation_id="conv-flood",
+            user_visible=False,
+        )
+        r_think = await client.post(
+            "/api/activity/events",
+            headers={"Authorization": "Bearer ingest-token"},
+            json=think_only.model_dump(mode="json"),
+        )
+        assert r_think.status == 202
+        assert user_queue.empty()
+        assert admin_queue.empty()
+
+        # Ingest THINKING-only batch via /api/activity/batch: must ALSO skip SSE refresh (C13, F7).
+        think_batch_item = _progress_event(
+            event_id="evt-flood-think-batch",
+            activity_type=TaskActivityType.THINKING,
+            stage=TaskActivityStage.RUNNING,
+            summary="Confirming worker assignments before delegating.",
+            created_at=(base + timedelta(milliseconds=500)).isoformat(),
+            sequence=2,
+            top_level_task_id="root-flood",
+            task_id="root-flood",
+            conversation_id="conv-flood",
+            user_visible=False,
+        )
+        r_think_batch = await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [think_batch_item.model_dump(mode="json")]},
+        )
+        assert r_think_batch.status == 202
+        assert user_queue.empty()
+        assert admin_queue.empty()
+
+        # Ingest 3 delegations, waiting_on_agent, 1 completed child -> triggers SSE refresh.
+        lead_and_children = [
+            _progress_event(
+                event_id=f"evt-flood-del-{idx}",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary=f"Subtask created and sent to Worker{idx}.",
+                created_at=(base + timedelta(seconds=idx + 1)).isoformat(),
+                sequence=idx + 2,
+                top_level_task_id="root-flood",
+                task_id=f"child-flood-{idx}",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                details={"subtask_id": f"child-flood-{idx}"},
+            )
+            for idx in range(3)
+        ] + [
+            _progress_event(
+                event_id="evt-flood-wait",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting for 3 specialists.",
+                created_at=(base + timedelta(seconds=5)).isoformat(),
+                sequence=5,
+                top_level_task_id="root-flood",
+                task_id="root-flood",
+                conversation_id="conv-flood",
+            ),
+            _progress_event(
+                event_id="evt-flood-child0-done",
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                summary="Task completed.",
+                created_at=(base + timedelta(seconds=6)).isoformat(),
+                sequence=6,
+                top_level_task_id="root-flood",
+                task_id="child-flood-0",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                agent_id="worker-0",
+                named_agent_type="WebResearchAgent",
+            ),
+        ]
+        r_lead = await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in lead_and_children]},
+        )
+        assert r_lead.status == 202
+        assert not user_queue.empty()
+        assert not admin_queue.empty()
+
+        # Flood with 420 worker TOOL_PHASE events across children (C12).
+        worker_flood = [
+            _progress_event(
+                event_id=f"evt-worker-flood-{idx}",
+                activity_type=TaskActivityType.TOOL_PHASE,
+                stage=TaskActivityStage.RUNNING,
+                summary=f"Worker tool phase {idx}.",
+                created_at=(base + timedelta(seconds=10 + idx * 0.1)).isoformat(),
+                sequence=10 + idx,
+                top_level_task_id="root-flood",
+                task_id="child-flood-1",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                agent_id="worker-1",
+                named_agent_type="WebResearchAgent",
+            )
+            for idx in range(420)
+        ]
+        service._repository.upsert_events(worker_flood)
+
+        resp = await client.get(
+            "/api/user/conversation-progress?top_level_task_id=root-flood",
+            headers={"Authorization": "Bearer user-token"},
+        )
+        assert resp.status == 200
+        payload = await resp.json()
+        assert payload["delegated_total"] == 3
+        assert payload["delegated_responded"] == 1
+        step_ids = [step["id"] for step in payload["steps"]]
+        assert "evt-flood-think" in step_ids
+        assert "evt-flood-del-0" in step_ids
+        assert "evt-flood-del-1" in step_ids
+        assert "evt-flood-del-2" in step_ids
+        assert "evt-flood-wait" in step_ids
+        assert all(not sid.startswith("evt-worker-flood-") for sid in step_ids)
+    finally:
+        service._broadcaster.unsubscribe("user", user_queue)
+        service._broadcaster.unsubscribe("admin", admin_queue)
         await client.close()

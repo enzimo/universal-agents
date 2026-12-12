@@ -748,6 +748,32 @@ class WebChatThreadCoordinationV1(WebsiteContractV1):
     claims_total: int = 0
 
 
+class WebChatLiveProgressStepV1(WebsiteContractV1):
+    """One condensed TeamLead-only live progress step rendered in the Web Chat progress bubble."""
+
+    id: str = Field(min_length=1, max_length=240)
+    kind: Literal["thinking", "step", "delegation"]
+    activity_type: str = Field(min_length=1, max_length=80)
+    stage: str = Field(min_length=1, max_length=80)
+    summary: str = Field(min_length=1, max_length=240)
+    created_at: str | None = Field(default=None, max_length=80)
+    tool_name: str | None = Field(default=None, max_length=120)
+
+
+class WebChatLiveProgressV1(WebsiteContractV1):
+    """Owner-scoped live working status for one Web Chat thread."""
+
+    active: bool
+    session_key: str = Field(min_length=1, max_length=240)
+    conversation_id: str | None = Field(default=None, max_length=240)
+    top_level_task_id: str | None = Field(default=None, max_length=240)
+    stage: str | None = Field(default=None, max_length=80)
+    steps: tuple[WebChatLiveProgressStepV1, ...] = ()
+    delegated_total: int = Field(default=0, ge=0)
+    delegated_responded: int = Field(default=0, ge=0)
+    source: Literal["idle", "activity_collector", "tasks_progress", "merged", "unavailable"]
+
+
 class WebChatThreadStatesV1(WebsiteContractV1):
     """Live thread-list state each open page compares on every event read.
 
@@ -1429,8 +1455,25 @@ class ExecutionSSHApplication(Protocol):
         """Revoke and terminate one delegated SSH session."""
 
 
+@runtime_checkable
+class WebChatLiveProgressApplication(Protocol):
+    """Owner-scoped live TeamLead working/thinking and delegation progress for Web Chat."""
+
+    async def get_progress(
+        self,
+        *,
+        session_key: str,
+        owner_canonical_user_id: str,
+    ) -> WebChatLiveProgressV1 | None:
+        """Return live progress for one owner-verified Web Chat session, or None when inaccessible."""
+
+
 class WebsiteGatewayApplication(GatewayApplication, Protocol):
     """Core channel use cases plus explicit Website-only capability facets."""
+
+    @property
+    def live_progress(self) -> WebChatLiveProgressApplication:
+        """Return owner-scoped live TeamLead progress for Web Chat."""
 
     @property
     def workflows(self) -> AccessWorkflowApplication:

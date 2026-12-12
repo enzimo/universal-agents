@@ -342,6 +342,7 @@ class RecoverablePauseTrigger(StrEnum):
 
 class TaskActivityType(StrEnum):
     TASK_STARTED = "task_started"
+    THINKING = "thinking"
     PLAN_UPDATED = "plan_updated"
     OBJECTIVE_UPDATED = "objective_updated"
     OBJECTIVE_WORK_SESSION_UPDATED = "objective_work_session_updated"
