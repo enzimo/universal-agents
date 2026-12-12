@@ -32,11 +32,12 @@ _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 # flushed early before the rest of the token arrives (C11).
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
-# Hold back any trailing run of space/hyphen-separated digit or IBAN-like groups
-# during mid-sentence timed flushes so partial payment cards or IBANs cannot
-# emit before the remaining groups arrive and trigger Luhn/mod-97 blocking (F2).
+_TRAILING_SENSITIVE_TAIL_CHARS = 64
+# Unambiguous alternating pattern run on the bounded trailing slice so mid-sentence
+# timed flushes hold back partial payment cards or IBANs without any exponential
+# backtracking on long hyphenated runs (F2, C22).
 _TRAILING_SENSITIVE_GROUP_RE = re.compile(
-    r"(?:(?:\b[A-Z]{2}\d{2}(?:[ -][A-Z0-9]{1,4})*)|(?:\b\d[\d-]{0,18}(?:[ -]\d[\d-]{0,18})*))\s*$"
+    r"(?:\b[A-Z]{2}\d{2}(?:[ -]+[A-Z0-9]{1,4})*|\b\d+(?:[ -]+\d+)*)[\s-]*$"
 )
 _SENSITIVE_CONTENT_RULES = SensitiveContentRules()
 
@@ -133,9 +134,16 @@ def _last_whitespace_split(text: str) -> int:
     """Offset after the last safe whitespace run so trailing tokens and digit/IBAN runs stay buffered."""
 
     search_text = text
-    group_match = _TRAILING_SENSITIVE_GROUP_RE.search(text)
+    tail_start = max(0, len(text) - _TRAILING_SENSITIVE_TAIL_CHARS)
+    tail = text[tail_start:]
+    group_match = _TRAILING_SENSITIVE_GROUP_RE.search(tail)
     if group_match is not None:
-        search_text = text[: group_match.start()]
+        cut_at = tail_start + group_match.start()
+        if tail_start > 0 and group_match.start() == 0:
+            # A >64-char uninterrupted digit/separator run starts before tail_start; walk back linearly.
+            while cut_at > 0 and (text[cut_at - 1].isdigit() or text[cut_at - 1] in " -"):
+                cut_at -= 1
+        search_text = text[:cut_at]
         if not search_text:
             return 0
         if search_text[-1].isspace():

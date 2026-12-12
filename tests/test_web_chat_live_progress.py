@@ -46,6 +46,10 @@ class _FakeClock:
         self.now += seconds
 
 
+async def _empty_awaiting_keys() -> frozenset[str]:
+    return frozenset()
+
+
 class _StubCollectorSource:
     def __init__(
         self,
@@ -365,7 +369,7 @@ async def test_live_progress_service_skips_tasks_progress_when_no_delegations_an
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=collector,
         task_progress=tp,
         cache_ttl_seconds=2.0,
@@ -489,7 +493,7 @@ async def test_live_progress_coalesces_concurrent_polls_within_ttl_and_invalidat
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=collector,
         task_progress=tp,
         cache_ttl_seconds=2.0,
@@ -571,7 +575,7 @@ async def test_live_progress_fallback_when_collector_disabled_or_unreachable(tmp
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=failing_collector,
         task_progress=tp,
         cache_ttl_seconds=0.0,
@@ -597,7 +601,7 @@ async def test_live_progress_fallback_when_collector_disabled_or_unreachable(tmp
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=_StubCollectorSource(enabled=False),
         task_progress=_StubTaskProgressQuery(reply=None),
         cache_ttl_seconds=0.0,
@@ -794,7 +798,7 @@ async def test_live_progress_ignores_tasks_progress_reply_for_different_root_tas
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=collector,
         task_progress=tp,
         cache_ttl_seconds=0.0,
@@ -883,7 +887,7 @@ async def test_live_progress_throttles_outage_warnings_and_logs_recovery_once(
         request_repository=store.request_repository,
         private_authorizer=OwnershipPrivateResourceAuthorizer(),
         team_id="team_live",
-        awaiting_reply_session_keys=frozenset,
+        awaiting_reply_session_keys=_empty_awaiting_keys,
         activity_source=collector,
         task_progress=tp,
         cache_ttl_seconds=0.0,
@@ -993,7 +997,7 @@ async def test_live_progress_skips_awaiting_lookup_when_running_and_keys_in_flig
 
     awaiting_calls = 0
 
-    def _awaiting_keys() -> frozenset[str]:
+    async def _awaiting_keys() -> frozenset[str]:
         nonlocal awaiting_calls
         awaiting_calls += 1
         return frozenset()

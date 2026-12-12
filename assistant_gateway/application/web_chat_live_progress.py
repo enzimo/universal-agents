@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 import logging
 import re
 import time
@@ -193,7 +193,7 @@ class WebChatLiveProgressService:
         request_repository: RequestRepository,
         private_authorizer: GatewayPrivateResourceAuthorizer,
         team_id: str,
-        awaiting_reply_session_keys: Callable[[], frozenset[str]],
+        awaiting_reply_session_keys: Callable[[], Awaitable[frozenset[str]]],
         activity_source: GatewayConversationProgressSource | None = None,
         task_progress: GatewayTaskProgressQuery | None = None,
         cache_ttl_seconds: float = LIVE_PROGRESS_DEFAULT_CACHE_TTL_SECONDS,
@@ -372,9 +372,10 @@ class WebChatLiveProgressService:
         )
         is_awaiting = False
         if running is None:
-            # Only check awaiting-reply sessions when no running request row is found,
-            # and offload the synchronous store lookup off the event loop (F3).
-            awaiting_keys = await asyncio.to_thread(self._awaiting_reply_session_keys)
+            # Only check awaiting-reply sessions when no running request row is found;
+            # the async provider snapshots in-memory correlation ids on the event loop
+            # and offloads only the store lookup (F3, C24).
+            awaiting_keys = await self._awaiting_reply_session_keys()
             is_awaiting = session.session_key in awaiting_keys
         cache_key = (owner_canonical_user_id, session.session_key)
         if running is None and not is_awaiting:

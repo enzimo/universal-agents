@@ -1902,6 +1902,18 @@ class UserGateway:
             return self._request_service.session_keys_for(
                 self._manager_client.pending_response_correlation_ids()
             )
+
+        async def awaiting_reply_sessions_async() -> frozenset[str]:
+            # Snapshot in-memory _response_queues on the event loop (C24), then
+            # offload only the SQLite request lookup to a worker thread (F3).
+            pending_ids = self._manager_client.pending_response_correlation_ids()
+            if not pending_ids:
+                return frozenset()
+            return await asyncio.to_thread(
+                self._request_service.session_keys_for,
+                pending_ids,
+            )
+
         self._activity_source = (
             activity_source or HttpGatewayActivitySource.from_gateway_config(config)
         )
@@ -1929,7 +1941,7 @@ class UserGateway:
             request_repository=self.request_repository,
             private_authorizer=self._private_authorizer,
             team_id=config.manager.team_id,
-            awaiting_reply_session_keys=awaiting_reply_sessions,
+            awaiting_reply_session_keys=awaiting_reply_sessions_async,
             activity_source=self._activity_source,
             task_progress=self._task_progress_service,
             logger=logger,
