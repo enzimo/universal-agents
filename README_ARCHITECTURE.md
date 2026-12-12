@@ -10000,3 +10000,59 @@ frames, and adds zero-turn fixed-message reminders:
   `tests/test_phase4_schedule_kind_defaults.py` (A4 Phase S, real Cedar + SQLite/PG 19),
   `tests/test_phase4_account_setup_dedupe.py` (A4 B11/CG-3, SQLite + PG 19), and
   `tests/test_live_phase4_step8_shared_work.py` (A5, live operator-mode NATS 2.15.3).
+
+### Web Chat Live Working Status Bubble
+
+- **TeamLead-only thinking emission (`custom_messages/enums.py`, `custom_agents/activity_callbacks.py`, `custom_agents/sdk/strands/turn.py`):**
+  `TaskActivityType.THINKING` is emitted strictly when `is_team_lead=True`
+  (workers never emit thinking events). `ActivityPhaseCallbackHandler` reads
+  only Strands `reasoningText` chunks, debounces to at least `1.5 s` per
+  snippet (flushing on whitespace-terminated sentence/paragraph boundaries or
+  forced message/tool boundaries), caps snippets at `180` characters, and
+  sanitizes every chunk with a rolling raw look-back window through
+  `knowledge_base.sensitive_content.SensitiveContentRules` (dropping and
+  suppressing the remainder of the model message on any blocked secret or
+  sensitive finding without logging raw text). Events are written with
+  `user_visible=False` so team-wide activity dashboards never show them. Models
+  that do not emit `reasoningText` produce no `THINKING` events; users still
+  see TeamLead tool phases and delegation counters without any prose fallback.
+- **Activity Collector isolation and conversation-progress read (`storage/activity_collector_repository.py`, `activity_collector/service.py`):**
+  All team-wide `/api/user/*` and `/api/admin/*` activity listings exclude
+  `TaskActivityType.THINKING`, and ingests consisting solely of excluded types
+  skip dashboard SSE `_broadcast_refresh()` fan-out. A dedicated endpoint
+  `GET /api/user/conversation-progress` queries indexed `top_level_task_id`
+  rows in SQL (`list_lead_progress_events` and `summarize_root_delegations`) to
+  return TeamLead-only condensed steps (including TeamLead `DELEGATED` events
+  where `parent_task_id == root`) and direct-child delegation counts unaffected
+  by chatty worker events. **Residual collector-token boundary:** because
+  `/api/user/conversation-progress` shares `ACTIVITY_COLLECTOR_USER_TOKEN` with
+  other `/api/user/*` endpoints, any holder of that token can query it directly;
+  Web Chat browsers never receive the collector token and always read through
+  the owner-scoped gateway endpoint below.
+- **Owner-scoped gateway endpoint (`assistant_gateway/application/web_chat_live_progress.py`, `assistant_gateway/application/task_progress.py`, `assistant_gateway/http_activity_source.py`, `assistant_gateway/interactive_apps/website_handlers/conversation.py`):**
+  `GET /api/web-chat/sessions/{session_key}/live-progress` requires a signed-in
+  Web Chat session (`401` otherwise), enforces canonical owner access (`404` on
+  missing, foreign, or non-Web-Chat sessions), and sets `Cache-Control: no-store`.
+  Idle threads return `active=false` immediately with zero backend calls. For
+  active threads, `WebChatLiveProgressService` coalesces concurrent polls per
+  `(owner, session_key)` within a bounded `2 s` TTL cache, queries the activity
+  collector by running `top_level_task_id` (never `conversation_id`-only), calls
+  `tasks.progress` only when delegation is observed or the collector is
+  disabled/unreachable, ignores `tasks.progress` replies whose `root_task_id`
+  belongs to another open run in the same conversation, keeps sticky delegation
+  counts per root across transient `tasks.progress` failures, and throttles
+  backend outage warnings to once per minute per backend with the real failure
+  reason plus a single info log on recovery.
+- **Web Chat client (`assistant_gateway/onboarding_web/assets/chat_live_progress.mjs`, `chat_appearance.mjs`, `chat.js`, `styles.css`):**
+  Polls every `2 s` (exponential backoff `2 s -> 16 s` on failure) only while
+  the per-browser **Live Working Status** toggle (`localStorage`, default ON,
+  synced across tabs via `storage` events) is enabled, the user is signed in,
+  the tab is visible, and the viewed thread has active or open work. Renders
+  steps via `textContent` and static `createElementNS` SVG icons, preserves the
+  bubble node across interim-message re-renders via `replaceChildrenKeeping`,
+  and clears immediately on completion or toggle-off with `AbortController` and
+  generation gating.
+- **Verification:** `tests/test_activity_callbacks.py`,
+  `tests/test_activity_collector.py`, `tests/test_web_chat_live_progress.py`,
+  `tests/chat_live_progress.test.mjs`, `tests/web_chat_thread_sync.test.cjs`,
+  and `tests/test_web_chat_live_progress_browser.py` (`RUN_CHROMIUM_TESTS=1`).

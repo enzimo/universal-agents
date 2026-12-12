@@ -223,6 +223,121 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 }
             )
             return
+        if route.startswith("/api/web-chat/sessions/") and route.endswith("/live-progress"):
+            if not self._web_chat_session_valid():
+                self._write_json_error(
+                    HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired."
+                )
+                return
+            sample_key = urllib_parse.unquote(
+                route.removeprefix("/api/web-chat/sessions/").removesuffix("/live-progress")
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if sample_key == "website:web-chat:vectors":
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "active": True,
+                        "session_key": sample_key,
+                        "conversation_id": "conv-vectors",
+                        "top_level_task_id": "task-vectors-root",
+                        "stage": "waiting",
+                        "delegated_total": 3,
+                        "delegated_responded": 1,
+                        "source": "merged",
+                        "steps": [
+                            {
+                                "id": "preview-step-1",
+                                "kind": "thinking",
+                                "activity_type": "thinking",
+                                "stage": "running",
+                                "summary": "Comparing latency, memory footprint, and hybrid search indexing across candidate vector stores.",
+                                "created_at": now_iso,
+                            },
+                            {
+                                "id": "preview-step-2",
+                                "kind": "step",
+                                "activity_type": "tool_phase",
+                                "stage": "running",
+                                "summary": "Inspecting saved benchmark notes from the workspace.",
+                                "created_at": now_iso,
+                            },
+                            {
+                                "id": "preview-step-3",
+                                "kind": "delegation",
+                                "activity_type": "delegated",
+                                "stage": "delegating",
+                                "summary": "Delegated workload profiling to 3 specialist agents.",
+                                "created_at": now_iso,
+                            },
+                            {
+                                "id": "preview-step-4",
+                                "kind": "thinking",
+                                "activity_type": "thinking",
+                                "stage": "waiting",
+                                "summary": "Reviewing the first benchmark report while waiting on the remaining specialists.",
+                                "created_at": now_iso,
+                            },
+                            {
+                                "id": "preview-step-5",
+                                "kind": "step",
+                                "activity_type": "waiting_on_agent",
+                                "stage": "waiting",
+                                "summary": "Waiting on specialist agents to finish cost and recall comparisons.",
+                                "created_at": now_iso,
+                            },
+                            {
+                                "id": "preview-step-6",
+                                "kind": "thinking",
+                                "activity_type": "thinking",
+                                "stage": "waiting",
+                                "summary": "Preparing a concise recommendation table once all specialist responses arrive.",
+                                "created_at": now_iso,
+                            },
+                        ],
+                    }
+                )
+                return
+            if sample_key == "website:web-chat:contracts":
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "active": True,
+                        "session_key": sample_key,
+                        "conversation_id": "conv-contracts",
+                        "top_level_task_id": "task-contracts-root",
+                        "stage": "running",
+                        "delegated_total": 0,
+                        "delegated_responded": 0,
+                        "source": "activity_collector",
+                        "steps": [
+                            {
+                                "id": "preview-contracts-1",
+                                "kind": "thinking",
+                                "activity_type": "thinking",
+                                "stage": "running",
+                                "summary": "Checking renewal notice periods and termination clauses across vendor agreements.",
+                                "created_at": now_iso,
+                            }
+                        ],
+                    }
+                )
+                return
+            self._write_json(
+                {
+                    "status": "ok",
+                    "active": False,
+                    "session_key": sample_key,
+                    "conversation_id": None,
+                    "top_level_task_id": None,
+                    "stage": None,
+                    "delegated_total": 0,
+                    "delegated_responded": 0,
+                    "source": "idle",
+                    "steps": [],
+                }
+            )
+            return
         if route.startswith("/api/web-chat/sessions/") and route.endswith("/messages"):
             if not self._web_chat_session_valid():
                 self._write_json_error(

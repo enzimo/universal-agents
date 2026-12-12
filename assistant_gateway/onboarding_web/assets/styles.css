@@ -10598,7 +10598,7 @@ dialog::after {
   display: grid;
   gap: 8px;
   padding: 11px 14px;
-  border: 1.5px dotted rgba(24, 61, 56, 0.58);
+  border: 1.5px dotted rgba(16, 32, 28, 0.76);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.78);
   color: var(--ink);
