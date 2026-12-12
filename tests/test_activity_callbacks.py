@@ -172,13 +172,12 @@ def test_team_lead_real_strands_stream_sequence_never_doubles_text() -> None:
     )
 
     pieces = [
-        "I need to check ",
-        "the schedule list first. ",
-        "Then I will reply.",
+        ("I need to check ", 0.0),
+        ("the schedule list first. ", 0.3),
+        ("Then I will reply.", 0.3),
     ]
-    for index, piece in enumerate(pieces):
-        if index > 0:
-            clock.advance(1.6)
+    for piece, step_seconds in pieces:
+        clock.advance(step_seconds)
         raw_chunk = ModelStreamChunkEvent(
             chunk={"contentBlockDelta": {"delta": {"reasoningContent": {"text": piece}}}}
         )
@@ -214,12 +213,12 @@ def test_team_lead_deduplicates_consecutive_thinking_and_ignores_raw_only_event(
         monotonic=clock,
     )
 
-    handler(reasoningText="Comparing findings from two workers before replying.")
+    handler(reasoningText="Comparing findings from two workers before replying. ")
     assert len(emitted) == 1
 
     # Identical consecutive summary is deduplicated.
     clock.advance(2.0)
-    handler(reasoningText="Comparing findings from two workers before replying.")
+    handler(reasoningText="Comparing findings from two workers before replying. ")
     assert len(emitted) == 1
 
     # Raw chunk without reasoningText is ignored so Strands streams never double-count.
@@ -280,11 +279,53 @@ def test_team_lead_split_secret_across_timed_deltas_never_leaks_tail(caplog: pyt
 
     # A fresh model message after message_ended resumes normal thinking emission.
     clock.advance(2.0)
-    handler(reasoningText="Preparing the clean summary for the next step.")
+    handler(reasoningText="Preparing the clean summary for the next step. ")
     assert any(
         event["summary"] == "Preparing the clean summary for the next step."
         for event in emitted
     )
+
+
+def test_team_lead_split_jwt_and_punctuated_password_never_leak() -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-jwt",
+        is_team_lead=True,
+        thinking_debounce_seconds=1.5,
+        monotonic=clock,
+    )
+
+    jwt_header = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    jwt_payload = "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0"
+    jwt_sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    full_jwt = f"{jwt_header}.{jwt_payload}.{jwt_sig}"
+
+    # Split right after the first period of a JWT across timed deltas (C11).
+    handler(reasoningText=f"The person pasted a session token {jwt_header}.")
+    clock.advance(2.0)
+    handler(reasoningText=f"{jwt_payload}.{jwt_sig} and asked me to decode it.")
+    handler(message={"role": "assistant", "content": []})
+
+    for event in emitted:
+        summary = event["summary"]
+        assert not (jwt_header in summary and jwt_sig in summary)
+        for offset in range(0, len(full_jwt) - 15):
+            assert full_jwt[offset : offset + 16] not in summary
+
+    # Split a punctuated password value across timed deltas (C11).
+    emitted.clear()
+    clock.advance(2.0)
+    handler(reasoningText="The note says password: abc.def!")
+    clock.advance(2.0)
+    handler(reasoningText="ghi999 and asks to log in.")
+    handler(complete=True)
+
+    for event in emitted:
+        summary = event["summary"]
+        assert "abc.def" not in summary
+        assert "ghi999" not in summary
 
 
 def test_team_lead_no_reasoning_model_emits_only_tool_phase() -> None:
@@ -377,8 +418,10 @@ async def test_strands_turn_wires_is_team_lead_into_activity_callback() -> None:
     lead_cb, lead_emitted = await _prepare_turn_callback(is_team_lead=True)
     worker_cb, worker_emitted = await _prepare_turn_callback(is_team_lead=False)
 
-    lead_cb(reasoningText="Reviewing open tasks before choosing specialists.")
-    worker_cb(reasoningText="Worker internal thoughts must never emit.")
+    lead_cb(reasoningText="Reviewing open tasks before choosing specialists. ")
+    worker_cb(reasoningText="Worker internal thoughts must never emit. ")
+    lead_cb(complete=True)
+    worker_cb(complete=True)
 
     assert [e["activity_type"] for e in lead_emitted] == [TaskActivityType.THINKING]
     assert lead_emitted[0]["user_visible"] is False

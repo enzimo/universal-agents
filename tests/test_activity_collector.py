@@ -684,3 +684,133 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
         assert other_conv["delegated_total"] == 0
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_conversation_progress_survives_hundreds_of_worker_events_and_skips_thinking_sse_refresh(
+    collector_config: GatewayInstanceConfig,
+) -> None:
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(collector_config),
+        logger=logging.getLogger("test.activity.collector.worker_flood"),
+    )
+    server = TestServer(service.build_app())
+    client = TestClient(server)
+    await client.start_server()
+    user_queue = service._broadcaster.subscribe("user")
+    admin_queue = service._broadcaster.subscribe("admin")
+    try:
+        base = datetime.now(timezone.utc) - timedelta(minutes=5)
+        # Ingest THINKING-only event: must NOT broadcast SSE refresh to dashboards (C13).
+        think_only = _progress_event(
+            event_id="evt-flood-think",
+            activity_type=TaskActivityType.THINKING,
+            stage=TaskActivityStage.RUNNING,
+            summary="Planning parallel work for three specialists.",
+            created_at=base.isoformat(),
+            sequence=1,
+            top_level_task_id="root-flood",
+            task_id="root-flood",
+            conversation_id="conv-flood",
+            user_visible=False,
+        )
+        r_think = await client.post(
+            "/api/activity/events",
+            headers={"Authorization": "Bearer ingest-token"},
+            json=think_only.model_dump(mode="json"),
+        )
+        assert r_think.status == 202
+        assert user_queue.empty()
+        assert admin_queue.empty()
+
+        # Ingest 3 delegations, waiting_on_agent, 1 completed child -> triggers SSE refresh.
+        lead_and_children = [
+            _progress_event(
+                event_id=f"evt-flood-del-{idx}",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary=f"Subtask created and sent to Worker{idx}.",
+                created_at=(base + timedelta(seconds=idx + 1)).isoformat(),
+                sequence=idx + 2,
+                top_level_task_id="root-flood",
+                task_id=f"child-flood-{idx}",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                details={"subtask_id": f"child-flood-{idx}"},
+            )
+            for idx in range(3)
+        ] + [
+            _progress_event(
+                event_id="evt-flood-wait",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting for 3 specialists.",
+                created_at=(base + timedelta(seconds=5)).isoformat(),
+                sequence=5,
+                top_level_task_id="root-flood",
+                task_id="root-flood",
+                conversation_id="conv-flood",
+            ),
+            _progress_event(
+                event_id="evt-flood-child0-done",
+                activity_type=TaskActivityType.COMPLETED,
+                stage=TaskActivityStage.COMPLETED,
+                summary="Task completed.",
+                created_at=(base + timedelta(seconds=6)).isoformat(),
+                sequence=6,
+                top_level_task_id="root-flood",
+                task_id="child-flood-0",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                agent_id="worker-0",
+                named_agent_type="WebResearchAgent",
+            ),
+        ]
+        r_lead = await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in lead_and_children]},
+        )
+        assert r_lead.status == 202
+        assert not user_queue.empty()
+        assert not admin_queue.empty()
+
+        # Flood with 420 worker TOOL_PHASE events across children (C12).
+        worker_flood = [
+            _progress_event(
+                event_id=f"evt-worker-flood-{idx}",
+                activity_type=TaskActivityType.TOOL_PHASE,
+                stage=TaskActivityStage.RUNNING,
+                summary=f"Worker tool phase {idx}.",
+                created_at=(base + timedelta(seconds=10 + idx * 0.1)).isoformat(),
+                sequence=10 + idx,
+                top_level_task_id="root-flood",
+                task_id="child-flood-1",
+                parent_task_id="root-flood",
+                conversation_id="conv-flood",
+                agent_id="worker-1",
+                named_agent_type="WebResearchAgent",
+            )
+            for idx in range(420)
+        ]
+        service._repository.upsert_events(worker_flood)
+
+        resp = await client.get(
+            "/api/user/conversation-progress?top_level_task_id=root-flood",
+            headers={"Authorization": "Bearer user-token"},
+        )
+        assert resp.status == 200
+        payload = await resp.json()
+        assert payload["delegated_total"] == 3
+        assert payload["delegated_responded"] == 1
+        step_ids = [step["id"] for step in payload["steps"]]
+        assert "evt-flood-think" in step_ids
+        assert "evt-flood-del-0" in step_ids
+        assert "evt-flood-del-1" in step_ids
+        assert "evt-flood-del-2" in step_ids
+        assert "evt-flood-wait" in step_ids
+        assert all(not sid.startswith("evt-worker-flood-") for sid in step_ids)
+    finally:
+        service._broadcaster.unsubscribe("user", user_queue)
+        service._broadcaster.unsubscribe("admin", admin_queue)
+        await client.close()

@@ -46,13 +46,6 @@ _TERMINAL_ACTIVITY_STAGES = frozenset(
         TaskActivityStage.CANCELLED,
     }
 )
-_TERMINAL_ACTIVITY_TYPES = frozenset(
-    {
-        TaskActivityType.COMPLETED,
-        TaskActivityType.FAILED,
-        TaskActivityType.CANCELLED,
-    }
-)
 _LEAD_STEP_ACTIVITY_TYPES = frozenset(
     {
         TaskActivityType.TASK_STARTED,
@@ -368,7 +361,8 @@ class ActivityCollectorService:
         event = TaskActivityEvent.model_validate(payload)
         inserted = self._repository.upsert_events([event])
         self._record_ingest(inserted=inserted, received=1)
-        self._broadcast_refresh()
+        if event.activity_type.value not in _TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES:
+            self._broadcast_refresh()
         return web.json_response({"accepted": 1, "inserted": inserted}, status=202)
 
     async def _handle_batch_events(self, request: web.Request) -> web.Response:
@@ -390,7 +384,10 @@ class ActivityCollectorService:
         events = [TaskActivityEvent.model_validate(item) for item in raw_events]
         inserted = self._repository.upsert_events(events)
         self._record_ingest(inserted=inserted, received=len(events))
-        self._broadcast_refresh()
+        # Skip dashboard SSE refreshes when every event in the batch is excluded
+        # from team-wide views (e.g. THINKING-only batches) (C13).
+        if any(event.activity_type.value not in _TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES for event in events):
+            self._broadcast_refresh()
         return web.json_response({"accepted": len(events), "inserted": inserted}, status=202)
 
     def _record_ingest(self, *, inserted: int, received: int) -> None:
@@ -477,82 +474,52 @@ class ActivityCollectorService:
                 "steps": [],
             }
 
-        fetch_limit = min(400, max(limit * 4, 200))
-        raw_events = list(
+        lead_events = list(
             reversed(
-                self._repository.list_recent_events(
-                    limit=fetch_limit,
-                    team_id=self.config.team_id,
-                    user_visible=None,
+                self._repository.list_lead_progress_events(
                     top_level_task_id=resolved_root,
+                    lead_step_types=tuple(item.value for item in _LEAD_STEP_ACTIVITY_TYPES),
+                    team_id=self.config.team_id,
+                    conversation_id=conversation_id,
+                    limit=limit,
                 )
             )
         )
-        # If the caller supplied conversation_id too, ignore events tagged with a different conversation.
-        events = [
-            event
-            for event in raw_events
-            if not (conversation_id and event.conversation_id and event.conversation_id != conversation_id)
-        ]
-
-        resolved_conversation = conversation_id
-        direct_children: set[str] = set()
-        responded_children: set[str] = set()
-        root_stage: Optional[str] = None
-        root_is_terminal = False
+        summary = self._repository.summarize_root_delegations(
+            top_level_task_id=resolved_root,
+            team_id=self.config.team_id,
+            conversation_id=conversation_id,
+        )
+        resolved_conversation = summary.conversation_id or conversation_id
         lead_steps: list[dict[str, Any]] = []
-
-        for event in events:
+        for event in lead_events:
             if not resolved_conversation and event.conversation_id:
                 resolved_conversation = event.conversation_id
-            if event.task_id == resolved_root:
-                root_stage = event.stage.value
-                root_is_terminal = event.stage in _TERMINAL_ACTIVITY_STAGES
+            if not self._is_lead_step_event(event, resolved_root):
+                continue
+            details = event.details if isinstance(event.details, dict) else {}
+            tool_name = str(details.get("tool_name") or "").strip() or None
+            lead_steps.append(
+                {
+                    "id": event.activity_event_id,
+                    "created_at": event.created_at,
+                    "activity_type": event.activity_type.value,
+                    "stage": event.stage.value,
+                    "kind": self._step_kind(event.activity_type),
+                    "summary": event.summary,
+                    "tool_name": tool_name,
+                }
+            )
 
-            # Direct-child delegation counts (parent_task_id == root) exclude worker sub-delegations (C03).
-            if event.activity_type == TaskActivityType.DELEGATED and event.parent_task_id == resolved_root:
-                details = event.details if isinstance(event.details, dict) else {}
-                child_id = str(details.get("subtask_id") or event.task_id or "").strip()
-                if child_id and child_id != resolved_root:
-                    direct_children.add(child_id)
-            elif event.parent_task_id == resolved_root and event.task_id and event.task_id != resolved_root:
-                direct_children.add(event.task_id)
-
-            if self._is_lead_step_event(event, resolved_root):
-                details = event.details if isinstance(event.details, dict) else {}
-                tool_name = str(details.get("tool_name") or "").strip() or None
-                lead_steps.append(
-                    {
-                        "id": event.activity_event_id,
-                        "created_at": event.created_at,
-                        "activity_type": event.activity_type.value,
-                        "stage": event.stage.value,
-                        "kind": self._step_kind(event.activity_type),
-                        "summary": event.summary,
-                        "tool_name": tool_name,
-                    }
-                )
-
-        # Second pass for terminal child events so events arriving without parent_task_id
-        # still mark direct children as responded without double counting.
-        for event in events:
-            if (
-                event.task_id
-                and event.task_id in direct_children
-                and (
-                    event.activity_type in _TERMINAL_ACTIVITY_TYPES
-                    or event.stage in _TERMINAL_ACTIVITY_STAGES
-                )
-            ):
-                responded_children.add(event.task_id)
-
+        root_stage = summary.stage
+        root_is_terminal = root_stage in {stage.value for stage in _TERMINAL_ACTIVITY_STAGES}
         return {
             "conversation_id": resolved_conversation,
             "top_level_task_id": resolved_root,
             "stage": root_stage,
             "is_terminal": root_is_terminal,
-            "delegated_total": len(direct_children),
-            "delegated_responded": len(responded_children),
+            "delegated_total": summary.delegated_total,
+            "delegated_responded": summary.delegated_responded,
             "steps": lead_steps[-limit:],
         }
 

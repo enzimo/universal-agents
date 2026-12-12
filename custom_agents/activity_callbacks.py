@@ -27,7 +27,10 @@ _UNCLOSED_FENCE_RE = re.compile(r"```.*$", re.DOTALL)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
-_SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?](?:\s+|$)|\n\n|\r?\n)")
+# Require whitespace or a newline after sentence punctuation so a reasoning
+# chunk ending mid-token after a period (e.g. a JWT's "header.") is never
+# flushed early before the rest of the token arrives (C11).
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
 _SENSITIVE_CONTENT_RULES = SensitiveContentRules()
 
@@ -69,14 +72,18 @@ def _sanitize_thinking_with_findings(
 ) -> tuple[str, tuple[str, ...]]:
     """Return ``(sanitized_snippet, blocked_kinds)``; snippet is empty if blocked or noise."""
 
-    collapsed = _collapse_thinking_text(raw_text)
+    raw_str = str(raw_text or "")
+    collapsed = _collapse_thinking_text(raw_str)
     if not collapsed:
         return "", ()
-    # Scan the full collapsed text (and optional look-back bridge) before truncation
-    # so secrets split across the length cutoff or across adjacent flushes are caught.
+    # Scan the full collapsed text and direct raw look-back concatenation
+    # (never inserting a synthetic space) before truncation so secrets split
+    # across the length cutoff or across adjacent flushes are caught (C11).
     texts_to_scan = [collapsed]
     if lookback:
-        texts_to_scan.append(f"{lookback} {collapsed}")
+        bridged = _collapse_thinking_text(lookback + raw_str)
+        if bridged:
+            texts_to_scan.append(bridged)
     scan = _SENSITIVE_CONTENT_RULES.scan(*texts_to_scan)
     if scan.is_blocked:
         kinds = tuple(sorted({finding.kind for finding in scan.blocked}))
@@ -307,9 +314,10 @@ class ActivityPhaseCallbackHandler:
         if blocked:
             self._suppress_thinking_for_message(blocked)
             return
-        raw_collapsed = _collapse_thinking_text(raw_chunk)
-        if raw_collapsed:
-            self._thinking_lookback = raw_collapsed[-_THINKING_SCAN_LOOKBACK_CHARS:]
+        # Keep the raw tail with original whitespace so direct concatenation on
+        # the next flush preserves tokens split across flush boundaries (C11).
+        if raw_chunk:
+            self._thinking_lookback = (self._thinking_lookback + raw_chunk)[-_THINKING_SCAN_LOOKBACK_CHARS:]
         if not snippet or snippet == self._last_thinking_summary:
             return
         emit_time = self._monotonic() if now is None else now
