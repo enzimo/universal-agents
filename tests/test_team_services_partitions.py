@@ -2576,3 +2576,26 @@ async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalat
     assert "event=partition_reconcile_failed" in err_records[1].getMessage()
     assert "consecutive_failures=1" in err_records[1].getMessage()
     assert err_records[1].exc_info is not None
+
+    # C09: initial reconcile timeout in run() logs concise WARNING and carries count=1 into _reconcile_loop
+    # so a consecutive loop timeout escalates immediately to ERROR with traceback (consecutive_failures=2).
+    caplog.clear()
+    cluster2 = _ClusterFixture(tmp_path / "c09-run", partitions=2)
+    _s2, partitions2 = cluster2.make_services(credentials_enforced=False, reconcile_interval_seconds=0.01)
+    stop2 = asyncio.Event()
+    run_calls = 0
+
+    async def two_timeouts() -> None:
+        nonlocal run_calls
+        run_calls += 1
+        if run_calls >= 2:
+            stop2.set()
+        raise NatsTimeoutError()
+
+    partitions2.reconcile = two_timeouts  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING, logger="team_services.partitions"):
+        await asyncio.wait_for(partitions2.run(stop2), timeout=5.0)
+    run_warns = [r for r in caplog.records if r.levelno == logging.WARNING and "partition_reconcile_timeout" in r.getMessage()]
+    run_errs = [r for r in caplog.records if r.levelno == logging.ERROR and "partition_reconcile_failed" in r.getMessage()]
+    assert len(run_warns) == 1 and "consecutive_failures=1" in run_warns[0].getMessage() and run_warns[0].exc_info is None
+    assert len(run_errs) == 1 and "consecutive_failures=2" in run_errs[0].getMessage() and run_errs[0].exc_info is not None

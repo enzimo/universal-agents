@@ -153,7 +153,9 @@ def test_nats_revocations_signal_roundtrip_permissions_and_pruning(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_c18_signal_retains_prior_epoch_keys_past_jwt_expiry_for_second_handover(tmp_path: Path) -> None:
+async def test_c18_signal_retains_prior_epoch_keys_past_jwt_expiry_for_second_handover(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """C18: after K1's short JWT expires (>908s), K1 remains in trust/nats-revocations.json so a second
     handover (K2 -> K3) on the same host still completes promptly while epoch 1's 30-day cert is active."""
 
@@ -180,51 +182,72 @@ async def test_c18_signal_retains_prior_epoch_keys_past_jwt_expiry_for_second_ha
         )
 
     _write_signal()
-    _sessions, partitions = cluster.make_services(
+    sessions, partitions = cluster.make_services(
         credentials_enforced=True,
         credential_lifetime_seconds=lifetime,
         instant_revocation=True,
     )
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
-    assert len(w1_parts) == 2
+    initial_owners = await cluster.owners()
+    w1_parts = sorted(p for p, (_s, h) in initial_owners.items() if h == "worker-1")
+    w2_parts = sorted(p for p, (_s, h) in initial_owners.items() if h == "worker-2")
+    assert len(w1_parts) == 2 and len(w2_parts) == 2
     p1, p2 = w1_parts[0], w1_parts[1]
     k1 = cluster.host_keys["worker-1"].nats_public_key
 
+    # Occupy worker-2's initial partitions so handover 1 does not trigger an empty-partition rebalance
+    # off worker-2 (this fixture does not simulate the rebalance source's step-3 key rotation).
+    for part in w2_parts:
+        reply = await sessions.open(cluster.open_frame("worker-2", cluster.agent_in_partition(part)))
+        assert reply["outcome"] == "ok"
+
     # Handover 1: worker-1 rotates K1 -> K2; K1 is revoked with realistic short JWT-bounded revoke_until = t0 + 900.
-    assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
-    cluster.advance(5)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    k2 = cluster.host_keys["worker-1"].nats_public_key
-    confirmed[k1] = int(cluster.now.timestamp()) + lifetime
-    _write_signal()
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
-    await partitions.reconcile()
-    assert (await cluster.owners())[p1] == (OWNED, "worker-2")
-    assert (await cluster.owners())[p2] == (OWNED, "worker-1")
+    with caplog.at_level(logging.WARNING, logger="team_services.partitions"):
+        assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
+        cluster.advance(5)
+        cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+        k2 = cluster.host_keys["worker-1"].nats_public_key
+        confirmed[k1] = int(cluster.now.timestamp()) + lifetime
+        _write_signal()
+        cluster.write_liveness("worker-1")
+        cluster.write_liveness("worker-2")
+        await partitions.reconcile()
+        owners_after_h1 = await cluster.owners()
+        assert owners_after_h1[p1] == (OWNED, "worker-2")
+        assert owners_after_h1[p2] == (OWNED, "worker-1")
+        # Pin C05: no partition was placed into RELEASED with reason="rebalanced" after handover 1.
+        for p in range(4):
+            stored = await cluster.records.read_report(
+                "partition_owner", f"team_alpha.partition.{p}", now=cluster.now
+            )
+            assert stored is not None
+            assert not (stored.record.body.state == RELEASED and stored.record.body.reason == "rebalanced")
 
-    # Advance well past K1's JWT expiry + CLOCK_SKEW_SECONDS (e.g. +1800s), while epoch 1's 30-day cert is still active!
-    cluster.advance(lifetime + CLOCK_SKEW_SECONDS + 900)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+        # Advance well past K1's JWT expiry + CLOCK_SKEW_SECONDS (e.g. +1800s), while epoch 1's 30-day cert is still active!
+        cluster.advance(lifetime + CLOCK_SKEW_SECONDS + 900)
+        cluster.write_liveness("worker-1")
+        cluster.write_liveness("worker-2")
 
-    # Handover 2: worker-1 releases p2, rotates K2 -> K3, and authority revokes K2 and rewrites signal.
-    assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
-    cluster.advance(5)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    confirmed[k2] = int(cluster.now.timestamp()) + lifetime
-    _write_signal()
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+        # Handover 2: worker-1 releases p2, rotates K2 -> K3, and authority revokes K2 and rewrites signal.
+        assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
+        cluster.advance(5)
+        cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+        confirmed[k2] = int(cluster.now.timestamp()) + lifetime
+        _write_signal()
+        cluster.write_liveness("worker-1")
+        cluster.write_liveness("worker-2")
 
-    # K1 MUST still be present in the freshly written signal so handover 2 completes promptly without stalling 908s!
-    verified = read_verified_nats_revocations_signal(
-        cluster.nats_revocations_path, cluster.trust, cluster.authority_keys.installation
-    )
-    assert k1 in verified.confirmed_revocations and k2 in verified.confirmed_revocations
-    await partitions.reconcile()
-    assert (await cluster.owners())[p2] == (OWNED, "worker-2")
+        # K1 MUST still be present in the freshly written signal so handover 2 completes promptly without stalling 908s!
+        verified = read_verified_nats_revocations_signal(
+            cluster.nats_revocations_path, cluster.trust, cluster.authority_keys.installation
+        )
+        assert k1 in verified.confirmed_revocations and k2 in verified.confirmed_revocations
+        await partitions.reconcile()
+        final_owners = await cluster.owners()
+        assert final_owners[p1] == (OWNED, "worker-2")
+        assert final_owners[p2] == (OWNED, "worker-2")
+    assert "event=partitions_released_host_lost" not in caplog.text
+    assert "host_lost" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -8095,17 +8095,19 @@ loss", and what the NATS login needs in the Docker guide's "Message host trust".
 
   During `$SYS.REQ.CLAIMS.UPDATE` account reloads, JetStream can briefly answer with
   503 No Responders (retried with bounded backoff by `retry_kv_no_responders`) or drop
-  a single 5 s consumer-create / `STREAM.INFO` reply. Because `watch_keys` creates an
-  ephemeral ordered consumer (whose failed `add_consumer` leaves no local subscription)
-  and `_subjects_page` is a read-only `STREAM.INFO` query, `retry_kv_read` allows at
-  most one retry (`KV_TIMEOUT_MAX_RETRIES = 1`, `event=protocol1_kv_timeout_retry` /
+  a single 5 s consumer-create / `STREAM.INFO` reply. A timed-out `add_consumer` leaves
+  no client subscription; a consumer the server created anyway is removed after its
+  inactive threshold (`WATCH_INACTIVE_SECONDS` for watches, a few seconds for listings),
+  so one retry adds at most one short-lived consumer, and `_subjects_page` is a read-only
+  `STREAM.INFO` query. `retry_kv_read` therefore allows at most one retry
+  (`KV_TIMEOUT_MAX_RETRIES = 1`, `event=protocol1_kv_timeout_retry` /
   `event=protocol1_kv_timeout_exhausted`) on transient `nats.errors.TimeoutError` /
   `asyncio.TimeoutError` unless the NATS connection is closed or draining. KV write
   mutations (`put`, `create`, `update`, `delete`) never retry `TimeoutError`. In
-  `team_services.partitions.PartitionService._reconcile_loop`, a single transient
-  timeout logs a concise `WARNING` (`event=partition_reconcile_timeout`) without a
-  traceback and escalates consecutive failures (`>= 2`) or non-timeout errors to
-  `ERROR` with traceback (`event=partition_reconcile_failed`).
+  `team_services.partitions.PartitionService` (`run` and `_reconcile_loop`), a single
+  transient timeout logs a concise `WARNING` (`event=partition_reconcile_timeout`) without
+  a traceback and escalates consecutive failures (`>= 2`) or non-timeout errors to `ERROR`
+  with traceback (`event=partition_reconcile_failed`).
 
   One stream information reply lists at most 100,000 subjects, sorted, from an offset the
   request names, and says how many match. Deleted keys count, because their delete markers

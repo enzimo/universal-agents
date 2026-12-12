@@ -64,12 +64,14 @@ disconnection does not remove it.
 
 Transient reloads during ``$SYS.REQ.CLAIMS.UPDATE`` can briefly return 503 No Responders
 (retried by ``retry_kv_no_responders``) or a single 5 s timeout on consumer creation or
-stream-info reads. Because ``watch_keys`` creates an ephemeral ordered consumer (whose
-``add_consumer`` fails before client subscription creation, leaving no local leak) and
-``_subjects_page`` issues a read-only ``STREAM.INFO`` query, ``retry_kv_read`` allows at
-most one retry (``KV_TIMEOUT_MAX_RETRIES = 1``) on ``nats.errors.TimeoutError`` /
-``asyncio.TimeoutError`` unless the NATS connection is closed or draining. KV write
-mutations (``put``, ``create``, ``update``, ``delete``) never retry ``TimeoutError``.
+stream-info reads. A timed-out ``add_consumer`` leaves no client subscription; a consumer
+the server created anyway is removed after its inactive threshold (``WATCH_INACTIVE_SECONDS``
+for watches, a few seconds for listings), so one retry adds at most one short-lived
+consumer, and ``_subjects_page`` issues a read-only ``STREAM.INFO`` query. ``retry_kv_read``
+therefore allows at most one retry (``KV_TIMEOUT_MAX_RETRIES = 1``) on
+``nats.errors.TimeoutError`` / ``asyncio.TimeoutError`` unless the NATS connection is closed
+or draining. KV write mutations (``put``, ``create``, ``update``, ``delete``) never retry
+``TimeoutError``.
 """
 
 from __future__ import annotations

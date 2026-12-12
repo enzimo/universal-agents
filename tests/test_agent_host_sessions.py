@@ -891,3 +891,39 @@ async def test_pending_sign_unrecoverable_protects_rows_during_stop_mid_close_dr
     mid_stop_row = outbox.get_entry(e_mid_stop.message_id)
     assert mid_stop_row is not None
     assert mid_stop_row.status == STATUS_PENDING_SIGN
+
+
+@pytest.mark.asyncio
+async def test_pending_sign_unrecoverable_reuses_hosted_agent_runtime_state_store(tmp_path) -> None:
+    """C11: _is_active_local_stable_agent reuses a hosted agent's runtime_state_store without opening a second repository."""
+
+    from datetime import timedelta
+
+    from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE
+
+    env = _make_pending_sign_host_env(tmp_path)
+    host = env.host
+    calls: list[tuple[str, str]] = []
+
+    class _CountingStore:
+        def get_stable_agent_identity_by_agent_id(self, *, team_id: str, agent_id: str) -> Any:
+            calls.append((team_id, agent_id))
+            return SimpleNamespace(status=STABLE_IDENTITY_ACTIVE, host_runtime=host.profile.runtime)
+
+    hosted = _hosted("live-agent")
+    hosted.agent.task_manager = SimpleNamespace(runtime_state_store=_CountingStore())
+    host.agents["live-agent"] = hosted
+
+    e_absent = env.enqueue("absent-stable-agent", created_offset=-600.0)
+    assert host._stable_identity_repo is None
+    assert (
+        host._pending_sign_unrecoverable(
+            e_absent,
+            env.valid_identity,
+            "absent-stable-agent",
+            env.base_time + timedelta(seconds=300),
+        )
+        is None
+    )
+    assert calls == [(env.team, "absent-stable-agent")]
+    assert host._stable_identity_repo is None

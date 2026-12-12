@@ -273,21 +273,46 @@ class PartitionService:
 
     # -- lifecycle & watches ----------------------------------------------------------------------
 
+    def _log_reconcile_failure(
+        self,
+        exc: BaseException,
+        consecutive_failures: int,
+        *,
+        initial: bool = False,
+    ) -> None:
+        prefix = "Initial partition" if initial else "Partition"
+        if is_transient_kv_timeout(exc) and consecutive_failures == 1:
+            self.logger.warning(
+                "%s ownership reconciliation hit a transient timeout; retrying on schedule. "
+                "event=partition_reconcile_timeout team=%s consecutive_failures=%d error_type=%s error=%s",
+                prefix,
+                self.team,
+                consecutive_failures,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        self.logger.exception(
+            "%s ownership reconciliation failed; retrying on schedule. "
+            "event=partition_reconcile_failed team=%s consecutive_failures=%d",
+            prefix,
+            self.team,
+            consecutive_failures,
+        )
+
     async def run(self, stop: asyncio.Event) -> None:
         """Watch ``UA1_HOSTS``, ``revocations.<installation>``, and (when enforced) ``UA1_CERTS`` until ``stop``."""
 
+        initial_failures = 0
         try:
             await self.reconcile()
-        except Exception:
-            self.logger.exception(
-                "Initial partition ownership reconciliation failed; retrying on schedule. "
-                "event=partition_reconcile_failed team=%s",
-                self.team,
-            )
+        except Exception as exc:
+            initial_failures = 1
+            self._log_reconcile_failure(exc, initial_failures, initial=True)
         tasks = [
             asyncio.create_task(self._watch_hosts(stop)),
             asyncio.create_task(self._watch_revocations(stop)),
-            asyncio.create_task(self._reconcile_loop(stop)),
+            asyncio.create_task(self._reconcile_loop(stop, initial_failures=initial_failures)),
         ]
         if self.credentials_enforced:
             tasks.append(asyncio.create_task(self._watch_certificates(stop)))
@@ -468,8 +493,8 @@ class PartitionService:
             timeout = min(timeout, max(_MIN_SETTLE_SLEEP_SECONDS, remaining))
         return max(0.0, timeout)
 
-    async def _reconcile_loop(self, stop: asyncio.Event) -> None:
-        consecutive_failures = 0
+    async def _reconcile_loop(self, stop: asyncio.Event, *, initial_failures: int = 0) -> None:
+        consecutive_failures = max(0, int(initial_failures))
         while not stop.is_set():
             timeout = self.reconcile_interval_seconds if consecutive_failures > 0 else self._next_reconcile_timeout()
             woke_task = asyncio.create_task(self._woke.wait())
@@ -496,22 +521,7 @@ class PartitionService:
                 consecutive_failures = 0
             except Exception as exc:
                 consecutive_failures += 1
-                if is_transient_kv_timeout(exc) and consecutive_failures == 1:
-                    self.logger.warning(
-                        "Partition ownership reconciliation hit a transient timeout; retrying on schedule. "
-                        "event=partition_reconcile_timeout team=%s consecutive_failures=%d error_type=%s error=%s",
-                        self.team,
-                        consecutive_failures,
-                        type(exc).__name__,
-                        exc,
-                    )
-                else:
-                    self.logger.exception(
-                        "Partition ownership reconciliation failed; retrying on schedule. "
-                        "event=partition_reconcile_failed team=%s consecutive_failures=%d",
-                        self.team,
-                        consecutive_failures,
-                    )
+                self._log_reconcile_failure(exc, consecutive_failures)
 
     # -- public operations ------------------------------------------------------------------------
 
