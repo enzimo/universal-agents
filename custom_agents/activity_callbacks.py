@@ -3,13 +3,100 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
+import time
 from typing import Any, Callable, Dict, Optional, TextIO
 
 from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_messages.enums import TaskActivityStage, TaskActivityType
+from knowledge_base.sensitive_content import SensitiveContentRules
 
 _FINGERPRINT_EDGE_CHARS = 64
+THINKING_DEFAULT_MAX_CHARS = 180
+THINKING_DEFAULT_DEBOUNCE_SECONDS = 1.5
+_MAX_THINKING_BUFFER_CHARS = 2048
+_MIN_BOUNDARY_FLUSH_CHARS = 24
+
+_FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"```.*$", re.DOTALL)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?](?:\s+|$)|\n\n|\r?\n)")
+_SENSITIVE_CONTENT_RULES = SensitiveContentRules()
+
+
+def sanitize_thinking_snippet(
+    raw_text: Any,
+    *,
+    max_chars: int = THINKING_DEFAULT_MAX_CHARS,
+) -> str:
+    """Condense and sanitize provider reasoning text into a short plain-text snippet.
+
+    Strips fenced code blocks, ANSI escapes, control characters, and inline
+    backticks, drops any snippet with blocked sensitive content (API keys,
+    credentials, payment cards, IBANs, SSNs via ``SensitiveContentRules``),
+    and trims cleanly to ``max_chars`` characters.
+    """
+
+    text = str(raw_text or "")
+    if not text.strip():
+        return ""
+    text = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    text = _UNCLOSED_FENCE_RE.sub(" ", text)
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = _CONTROL_CHARS_RE.sub(" ", text)
+    text = text.replace("`", "")
+    text = _MARKDOWN_LINE_PREFIX_RE.sub("", text)
+    collapsed = " ".join(text.split())
+    if not collapsed or not any(ch.isalnum() for ch in collapsed):
+        return ""
+    # Scan the full collapsed text before truncation so a secret split across
+    # the length boundary is still caught and dropped.
+    if _SENSITIVE_CONTENT_RULES.scan(collapsed).is_blocked:
+        return ""
+    limit = max(20, int(max_chars))
+    if len(collapsed) <= limit:
+        return collapsed
+    cutoff = collapsed[: limit - 1]
+    last_space = cutoff.rfind(" ")
+    if last_space >= limit // 2:
+        cutoff = cutoff[:last_space]
+    return cutoff.rstrip(" ,;:-") + "…"
+
+
+def _has_unclosed_code_fence(text: str) -> bool:
+    return text.count("```") % 2 == 1
+
+
+def _last_boundary_end(text: str) -> int:
+    """End offset of the latest sentence or paragraph boundary after enough text."""
+
+    best = 0
+    for match in _SENTENCE_BOUNDARY_RE.finditer(text):
+        end = match.end()
+        if end >= _MIN_BOUNDARY_FLUSH_CHARS:
+            best = end
+    return best
+
+
+def _extract_reasoning_delta(kwargs: Dict[str, Any]) -> str:
+    """Read one reasoning delta from Strands normalized or raw event kwargs without double counting."""
+
+    reasoning_text = kwargs.get("reasoningText")
+    if reasoning_text:
+        return str(reasoning_text)
+    event = kwargs.get("event")
+    if not isinstance(event, dict):
+        return ""
+    delta = event.get("contentBlockDelta", {}).get("delta", {})
+    if not isinstance(delta, dict):
+        return ""
+    reasoning = delta.get("reasoningContent")
+    if isinstance(reasoning, dict) and reasoning.get("text"):
+        return str(reasoning["text"])
+    return ""
 
 
 def _input_fingerprint(raw_input: Any) -> tuple[int, str, str]:
@@ -28,7 +115,7 @@ def _input_fingerprint(raw_input: Any) -> tuple[int, str, str]:
 
 
 class ActivityPhaseCallbackHandler:
-    """Emit coarse user-safe tool phase activity updates during LLM execution."""
+    """Emit coarse tool phase updates and, for TeamLead only, condensed thinking snippets."""
 
     def __init__(
         self,
@@ -36,9 +123,21 @@ class ActivityPhaseCallbackHandler:
         emit_activity: Callable[..., None],
         task_id: Optional[str],
         resolve_name: Optional[NameResolver] = None,
+        is_team_lead: bool = False,
+        thinking_debounce_seconds: float = THINKING_DEFAULT_DEBOUNCE_SECONDS,
+        thinking_max_chars: int = THINKING_DEFAULT_MAX_CHARS,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.emit_activity = emit_activity
         self.task_id = task_id
+        self.is_team_lead = bool(is_team_lead)
+        self.thinking_debounce_seconds = max(0.0, float(thinking_debounce_seconds))
+        self.thinking_max_chars = max(20, int(thinking_max_chars))
+        self._monotonic = monotonic
+        self._thinking_buffer: str = ""
+        self._thinking_started_at: Optional[float] = None
+        self._last_thinking_emit: Optional[float] = None
+        self._last_thinking_summary: str = ""
         self.previous_tool_use: Optional[Dict[str, Any]] = None
         # The call streaming now, (toolUseId, tool_name) and its (len, head, tail) fingerprint:
         # its chunks emit once in O(1). Only that call is remembered, and a finished message clears
@@ -48,11 +147,22 @@ class ActivityPhaseCallbackHandler:
         self._unwrapper = StreamingToolUseUnwrapper(resolve_name=resolve_name)
 
     def __call__(self, **kwargs: Any) -> None:
-        if kwargs.get("message") is not None:
+        message_ended = kwargs.get("message") is not None
+        turn_completed = bool(kwargs.get("complete") or kwargs.get("result") is not None)
+        if self.is_team_lead:
+            delta = _extract_reasoning_delta(kwargs)
+            if delta:
+                self._handle_reasoning_delta(delta)
+        if message_ended:
             self._streaming = None  # a model step (or its tool results) ended
             self._unwrapper.reset()
         current_tool_use = kwargs.get("current_tool_use") or {}
-        if not current_tool_use or not current_tool_use.get("name"):
+        has_tool_use = bool(current_tool_use and current_tool_use.get("name"))
+        if self.is_team_lead and (has_tool_use or message_ended or turn_completed):
+            self._flush_thinking(force=True)
+            if message_ended or turn_completed:
+                self._thinking_started_at = None
+        if not has_tool_use:
             return
         unwrapped = self._unwrapper.unwrap(current_tool_use)
         if not unwrapped.name:
@@ -72,6 +182,61 @@ class ActivityPhaseCallbackHandler:
             summary=summary,
             detail=detail,
             details={"tool_name": tool_name},
+        )
+
+    def _handle_reasoning_delta(self, delta: str) -> None:
+        now = self._monotonic()
+        if self._thinking_started_at is None:
+            self._thinking_started_at = now
+        self._thinking_buffer += delta
+        if len(self._thinking_buffer) > _MAX_THINKING_BUFFER_CHARS:
+            self._thinking_buffer = self._thinking_buffer[-_MAX_THINKING_BUFFER_CHARS:]
+        if _has_unclosed_code_fence(self._thinking_buffer):
+            return
+        has_paragraph = "\n\n" in self._thinking_buffer
+        boundary_end = _last_boundary_end(self._thinking_buffer)
+        if self._last_thinking_emit is None:
+            time_ready = (now - self._thinking_started_at) >= self.thinking_debounce_seconds
+            first_boundary = has_paragraph or boundary_end > 0 or len(self._thinking_buffer) >= self.thinking_max_chars
+            if first_boundary or time_ready:
+                self._flush_thinking(force=False, now=now, boundary_end=boundary_end)
+            return
+        if (now - self._last_thinking_emit) >= self.thinking_debounce_seconds:
+            self._flush_thinking(force=False, now=now, boundary_end=boundary_end)
+
+    def _flush_thinking(
+        self,
+        *,
+        force: bool,
+        now: Optional[float] = None,
+        boundary_end: int = 0,
+    ) -> None:
+        if not self._thinking_buffer.strip():
+            if force:
+                self._thinking_buffer = ""
+            return
+        if not force and boundary_end > 0 and boundary_end < len(self._thinking_buffer):
+            raw_chunk = self._thinking_buffer[:boundary_end]
+            self._thinking_buffer = self._thinking_buffer[boundary_end:].lstrip()
+        else:
+            raw_chunk = self._thinking_buffer
+            self._thinking_buffer = ""
+        snippet = sanitize_thinking_snippet(raw_chunk, max_chars=self.thinking_max_chars)
+        if not snippet or snippet == self._last_thinking_summary:
+            return
+        emit_time = self._monotonic() if now is None else now
+        self._last_thinking_emit = emit_time
+        self._last_thinking_summary = snippet
+        # THINKING stays out of team-wide user_visible dashboards and notices (C01);
+        # only the conversation-progress endpoint reads it for the active root task.
+        self.emit_activity(
+            activity_type=TaskActivityType.THINKING,
+            stage=TaskActivityStage.RUNNING,
+            task_id=self.task_id,
+            summary=snippet,
+            detail=None,
+            user_visible=False,
+            details={"kind": "thinking"},
         )
 
     def _already_reported(self, current_tool_use: Dict[str, Any], tool_name: str) -> bool:

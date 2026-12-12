@@ -1,0 +1,310 @@
+"""Unit tests for TeamLead-only condensed thinking and tool-phase callbacks (A1)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import logging
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from custom_agents.activity_callbacks import (
+    ActivityPhaseCallbackHandler,
+    THINKING_DEFAULT_MAX_CHARS,
+    sanitize_thinking_snippet,
+)
+from custom_agents.sdk.strands.turn import _TurnState
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, TaskActivityStage, TaskActivityType
+from tests.llm_turn_fixtures import turn_executor_for
+
+
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_sanitize_thinking_snippet_strips_code_fences_ansi_and_control_chars() -> None:
+    raw = (
+        "## Plan\n"
+        "- \x1b[32mChecking\x1b[0m `config.yaml`\x00\x07 before delegating.\n"
+        "```python\nsecret_code = 123\nprint('ignore me')\n```\n"
+        "Next step: compare outputs."
+    )
+    cleaned = sanitize_thinking_snippet(raw)
+    assert "```" not in cleaned
+    assert "secret_code" not in cleaned
+    assert "\x1b" not in cleaned
+    assert "\x00" not in cleaned
+    assert "\x07" not in cleaned
+    assert "`" not in cleaned
+    assert "Checking config.yaml" in cleaned
+    assert "Next step: compare outputs." in cleaned
+
+
+def test_sanitize_thinking_snippet_caps_length_on_word_boundary() -> None:
+    long_text = " ".join(f"segment{i}" for i in range(60))
+    cleaned = sanitize_thinking_snippet(long_text, max_chars=THINKING_DEFAULT_MAX_CHARS)
+    assert len(cleaned) <= THINKING_DEFAULT_MAX_CHARS
+    assert cleaned.endswith("…")
+    assert "segment0" in cleaned
+
+
+def test_sanitize_thinking_snippet_drops_unclosed_code_fence_and_empty_noise() -> None:
+    assert sanitize_thinking_snippet("   \x00\x07...   ") == ""
+    assert sanitize_thinking_snippet("Inspecting logs ```python\nfor x in y:\n") == "Inspecting logs"
+
+
+def test_sanitize_thinking_snippet_drops_sensitive_content_via_shared_scanner() -> None:
+    # API key token (GitHub PAT shape detected by SECRET_VALUE_RE / SensitiveContentRules)
+    assert sanitize_thinking_snippet("Using token ghp_" + "A" * 36 + " to check repo.") == ""
+    # Luhn-valid test Visa card number
+    assert sanitize_thinking_snippet("Found card 4111 1111 1111 1111 on the invoice.") == ""
+    # Valid IBAN (standard DE89 test IBAN)
+    assert sanitize_thinking_snippet("Checking transfer to DE89 3704 0044 0532 0130 00 now.") == ""
+    # Secret past the 180-char cutoff must still be caught before truncation
+    prefix = "Reviewing ordinary status details. " * 6
+    assert len(prefix) > THINKING_DEFAULT_MAX_CHARS
+    assert sanitize_thinking_snippet(prefix + "DE89 3704 0044 0532 0130 00") == ""
+    # Ordinary technical prose passes cleanly
+    safe = sanitize_thinking_snippet("Comparing 3 worker drafts for commit 9a1b2c3d before replying.")
+    assert safe == "Comparing 3 worker drafts for commit 9a1b2c3d before replying."
+
+
+def test_worker_never_emits_thinking_events_but_still_emits_tool_phase() -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    # Default is_team_lead=False (worker)
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="subtask-1",
+        monotonic=clock,
+    )
+
+    handler(reasoningText="Worker internal chain of thought that must stay private.\n\n")
+    clock.advance(5.0)
+    handler(
+        event={
+            "contentBlockDelta": {
+                "delta": {"reasoningContent": {"text": "More worker private reasoning."}}
+            }
+        }
+    )
+    handler(
+        current_tool_use={"toolUseId": "tu-1", "name": "read_file", "input": {"path": "a.txt"}}
+    )
+    handler(complete=True)
+
+    assert [event["activity_type"] for event in emitted] == [TaskActivityType.TOOL_PHASE]
+    assert emitted[0]["details"] == {"tool_name": "read_file"}
+
+
+def test_team_lead_emits_debounced_sanitized_thinking_and_tool_phase() -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-1",
+        is_team_lead=True,
+        thinking_debounce_seconds=1.5,
+        thinking_max_chars=180,
+        monotonic=clock,
+    )
+
+    # First sentence boundary emits promptly on the initial segment.
+    handler(reasoningText="Reviewing the request scope and checking open threads. ")
+    assert len(emitted) == 1
+    assert emitted[0]["activity_type"] == TaskActivityType.THINKING
+    assert emitted[0]["stage"] == TaskActivityStage.RUNNING
+    assert emitted[0]["task_id"] == "root-task-1"
+    assert emitted[0]["user_visible"] is False
+    assert emitted[0]["detail"] is None
+    assert emitted[0]["summary"] == "Reviewing the request scope and checking open threads."
+    assert len(emitted[0]["summary"]) <= 180
+
+    # Subsequent rapid deltas inside 1.5s debounce window are buffered, not flooded.
+    clock.advance(0.4)
+    handler(reasoningText="Splitting research across two specialists. ")
+    clock.advance(0.5)
+    handler(reasoningText="Waiting until debounce passes before emitting.")
+    assert len(emitted) == 1
+
+    # Once >= 1.5s has elapsed since the previous emission, the buffered thought flushes.
+    clock.advance(0.7)
+    handler(reasoningText=" Ready to delegate now. Trailing partial")
+    assert len(emitted) == 2
+    assert emitted[1]["activity_type"] == TaskActivityType.THINKING
+    assert "Splitting research across two specialists." in emitted[1]["summary"]
+    assert "Trailing partial" not in emitted[1]["summary"]
+
+    # Tool call flushes any remaining buffered thought first, then emits TOOL_PHASE.
+    handler(
+        current_tool_use={"toolUseId": "tu-1", "name": "web_search", "input": {"q": "docs"}}
+    )
+    assert [event["activity_type"] for event in emitted] == [
+        TaskActivityType.THINKING,
+        TaskActivityType.THINKING,
+        TaskActivityType.THINKING,
+        TaskActivityType.TOOL_PHASE,
+    ]
+    assert emitted[2]["summary"] == "Trailing partial"
+    assert emitted[3]["summary"] == "Researching references."
+    assert emitted[3]["details"] == {"tool_name": "web_search"}
+
+
+def test_team_lead_handles_raw_event_dedupe_no_double_count_and_sensitive_drop() -> None:
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-2",
+        is_team_lead=True,
+        monotonic=clock,
+    )
+
+    # Both reasoningText and raw event in the same callback call must not double-count.
+    handler(
+        reasoningText="Comparing findings from two workers before replying.",
+        event={
+            "contentBlockDelta": {
+                "delta": {
+                    "reasoningContent": {
+                        "text": "Comparing findings from two workers before replying."
+                    }
+                }
+            }
+        },
+    )
+    assert len(emitted) == 1
+    assert emitted[0]["summary"] == "Comparing findings from two workers before replying."
+
+    # Identical consecutive summary is deduplicated.
+    clock.advance(2.0)
+    handler(reasoningText="Comparing findings from two workers before replying.")
+    assert len(emitted) == 1
+
+    # Sensitive reasoning chunk is dropped silently.
+    clock.advance(2.0)
+    handler(reasoningText="Bearer " + "x" * 32 + " is stored in env.")
+    handler(complete=True)
+    assert len(emitted) == 1
+
+    # Raw event fallback works when reasoningText is absent.
+    clock.advance(2.0)
+    handler(
+        event={
+            "contentBlockDelta": {
+                "delta": {
+                    "reasoningContent": {"text": "Synthesizing final answer from verified data."}
+                }
+            }
+        }
+    )
+    assert len(emitted) == 2
+    assert emitted[1]["summary"] == "Synthesizing final answer from verified data."
+
+
+def test_team_lead_no_reasoning_model_emits_only_tool_phase() -> None:
+    emitted: list[dict[str, Any]] = []
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="root-task-3",
+        is_team_lead=True,
+    )
+
+    handler(data="Ordinary streamed assistant text is not emitted as thinking.")
+    handler(
+        current_tool_use={"toolUseId": "tu-1", "name": "run_pytest", "input": {"k": "a"}}
+    )
+    handler(message={"role": "assistant", "content": []})
+    handler(complete=True)
+
+    assert [event["activity_type"] for event in emitted] == [TaskActivityType.TOOL_PHASE]
+    assert emitted[0]["summary"] == "Running verification."
+
+
+async def _prepare_turn_callback(*, is_team_lead: bool) -> tuple[Any, list[dict[str, Any]]]:
+    emitted: list[dict[str, Any]] = []
+    task_manager = SimpleNamespace(
+        read_runtime_resume_directive=lambda _task_id: None,
+        read_partial_tool_call_limit=lambda _task_id: None,
+    )
+    subject = SimpleNamespace(
+        id="agent-1",
+        name="Team Lead" if is_team_lead else "Worker",
+        named_agent_type="TeamArchitect" if is_team_lead else "WebResearchAgent",
+        team_id="team-1",
+        is_team_lead=is_team_lead,
+        debug={},
+        context_engine={},
+        inner_loop_context={},
+        model_id="test-model",
+        model_provider="openai",
+        litellm_api_mode="responses",
+        otel_enabled=False,
+        otel_enable_traces=False,
+        system_prompt="",
+        task_manager=task_manager,
+        _logger=logging.getLogger("test.activity.callbacks"),
+        _strands_agent=SimpleNamespace(callback_handler=None, model=None),
+        emit_activity_event=lambda **kw: emitted.append(kw),
+        resolved_max_tool_calls_per_task=lambda: None,
+        reset_llm_conversation=lambda: None,
+        refresh_skills_plugins=lambda force=False: None,
+        ensure_fresh_strands_agent_for_new_turn=lambda *, task_id=None: False,
+        consume_pending_proactive_guidance_message=lambda _task_id: "",
+        _take_optional_strands_snapshot=lambda: None,
+        _ensure_fresh_strands_agent_for_new_turn=lambda *, task_id=None: False,
+    )
+    executor = turn_executor_for(subject)
+
+    async def _no_guidance(_task_id: str | None) -> str:
+        return ""
+
+    async def _no_context(_task_id: str | None) -> str | None:
+        return None
+
+    executor.effects = replace(
+        executor.effects,
+        ensure_fresh_strands_agent_for_new_turn=lambda *, task_id=None: False,
+        consume_pending_proactive_guidance_message=_no_guidance,
+        is_steering_hold_timed_out_locally=lambda _task_id=None: False,
+        build_lead_steering_context=_no_context,
+        build_worker_intent_context=_no_context,
+    )
+    task = Task(
+        task_id="task-root-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Summarize status",
+    )
+    header = MessageHeader(from_routing_path="gateway", to_routing_path="team.lead")
+    meta = MessageMeta(conversation_id="conv-1")
+    turn = _TurnState(msg_content=task, msg_header=header, msg_meta=meta)
+    turn.active_task_id = "task-root-1"
+    turn.work_session = None
+    turn.turn_decision_model = Task
+    turn.turn_decision_tool_name = "record_turn_decision"
+    turn.context_request = SimpleNamespace(incoming_content=task)
+    await executor._prepare_invocation(turn)
+    return turn.callback_handler, emitted
+
+
+@pytest.mark.asyncio
+async def test_strands_turn_wires_is_team_lead_into_activity_callback() -> None:
+    lead_cb, lead_emitted = await _prepare_turn_callback(is_team_lead=True)
+    worker_cb, worker_emitted = await _prepare_turn_callback(is_team_lead=False)
+
+    lead_cb(reasoningText="Reviewing open tasks before choosing specialists.")
+    worker_cb(reasoningText="Worker internal thoughts must never emit.")
+
+    assert [e["activity_type"] for e in lead_emitted] == [TaskActivityType.THINKING]
+    assert lead_emitted[0]["user_visible"] is False
+    assert worker_emitted == []

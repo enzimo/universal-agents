@@ -2642,6 +2642,7 @@ class LLMTurnExecutor:
                 emit_activity=self.effects.emit_activity_event,
                 task_id=turn.active_task_id,
                 resolve_name=self.resolve_tool_name,
+                is_team_lead=self.settings.is_team_lead,
             )
         )
         turn.callback_handler = CompositeCallbackHandler(*callbacks)
