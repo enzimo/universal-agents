@@ -10,8 +10,12 @@ bash ua-install.sh --image ghcr.io/enzimo/universal-agents:0.9.15
 ```
 
 It publishes host port `18090` to container port `18090`, keeps
-durable data under `~/.universal-agents/data`, and starts browser onboarding
-automatically when no instance exists. See [Quickstart](quickstart.md).
+durable data under `~/.universal-agents/data`, configures a 35-second container
+stop timeout (`--stop-timeout 35`) so bundled services can release leases and
+shut down cleanly on restart, and starts browser onboarding automatically when
+no instance exists. Existing installer containers pick up the 35-second stop
+timeout when recreated with `bash ua-install.sh --replace`. See
+[Quickstart](quickstart.md).
 
 The build and raw-container workflows below are intended for development and
 custom deployments.
@@ -312,6 +316,7 @@ the databases and the message server's store:
 ```bash
 docker run --rm -d \
   --name team-assistant \
+  --stop-timeout 35 \
   -v /mnt/share/instance:/data \
   -v team-assistant-dbs:/data/dbs \
   -v team-assistant-nats:/data/services/nats \
@@ -518,6 +523,7 @@ is stopped, and restore them together. To recover:
 ```bash
 docker run --rm -d \
   --name team-assistant \
+  --stop-timeout 35 \
   -v "$PWD/docker-instance:/data" \
   -p 18090:18090 \
   -p 18600:18600 \
@@ -556,6 +562,7 @@ CODEX_HOME="$UA_CODEX_HOME" codex login --device-auth -c 'cli_auth_credentials_s
 
 docker run --rm -d \
   --name team-assistant \
+  --stop-timeout 35 \
   -v "$PWD/docker-instance:/data" \
   -v "$UA_CODEX_HOME:/codex-home:ro" \
   -e LLM_PROVIDER=openai-codex \

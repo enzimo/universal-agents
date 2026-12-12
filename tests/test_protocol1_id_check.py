@@ -455,7 +455,7 @@ class _Started:
         monkeypatch.setattr(run_bundle, "start_local_nats", lambda **_kwargs: record("nats") or _Exited())
         monkeypatch.setattr(run_bundle, "seed_postgres_from_targets", lambda targets: record("seed"))
         monkeypatch.setattr(run_bundle.subprocess, "Popen", lambda *args, **kwargs: record("launcher") or _Exited())
-        monkeypatch.setattr(run_bundle, "terminate_process", lambda process, name: None)
+        monkeypatch.setattr(run_bundle, "terminate_process", lambda process, name, **_kwargs: None)
 
 
 def _run_bundle(path: Path) -> int:
