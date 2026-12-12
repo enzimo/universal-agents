@@ -1,0 +1,703 @@
+"""Unit and integration tests for Web Chat live-progress gateway endpoint and service (A2)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import logging
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from activity_collector.service import ActivityCollectorService
+from assistant_gateway.application.task_progress import (
+    GatewayTaskProgressService,
+    GatewayTaskProgressSettings,
+)
+from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from assistant_gateway.application.web_chat_live_progress import (
+    WebChatLiveProgressService,
+)
+from assistant_gateway.config import GatewayInstanceConfig
+from assistant_gateway.http_activity_source import HttpGatewayActivitySource
+from assistant_gateway.runtime_config import build_collector_runtime_settings
+from assistant_gateway.runtime_ports import (
+    OwnershipPrivateResourceAuthorizer,
+    SystemGatewayIdentitySecrets,
+)
+from assistant_gateway.store import GatewayStateStore
+from custom_messages.contracts.activity_v1 import TaskActivityEvent
+from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+from custom_messages.enums import TaskActivityStage, TaskActivityType
+from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _StubCollectorSource:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        payload: dict[str, Any] | None = None,
+        error: Exception | None = None,
+        delay_seconds: float = 0.0,
+    ) -> None:
+        self._enabled = enabled
+        self.payload = payload
+        self.error = error
+        self.delay_seconds = delay_seconds
+        self.calls: list[dict[str, Any]] = []
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    async def fetch_conversation_progress(
+        self,
+        *,
+        top_level_task_id: str,
+        conversation_id: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            {
+                "top_level_task_id": top_level_task_id,
+                "conversation_id": conversation_id,
+                "limit": limit,
+            }
+        )
+        if self.delay_seconds > 0:
+            await asyncio.sleep(self.delay_seconds)
+        if self.error is not None:
+            raise self.error
+        return dict(self.payload or {})
+
+
+class _StubTaskProgressQuery:
+    def __init__(
+        self,
+        *,
+        reply: dict[str, Any] | None = None,
+        delay_seconds: float = 0.0,
+    ) -> None:
+        self.reply = reply
+        self.delay_seconds = delay_seconds
+        self.calls: list[dict[str, Any]] = []
+
+    async def query_conversation_progress(
+        self,
+        *,
+        session_key: str,
+        conversation_id: str,
+        owner_canonical_user_id: str | None,
+    ) -> dict[str, Any] | None:
+        self.calls.append(
+            {
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "owner_canonical_user_id": owner_canonical_user_id,
+            }
+        )
+        if self.delay_seconds > 0:
+            await asyncio.sleep(self.delay_seconds)
+        return dict(self.reply) if self.reply is not None else None
+
+
+class _FakeWebGateway:
+    def __init__(
+        self,
+        config: GatewayInstanceConfig,
+        *,
+        activity_source: Any = None,
+        task_progress_query: Any = None,
+    ) -> None:
+        self.state_store = GatewayStateStore(config.state.storage.sqlite.path)
+        self.session_repository = self.state_store.session_repository
+        self.request_repository = self.state_store.request_repository
+        self.delivery_repository = self.state_store.delivery_repository
+        self.identity_service = SimpleNamespace(
+            resolve_web_token=self._resolve_web_token,
+            consume_web_invite=lambda _raw: None,
+            is_web_chat_user_active=lambda uid: uid in self._active_users,
+            get_web_chat_appearance=lambda _uid: None,
+        )
+        self._private_authorizer = OwnershipPrivateResourceAuthorizer()
+        self._secrets = SystemGatewayIdentitySecrets()
+        self._tokens: dict[str, Any] = {}
+        self._active_users: set[str] = set()
+        self.sessions_awaiting_reply: set[str] = set()
+        self.activity_source = activity_source
+        self.task_progress_query = task_progress_query
+
+    def register_user(self, canonical_user_id: str, display_name: str, token: str) -> None:
+        self._active_users.add(canonical_user_id)
+        self._tokens[token] = SimpleNamespace(
+            user=SimpleNamespace(
+                canonical_user_id=canonical_user_id,
+                display_name=display_name,
+            )
+        )
+
+    def _resolve_web_token(self, raw_token: str) -> Any:
+        return self._tokens.get(raw_token)
+
+
+def _gateway_config(tmp_path) -> GatewayInstanceConfig:
+    config = GatewayInstanceConfig.create(
+        instance_name="live-progress-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_live",
+        timezone="UTC",
+    )
+    config.gateway.users.enabled = True
+    config.state.storage.sqlite.path = str(tmp_path / "instance" / "gateway_state.db")
+    return config
+
+
+def _create_web_session(
+    store: GatewayStateStore,
+    *,
+    session_key: str,
+    conversation_id: str,
+    owner: str,
+) -> None:
+    store.session_repository.create_session(
+        session_key=session_key,
+        conversation_id=conversation_id,
+        manager_agent_id="manager-1",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=owner,
+        chat_id="web-chat",
+        thread_id=None,
+        owner_canonical_user_id=owner,
+    )
+
+
+def _start_running_request(
+    store: GatewayStateStore,
+    *,
+    correlation_id: str,
+    session_key: str,
+    conversation_id: str,
+    owner: str,
+    active_task_id: str,
+) -> None:
+    store.request_repository.record_request(
+        correlation_id=correlation_id,
+        session_key=session_key,
+        request_kind="user_message",
+        request_text="Investigate release metrics",
+        conversation_id=conversation_id,
+        followup_to_task_id=None,
+        status="pending",
+        owner_canonical_user_id=owner,
+        active_task_id=active_task_id,
+        run_state="running",
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_progress_http_auth_owner_scoping_and_idle_fast_path(tmp_path) -> None:
+    config = _gateway_config(tmp_path)
+    collector = _StubCollectorSource(
+        payload={"steps": [], "delegated_total": 0, "delegated_responded": 0}
+    )
+    tp = _StubTaskProgressQuery(reply={"outcome": "ok", "state": "idle", "children": []})
+    gateway = _FakeWebGateway(config, activity_source=collector, task_progress_query=tp)
+    gateway.register_user("user-alice", "Alice", "alice-token")
+    gateway.register_user("user-bob", "Bob", "bob-token")
+    _create_web_session(
+        gateway.state_store,
+        session_key="website:web-chat:alice-1",
+        conversation_id="conv-alice-1",
+        owner="user-alice",
+    )
+    _create_web_session(
+        gateway.state_store,
+        session_key="website:web-chat:bob-1",
+        conversation_id="conv-bob-1",
+        owner="user-bob",
+    )
+    _start_running_request(
+        gateway.state_store,
+        correlation_id="corr-bob-1",
+        session_key="website:web-chat:bob-1",
+        conversation_id="conv-bob-1",
+        owner="user-bob",
+        active_task_id="task-bob-root",
+    )
+
+    website = InternalWebsiteInteractiveApp(config, gateway=gateway)
+    server = TestServer(website.build_app())
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        # Unauthenticated request is rejected with 401.
+        unauth = await client.get("/api/web-chat/sessions/website:web-chat:alice-1/live-progress")
+        assert unauth.status == 401
+
+        # Sign in as Alice.
+        auth = await client.post("/api/web-chat/auth", json={"token": "alice-token"})
+        assert auth.status == 200
+
+        # Cross-owner access to Bob's active thread returns 404 and calls zero backends.
+        foreign = await client.get("/api/web-chat/sessions/website:web-chat:bob-1/live-progress")
+        assert foreign.status == 404
+        missing = await client.get("/api/web-chat/sessions/website:web-chat:nope/live-progress")
+        assert missing.status == 404
+        assert collector.calls == []
+        assert tp.calls == []
+
+        # Alice's idle thread returns active=False immediately with Cache-Control: no-store and zero backend calls.
+        idle_resp = await client.get("/api/web-chat/sessions/website:web-chat:alice-1/live-progress")
+        assert idle_resp.status == 200
+        assert idle_resp.headers.get("Cache-Control") == "no-store"
+        idle_data = await idle_resp.json()
+        assert idle_data["status"] == "ok"
+        assert idle_data["active"] is False
+        assert idle_data["source"] == "idle"
+        assert idle_data["steps"] == []
+        assert idle_data["delegated_total"] == 0
+        assert idle_data["delegated_responded"] == 0
+        assert collector.calls == []
+        assert tp.calls == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_progress_service_skips_tasks_progress_when_no_delegations_and_tracks_sticky_counts(
+    tmp_path,
+) -> None:
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-active",
+        conversation_id="conv-active",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-1",
+        session_key="website:web-chat:alice-active",
+        conversation_id="conv-active",
+        owner="user-alice",
+        active_task_id="root-task-1",
+    )
+
+    clock = _FakeClock()
+    collector = _StubCollectorSource(
+        payload={
+            "conversation_id": "conv-active",
+            "top_level_task_id": "root-task-1",
+            "stage": "running",
+            "delegated_total": 0,
+            "delegated_responded": 0,
+            "steps": [
+                {
+                    "id": "evt-1",
+                    "kind": "thinking",
+                    "activity_type": "thinking",
+                    "stage": "running",
+                    "summary": "Reviewing metrics\x00 before deciding.",
+                }
+            ],
+        }
+    )
+    tp = _StubTaskProgressQuery(
+        reply={
+            "outcome": "ok",
+            "state": "active",
+            "root_task_id": "root-task-1",
+            "root_state": "in_progress",
+            "children": [
+                {"task_id": "c1", "state": "in_progress", "queue_status": "running"},
+                {"task_id": "c2", "state": "not_started", "queue_status": "queued"},
+                {"task_id": "c3", "state": "not_started", "queue_status": "queued"},
+            ],
+        }
+    )
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=collector,
+        task_progress=tp,
+        cache_ttl_seconds=2.0,
+        monotonic=clock,
+    )
+
+    # Non-delegated turn: queries collector by top_level_task_id only, zero tasks.progress calls (C02, C03, C04).
+    snap0 = await service.get_progress(
+        session_key="website:web-chat:alice-active",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap0 is not None
+    assert snap0.active is True
+    assert snap0.source == "activity_collector"
+    assert snap0.steps[0].summary == "Reviewing metrics before deciding."
+    assert snap0.delegated_total == 0
+    assert snap0.delegated_responded == 0
+    assert collector.calls == [
+        {"top_level_task_id": "root-task-1", "conversation_id": "conv-active", "limit": 30}
+    ]
+    assert tp.calls == []
+
+    # Delegation starts: collector reports delegated_total=3 -> gateway calls tasks.progress (0/3).
+    clock.advance(2.5)
+    collector.payload["delegated_total"] = 3
+    collector.payload["delegated_responded"] = 0
+    snap_del0 = await service.get_progress(
+        session_key="website:web-chat:alice-active",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_del0 is not None
+    assert snap_del0.source == "merged"
+    assert snap_del0.delegated_total == 3
+    assert snap_del0.delegated_responded == 0
+    assert len(tp.calls) == 1
+
+    # Progress 1/3 -> 3/3 (including finished, failed, cancelled).
+    clock.advance(2.5)
+    tp.reply["children"][0]["queue_status"] = "finished"
+    snap_del1 = await service.get_progress(
+        session_key="website:web-chat:alice-active",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_del1 is not None
+    assert (snap_del1.delegated_total, snap_del1.delegated_responded) == (3, 1)
+
+    clock.advance(2.5)
+    tp.reply["children"][1]["queue_status"] = "failed"
+    tp.reply["children"][2]["queue_status"] = "cancelled"
+    snap_del3 = await service.get_progress(
+        session_key="website:web-chat:alice-active",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_del3 is not None
+    assert (snap_del3.delegated_total, snap_del3.delegated_responded) == (3, 3)
+
+    # Sticky counts (C03): transient tasks.progress failure keeps earlier (3, 3) instead of flipping to collector (3, 0).
+    clock.advance(2.5)
+    tp.reply = None
+    snap_sticky = await service.get_progress(
+        session_key="website:web-chat:alice-active",
+        owner_canonical_user_id="user-alice",
+    )
+    assert snap_sticky is not None
+    assert (snap_sticky.delegated_total, snap_sticky.delegated_responded) == (3, 3)
+
+
+@pytest.mark.asyncio
+async def test_live_progress_coalesces_concurrent_polls_within_ttl_and_invalidates_on_idle(
+    tmp_path,
+) -> None:
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-multi",
+        conversation_id="conv-multi",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-multi",
+        session_key="website:web-chat:alice-multi",
+        conversation_id="conv-multi",
+        owner="user-alice",
+        active_task_id="root-multi",
+    )
+
+    clock = _FakeClock()
+    collector = _StubCollectorSource(
+        delay_seconds=0.05,
+        payload={
+            "delegated_total": 2,
+            "delegated_responded": 1,
+            "stage": "waiting",
+            "steps": [
+                {
+                    "id": "s1",
+                    "kind": "delegation",
+                    "activity_type": "delegated",
+                    "stage": "delegating",
+                    "summary": "Delegated to specialist.",
+                }
+            ],
+        },
+    )
+    tp = _StubTaskProgressQuery(
+        delay_seconds=0.05,
+        reply={
+            "outcome": "ok",
+            "state": "active",
+            "root_task_id": "root-multi",
+            "children": [
+                {"task_id": "c1", "state": "completed", "queue_status": "finished"},
+                {"task_id": "c2", "state": "in_progress", "queue_status": "running"},
+            ],
+        },
+    )
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=collector,
+        task_progress=tp,
+        cache_ttl_seconds=2.0,
+        monotonic=clock,
+    )
+
+    # 5 concurrent tabs polling simultaneously share ONE collector call and ONE tasks.progress call (C04).
+    results = await asyncio.gather(
+        *[
+            service.get_progress(
+                session_key="website:web-chat:alice-multi",
+                owner_canonical_user_id="user-alice",
+            )
+            for _ in range(5)
+        ]
+    )
+    assert len(collector.calls) == 1
+    assert len(tp.calls) == 1
+    assert all(r is not None and (r.delegated_total, r.delegated_responded) == (2, 1) for r in results)
+
+    # Another poll inside the 2s TTL hits the cache without extra backend calls.
+    clock.advance(1.0)
+    cached_result = await service.get_progress(
+        session_key="website:web-chat:alice-multi",
+        owner_canonical_user_id="user-alice",
+    )
+    assert cached_result is not None and cached_result.delegated_total == 2
+    assert len(collector.calls) == 1
+    assert len(tp.calls) == 1
+
+    # Finishing the request immediately returns active=False even within the TTL.
+    store.request_repository.finish_request("corr-multi")
+    idle = await service.get_progress(
+        session_key="website:web-chat:alice-multi",
+        owner_canonical_user_id="user-alice",
+    )
+    assert idle is not None
+    assert idle.active is False
+    assert idle.source == "idle"
+
+
+@pytest.mark.asyncio
+async def test_live_progress_fallback_when_collector_disabled_or_unreachable(tmp_path) -> None:
+    config = _gateway_config(tmp_path)
+    store = GatewayStateStore(config.state.storage.sqlite.path)
+    _create_web_session(
+        store,
+        session_key="website:web-chat:alice-fb",
+        conversation_id="conv-fb",
+        owner="user-alice",
+    )
+    _start_running_request(
+        store,
+        correlation_id="corr-fb",
+        session_key="website:web-chat:alice-fb",
+        conversation_id="conv-fb",
+        owner="user-alice",
+        active_task_id="root-fb",
+    )
+
+    failing_collector = _StubCollectorSource(error=RuntimeError("collector down"))
+    tp = _StubTaskProgressQuery(
+        reply={
+            "outcome": "ok",
+            "state": "active",
+            "root_task_id": "root-fb",
+            "root_state": "in_progress",
+            "plan_phase": "Compare benchmark results",
+            "last_activity": "Synthesizing findings",
+            "children": [
+                {"task_id": "c1", "state": "completed", "queue_status": "finished"},
+                {"task_id": "c2", "state": "in_progress", "queue_status": "running"},
+                {"task_id": "c3", "state": "not_started", "queue_status": "queued"},
+            ],
+        }
+    )
+    service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=failing_collector,
+        task_progress=tp,
+        cache_ttl_seconds=0.0,
+    )
+
+    fallback = await service.get_progress(
+        session_key="website:web-chat:alice-fb",
+        owner_canonical_user_id="user-alice",
+    )
+    assert fallback is not None
+    assert fallback.active is True
+    assert fallback.source == "tasks_progress"
+    assert fallback.delegated_total == 3
+    assert fallback.delegated_responded == 1
+    assert [s.summary for s in fallback.steps] == [
+        "Compare benchmark results",
+        "Synthesizing findings",
+    ]
+
+    # When both collector (disabled) and tasks.progress (unavailable) fail, return active=True gracefully.
+    disabled_service = WebChatLiveProgressService(
+        session_repository=store.session_repository,
+        request_repository=store.request_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_live",
+        awaiting_reply_session_keys=frozenset,
+        activity_source=_StubCollectorSource(enabled=False),
+        task_progress=_StubTaskProgressQuery(reply=None),
+        cache_ttl_seconds=0.0,
+    )
+    unavailable = await disabled_service.get_progress(
+        session_key="website:web-chat:alice-fb",
+        owner_canonical_user_id="user-alice",
+    )
+    assert unavailable is not None
+    assert unavailable.active is True
+    assert unavailable.source == "unavailable"
+    assert unavailable.steps == ()
+    assert unavailable.delegated_total == 0
+
+
+@pytest.mark.asyncio
+async def test_http_gateway_activity_source_round_trips_real_activity_collector(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-secret")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-secret")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "ingest-secret")
+    config = GatewayInstanceConfig.create(
+        instance_name="e2e-collector",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_e2e",
+        timezone="UTC",
+    )
+    config.activity_collector.storage.sqlite.path = str(tmp_path / "instance" / "collector.db")
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(config),
+        logger=logging.getLogger("test.live_progress.e2e"),
+    )
+    server = TestServer(service.build_app())
+    await server.start_server()
+    source = HttpGatewayActivitySource(
+        base_url=str(server.make_url("")).rstrip("/"),
+        token="user-secret",
+        connect_timeout_seconds=2.0,
+        request_timeout_seconds=5.0,
+    )
+    try:
+        now = datetime.now(timezone.utc).isoformat()
+        service._repository.upsert_events(
+            [
+                TaskActivityEvent(
+                    activity_event_id="evt-e2e-think",
+                    created_at=now,
+                    sequence=1,
+                    team_id="team_e2e",
+                    manager_agent_id="lead-1",
+                    manager_name="Lisa",
+                    top_level_task_id="root-e2e",
+                    task_id="root-e2e",
+                    conversation_id="conv-e2e",
+                    agent_id="lead-1",
+                    agent_name="Lisa",
+                    named_agent_type="TeamArchitect",
+                    activity_type=TaskActivityType.THINKING,
+                    stage=TaskActivityStage.RUNNING,
+                    summary="Checking deployment status.",
+                    user_visible=False,
+                )
+            ]
+        )
+        payload = await source.fetch_conversation_progress(
+            top_level_task_id="root-e2e",
+            conversation_id="conv-e2e",
+            limit=20,
+        )
+        assert payload["top_level_task_id"] == "root-e2e"
+        assert len(payload["steps"]) == 1
+        assert payload["steps"][0]["summary"] == "Checking deployment status."
+        assert payload["steps"][0]["kind"] == "thinking"
+    finally:
+        await source.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_task_progress_service_query_conversation_progress() -> None:
+    calls: list[tuple[str, dict[str, Any], str | None]] = []
+
+    class _TeamCommands:
+        def __init__(self, reply: Any = None, error: Exception | None = None) -> None:
+            self.reply = reply
+            self.error = error
+
+        async def request(self, kind: str, body: dict[str, Any], *, person_id=None, attempts=1):
+            calls.append((kind, dict(body), person_id))
+            if self.error is not None:
+                raise self.error
+            return self.reply
+
+    team_commands = _TeamCommands(
+        reply={"outcome": "ok", "state": "active", "root_task_id": "r1", "children": []}
+    )
+    svc = GatewayTaskProgressService(
+        settings=GatewayTaskProgressSettings(
+            default_session_key="s1",
+            default_owner_canonical_user_id="user-alice",
+        ),
+        sessions=SimpleNamespace(),  # type: ignore[arg-type]
+        request_context=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_id="mgr"),  # type: ignore[arg-type]
+        id_generator=SimpleNamespace(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        team_commands=team_commands,  # type: ignore[arg-type]
+        delivery_refs=SimpleNamespace(ref=lambda sk: f"ref:{sk}"),
+    )
+    result = await svc.query_conversation_progress(
+        session_key="website:web-chat:s1",
+        conversation_id="conv-1",
+        owner_canonical_user_id="user-alice",
+    )
+    assert result == {"outcome": "ok", "state": "active", "root_task_id": "r1", "children": []}
+    assert calls == [
+        (
+            "tasks.progress",
+            {"conversation_id": "conv-1", "delivery_ref": "ref:website:web-chat:s1"},
+            "user-alice",
+        )
+    ]
+
+    team_commands.error = TeamServicesUnavailable("offline")
+    assert (
+        await svc.query_conversation_progress(
+            session_key="website:web-chat:s1",
+            conversation_id="conv-1",
+            owner_canonical_user_id="user-alice",
+        )
+        is None
+    )

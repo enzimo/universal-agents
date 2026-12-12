@@ -195,9 +195,10 @@ class GatewayTaskProgressService:
                 correlation_id=correlation_id,
                 conversation_id=resolved_conversation_id,
             )
-        body: dict[str, Any] = {"conversation_id": resolved_conversation_id}
-        if self._delivery_refs is not None and session.session_key:
-            body["delivery_ref"] = self._delivery_refs.ref(session.session_key)
+        body = self._progress_body(
+            conversation_id=resolved_conversation_id,
+            session_key=session.session_key,
+        )
         try:
             reply = await self._team_commands.request(
                 "tasks.progress",
@@ -256,6 +257,59 @@ class GatewayTaskProgressService:
             conversation_id=resolved_conversation_id,
             task_id=str(reply["root_task_id"]) if reply.get("root_task_id") else None,
         )
+
+    def _progress_body(
+        self,
+        *,
+        conversation_id: str,
+        session_key: str | None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"conversation_id": conversation_id}
+        if self._delivery_refs is not None and session_key:
+            body["delivery_ref"] = self._delivery_refs.ref(session_key)
+        return body
+
+    async def query_conversation_progress(
+        self,
+        *,
+        session_key: str,
+        conversation_id: str,
+        owner_canonical_user_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Query raw structured ``tasks.progress`` state for one owner-verified conversation."""
+
+        if not conversation_id:
+            return None
+        body = self._progress_body(
+            conversation_id=conversation_id,
+            session_key=session_key,
+        )
+        try:
+            reply = await self._team_commands.request(
+                "tasks.progress",
+                body,
+                person_id=owner_canonical_user_id,
+                attempts=1,
+            )
+        except (
+            GatewayAuthorityTokenUnavailable,
+            GatewayMessageServerReconnecting,
+            TeamServicesNoAnswer,
+            TeamServicesUnavailable,
+            TeamCommandRefused,
+            TimeoutError,
+        ) as exc:
+            self._logger.warning(
+                "Structured live task progress query did not complete. "
+                "event=gateway_live_task_progress_unavailable session_key=%s conversation_id=%s error=%s",
+                session_key,
+                conversation_id,
+                exc,
+            )
+            return None
+        if not isinstance(reply, Mapping) or str(reply.get("outcome") or "") != "ok":
+            return None
+        return dict(reply)
 
 
 _QUEUE_STATUS_WORDS = {

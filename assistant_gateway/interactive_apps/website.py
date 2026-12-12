@@ -529,6 +529,11 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ),
                     (
                         "GET",
+                        "/api/web-chat/sessions/{session_key}/live-progress",
+                        self.conversation._handle_web_chat_live_progress,
+                    ),
+                    (
+                        "GET",
                         "/api/web-chat/attachments/{attachment_id}",
                         self.conversation._handle_web_chat_attachment,
                     ),

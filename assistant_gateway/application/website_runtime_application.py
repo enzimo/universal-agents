@@ -29,6 +29,7 @@ from assistant_gateway.application.website_application import (
     FileRetentionApplication,
     KnowledgeApplication,
     StatusApplication,
+    WebChatLiveProgressApplication,
     WebIdentityApplication,
     WebOperationsApplication,
     WebSessionApplication,
@@ -68,6 +69,7 @@ class WebsiteRuntimeApplication(GatewayRuntimeApplication):
         accounts: AccountsApplication,
         file_retention: FileRetentionApplication,
         execution_ssh: ExecutionSSHApplication,
+        live_progress: WebChatLiveProgressApplication,
     ) -> None:
         super().__init__(
             settings=settings,
@@ -96,6 +98,7 @@ class WebsiteRuntimeApplication(GatewayRuntimeApplication):
         self.accounts = accounts
         self.file_retention = file_retention
         self.execution_ssh = execution_ssh
+        self.live_progress = live_progress
 
     @property
     def identity(self) -> WebIdentityApplication:

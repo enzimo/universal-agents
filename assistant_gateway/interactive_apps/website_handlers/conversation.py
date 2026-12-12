@@ -205,6 +205,28 @@ class WebsiteConversationHandlers:
             }
         )
 
+    async def _handle_web_chat_live_progress(self, request: web.Request) -> web.Response:
+        """Return owner-scoped live TeamLead working/thinking and delegation progress."""
+
+        web_session = self.operations._require_web_chat_session(request)
+        owner = self.operations._required_web_chat_owner(web_session)
+        session_key = str(request.match_info.get("session_key") or "").strip()
+        if not session_key:
+            raise web.HTTPNotFound(text="Thread not found.")
+        progress = await self.application.live_progress.get_progress(
+            session_key=session_key,
+            owner_canonical_user_id=owner,
+        )
+        if progress is None:
+            raise web.HTTPNotFound(text="Thread not found.")
+        return web.json_response(
+            {
+                "status": "ok",
+                **progress.model_dump(mode="json"),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def _handle_web_chat_events(self, request: web.Request) -> web.Response:
         return await self._web_chat_events_response_async(
             request, str(request.query.get("after") or "").strip() or None

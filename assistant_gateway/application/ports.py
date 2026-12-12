@@ -374,3 +374,21 @@ class GatewayActivitySource(Protocol):
 
     async def close(self) -> None:
         """Release any source-owned HTTP resources."""
+
+
+@runtime_checkable
+class GatewayConversationProgressSource(Protocol):
+    """Fetch TeamLead-only progress steps for one active root task."""
+
+    @property
+    def enabled(self) -> bool:
+        """Return whether conversation-progress polling has a usable endpoint and credential."""
+
+    async def fetch_conversation_progress(
+        self,
+        *,
+        top_level_task_id: str,
+        conversation_id: str | None = None,
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """Return curated TeamLead steps and direct-child delegation summary for one root task."""
