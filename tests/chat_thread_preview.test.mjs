@@ -34,8 +34,12 @@ function fixture({ pages = {}, canPreview = () => true } = {}) {
   Object.assign(window, { innerWidth: 1280, innerHeight: 880 });
   const timers = new Map();
   let nextTimer = 1;
+  const listenCalls = [];
   const lifecycle = {
-    listen: (target, type, handler) => target.addEventListener(type, handler),
+    listen: (target, type, handler, options) => {
+      listenCalls.push({ target, type, options });
+      target.addEventListener(type, handler, options);
+    },
     timeout(callback, delay) { const id = nextTimer++; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
@@ -80,7 +84,7 @@ function fixture({ pages = {}, canPreview = () => true } = {}) {
   const over = (element, pointerType = "mouse") => fire("pointerover", element, pointerType);
   const answerAll = async () => { while (answers.length) { answers.shift()(); await settle(); } };
   const card = () => byClass(document.body, "thread-preview")[0];
-  return { document, window, list, threads, addRow, requests, runTimers, timers, preview, over, fire, answerAll, card };
+  return { document, window, list, threads, addRow, requests, runTimers, timers, preview, over, fire, answerAll, card, listenCalls };
 }
 
 const FIRST_PAGE = {
@@ -347,4 +351,17 @@ test("a preview answering after sign-out is not kept in page memory (F15)", asyn
 test("a message with only an unnamed file reads as the list's attachment word (F13)", () => {
   const turns = previewTurns([message("user", "", 3, { attachments: [{ filename: "" }] })]);
   assert.deepEqual(turns.map(turn => turn.text), [ATTACHMENT_SNIPPET]);
+});
+
+test("scroll listener captures non-bubbling scroll events from nested primary and settled containers", async () => {
+  const { list, addRow, runTimers, over, answerAll, card, listenCalls } = fixture({ pages: { "": FIRST_PAGE } });
+  const scrollReg = listenCalls.find(call => call.target === list && call.type === "scroll");
+  assert.ok(scrollReg && scrollReg.options && scrollReg.options.capture === true, "scroll uses capture phase");
+  const row = addRow("alpha");
+  over(row.children[0]);
+  runTimers();
+  await answerAll();
+  assert.ok(card());
+  list.dispatchEvent(new Event("scroll"));
+  assert.equal(card(), undefined);
 });

@@ -1,3 +1,9 @@
+/** Concise visible sidebar connection states; full details go to the title tooltip. */
+export const LIVE_STATUS = Object.freeze({
+  CONNECTED: "Connected",
+  DISCONNECTED: "Disconnected",
+});
+
 /** Resume durable delivery from the last applied page, never the last received page. */
 export function createLiveEvents({ lifecycle, browser = window, getCursor, applyPage,
   resetHistory, checkSession, isAuthenticated, onUnauthorized, onStatus }) {
@@ -31,7 +37,7 @@ export function createLiveEvents({ lifecycle, browser = window, getCursor, apply
     if (!active || lifecycle.signal.aborted) return;
     disconnect();
     browser.console.warn("web_chat_live_reconnecting", { reason });
-    onStatus("Updates disconnected. Reconnecting…");
+    onStatus(LIVE_STATUS.DISCONNECTED, "Updates disconnected. Reconnecting…");
     timer = lifecycle.timeout(connect, retryDelay);
     retryDelay = Math.min(retryDelay * 2, 15000);
   }
@@ -44,7 +50,7 @@ export function createLiveEvents({ lifecycle, browser = window, getCursor, apply
     disconnect();
     const currentGeneration = generation;
     const current = () => active && generation === currentGeneration && !lifecycle.signal.aborted;
-    onStatus("Connecting live updates…");
+    onStatus(LIVE_STATUS.DISCONNECTED, "Connecting live updates…");
     armWatchdog();
     try {
       source = new browser.EventSource(`/api/web-chat/events/stream?after=${encodeURIComponent(getCursor())}`);
@@ -82,7 +88,7 @@ export function createLiveEvents({ lifecycle, browser = window, getCursor, apply
           disconnect();
           const resetGeneration = generation;
           recovering = true;
-          onStatus("Restoring chat history…");
+          onStatus(LIVE_STATUS.DISCONNECTED, "Restoring chat history…");
           // History requests have their own timeouts. Do not reconnect while a
           // snapshot can still replace the cursor and overwrite applied events.
           Promise.resolve().then(resetHistory).then(() => {
@@ -105,7 +111,7 @@ export function createLiveEvents({ lifecycle, browser = window, getCursor, apply
         lastReceived = Date.now();
         retryDelay = 1000;
         armWatchdog();
-        onStatus("Live updates connected");
+        onStatus(LIVE_STATUS.CONNECTED, "Live updates connected");
       } catch (_) {
         retry("event_page_failed");
       }

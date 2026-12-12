@@ -70,56 +70,56 @@ export function isSettledSection(sectionId) {
 
 // Curated theme-paired monogram badge colours: opaque deep-tinted fills with
 // light text in dark mode and soft pastel fills with deep dark text in light
-// mode, so every entry holds > 7:1 fg/bg contrast and stays legible over any
-// animated background mesh behind the row's rounded corners.
+// mode, spread across 12 distinct hues (CIE76 Delta-E >= 10 between every pair
+// in both themes; > 7:1 fg/bg and >= 4.5:1 fg/border contrast; plan review C06).
 export const THREAD_MONOGRAM_PALETTE = Object.freeze([
   Object.freeze({
-    dark: Object.freeze({ bg: "#123754", fg: "#e6f4ff", border: "#2a638e" }),
-    light: Object.freeze({ bg: "#d9eefc", fg: "#0b3554", border: "#9ec9e8" }),
+    dark: Object.freeze({ bg: "#5c1a22", fg: "#ffe8eb", border: "#993440" }),
+    light: Object.freeze({ bg: "#fccdd4", fg: "#59131c", border: "#e6919e" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#0f3f45", fg: "#dff9fa", border: "#237079" }),
-    light: Object.freeze({ bg: "#d5f2f2", fg: "#0b3d42", border: "#94d1d4" }),
+    dark: Object.freeze({ bg: "#592b0e", fg: "#ffecdf", border: "#964d24" }),
+    light: Object.freeze({ bg: "#fdd8b0", fg: "#52250a", border: "#e8a872" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#13402c", fg: "#e2fbed", border: "#277350" }),
-    light: Object.freeze({ bg: "#d8f5e5", fg: "#0c3f28", border: "#9ad6b6" }),
+    dark: Object.freeze({ bg: "#4d3c09", fg: "#fff5d4", border: "#85661a" }),
+    light: Object.freeze({ bg: "#fced9a", fg: "#4a3304", border: "#dec45d" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#313e14", fg: "#eff9d8", border: "#5b7028" }),
-    light: Object.freeze({ bg: "#e8f3d1", fg: "#2a380d", border: "#bbd18c" }),
+    dark: Object.freeze({ bg: "#2d470e", fg: "#eefad8", border: "#507824" }),
+    light: Object.freeze({ bg: "#daf2a0", fg: "#263d0b", border: "#a9cf63" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#4a3310", fg: "#fff2d6", border: "#825b1f" }),
-    light: Object.freeze({ bg: "#fcedcf", fg: "#4a2e05", border: "#e3c388" }),
+    dark: Object.freeze({ bg: "#0e4a28", fg: "#dffce9", border: "#227a4a" }),
+    light: Object.freeze({ bg: "#baf0cf", fg: "#0b4223", border: "#73cf99" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#4e2a17", fg: "#ffeadf", border: "#8a4d2c" }),
-    light: Object.freeze({ bg: "#fce4d6", fg: "#4d230d", border: "#e5b59a" }),
+    dark: Object.freeze({ bg: "#0a4352", fg: "#dcf9fc", border: "#1f738a" }),
+    light: Object.freeze({ bg: "#b2ebf5", fg: "#083d4a", border: "#6bc6d9" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#4f1f30", fg: "#ffe6ee", border: "#8a3a56" }),
-    light: Object.freeze({ bg: "#fce0ea", fg: "#52162b", border: "#e5abc0" }),
+    dark: Object.freeze({ bg: "#143766", fg: "#e5f2ff", border: "#2d64ab" }),
+    light: Object.freeze({ bg: "#c2deff", fg: "#0c325e", border: "#7fb0f0" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#3d2252", fg: "#f3e8ff", border: "#6e428f" }),
-    light: Object.freeze({ bg: "#eedefb", fg: "#381854", border: "#c8a9e6" }),
+    dark: Object.freeze({ bg: "#29266e", fg: "#eaeaff", border: "#4d4aa8" }),
+    light: Object.freeze({ bg: "#d2d0ff", fg: "#1e1a61", border: "#9894eb" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#222f5e", fg: "#e8edff", border: "#4257a1" }),
-    light: Object.freeze({ bg: "#dfe6fc", fg: "#1c2859", border: "#aebdf0" }),
+    dark: Object.freeze({ bg: "#481c66", fg: "#f4e8ff", border: "#7c3ea6" }),
+    light: Object.freeze({ bg: "#e6c4fc", fg: "#3a1659", border: "#bd8ce8" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#103c52", fg: "#e0f7ff", border: "#246c8f" }),
-    light: Object.freeze({ bg: "#d6f1fc", fg: "#0a3950", border: "#94cde6" }),
+    dark: Object.freeze({ bg: "#61174d", fg: "#ffe8fa", border: "#9e3380" }),
+    light: Object.freeze({ bg: "#fcbee8", fg: "#541348", border: "#e680c7" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#114138", fg: "#e0fbf5", border: "#247364" }),
-    light: Object.freeze({ bg: "#d5f4ed", fg: "#0b3f35", border: "#95d4c6" }),
+    dark: Object.freeze({ bg: "#3f362d", fg: "#f7f0eb", border: "#6e5d52" }),
+    light: Object.freeze({ bg: "#e8dfd5", fg: "#382c24", border: "#c2b09f" }),
   }),
   Object.freeze({
-    dark: Object.freeze({ bg: "#263847", fg: "#ebf3f9", border: "#4a657b" }),
-    light: Object.freeze({ bg: "#e1ebf2", fg: "#1c3142", border: "#aec4d4" }),
+    dark: Object.freeze({ bg: "#2b3842", fg: "#ebf3f7", border: "#4d6373" }),
+    light: Object.freeze({ bg: "#dde4ea", fg: "#1f3240", border: "#a3b5c4" }),
   }),
 ]);
 

@@ -22,6 +22,9 @@ export const THREAD_MENU_ACTION = Object.freeze({
 
 // How long a finger rests on a row before the menu opens, and how far it may move.
 export const LONG_PRESS_MS = 500;
+// Grace delay before pointer-driven submenu close, so moving across the gap or
+// diagonally past a sibling item into the Snooze submenu keeps it open (C02).
+export const SUBMENU_CLOSE_DELAY_MS = 180;
 const LONG_PRESS_SLOP_PX = 10;
 // The browser's own contextmenu event that Android sends after a long press
 // is ignored for this long; right-clicks and the keyboard always open.
@@ -150,8 +153,29 @@ export function localInputValue(date) {
 // `threadList` is the element whose scrolling moves the rows the menu sits beside.
 export function createThreadMenu({ document, window, lifecycle, onAction, focusRow, threadList, now = () => new Date() }) {
   let state = null; // { sessionKey, menu, submenu, dialog }
+  let submenuCloseTimer = 0;
+
+  function clearSubmenuCloseTimer() {
+    if (submenuCloseTimer) lifecycle.clearTimeout(submenuCloseTimer);
+    submenuCloseTimer = 0;
+  }
+
+  // Schedule closing the open submenu after the hover grace delay. If keyboard
+  // focus was inside the submenu, return it to the owner (Snooze) so Escape
+  // and arrow keys keep working instead of falling to document.body (C03).
+  function scheduleSubmenuClose() {
+    clearSubmenuCloseTimer();
+    if (!state || !state.submenu) return;
+    submenuCloseTimer = lifecycle.timeout(() => {
+      submenuCloseTimer = 0;
+      if (!state || !state.submenu) return;
+      const hadFocus = state.submenu.contains(document.activeElement);
+      closeSubmenu({ focusOwner: hadFocus });
+    }, SUBMENU_CLOSE_DELAY_MS);
+  }
 
   function close({ restoreFocus = true } = {}) {
+    clearSubmenuCloseTimer();
     if (!state) return;
     const { sessionKey } = state;
     [state.menu, state.submenu, state.dialog].forEach(node => node && node.remove());
@@ -178,7 +202,7 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     onAction(sessionKey, item.id, item.until ? { until: item.until } : {});
   }
 
-  function itemButton(sessionKey, item, list, describedBy = "") {
+  function itemButton(sessionKey, item, list, describedBy = "", { isSubmenu = false } = {}) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "thread-menu-item" + (item.danger ? " is-danger" : "") + (item.submenu ? " has-submenu" : "");
@@ -198,9 +222,26 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     if (item.submenu) {
       button.setAttribute("aria-haspopup", "menu");
       button.setAttribute("aria-expanded", "false");
-      lifecycle.listen(button, "click", () => openSubmenu(sessionKey, item, button));
+      lifecycle.listen(button, "click", () => openSubmenu(sessionKey, item, button, { focusFirst: true }));
+      lifecycle.listen(button, "pointerenter", event => {
+        if (event.pointerType !== "mouse" || !state) return;
+        clearSubmenuCloseTimer();
+        openSubmenu(sessionKey, item, button, { focusFirst: false });
+      });
+      lifecycle.listen(button, "pointerleave", event => {
+        if (event.pointerType !== "mouse" || !state || !state.submenu) return;
+        scheduleSubmenuClose();
+      });
     } else {
       lifecycle.listen(button, "click", () => choose(sessionKey, item));
+      if (!isSubmenu) {
+        lifecycle.listen(button, "pointerenter", event => {
+          if (event.pointerType !== "mouse" || !state || !state.submenu) return;
+          // Use the same grace delay as leaving Snooze so a diagonal move
+          // across Dismiss into the lower submenu choices keeps it open (C02).
+          scheduleSubmenuClose();
+        });
+      }
     }
     if (item.separatorBefore && list.children.length) {
       const separator = document.createElement("div");
@@ -269,12 +310,17 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
     menu.style.top = top + "px";
   }
 
-  function openSubmenu(sessionKey, item, owner) {
+  function openSubmenu(sessionKey, item, owner, { focusFirst = true } = {}) {
+    clearSubmenuCloseTimer();
+    if (state && state.submenu && state.submenuOwner === owner) {
+      if (focusFirst) moveFocus(state.submenu, "first");
+      return;
+    }
     closeSubmenu({ focusOwner: false });
     const submenu = menuElement(item.label);
     submenu.classList.add("is-submenu");
     // Arrow keys never reach the note, so each choice is described by it.
-    item.submenu.forEach(child => itemButton(sessionKey, child, submenu, item.note ? SNOOZE_NOTE_ID : ""));
+    item.submenu.forEach(child => itemButton(sessionKey, child, submenu, item.note ? SNOOZE_NOTE_ID : "", { isSubmenu: true }));
     if (item.note) {
       const note = document.createElement("p");
       note.className = "thread-menu-note";
@@ -283,14 +329,21 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
       submenu.appendChild(note);
     }
     handleKeys(submenu, true);
+    lifecycle.listen(submenu, "pointerenter", event => {
+      if (event.pointerType === "mouse") clearSubmenuCloseTimer();
+    });
+    lifecycle.listen(submenu, "pointerleave", event => {
+      if (event.pointerType === "mouse") scheduleSubmenuClose();
+    });
     state.submenu = submenu;
     state.submenuOwner = owner;
     owner.setAttribute("aria-expanded", "true");
     place(submenu, { x: 0, y: owner.getBoundingClientRect().top - 4 }, { beside: state.menu.getBoundingClientRect() });
-    moveFocus(submenu, "first");
+    if (focusFirst) moveFocus(submenu, "first");
   }
 
   function closeSubmenu({ focusOwner = true } = {}) {
+    clearSubmenuCloseTimer();
     if (!state || !state.submenu) return;
     state.submenu.remove();
     state.submenu = null;
@@ -394,14 +447,15 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
   lifecycle.listen(window, "blur", () => {
     if (state && !state.dialog) closeKeepingFocus();
   });
-  // Only the thread list scrolling (or the page around it) leaves the menu
-  // beside the wrong row; the open chat scrolls itself as messages arrive,
-  // and that must not close it (plan review C26).
+  // Only the thread list (or its inner scroll regions) or the page around it
+  // leaves the menu beside the wrong row; the open chat scrolls itself as
+  // messages arrive, and that must not close it (plan review C26).
   lifecycle.listen(document, "scroll", event => {
     if (!state || !threadList) return;
     const target = event.target;
     const movesList = target === document || target === threadList
-      || (target && typeof target.contains === "function" && target.contains(threadList));
+      || (target && typeof target.contains === "function" && target.contains(threadList))
+      || (typeof threadList.contains === "function" && threadList.contains(target));
     if (movesList) closeKeepingFocus();
   }, { capture: true });
 

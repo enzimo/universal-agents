@@ -350,15 +350,38 @@ test("threadMonogram derives deterministic two-letter initials from title and st
   assert.match(style, /--badge-fg-dark: #[0-9a-f]{6}/);
 });
 
-test("every THREAD_MONOGRAM_PALETTE entry exceeds WCAG AA/AAA contrast in both dark and light themes", () => {
-  assert.ok(THREAD_MONOGRAM_PALETTE.length >= 10);
-  for (const [index, entry] of THREAD_MONOGRAM_PALETTE.entries()) {
-    for (const theme of ["dark", "light"]) {
-      const { bg, fg, border } = entry[theme];
+function hexLab(hex) {
+  const linear = offset => {
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  };
+  const [r, g, b] = [1, 3, 5].map(linear);
+  const x = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375) / 0.95047;
+  const y = (r * 0.2126729 + g * 0.7151522 + b * 0.0721750) / 1.00000;
+  const z = (r * 0.0193339 + g * 0.1191920 + b * 0.9503041) / 1.08883;
+  const f = t => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
+}
+
+function cie76(firstHex, secondHex) {
+  const [l1, a1, b1] = hexLab(firstHex);
+  const [l2, a2, b2] = hexLab(secondHex);
+  return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+
+test("every THREAD_MONOGRAM_PALETTE entry exceeds WCAG AA/AAA contrast and CIE76 >= 10 separation in both themes (C06)", () => {
+  assert.ok(THREAD_MONOGRAM_PALETTE.length >= 12);
+  for (const theme of ["dark", "light"]) {
+    for (let i = 0; i < THREAD_MONOGRAM_PALETTE.length; i += 1) {
+      const { bg, fg, border } = THREAD_MONOGRAM_PALETTE[i][theme];
       const fgBg = contrastRatio(relativeLuminance(fg), relativeLuminance(bg));
       const fgBorder = contrastRatio(relativeLuminance(fg), relativeLuminance(border));
-      assert.ok(fgBg >= 7.0, `palette[${index}].${theme} fg/bg contrast ${fgBg.toFixed(2)} < 7.0`);
-      assert.ok(fgBorder >= 4.5, `palette[${index}].${theme} fg/border contrast ${fgBorder.toFixed(2)} < 4.5`);
+      assert.ok(fgBg >= 7.0, `palette[${i}].${theme} fg/bg contrast ${fgBg.toFixed(2)} < 7.0`);
+      assert.ok(fgBorder >= 4.5, `palette[${i}].${theme} fg/border contrast ${fgBorder.toFixed(2)} < 4.5`);
+      for (let j = i + 1; j < THREAD_MONOGRAM_PALETTE.length; j += 1) {
+        const deltaE = cie76(bg, THREAD_MONOGRAM_PALETTE[j][theme].bg);
+        assert.ok(deltaE >= 10.0, `palette[${i}] vs [${j}] ${theme} CIE76 ${deltaE.toFixed(2)} < 10.0`);
+      }
     }
   }
 });

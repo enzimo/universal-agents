@@ -131,9 +131,10 @@ const liveEvents = createLiveEvents({
     credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10000),
   }).then(response => response.status !== 401 && response.status !== 403),
   onUnauthorized: () => authentication.handleUnauthorizedResponse({ status: 401 }),
-  onStatus: text => {
+  onStatus: (text, detail = "") => {
     const status = document.getElementById("chat-connection-status");
     if (status.textContent !== text) status.textContent = text;
+    if (detail && status.title !== detail) status.title = detail;
   },
 });
 
