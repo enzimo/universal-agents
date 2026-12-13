@@ -206,3 +206,162 @@ test("styles.css pulses working triangles gently with scale and single glow only
   assert.match(keyframe[0], /50%\s*\{[^}]*filter:\s*drop-shadow\([^)]*currentColor\);/, "single gentle glow at peak");
   assert.doesNotMatch(keyframe[0], /drop-shadow\([^)]*\)\s+drop-shadow\(/, "no overpowering dual drop-shadow");
 });
+
+test("needsYou (approval, question, setup, credential) suppresses busy/sentBeforeTrail pulsing and marks the waiting triangle", () => {
+  const shapeWithNeeds = view => view.triangles.map(t =>
+    (t.who === "person" ? "P" : t.who === "lead" ? "L" : t.agentType[0])
+    + (t.working ? "*" : "") + (t.needsInput ? "!" : "") + (t.hollow ? "o" : ""));
+
+  for (const reason of ["approval", "question", "setup", "credential"]) {
+    const view = trailView(
+      { ...thread([P, LEAD, WEB]), needsYou: reason },
+      { busy: true, sentBeforeTrail: true },
+    );
+    assert.deepEqual(shapeWithNeeds(view), ["P", "L!", "W"], `${reason}: lead marked needsInput, zero pulsing`);
+    assert.deepEqual(view.workingNames, [], `${reason}: never synthesizes Team lead working`);
+    assert.equal(workingLine(view), "");
+    assert.equal(workingLabel(view), "");
+  }
+
+  // Matches explicit needsYouAgentType (specialist) and suppresses stale presence for that specialist.
+  const spec = trailView(
+    {
+      ...thread([P, LEAD, WEB], { work: working(WEB) }),
+      needsYou: "approval",
+      needsYouAgentType: "WebResearchAgent",
+      needsYouAgentLead: false,
+    },
+    { busy: true },
+  );
+  assert.deepEqual(shapeWithNeeds(spec), ["P", "L", "W!"]);
+  assert.deepEqual(spec.workingNames, []);
+
+  // Parallel specialist genuinely working while TeamLead waits: never pulses waiting lead, keeps specialist pulsing.
+  const parallel = trailView(
+    {
+      ...thread([P, LEAD, WEB], { work: working(LEAD, WEB) }),
+      needsYou: "approval",
+      needsYouAgentType: "TeamArchitect",
+      needsYouAgentLead: true,
+    },
+    { busy: true },
+  );
+  assert.deepEqual(shapeWithNeeds(parallel), ["P", "L!", "W*"]);
+  assert.deepEqual(parallel.workingNames, ["Web Research Agent"]);
+
+  // Empty current request with no needsYouAgentType falls back to a provisional paused lead triangle.
+  const provisionalLead = trailView({ ...thread([P]), needsYou: "question" }, { busy: true });
+  assert.deepEqual(shapeWithNeeds(provisionalLead), ["P", "L!"]);
+  assert.deepEqual(provisionalLead.workingNames, []);
+
+  // C02: Updates-like thread with empty trail and worker needsYouAgentType gets a non-lead worker triangle of that type's colour.
+  const updatesWorker = trailView(
+    {
+      ...thread([]),
+      needsYou: "approval",
+      needsYouAgentType: "WebResearchAgent",
+      needsYouAgentLead: false,
+      needsYouAgentName: "Web Research Agent",
+    },
+    { busy: true },
+  );
+  assert.deepEqual(shapeWithNeeds(updatesWorker), ["W!"]);
+  assert.equal(updatesWorker.triangles[0].who, "agent");
+  assert.equal(updatesWorker.triangles[0].agentType, "WebResearchAgent");
+  assert.equal(updatesWorker.triangles[0].name, "Web Research Agent");
+  assert.equal(updatesWorker.triangles[0].color, agentColor("WebResearchAgent"));
+  assert.deepEqual(updatesWorker.workingNames, []);
+
+  // C06: Concurrent request where earlier request's lead waits while later request's lead genuinely works.
+  const concurrent = trailView(
+    {
+      ...thread([P, LEAD, P, LEAD], { work: working(LEAD) }),
+      needsYou: "approval",
+      needsYouAgentType: "TeamArchitect",
+      needsYouAgentLead: true,
+    },
+    { busy: true },
+  );
+  assert.deepEqual(shapeWithNeeds(concurrent), ["P", "L!", "P", "L*"]);
+  assert.deepEqual(concurrent.workingNames, ["Team lead"]);
+
+  // Once needsYou clears, normal busy pulsing resumes immediately.
+  const resumed = trailView(thread([P, LEAD]), { busy: true });
+  assert.deepEqual(shapeWithNeeds(resumed), ["P", "L*"]);
+  assert.equal(workingLine(resumed), "Team lead working");
+});
+
+test("renderTrail draws is-needs-input with resting fill, outer --danger ring and contrasting gap, and styles.css meets >= 3:1 contrast (C03, C04)", () => {
+  const document = fakeDocument();
+  document.createElementNS = (_ns, tagName) => document.createElement(tagName);
+  const view = trailView(
+    { ...thread([P, LEAD, WEB]), needsYou: "approval", needsYouAgentType: "TeamArchitect", needsYouAgentLead: true },
+    { busy: true },
+  );
+  const holder = renderTrail(document, view);
+  assert.equal(holder.children.length, 3);
+  const leadSvg = holder.children[1];
+  assert.equal(leadSvg.getAttribute("class"), "trail-tri is-down is-needs-input");
+  const resting = trailColors(TEAM_LEAD_COLOR);
+  assert.equal(leadSvg.getAttribute("style"), `--tri-light: ${resting.light.resting}; --tri-dark: ${resting.dark.resting}`);
+  assert.deepEqual(
+    leadSvg.children.map(node => node.getAttribute("class")),
+    ["trail-tri-ring", "trail-tri-gap", "trail-tri-body"],
+  );
+
+  // C03 + C04 + F4: styles.css reuses --danger for .trail-tri-ring, masks hollow waiting triangles cleanly,
+  // and holds >= 3:1 contrast against TRAIL_BACKGROUNDS.
+  const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.trail-tri\.is-needs-input\s*\{[^}]*animation:\s*none;/);
+  assert.match(css, /\.trail-tri\.is-needs-input\s*\{[^}]*z-index:\s*1;/);
+  assert.match(css, /\.trail-tri\.is-needs-input\s+polygon\.trail-tri-ring\s*\{[^}]*stroke:\s*var\(--danger\);/);
+  assert.match(
+    css,
+    /\.trail-tri\.is-hollow\.is-needs-input\s+polygon\.trail-tri-gap\s*\{[^}]*fill:\s*var\(--trail-needs-input-gap\);[^}]*stroke:\s*var\(--trail-needs-input-gap\);/,
+  );
+  const lightDanger = css.match(/:root\s*\{[\s\S]*?--danger:\s*(#[0-9a-f]{6})/i);
+  const darkDanger = css.match(/:root\[data-color-mode="dark"\]\s*\{[\s\S]*?--danger:\s*(#[0-9a-f]{6})/i);
+  assert.ok(lightDanger && darkDanger, "light and dark --danger tokens exist in styles.css");
+  assert.ok(contrastRatio(relativeLuminance(lightDanger[1]), TRAIL_BACKGROUNDS.light) >= 3, `light --danger ${lightDanger[1]}`);
+  assert.ok(contrastRatio(relativeLuminance(darkDanger[1]), TRAIL_BACKGROUNDS.dark) >= 3, `dark --danger ${darkDanger[1]}`);
+});
+
+test("F3: trailAgentNames includes provisional waiting specialist names without duplicating listed agents", () => {
+  assert.equal(
+    trailAgentNames({
+      trail: { entries: [], has_older: false, agents: [] },
+      needsYou: "approval",
+      needsYouAgentType: "WebResearchAgent",
+      needsYouAgentLead: false,
+      needsYouAgentName: "Web Research Agent",
+    }),
+    "Web Research Agent",
+  );
+  assert.equal(
+    trailAgentNames({
+      trail: {
+        entries: [LEAD],
+        has_older: false,
+        agents: [{ agent_type: "TeamArchitect", lead: true, name: "Team lead" }],
+      },
+      needsYou: "approval",
+      needsYouAgentType: "DeployAgent",
+      needsYouAgentLead: false,
+      needsYouAgentName: "Deploy Agent",
+    }),
+    "Team lead, Deploy Agent",
+  );
+  // Deduplicates both when display name matches and when only agent_type is provided.
+  const listed = {
+    trail: {
+      entries: [{ by: "agent", agent_type: "DeployAgent", lead: false, name: "Deploy Agent" }],
+      has_older: false,
+      agents: [{ agent_type: "DeployAgent", lead: false, name: "Deploy Agent" }],
+    },
+    needsYou: "approval",
+    needsYouAgentType: "DeployAgent",
+    needsYouAgentLead: false,
+  };
+  assert.equal(trailAgentNames({ ...listed, needsYouAgentName: "Deploy Agent" }), "Deploy Agent");
+  assert.equal(trailAgentNames({ ...listed, needsYouAgentName: "" }), "Deploy Agent");
+});

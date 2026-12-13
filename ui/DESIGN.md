@@ -2160,6 +2160,30 @@ its history. Steps with linked requests cannot use this correction.
   order the gateway first learned of it (the team lead first). At most six
   triangles, counting the ones working now; when the thread has older turns
   the leftmost is drawn hollow with a dotted outline.
+  - Waiting reasons (**Needs you**): `"Waiting for your answer"` (`question`),
+    `"Finish the setup page"` (`setup`), `"Needs a sign-in or key"`
+    (`credential`), and `"Needs your approval"` (`approval`, for waiting access
+    requests, proposals, file deliveries, or change reviews this person may
+    decide). Whenever a thread has any `needsYou` reason, busy/reply-wait state
+    never forces a working pulse, never displays `"Team lead working"` on the
+    row or accessible label, and suppresses the live-progress `"Working"` bubble
+    so the paused state stays consistent across sidebar, hover preview, and
+    minimap. Instead, the waiting agent's triangle (matching
+    `needs_you_agent_type` across the visible trail, appending a provisional
+    worker triangle with its catalog colour/name when absent such as in
+    **Updates**, or falling back to the current request's lead, last agent, or
+    provisional lead when empty) carries `.trail-tri.is-needs-input`: resting
+    fill, stopped pulse animation (`animation: none`), layered above adjacent
+    overlapping triangles (`z-index: 1`), and an outer `var(--danger)` ring
+    (`#b91c1c` light, `#ff9297` dark, >= 3:1 WCAG AA non-text contrast against
+    rendered row pixels in both themes) separated from the fill by a thin
+    contrasting gap (`#ffffff` light, `#0b1820` dark) so even red-hued agent
+    fills remain clearly distinguishable. If another specialist genuinely
+    appears in live server `working` in parallel—or the same agent works on a
+    later concurrent request—the waiting entry stays static with its red
+    outline while only the genuinely working entry pulses and line 2 keeps the
+    waiting wording. Once the person replies or decides and `needsYou` clears,
+    the thread leaves **Needs you** and normal pulsing resumes immediately.
   - The triangles of the agents working on the thread's current request
     pulse gently in and out (`1.6 s` `ease-in-out`, scaling `0.92` to `1.12`
     with a softer single drop-shadow glow); the triangle's own colour never
@@ -2168,7 +2192,7 @@ its history. Steps with linked requests cannot use this correction.
     triangles stay static with a steady drop-shadow glow, which is also the
     working mark. A busy row (this page's reply wait or the server's
     busy mark), or one the server says someone works on, always pulses
-    something: the current request's team-lead triangle, else a team-lead
+    something unless `needsYou` is set: the current request's team-lead triangle, else a team-lead
     triangle added at the end. Right after this page sends a new request
     the row shows its turn and a pulsing team-lead triangle until the
     server's trail catches up; guidance and slash commands add no turn.

@@ -129,12 +129,14 @@ const liveProgress = createLiveProgressController({
     const thread = activeThread();
     // Match the server's running-request window (including after a gateway restart
     // or long reply wait when serverRequestOpen stays true without busy_session_keys, C16).
-    const activeWork = Boolean(thread && (threadIsBusy(thread) || thread.serverRequestOpen));
+    // When paused waiting for human input, suppress the "Working" live-progress bubble (C07).
+    const waitingForInput = Boolean(thread && thread.needsYou);
+    const activeWork = Boolean(thread && !waitingForInput && (threadIsBusy(thread) || thread.serverRequestOpen));
     return {
       authenticated: Boolean(sharedState.authSessionActive),
       sessionKey: thread && thread.sessionKey ? thread.sessionKey : "",
       busy: activeWork,
-      serverBusy: Boolean(thread && (thread.serverBusy || thread.serverRequestOpen)),
+      serverBusy: Boolean(thread && !waitingForInput && (thread.serverBusy || thread.serverRequestOpen)),
     };
   },
   onVisibilityChange: () => renderMessages(),
@@ -935,6 +937,9 @@ function loadThreads() {
           pinned: Boolean(thread.pinned),
           listState: String(thread.listState || ""),
           needsYou: String(thread.needsYou || ""),
+          needsYouAgentType: String(thread.needsYouAgentType || thread.needs_you_agent_type || ""),
+          needsYouAgentLead: Boolean(thread.needsYouAgentLead !== undefined ? thread.needsYouAgentLead : thread.needs_you_agent_lead),
+          needsYouAgentName: String(thread.needsYouAgentName || thread.needs_you_agent_name || ""),
           snoozedUntil: String(thread.snoozedUntil || ""),
           lastActivityAt: Number(thread.lastActivityAt || 0),
         });
@@ -963,6 +968,9 @@ function saveThreads() {
         pinned: thread.pinned,
         listState: thread.listState,
         needsYou: thread.needsYou,
+        needsYouAgentType: thread.needsYouAgentType,
+        needsYouAgentLead: Boolean(thread.needsYouAgentLead),
+        needsYouAgentName: thread.needsYouAgentName,
         snoozedUntil: thread.snoozedUntil,
         lastActivityAt: thread.lastActivityAt,
       };
@@ -1020,6 +1028,9 @@ function threadFromSeed(seed) {
       pinned: Boolean(seed.pinned),
       listState: String(seed.listState || ""),
       needsYou: String(seed.needsYou || ""),
+      needsYouAgentType: String(seed.needsYouAgentType || seed.needs_you_agent_type || ""),
+      needsYouAgentLead: Boolean(seed.needsYouAgentLead !== undefined ? seed.needsYouAgentLead : seed.needs_you_agent_lead),
+      needsYouAgentName: String(seed.needsYouAgentName || seed.needs_you_agent_name || ""),
       snoozedUntil: String(seed.snoozedUntil || ""),
       lastMessage: seed.lastMessage || null,
       lastActivityAt: Number(seed.lastActivityAt || 0),
@@ -1131,10 +1142,13 @@ function threadIsBusy(thread) {
   }
 
 // The row's agent trail: its triangles, which pulse, and who works in words.
+// When the thread waits on the person (`needsYou`), busy/sentBeforeTrail never
+// force a working pulse or "Team lead working"; the waiting triangle shows a red outline.
 function threadTrailView(thread) {
-    var sentBeforeTrail = Boolean(thread.pendingReply && thread.trailAtSend !== null
+    var waiting = Boolean(thread && thread.needsYou);
+    var sentBeforeTrail = Boolean(!waiting && thread && thread.pendingReply && thread.trailAtSend !== null
       && thread.trailAtSend === trailKey(thread));
-    return trailView(thread, { busy: threadIsBusy(thread), sentBeforeTrail: sentBeforeTrail });
+    return trailView(thread, { busy: !waiting && threadIsBusy(thread), sentBeforeTrail: sentBeforeTrail });
   }
 
 // Who works on each listed thread now, as one comparable string per thread.
@@ -1842,6 +1856,9 @@ function fetchSessions(options) {
       // Opening Chat is a read. Create a conversation only for an explicit
       // New Chat action or the first submitted message.
       renderThreads();
+      if (typeof shellState !== "undefined" && shellState.liveProgress) {
+        shellState.liveProgress.sync();
+      }
       return ensureActiveThreadHistory();
     }).then(function () {
       if (!sharedState.authSessionActive || authGeneration !== sharedState.authSessionGeneration) {
@@ -2670,6 +2687,9 @@ function applyServerThreadRow(thread, session) {
     thread.pinned = Boolean(session.pinned);
     thread.listState = String(session.list_state || "");
     thread.needsYou = String(session.needs_you || "");
+    thread.needsYouAgentType = String(session.needs_you_agent_type || "");
+    thread.needsYouAgentLead = Boolean(session.needs_you_agent_lead);
+    thread.needsYouAgentName = String(session.needs_you_agent_name || "");
     thread.snoozedUntil = String(session.snoozed_until || "");
     thread.trail = session.trail || null;
     thread.working = Array.isArray(session.working) ? session.working : [];

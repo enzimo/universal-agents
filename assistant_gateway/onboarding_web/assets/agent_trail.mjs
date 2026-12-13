@@ -154,38 +154,130 @@ export function trailKey(thread) {
   return JSON.stringify((thread && thread.trail) || null);
 }
 
+// Mark the paused waiting agent's triangle when `needsYou` is set.
+// Prefers a match for `needsYouAgentType` across the visible trail (C06: if the
+// same agent is genuinely working on a later concurrent request, keep that later
+// triangle pulsing and outline the earlier waiting entry instead). When
+// `needsYouAgentType` is non-empty and absent from the trail (e.g. Updates or
+// a worker not yet recorded), appends a provisional entry of that worker's type
+// (C02); falls back to lead/last agent/provisional lead when the type is empty.
+function markWaitingEntry(entries, older, current, { agentType, agentLead, agentName }) {
+  let targetIndex = -1;
+  let suppressWorkingAgent = true;
+
+  if (agentType) {
+    const inCurrent = entries.findLastIndex((entry, idx) => idx >= current && entry.by === BY_AGENT && entry.agent_type === agentType);
+    const earlier = entries.findLastIndex((entry, idx) => idx < current && entry.by === BY_AGENT && entry.agent_type === agentType);
+    if (inCurrent >= 0 && entries[inCurrent].working && earlier >= 0) {
+      targetIndex = earlier;
+      suppressWorkingAgent = false;
+    } else if (inCurrent >= 0) {
+      targetIndex = inCurrent;
+    } else if (earlier >= 0) {
+      targetIndex = earlier;
+    } else {
+      entries.push({
+        by: BY_AGENT,
+        agent_type: agentType,
+        lead: agentLead,
+        name: agentName || (agentLead ? TEAM_LEAD_NAME : agentType),
+        provisional: true,
+        needsInput: true,
+        working: false,
+      });
+      ({ entries, older } = capped(entries, older));
+      return { entries, older, suppressed: entries[entries.length - 1] };
+    }
+  } else {
+    const leadInCurrent = entries.findLastIndex((entry, idx) => idx >= current && entry.by === BY_AGENT && entry.lead);
+    const earlierLead = entries.findLastIndex((entry, idx) => idx < current && entry.by === BY_AGENT && entry.lead);
+    if (leadInCurrent >= 0 && entries[leadInCurrent].working && earlierLead >= 0) {
+      targetIndex = earlierLead;
+      suppressWorkingAgent = false;
+    } else if (leadInCurrent >= 0) {
+      targetIndex = leadInCurrent;
+    } else {
+      const lastInCurrent = entries.findLastIndex((entry, idx) => idx >= current && entry.by === BY_AGENT);
+      if (lastInCurrent >= 0) {
+        targetIndex = lastInCurrent;
+      } else {
+        entries.push({ ...LEAD_ENTRY, needsInput: true, working: false });
+        ({ entries, older } = capped(entries, older));
+        return { entries, older, suppressed: entries[entries.length - 1] };
+      }
+    }
+  }
+
+  const target = entries[targetIndex];
+  target.needsInput = true;
+  target.working = false;
+  return { entries, older, suppressed: suppressWorkingAgent ? target : null };
+}
+
+function isSameAgent(workingAgent, entry) {
+  if (!entry) return false;
+  if (entry.lead) return Boolean(workingAgent.lead);
+  return Boolean(entry.agent_type) && workingAgent.agent_type === entry.agent_type;
+}
+
 // The row's triangles (module comment). `busy`: the row would have shown the
 // busy dot. `sentBeforeTrail`: this page sent a message and the trail has not
-// changed since.
+// changed since. Whenever `thread.needsYou` is set, busy/sentBeforeTrail never
+// force a working pulse or "Team lead working"; instead the waiting agent's
+// triangle carries `needsInput: true` with a crisp red outline and resting fill.
 export function trailView(thread, { busy = false, sentBeforeTrail = false } = {}) {
+  const needsYou = String((thread && (thread.needsYou || thread.needs_you)) || "").trim();
+  const needsYouAgentType = String((thread && (thread.needsYouAgentType || thread.needs_you_agent_type)) || "").trim();
+  const needsYouAgentLead = Boolean(
+    thread && (thread.needsYouAgentLead !== undefined ? thread.needsYouAgentLead : thread.needs_you_agent_lead),
+  );
+  const needsYouAgentName = String((thread && (thread.needsYouAgentName || thread.needs_you_agent_name)) || "").trim();
+
   let { entries, older } = entriesOf(thread);
-  if (sentBeforeTrail) entries.push({ ...PERSON_ENTRY }, { ...LEAD_ENTRY });
+  const showProvisionalSend = Boolean(sentBeforeTrail && !needsYou);
+  if (showProvisionalSend) entries.push({ ...PERSON_ENTRY }, { ...LEAD_ENTRY });
   ({ entries, older } = capped(entries, older));
   const working = Array.isArray(thread && thread.working) ? thread.working : [];
   const types = new Set(working.filter(agent => !agent.lead).map(agent => agent.agent_type));
   const leadWorks = working.some(agent => agent.lead);
   const lastPerson = entries.map(entry => entry.by).lastIndexOf(BY_PERSON);
   const current = lastPerson + 1;
-  let names = working.map(agent => String(agent.name || agent.agent_type || ""));
   entries.forEach((entry, index) => {
     if (index < current || entry.by !== BY_AGENT || entry.provisional) return;
     entry.working = entry.lead ? leadWorks : types.has(entry.agent_type);
   });
-  if (sentBeforeTrail) entries[entries.length - 1].working = true;
-  // A busy row, or one the server says someone works on whose triangle is not
-  // in the row, always pulses something (plan review C19).
-  if ((busy || working.length > 0) && !entries.some(entry => entry.working)) {
-    const lead = entries.findLastIndex((entry, index) => index >= current && entry.by === BY_AGENT && entry.lead);
-    if (lead >= 0) {
-      entries[lead].working = true;
-    } else {
-      entries.push({ ...LEAD_ENTRY, working: true });
-      ({ entries, older } = capped(entries, older));
+
+  let names = [];
+  if (needsYou) {
+    let suppressed = null;
+    ({ entries, older, suppressed } = markWaitingEntry(entries, older, current, {
+      agentType: needsYouAgentType,
+      agentLead: needsYouAgentLead,
+      agentName: needsYouAgentName,
+    }));
+    names = working
+      .filter(agent => !isSameAgent(agent, suppressed))
+      .map(agent => String(agent.name || agent.agent_type || ""))
+      .filter(Boolean);
+  } else {
+    names = working.map(agent => String(agent.name || agent.agent_type || ""));
+    if (showProvisionalSend) entries[entries.length - 1].working = true;
+    // A busy row, or one the server says someone works on whose triangle is not
+    // in the row, always pulses something (plan review C19).
+    if ((busy || working.length > 0) && !entries.some(entry => entry.working)) {
+      const lead = entries.findLastIndex((entry, index) => index >= current && entry.by === BY_AGENT && entry.lead);
+      if (lead >= 0) {
+        entries[lead].working = true;
+      } else {
+        entries.push({ ...LEAD_ENTRY, working: true });
+        ({ entries, older } = capped(entries, older));
+      }
+    }
+    if (!names.length && entries.some(entry => entry.working)) {
+      names = [...new Set(entries.filter(entry => entry.working).map(entry => String(entry.name || TEAM_LEAD_NAME)))];
     }
   }
-  if (!names.length && entries.some(entry => entry.working)) {
-    names = [...new Set(entries.filter(entry => entry.working).map(entry => String(entry.name || TEAM_LEAD_NAME)))];
-  }
+
   return {
     triangles: entries.map((entry, index) => ({
       who: entry.by === BY_PERSON ? "person" : entry.lead ? "lead" : "agent",
@@ -195,6 +287,7 @@ export function trailView(thread, { busy = false, sentBeforeTrail = false } = {}
       down: index % 2 === 1,
       hollow: older && index === 0,
       working: Boolean(entry.working),
+      needsInput: Boolean(entry.needsInput),
     })),
     older,
     workingNames: names,
@@ -220,7 +313,20 @@ export function workingLabel(view) {
 // "Team lead, Web Research Agent": every agent type that worked in the thread (the hover card's footer).
 export function trailAgentNames(thread) {
   const agents = thread && thread.trail && Array.isArray(thread.trail.agents) ? thread.trail.agents : [];
-  return agents.map(agent => String(agent.name || agent.agent_type || "")).filter(Boolean).join(", ");
+  const names = agents.map(agent => String(agent.name || agent.agent_type || "")).filter(Boolean);
+  const needsYou = String((thread && (thread.needsYou || thread.needs_you)) || "").trim();
+  if (needsYou) {
+    const waitingType = String((thread && (thread.needsYouAgentType || thread.needs_you_agent_type)) || "").trim();
+    const waitingLead = Boolean(
+      thread && (thread.needsYouAgentLead !== undefined ? thread.needsYouAgentLead : thread.needs_you_agent_lead),
+    );
+    const alreadyListed = (waitingType && agents.some(agent => agent && agent.agent_type === waitingType))
+      || (waitingLead && agents.some(agent => agent && agent.lead));
+    const waitingName = String((thread && (thread.needsYouAgentName || thread.needs_you_agent_name)) || "").trim()
+      || (waitingLead ? TEAM_LEAD_NAME : waitingType);
+    if (!alreadyListed && waitingName && !names.includes(waitingName)) names.push(waitingName);
+  }
+  return names.join(", ");
 }
 
 // The triangles as small inline SVGs in one hidden-from-readers span: the row
@@ -232,14 +338,32 @@ export function renderTrail(document, view) {
   view.triangles.forEach(triangle => {
     const colors = trailColors(triangle.color);
     const tone = triangle.working ? "working" : "resting";
+    const points = triangle.down ? DOWN_POINTS : UP_POINTS;
     const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("class", "trail-tri" + (triangle.down ? " is-down" : "") + (triangle.working ? " is-working" : "")
+    svg.setAttribute("class", "trail-tri"
+      + (triangle.down ? " is-down" : "")
+      + (triangle.working ? " is-working" : "")
+      + (triangle.needsInput ? " is-needs-input" : "")
       + (triangle.hollow ? " is-hollow" : ""));
     svg.setAttribute("viewBox", "0 0 15 12");
     svg.setAttribute("data-who", triangle.who);
+    if (triangle.agentType) svg.setAttribute("data-agent-type", triangle.agentType);
     svg.setAttribute("style", "--tri-light: " + colors.light[tone] + "; --tri-dark: " + colors.dark[tone]);
+    if (triangle.needsInput) {
+      // C03: outer --danger ring plus thin contrasting separator gap so the
+      // paused outline stays crisp at DPR=1 and distinct even on red-hued fills.
+      const ring = document.createElementNS(SVG_NS, "polygon");
+      ring.setAttribute("class", "trail-tri-ring");
+      ring.setAttribute("points", points);
+      svg.appendChild(ring);
+      const gap = document.createElementNS(SVG_NS, "polygon");
+      gap.setAttribute("class", "trail-tri-gap");
+      gap.setAttribute("points", points);
+      svg.appendChild(gap);
+    }
     const polygon = document.createElementNS(SVG_NS, "polygon");
-    polygon.setAttribute("points", triangle.down ? DOWN_POINTS : UP_POINTS);
+    polygon.setAttribute("class", "trail-tri-body");
+    polygon.setAttribute("points", points);
     svg.appendChild(polygon);
     holder.appendChild(svg);
   });

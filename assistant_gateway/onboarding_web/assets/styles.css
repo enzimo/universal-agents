@@ -6701,7 +6701,7 @@ body.is-theme-customizing {
   fill: currentColor;
 }
 
-.trail-tri.is-hollow polygon {
+.trail-tri.is-hollow polygon.trail-tri-body {
   fill: none;
   stroke: currentColor;
   stroke-dasharray: 2 1.6;
@@ -6712,6 +6712,46 @@ body.is-theme-customizing {
 .trail-tri.is-working {
   filter: drop-shadow(0 0 2.5px currentColor);
   transform-origin: center;
+}
+
+/* Paused waiting for human input (approval, question, setup, credential):
+   resting fill, stopped pulse, outer --danger ring (C04) separated by a thin
+   contrasting gap so the ring stays crisp at DPR=1 and distinct even on
+   red-hued agent fills (C03). Layered above adjacent overlapping triangles. */
+.trail-tri.is-needs-input {
+  position: relative;
+  z-index: 1;
+  animation: none;
+  transform: none;
+  filter: none;
+  --trail-needs-input-gap: #ffffff;
+}
+
+:root[data-color-mode="dark"] .trail-tri.is-needs-input {
+  --trail-needs-input-gap: #0b1820;
+}
+
+.trail-tri.is-needs-input polygon.trail-tri-ring {
+  fill: none;
+  stroke: var(--danger);
+  stroke-width: 3.6;
+  stroke-linejoin: round;
+}
+
+.trail-tri.is-needs-input polygon.trail-tri-gap {
+  fill: none;
+  stroke: var(--trail-needs-input-gap);
+  stroke-width: 1.3;
+  stroke-linejoin: round;
+}
+
+/* Hollow waiting triangle (single-triangle thread with older history): fill
+   and widen the separator gap so the inner half of the outer ring does not
+   bleed behind the hollow dashed stroke (F4). */
+.trail-tri.is-hollow.is-needs-input polygon.trail-tri-gap {
+  fill: var(--trail-needs-input-gap);
+  stroke: var(--trail-needs-input-gap);
+  stroke-width: 1.8;
 }
 
 .thread-detail.is-waiting {

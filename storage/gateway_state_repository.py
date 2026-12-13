@@ -65,6 +65,7 @@ from assistant_gateway.domain.sessions import (
 )
 from assistant_gateway.domain.transcript import (
     TRANSCRIPT_SCHEMA_VERSION,
+    TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
     TranscriptAttachmentReference,
@@ -347,6 +348,14 @@ class GatewayStateRepository(
         limit: int,
         include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
+
+    def find_announced_access_review_sessions(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_keys: Sequence[str],
+        request_ids: Sequence[str],
+    ) -> list[tuple[str, str]]: ...
 
     def search_sessions(
         self,
@@ -1622,6 +1631,12 @@ class _RelationalGatewayStateRepository:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_gateway_transcript_owner_source
+                ON gateway_transcript_messages(owner_canonical_user_id, source_kind, source_id)
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS gateway_channel_sessions (
                     channel_name TEXT NOT NULL,
                     user_id TEXT NOT NULL,
@@ -2312,6 +2327,41 @@ class _RelationalGatewayStateRepository:
             values["has_open_request"] = values["running_request_status"] is not None
             records.append(WebChatThreadRecord(**values))
         return records
+
+    def find_announced_access_review_sessions(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_keys: Sequence[str],
+        request_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        """Return ``(session_key, request_id)`` pairs for announced ``access_review`` cards in listed threads.
+
+        Ordered most recently announced first (``session_sequence DESC, event_sequence DESC``)
+        and backed by ``idx_gateway_transcript_owner_source`` so the 2-second poll runs one
+        indexed query only when waiting approvals exist.
+        """
+
+        keys = sorted({str(key) for key in session_keys if key})
+        ids = sorted({str(req_id) for req_id in request_ids if req_id})
+        if not owner_canonical_user_id or not keys or not ids:
+            return []
+        bind = self._dialect.bind
+        key_placeholders = ", ".join(bind for _ in keys)
+        id_placeholders = ", ".join(bind for _ in ids)
+        query = f"""
+            SELECT session_key, source_id
+            FROM gateway_transcript_messages
+            WHERE owner_canonical_user_id = {bind}
+              AND source_kind = {bind}
+              AND source_id IN ({id_placeholders})
+              AND session_key IN ({key_placeholders})
+            ORDER BY session_sequence DESC, event_sequence DESC
+        """
+        params: list[Any] = [owner_canonical_user_id, TRANSCRIPT_SOURCE_ACCESS_REVIEW, *ids, *keys]
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        return [(str(row["session_key"]), str(row["source_id"])) for row in rows]
 
     def search_sessions(
         self,

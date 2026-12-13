@@ -830,6 +830,8 @@ def web_chat_threads_revision(threads: list[WebChatThread]) -> str:
             thread.list_state.value if thread.list_state else "",
             thread.snoozed_until or "",
             thread.needs_you.value if thread.needs_you else "",
+            thread.needs_you_agent_type or "",
+            thread.needs_you_agent_lead,
             [
                 [entry.agent.agent_type, entry.agent.lead] if entry.agent is not None else []
                 for entry in thread.trail.entries

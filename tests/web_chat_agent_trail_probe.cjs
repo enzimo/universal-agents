@@ -22,12 +22,14 @@ const SESSION_COOKIE = { name: "ua_web_chat_session", value: "dev-preview-sessio
 const ROW = key => `.thread-row[data-session-key="website:web-chat:${key}"]`;
 
 async function openChat(browser, baseUrl, scheme, options = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 880 }, colorScheme: scheme,
-    reducedMotion: "reduce", ...options });
+  const { beforeGoto = null, ...contextOptions } = options;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 880 }, deviceScaleFactor: 2,
+    colorScheme: scheme, reducedMotion: "reduce", ...contextOptions });
   await context.addCookies([{ ...SESSION_COOKIE, url: baseUrl }]);
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(String(error)));
+  if (typeof beforeGoto === "function") await beforeGoto(page);
   await page.goto(baseUrl + "/webchat");
   await page.waitForSelector(".thread-section");
   await page.evaluate(mode => window.UAAppearance.preview({ ...window.UAAppearance.current(), mode }), scheme);
@@ -106,6 +108,27 @@ async function readPixels(page, clip) {
 }
 
 const round = value => Math.round(value * 1000) / 1000;
+const rgbDistance = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+
+async function measureApprovalRingContrast(page, selector, ringStroke) {
+  const clip = await page.evaluate(sel => {
+    const row = document.querySelector(sel);
+    row.scrollIntoView({ block: "nearest" });
+    const box = row.querySelector(".trail-tri.is-needs-input").getBoundingClientRect();
+    const hide = Object.assign(document.createElement("style"), { id: "probe-hide-approval-trail" });
+    hide.textContent = sel + " .thread-trail { visibility: hidden !important; }";
+    document.head.appendChild(hide);
+    return { x: Math.max(0, box.x - 2), y: Math.max(0, box.y - 2), width: box.width + 4, height: box.height + 4 };
+  }, selector);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const bgPixels = await readPixels(page, clip);
+  await page.evaluate(() => {
+    const node = document.getElementById("probe-hide-approval-trail");
+    if (node) node.remove();
+  });
+  const ringLum = luminance(ringStroke);
+  return Math.min(...bgPixels.map(px => contrast(ringLum, luminance(px))));
+}
 
 async function main() {
   const baseUrl = process.argv[2];
@@ -120,7 +143,10 @@ async function main() {
       const { context, page, errors } = await openChat(browser, baseUrl, scheme);
       await page.mouse.move(900, 600);
       const states = {};
-      states.needsYou = await measureRow(page, ROW("portainer"));
+      states.needsYou = [
+        ...await measureRow(page, ROW("approval")),
+        ...await measureRow(page, ROW("portainer")),
+      ];
       states.normal = [];
       for (const key of ["weekly", "vectors", "onboarding", "backup", "offsite", "contracts"]) {
         states.normal.push(...await measureRow(page, ROW(key)));
@@ -160,16 +186,116 @@ async function main() {
         const text = line.querySelector(".thread-detail-text");
         return { kind: line.className, text: text.textContent, title: line.title, hidden: text.getAttribute("aria-hidden"),
           triangles: line.querySelectorAll(".trail-tri").length, cut: text.scrollWidth > text.clientWidth };
-      }), [ROW("vectors"), ROW("contracts"), ROW("github")]);
+      }), [ROW("vectors"), ROW("contracts"), ROW("github"), ROW("approval")]);
       assert.deepEqual(lines.map(line => [line.text, line.title, line.hidden]), [
         ["Web Research Agent and Internal Improvement Agent working",
           "Working: Web Research Agent, Internal Improvement Agent", "true"],
         ["Team lead working", "Working: team lead", "true"],
         ["Finish the setup page", "A setup page in this chat is waiting for you to finish it.", null],
+        ["Needs your approval", "A request in this chat is waiting for your approval.", null],
       ]);
-      assert.ok(lines[0].kind.includes("is-working") && lines[2].kind.includes("is-waiting"));
+      assert.ok(lines[0].kind.includes("is-working") && lines[2].kind.includes("is-waiting") && lines[3].kind.includes("is-waiting"));
       assert.equal(lines[2].triangles, 6);
       assert.equal(lines[2].cut, false, "the longest waiting label fits beside a full trail");
+      assert.equal(lines[3].cut, false, "Needs your approval fits beside its trail");
+
+      // A3 + C03: approval row sits in Needs you, never pulses or says Working: team lead,
+      // and renders a crisp red-outlined paused triangle with >= 3:1 contrast against rendered pixels.
+      const approvalCheck = await page.evaluate(sel => {
+        const row = document.querySelector(sel);
+        row.scrollIntoView({ block: "nearest" });
+        const section = row.closest(".thread-section");
+        const srTexts = [...row.querySelectorAll(".sr-only")].map(n => n.textContent).join(" ");
+        const workingTris = row.querySelectorAll(".trail-tri.is-working").length;
+        const pausedTris = [...row.querySelectorAll(".trail-tri.is-needs-input")];
+        const ring = pausedTris[0] && pausedTris[0].querySelector("polygon.trail-tri-ring");
+        const gap = pausedTris[0] && pausedTris[0].querySelector("polygon.trail-tri-gap");
+        const box = pausedTris[0].getBoundingClientRect();
+        const ringStroke = getComputedStyle(ring).stroke.match(/[\d.]+/g).slice(0, 3).map(Number);
+        const gapStroke = getComputedStyle(gap).stroke.match(/[\d.]+/g).slice(0, 3).map(Number);
+        return {
+          inNeedsYou: Boolean(section && section.classList.contains("is-needs-you")),
+          srTexts,
+          workingTris,
+          pausedCount: pausedTris.length,
+          pausedWho: pausedTris[0].dataset.who,
+          pausedType: pausedTris[0].dataset.agentType,
+          ringStroke,
+          gapStroke,
+          clip: { x: Math.max(0, box.x - 2), y: Math.max(0, box.y - 2), width: box.width + 4, height: box.height + 4 },
+        };
+      }, ROW("approval"));
+      assert.equal(approvalCheck.inNeedsYou, true, `${scheme}: approval row must sit in Needs you`);
+      assert.equal(approvalCheck.workingTris, 0, `${scheme}: approval row must not pulse even while busy`);
+      assert.equal(approvalCheck.pausedCount, 1, `${scheme}: approval row marks one paused triangle`);
+      assert.equal(approvalCheck.pausedWho, "agent");
+      assert.equal(approvalCheck.pausedType, "DeployAgent");
+      assert.ok(!approvalCheck.srTexts.includes("Working:"), `${scheme}: accessible label must not claim working: ${approvalCheck.srTexts}`);
+      // Sample actual rendered visible ring pixels and prove polygon.trail-tri-gap
+      // visibly paints the separator gap between the red ring and red-hued DeployAgent fill (F1).
+      const visibleRingPixels = await readPixels(page, approvalCheck.clip);
+      const ringMatches = visibleRingPixels.filter(px =>
+        px.every((value, idx) => Math.abs(value - approvalCheck.ringStroke[idx]) <= 18));
+      assert.ok(ringMatches.length >= 10, `${scheme}: red outline ring must render crisply (${ringMatches.length} ring pixels)`);
+      await page.evaluate(sel => {
+        const hideGap = Object.assign(document.createElement("style"), { id: "probe-hide-approval-gap" });
+        hideGap.textContent = sel + " .trail-tri.is-needs-input polygon.trail-tri-gap { visibility: hidden !important; }";
+        document.head.appendChild(hideGap);
+      }, ROW("approval"));
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const withoutGapPixels = await readPixels(page, approvalCheck.clip);
+      await page.evaluate(() => {
+        const node = document.getElementById("probe-hide-approval-gap");
+        if (node) node.remove();
+      });
+      assert.equal(visibleRingPixels.length, withoutGapPixels.length, `${scheme}: gap diff pixel counts match`);
+      let gapDeltaPixels = 0;
+      for (let i = 0; i < visibleRingPixels.length; i += 1) {
+        const withGap = visibleRingPixels[i];
+        const withoutGap = withoutGapPixels[i];
+        if (
+          rgbDistance(withGap, withoutGap) >= 30
+          && rgbDistance(withGap, approvalCheck.gapStroke) + 20 < rgbDistance(withoutGap, approvalCheck.gapStroke)
+        ) {
+          gapDeltaPixels += 1;
+        }
+      }
+      assert.ok(
+        gapDeltaPixels >= 6,
+        `${scheme}: hiding polygon.trail-tri-gap must visibly change >= 6 separator pixels toward gapStroke (got ${gapDeltaPixels})`,
+      );
+
+      // F1: assert >= 3:1 red ring contrast against rendered pixels in resting, hovered, and .is-active row states.
+      const restingRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(restingRingContrast >= 3, `${scheme}: resting red outline contrast >= 3:1, got ${restingRingContrast}`);
+
+      await page.locator(ROW("approval")).scrollIntoViewIfNeeded();
+      await page.hover(ROW("approval") + " .thread-button");
+      await page.waitForTimeout(150);
+      const hoveredRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(hoveredRingContrast >= 3, `${scheme}: hovered red outline contrast >= 3:1, got ${hoveredRingContrast}`);
+      await page.mouse.move(900, 600);
+      await page.waitForTimeout(50);
+
+      await page.click(ROW("approval") + " .thread-button");
+      await page.mouse.move(900, 600);
+      await page.waitForSelector(ROW("approval") + ".is-active");
+      await page.waitForTimeout(150);
+      const activeRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(activeRingContrast >= 3, `${scheme}: active red outline contrast >= 3:1, got ${activeRingContrast}`);
+
+      // Restore previous active row so downstream screenshots remain consistent.
+      await page.click(ROW("backup") + " .thread-button");
+      await page.mouse.move(900, 600);
+      await page.waitForTimeout(150);
+
+      report[scheme].approvalRingContrast = {
+        resting: round(restingRingContrast),
+        hovered: round(hoveredRingContrast),
+        active: round(activeRingContrast),
+        gapDeltaPixels,
+      };
+
       const pulsing = await page.evaluate(sel => [...document.querySelectorAll(sel + " .trail-tri.is-working")]
         .map(svg => svg.dataset.who), ROW("contracts"));
       assert.deepEqual(pulsing, ["lead"]);
@@ -186,6 +312,8 @@ async function main() {
       await page.locator(ROW("vectors")).screenshot({ path: path.join(shots, `agent-trail-working-row-${scheme}.png`) });
       await page.screenshot({ path: path.join(shots, `agent-trail-list-${scheme}.png`), clip: { x: 0, y: 0, width: 330, height: 760 } });
       // A7: the hover card's footer shows the trail and who worked in the thread.
+      await page.locator(ROW("offsite")).scrollIntoViewIfNeeded();
+      await page.waitForTimeout(50);
       await page.hover(ROW("offsite") + " .thread-button");
       await page.waitForSelector(".thread-preview-footer .thread-trail");
       const footer = await page.evaluate(() => {
@@ -208,7 +336,64 @@ async function main() {
     // the title line or push adjacent working label contrast below 4.5:1.
     const peakReport = {};
     for (const scheme of ["light", "dark"]) {
-      const { context, page, errors } = await openChat(browser, baseUrl, scheme, { reducedMotion: "no-preference" });
+      let approvalDecided = false;
+      const { context, page, errors } = await openChat(browser, baseUrl, scheme, {
+        reducedMotion: "no-preference",
+        beforeGoto: async p => {
+          // Serve real SSE pages with retry: 250ms so flipping approvalDecided triggers the live refresh loop without reload.
+          await p.route("**/api/web-chat/events/stream*", async route => {
+            const sessionsResp = await p.request.get(baseUrl + "/api/web-chat/sessions");
+            const sessionsBody = await sessionsResp.json();
+            const livePage = {
+              status: "ok",
+              messages: [],
+              next_cursor: sessionsBody.event_cursor || "preview-stream:0",
+              has_more: false,
+              threads_revision: approvalDecided
+                ? "rev-approval-decided-" + scheme
+                : sessionsBody.threads_revision,
+              busy_session_keys: [
+                "website:web-chat:approval",
+                "website:web-chat:vectors",
+                "website:web-chat:contracts",
+              ],
+              open_request_session_keys: [
+                "website:web-chat:approval",
+                "website:web-chat:vectors",
+                "website:web-chat:contracts",
+              ],
+              working: [
+                {
+                  session_key: "website:web-chat:vectors",
+                  agents: [
+                    { agent_type: "WebResearchAgent", lead: false, name: "Web Research Agent" },
+                    { agent_type: "InternalImprovementAgent", lead: false, name: "Internal Improvement Agent" },
+                  ],
+                },
+              ],
+            };
+            await route.fulfill({
+              status: 200,
+              headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+              body: `retry: 250\ndata: ${JSON.stringify(livePage)}\n\n`,
+            });
+          });
+          await p.route("**/api/web-chat/sessions", async route => {
+            if (route.request().method() !== "GET") return route.continue();
+            const response = await route.fetch();
+            const body = await response.json();
+            if (approvalDecided) {
+              body.threads_revision = "rev-approval-decided-" + scheme;
+              body.sessions = (body.sessions || []).map(item =>
+                item.session_key === "website:web-chat:approval"
+                  ? { ...item, needs_you: null, needs_you_agent_type: null, needs_you_agent_lead: false, needs_you_agent_name: null }
+                  : item,
+              );
+            }
+            await route.fulfill({ response, json: body });
+          });
+        },
+      });
       const pulseState = () => page.evaluate(() => [...document.querySelectorAll(".trail-tri.is-working")].map(svg => {
         const style = getComputedStyle(svg);
         return { name: style.animationName, transform: style.transform, glow: style.filter.includes("drop-shadow") };
@@ -216,6 +401,19 @@ async function main() {
       await page.evaluate(() => { document.documentElement.dataset.uiMotion = "on"; });
       const activePulse = await pulseState();
       assert.ok(activePulse.length && activePulse.every(s => s.name === "trail-pulse" && s.glow), JSON.stringify(activePulse));
+      // A3: paused needs-input triangle on approval row has stopped pulse even with motion on.
+      const pausedMotion = await page.evaluate(sel => {
+        const tri = document.querySelector(sel + " .trail-tri.is-needs-input");
+        const style = getComputedStyle(tri);
+        return {
+          name: style.animationName,
+          transform: style.transform,
+          animations: tri.getAnimations().length,
+          workingCount: document.querySelectorAll(sel + " .trail-tri.is-working").length,
+        };
+      }, ROW("approval"));
+      assert.deepEqual(pausedMotion, { name: "none", transform: "none", animations: 0, workingCount: 0 }, `${scheme} paused motion`);
+
       // Pin the running animation at its exact 50% peak (800ms of 1600ms: scale 1.12 + gentle single glow) (A3, C05).
       const durations = await page.evaluate(() => {
         const found = [];
@@ -264,10 +462,35 @@ async function main() {
       await page.evaluate(() => { document.documentElement.dataset.uiMotion = "off"; });
       const stoppedPulse = await pulseState();
       assert.ok(stoppedPulse.length && stoppedPulse.every(s => s.name === "none" && s.transform === "none" && s.glow), JSON.stringify(stoppedPulse));
+
+      // A3: resume-to-working transition once the approval decision clears needs_you.
+      await page.evaluate(() => { document.documentElement.dataset.uiMotion = "on"; });
+      approvalDecided = true;
+      await page.waitForSelector(ROW("approval") + " .trail-tri.is-working", { timeout: 6000 });
+      const resumedState = await page.evaluate(sel => {
+        const row = document.querySelector(sel);
+        const section = row.closest(".thread-section");
+        const workingTri = row.querySelector(".trail-tri.is-working");
+        return {
+          inNeedsYou: Boolean(section && section.classList.contains("is-needs-you")),
+          pausedCount: row.querySelectorAll(".trail-tri.is-needs-input").length,
+          workingWho: workingTri ? workingTri.dataset.who : "",
+          animationName: workingTri ? getComputedStyle(workingTri).animationName : "",
+          detailText: row.querySelector(".thread-detail-text")?.textContent || "",
+        };
+      }, ROW("approval"));
+      assert.deepEqual(resumedState, {
+        inNeedsYou: false,
+        pausedCount: 0,
+        workingWho: "lead",
+        animationName: "trail-pulse",
+        detailText: "Team lead working",
+      }, `${scheme} resume-to-working transition`);
+
       assert.deepEqual(errors, []);
       await context.close();
     }
-    checked.push("pulse: scale + glow active with motion on, static with motion off; peak-pulse working label contrast >= 4.5: " + JSON.stringify(peakReport));
+    checked.push("pulse: scale + glow active with motion on, static with motion off; paused approval triangle never pulses and resumes pulsing after decision; peak-pulse working label contrast >= 4.5: " + JSON.stringify(peakReport));
   } finally {
     await browser.close();
   }

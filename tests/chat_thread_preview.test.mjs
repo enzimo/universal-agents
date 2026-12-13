@@ -376,3 +376,35 @@ test("previewTurns preserves longer snippets (up to 360 chars) for the larger ho
   assert.ok(turn.text.length > rowSnippet.length * 2, "hover preview holds more than twice as much text as a 1-line row snippet");
   assert.ok(turn.text.endsWith("…"));
 });
+
+test("hover preview footer renders paused is-needs-input triangle and zero pulsing triangles for approval-waiting threads", async () => {
+  const { addRow, runTimers, over, answerAll, card } = fixture({ pages: { "": FIRST_PAGE } });
+  const trail = {
+    entries: [
+      { by: "person" },
+      { by: "agent", agent_type: "TeamArchitect", lead: true, name: "Team lead" },
+      { by: "agent", agent_type: "WebResearchAgent", lead: false, name: "Web Research Agent" },
+    ],
+    has_older: false,
+    agents: [
+      { agent_type: "TeamArchitect", lead: true, name: "Team lead" },
+      { agent_type: "WebResearchAgent", lead: false, name: "Web Research Agent" },
+    ],
+  };
+  over(addRow("alpha", {
+    trail,
+    needsYou: "approval",
+    needsYouAgentType: "TeamArchitect",
+    needsYouAgentLead: true,
+    serverBusy: true,
+  }).children[0]);
+  runTimers();
+  await answerAll();
+  const [footer] = byClass(card(), "thread-preview-footer");
+  const triangles = footer.children[0].children;
+  assert.equal(triangles.length, 3);
+  assert.equal(triangles.filter(svg => String(svg.getAttribute("class") || "").includes("is-working")).length, 0);
+  const paused = triangles.filter(svg => String(svg.getAttribute("class") || "").includes("is-needs-input"));
+  assert.equal(paused.length, 1);
+  assert.equal(paused[0].getAttribute("data-who"), "lead");
+});

@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from assistant_gateway.application.request_agents_service import WorkingAgent, agent_name
 from assistant_gateway.application.web_chat_threads import (
     InvalidThreadPlacement,
+    NeedsYouReason,
     ThreadListState,
     WebChatThread,
     snooze_wake_time,
@@ -57,6 +58,8 @@ AGENT_NAMES = {
     "SecurityAgent": "Security Reviewer",
     "DocsWriterAgent": "Docs Writer",
     "NetworkAgent": "Network Checker",
+    # Red-hued hashed colour (#e2615a) to test worst-case paused red-ring contrast (C03).
+    "DeployAgent": "Deploy Agent",
 }
 LEAD = TrailAgent("TeamArchitect", lead=True)
 
@@ -75,6 +78,9 @@ class _Sample:
     requests: list[tuple[TrailAgent, ...]] = field(default_factory=list)
     working: tuple[str, ...] = ()
     busy: bool = False
+    needs_you: NeedsYouReason | None = None
+    needs_you_agent_type: str | None = None
+    needs_you_agent_lead: bool = False
 
 
 def _record(session_key: str, title: str, **fields: object) -> WebChatThreadRecord:
@@ -103,6 +109,16 @@ def _samples(now: datetime) -> list[_Sample]:
         ("assistant", "I saved the venue shortlist to `team/offsite.md`. Lakeside Lodge and The Old Mill have the 14th free.", 1470),
     ]
     return [
+        # Waiting approval while gateway reply wait is open (busy=True): sits in Needs you
+        # with "Needs your approval", stopped pulse, and red-outlined DeployAgent triangle (C03).
+        _Sample(_record("website:web-chat:approval", "Approve deployment script"),
+                [("user", "Roll out the staging nginx config update.", 3),
+                 ("assistant", "Deploy Agent needs your approval to apply the staging nginx config.", 1)],
+                requests=[_agents("DeployAgent")],
+                busy=True,
+                needs_you=NeedsYouReason.APPROVAL,
+                needs_you_agent_type="DeployAgent",
+                needs_you_agent_lead=False),
         _Sample(_record("website:web-chat:portainer", "Portainer stack health",
                         running_request_status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
                         credential_form_expiries=(form_open_until,)),
@@ -153,11 +169,18 @@ def _with_agents(thread: WebChatThread, sample: _Sample) -> WebChatThread:
     """The row with who works now and its trail's names, as the gateway's ``_with_agents`` adds them."""
 
     named = {(agent.agent_type, agent.lead) for agents in sample.requests for agent in agents}
+    if sample.needs_you_agent_type:
+        named.add((sample.needs_you_agent_type, sample.needs_you_agent_lead))
     names = {agent_type: agent_name(agent_type, lead, AGENT_NAMES) for agent_type, lead in named}
     working = tuple(
         WorkingAgent(agent_type, agent_name(agent_type, False, AGENT_NAMES), False) for agent_type in sample.working
     )
-    return replace(thread, working=working, agent_names=names)
+    extra: dict[str, object] = {}
+    if sample.needs_you is not None and thread.needs_you is None:
+        extra["needs_you"] = sample.needs_you
+        extra["needs_you_agent_type"] = sample.needs_you_agent_type
+        extra["needs_you_agent_lead"] = sample.needs_you_agent_lead
+    return replace(thread, working=working, agent_names=names, **extra)  # type: ignore[arg-type]
 
 
 def _trail_json(requests: list[tuple[TrailAgent, ...]]) -> str | None:

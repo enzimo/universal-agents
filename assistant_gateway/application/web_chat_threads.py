@@ -85,12 +85,27 @@ class NeedsYouReason(StrEnum):
 
     A setup page comes before a credential wait because a page opened by the
     request's own task also sets the request to waiting for a credential
-    (``tool_setup``), and the same card should get the same label.
+    (``tool_setup``), and the same card should get the same label. Waiting
+    approvals (access requests or change reviews) are checked after the
+    session-store reasons when no question, setup page, or credential form is
+    already open.
     """
 
     QUESTION = "question"
     SETUP = "setup"
     CREDENTIAL = "credential"
+    APPROVAL = "approval"
+
+
+@dataclass(frozen=True)
+class WaitingApproval:
+    """One waiting approval (access request or change review) the signed-in person may decide."""
+
+    request_id: str
+    conversation_id: str | None = None
+    requester_agent_type: str | None = None
+    requester_is_lead: bool = False
+    created_at_utc: str = ""
 
 
 class ThreadListState(StrEnum):
@@ -169,6 +184,8 @@ class WebChatThread:
     last_activity_at: str | None = None
     last_sequence: int = 0
     needs_you: NeedsYouReason | None = None
+    needs_you_agent_type: str | None = None
+    needs_you_agent_lead: bool = False
     pinned: bool = False
     list_state: ThreadListState | None = None
     # The snooze's wake time while the thread is snoozed.
@@ -506,6 +523,12 @@ def thread_list_payload(thread: WebChatThread) -> dict[str, object]:
     """
 
     message = thread.last_message
+    needs_you_agent_name = (
+        thread.agent_names.get(thread.needs_you_agent_type)
+        or agent_name(thread.needs_you_agent_type, thread.needs_you_agent_lead, {})
+        if thread.needs_you_agent_type
+        else None
+    )
     return {
         "session_key": thread.session_key,
         "session_alias": thread.session_alias,
@@ -521,6 +544,9 @@ def thread_list_payload(thread: WebChatThread) -> dict[str, object]:
         "last_activity_at": thread.last_activity_at,
         "last_sequence": thread.last_sequence,
         "needs_you": thread.needs_you.value if thread.needs_you else None,
+        "needs_you_agent_type": thread.needs_you_agent_type,
+        "needs_you_agent_lead": thread.needs_you_agent_lead,
+        "needs_you_agent_name": needs_you_agent_name,
         "pinned": thread.pinned,
         "list_state": thread.list_state.value if thread.list_state else None,
         "snoozed_until": thread.snoozed_until,
@@ -543,6 +569,7 @@ __all__ = [
     "TITLE_MAX_CHARACTERS",
     "ThreadPlacement",
     "ThreadWaitingFor",
+    "WaitingApproval",
     "WebChatThread",
     "WebChatThreadKind",
     "WebChatThreadMessage",

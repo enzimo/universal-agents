@@ -256,6 +256,20 @@ test("thread status line shows waiting for another request with title and end ti
   assert.equal(detailNeedsYou.kind, "waiting");
   assert.equal(detailNeedsYou.text, NEEDS_YOU_LABELS.question);
 
+  // Approval waiting copy and Needs you placement (over pinned/snoozed).
+  assert.equal(NEEDS_YOU_LABELS.approval, "Needs your approval");
+  assert.ok(NEEDS_YOU_DESCRIPTIONS.approval && NEEDS_YOU_DESCRIPTIONS.approval.includes("approval"));
+  const approvalThread = thread("t_approval", { needsYou: "approval", pinned: true, listState: LIST_STATE.SNOOZED });
+  const detailApproval = threadDetail(approvalThread, "Assistant");
+  assert.deepEqual(detailApproval, {
+    kind: "waiting",
+    text: "Needs your approval",
+    description: NEEDS_YOU_DESCRIPTIONS.approval,
+  });
+  const approvalGroups = groupThreadSections([approvalThread]);
+  assert.equal(approvalGroups[0].id, THREAD_SECTION.NEEDS_YOU);
+  assert.deepEqual(approvalGroups[0].threads.map(item => item.id), ["t_approval"]);
+
   const detailClaims = threadDetail(
     thread("t3", {
       claims: [{ claim_id: "clm_1", resources: ["file:team/q4.md"], ends_at: "2026-12-07T19:30:00.000Z" }],

@@ -313,6 +313,19 @@ class GatewayStateStore:
             include_last_message=include_last_message,
         )
 
+    def find_announced_access_review_sessions(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_keys: Sequence[str],
+        request_ids: Sequence[str],
+    ) -> list[tuple[str, str]]:
+        return self._repository.find_announced_access_review_sessions(
+            owner_canonical_user_id=owner_canonical_user_id,
+            session_keys=session_keys,
+            request_ids=request_ids,
+        )
+
     def search_sessions(
         self,
         query_text: str,

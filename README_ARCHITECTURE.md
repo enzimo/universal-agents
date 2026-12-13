@@ -523,13 +523,37 @@ because the page's copy of the list can be older than a snooze or dismiss
 saved on another device; the menu's Restore stays unconditional. Why: no
 background job or hook on the transcript path has to remember to clear anything, and live pages read the list every two
 seconds, so a wake shows within seconds. "Needs you" comes from what is
-already stored: an open question, the running request waiting for the
-person's reply or a credential, a credential form that has not expired yet
-(its row stays until the result reaches the task, which can be later when the
-manager is unreachable, so the expiry time decides) or a waiting setup page. The list query reads only primary-key and index lookups per thread on
-that two-second read; the latest message (for the row's second line) is read
-only for the sessions route. The thread list revision follows names, the
-Run concurrently setting, placement, snooze time and waiting reason, not
+already stored: an open question (`question`), a waiting setup page (`setup`),
+the running request waiting for a credential or an unexpired credential form
+(`credential`; its row stays until the result reaches the task, which can be
+later when the manager is unreachable, so the expiry time decides), or a
+waiting approval the signed-in person is allowed to decide (`approval`,
+`NeedsYouReason.APPROVAL`). Waiting approvals combine waiting `AccessRequestV1`
+rows (when authorization is enabled, filtered through `AccessRequests.may_decide`
+so non-deciders never see another person's or admin-only approval indicator)
+and unclaimed waiting `ChangeCaseRecord` reviews for `person_id`
+(`GatewayAccessInbox.list_waiting_approvals_for_person`, wired into
+`WebsiteSessionApplication._with_approvals`). To keep the two-second
+`web_chat_thread_states` poll fast, `GatewayAccessRequestsSource.store()` reads
+waiting `AccessRequestV1` rows from the cached `AccessRepository` without
+refreshing the tool catalog or starting Cedar, short-circuits immediately when
+zero approvals are waiting, and narrows candidates to the viewer's listed
+threads (matching non-empty `conversation_id` and/or one batched
+`find_announced_access_review_sessions` lookup backed by
+`idx_gateway_transcript_owner_source` on `(owner_canonical_user_id,
+source_kind, source_id)`) before calling `person()`, `requests()`, or Cedar
+`may_decide`. `GatewayAccessRequestsSource.close()` marks the source closed
+under `_service_lock` so late shutdown polls cannot spawn a new Cedar process,
+and any approval-read error degrades safely with rate-limited warning logging
+(`event=web_chat_thread_approvals_unreadable`, at most once a minute per
+person). Each approval-waiting thread also carries `needs_you_agent_type`,
+`needs_you_agent_lead`, and catalog-resolved `needs_you_agent_name` (populated
+by `_with_agents` even when the waiting worker has not appeared in the thread's
+trail, such as in **Updates**). The list query reads only primary-key and index
+lookups per thread on that two-second read; the latest message (for the row's
+second line) is read only for the sessions route. The thread list revision
+follows names, the Run concurrently setting, placement, snooze time, waiting
+reason, and waiting agent (`needs_you_agent_type`, `needs_you_agent_lead`), not
 messages; pages update a row's time and snippet from the transcript events
 they already receive. Pin, snooze, dismiss and restore use the thread update
 route with `thread_action`, with the same checks as rename. This state is not

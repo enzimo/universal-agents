@@ -1935,6 +1935,7 @@ class UserGateway:
             clock=self._clock,
             request_agents=self.request_agents,
             thread_coordination=ThreadCoordinationCache(website_team_commands, logger=logger),
+            waiting_approvals=self.access_inbox,
         )
         website_live_progress = WebChatLiveProgressService(
             session_repository=self.session_repository,
