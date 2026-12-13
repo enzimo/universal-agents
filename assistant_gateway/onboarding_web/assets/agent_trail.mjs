@@ -313,7 +313,20 @@ export function workingLabel(view) {
 // "Team lead, Web Research Agent": every agent type that worked in the thread (the hover card's footer).
 export function trailAgentNames(thread) {
   const agents = thread && thread.trail && Array.isArray(thread.trail.agents) ? thread.trail.agents : [];
-  return agents.map(agent => String(agent.name || agent.agent_type || "")).filter(Boolean).join(", ");
+  const names = agents.map(agent => String(agent.name || agent.agent_type || "")).filter(Boolean);
+  const needsYou = String((thread && (thread.needsYou || thread.needs_you)) || "").trim();
+  if (needsYou) {
+    const waitingType = String((thread && (thread.needsYouAgentType || thread.needs_you_agent_type)) || "").trim();
+    const waitingLead = Boolean(
+      thread && (thread.needsYouAgentLead !== undefined ? thread.needsYouAgentLead : thread.needs_you_agent_lead),
+    );
+    const alreadyListed = (waitingType && agents.some(agent => agent && agent.agent_type === waitingType))
+      || (waitingLead && agents.some(agent => agent && agent.lead));
+    const waitingName = String((thread && (thread.needsYouAgentName || thread.needs_you_agent_name)) || "").trim()
+      || (waitingLead ? TEAM_LEAD_NAME : waitingType);
+    if (!alreadyListed && waitingName && !names.includes(waitingName)) names.push(waitingName);
+  }
+  return names.join(", ");
 }
 
 // The triangles as small inline SVGs in one hidden-from-readers span: the row

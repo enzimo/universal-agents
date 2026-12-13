@@ -853,8 +853,11 @@ def test_real_access_inbox_narrowing_privacy_change_cases_and_decision_clearing(
 
     # Inactive/unknown person returns empty.
     assert inbox.list_waiting_approvals_for_person("usr_removed") == ()
-    # C10: close() prevents late shutdown polls from creating a new AccessService/Cedar process.
+    # C10 + F2: close() prevents late shutdown polls from opening store() or a new AccessService/Cedar process.
+    assert inbox.change_cases() is inbox.change_cases()
     inbox.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        inbox._source.store()
     with pytest.raises(RuntimeError, match="closed"):
         inbox.requests()
     access_store.create_request(

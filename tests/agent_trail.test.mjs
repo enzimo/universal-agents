@@ -309,14 +309,59 @@ test("renderTrail draws is-needs-input with resting fill, outer --danger ring an
     ["trail-tri-ring", "trail-tri-gap", "trail-tri-body"],
   );
 
-  // C03 + C04: styles.css reuses --danger for .trail-tri-ring and holds >= 3:1 contrast against TRAIL_BACKGROUNDS.
+  // C03 + C04 + F4: styles.css reuses --danger for .trail-tri-ring, masks hollow waiting triangles cleanly,
+  // and holds >= 3:1 contrast against TRAIL_BACKGROUNDS.
   const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
   assert.match(css, /\.trail-tri\.is-needs-input\s*\{[^}]*animation:\s*none;/);
   assert.match(css, /\.trail-tri\.is-needs-input\s*\{[^}]*z-index:\s*1;/);
   assert.match(css, /\.trail-tri\.is-needs-input\s+polygon\.trail-tri-ring\s*\{[^}]*stroke:\s*var\(--danger\);/);
+  assert.match(
+    css,
+    /\.trail-tri\.is-hollow\.is-needs-input\s+polygon\.trail-tri-gap\s*\{[^}]*fill:\s*var\(--trail-needs-input-gap\);[^}]*stroke:\s*var\(--trail-needs-input-gap\);/,
+  );
   const lightDanger = css.match(/:root\s*\{[\s\S]*?--danger:\s*(#[0-9a-f]{6})/i);
   const darkDanger = css.match(/:root\[data-color-mode="dark"\]\s*\{[\s\S]*?--danger:\s*(#[0-9a-f]{6})/i);
   assert.ok(lightDanger && darkDanger, "light and dark --danger tokens exist in styles.css");
   assert.ok(contrastRatio(relativeLuminance(lightDanger[1]), TRAIL_BACKGROUNDS.light) >= 3, `light --danger ${lightDanger[1]}`);
   assert.ok(contrastRatio(relativeLuminance(darkDanger[1]), TRAIL_BACKGROUNDS.dark) >= 3, `dark --danger ${darkDanger[1]}`);
+});
+
+test("F3: trailAgentNames includes provisional waiting specialist names without duplicating listed agents", () => {
+  assert.equal(
+    trailAgentNames({
+      trail: { entries: [], has_older: false, agents: [] },
+      needsYou: "approval",
+      needsYouAgentType: "WebResearchAgent",
+      needsYouAgentLead: false,
+      needsYouAgentName: "Web Research Agent",
+    }),
+    "Web Research Agent",
+  );
+  assert.equal(
+    trailAgentNames({
+      trail: {
+        entries: [LEAD],
+        has_older: false,
+        agents: [{ agent_type: "TeamArchitect", lead: true, name: "Team lead" }],
+      },
+      needsYou: "approval",
+      needsYouAgentType: "DeployAgent",
+      needsYouAgentLead: false,
+      needsYouAgentName: "Deploy Agent",
+    }),
+    "Team lead, Deploy Agent",
+  );
+  // Deduplicates both when display name matches and when only agent_type is provided.
+  const listed = {
+    trail: {
+      entries: [{ by: "agent", agent_type: "DeployAgent", lead: false, name: "Deploy Agent" }],
+      has_older: false,
+      agents: [{ agent_type: "DeployAgent", lead: false, name: "Deploy Agent" }],
+    },
+    needsYou: "approval",
+    needsYouAgentType: "DeployAgent",
+    needsYouAgentLead: false,
+  };
+  assert.equal(trailAgentNames({ ...listed, needsYouAgentName: "Deploy Agent" }), "Deploy Agent");
+  assert.equal(trailAgentNames({ ...listed, needsYouAgentName: "" }), "Deploy Agent");
 });

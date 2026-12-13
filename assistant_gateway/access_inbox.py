@@ -220,6 +220,8 @@ class GatewayAccessRequestsSource:
         """The cached access store without refreshing the tool catalog or starting Cedar (C09)."""
 
         with self._service_lock:
+            if self._closed:
+                raise RuntimeError("Access requests source is closed.")
             if self._store is None:
                 self._store = AccessRepository(self._settings.storage_settings)
             return self._store
@@ -369,6 +371,7 @@ class GatewayAccessInbox:
         # scoped strictly to the approving person.
         self._follow_ups = ProposalFollowUpTracker()
         # Cached store for R2 change reviews (works even when authorization is off).
+        self._change_cases_lock = threading.Lock()
         self._change_cases_store: ChangeCaseStore | None = None
         # Per-card single-resolution claim guard: ensures the gateway sends at most one
         # access.resolved (decision OR withdrawn_by_message) per change-review card.
@@ -438,9 +441,10 @@ class GatewayAccessInbox:
     def change_cases(self) -> ChangeCaseStore | None:
         """Open the shared ``change_cases`` store (works even when authorization is disabled)."""
 
-        if self._change_cases_store is None:
-            self._change_cases_store = ChangeCaseStore(self._settings.storage_settings)
-        return self._change_cases_store
+        with self._change_cases_lock:
+            if self._change_cases_store is None:
+                self._change_cases_store = ChangeCaseStore(self._settings.storage_settings)
+            return self._change_cases_store
 
     def setup_states(self) -> ToolSetupStates:
         """People's last known tool setup states, for the gateway's setup pages."""

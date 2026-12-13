@@ -108,6 +108,27 @@ async function readPixels(page, clip) {
 }
 
 const round = value => Math.round(value * 1000) / 1000;
+const rgbDistance = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+
+async function measureApprovalRingContrast(page, selector, ringStroke) {
+  const clip = await page.evaluate(sel => {
+    const row = document.querySelector(sel);
+    row.scrollIntoView({ block: "nearest" });
+    const box = row.querySelector(".trail-tri.is-needs-input").getBoundingClientRect();
+    const hide = Object.assign(document.createElement("style"), { id: "probe-hide-approval-trail" });
+    hide.textContent = sel + " .thread-trail { visibility: hidden !important; }";
+    document.head.appendChild(hide);
+    return { x: Math.max(0, box.x - 2), y: Math.max(0, box.y - 2), width: box.width + 4, height: box.height + 4 };
+  }, selector);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const bgPixels = await readPixels(page, clip);
+  await page.evaluate(() => {
+    const node = document.getElementById("probe-hide-approval-trail");
+    if (node) node.remove();
+  });
+  const ringLum = luminance(ringStroke);
+  return Math.min(...bgPixels.map(px => contrast(ringLum, luminance(px))));
+}
 
 async function main() {
   const baseUrl = process.argv[2];
@@ -210,26 +231,70 @@ async function main() {
       assert.equal(approvalCheck.pausedWho, "agent");
       assert.equal(approvalCheck.pausedType, "DeployAgent");
       assert.ok(!approvalCheck.srTexts.includes("Working:"), `${scheme}: accessible label must not claim working: ${approvalCheck.srTexts}`);
-      // Sample actual rendered visible ring pixels and background pixels behind the ring.
+      // Sample actual rendered visible ring pixels and prove polygon.trail-tri-gap
+      // visibly paints the separator gap between the red ring and red-hued DeployAgent fill (F1).
       const visibleRingPixels = await readPixels(page, approvalCheck.clip);
       const ringMatches = visibleRingPixels.filter(px =>
         px.every((value, idx) => Math.abs(value - approvalCheck.ringStroke[idx]) <= 18));
       assert.ok(ringMatches.length >= 10, `${scheme}: red outline ring must render crisply (${ringMatches.length} ring pixels)`);
-      const gapMatches = visibleRingPixels.filter(px =>
-        px.every((value, idx) => Math.abs(value - approvalCheck.gapStroke[idx]) <= 25));
-      assert.ok(gapMatches.length >= 6, `${scheme}: contrasting gap must separate red ring from red-hued DeployAgent fill (${gapMatches.length} gap pixels)`);
       await page.evaluate(sel => {
-        const hide = Object.assign(document.createElement("style"), { id: "probe-hide-approval-trail" });
-        hide.textContent = sel + " .thread-trail { visibility: hidden !important; }";
-        document.head.appendChild(hide);
+        const hideGap = Object.assign(document.createElement("style"), { id: "probe-hide-approval-gap" });
+        hideGap.textContent = sel + " .trail-tri.is-needs-input polygon.trail-tri-gap { visibility: hidden !important; }";
+        document.head.appendChild(hideGap);
       }, ROW("approval"));
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      const bgPixels = await readPixels(page, approvalCheck.clip);
-      await page.evaluate(() => document.getElementById("probe-hide-approval-trail").remove());
-      const ringLum = luminance(approvalCheck.ringStroke);
-      const worstRingContrast = Math.min(...bgPixels.map(px => contrast(ringLum, luminance(px))));
-      assert.ok(worstRingContrast >= 3, `${scheme}: red outline contrast against rendered row pixels >= 3:1, got ${worstRingContrast}`);
-      report[scheme].approvalRingContrast = round(worstRingContrast);
+      const withoutGapPixels = await readPixels(page, approvalCheck.clip);
+      await page.evaluate(() => {
+        const node = document.getElementById("probe-hide-approval-gap");
+        if (node) node.remove();
+      });
+      assert.equal(visibleRingPixels.length, withoutGapPixels.length, `${scheme}: gap diff pixel counts match`);
+      let gapDeltaPixels = 0;
+      for (let i = 0; i < visibleRingPixels.length; i += 1) {
+        const withGap = visibleRingPixels[i];
+        const withoutGap = withoutGapPixels[i];
+        if (
+          rgbDistance(withGap, withoutGap) >= 30
+          && rgbDistance(withGap, approvalCheck.gapStroke) + 20 < rgbDistance(withoutGap, approvalCheck.gapStroke)
+        ) {
+          gapDeltaPixels += 1;
+        }
+      }
+      assert.ok(
+        gapDeltaPixels >= 6,
+        `${scheme}: hiding polygon.trail-tri-gap must visibly change >= 6 separator pixels toward gapStroke (got ${gapDeltaPixels})`,
+      );
+
+      // F1: assert >= 3:1 red ring contrast against rendered pixels in resting, hovered, and .is-active row states.
+      const restingRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(restingRingContrast >= 3, `${scheme}: resting red outline contrast >= 3:1, got ${restingRingContrast}`);
+
+      await page.locator(ROW("approval")).scrollIntoViewIfNeeded();
+      await page.hover(ROW("approval") + " .thread-button");
+      await page.waitForTimeout(150);
+      const hoveredRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(hoveredRingContrast >= 3, `${scheme}: hovered red outline contrast >= 3:1, got ${hoveredRingContrast}`);
+      await page.mouse.move(900, 600);
+      await page.waitForTimeout(50);
+
+      await page.click(ROW("approval") + " .thread-button");
+      await page.mouse.move(900, 600);
+      await page.waitForSelector(ROW("approval") + ".is-active");
+      await page.waitForTimeout(150);
+      const activeRingContrast = await measureApprovalRingContrast(page, ROW("approval"), approvalCheck.ringStroke);
+      assert.ok(activeRingContrast >= 3, `${scheme}: active red outline contrast >= 3:1, got ${activeRingContrast}`);
+
+      // Restore previous active row so downstream screenshots remain consistent.
+      await page.click(ROW("backup") + " .thread-button");
+      await page.mouse.move(900, 600);
+      await page.waitForTimeout(150);
+
+      report[scheme].approvalRingContrast = {
+        resting: round(restingRingContrast),
+        hovered: round(hoveredRingContrast),
+        active: round(activeRingContrast),
+        gapDeltaPixels,
+      };
 
       const pulsing = await page.evaluate(sel => [...document.querySelectorAll(sel + " .trail-tri.is-working")]
         .map(svg => svg.dataset.who), ROW("contracts"));

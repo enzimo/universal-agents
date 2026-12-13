@@ -6745,6 +6745,15 @@ body.is-theme-customizing {
   stroke-linejoin: round;
 }
 
+/* Hollow waiting triangle (single-triangle thread with older history): fill
+   and widen the separator gap so the inner half of the outer ring does not
+   bleed behind the hollow dashed stroke (F4). */
+.trail-tri.is-hollow.is-needs-input polygon.trail-tri-gap {
+  fill: var(--trail-needs-input-gap);
+  stroke: var(--trail-needs-input-gap);
+  stroke-width: 1.8;
+}
+
 .thread-detail.is-waiting {
   font-weight: 700;
 }
