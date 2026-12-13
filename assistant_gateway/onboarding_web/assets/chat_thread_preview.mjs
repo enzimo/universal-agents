@@ -1,6 +1,6 @@
 // The thread list's hover preview: about 400 ms after a mouse rests on a row,
-// a small card shows the thread's title in full, when anything was last
-// posted, its last four turns (two lines each, with who wrote them and when)
+// a floating card shows the thread's title in full, when anything was last
+// posted, its last four turns (three lines each, with who wrote them and when)
 // and a footer: the thread's agent trail, the agent types that worked in it
 // and how many turns it has ("Team lead, Web Research Agent · 12 turns").
 // Escape closes it.
@@ -16,6 +16,10 @@ import { renderTrail, trailAgentNames, trailView } from "./agent_trail.mjs";
 
 export const PREVIEW_DELAY_MS = 400;
 export const PREVIEW_TURNS = 4;
+// Wider/taller hover preview (510px x 3 lines per turn) reads more source text
+// and allows longer snippets without altering the 1-line sidebar row snippets.
+export const PREVIEW_SNIPPET_SOURCE_CHARACTERS = 800;
+export const PREVIEW_SNIPPET_MAX_CHARACTERS = 360;
 // One small history page; a second one only when the first held fewer than
 // four turns (cards and commands are not turns).
 export const PREVIEW_PAGE_SIZE = 12;
@@ -26,7 +30,10 @@ const VIEWPORT_MARGIN_PX = 8;
 export function previewTurns(messages, limit = PREVIEW_TURNS) {
   return messages.filter(isOrdinaryMessage).slice(-limit).map(message => ({
     role: String(message.role),
-    text: plainSnippet(message.content) || attachmentName(message),
+    text: plainSnippet(message.content, {
+      maxCharacters: PREVIEW_SNIPPET_MAX_CHARACTERS,
+      sourceCharacters: PREVIEW_SNIPPET_SOURCE_CHARACTERS,
+    }) || attachmentName(message),
     createdAt: Date.parse(message.created_at_utc || "") || 0,
   }));
 }

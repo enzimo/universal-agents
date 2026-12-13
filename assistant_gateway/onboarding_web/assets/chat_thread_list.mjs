@@ -276,8 +276,11 @@ function attachmentsOf(message) {
 
 // Markdown reduced to the words a reader sees: no emphasis or code markers,
 // heading, list or quote prefixes, or fences; a link shows its text.
-export function plainSnippet(text) {
-  let plain = String(text || "").slice(0, SNIPPET_SOURCE_CHARACTERS);
+export function plainSnippet(text, {
+  maxCharacters = SNIPPET_MAX_CHARACTERS,
+  sourceCharacters = SNIPPET_SOURCE_CHARACTERS,
+} = {}) {
+  let plain = String(text || "").slice(0, sourceCharacters);
   // Fences go first; inline code is set aside so the emphasis rules never
   // change what Markdown shows as written (`__init__.py`).
   const code = [];
@@ -297,8 +300,8 @@ export function plainSnippet(text) {
   plain = plain.split(/\s+/).filter(Boolean).join(" ");
   // Cut by characters as people see them, so an emoji is never split.
   const characters = Array.from(plain);
-  if (characters.length > SNIPPET_MAX_CHARACTERS) {
-    plain = characters.slice(0, SNIPPET_MAX_CHARACTERS - 1).join("").trimEnd() + "…";
+  if (characters.length > maxCharacters) {
+    plain = characters.slice(0, maxCharacters - 1).join("").trimEnd() + "…";
   }
   return plain;
 }
@@ -438,6 +441,59 @@ function directChildByClass(container, className) {
   ) || null;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+// Small geometric outline icons (16x16 viewBox) for each thread-list group so
+// Pinned, Recent, Needs you, Snoozed, and Dismissed read at a glance.
+const SECTION_ICON_SHAPES = Object.freeze({
+  [THREAD_SECTION.NEEDS_YOU]: Object.freeze([
+    { tag: "path", attrs: { d: "M8 2.2a4 4 0 0 0-4 4v2.4L2.7 10.6a.6.6 0 0 0 .5.9h9.6a.6.6 0 0 0 .5-.9L12 8.6V6.2a4 4 0 0 0-4-4Z" } },
+    { tag: "path", attrs: { d: "M6.5 12.6a1.7 1.7 0 0 0 3 0" } },
+  ]),
+  [THREAD_SECTION.PINNED]: Object.freeze([
+    { tag: "path", attrs: { d: "M9.8 2.4 13.6 6.2 12.1 7.7 11.4 7 9.1 9.3l.6 2.1-1.1 1.1-2.5-2.5L3 13l3-3.1-2.5-2.5 1.1-1.1 2.1.6L9 4.6l-.7-.7 1.5-1.5Z" } },
+  ]),
+  [THREAD_SECTION.RECENT]: Object.freeze([
+    { tag: "circle", attrs: { cx: "8", cy: "8", r: "5.5" } },
+    { tag: "path", attrs: { d: "M8 4.8V8l2.2 1.5" } },
+  ]),
+  [THREAD_SECTION.SNOOZED]: Object.freeze([
+    { tag: "path", attrs: { d: "M12.6 9.8A5.2 5.2 0 0 1 6.2 3.4a5.5 5.5 0 1 0 6.4 6.4Z" } },
+  ]),
+  [THREAD_SECTION.DISMISSED]: Object.freeze([
+    { tag: "rect", attrs: { x: "2.3", y: "3", width: "11.4", height: "2.6", rx: "0.7" } },
+    { tag: "path", attrs: { d: "M3.4 5.6h9.2v6.6a1 1 0 0 1-1 1H4.4a1 1 0 0 1-1-1V5.6Z" } },
+    { tag: "path", attrs: { d: "M6.5 8.8h3" } },
+  ]),
+});
+
+export function renderSectionIcon(document, sectionId) {
+  const shapes = SECTION_ICON_SHAPES[sectionId];
+  if (!shapes) return null;
+  const wrap = document.createElement("span");
+  wrap.className = "thread-section-icon";
+  wrap.setAttribute("aria-hidden", "true");
+  const create = typeof document.createElementNS === "function"
+    ? tag => document.createElementNS(SVG_NS, tag)
+    : tag => document.createElement(tag);
+  const svg = create("svg");
+  svg.setAttribute("class", "thread-section-icon-svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.45");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  shapes.forEach(shape => {
+    const node = create(shape.tag);
+    Object.entries(shape.attrs).forEach(([key, value]) => node.setAttribute(key, value));
+    svg.appendChild(node);
+  });
+  wrap.appendChild(svg);
+  return wrap;
+}
+
 // Draw the sections into `container`, keeping `.thread-list-primary` (Needs
 // you, Pinned, Recent) and `.thread-list-settled` (Snoozed, Dismissed) alive
 // across redraws so each scrolling container preserves its scrollTop
@@ -453,6 +509,7 @@ export function renderThreadSections({ document, container, groups, collapse, re
     header.type = "button";
     header.className = "thread-section-header";
     header.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const icon = renderSectionIcon(document, group.id);
     const label = document.createElement("span");
     label.className = "thread-section-label";
     label.textContent = group.label;
@@ -460,7 +517,8 @@ export function renderThreadSections({ document, container, groups, collapse, re
     count.className = "thread-section-count";
     count.textContent = String(group.threads.length);
     header.setAttribute("aria-label", group.label + ", " + group.threads.length + (group.threads.length === 1 ? " chat" : " chats"));
-    header.append(label, count);
+    if (icon) header.append(icon, label, count);
+    else header.append(label, count);
     const rows = document.createElement("div");
     rows.className = "thread-section-rows";
     rows.hidden = collapsed;

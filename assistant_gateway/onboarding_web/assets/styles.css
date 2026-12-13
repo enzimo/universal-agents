@@ -2067,6 +2067,10 @@ h1 {
   color: var(--ocean-light);
 }
 
+:root[data-color-mode="dark"] .thread-section-header {
+  color: #6bc6ee;
+}
+
 :root[data-color-mode="dark"] .thread-detail.is-waiting,
 :root[data-color-mode="dark"] .thread-section.is-needs-you .thread-section-header {
   color: var(--dark-ember);
@@ -2080,7 +2084,12 @@ h1 {
 :root[data-color-mode="dark"] .thread-section-header:hover,
 :root[data-color-mode="dark"] .thread-section-header:focus-visible {
   background: var(--dark-raised);
-  color: var(--ocean-light);
+  color: #9be0ff;
+}
+
+:root[data-color-mode="dark"] .thread-section.is-needs-you .thread-section-header:hover,
+:root[data-color-mode="dark"] .thread-section.is-needs-you .thread-section-header:focus-visible {
+  color: #ffd09c;
 }
 
 :root[data-color-mode="dark"] .thread-section-header:focus-visible {
@@ -2098,9 +2107,17 @@ h1 {
 
 :root[data-color-mode="dark"] .settings-status,
 :root[data-color-mode="dark"] .runtime-test-status,
-:root[data-color-mode="dark"] .generated-token-message,
+:root[data-color-mode="dark"] .generated-token-message {
+  border-color: var(--dark-border-subtle);
+  background: rgba(11, 21, 27, 0.88);
+  color: var(--muted);
+}
+
 :root[data-color-mode="dark"] .message-guidance {
   border-color: var(--dark-border-subtle);
+  border-left-color: rgba(98, 213, 243, 0.56);
+  border-right-color: rgba(98, 213, 243, 0.56);
+  box-shadow: inset 0 -1px 0 rgba(98, 213, 243, 0.22);
   background: rgba(11, 21, 27, 0.88);
   color: var(--muted);
 }
@@ -2263,7 +2280,9 @@ h1 {
 
 :root[data-color-mode="dark"] .message-bubble.is-system {
   border-color: var(--dark-border-subtle);
-  border-left-color: rgba(240, 163, 90, 0.42);
+  border-left-color: rgba(240, 178, 102, 0.72);
+  border-right-color: rgba(240, 178, 102, 0.72);
+  box-shadow: inset 0 -1px 0 rgba(240, 178, 102, 0.24);
   background: linear-gradient(135deg, rgba(16, 35, 45, 0.58), rgba(7, 11, 14, 0.64));
   color: var(--dark-system-text);
 }
@@ -5808,7 +5827,7 @@ body.is-theme-customizing {
   border: 0;
   border-radius: 7px;
   background: transparent;
-  color: var(--muted);
+  color: var(--ocean);
   cursor: pointer;
   font-size: 0.72rem;
   font-weight: 820;
@@ -5820,13 +5839,27 @@ body.is-theme-customizing {
 
 .thread-section-header:hover,
 .thread-section-header:focus-visible {
-  color: var(--ocean);
+  color: #033d5c;
   outline: none;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(7, 89, 133, 0.1);
 }
 
 .thread-section-header:focus-visible {
   box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.34);
+}
+
+.thread-section-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: currentColor;
+}
+
+.thread-section-icon-svg {
+  display: block;
+  width: 13px;
+  height: 13px;
 }
 
 .thread-section-label {
@@ -6704,20 +6737,20 @@ body.is-theme-customizing {
 }
 
 /* The hover preview (chat_thread_preview.mjs): the thread's last turns beside
-   its row, two lines each, with who wrote them and when. */
+   its row, three lines each, with who wrote them and when. */
 .thread-preview {
   position: fixed;
   z-index: 35;
   display: grid;
   gap: 8px;
-  width: min(340px, calc(100vw - 16px));
+  width: min(510px, calc(100vw - 16px));
   border: 1px solid rgba(7, 89, 133, 0.26);
   border-radius: 10px;
   background: rgba(247, 255, 252, 0.88);
   box-shadow: 0 18px 44px rgba(3, 28, 42, 0.24);
   backdrop-filter: blur(22px) saturate(140%);
   color: var(--ink);
-  padding: 10px 12px;
+  padding: 10px 14px;
   pointer-events: none;
 }
 
@@ -6782,10 +6815,10 @@ body.is-theme-customizing {
   display: -webkit-box;
   overflow: hidden;
   font-size: 0.8rem;
-  line-height: 1.35;
+  line-height: 1.38;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
 }
 
 :root[data-color-mode="dark"] .thread-preview {
@@ -7090,8 +7123,10 @@ body.is-theme-customizing {
   justify-self: stretch;
   max-width: 100%;
   border: 1px solid rgba(7, 89, 133, 0.26);
-  border-left: 4px solid rgba(7, 89, 133, 0.66);
-  border-radius: 12px;
+  border-left: 2.5px solid rgba(7, 89, 133, 0.68);
+  border-right: 2.5px solid rgba(7, 89, 133, 0.68);
+  box-shadow: inset 0 -1px 0 rgba(7, 89, 133, 0.28);
+  border-radius: 10px;
   background: rgba(238, 249, 252, 0.5);
   color: var(--ink);
   padding: 14px;
@@ -8534,8 +8569,10 @@ body.is-theme-customizing {
 .message-bubble.is-system {
   justify-self: stretch;
   max-width: 100%;
-  border-color: rgba(146, 91, 17, 0.34);
-  border-left: 4px solid rgba(183, 121, 31, 0.72);
+  border-color: rgba(146, 91, 17, 0.28);
+  border-left: 2.5px solid rgba(183, 121, 31, 0.78);
+  border-right: 2.5px solid rgba(183, 121, 31, 0.78);
+  box-shadow: inset 0 -1px 0 rgba(183, 121, 31, 0.34);
   background: linear-gradient(
     135deg,
     rgba(255, 252, 235, 0.58),
@@ -10598,9 +10635,9 @@ dialog::after {
   display: grid;
   gap: 8px;
   padding: 11px 14px;
-  border: 1.5px dotted rgba(16, 32, 28, 0.76);
+  border: 1.5px dotted rgba(24, 38, 52, 0.78);
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(235, 240, 246, 0.92);
   color: var(--ink);
   font-size: 0.86rem;
   line-height: 1.42;
@@ -10633,7 +10670,7 @@ dialog::after {
   margin-left: auto;
   font-size: 0.74rem;
   font-weight: 640;
-  color: #26413a;
+  color: #2d4354;
 }
 
 .live-progress-delegation {
@@ -10708,7 +10745,7 @@ dialog::after {
 
 .live-progress-step.is-thinking,
 .live-progress-step.is-placeholder {
-  color: #26413a;
+  color: #2d4354;
 }
 
 .live-progress-step-icon {
@@ -10735,10 +10772,11 @@ dialog::after {
   overflow-wrap: anywhere;
 }
 
-/* Dark metallic theme overrides (WCAG AA >= 4.5:1 text, >= 3:1 border/icons). */
+/* Dark metallic theme overrides (WCAG AA >= 4.5:1 text, >= 3:1 border/icons).
+   Uses a non-invasive cool slate (#232a34) surface distinct from chat bubbles. */
 :root[data-color-mode="dark"] .live-progress-bubble {
-  border-color: rgba(173, 193, 200, 0.56);
-  background: rgba(11, 21, 27, 0.74);
+  border-color: rgba(196, 210, 224, 0.66);
+  background: rgba(35, 42, 52, 0.92);
   color: var(--ink);
 }
 
@@ -10747,12 +10785,12 @@ dialog::after {
 }
 
 :root[data-color-mode="dark"] .live-progress-meta {
-  color: #c4d5dc;
+  color: #c7d3e0;
 }
 
 :root[data-color-mode="dark"] .live-progress-delegation {
   border-color: rgba(232, 194, 122, 0.44);
-  background: rgba(232, 194, 122, 0.14);
+  background: rgba(232, 194, 122, 0.13);
   color: #f3d9a4;
 }
 
@@ -10767,17 +10805,17 @@ dialog::after {
 
 :root[data-color-mode="dark"] .live-progress-delegation-counter {
   border-color: rgba(232, 194, 122, 0.52);
-  background: rgba(11, 21, 27, 0.72);
+  background: rgba(24, 30, 38, 0.78);
   color: #f7e4bc;
 }
 
 :root[data-color-mode="dark"] .live-progress-step.is-thinking,
 :root[data-color-mode="dark"] .live-progress-step.is-placeholder {
-  color: #c4d5dc;
+  color: #c7d3e0;
 }
 
 :root[data-color-mode="dark"] .live-progress-step-icon {
-  color: #c9d9df;
+  color: #cedae6;
 }
 
 @media (prefers-reduced-motion: no-preference) {

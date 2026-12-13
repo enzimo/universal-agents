@@ -2992,13 +2992,27 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
   (`chat_live_progress.mjs`) as the last item inside `#message-list` beneath the
   latest message. It is never persisted in the transcript and disappears cleanly
   once the request finishes.
-- **Visual design and contrast:** The bubble uses a faint `1.5 px` dotted
-  outline, a bounded scrolling viewport (`max-height: 11.5 rem`,
-  `overflow-anchor: none`), and a soft top scroll fade (`mask-image` when
-  scrolled). Text holds at least `4.5:1` contrast and icons plus the dotted
-  border hold at least `3:1` contrast against the rendered surface in both
-  diffuse light and dark metallic themes (verified in Chromium by
-  `tests/web_chat_live_progress_probe.cjs`).
+- **Visual design and contrast:** The bubble sits on a distinct, non-invasive
+  cool slate surface (`rgba(35, 42, 52, 0.92)` / `#232a34` in dark mode and
+  `rgba(235, 240, 246, 0.92)` in light mode) so it reads separately from normal
+  chat bubbles, with a faint `1.5 px` dotted outline, a bounded scrolling
+  viewport (`max-height: 11.5 rem`, `overflow-anchor: none`), and a soft top
+  scroll fade (`mask-image` when scrolled). Text holds at least `4.5:1`
+  contrast and icons plus the dotted border hold at least `3:1` contrast
+  against the rendered surface in both diffuse light and dark metallic themes
+  (verified in Chromium by `tests/web_chat_live_progress_probe.cjs`).
+- **System bubbles, thread section headers, and hover previews:**
+  - System notifications (`.message-bubble.is-system`) and command-guidance
+    cards (`.message-guidance`) use symmetric paired left+right side rails
+    (`2.5 px`) with a subtle bottom hairline glow instead of an asymmetric left
+    bar, matching the geometric dark-metallic HUD frame.
+  - Thread-list section headers (`Pinned`, `Recent`, `Snoozed`, `Dismissed`)
+    render in an accented blue (`var(--ocean)` light / `#6bc6ee` dark) across
+    their small inline SVG icon, label, count, and expand/collapse chevron
+    (while `Needs you` keeps its attention amber highlight with a bell icon).
+  - The thread hover preview card (`.thread-preview`) spans `min(510px, calc(100vw - 16px))`
+    and displays up to 3 lines per turn (with a 360-character preview snippet
+    limit from 800 source characters, leaving 1-line sidebar snippets unchanged).
 - **Content and hierarchy:**
   - Concise header showing `Working`, `Delegating`, or `Synthesizing` with a
     small status dot that pulses only when reduced motion is not requested and

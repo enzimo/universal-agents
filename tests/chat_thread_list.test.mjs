@@ -21,6 +21,7 @@ import {
   isSettledSection,
   messageSnippet,
   plainSnippet,
+  renderSectionIcon,
   renderThreadMonogram,
   renderThreadSections,
   snoozeChoices,
@@ -405,4 +406,42 @@ test("styles.css widens desktop Web Chat panes by ~15% proportionally while pres
   assert.match(css, /\.message-bubble\s*\{[^}]*max-width:\s*min\(875px,\s*88%\);/s);
   assert.match(css, /\.message-transient-notice\.broker-card\s*\{[^}]*max-width:\s*min\(875px,\s*100%\);/s);
   assert.match(css, /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.chat-app\s*\{[^}]*grid-template-columns:\s*1fr;/);
+});
+
+test("renderSectionIcon and renderThreadSections add aria-hidden SVG icons for every section while keeping accessible labels", () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const groups = groupThreadSections([
+    thread("a", { needsYou: "question" }),
+    thread("b", { pinned: true }),
+    thread("c"),
+    thread("d", { listState: LIST_STATE.SNOOZED }),
+    thread("e", { listState: LIST_STATE.DISMISSED }),
+  ]);
+  const collapse = createSectionCollapse(memoryStorage(), "icons");
+  renderThreadSections({
+    document, container, groups, collapse,
+    renderRow: item => Object.assign(document.createElement("div"), { className: "thread-row", textContent: item.id }),
+  });
+  const headers = byClass(container, "thread-section-header");
+  assert.equal(headers.length, 5);
+  headers.forEach((header, idx) => {
+    const icon = byClass(header, "thread-section-icon")[0];
+    assert.ok(icon, `header[${idx}] renders an icon`);
+    assert.equal(icon.getAttribute("aria-hidden"), "true");
+    assert.equal(icon.children[0].tagName, "SVG");
+  });
+  assert.equal(renderSectionIcon(document, "unknown_section"), null);
+});
+
+test("styles.css applies paired side rails on system bubbles, slate fill on live progress, blue section headers, and 1.5x hover preview", () => {
+  const css = readFileSync(new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url), "utf8");
+  assert.match(css, /\.live-progress-bubble\s*\{[^}]*background:\s*rgba\(235,\s*240,\s*246,\s*0\.92\);/s);
+  assert.match(css, /:root\[data-color-mode="dark"\]\s+\.live-progress-bubble\s*\{[^}]*background:\s*rgba\(35,\s*42,\s*52,\s*0\.92\);/s);
+  assert.match(css, /\.message-bubble\.is-system\s*\{[^}]*border-left:\s*2\.5px solid[^;]*;[^}]*border-right:\s*2\.5px solid[^;]*;/s);
+  assert.match(css, /:root\[data-color-mode="dark"\]\s+\.message-bubble\.is-system\s*\{[^}]*border-left-color:[^;]*;[^}]*border-right-color:[^;]*;/s);
+  assert.match(css, /\.thread-preview\s*\{[^}]*width:\s*min\(510px,\s*calc\(100vw - 16px\)\);/s);
+  assert.match(css, /\.thread-preview-text\s*\{[^}]*line-clamp:\s*3;/s);
+  assert.match(css, /\.thread-section-header\s*\{[^}]*color:\s*var\(--ocean\);/s);
+  assert.match(css, /:root\[data-color-mode="dark"\]\s+\.thread-section-header\s*\{[^}]*color:\s*#6bc6ee;/s);
 });
