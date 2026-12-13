@@ -917,32 +917,37 @@ export function renderThreadSections({
   }
 
   // When a newly active thread shifted a large section's window (e.g. restored
-  // selection at row 110 of 120), scroll that row into view so scrollTop > 0
-  // and upward scrolling reaches the top of the section cleanly (C21).
+  // selection at row 110 of 120), scroll only the list wrapper itself so the
+  // row is visible and upward scrolling reaches row 0, without scrolling
+  // ancestor containers or the document on narrow stacked layouts (C21, C22).
   revealTargets.forEach(({ wrapper, rowsEl, sessionKey }) => {
     const activeRow = [...rowsEl.children].find(
       child => String(child.dataset && child.dataset.sessionKey || "") === sessionKey,
     );
-    if (!activeRow || typeof activeRow.scrollIntoView !== "function") {
+    if (
+      !activeRow
+      || typeof wrapper.getBoundingClientRect !== "function"
+      || typeof activeRow.getBoundingClientRect !== "function"
+    ) {
       return;
     }
-    let alreadyVisible = false;
-    if (
-      typeof wrapper.getBoundingClientRect === "function"
-      && typeof activeRow.getBoundingClientRect === "function"
-    ) {
-      const wBox = wrapper.getBoundingClientRect();
-      const rBox = activeRow.getBoundingClientRect();
-      if (wBox && wBox.height > 0 && rBox && rBox.height > 0) {
-        alreadyVisible = rBox.top >= wBox.top - 1 && rBox.bottom <= wBox.bottom + 1;
-      }
+    const wBox = wrapper.getBoundingClientRect();
+    const rBox = activeRow.getBoundingClientRect();
+    if (!(wBox && wBox.height > 0 && rBox && rBox.height > 0)) {
+      return;
     }
-    if (!alreadyVisible) {
-      activeRow.scrollIntoView({ block: "nearest" });
-      const ws = wrapperScrollStates.get(wrapper);
-      if (ws) {
-        ws.lastScrollTop = Number(wrapper.scrollTop || 0);
-      }
+    let nextScrollTop = Number(wrapper.scrollTop || 0);
+    if (rBox.top < wBox.top) {
+      nextScrollTop = Math.max(0, nextScrollTop + (rBox.top - wBox.top));
+    } else if (rBox.bottom > wBox.bottom) {
+      nextScrollTop = Math.max(0, nextScrollTop + (rBox.bottom - wBox.bottom));
+    } else {
+      return;
+    }
+    wrapper.scrollTop = nextScrollTop;
+    const ws = wrapperScrollStates.get(wrapper);
+    if (ws) {
+      ws.lastScrollTop = Number(wrapper.scrollTop || 0);
     }
   });
 }

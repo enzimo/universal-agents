@@ -541,13 +541,17 @@ test("Feature 3: sections <= 40 rows render unchanged while sections > 40 rows m
   assert.equal(recentRows.dataset.windowEnd, "75");
 
   // Selecting an active thread outside the current window brings it into the mounted
-  // window and scrolls it into view (C21).
-  const scrolledIntoView = [];
+  // window and scrolls only the wrapper (never scrollIntoView) so it is visible (C21, C22).
+  let scrollIntoViewCalls = 0;
+  primary.getBoundingClientRect = () => ({ top: 0, bottom: 400, height: 400 });
   const trackingRow = item => {
     const row = makeRow(item);
-    row.scrollIntoView = opts => {
-      scrolledIntoView.push({ key: item.sessionKey, opts });
-      primary.scrollTop = 1200;
+    row.scrollIntoView = () => { scrollIntoViewCalls += 1; };
+    row.getBoundingClientRect = () => {
+      const rowsEl = byClass(primary, "thread-section-rows")[0];
+      const idx = rowsEl ? rowsEl.children.indexOf(row) : -1;
+      const top = 30 + Math.max(0, idx) * 40 - Number(primary.scrollTop || 0);
+      return { top, bottom: top + 40, height: 40 };
     };
     return row;
   };
@@ -557,21 +561,21 @@ test("Feature 3: sections <= 40 rows render unchanged while sections > 40 rows m
   });
   const updatedRecentRows = byClass(primary, "thread-section-rows")[0];
   assert.equal(updatedRecentRows.children.length, 50);
-  assert.ok(
-    updatedRecentRows.children.some(row => row.dataset.sessionKey === "rec-110"),
-    "newly selected active row is visible inside the mounted window",
-  );
-  assert.deepEqual(scrolledIntoView, [{ key: "rec-110", opts: { block: "nearest" } }]);
-  assert.equal(primary.scrollTop, 1200);
+  const activeRowEl = updatedRecentRows.children.find(row => row.dataset.sessionKey === "rec-110");
+  assert.ok(activeRowEl, "newly selected active row is visible inside the mounted window");
+  assert.equal(scrollIntoViewCalls, 0, "C22: wrapper scrollTop is adjusted directly without scrollIntoView");
+  const activeRect = activeRowEl.getBoundingClientRect();
+  assert.ok(activeRect.top >= 0 && activeRect.bottom <= 400, "active row lies inside wrapper viewport");
+  const revealedScrollTop = primary.scrollTop;
+  assert.ok(revealedScrollTop > 80, "wrapper scrollTop moved down to reveal deep active row");
 
   // Routine redraw with unchanged activeSessionKey preserves scrollTop without re-scrolling.
-  scrolledIntoView.length = 0;
   renderThreadSections({
     document, container, groups: largeGroups, collapse, renderRow: trackingRow,
     activeSessionKey: "rec-110",
   });
-  assert.equal(scrolledIntoView.length, 0);
-  assert.equal(primary.scrollTop, 1200);
+  assert.equal(scrollIntoViewCalls, 0);
+  assert.equal(primary.scrollTop, revealedScrollTop);
 
   // Pure range and slide helpers check boundary clamping cleanly.
   assert.deepEqual(slideSectionWindow({ start: 0, end: 50 }, 120, "up"), { moved: false, start: 0, end: 50 });
@@ -791,20 +795,35 @@ test("C20 & C21 layout shim: Home from Dismissed keeps Snoozed visible, scroll-u
   assert.equal(recentRows.dataset.windowStart, "0");
   assert.equal(recentRows.dataset.windowEnd, "50");
 
-  // (c) C21 first draw with restored selection at row 110 of 120 brings rec-110 into view so upward scrolling works.
+  // (c) C21 + C22 first draw with restored selection at row 110 of 120 brings rec-110 into view
+  // by adjusting wrapper.scrollTop directly (never scrollIntoView, so narrow stacked layouts do
+  // not scroll the document away from the composer).
   const documentC = fakeDocument();
+  const origCreateC = documentC.createElement;
+  documentC.createElement = tag => {
+    const el = origCreateC(tag);
+    el.getBoundingClientRect = () => (
+      el.className === "thread-list-primary"
+        ? { top: 0, bottom: VIEW_H, height: VIEW_H }
+        : { top: 0, bottom: 0, height: 0 }
+    );
+    return el;
+  };
   const containerC = documentC.createElement("div");
   const collapseC = createSectionCollapse(memoryStorage(), "c21");
-  let scrolledRowKey = "";
+  let scrollIntoViewCalledC = false;
   const makeRowC = item => {
     const row = documentC.createElement("div");
     row.className = "thread-row";
     row.dataset.sessionKey = item.sessionKey;
     row.textContent = item.id;
-    row.scrollIntoView = () => {
-      scrolledRowKey = item.sessionKey;
+    row.scrollIntoView = () => { scrollIntoViewCalledC = true; };
+    row.getBoundingClientRect = () => {
       const p = byClass(containerC, "thread-list-primary")[0];
-      if (p) p.scrollTop = 1400;
+      const rowsEl = p ? byClass(p, "thread-section-rows")[0] : null;
+      const idx = rowsEl ? rowsEl.children.indexOf(row) : -1;
+      const top = HEADER_H + Math.max(0, idx) * ROW_H - Number((p && p.scrollTop) || 0);
+      return { top, bottom: top + ROW_H, height: ROW_H };
     };
     return row;
   };
@@ -814,7 +833,22 @@ test("C20 & C21 layout shim: Home from Dismissed keeps Snoozed visible, scroll-u
   });
   const primaryC = byClass(containerC, "thread-list-primary")[0];
   const rowsC = byClass(primaryC, "thread-section-rows")[0];
-  assert.equal(scrolledRowKey, "rec-110", "first draw scrolls deep restored active row into view");
+  const activeRowC = rowsC.children.find(r => r.dataset.sessionKey === "rec-110");
+  assert.ok(activeRowC, "first draw mounts deep restored active row");
+  assert.equal(scrollIntoViewCalledC, false, "C22: first-draw reveal never calls scrollIntoView");
   assert.ok(primaryC.scrollTop > 0, "scrollTop moves past 0 so user can scroll upward to rec-0");
-  assert.ok(rowsC.children.some(r => r.dataset.sessionKey === "rec-110"));
+  const activeBoxC = activeRowC.getBoundingClientRect();
+  assert.ok(activeBoxC.top >= 0 && activeBoxC.bottom <= VIEW_H, "deep active row is scrolled into wrapper view");
+
+  // Switching from deep rec-110 back to rec-0 at the top shifts window to [0, 50)
+  // and scrolls wrapper.scrollTop upward directly without calling scrollIntoView (C22).
+  renderThreadSections({
+    document: documentC, container: containerC, groups: groupThreadSections(recent),
+    collapse: collapseC, renderRow: makeRowC, activeSessionKey: "rec-0",
+  });
+  const topRowC = byClass(primaryC, "thread-section-rows")[0].children.find(r => r.dataset.sessionKey === "rec-0");
+  assert.ok(topRowC, "top active row is mounted after window shift");
+  assert.equal(scrollIntoViewCalledC, false, "C22: upward reveal also avoids scrollIntoView");
+  const topBoxC = topRowC.getBoundingClientRect();
+  assert.ok(topBoxC.top >= 0 && topBoxC.bottom <= VIEW_H, "top active row is visible inside wrapper");
 });
