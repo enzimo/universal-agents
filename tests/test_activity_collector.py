@@ -836,3 +836,89 @@ async def test_conversation_progress_survives_hundreds_of_worker_events_and_skip
         service._broadcaster.unsubscribe("user", user_queue)
         service._broadcaster.unsubscribe("admin", admin_queue)
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_conversation_progress_collapses_consecutive_waiting_on_agent_preserving_earliest_timestamp(
+    collector_config,
+) -> None:
+    """Feature 4(d): consecutive waiting_on_agent duplicates collapse to the earliest step & timestamp."""
+
+    service = ActivityCollectorService(
+        build_collector_runtime_settings(collector_config),
+        logger=logging.getLogger("test.activity.collector.wait_dedup"),
+    )
+    base = datetime(2026, 12, 13, 4, 0, 0, tzinfo=timezone.utc)
+    events = [
+        _progress_event(
+            event_id="evt-dedup-del",
+            activity_type=TaskActivityType.DELEGATED,
+            stage=TaskActivityStage.DELEGATING,
+            summary="Delegated task to specialist.",
+            created_at=base.isoformat(),
+            sequence=1,
+            top_level_task_id="root-dedup",
+            task_id="child-dedup-1",
+            parent_task_id="root-dedup",
+            conversation_id="conv-dedup",
+        ),
+        _progress_event(
+            event_id="evt-dedup-wait-1",
+            activity_type=TaskActivityType.WAITING_ON_AGENT,
+            stage=TaskActivityStage.WAITING,
+            summary="Waiting on delegated work to complete.",
+            created_at=(base + timedelta(seconds=2)).isoformat(),
+            sequence=2,
+            top_level_task_id="root-dedup",
+            task_id="root-dedup",
+            conversation_id="conv-dedup",
+        ),
+        _progress_event(
+            event_id="evt-dedup-wait-2",
+            activity_type=TaskActivityType.WAITING_ON_AGENT,
+            stage=TaskActivityStage.WAITING,
+            summary="Waiting on delegated work to complete.",
+            created_at=(base + timedelta(seconds=9)).isoformat(),
+            sequence=3,
+            top_level_task_id="root-dedup",
+            task_id="root-dedup",
+            conversation_id="conv-dedup",
+        ),
+        _progress_event(
+            event_id="evt-dedup-resumed",
+            activity_type=TaskActivityType.RESUMED,
+            stage=TaskActivityStage.RUNNING,
+            summary="Task resumed after a blocking wait.",
+            created_at=(base + timedelta(seconds=30)).isoformat(),
+            sequence=4,
+            top_level_task_id="root-dedup",
+            task_id="root-dedup",
+            conversation_id="conv-dedup",
+        ),
+        _progress_event(
+            event_id="evt-dedup-wait-3",
+            activity_type=TaskActivityType.WAITING_ON_AGENT,
+            stage=TaskActivityStage.WAITING,
+            summary="Waiting on delegated work to complete.",
+            created_at=(base + timedelta(seconds=45)).isoformat(),
+            sequence=5,
+            top_level_task_id="root-dedup",
+            task_id="root-dedup",
+            conversation_id="conv-dedup",
+        ),
+    ]
+    service._repository.upsert_events(events)
+
+    progress = service._build_conversation_progress(
+        conversation_id="conv-dedup",
+        top_level_task_id="root-dedup",
+        limit=30,
+    )
+    assert [step["id"] for step in progress["steps"]] == [
+        "evt-dedup-del",
+        "evt-dedup-wait-1",
+        "evt-dedup-resumed",
+        "evt-dedup-wait-3",
+    ]
+    assert progress["steps"][1]["created_at"] == (base + timedelta(seconds=2)).isoformat()
+    assert progress["steps"][3]["created_at"] == (base + timedelta(seconds=45)).isoformat()

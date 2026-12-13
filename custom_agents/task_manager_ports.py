@@ -397,6 +397,7 @@ class RuntimeSnapshotCoordinatorOperations:
     sync_plan_from_task: SyncPlanFromTaskOperation
     is_execution_cancelled: IsExecutionCancelledOperation
     get_task_from_db: GetTaskFromDbOperation
+    clear_waiting_activity_state: Optional[Callable[[Optional[Any]], None]] = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -109,6 +109,8 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       const delRow = bubble.querySelector("[data-live-progress-delegation]");
       const delLabel = bubble.querySelector(".live-progress-delegation-label");
       const delCounter = bubble.querySelector(".live-progress-delegation-counter");
+      const waitElapsed = bubble.querySelector("[data-live-progress-wait-elapsed]");
+      const stepsList = bubble.querySelector("[data-live-progress-steps]");
       const dot = bubble.querySelector(".live-progress-indicator-dot");
       const bubbleBox = bubble.getBoundingClientRect();
       const delBox = delRow.getBoundingClientRect();
@@ -127,6 +129,9 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
         iconColor: s(icon).color,
         delLabelColor: s(delLabel).color,
         delCounterColor: s(delCounter).color,
+        waitElapsedText: waitElapsed ? waitElapsed.textContent : "",
+        waitElapsedColor: waitElapsed ? s(waitElapsed).color : "",
+        waitElapsedInAriaOff: Boolean(waitElapsed && stepsList && stepsList.contains(waitElapsed) && stepsList.getAttribute("aria-live") === "off"),
         dotAnimation: s(dot).animationName,
         viewportClientHeight: viewport.clientHeight,
         viewportScrollHeight: viewport.scrollHeight,
@@ -139,6 +144,9 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
     assert.equal(metrics.isLastChild, true, `${scheme}: bubble must be last child in #message-list`);
     assert.equal(metrics.hasDataMessageId, false, `${scheme}: bubble must omit data-message-id`);
     assert.equal(metrics.borderStyle, "dotted", `${scheme}: bubble must have dotted border`);
+    assert.ok(metrics.bubbleRect.width >= 760, `${scheme}: widened +10% bubble width (${metrics.bubbleRect.width}px)`);
+    assert.equal(metrics.waitElapsedText, "< 1m", `${scheme}: active wait step must show elapsed duration`);
+    assert.equal(metrics.waitElapsedInAriaOff, true, `${scheme}: elapsed timer must stay inside aria-live=off`);
     assert.ok(metrics.viewportClientHeight <= 210, `${scheme}: viewport height limited (${metrics.viewportClientHeight})`);
     assert.equal(metrics.dotAnimation, "none", `${scheme}: reduced-motion must stop indicator pulse`);
 
@@ -213,6 +221,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
       icon: fgContrast(metrics.iconColor, surfaceBg),
       delLabel: fgContrast(metrics.delLabelColor, delBg),
       delCounter: fgContrast(metrics.delCounterColor, counterBg),
+      waitElapsed: fgContrast(metrics.waitElapsedColor, surfaceBg),
       border: fgContrast(metrics.borderColor, outsideBg),
     };
 
@@ -222,6 +231,7 @@ async function checkThemesAndContrast(browser, baseUrl, shots) {
     assert.ok(ratios.normalStep >= 4.5, `${scheme} step contrast ${ratios.normalStep}`);
     assert.ok(ratios.delLabel >= 4.5, `${scheme} delegation label contrast ${ratios.delLabel}`);
     assert.ok(ratios.delCounter >= 4.5, `${scheme} counter contrast ${ratios.delCounter}`);
+    assert.ok(ratios.waitElapsed >= 4.5, `${scheme} wait elapsed contrast ${ratios.waitElapsed}`);
     assert.ok(ratios.icon >= 3.0, `${scheme} icon contrast ${ratios.icon}`);
     assert.ok(ratios.border >= 3.0, `${scheme} border contrast ${ratios.border}`);
 
@@ -316,7 +326,25 @@ async function checkLifecycleC20AndToggle(browser, baseUrl) {
     }
     let payload;
     if (stage === "phase0") {
-      payload = { active: true, delegated_total: 3, delegated_responded: 0, steps: makeSteps(1, 5), source: "merged" };
+      const hourFiveAgo = new Date(Date.now() - 65 * 60 * 1000).toISOString();
+      payload = {
+        active: true,
+        stage: "waiting",
+        delegated_total: 3,
+        delegated_responded: 0,
+        steps: [
+          ...makeSteps(1, 4),
+          {
+            id: "dyn-wait-1",
+            kind: "delegation",
+            activity_type: "waiting_on_agent",
+            stage: "waiting",
+            summary: "Waiting on delegated work to complete.",
+            created_at: hourFiveAgo,
+          },
+        ],
+        source: "merged",
+      };
     } else if (stage === "phase1") {
       payload = { active: true, delegated_total: 3, delegated_responded: 1, steps: makeSteps(1, 18), source: "merged" };
     } else if (stage === "slide30") {
@@ -353,7 +381,8 @@ async function checkLifecycleC20AndToggle(browser, baseUrl) {
   await page.waitForSelector("[data-live-progress-bubble]");
   await page.waitForFunction(() => {
     const el = document.querySelector("[data-live-progress-delegation]");
-    return el && el.getAttribute("data-delegated-responded") === "0";
+    const wait = document.querySelector("[data-live-progress-wait-elapsed]");
+    return el && el.getAttribute("data-delegated-responded") === "0" && wait && wait.textContent === "1h 05m";
   });
 
   // Motion check with no-preference + data-ui-motion="on", then "off".

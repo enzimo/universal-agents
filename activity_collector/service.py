@@ -497,6 +497,14 @@ class ActivityCollectorService:
                 resolved_conversation = event.conversation_id
             if not self._is_lead_step_event(event, resolved_root):
                 continue
+            if (
+                lead_steps
+                and event.activity_type == TaskActivityType.WAITING_ON_AGENT
+                and lead_steps[-1]["activity_type"] == TaskActivityType.WAITING_ON_AGENT.value
+            ):
+                # Defensively collapse consecutive waiting_on_agent duplicates while
+                # preserving the earliest step id and created_at timestamp.
+                continue
             details = event.details if isinstance(event.details, dict) else {}
             tool_name = str(details.get("tool_name") or "").strip() or None
             lead_steps.append(

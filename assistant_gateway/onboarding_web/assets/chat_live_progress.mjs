@@ -10,10 +10,14 @@
 export const LIVE_WORKING_STATUS_STORAGE_KEY = "ua.webchat.liveWorkingStatus.v1";
 export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const MAX_BACKOFF_INTERVAL_MS = 16000;
+export const LIVE_PROGRESS_MAX_STEPS = 30;
+export const WAIT_ELAPSED_REFRESH_INTERVAL_MS = 15000;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOP_FADE_THRESHOLD_PX = 2;
 const BOTTOM_FOLLOW_THRESHOLD_PX = 14;
+const TERMINAL_OR_RESUMED_STAGES = new Set(["completed", "failed", "cancelled", "synthesizing"]);
+const FALLBACK_STEP_ID_PREFIX = "tp:";
 
 /** Read the per-browser Live Working Status preference (default ON). */
 export function readLiveWorkingStatusPreference(storage = defaultStorage()) {
@@ -64,6 +68,78 @@ export function formatDelegationStatus(delegatedTotal, delegatedResponded) {
     respondedLabel,
     text: `${totalLabel} · ${respondedLabel}`,
   };
+}
+
+/**
+ * Format elapsed delegation wait duration in gentle minutes/hours:
+ * '< 1m', '1m', '12m', '1h 05m'. Returns '' when createdAt is absent or invalid.
+ */
+export function formatWaitElapsed(createdAt, nowMs = Date.now()) {
+  const startedMs = typeof createdAt === "number"
+    ? createdAt
+    : Date.parse(String(createdAt || "").trim());
+  if (!Number.isFinite(startedMs) || !Number.isFinite(Number(nowMs))) {
+    return "";
+  }
+  const elapsedSeconds = Math.max(0, Math.floor((Number(nowMs) - startedMs) / 1000));
+  const totalMinutes = Math.floor(elapsedSeconds / 60);
+  if (totalMinutes < 1) {
+    return "< 1m";
+  }
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+}
+
+function hasValidTimestamp(createdAt) {
+  const startedMs = typeof createdAt === "number"
+    ? createdAt
+    : Date.parse(String(createdAt || "").trim());
+  return Number.isFinite(startedMs);
+}
+
+/**
+ * Identify the active collector-backed `waiting_on_agent` step eligible for the
+ * gentle elapsed timer. Skips synthesized `tasks_progress` fallback steps (`tp:*`)
+ * whose timestamp tracks last activity rather than wait start (C05), and returns
+ * null once waiting ends or a later phase supersedes it.
+ */
+export function findActiveWaitingStepId(snapshot) {
+  if (!snapshot || !snapshot.active || !Array.isArray(snapshot.steps) || !snapshot.steps.length) {
+    return null;
+  }
+  const source = String(snapshot.source || "").trim().toLowerCase();
+  if (source === "tasks_progress") {
+    return null;
+  }
+  const snapshotStage = String(snapshot.stage || "").trim().toLowerCase();
+  if (TERMINAL_OR_RESUMED_STAGES.has(snapshotStage)) {
+    return null;
+  }
+  for (let idx = snapshot.steps.length - 1; idx >= 0; idx -= 1) {
+    const step = snapshot.steps[idx];
+    if (!step) {
+      continue;
+    }
+    const activityType = String(step.activityType || step.activity_type || "").trim().toLowerCase();
+    const stepStage = String(step.stage || "").trim().toLowerCase();
+    if (activityType === "thinking" && snapshotStage === "waiting" && stepStage === "waiting") {
+      continue;
+    }
+    if (activityType !== "waiting_on_agent") {
+      return null;
+    }
+    const stepId = String(step.id || "");
+    if (!stepId || stepId.startsWith(FALLBACK_STEP_ID_PREFIX)) {
+      return null;
+    }
+    const createdAt = step.createdAt !== undefined ? step.createdAt : step.created_at;
+    return hasValidTimestamp(createdAt) ? stepId : null;
+  }
+  return null;
 }
 
 function defaultStorage() {
@@ -123,7 +199,9 @@ function normalizeStep(rawStep, index) {
   const kind = rawKind === "thinking" || rawKind === "delegation" ? rawKind : "step";
   const id = String(rawStep.id || `step-${index}`).trim() || `step-${index}`;
   const activityType = String(rawStep.activity_type || "").trim();
-  return { id, kind, activityType, summary };
+  const stage = String(rawStep.stage || "").trim().toLowerCase();
+  const createdAt = String(rawStep.created_at || "").trim();
+  return { id, kind, activityType, stage, createdAt, summary };
 }
 
 function normalizeSnapshot(payload) {
@@ -139,6 +217,11 @@ function normalizeSnapshot(payload) {
       steps.push(normalized);
     }
   });
+  // Enforce the explicit client-side 30-step cap here so renderSnapshot only
+  // receives bounded snapshots (C11).
+  const boundedSteps = steps.length > LIVE_PROGRESS_MAX_STEPS
+    ? steps.slice(-LIVE_PROGRESS_MAX_STEPS)
+    : steps;
   const delegatedTotal = Math.max(0, Math.floor(Number(payload.delegated_total) || 0));
   const delegatedResponded = Math.min(
     delegatedTotal,
@@ -147,7 +230,7 @@ function normalizeSnapshot(payload) {
   return {
     active,
     stage: payload.stage ? String(payload.stage) : "",
-    steps,
+    steps: boundedSteps,
     delegatedTotal,
     delegatedResponded,
     source: payload.source ? String(payload.source) : "",
@@ -193,6 +276,8 @@ export function createLiveProgressController({
   onUnauthorized = () => {},
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   maxBackoffMs = MAX_BACKOFF_INTERVAL_MS,
+  waitElapsedRefreshMs = WAIT_ELAPSED_REFRESH_INTERVAL_MS,
+  now = () => Date.now(),
 }) {
   let enabled = readLiveWorkingStatusPreference(storage);
   let activeSessionKey = "";
@@ -201,6 +286,9 @@ export function createLiveProgressController({
   let serverActive = false;
   let generation = 0;
   let timerId = null;
+  let waitElapsedTimerId = null;
+  let activeWaitStepId = null;
+  let activeWaitCreatedAt = "";
   let abortController = null;
   let inFlight = false;
   let backoffMs = pollIntervalMs;
@@ -346,9 +434,64 @@ export function createLiveProgressController({
     updateTopFade();
   }
 
+  function clearWaitElapsedTimer() {
+    if (waitElapsedTimerId !== null) {
+      if (lifecycle && typeof lifecycle.clearInterval === "function") {
+        lifecycle.clearInterval(waitElapsedTimerId);
+      } else if (browser && typeof browser.clearInterval === "function") {
+        browser.clearInterval(waitElapsedTimerId);
+      }
+      waitElapsedTimerId = null;
+    }
+  }
+
+  function refreshWaitElapsedDisplay() {
+    if (!activeWaitStepId || !activeWaitCreatedAt) {
+      return;
+    }
+    const entry = renderedStepsById.get(activeWaitStepId);
+    if (!entry || !entry.elapsedNode) {
+      return;
+    }
+    const formatted = formatWaitElapsed(activeWaitCreatedAt, now());
+    if (formatted && entry.elapsedNode.textContent !== formatted) {
+      entry.elapsedNode.textContent = formatted;
+    }
+  }
+
+  function syncWaitElapsedTimer() {
+    const hidden = Boolean(documentRef && documentRef.hidden);
+    if (!visible || hidden || !activeWaitStepId || !activeWaitCreatedAt) {
+      clearWaitElapsedTimer();
+      return;
+    }
+    refreshWaitElapsedDisplay();
+    if (waitElapsedTimerId !== null) {
+      return;
+    }
+    const intervalFn = lifecycle && typeof lifecycle.interval === "function"
+      ? (fn, ms) => lifecycle.interval(fn, ms)
+      : (browser && typeof browser.setInterval === "function"
+        ? (fn, ms) => browser.setInterval(fn, ms)
+        : null);
+    if (!intervalFn) {
+      return;
+    }
+    waitElapsedTimerId = intervalFn(() => {
+      if (!visible || (documentRef && documentRef.hidden) || !activeWaitStepId) {
+        clearWaitElapsedTimer();
+        return;
+      }
+      refreshWaitElapsedDisplay();
+    }, waitElapsedRefreshMs);
+  }
+
   function clearRenderedContent() {
     renderedStepsById = new Map();
     placeholderNode = null;
+    activeWaitStepId = null;
+    activeWaitCreatedAt = "";
+    clearWaitElapsedTimer();
     followBottom = true;
     lastObservedScrollTop = 0;
     programmaticTargetTop = null;
@@ -418,6 +561,9 @@ export function createLiveProgressController({
       return;
     }
     visible = normalized;
+    if (!visible) {
+      clearWaitElapsedTimer();
+    }
     if (notify) {
       onVisibilityChange(visible);
     }
@@ -453,7 +599,11 @@ export function createLiveProgressController({
     }
 
     const { stepsList } = dom;
+    const nextWaitStepId = findActiveWaitingStepId(snapshot);
     if (!snapshot.steps.length) {
+      activeWaitStepId = null;
+      activeWaitCreatedAt = "";
+      clearWaitElapsedTimer();
       if (renderedStepsById.size > 0) {
         renderedStepsById.clear();
         if (typeof stepsList.replaceChildren === "function") {
@@ -481,30 +631,52 @@ export function createLiveProgressController({
 
     const nextIds = new Set();
     let changed = false;
+    let nextWaitCreatedAt = "";
 
     // .live-progress-viewport uses overflow-anchor: none in styles.css so evicting
     // older steps from the top of the 30-step window does not shift scrollTop and
     // falsely cancel followBottom on the next paint's scroll event (C20, C21).
     snapshot.steps.forEach((step) => {
       nextIds.add(step.id);
-      const existing = renderedStepsById.get(step.id);
-      if (existing) {
-        if (existing.textNode.textContent !== step.summary) {
-          existing.textNode.textContent = step.summary;
+      let entry = renderedStepsById.get(step.id);
+      if (entry) {
+        if (entry.textNode.textContent !== step.summary) {
+          entry.textNode.textContent = step.summary;
           changed = true;
         }
-        if (existing.kind !== step.kind) {
-          existing.item.classList.remove(`is-${existing.kind}`);
-          existing.item.classList.add(`is-${step.kind}`);
-          existing.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
-          existing.kind = step.kind;
+        if (entry.kind !== step.kind) {
+          entry.item.classList.remove(`is-${entry.kind}`);
+          entry.item.classList.add(`is-${step.kind}`);
+          entry.iconWrap.replaceChildren(createSvgIcon(documentRef, step.kind));
+          entry.kind = step.kind;
           changed = true;
         }
       } else {
-        const created = createStepItem(documentRef, step, false);
-        renderedStepsById.set(step.id, created);
-        stepsList.appendChild(created.item);
+        entry = createStepItem(documentRef, step, false);
+        renderedStepsById.set(step.id, entry);
+        stepsList.appendChild(entry.item);
         changed = true;
+      }
+      if (step.id === nextWaitStepId) {
+        const formatted = formatWaitElapsed(step.createdAt, now());
+        if (formatted) {
+          nextWaitCreatedAt = step.createdAt;
+          if (!entry.elapsedNode) {
+            const elapsedNode = documentRef.createElement("span");
+            elapsedNode.className = "live-progress-step-elapsed";
+            elapsedNode.setAttribute("data-live-progress-wait-elapsed", "true");
+            entry.item.appendChild(elapsedNode);
+            entry.elapsedNode = elapsedNode;
+          }
+          if (entry.elapsedNode.textContent !== formatted) {
+            entry.elapsedNode.textContent = formatted;
+          }
+        }
+      } else if (entry.elapsedNode) {
+        if (entry.elapsedNode.parentNode === entry.item) {
+          entry.item.removeChild(entry.elapsedNode);
+        }
+        entry.elapsedNode = null;
       }
     });
 
@@ -517,6 +689,10 @@ export function createLiveProgressController({
         changed = true;
       }
     }
+
+    activeWaitStepId = nextWaitCreatedAt ? nextWaitStepId : null;
+    activeWaitCreatedAt = nextWaitCreatedAt;
+    syncWaitElapsedTimer();
 
     if (changed) {
       scrollViewportToBottom();
@@ -544,7 +720,7 @@ export function createLiveProgressController({
     if (isPlaceholder) {
       return item;
     }
-    return { item, iconWrap, textNode, kind: step.kind };
+    return { item, iconWrap, textNode, elapsedNode: null, kind: step.kind };
   }
 
   function scheduleNextPoll(delayMs, expectedGen) {
@@ -673,6 +849,7 @@ export function createLiveProgressController({
     const wasVisible = visible;
     renderSnapshot(snapshot);
     setVisible(true);
+    syncWaitElapsedTimer();
     if (!wasVisible) {
       scrollViewportToBottom();
       if (lifecycle && typeof lifecycle.frame === "function") {
@@ -737,8 +914,10 @@ export function createLiveProgressController({
 
     if (ctx.hidden) {
       cancelPendingWork();
+      clearWaitElapsedTimer();
       return;
     }
+    syncWaitElapsedTimer();
 
     // Active, visible, enabled, busy: poll immediately if nothing is running/scheduled,
     // or if serverBusy just flipped on while we had not yet observed active=true.

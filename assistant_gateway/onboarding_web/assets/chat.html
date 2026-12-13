@@ -84,7 +84,13 @@
       </aside>
 
       <section class="chat-main" aria-label="Conversation">
-        <div id="message-list" class="message-list"></div>
+        <div class="chat-transcript-stage">
+          <div id="message-list" class="message-list"></div>
+          <button id="jump-to-latest-button" class="jump-to-latest-button" type="button" hidden>
+            <svg class="jump-to-latest-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v9.5"></path><path d="m4 8.8 4 4 4-4"></path></svg>
+            <span class="jump-to-latest-label">Jump to latest</span>
+          </button>
+        </div>
         <p id="thread-coordination-status" class="composer-help thread-coordination-status" role="status" aria-live="polite" hidden></p>
         <form id="message-form" class="message-form">
           <label class="sr-only" for="message-input">Message</label>

@@ -36,7 +36,14 @@ const ROW_ID_ATTRIBUTE = "data-message-id";
 export function createTranscriptView({ list, lifecycle, browser = globalThis }) {
   // `scrollTop` is the last position this view saw or set; a different value
   // means the person scrolled and the scroll listener has not run yet.
-  const state = { followsLatest: true, anchor: null, scrollTop: list.scrollTop, threadId: undefined };
+  const state = {
+    followsLatest: true,
+    anchor: null,
+    scrollTop: list.scrollTop,
+    threadId: undefined,
+    hasMoreBelow: false,
+    lastScrollDelta: 0,
+  };
   let observer = null;
 
   function distanceFromBottom() {
@@ -55,7 +62,7 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
   }
 
   function remember() {
-    state.followsLatest = distanceFromBottom() <= FOLLOW_LATEST_DISTANCE_PX;
+    state.followsLatest = !state.hasMoreBelow && distanceFromBottom() <= FOLLOW_LATEST_DISTANCE_PX;
     state.anchor = state.followsLatest ? null : readAnchor();
     state.scrollTop = list.scrollTop;
   }
@@ -104,11 +111,21 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
     get followsLatest() {
       return state.followsLatest;
     },
+    get hasMoreBelow() {
+      return state.hasMoreBelow;
+    },
+    get lastScrollDelta() {
+      return state.lastScrollDelta;
+    },
+    get distanceFromBottom() {
+      return distanceFromBottom();
+    },
     /** From the list's scroll listener: records the person's position; true when they moved up. */
     noteScroll() {
-      const movingUp = list.scrollTop < state.scrollTop;
+      const delta = list.scrollTop - state.scrollTop;
+      state.lastScrollDelta = delta;
       remember();
-      return movingUp;
+      return delta < 0;
     },
     /** Before a render: what the person is looking at now. */
     capture() {
@@ -119,6 +136,7 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
         scrollTop: list.scrollTop,
         scrollHeight: list.scrollHeight,
         followsLatest: state.followsLatest,
+        hasMoreBelow: state.hasMoreBelow,
         anchor: readAnchor(),
       };
     },
@@ -126,12 +144,24 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
      * After a render: a newly shown thread, or `scrollToBottom` (the person
      * sent a message), goes to the latest message and follows it; a follower
      * stays there, and a reader keeps their rows still. `prepend` (earlier history added above) keeps the reader's rows
-     * still even at the bottom.
+     * still even at the bottom. When `hasMoreBelow` is true (newer items are
+     * unloaded below the mounted window), the view never snaps to latest.
      */
-    restore(viewport, { threadId, scrollToBottom = false, prepend = false } = {}) {
-      if (scrollToBottom || viewport.threadId !== threadId || (viewport.followsLatest && !prepend)) {
+    restore(
+      viewport,
+      { threadId, scrollToBottom = false, prepend = false, hasMoreBelow = false, preservePosition = false } = {},
+    ) {
+      state.hasMoreBelow = Boolean(hasMoreBelow);
+      if (
+        !preservePosition
+        && (
+          scrollToBottom
+          || (viewport.threadId !== threadId && !state.hasMoreBelow)
+          || (viewport.followsLatest && !prepend && !state.hasMoreBelow)
+        )
+      ) {
         toLatest();
-      } else if (!toAnchor(viewport.anchor)) {
+      } else if (!preservePosition && !toAnchor(viewport.anchor)) {
         scrollTo(viewport.scrollTop + (prepend ? list.scrollHeight - viewport.scrollHeight : 0));
       }
       state.threadId = threadId;

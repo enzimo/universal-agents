@@ -161,6 +161,7 @@ WEB_CHAT_MODULE_ASSETS = (
     "chat_links.mjs",
     "chat_access_review.mjs",
     "chat_transcript_view.mjs",
+    "chat_transcript_window.mjs",
     "access_inbox.mjs",
     "access_map.mjs",
     "accounts_view.mjs",

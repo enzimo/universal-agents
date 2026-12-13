@@ -571,3 +571,229 @@ def test_timed_flush_hyphenated_number_run_stays_linear_time() -> None:
     cb(reasoningText=("0-" * 200) + "0, then summarizing")
     elapsed = _real_time.monotonic() - start
     assert elapsed < 0.1, f"C22 timed flush took {elapsed:.3f}s (expected < 0.1s)"
+
+
+def test_sanitize_thinking_snippet_prevents_double_ellipsis_and_preserves_paths() -> None:
+    """Feature 4(c): prevent 'trip....' / 'trip.…' while leaving '../path' and '...' intact."""
+
+    assert sanitize_thinking_snippet("Planning the upcoming trip....") == "Planning the upcoming trip…"
+    assert sanitize_thinking_snippet("Planning the upcoming trip.…") == "Planning the upcoming trip…"
+    assert sanitize_thinking_snippet("Planning the upcoming trip……") == "Planning the upcoming trip…"
+    # F7: mixed runs of 4+ periods and Unicode ellipses collapse to a single ellipsis.
+    assert sanitize_thinking_snippet("Planning the trip....…") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip...…") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip…...") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip.….….") == "Planning the trip…"
+    # Truncation landing immediately after a period or triple-dot strips trailing dots before '…'.
+    text_after_dot = "Reviewing itinerary notes for the trip. Then booking hotels and flights right away."
+    truncated = sanitize_thinking_snippet(text_after_dot, max_chars=42)
+    assert truncated.endswith("trip…")
+    assert "...." not in truncated
+    assert ".…" not in truncated
+    text_after_dots = "Reviewing itinerary notes for trip... Then booking hotels and flights right away."
+    truncated_dots = sanitize_thinking_snippet(text_after_dots, max_chars=40)
+    assert truncated_dots.endswith("trip…")
+    assert "...." not in truncated_dots
+    # Relative paths and standard 3-dot ellipses remain intact.
+    assert sanitize_thinking_snippet("Checking ../config/team.yaml next...") == "Checking ../config/team.yaml next..."
+
+
+def test_forced_flush_suppresses_tiny_orphan_fragments_without_weakening_secret_scan() -> None:
+    """Feature 4(c): drop tiny mid-sentence tails like 'The user' on forced flushes, keep short sentences and secret scans."""
+
+    emitted: list[dict[str, Any]] = []
+    clock = _FakeClock()
+    cb = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: emitted.append(kw),
+        task_id="task-orphan",
+        is_team_lead=True,
+        monotonic=clock,
+    )
+    # Sentence 1 flushes cleanly; 'The user' stays buffered until tool start.
+    cb(reasoningText="Checking the calendar for conflicts first. The user")
+    assert [e["summary"] for e in emitted] == ["Checking the calendar for conflicts first."]
+    cb(current_tool_use={"toolUseId": "tu-orphan", "name": "read_file", "input": {"path": "cal.ics"}})
+    assert [e["activity_type"] for e in emitted] == [
+        TaskActivityType.THINKING,
+        TaskActivityType.TOOL_PHASE,
+    ]
+    assert all(e["summary"] != "The user" for e in emitted)
+
+    # Complete short sentences ending in . ! ? still flush at tool start.
+    emitted.clear()
+    clock.advance(2.0)
+    cb(message={"role": "assistant", "content": []})
+    for idx, short_sentence in enumerate(("Done.", "Ready!", "Why?")):
+        cb(reasoningText=short_sentence)
+        cb(current_tool_use={"toolUseId": f"tu-short-{idx}", "name": "read_file", "input": {"i": idx}})
+    assert [e["summary"] for e in emitted if e["activity_type"] == TaskActivityType.THINKING] == [
+        "Done.",
+        "Ready!",
+        "Why?",
+    ]
+
+    # 3+ word phrases still flush at tool start even when under 15 chars; short final
+    # thoughts at message end (not tool start) are preserved (C10).
+    emitted.clear()
+    cb(reasoningText="Check logs now")
+    cb(current_tool_use={"toolUseId": "tu-3w", "name": "read_file", "input": {"i": 9}})
+    cb(reasoningText="Looks good")
+    cb(complete=True)
+    assert [e["summary"] for e in emitted if e["activity_type"] == TaskActivityType.THINKING] == [
+        "Check logs now",
+        "Looks good",
+    ]
+
+    # Secret-scanning invariant: a tiny trailing fragment completing a split secret
+    # MUST still trigger message suppression even though its length is < 15 chars.
+    emitted.clear()
+    clock.advance(2.0)
+    cb(reasoningText="Checking card 4532 0151 1283 ")
+    clock.advance(2.0)
+    cb(reasoningText="0366")
+    cb(current_tool_use={"toolUseId": "tu-sec", "name": "read_file", "input": {"path": "x"}})
+    clock.advance(2.0)
+    cb(reasoningText="Subsequent benign sentence in the same message must stay suppressed. ")
+    cb(complete=True)
+    thinking_emitted = [e["summary"] for e in emitted if e["activity_type"] == TaskActivityType.THINKING]
+    assert all(part not in " ".join(thinking_emitted) for part in ("4532", "0151", "1283", "0366", "Subsequent benign"))
+
+
+def test_task_manager_deduplicates_waiting_events_and_shares_rule_with_add_task_query(tmp_path) -> None:
+    """Feature 4(d) & C06: WAITING->WAITING does not duplicate; kind switches emit once; add_task_query shares rule."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from custom_messages.enums import ProgressState
+
+    manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
+    manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
+    emitted: list[dict[str, Any]] = []
+    manager._emit_activity = lambda **kw: emitted.append(kw)  # type: ignore[method-assign]
+
+    assert manager.add_task(
+        Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Investigate"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="person")),
+        owner_person_id="person",
+    )
+    emitted.clear()
+
+    # Transition into WAITING emits exactly one WAITING_ON_AGENT.
+    assert manager.update_main_task_state("root-1", ProgressState.IN_PROGRESS, "2026-12-13T04:00:00+00:00")
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:01+00:00")
+    # Second WAITING -> WAITING call (same wait kind) emits nothing.
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:02+00:00")
+    wait_events = [e for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}]
+    assert [e["activity_type"] for e in wait_events] == [TaskActivityType.WAITING_ON_AGENT]
+
+    # Resuming clears wait kind; a second delegation round emits WAITING_ON_AGENT again.
+    assert manager.update_main_task_state("root-1", ProgressState.IN_PROGRESS, "2026-12-13T04:00:03+00:00")
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:04+00:00")
+    wait_events = [e for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}]
+    assert [e["activity_type"] for e in wait_events] == [
+        TaskActivityType.WAITING_ON_AGENT,
+        TaskActivityType.WAITING_ON_AGENT,
+    ]
+
+    # C06: add_task_query(REQUEST) emits WAITING_ON_USER; moving RUNNING -> WAITING
+    # right afterward does not emit a duplicate WAITING_ON_USER.
+    assert manager.update_main_task_state("root-1", ProgressState.IN_PROGRESS, "2026-12-13T04:00:05+00:00")
+    emitted.clear()
+    query = TaskQuery(
+        task_query_id="tq-1",
+        task_id="root-1",
+        query_type=MessageMetaType.REQUEST,
+        message="Which environment?",
+    )
+    manager.add_task_query("root-1", query, timestamp="2026-12-13T04:00:06+00:00")
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:07+00:00")
+    user_waits = [e for e in emitted if e["activity_type"] == TaskActivityType.WAITING_ON_USER]
+    assert len(user_waits) == 1
+
+    # Switching from waiting_on_user to waiting_on_agent while remaining in WAITING emits WAITING_ON_AGENT.
+    emitted.clear()
+    manager.task_state.task_to_taskquery_list.pop("root-1", None)
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:07.500000+00:00")
+    assert [e["activity_type"] for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}] == [
+        TaskActivityType.WAITING_ON_AGENT
+    ]
+
+    # C08: WAITING (agent) -> add_task_query(REQUEST) -> add_task_query(RESPONSE)
+    # -> WAITING (still waiting on delegated work) must re-emit WAITING_ON_AGENT.
+    assert manager.update_main_task_state("root-1", ProgressState.IN_PROGRESS, "2026-12-13T04:00:08+00:00")
+    emitted.clear()
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:09+00:00")
+    query2 = TaskQuery(
+        task_query_id="tq-2",
+        task_id="root-1",
+        query_type=MessageMetaType.REQUEST,
+        message="Confirm rollout?",
+    )
+    manager.add_task_query("root-1", query2, timestamp="2026-12-13T04:00:10+00:00")
+    reply2 = TaskQuery(
+        task_query_id="tq-2",
+        task_id="root-1",
+        query_type=MessageMetaType.RESPONSE,
+        message="Yes, proceed.",
+    )
+    manager.add_task_query("root-1", reply2, timestamp="2026-12-13T04:00:11+00:00")
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:12+00:00")
+    assert [e["activity_type"] for e in emitted] == [
+        TaskActivityType.WAITING_ON_AGENT,
+        TaskActivityType.WAITING_ON_USER,
+        TaskActivityType.RESUMED,
+        TaskActivityType.WAITING_ON_AGENT,
+    ]
+
+    # C09: forgetting a task while WAITING clears its cached waiting kind.
+    assert "root-1" in manager._last_waiting_activity_type
+    assert manager._forget_task("root-1") is True
+    assert "root-1" not in manager._last_waiting_activity_type
+
+    # Restart simulation on a fresh task: already WAITING with empty in-memory cache skips duplicate emit.
+    assert manager.add_task(
+        Task(task_id="root-2", task_type=MessageMetaType.REQUEST, problem_statement="Restart check"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="person")),
+        owner_person_id="person",
+    )
+    assert manager.update_main_task_state("root-2", ProgressState.IN_PROGRESS, "2026-12-13T04:00:13+00:00")
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:14+00:00")
+    emitted.clear()
+    manager._last_waiting_activity_type.clear()
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:15+00:00")
+    assert [e for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}] == []
+
+    # F6: RuntimeCustodyLost (partial and full) clears _last_waiting_activity_type.
+    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
+
+    assert manager.add_task(
+        Task(task_id="root-3", task_type=MessageMetaType.REQUEST, problem_statement="Custody check"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="person")),
+        owner_person_id="person",
+    )
+    assert manager.update_main_task_state("root-2", ProgressState.IN_PROGRESS, "2026-12-13T04:00:16+00:00")
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:17+00:00")
+    assert manager.update_main_task_state("root-3", ProgressState.IN_PROGRESS, "2026-12-13T04:00:18+00:00")
+    assert manager.update_main_task_state("root-3", ProgressState.WAITING, "2026-12-13T04:00:19+00:00")
+    assert "root-2" in manager._last_waiting_activity_type
+    assert "root-3" in manager._last_waiting_activity_type
+    manager.runtime_snapshot_coordinator._release_lost_custody(
+        RuntimeCustodyLost(
+            owner_agent_id="other-agent",
+            store=CustodyStore.TASK_RUNTIME,
+            lost_task_ids=("root-2",),
+        )
+    )
+    assert "root-2" not in manager._last_waiting_activity_type
+    assert "root-3" in manager._last_waiting_activity_type
+    manager.runtime_snapshot_coordinator._release_lost_custody(
+        RuntimeCustodyLost(
+            owner_agent_id="other-agent",
+            store=CustodyStore.TASK_RUNTIME,
+        )
+    )
+    assert manager._last_waiting_activity_type == {}

@@ -2045,17 +2045,49 @@ its history. Steps with linked requests cannot use this correction.
   transcripts or moving the active reader's viewport.
 - Load earlier history in 50-message cursor pages when the reader scrolls
   upward near the top. Keep **Load earlier messages** as a keyboard-accessible
-  alternative. Allow one page request per thread at a time and retain the
-  visible message's position when prepending. Follow new replies only when
-  already near the bottom; selecting a different thread opens its newest end.
-  Sending a message always shows it at the bottom, even after scrolling up,
-  and the reader follows from there; replies never move a reader.
-  Whether the reader follows the latest message comes from their own
-  scrolling, not from measuring at render time. Keep following, or keep the
-  rows being read still, when content changes size after it renders (a
+  alternative (sliding up from in-memory history first when older messages are
+  already loaded, then fetching via `before_cursor`). Allow one page request per
+  thread at a time and retain the visible message's position when prepending.
+  Follow new replies only when already near the bottom; selecting a different
+  thread opens its newest end. Sending a message always shows it at the bottom,
+  even after scrolling up, and the reader follows from there; replies never move
+  a reader. Whether the reader follows the latest message comes from their own
+  scrolling (and is always false while newer messages are unloaded below the
+  mounted window), not from measuring at render time. Keep following, or keep
+  the rows being read still, when content changes size after it renders (a
   workflow or access review card filling in, an image loading); cards never
   scroll the view to themselves (`chat_transcript_view.mjs`). A re-rendered
   workflow card starts from its last loaded content, not a loading line.
+- **Sliding transcript DOM window and memory bounds (`chat_transcript_window.mjs`, `chat.js`, `chat.html`, `styles.css`):**
+  `#message-list` mounts at most `60` rendered timeline items at once, sliding in
+  `30`-item chunks when the person scrolls within `240 px` of the top or bottom
+  edge while preserving the visible `[data-message-id]` anchor with zero scroll
+  jump. Active `[data-broker-frame]` secure forms stay pinned inside
+  `replaceChildrenKeeping` in chronological order (toggled off-window with
+  `.broker-card-offwindow` / `aria-hidden="true"`) so scrolling past the 60-item
+  window never unloads or reloads what the person typed. A floating **Jump to
+  latest** pill inside `.chat-transcript-stage` appears when scrolled back
+  (noting unread replies as **Jump to latest · New reply** when a reply arrives
+  while scrolled up), snaps straight to the newest 60 items, and moves keyboard
+  focus to `#message-input` when activated from the keyboard. To keep browser
+  RAM bounded across long-lived tabs without backend API changes, `chat.js`
+  records server-returned `before_cursor` values per loaded page boundary
+  (keyed by oldest `session_sequence`), trims threads above `150` messages back
+  to a valid recorded boundary (restoring `historyBeforeCursor` and
+  `hasMoreHistory = true`, or refreshing the newest 50-message page when live
+  messages exceed 150 with no internal boundary) on returning to latest, on
+  leaving a thread, or on background live updates, and maintains a `3`-thread
+  LRU cache of inactive hydrated histories (evicting older idle background
+  threads that have no pending deliveries, optimistic messages, pending replies,
+  or active broker frames).
+- **Large sidebar section windowing (`chat_thread_list.mjs`):**
+  Sections with up to `40` threads render unchanged. Sections exceeding `40`
+  threads (such as large Recent or expanded Dismissed lists) mount at most `50`
+  rows (`0` while collapsed, expanding in place on header click so header focus
+  is kept), display the full count in the header, slide in `25`-row chunks as
+  the person scrolls inside `.thread-list-primary` or `.thread-list-settled`
+  with anchor `scrollTop` preservation, and keep newly selected, focused, or
+  renaming rows visible across redraws.
 - Merge history and events by server `message_id`, ordered by `session_sequence`.
   Show an explicit retry banner for failed history requests. Discard responses
   from an earlier sign-in or invalidated history revision. Cursor resets
@@ -2992,8 +3024,10 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
   (`chat_live_progress.mjs`) as the last item inside `#message-list` beneath the
   latest message. It is never persisted in the transcript and disappears cleanly
   once the request finishes.
-- **Visual design and contrast:** The bubble sits on a distinct, non-invasive
-  cool slate surface (`rgba(35, 42, 52, 0.92)` / `#232a34` in dark mode and
+- **Visual design and contrast:** The bubble spans `width: min(814px, 92%)`
+  (`max-width: min(875px, 92%)`, 10% wider than the earlier `740px` / `88%`
+  width) and sits on a distinct, non-invasive cool slate surface
+  (`rgba(35, 42, 52, 0.92)` / `#232a34` in dark mode and
   `rgba(235, 240, 246, 0.92)` in light mode) so it reads separately from normal
   chat bubbles, with a faint `1.5 px` dotted outline, a bounded scrolling
   viewport (`max-height: 11.5 rem`, `overflow-anchor: none`), and a soft top
@@ -3020,14 +3054,20 @@ Keep keyboard activation, nested panes, rapid toggles, and deep links usable.
   - Dedicated delegation row when TeamLead has delegated work:
     `Delegated work to N agents` with a `Responded: X/N` counter pill.
   - Scrollable list of condensed TeamLead-only steps (`thinking`, tool phase,
-    and delegation steps) with minimalist inline SVG icons (`createElementNS`)
-    and plain `textContent` rendering. When a model does not stream reasoning
-    tokens, the bubble still shows TeamLead tool phases and delegation counters
-    without fabricating fallback prose.
+    and delegation steps, explicitly capped at `30` DOM items on both server
+    and client) with minimalist inline SVG icons (`createElementNS`) and plain
+    `textContent` rendering. When a model does not stream reasoning tokens, the
+    bubble still shows TeamLead tool phases and delegation counters without
+    fabricating fallback prose. Active collector-backed delegation wait lines
+    (`waiting_on_agent`, excluding synthesized `tasks.progress` fallback steps)
+    display a subtle tabular-numeral elapsed duration (`< 1m`, `1m`, `12m`,
+    `1h 05m`) at the end of the line computed from `created_at` and refreshed
+    every `15 s` while visible and active (stopping cleanly on wait end, tab
+    hide, thread switch, or bubble close).
   - Screen readers hear only the concise header and delegation summary
-    (`role="status"`, `aria-live="polite"`); the scrolling step list sets
-    `aria-live="off"` so thoughts can be read on demand without interrupting
-    every two seconds.
+    (`role="status"`, `aria-live="polite"`); the scrolling step list (including
+    the 15-second wait elapsed indicator) sets `aria-live="off"` so thoughts
+    and timer ticks never interrupt screen readers.
 - **Scroll and lifecycle:** New steps smoothly auto-scroll to the bottom when
   motion is enabled (instant jump when reduced motion or **Interface Animation**
   is off), and immediately yield whenever the person scrolls up to read earlier

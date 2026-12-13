@@ -494,12 +494,377 @@ export function renderSectionIcon(document, sectionId) {
   return wrap;
 }
 
+// Sidebar section windowing constants: sections with <= 40 rows render all rows
+// unchanged; larger sections (> 40 rows, e.g. Recent or expanded Dismissed with
+// 100-380 chats) mount a bounded sliding window of at most 50 rows, sliding in
+// 25-row chunks as the person scrolls inside .thread-list-primary / .thread-list-settled.
+export const THREAD_SECTION_WINDOW_THRESHOLD = 40;
+export const THREAD_SECTION_WINDOW_SIZE = 50;
+export const THREAD_SECTION_WINDOW_CHUNK = 25;
+export const THREAD_SECTION_SCROLL_EDGE_PX = 180;
+
+const containerWindowStates = new WeakMap();
+const wrapperScrollStates = new WeakMap();
+
+function threadKey(thread) {
+  return String((thread && (thread.sessionKey || thread.id)) || "");
+}
+
+function getContainerWindowState(container) {
+  let state = containerWindowStates.get(container);
+  if (!state) {
+    state = { windows: new Map(), lastActiveKey: "" };
+    containerWindowStates.set(container, state);
+  }
+  return state;
+}
+
+/** Reset saved per-section window positions and lastActiveKey for a container (e.g. on sign-out, F2). */
+export function resetThreadSectionWindows(container) {
+  if (container) {
+    containerWindowStates.delete(container);
+  }
+}
+
+/**
+ * Scroll only `wrapper` so `sessionKey`'s row lies inside its visible bounds,
+ * without invoking `scrollIntoView` on ancestor containers or the document (C22).
+ */
+function revealRowInWrapper(wrapper, rowsEl, sessionKey) {
+  const activeRow = [...rowsEl.children].find(
+    child => String(child.dataset && child.dataset.sessionKey || "") === sessionKey,
+  );
+  if (
+    !activeRow
+    || typeof wrapper.getBoundingClientRect !== "function"
+    || typeof activeRow.getBoundingClientRect !== "function"
+  ) {
+    return;
+  }
+  const wBox = wrapper.getBoundingClientRect();
+  const rBox = activeRow.getBoundingClientRect();
+  if (!(wBox && wBox.height > 0 && rBox && rBox.height > 0)) {
+    return;
+  }
+  let nextScrollTop = Number(wrapper.scrollTop || 0);
+  if (rBox.top < wBox.top) {
+    nextScrollTop = Math.max(0, nextScrollTop + (rBox.top - wBox.top));
+  } else if (rBox.bottom > wBox.bottom) {
+    nextScrollTop = Math.max(0, nextScrollTop + (rBox.bottom - wBox.bottom));
+  } else {
+    return;
+  }
+  wrapper.scrollTop = nextScrollTop;
+  const ws = wrapperScrollStates.get(wrapper);
+  if (ws) {
+    ws.lastScrollTop = Number(wrapper.scrollTop || 0);
+  }
+}
+
+/**
+ * Compute the bounded [start, end) slice for one sidebar section.
+ * Sections with <= THREAD_SECTION_WINDOW_THRESHOLD threads are not windowed.
+ */
+export function computeSectionWindowRange(
+  threads,
+  previousRange = null,
+  {
+    ensureKeys = [],
+    threshold = THREAD_SECTION_WINDOW_THRESHOLD,
+    windowSize = THREAD_SECTION_WINDOW_SIZE,
+  } = {},
+) {
+  const list = Array.isArray(threads) ? threads : [];
+  const total = list.length;
+  if (total <= threshold) {
+    return { start: 0, end: total, total, windowed: false };
+  }
+  const size = Math.min(total, Math.max(1, windowSize));
+  const maxStart = Math.max(0, total - size);
+  let start = previousRange
+    ? Math.max(0, Math.min(Number(previousRange.start || 0), maxStart))
+    : 0;
+  let end = Math.min(total, start + size);
+
+  const keys = Array.isArray(ensureKeys) ? ensureKeys.filter(Boolean) : [];
+  let shiftedForKey = "";
+  for (const key of keys) {
+    const idx = list.findIndex(item => threadKey(item) === key);
+    if (idx < 0) continue;
+    if (idx < start || idx >= end) {
+      start = Math.max(0, Math.min(maxStart, idx - Math.floor(size / 3)));
+      end = Math.min(total, start + size);
+      shiftedForKey = key;
+    }
+    break;
+  }
+  return { start, end, total, windowed: true, shiftedForKey };
+}
+
+/** Slide a large section's [start, end) window up or down by chunkSize rows. */
+export function slideSectionWindow(
+  range,
+  total,
+  direction,
+  {
+    windowSize = THREAD_SECTION_WINDOW_SIZE,
+    chunkSize = THREAD_SECTION_WINDOW_CHUNK,
+  } = {},
+) {
+  const size = Math.min(total, Math.max(1, windowSize));
+  const curStart = Math.max(0, Math.min(Number(range && range.start || 0), total));
+  const curEnd = Math.max(curStart, Math.min(Number(range && range.end || 0), total));
+  if (direction === "down") {
+    if (curEnd >= total) {
+      return { moved: false, start: curStart, end: curEnd };
+    }
+    const nextEnd = Math.min(total, curEnd + chunkSize);
+    const nextStart = Math.max(0, nextEnd - size);
+    return { moved: nextStart !== curStart || nextEnd !== curEnd, start: nextStart, end: nextEnd };
+  }
+  if (direction === "up") {
+    if (curStart <= 0) {
+      return { moved: false, start: curStart, end: curEnd };
+    }
+    const nextStart = Math.max(0, curStart - chunkSize);
+    const nextEnd = Math.min(total, nextStart + size);
+    return { moved: nextStart !== curStart || nextEnd !== curEnd, start: nextStart, end: nextEnd };
+  }
+  return { moved: false, start: curStart, end: curEnd };
+}
+
+function readRowAnchor(wrapper, rowsEl) {
+  if (typeof wrapper.getBoundingClientRect !== "function") {
+    return null;
+  }
+  const wrapperBox = wrapper.getBoundingClientRect();
+  if (!(wrapperBox && wrapperBox.height > 0)) {
+    return null;
+  }
+  const children = [...rowsEl.children];
+  for (const row of children) {
+    if (typeof row.getBoundingClientRect !== "function") continue;
+    const key = String(row.dataset && row.dataset.sessionKey || "");
+    if (!key) continue;
+    const box = row.getBoundingClientRect();
+    // Only anchor on a row that actually overlaps the visible viewport (C20).
+    if (box.bottom > wrapperBox.top && box.top < wrapperBox.bottom) {
+      return { sessionKey: key, offset: box.top - wrapperBox.top };
+    }
+  }
+  return null;
+}
+
+function restoreRowAnchor(wrapper, rowsEl, anchor) {
+  if (!anchor || typeof wrapper.getBoundingClientRect !== "function") {
+    return;
+  }
+  const wrapperBox = wrapper.getBoundingClientRect();
+  const row = [...rowsEl.children].find(
+    child => String(child.dataset && child.dataset.sessionKey || "") === anchor.sessionKey,
+  );
+  if (!row || typeof row.getBoundingClientRect !== "function") {
+    return;
+  }
+  const drift = row.getBoundingClientRect().top - wrapperBox.top - anchor.offset;
+  if (Math.abs(drift) >= 0.5) {
+    wrapper.scrollTop = Number(wrapper.scrollTop || 0) + drift;
+  }
+}
+
+function captureFocusedKeyInRows(document, rowsEl) {
+  const active = document && document.activeElement;
+  if (!active || !rowsEl.contains(active)) {
+    return "";
+  }
+  const row = typeof active.closest === "function" ? active.closest(".thread-row") : null;
+  return row && row.dataset ? String(row.dataset.sessionKey || "") : "";
+}
+
+function restoreFocusedKeyInRows(rowsEl, sessionKey) {
+  if (!sessionKey) {
+    return;
+  }
+  const row = [...rowsEl.children].find(
+    child => String(child.dataset && child.dataset.sessionKey || "") === sessionKey,
+  );
+  if (!row) {
+    return;
+  }
+  const target = (typeof row.querySelector === "function" && row.querySelector(".thread-button")) || row;
+  if (typeof target.focus === "function") {
+    target.focus({ preventScroll: true });
+  }
+}
+
+function populateSectionRows(rowsEl, group, range, rowContext, renderRow, collapsed) {
+  if (range.windowed && collapsed) {
+    rowsEl.replaceChildren();
+    rowsEl.dataset.windowStart = "0";
+    rowsEl.dataset.windowEnd = "0";
+    rowsEl.dataset.windowTotal = String(group.threads.length);
+    return;
+  }
+  const slice = range.windowed
+    ? group.threads.slice(range.start, range.end)
+    : group.threads;
+  rowsEl.replaceChildren(...slice.map(thread => renderRow(thread, rowContext)));
+  if (range.windowed) {
+    rowsEl.dataset.windowStart = String(range.start);
+    rowsEl.dataset.windowEnd = String(range.end);
+    rowsEl.dataset.windowTotal = String(group.threads.length);
+  } else {
+    delete rowsEl.dataset.windowStart;
+    delete rowsEl.dataset.windowEnd;
+    delete rowsEl.dataset.windowTotal;
+  }
+}
+
+function isSectionCompletelyBelowViewport(wrapper, rowsEl) {
+  if (
+    typeof wrapper.getBoundingClientRect !== "function"
+    || typeof rowsEl.getBoundingClientRect !== "function"
+  ) {
+    return false;
+  }
+  const wBox = wrapper.getBoundingClientRect();
+  const rBox = rowsEl.getBoundingClientRect();
+  return Boolean(wBox && wBox.height > 0 && rBox && rBox.height > 0 && rBox.top > wBox.bottom);
+}
+
+function isNearSectionEdge(wrapper, rowsEl, direction, range, total) {
+  if (
+    typeof wrapper.getBoundingClientRect === "function"
+    && typeof rowsEl.getBoundingClientRect === "function"
+  ) {
+    const wBox = wrapper.getBoundingClientRect();
+    const rBox = rowsEl.getBoundingClientRect();
+    if (wBox && wBox.height > 0 && rBox && rBox.height > 0) {
+      // Never slide a section whose rows lie completely outside the visible viewport (C20).
+      if (direction === "down") {
+        if (rBox.bottom < wBox.top) return false;
+        return range.end < total && (rBox.bottom - wBox.bottom) <= THREAD_SECTION_SCROLL_EDGE_PX;
+      }
+      if (rBox.top > wBox.bottom) return false;
+      return range.start > 0 && (wBox.top - rBox.top) <= THREAD_SECTION_SCROLL_EDGE_PX;
+    }
+  }
+  const scrollTop = Number(wrapper.scrollTop || 0);
+  const scrollHeight = Number(wrapper.scrollHeight || 0);
+  const clientHeight = Number(wrapper.clientHeight || 0);
+  if (direction === "down") {
+    return range.end < total && (scrollHeight - scrollTop - clientHeight) <= THREAD_SECTION_SCROLL_EDGE_PX;
+  }
+  return range.start > 0 && scrollTop <= THREAD_SECTION_SCROLL_EDGE_PX;
+}
+
+function attachWrapperScrollWindowing(wrapper, containerState, document, lifecycle) {
+  let wrapperState = wrapperScrollStates.get(wrapper);
+  if (!wrapperState) {
+    wrapperState = {
+      sections: new Map(),
+      lastScrollTop: Number(wrapper.scrollTop || 0),
+      document,
+    };
+    wrapperScrollStates.set(wrapper, wrapperState);
+    const onScroll = () => {
+      const currentTop = Number(wrapper.scrollTop || 0);
+      const delta = currentTop - wrapperState.lastScrollTop;
+      wrapperState.lastScrollTop = currentTop;
+      if (delta === 0) {
+        return;
+      }
+      const direction = delta > 0 ? "down" : "up";
+      for (const entry of wrapperState.sections.values()) {
+        if (entry.collapsed || entry.group.threads.length <= THREAD_SECTION_WINDOW_THRESHOLD) {
+          continue;
+        }
+        const total = entry.group.threads.length;
+        const currentRange = containerState.windows.get(entry.group.id)
+          || { start: 0, end: Math.min(total, THREAD_SECTION_WINDOW_SIZE) };
+        // If the reader jumped to the very top (e.g. Home key / scrollbar drag to 0)
+        // or scrolled upward so a windowed section now lies completely below the
+        // fold with start > 0, silently reset it to [0, 50) without touching
+        // scrollTop so the top of the list stays visible (C20).
+        if (
+          direction === "up"
+          && currentRange.start > 0
+          && (currentTop <= 1 || isSectionCompletelyBelowViewport(wrapper, entry.rowsEl))
+        ) {
+          const focusedKey = captureFocusedKeyInRows(wrapperState.document, entry.rowsEl);
+          const resetEnd = Math.min(total, THREAD_SECTION_WINDOW_SIZE);
+          const resetRange = { start: 0, end: resetEnd, total, windowed: true };
+          containerState.windows.set(entry.group.id, { start: 0, end: resetEnd });
+          populateSectionRows(entry.rowsEl, entry.group, resetRange, entry.rowContext, entry.renderRow, false);
+          restoreFocusedKeyInRows(entry.rowsEl, focusedKey);
+          continue;
+        }
+        if (!isNearSectionEdge(wrapper, entry.rowsEl, direction, currentRange, total)) {
+          continue;
+        }
+        const next = slideSectionWindow(currentRange, total, direction);
+        if (!next.moved) {
+          continue;
+        }
+        const anchor = readRowAnchor(wrapper, entry.rowsEl);
+        const focusedKey = captureFocusedKeyInRows(wrapperState.document, entry.rowsEl);
+        const updatedRange = { start: next.start, end: next.end, total, windowed: true };
+        containerState.windows.set(entry.group.id, { start: next.start, end: next.end });
+        populateSectionRows(entry.rowsEl, entry.group, updatedRange, entry.rowContext, entry.renderRow, false);
+        restoreRowAnchor(wrapper, entry.rowsEl, anchor);
+        wrapperState.lastScrollTop = Number(wrapper.scrollTop || 0);
+        restoreFocusedKeyInRows(entry.rowsEl, focusedKey);
+        break;
+      }
+    };
+    if (lifecycle && typeof lifecycle.listen === "function") {
+      lifecycle.listen(wrapper, "scroll", onScroll, { passive: true });
+    } else if (typeof wrapper.addEventListener === "function") {
+      wrapper.addEventListener("scroll", onScroll, { passive: true });
+    }
+  }
+  wrapperState.document = document;
+  wrapperState.lastScrollTop = Number(wrapper.scrollTop || 0);
+  return wrapperState;
+}
+
 // Draw the sections into `container`, keeping `.thread-list-primary` (Needs
 // you, Pinned, Recent) and `.thread-list-settled` (Snoozed, Dismissed) alive
 // across redraws so each scrolling container preserves its scrollTop
-// (plan review C01). `onToggle(id, collapsed)` is optional.
-export function renderThreadSections({ document, container, groups, collapse, renderRow, onToggle }) {
-  const buildSection = group => {
+// (plan review C01). Sections with <= 40 rows render unchanged; larger sections
+// render a bounded sliding window (max 50 rows, sliding in chunks of 25 on
+// scroll). `onToggle(id, collapsed)` is optional.
+export function renderThreadSections({
+  document,
+  container,
+  groups,
+  collapse,
+  renderRow,
+  onToggle,
+  lifecycle = null,
+  activeSessionKey = "",
+  focusedSessionKey = "",
+  editingSessionKey = "",
+}) {
+  const containerState = getContainerWindowState(container);
+  const presentGroupIds = new Set(groups.map(group => group.id));
+  for (const savedId of [...containerState.windows.keys()]) {
+    if (!presentGroupIds.has(savedId)) {
+      containerState.windows.delete(savedId);
+    }
+  }
+  const activeKey = String(activeSessionKey || "");
+  const activeChanged = Boolean(activeKey && activeKey !== containerState.lastActiveKey);
+  containerState.lastActiveKey = activeKey;
+  const ensureKeys = [
+    String(editingSessionKey || ""),
+    String(focusedSessionKey || ""),
+    activeChanged ? activeKey : "",
+  ].filter(Boolean);
+
+  const revealTargets = [];
+
+  const buildSection = (group, wrapper, wrapperRegistry) => {
     const compact = isSettledSection(group.id);
     const section = document.createElement("section");
     section.className = "thread-section is-" + group.id.replace(/_/g, "-");
@@ -523,13 +888,57 @@ export function renderThreadSections({ document, container, groups, collapse, re
     rows.className = "thread-section-rows";
     rows.hidden = collapsed;
     const rowContext = { compact, sectionId: group.id };
-    group.threads.forEach(thread => rows.appendChild(renderRow(thread, rowContext)));
+
+    const previousRange = collapsed ? null : (containerState.windows.get(group.id) || null);
+    const range = computeSectionWindowRange(group.threads, previousRange, { ensureKeys });
+    if (range.windowed && !collapsed) {
+      containerState.windows.set(group.id, { start: range.start, end: range.end });
+    } else {
+      containerState.windows.delete(group.id);
+    }
+    populateSectionRows(rows, group, range, rowContext, renderRow, collapsed);
+    if (!collapsed && range.windowed && activeChanged && range.shiftedForKey === activeKey) {
+      revealTargets.push({ wrapper, rowsEl: rows, sessionKey: activeKey });
+    }
+
+    const sectionRecord = { group, rowsEl: rows, rowContext, renderRow, collapsed };
+    if (wrapperRegistry) {
+      wrapperRegistry.set(group.id, sectionRecord);
+    }
+
     // Opening or closing a section changes nothing else, so it happens in
     // place: the header keeps keyboard focus (plan review C18).
     header.addEventListener("click", () => {
       const nowCollapsed = collapse.toggle(group.id);
+      sectionRecord.collapsed = nowCollapsed;
       rows.hidden = nowCollapsed;
       header.setAttribute("aria-expanded", nowCollapsed ? "false" : "true");
+      if (range.windowed) {
+        if (nowCollapsed) {
+          // Drop saved start>0 on collapse so re-expanding starts cleanly at 0
+          // (or reveals the active row) instead of stranding 0..start-1 above scrollTop=0 (F2).
+          containerState.windows.delete(group.id);
+          populateSectionRows(
+            rows,
+            group,
+            { start: 0, end: 0, total: group.threads.length, windowed: true },
+            rowContext,
+            renderRow,
+            true,
+          );
+        } else {
+          const currentRange = computeSectionWindowRange(
+            group.threads,
+            null,
+            { ensureKeys: activeKey ? [activeKey] : [] },
+          );
+          containerState.windows.set(group.id, { start: currentRange.start, end: currentRange.end });
+          populateSectionRows(rows, group, currentRange, rowContext, renderRow, false);
+          if (currentRange.start > 0 && currentRange.shiftedForKey === activeKey) {
+            revealRowInWrapper(wrapper, rows, activeKey);
+          }
+        }
+      }
       if (onToggle) onToggle(group.id, nowCollapsed);
     });
     section.append(header, rows);
@@ -552,8 +961,12 @@ export function renderThreadSections({ document, container, groups, collapse, re
       primary.className = "thread-list-primary";
       if (settled) container.insertBefore(primary, settled);
       else container.appendChild(primary);
+      // Fresh wrapper starts at scrollTop=0; clear any stale non-zero windows (F2).
+      primaryGroups.forEach(group => containerState.windows.delete(group.id));
     }
-    primary.replaceChildren(...primaryGroups.map(buildSection));
+    const primaryState = attachWrapperScrollWindowing(primary, containerState, document, lifecycle);
+    primaryState.sections.clear();
+    primary.replaceChildren(...primaryGroups.map(group => buildSection(group, primary, primaryState.sections)));
   } else if (primary) {
     primary.remove();
     primary = null;
@@ -564,9 +977,21 @@ export function renderThreadSections({ document, container, groups, collapse, re
       settled = document.createElement("div");
       settled.className = "thread-list-settled";
       container.appendChild(settled);
+      // Fresh wrapper starts at scrollTop=0; clear any stale non-zero windows (F2).
+      settledGroups.forEach(group => containerState.windows.delete(group.id));
     }
-    settled.replaceChildren(...settledGroups.map(buildSection));
+    const settledState = attachWrapperScrollWindowing(settled, containerState, document, lifecycle);
+    settledState.sections.clear();
+    settled.replaceChildren(...settledGroups.map(group => buildSection(group, settled, settledState.sections)));
   } else if (settled) {
     settled.remove();
   }
+
+  // When a newly active thread shifted a large section's window (e.g. restored
+  // selection at row 110 of 120), scroll only the list wrapper itself so the
+  // row is visible and upward scrolling reaches row 0, without scrolling
+  // ancestor containers or the document on narrow stacked layouts (C21, C22).
+  revealTargets.forEach(({ wrapper, rowsEl, sessionKey }) => {
+    revealRowInWrapper(wrapper, rowsEl, sessionKey);
+  });
 }

@@ -7099,6 +7099,13 @@ body.is-theme-customizing {
   padding: 18px;
 }
 
+.chat-transcript-stage {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
 .message-list {
   display: grid;
   align-content: start;
@@ -7106,6 +7113,75 @@ body.is-theme-customizing {
   min-height: 0;
   overflow: auto;
   padding: 4px 4px 18px;
+}
+
+.broker-card-offwindow {
+  display: none;
+}
+
+.jump-to-latest-button {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid #043e5d;
+  border-radius: 999px;
+  background: #075985;
+  color: #ffffff;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1.25;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(4, 30, 48, 0.28);
+}
+
+.jump-to-latest-button[hidden] {
+  display: none;
+}
+
+.jump-to-latest-button:hover {
+  background: #06486b;
+}
+
+.jump-to-latest-button:focus-visible {
+  outline: 2px solid #0284c7;
+  outline-offset: 2px;
+}
+
+.jump-to-latest-button.has-unread {
+  background: #8a4508;
+  border-color: #632f04;
+  color: #ffffff;
+}
+
+.jump-to-latest-button.has-unread:hover {
+  background: #733906;
+}
+
+:root[data-color-mode="dark"] .jump-to-latest-button {
+  background: #1f2e3f;
+  border-color: #6bc6ee;
+  color: #f0f6fc;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-color-mode="dark"] .jump-to-latest-button:hover {
+  background: #283b50;
+}
+
+:root[data-color-mode="dark"] .jump-to-latest-button.has-unread {
+  background: #3d2c12;
+  border-color: #e8c27a;
+  color: #fbe6be;
+}
+
+:root[data-color-mode="dark"] .jump-to-latest-button.has-unread:hover {
+  background: #4e3918;
 }
 
 .message-empty {
@@ -10630,8 +10706,8 @@ dialog::after {
    no-preference and :root[data-ui-motion="on"]. */
 .live-progress-bubble {
   justify-self: start;
-  width: min(740px, 88%);
-  max-width: min(875px, 88%);
+  width: min(814px, 92%);
+  max-width: min(875px, 92%);
   display: grid;
   gap: 8px;
   padding: 11px 14px;
@@ -10642,6 +10718,10 @@ dialog::after {
   font-size: 0.86rem;
   line-height: 1.42;
   backdrop-filter: blur(8px) saturate(112%);
+}
+
+.live-progress-bubble.live-progress-offwindow {
+  display: none;
 }
 
 .live-progress-header {
@@ -10768,8 +10848,20 @@ dialog::after {
 }
 
 .live-progress-step-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.live-progress-step-elapsed {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 0.76rem;
+  font-weight: 640;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #2d4354;
 }
 
 /* Dark metallic theme overrides (WCAG AA >= 4.5:1 text, >= 3:1 border/icons).
@@ -10816,6 +10908,10 @@ dialog::after {
 
 :root[data-color-mode="dark"] .live-progress-step-icon {
   color: #cedae6;
+}
+
+:root[data-color-mode="dark"] .live-progress-step-elapsed {
+  color: #c7d3e0;
 }
 
 @media (prefers-reduced-motion: no-preference) {

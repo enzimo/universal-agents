@@ -10,6 +10,10 @@ import {
   SETTLED_SECTIONS,
   THREAD_MONOGRAM_PALETTE,
   THREAD_SECTION,
+  THREAD_SECTION_WINDOW_CHUNK,
+  THREAD_SECTION_WINDOW_SIZE,
+  THREAD_SECTION_WINDOW_THRESHOLD,
+  computeSectionWindowRange,
   createSectionCollapse,
   defaultThread,
   formatLiveClaims,
@@ -24,6 +28,8 @@ import {
   renderSectionIcon,
   renderThreadMonogram,
   renderThreadSections,
+  resetThreadSectionWindows,
+  slideSectionWindow,
   snoozeChoices,
   threadDetail,
   threadMonogram,
@@ -444,4 +450,535 @@ test("styles.css applies paired side rails on system bubbles, slate fill on live
   assert.match(css, /\.thread-preview-text\s*\{[^}]*line-clamp:\s*3;/s);
   assert.match(css, /\.thread-section-header\s*\{[^}]*color:\s*var\(--ocean\);/s);
   assert.match(css, /:root\[data-color-mode="dark"\]\s+\.thread-section-header\s*\{[^}]*color:\s*#6bc6ee;/s);
+});
+
+test("Feature 3: sections <= 40 rows render unchanged while sections > 40 rows mount <= 50 rows and slide in 25-row chunks", () => {
+  assert.equal(THREAD_SECTION_WINDOW_THRESHOLD, 40);
+  assert.equal(THREAD_SECTION_WINDOW_SIZE, 50);
+  assert.equal(THREAD_SECTION_WINDOW_CHUNK, 25);
+
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "windowing");
+  const makeRow = item => {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    const btn = document.createElement("button");
+    btn.className = "thread-button";
+    btn.textContent = item.id;
+    btn.focus = () => { document.activeElement = btn; };
+    row.appendChild(btn);
+    return row;
+  };
+
+  // Normal section (exactly 40 rows) renders all 40 rows with no window metadata.
+  const normalThreads = Array.from({ length: 40 }, (_, i) =>
+    thread(`norm-${i}`, { lastActivityAt: 10000 - i }),
+  );
+  renderThreadSections({
+    document, container, groups: groupThreadSections(normalThreads), collapse, renderRow: makeRow,
+  });
+  const normalRowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(normalRowsEl.children.length, 40);
+  assert.equal(normalRowsEl.dataset.windowTotal, undefined);
+
+  // Large Recent (120 rows) + large collapsed Dismissed (380 rows).
+  const largeRecent = Array.from({ length: 120 }, (_, i) =>
+    thread(`rec-${i}`, { lastActivityAt: 20000 - i }),
+  );
+  const largeDismissed = Array.from({ length: 380 }, (_, i) =>
+    thread(`dis-${i}`, { listState: LIST_STATE.DISMISSED, lastActivityAt: 10000 - i }),
+  );
+  const largeGroups = groupThreadSections([...largeRecent, ...largeDismissed]);
+  renderThreadSections({
+    document, container, groups: largeGroups, collapse, renderRow: makeRow,
+    activeSessionKey: "rec-0",
+  });
+
+  const primary = byClass(container, "thread-list-primary")[0];
+  const settled = byClass(container, "thread-list-settled")[0];
+  const recentRows = byClass(primary, "thread-section-rows")[0];
+  const dismissedSection = byClass(settled, "thread-section")[0];
+  const dismissedRows = byClass(dismissedSection, "thread-section-rows")[0];
+  const dismissedCount = byClass(dismissedSection, "thread-section-count")[0];
+
+  assert.equal(recentRows.children.length, 50);
+  assert.equal(recentRows.dataset.windowStart, "0");
+  assert.equal(recentRows.dataset.windowEnd, "50");
+  assert.equal(recentRows.dataset.windowTotal, "120");
+  assert.equal(dismissedCount.textContent, "380", "header always shows full count");
+  assert.equal(dismissedRows.hidden, true);
+  assert.equal(dismissedRows.children.length, 0, "collapsed large section mounts 0 rows");
+
+  // Expanding Dismissed mounts <= 50 rows in place while keeping header count 380.
+  const dismissedHeader = byClass(dismissedSection, "thread-section-header")[0];
+  dismissedHeader.dispatchEvent(new Event("click"));
+  assert.equal(dismissedRows.hidden, false);
+  assert.equal(dismissedRows.children.length, 50);
+  assert.equal(dismissedRows.dataset.windowStart, "0");
+  assert.equal(dismissedRows.dataset.windowEnd, "50");
+
+  // Scrolling down near bottom inside .thread-list-primary slides Recent by 25 rows.
+  primary.clientHeight = 400;
+  primary.scrollHeight = 2000;
+  primary.scrollTop = 1520; // distance from bottom = 80 <= 180
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.children.length, 50);
+  assert.equal(recentRows.dataset.windowStart, "25");
+  assert.equal(recentRows.dataset.windowEnd, "75");
+  assert.equal(recentRows.children[0].dataset.sessionKey, "rec-25");
+
+  // Scroll down once more -> [50, 100).
+  primary.scrollTop = 1560;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "50");
+  assert.equal(recentRows.dataset.windowEnd, "100");
+
+  // Scroll up near top -> slides back up by 25 to [25, 75).
+  primary.scrollTop = 80;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "25");
+  assert.equal(recentRows.dataset.windowEnd, "75");
+
+  // Selecting an active thread outside the current window brings it into the mounted
+  // window and scrolls only the wrapper (never scrollIntoView) so it is visible (C21, C22).
+  let scrollIntoViewCalls = 0;
+  primary.getBoundingClientRect = () => ({ top: 0, bottom: 400, height: 400 });
+  const trackingRow = item => {
+    const row = makeRow(item);
+    row.scrollIntoView = () => { scrollIntoViewCalls += 1; };
+    row.getBoundingClientRect = () => {
+      const rowsEl = byClass(primary, "thread-section-rows")[0];
+      const idx = rowsEl ? rowsEl.children.indexOf(row) : -1;
+      const top = 30 + Math.max(0, idx) * 40 - Number(primary.scrollTop || 0);
+      return { top, bottom: top + 40, height: 40 };
+    };
+    return row;
+  };
+  renderThreadSections({
+    document, container, groups: largeGroups, collapse, renderRow: trackingRow,
+    activeSessionKey: "rec-110",
+  });
+  const updatedRecentRows = byClass(primary, "thread-section-rows")[0];
+  assert.equal(updatedRecentRows.children.length, 50);
+  const activeRowEl = updatedRecentRows.children.find(row => row.dataset.sessionKey === "rec-110");
+  assert.ok(activeRowEl, "newly selected active row is visible inside the mounted window");
+  assert.equal(scrollIntoViewCalls, 0, "C22: wrapper scrollTop is adjusted directly without scrollIntoView");
+  const activeRect = activeRowEl.getBoundingClientRect();
+  assert.ok(activeRect.top >= 0 && activeRect.bottom <= 400, "active row lies inside wrapper viewport");
+  const revealedScrollTop = primary.scrollTop;
+  assert.ok(revealedScrollTop > 80, "wrapper scrollTop moved down to reveal deep active row");
+
+  // Routine redraw with unchanged activeSessionKey preserves scrollTop without re-scrolling.
+  renderThreadSections({
+    document, container, groups: largeGroups, collapse, renderRow: trackingRow,
+    activeSessionKey: "rec-110",
+  });
+  assert.equal(scrollIntoViewCalls, 0);
+  assert.equal(primary.scrollTop, revealedScrollTop);
+
+  // Pure range and slide helpers check boundary clamping cleanly.
+  assert.deepEqual(slideSectionWindow({ start: 0, end: 50 }, 120, "up"), { moved: false, start: 0, end: 50 });
+  assert.deepEqual(slideSectionWindow({ start: 70, end: 120 }, 120, "down"), { moved: false, start: 70, end: 120 });
+  assert.equal(computeSectionWindowRange(normalThreads).windowed, false);
+});
+
+test("C07(d): crossing the 40-row threshold in either direction keeps the focused row mounted", () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "threshold-cross");
+  const makeRow = item => {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    const btn = document.createElement("button");
+    btn.className = "thread-button";
+    btn.textContent = item.id;
+    row.appendChild(btn);
+    return row;
+  };
+
+  // Start at 40 rows (unwindowed), focus row-35 (near the bottom).
+  const forty = Array.from({ length: 40 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(forty), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-35",
+  });
+  let rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 40);
+  assert.equal(rowsEl.dataset.windowTotal, undefined);
+
+  // Grow to 75 rows (crossing >40 upward) while row-60 is focused -> windowed to 50 rows containing row-60.
+  const seventyFive = Array.from({ length: 75 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(seventyFive), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-60",
+  });
+  rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 50);
+  assert.equal(rowsEl.dataset.windowTotal, "75");
+  assert.ok(rowsEl.children.some(row => row.dataset.sessionKey === "row-60"));
+
+  // Shrink back to 38 rows (crossing <=40 downward) while row-20 is focused -> unwindowed, all 38 mounted.
+  const thirtyEight = Array.from({ length: 38 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(thirtyEight), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-20",
+  });
+  rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 38);
+  assert.equal(rowsEl.dataset.windowTotal, undefined);
+  assert.ok(rowsEl.children.some(row => row.dataset.sessionKey === "row-20"));
+});
+
+test("C20 & C21 layout shim: Home from Dismissed keeps Snoozed visible, scroll-up preserves anchor offset, and first-draw reveals deep active row", () => {
+  const ROW_H = 40;
+  const HEADER_H = 30;
+  const VIEW_H = 400;
+
+  function attachLayout(wrapper) {
+    wrapper.clientHeight = VIEW_H;
+    wrapper.scrollTop = Number(wrapper.scrollTop || 0);
+    wrapper.getBoundingClientRect = () => ({ top: 0, bottom: VIEW_H, height: VIEW_H });
+
+    function computePositions() {
+      let y = 0;
+      const positions = new Map();
+      for (const section of wrapper.children) {
+        const header = section.children[0];
+        const rowsEl = section.children[1];
+        positions.set(header, { top: y, height: HEADER_H });
+        y += HEADER_H;
+        if (!rowsEl.hidden) {
+          const rowsStart = y;
+          for (const row of rowsEl.children) {
+            positions.set(row, { top: y, height: ROW_H });
+            y += ROW_H;
+          }
+          positions.set(rowsEl, { top: rowsStart, height: y - rowsStart });
+        } else {
+          positions.set(rowsEl, { top: y, height: 0 });
+        }
+      }
+      wrapper.scrollHeight = y;
+      return positions;
+    }
+
+    function wireNode(node) {
+      node.getBoundingClientRect = () => {
+        const pos = computePositions().get(node) || { top: 0, height: 0 };
+        const top = pos.top - Number(wrapper.scrollTop || 0);
+        return { top, bottom: top + pos.height, height: pos.height };
+      };
+      node.scrollIntoView = () => {
+        const pos = computePositions().get(node);
+        if (!pos) return;
+        const top = pos.top - Number(wrapper.scrollTop || 0);
+        if (top < 0) {
+          wrapper.scrollTop = pos.top;
+        } else if (top + pos.height > VIEW_H) {
+          wrapper.scrollTop = Math.max(0, pos.top + pos.height - VIEW_H);
+        }
+      };
+    }
+
+    return { wireAll() {
+      for (const section of wrapper.children) {
+        wireNode(section.children[0]);
+        wireNode(section.children[1]);
+        for (const row of section.children[1].children) wireNode(row);
+      }
+    } };
+  }
+
+  // (a) C20 Home jump: Snoozed (10 rows, 400px) above expanded Dismissed (120 rows at [50, 100)).
+  const documentA = fakeDocument();
+  const containerA = documentA.createElement("div");
+  const storageA = memoryStorage({
+    c20: JSON.stringify({ snoozed: false, dismissed: false }),
+  });
+  const collapseA = createSectionCollapse(storageA, "c20");
+  let settledLayout = null;
+  const makeRowA = item => {
+    const row = documentA.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    row.textContent = item.id;
+    return row;
+  };
+  const snoozed = Array.from({ length: 10 }, (_, i) =>
+    thread(`snz-${i}`, { listState: LIST_STATE.SNOOZED, lastActivityAt: 10000 - i }),
+  );
+  const dismissed = Array.from({ length: 120 }, (_, i) =>
+    thread(`dis-${i}`, { listState: LIST_STATE.DISMISSED, lastActivityAt: 5000 - i }),
+  );
+  renderThreadSections({
+    document: documentA, container: containerA, groups: groupThreadSections([...snoozed, ...dismissed]),
+    collapse: collapseA, renderRow: makeRowA,
+  });
+  const settled = byClass(containerA, "thread-list-settled")[0];
+  settledLayout = attachLayout(settled);
+  settledLayout.wireAll();
+
+  // Scroll down twice through Dismissed to reach [50, 100).
+  settled.scrollTop = 2000;
+  settled.dispatchEvent(new Event("scroll"));
+  settledLayout.wireAll();
+  settled.scrollTop = 2100;
+  settled.dispatchEvent(new Event("scroll"));
+  settledLayout.wireAll();
+  const dismissedRows = byClass(settled, "thread-section-rows")[1];
+  assert.equal(dismissedRows.dataset.windowStart, "50");
+  assert.equal(dismissedRows.dataset.windowEnd, "100");
+
+  // Press Home (scrollTop = 0): Snoozed stays visible at scrollTop === 0, and
+  // off-screen Dismissed resets cleanly to [0, 50) without yanking scrollTop.
+  settled.scrollTop = 0;
+  settled.dispatchEvent(new Event("scroll"));
+  settledLayout.wireAll();
+  assert.equal(settled.scrollTop, 0, "Home jump must keep scrollTop at 0 with Snoozed visible");
+  assert.equal(dismissedRows.dataset.windowStart, "0");
+  assert.equal(dismissedRows.dataset.windowEnd, "50");
+
+  // (b) C20 step-by-step scroll up through Recent preserves visible anchor row's screen offset.
+  const documentB = fakeDocument();
+  const containerB = documentB.createElement("div");
+  const collapseB = createSectionCollapse(memoryStorage(), "c20b");
+  const recent = Array.from({ length: 120 }, (_, i) => thread(`rec-${i}`, { lastActivityAt: 20000 - i }));
+  let primary = null;
+  let primaryLayout = null;
+  const makeRowB = item => {
+    const row = documentB.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    row.textContent = item.id;
+    row.getBoundingClientRect = () => {
+      if (!primary) return { top: 0, bottom: 0, height: 0 };
+      const rowsEl = byClass(primary, "thread-section-rows")[0];
+      const idx = rowsEl.children.indexOf(row);
+      const top = HEADER_H + idx * ROW_H - Number(primary.scrollTop || 0);
+      return { top, bottom: top + ROW_H, height: ROW_H };
+    };
+    return row;
+  };
+  renderThreadSections({
+    document: documentB, container: containerB, groups: groupThreadSections(recent),
+    collapse: collapseB, renderRow: makeRowB,
+  });
+  primary = byClass(containerB, "thread-list-primary")[0];
+  primaryLayout = attachLayout(primary);
+  primaryLayout.wireAll();
+
+  // Slide down twice to [50, 100).
+  primary.scrollTop = 1600;
+  primary.dispatchEvent(new Event("scroll"));
+  primary.scrollTop = 1650;
+  primary.dispatchEvent(new Event("scroll"));
+  const recentRows = byClass(primary, "thread-section-rows")[0];
+  assert.equal(recentRows.dataset.windowStart, "50");
+
+  // Step up near the top of [50, 100): row rec-52 sits at y = 30 + 2*40 - 100 = 10px before slide.
+  primary.scrollTop = 100;
+  const beforeRow = recentRows.children.find(r => r.dataset.sessionKey === "rec-52");
+  const beforeOffset = beforeRow.getBoundingClientRect().top;
+  assert.equal(beforeOffset, 10);
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "25");
+  const afterRow = recentRows.children.find(r => r.dataset.sessionKey === "rec-52");
+  assert.ok(afterRow, "anchor row stays mounted after upward slide");
+  assert.equal(afterRow.getBoundingClientRect().top, beforeOffset, "anchor row keeps exact screen offset");
+
+  // Pressing Home (scrollTop = 0) from [25, 75) resets directly to [0, 50) without bouncing back down.
+  primary.scrollTop = 0;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(primary.scrollTop, 0, "Home jump in Recent keeps scrollTop at 0");
+  assert.equal(recentRows.dataset.windowStart, "0");
+  assert.equal(recentRows.dataset.windowEnd, "50");
+
+  // (c) C21 + C22 first draw with restored selection at row 110 of 120 brings rec-110 into view
+  // by adjusting wrapper.scrollTop directly (never scrollIntoView, so narrow stacked layouts do
+  // not scroll the document away from the composer).
+  const documentC = fakeDocument();
+  const origCreateC = documentC.createElement;
+  documentC.createElement = tag => {
+    const el = origCreateC(tag);
+    el.getBoundingClientRect = () => (
+      el.className === "thread-list-primary"
+        ? { top: 0, bottom: VIEW_H, height: VIEW_H }
+        : { top: 0, bottom: 0, height: 0 }
+    );
+    return el;
+  };
+  const containerC = documentC.createElement("div");
+  const collapseC = createSectionCollapse(memoryStorage(), "c21");
+  let scrollIntoViewCalledC = false;
+  const makeRowC = item => {
+    const row = documentC.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    row.textContent = item.id;
+    row.scrollIntoView = () => { scrollIntoViewCalledC = true; };
+    row.getBoundingClientRect = () => {
+      const p = byClass(containerC, "thread-list-primary")[0];
+      const rowsEl = p ? byClass(p, "thread-section-rows")[0] : null;
+      const idx = rowsEl ? rowsEl.children.indexOf(row) : -1;
+      const top = HEADER_H + Math.max(0, idx) * ROW_H - Number((p && p.scrollTop) || 0);
+      return { top, bottom: top + ROW_H, height: ROW_H };
+    };
+    return row;
+  };
+  renderThreadSections({
+    document: documentC, container: containerC, groups: groupThreadSections(recent),
+    collapse: collapseC, renderRow: makeRowC, activeSessionKey: "rec-110",
+  });
+  const primaryC = byClass(containerC, "thread-list-primary")[0];
+  const rowsC = byClass(primaryC, "thread-section-rows")[0];
+  const activeRowC = rowsC.children.find(r => r.dataset.sessionKey === "rec-110");
+  assert.ok(activeRowC, "first draw mounts deep restored active row");
+  assert.equal(scrollIntoViewCalledC, false, "C22: first-draw reveal never calls scrollIntoView");
+  assert.ok(primaryC.scrollTop > 0, "scrollTop moves past 0 so user can scroll upward to rec-0");
+  const activeBoxC = activeRowC.getBoundingClientRect();
+  assert.ok(activeBoxC.top >= 0 && activeBoxC.bottom <= VIEW_H, "deep active row is scrolled into wrapper view");
+
+  // Switching from deep rec-110 back to rec-0 at the top shifts window to [0, 50)
+  // and scrolls wrapper.scrollTop upward directly without calling scrollIntoView (C22).
+  renderThreadSections({
+    document: documentC, container: containerC, groups: groupThreadSections(recent),
+    collapse: collapseC, renderRow: makeRowC, activeSessionKey: "rec-0",
+  });
+  const topRowC = byClass(primaryC, "thread-section-rows")[0].children.find(r => r.dataset.sessionKey === "rec-0");
+  assert.ok(topRowC, "top active row is mounted after window shift");
+  assert.equal(scrollIntoViewCalledC, false, "C22: upward reveal also avoids scrollIntoView");
+  const topBoxC = topRowC.getBoundingClientRect();
+  assert.ok(topBoxC.top >= 0 && topBoxC.bottom <= VIEW_H, "top active row is visible inside wrapper");
+});
+
+test("F2 & F5: collapse/re-expand, wrapper rebuild, sign-out reset, and Home focus preservation", () => {
+  const ROW_H = 40;
+  const HEADER_H = 30;
+  const VIEW_H = 400;
+
+  const document = fakeDocument();
+  const origCreate = document.createElement;
+  document.createElement = tag => {
+    const el = origCreate(tag);
+    el.getBoundingClientRect = () => (
+      el.className === "thread-list-primary" || el.className === "thread-list-settled"
+        ? { top: 0, bottom: VIEW_H, height: VIEW_H }
+        : { top: 0, bottom: 0, height: 0 }
+    );
+    return el;
+  };
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage({ f2: JSON.stringify({ dismissed: false }) }), "f2");
+  let scrollIntoViewCalls = 0;
+
+  const makeRow = item => {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    const btn = document.createElement("button");
+    btn.className = "thread-button";
+    btn.textContent = item.id;
+    btn.focus = () => { document.activeElement = btn; };
+    row.scrollIntoView = () => { scrollIntoViewCalls += 1; };
+    row.getBoundingClientRect = () => {
+      const wrapper = byClass(container, "thread-list-primary")[0] || byClass(container, "thread-list-settled")[0];
+      const rowsEl = row.parentNode;
+      const idx = rowsEl ? rowsEl.children.indexOf(row) : -1;
+      const top = HEADER_H + Math.max(0, idx) * ROW_H - Number((wrapper && wrapper.scrollTop) || 0);
+      return { top, bottom: top + ROW_H, height: ROW_H };
+    };
+    row.appendChild(btn);
+    return row;
+  };
+
+  // (1) F5: Home jump (scrollTop = 0) from [25, 75) preserves keyboard focus on row 30 remaining in [0, 50).
+  const recent = Array.from({ length: 120 }, (_, i) => thread(`rec-${i}`, { lastActivityAt: 20000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(recent), collapse, renderRow: makeRow,
+  });
+  const primary = byClass(container, "thread-list-primary")[0];
+  primary.clientHeight = VIEW_H;
+  primary.scrollHeight = 2030;
+  primary.scrollTop = 1600;
+  primary.dispatchEvent(new Event("scroll"));
+  const recentRows = byClass(primary, "thread-section-rows")[0];
+  assert.equal(recentRows.dataset.windowStart, "25");
+  const row30Btn = recentRows.children.find(r => r.dataset.sessionKey === "rec-30").children[0];
+  row30Btn.focus();
+  assert.equal(document.activeElement, row30Btn);
+
+  primary.scrollTop = 0;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "0");
+  assert.equal(recentRows.dataset.windowEnd, "50");
+  const rebuiltRow30Btn = recentRows.children.find(r => r.dataset.sessionKey === "rec-30").children[0];
+  assert.equal(document.activeElement, rebuiltRow30Btn, "F5: focus stays on row 30 across silent reset to [0, 50)");
+
+  // (2) F2 collapse/re-expand: scroll Recent to [50, 100), collapse and re-expand -> starts at [0, 50)
+  // rather than stranding rows 0..49 above scrollTop=0.
+  primary.scrollTop = 1600;
+  primary.dispatchEvent(new Event("scroll"));
+  primary.scrollTop = 1650;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "50");
+  const header = byClass(primary, "thread-section-header")[0];
+  header.dispatchEvent(new Event("click")); // collapse
+  assert.equal(recentRows.hidden, true);
+  assert.equal(recentRows.children.length, 0);
+  primary.scrollTop = 0;
+  header.dispatchEvent(new Event("click")); // re-expand
+  assert.equal(recentRows.hidden, false);
+  assert.equal(recentRows.dataset.windowStart, "0", "F2: re-expanding cleared section starts at 0");
+  assert.equal(recentRows.dataset.windowEnd, "50");
+
+  // (2b) F2 collapse/re-expand with a deep activeKey reveals it directly via wrapper.scrollTop (C22).
+  renderThreadSections({
+    document, container, groups: groupThreadSections(recent), collapse, renderRow: makeRow,
+    activeSessionKey: "rec-110",
+  });
+  const header2 = byClass(primary, "thread-section-header")[0];
+  const recentRows2 = byClass(primary, "thread-section-rows")[0];
+  header2.dispatchEvent(new Event("click")); // collapse
+  primary.scrollTop = 0;
+  header2.dispatchEvent(new Event("click")); // re-expand with active rec-110
+  assert.ok(Number(recentRows2.dataset.windowStart) > 0);
+  assert.ok(primary.scrollTop > 0, "F2: expanding with deep activeKey adjusts wrapper.scrollTop directly");
+  assert.equal(scrollIntoViewCalls, 0, "F2/C22: expand reveal does not call scrollIntoView");
+
+  // (3) F2 sign-out / new-user sign-in on same container: resetThreadSectionWindows + fresh wrapper reset.
+  primary.scrollTop = 1600;
+  primary.dispatchEvent(new Event("scroll"));
+  resetThreadSectionWindows(container);
+  container.replaceChildren();
+  const userBRecent = Array.from({ length: 100 }, (_, i) => thread(`userb-${i}`, { lastActivityAt: 30000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(userBRecent),
+    collapse: createSectionCollapse(memoryStorage(), "f2-userb"),
+    renderRow: makeRow,
+    activeSessionKey: "userb-0",
+  });
+  const primaryB = byClass(container, "thread-list-primary")[0];
+  const rowsB = byClass(primaryB, "thread-section-rows")[0];
+  assert.equal(rowsB.dataset.windowStart, "0", "F2: User B starts at windowStart=0 after sign-out reset");
+  assert.equal(rowsB.dataset.windowEnd, "50");
+  assert.equal(rowsB.children[0].dataset.sessionKey, "userb-0");
+
+  // (4) F2 fresh wrapper rebuild without explicit resetThreadSectionWindows also clears stale non-zero windows.
+  primaryB.clientHeight = VIEW_H;
+  primaryB.scrollHeight = 2030;
+  primaryB.scrollTop = 1600;
+  primaryB.dispatchEvent(new Event("scroll"));
+  assert.equal(rowsB.dataset.windowStart, "25");
+  container.replaceChildren(); // simulates empty list / wrapper teardown
+  renderThreadSections({
+    document, container, groups: groupThreadSections(userBRecent),
+    collapse: createSectionCollapse(memoryStorage(), "f2-rebuild"),
+    renderRow: makeRow,
+    activeSessionKey: "userb-0",
+  });
+  const rebuiltRows = byClass(container, "thread-section-rows")[0];
+  assert.equal(rebuiltRows.dataset.windowStart, "0", "F2: newly created wrapper clears stale non-zero window");
 });

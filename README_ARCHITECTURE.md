@@ -10003,7 +10003,7 @@ frames, and adds zero-turn fixed-message reminders:
 
 ### Web Chat Live Working Status Bubble
 
-- **TeamLead-only thinking emission (`custom_messages/enums.py`, `custom_agents/activity_callbacks.py`, `custom_agents/sdk/strands/turn.py`):**
+- **TeamLead-only thinking emission & waiting deduplication (`custom_messages/enums.py`, `custom_agents/activity_callbacks.py`, `custom_agents/task_manager.py`, `custom_agents/sdk/strands/turn.py`):**
   `TaskActivityType.THINKING` is emitted strictly when `is_team_lead=True`
   (workers never emit thinking events). `ActivityPhaseCallbackHandler` reads
   only Strands `reasoningText` chunks, debounces to at least `1.5 s` per
@@ -10012,10 +10012,19 @@ frames, and adds zero-turn fixed-message reminders:
   sanitizes every chunk with a rolling raw look-back window through
   `knowledge_base.sensitive_content.SensitiveContentRules` (dropping and
   suppressing the remainder of the model message on any blocked secret or
-  sensitive finding without logging raw text). Events are written with
-  `user_visible=False` so team-wide activity dashboards never show them. Models
-  that do not emit `reasoningText` produce no `THINKING` events; users still
-  see TeamLead tool phases and delegation counters without any prose fallback.
+  sensitive finding without logging raw text). After scanning and look-back
+  updates, `_truncate_thinking_text` normalizes excessive ellipsis punctuation
+  (such as `trip....` or `.…`) and tool-start forced flushes suppress tiny
+  incomplete trailing fragments (`< 3` words and `< 15` chars without terminal
+  sentence punctuation) while preserving short complete sentences. Events are
+  written with `user_visible=False` so team-wide activity dashboards never show
+  them. Models that do not emit `reasoningText` produce no `THINKING` events;
+  users still see TeamLead tool phases and delegation counters without any prose
+  fallback. `TaskManager` tracks `_last_waiting_activity_type` across
+  `update_main_task_state` and `add_task_query` so repeated `WAITING -> WAITING`
+  updates do not emit duplicate `WAITING_ON_AGENT` / `WAITING_ON_USER` events
+  while genuine wait-kind switches and resumed delegation rounds still emit once
+  (cleared on non-WAITING transitions, task release, and `_forget_task`).
 - **Activity Collector isolation and conversation-progress read (`storage/activity_collector_repository.py`, `activity_collector/service.py`):**
   All team-wide `/api/user/*` and `/api/admin/*` activity listings exclude
   `TaskActivityType.THINKING`, and ingests consisting solely of excluded types
@@ -10023,8 +10032,10 @@ frames, and adds zero-turn fixed-message reminders:
   `GET /api/user/conversation-progress` queries indexed `top_level_task_id`
   rows in SQL (`list_lead_progress_events` and `summarize_root_delegations`) to
   return TeamLead-only condensed steps (including TeamLead `DELEGATED` events
-  where `parent_task_id == root`) and direct-child delegation counts unaffected
-  by chatty worker events. **Residual collector-token boundary:** because
+  where `parent_task_id == root`), defensively collapsing consecutive
+  `WAITING_ON_AGENT` duplicates while preserving the earliest step id and
+  `created_at` timestamp, and direct-child delegation counts unaffected by
+  chatty worker events. **Residual collector-token boundary:** because
   `/api/user/conversation-progress` shares `ACTIVITY_COLLECTOR_USER_TOKEN` with
   other `/api/user/*` endpoints, any holder of that token can query it directly;
   Web Chat browsers never receive the collector token and always read through
@@ -10036,23 +10047,39 @@ frames, and adds zero-turn fixed-message reminders:
   Idle threads return `active=false` immediately with zero backend calls. For
   active threads, `WebChatLiveProgressService` coalesces concurrent polls per
   `(owner, session_key)` within a bounded `2 s` TTL cache, queries the activity
-  collector by running `top_level_task_id` (never `conversation_id`-only), calls
-  `tasks.progress` only when delegation is observed or the collector is
-  disabled/unreachable, ignores `tasks.progress` replies whose `root_task_id`
-  belongs to another open run in the same conversation, keeps sticky delegation
-  counts per root across transient `tasks.progress` failures, and throttles
-  backend outage warnings to once per minute per backend with the real failure
-  reason plus a single info log on recovery.
-- **Web Chat client (`assistant_gateway/onboarding_web/assets/chat_live_progress.mjs`, `chat_appearance.mjs`, `chat.js`, `styles.css`):**
+  collector by running `top_level_task_id` (never `conversation_id`-only),
+  defensively collapses consecutive `waiting_on_agent` steps before applying
+  `LIVE_PROGRESS_MAX_STEPS = 30`, calls `tasks.progress` only when delegation is
+  observed or the collector is disabled/unreachable, ignores `tasks.progress`
+  replies whose `root_task_id` belongs to another open run in the same
+  conversation, keeps sticky delegation counts per root across transient
+  `tasks.progress` failures, and throttles backend outage warnings to once per
+  minute per backend with the real failure reason plus a single info log on
+  recovery.
+- **Web Chat client (`assistant_gateway/onboarding_web/assets/chat_live_progress.mjs`, `chat_transcript_window.mjs`, `chat_transcript_view.mjs`, `chat_thread_list.mjs`, `chat_appearance.mjs`, `chat.js`, `chat.html`, `styles.css`):**
   Polls every `2 s` (exponential backoff `2 s -> 16 s` on failure) only while
   the per-browser **Live Working Status** toggle (`localStorage`, default ON,
   synced across tabs via `storage` events) is enabled, the user is signed in,
-  the tab is visible, and the viewed thread has active or open work. Renders
-  steps via `textContent` and static `createElementNS` SVG icons, preserves the
-  bubble node across interim-message re-renders via `replaceChildrenKeeping`,
-  and clears immediately on completion or toggle-off with `AbortController` and
-  generation gating.
+  the tab is visible, and the viewed thread has active or open work. Enforces
+  `LIVE_PROGRESS_MAX_STEPS = 30` on the client, renders `.live-progress-bubble`
+  10% wider (`min(814px, 92%)`), renders steps via `textContent` and static
+  `createElementNS` SVG icons, displays a 15-second elapsed duration timer
+  (`< 1m`, `1m`, `12m`, `1h 05m`) on the active collector-backed
+  `waiting_on_agent` step inside `aria-live="off"`, preserves the bubble node
+  across interim-message re-renders via `replaceChildrenKeeping`, and clears
+  immediately on completion or toggle-off with `AbortController` and generation
+  gating. Transcript and sidebar DOM/memory bounds are owned by
+  `chat_transcript_window.mjs` (registered in `WEB_CHAT_MODULE_ASSETS`, keeping
+  `#message-list` at `<= 60` mounted items sliding in `30`-item chunks, pinning
+  active `[data-broker-frame]` cards off-window without reloading, showing a
+  floating Jump to latest pill with keyboard focus return to `#message-input`,
+  trimming threads above `150` messages to recorded server `before_cursor` page
+  boundaries or tail re-hydration, and evicting older idle background threads
+  beyond a `3`-thread LRU) and `chat_thread_list.mjs` (bounding sidebar sections
+  with `> 40` rows to `<= 50` mounted rows sliding in `25`-row chunks).
 - **Verification:** `tests/test_activity_callbacks.py`,
   `tests/test_activity_collector.py`, `tests/test_web_chat_live_progress.py`,
-  `tests/chat_live_progress.test.mjs`, `tests/web_chat_thread_sync.test.cjs`,
-  and `tests/test_web_chat_live_progress_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+  `tests/chat_live_progress.test.mjs`, `tests/chat_transcript_window.test.mjs`,
+  `tests/chat_thread_list.test.mjs`, `tests/web_chat_thread_sync.test.cjs`,
+  `tests/test_web_chat_transcript_window_browser.py`, and
+  `tests/test_web_chat_live_progress_browser.py` (`RUN_CHROMIUM_TESTS=1`).

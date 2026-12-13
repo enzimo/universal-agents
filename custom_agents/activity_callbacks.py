@@ -32,6 +32,10 @@ _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 # flushed early before the rest of the token arrives (C11).
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
+_EXCESSIVE_ELLIPSIS_RE = re.compile(r"(?:\.+…+[.…]*|…+\.+[.…]*|\.{4,}|…{2,})")
+_MIN_FORCED_FRAGMENT_WORDS = 3
+_MIN_FORCED_FRAGMENT_CHARS = 15
+_SENTENCE_END_CHARS = (".", "!", "?")
 _TRAILING_SENSITIVE_TAIL_CHARS = 64
 # Unambiguous alternating pattern run on the bounded trailing slice so mid-sentence
 # timed flushes hold back partial payment cards or IBANs without any exponential
@@ -62,13 +66,31 @@ def _collapse_thinking_text(raw_text: Any) -> str:
 
 def _truncate_thinking_text(collapsed: str, *, max_chars: int) -> str:
     limit = max(20, int(max_chars))
-    if len(collapsed) <= limit:
-        return collapsed
-    cutoff = collapsed[: limit - 1]
+    normalized = _EXCESSIVE_ELLIPSIS_RE.sub("…", collapsed)
+    if len(normalized) <= limit:
+        return normalized
+    cutoff = normalized[: limit - 1]
     last_space = cutoff.rfind(" ")
     if last_space >= limit // 2:
         cutoff = cutoff[:last_space]
-    return cutoff.rstrip(" ,;:-") + "…"
+    trimmed = cutoff.rstrip(" ,;:-.…")
+    if not trimmed:
+        trimmed = cutoff.rstrip(" ")
+    return trimmed + "…"
+
+
+def _is_tiny_incomplete_fragment(snippet: str) -> bool:
+    """Return True for tiny mid-sentence orphan tails (e.g. 'The user') on forced flushes."""
+
+    stripped = snippet.strip()
+    if not stripped:
+        return True
+    if stripped.endswith(_SENTENCE_END_CHARS):
+        return False
+    return (
+        len(stripped.split()) < _MIN_FORCED_FRAGMENT_WORDS
+        and len(stripped) < _MIN_FORCED_FRAGMENT_CHARS
+    )
 
 
 def _sanitize_thinking_with_findings(
@@ -229,7 +251,7 @@ class ActivityPhaseCallbackHandler:
         current_tool_use = kwargs.get("current_tool_use") or {}
         has_tool_use = bool(current_tool_use and current_tool_use.get("name"))
         if self.is_team_lead and (has_tool_use or message_ended or turn_completed):
-            self._flush_thinking(force=True)
+            self._flush_thinking(force=True, at_tool_start=has_tool_use)
             if message_ended or turn_completed:
                 self._thinking_started_at = None
                 self._thinking_lookback = ""
@@ -346,6 +368,7 @@ class ActivityPhaseCallbackHandler:
         force: bool,
         now: Optional[float] = None,
         boundary_end: int = 0,
+        at_tool_start: bool = False,
     ) -> None:
         if self._thinking_suppressed_for_message:
             self._thinking_buffer = ""
@@ -384,6 +407,10 @@ class ActivityPhaseCallbackHandler:
         if raw_chunk:
             self._thinking_lookback = (self._thinking_lookback + raw_chunk)[-_THINKING_SCAN_LOOKBACK_CHARS:]
         if not snippet or snippet == self._last_thinking_summary:
+            return
+        # Suppress tiny incomplete trailing fragments on mid-sentence forced flushes
+        # at tool start only AFTER secret scanning and lookback updates have run (C10, C11, F1, F2).
+        if force and at_tool_start and _is_tiny_incomplete_fragment(snippet):
             return
         emit_time = self._monotonic() if now is None else now
         self._last_thinking_emit = emit_time
