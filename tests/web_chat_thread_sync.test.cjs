@@ -1466,3 +1466,241 @@ test("C18: hydrated background thread trims automatically when live SSE events p
   assert.equal(bg.historyBeforeCursor, "cur-101");
   assert.equal(bg.hasMoreHistory, true);
 });
+
+test("F1: concurrent rehydrateThreadTail and loadEarlierHistory do not share historyRevision or create a gap", async () => {
+  const { sandbox, fetchQueue, makeMsg, makePage, makeThreadObj } = memoryHarness();
+  const thread = makeThreadObj("tRace");
+  thread.historyLoaded = true;
+  thread.hasMoreHistory = true;
+  thread.historyBeforeCursor = "cur-51";
+  // 151 live messages (51..201) with no internal page boundary triggers rehydrateThreadTail.
+  sandbox.mergeTranscriptMessages(thread, Array.from({ length: 151 }, (_, idx) => makeMsg(51 + idx)));
+  sandbox.sharedState.threads = [thread];
+  sandbox.sharedState.activeThreadId = "tRace";
+
+  // Start tail rehydrate (in flight), then user scrolls up and triggers loadEarlierHistory.
+  const tailPromise = sandbox.rehydrateThreadTail(thread);
+  assert.equal(thread.tailRehydrateInFlight, true);
+  assert.equal(fetchQueue.length, 1);
+
+  const earlierPromise = sandbox.loadEarlierHistory();
+  assert.equal(fetchQueue.length, 2);
+
+  // Tail rehydrate resolves FIRST with 152..201, then loadEarlierHistory resolves SECOND with 1..50.
+  const tailFetch = fetchQueue.shift();
+  const earlierFetch = fetchQueue.shift();
+  tailFetch.resolve({ ok: true, json: async () => makePage(152, 50, "cur-152", true) });
+  await tailPromise;
+
+  earlierFetch.resolve({ ok: true, json: async () => makePage(1, 50, "", false) });
+  await earlierPromise;
+
+  // Tail replacement was invalidated by hydrateThread's revision bump, so 1..201 is contiguous with zero gap.
+  const seqs = thread.messages.map(m => m.sessionSequence);
+  assert.equal(seqs.length, 201, "no messages dropped between 1..50 and 152..201");
+  assert.equal(seqs[0], 1);
+  assert.equal(seqs.at(-1), 201);
+  for (let i = 1; i < seqs.length; i += 1) {
+    assert.equal(seqs[i], seqs[i - 1] + 1, `contiguous at index ${i}`);
+  }
+
+  // Also verify committing rehydrateThreadTail bumps historyRevision and clears historyRequest.
+  const thread2 = makeThreadObj("tCommitRev");
+  thread2.historyLoaded = true;
+  sandbox.mergeTranscriptMessages(thread2, Array.from({ length: 160 }, (_, idx) => makeMsg(idx + 1)));
+  sandbox.sharedState.threads.push(thread2);
+  sandbox.sharedState.activeThreadId = "tCommitRev";
+  const commitPromise = sandbox.rehydrateThreadTail(thread2);
+  const revBeforeCommit = thread2.historyRevision;
+  const staleRequest = { authGeneration: sandbox.sharedState.authSessionGeneration, revision: revBeforeCommit };
+  thread2.historyRequest = staleRequest;
+  fetchQueue.shift().resolve({ ok: true, json: async () => makePage(111, 50, "cur-111", true) });
+  await commitPromise;
+  assert.equal(thread2.historyRevision, revBeforeCommit + 1, "commit bumps historyRevision");
+  assert.equal(thread2.historyRequest, null, "commit clears historyRequest");
+  assert.equal(sandbox.historyRequestIsCurrent(thread2, staleRequest.authGeneration, revBeforeCommit), false);
+});
+
+test("F3: duplicate SSE echo does not set unreadWhileScrolledBack, while new SSE and HTTP POST replies do", async () => {
+  const { sandbox, makeMsg, makeThreadObj } = memoryHarness();
+  const thread = makeThreadObj("tUnread");
+  thread.historyLoaded = true;
+  sandbox.mergeTranscriptMessages(thread, [makeMsg(1), makeMsg(2)]);
+  sandbox.sharedState.threads = [thread];
+  sandbox.sharedState.activeThreadId = "tUnread";
+  sandbox.shellState.transcriptView.followsLatest = false;
+  sandbox.shellState.transcriptView.hasMoreBelow = true;
+  sandbox.shellState.transcriptWindow.unreadWhileScrolledBack = false;
+
+  // Duplicate SSE echo of already-present assistant message m-2 must NOT flip unreadWhileScrolledBack.
+  sandbox.applyTranscriptEvent({
+    session_key: thread.sessionKey,
+    message_id: "m-2",
+    session_sequence: 2,
+    role: "assistant",
+    content: "Body 2",
+  });
+  assert.equal(sandbox.shellState.transcriptWindow.unreadWhileScrolledBack, false);
+
+  // Genuinely new assistant SSE event m-3 MUST flip unreadWhileScrolledBack.
+  sandbox.applyTranscriptEvent({
+    session_key: thread.sessionKey,
+    message_id: "m-3",
+    session_sequence: 3,
+    role: "assistant",
+    content: "New SSE reply",
+  });
+  assert.equal(sandbox.shellState.transcriptWindow.unreadWhileScrolledBack, true);
+
+  // HTTP POST reply arriving in sendMessage while scrolled back MUST set unreadWhileScrolledBack.
+  const postQueue = [];
+  const seenIds = new Set();
+  const sendSandbox = {
+    URL,
+    Date,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Number,
+    String,
+    Boolean,
+    NEW_CHAT_TITLE: "New chat",
+    window: {
+      location: { origin: "http://127.0.0.1" },
+      UAChatDelivery: {
+        latestDurableSessionSequence: () => 3,
+      },
+    },
+    sharedState: {
+      authSessionActive: true,
+      authSessionGeneration: 1,
+      threads: [thread],
+      activeThreadId: thread.id,
+    },
+    shellState: {
+      operationalIds: { newId: () => "req-f3" },
+      deliveryTracker: { watch() {} },
+      transcriptView: { followsLatest: false, hasMoreBelow: true },
+      transcriptWindow: { unreadWhileScrolledBack: false },
+    },
+    attention: {
+      receive(msg) {
+        if (!msg.message_id || msg.role === "user" || seenIds.has(msg.message_id)) return false;
+        seenIds.add(msg.message_id);
+        return true;
+      },
+    },
+    liveEvents: { start() {} },
+    requestClient: {
+      fetch(_url, opts) {
+        return new Promise(resolve => postQueue.push({ opts, resolve }));
+      },
+    },
+    authentication: { handleUnauthorizedResponse() {} },
+    activeThread() { return thread; },
+    normalizeThreadTitle: value => String(value || "").trim(),
+    isReadingThread: () => true,
+    setThreadUnread() {},
+    messageLevelFromPayload: () => "normal",
+    optimisticMessage: (id, content) => ({ id, clientRequestId: id, role: "user", content, optimistic: true }),
+    pendingReplyCount: () => 0,
+    sendStartsRequest: () => true,
+    startTerminalReplyWait() {},
+    finishTerminalReplyWait() {},
+    setThreadPending() {},
+    saveThreads() {},
+    renderThreads() {},
+    renderMessages() {},
+    buildChatRequestBody: () => ({ headers: {}, body: "{}" }),
+    mergeTranscriptMessages(t, msgs) { t.messages.push(...msgs); },
+    persistThreadAlias: async () => null,
+    fetchSessions() {},
+  };
+  vm.createContext(sendSandbox);
+  const sendStart = source.indexOf("function sendMessage(");
+  const sendEnd = source.indexOf("\nlifecycle.listen(sharedState.authReveal", sendStart);
+  vm.runInContext(source.slice(sendStart, sendEnd), sendSandbox);
+  sendSandbox.sendMessage("Follow up", { thread });
+  assert.equal(postQueue.length, 1);
+  // User scrolls back while HTTP POST is in flight.
+  sendSandbox.shellState.transcriptView.followsLatest = false;
+  sendSandbox.shellState.transcriptView.hasMoreBelow = true;
+  sendSandbox.shellState.transcriptWindow.unreadWhileScrolledBack = false;
+  postQueue.shift().resolve({
+    ok: true,
+    json: async () => ({
+      session_key: thread.sessionKey,
+      conversation_id: thread.conversationId,
+      messages: [
+        { message_id: "m-4", session_sequence: 4, role: "user", content: "Follow up" },
+        { message_id: "m-5", session_sequence: 5, role: "assistant", content: "HTTP POST reply" },
+      ],
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sendSandbox.shellState.transcriptWindow.unreadWhileScrolledBack, true);
+
+  // When following latest at the bottom, an HTTP POST reply does NOT set unreadWhileScrolledBack.
+  sendSandbox.shellState.transcriptView.followsLatest = true;
+  sendSandbox.shellState.transcriptView.hasMoreBelow = false;
+  sendSandbox.shellState.transcriptWindow.unreadWhileScrolledBack = false;
+  sendSandbox.shellState.operationalIds.newId = () => "req-f3-2";
+  sendSandbox.sendMessage("Follow up 2", { thread });
+  postQueue.shift().resolve({
+    ok: true,
+    json: async () => ({
+      session_key: thread.sessionKey,
+      conversation_id: thread.conversationId,
+      messages: [
+        { message_id: "m-6", session_sequence: 6, role: "user", content: "Follow up 2" },
+        { message_id: "m-7", session_sequence: 7, role: "assistant", content: "HTTP POST reply 2" },
+      ],
+    }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sendSandbox.shellState.transcriptWindow.unreadWhileScrolledBack, false);
+});
+
+test("F2 & F4: clearThreadListOverlays resets window/pill state and live-progress hides when hasMoreBelow", () => {
+  let resetTarget = null;
+  const pillClasses = new Set(["has-unread"]);
+  const overlaySandbox = {
+    Map,
+    sharedState: {
+      threadList: { id: "thread-list-el" },
+      renameDraft: { text: "draft" },
+    },
+    shellState: {
+      threadMenu: { close() {} },
+      threadPreview: { clear() {} },
+      placementChains: new Map([["a", 1]]),
+      threadListStatus: { clear() {} },
+      hydratedThreadLru: { cleared: false, clear() { this.cleared = true; } },
+      reviewRequestThreads: new Set(["r1"]),
+      transcriptWindow: { threadId: "t1", start: 60, end: 120, unreadWhileScrolledBack: true },
+      jumpToLatestButton: {
+        hidden: false,
+        classList: { remove(cls) { pillClasses.delete(cls); } },
+      },
+    },
+    resetThreadSectionWindows(el) { resetTarget = el; },
+    createTranscriptWindowState: transcriptWindow.createTranscriptWindowState,
+  };
+  loadFunctions(overlaySandbox, ["clearThreadListOverlays"]);
+  overlaySandbox.clearThreadListOverlays();
+  assert.equal(resetTarget, overlaySandbox.sharedState.threadList);
+  assert.equal(overlaySandbox.shellState.transcriptWindow.threadId, "");
+  assert.equal(overlaySandbox.shellState.transcriptWindow.start, 0);
+  assert.equal(overlaySandbox.shellState.transcriptWindow.unreadWhileScrolledBack, false);
+  assert.equal(overlaySandbox.shellState.jumpToLatestButton.hidden, true);
+  assert.equal(pillClasses.has("has-unread"), false);
+
+  // F4: CSS hides off-window live progress bubble and renderMessages toggles class + aria-hidden.
+  const css = fs.readFileSync(path.join(__dirname, "../assistant_gateway/onboarding_web/assets/styles.css"), "utf8");
+  assert.match(css, /\.live-progress-bubble\.live-progress-offwindow\s*\{[^}]*display:\s*none;/s);
+  assert.match(source, /liveProgressBubble\.classList\.toggle\("live-progress-offwindow",\s*liveProgressOffWindow\)/);
+  assert.match(source, /liveProgressBubble\.setAttribute\("aria-hidden",\s*"true"\)/);
+});

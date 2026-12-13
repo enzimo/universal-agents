@@ -162,6 +162,8 @@ class RuntimeSnapshotCoordinator:
                     self.task_state.current_in_progress_task_id = None
                 if tid in self.task_state.task_queue:
                     self.task_state.task_queue = deque(q for q in self.task_state.task_queue if q != tid)
+            if self.operations.clear_waiting_activity_state is not None:
+                self.operations.clear_waiting_activity_state(drop_tree)
             self._saved_task_ids = frozenset(self.task_state.tasks)
             if not self.task_state.tasks:
                 self._holds_custody = False
@@ -196,6 +198,8 @@ class RuntimeSnapshotCoordinator:
         )
         self._holds_custody = False
         self._saved_task_ids = frozenset()
+        if self.operations.clear_waiting_activity_state is not None:
+            self.operations.clear_waiting_activity_state(None)
         self._logger.warning(
             "Another agent took this agent's saved work over; dropped it from memory without "
             "saving or replying. event=runtime_custody_lost owner_agent_id=%s store=%s task_ids=%s "

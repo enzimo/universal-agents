@@ -10720,6 +10720,10 @@ dialog::after {
   backdrop-filter: blur(8px) saturate(112%);
 }
 
+.live-progress-bubble.live-progress-offwindow {
+  display: none;
+}
+
 .live-progress-header {
   display: flex;
   align-items: center;

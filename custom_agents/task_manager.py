@@ -405,6 +405,7 @@ class TaskManager(
                 sync_plan_from_task=self._sync_plan_from_task,
                 is_execution_cancelled=self.is_execution_cancelled,
                 get_task_from_db=self.get_task_from_db,
+                clear_waiting_activity_state=self._clear_waiting_activity_state,
             ),
             execution_state=self.execution_state,
             identity=self.identity,
@@ -4077,6 +4078,14 @@ class TaskManager(
             return False
         self._persist_runtime_state(task_id=task_id)
         return True
+
+    def _clear_waiting_activity_state(self, task_ids: Optional[Any] = None) -> None:
+        """Drop tracked waiting activity state for released tasks (or all tasks on full custody loss)."""
+        if task_ids is None:
+            self._last_waiting_activity_type.clear()
+            return
+        for task_id in task_ids:
+            self._last_waiting_activity_type.pop(task_id, None)
 
     def _forget_task(self, task_id: str) -> bool:
         """Remove a task, its delegated subtasks and its records from memory, without saving.

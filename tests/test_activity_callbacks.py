@@ -579,6 +579,11 @@ def test_sanitize_thinking_snippet_prevents_double_ellipsis_and_preserves_paths(
     assert sanitize_thinking_snippet("Planning the upcoming trip....") == "Planning the upcoming trip…"
     assert sanitize_thinking_snippet("Planning the upcoming trip.…") == "Planning the upcoming trip…"
     assert sanitize_thinking_snippet("Planning the upcoming trip……") == "Planning the upcoming trip…"
+    # F7: mixed runs of 4+ periods and Unicode ellipses collapse to a single ellipsis.
+    assert sanitize_thinking_snippet("Planning the trip....…") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip...…") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip…...") == "Planning the trip…"
+    assert sanitize_thinking_snippet("Planning the trip.….….") == "Planning the trip…"
     # Truncation landing immediately after a period or triple-dot strips trailing dots before '…'.
     text_after_dot = "Reviewing itinerary notes for the trip. Then booking hotels and flights right away."
     truncated = sanitize_thinking_snippet(text_after_dot, max_chars=42)
@@ -760,3 +765,35 @@ def test_task_manager_deduplicates_waiting_events_and_shares_rule_with_add_task_
     manager._last_waiting_activity_type.clear()
     assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:15+00:00")
     assert [e for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}] == []
+
+    # F6: RuntimeCustodyLost (partial and full) clears _last_waiting_activity_type.
+    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
+
+    assert manager.add_task(
+        Task(task_id="root-3", task_type=MessageMetaType.REQUEST, problem_statement="Custody check"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="person")),
+        owner_person_id="person",
+    )
+    assert manager.update_main_task_state("root-2", ProgressState.IN_PROGRESS, "2026-12-13T04:00:16+00:00")
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:17+00:00")
+    assert manager.update_main_task_state("root-3", ProgressState.IN_PROGRESS, "2026-12-13T04:00:18+00:00")
+    assert manager.update_main_task_state("root-3", ProgressState.WAITING, "2026-12-13T04:00:19+00:00")
+    assert "root-2" in manager._last_waiting_activity_type
+    assert "root-3" in manager._last_waiting_activity_type
+    manager.runtime_snapshot_coordinator._release_lost_custody(
+        RuntimeCustodyLost(
+            owner_agent_id="other-agent",
+            store=CustodyStore.TASK_RUNTIME,
+            lost_task_ids=("root-2",),
+        )
+    )
+    assert "root-2" not in manager._last_waiting_activity_type
+    assert "root-3" in manager._last_waiting_activity_type
+    manager.runtime_snapshot_coordinator._release_lost_custody(
+        RuntimeCustodyLost(
+            owner_agent_id="other-agent",
+            store=CustodyStore.TASK_RUNTIME,
+        )
+    )
+    assert manager._last_waiting_activity_type == {}

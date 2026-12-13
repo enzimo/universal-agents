@@ -66,6 +66,7 @@ import {
   plainSnippet,
   renderThreadMonogram,
   renderThreadSections,
+  resetThreadSectionWindows,
   threadDetail,
   threadSection,
 } from "./chat_thread_list.mjs";
@@ -1509,6 +1510,10 @@ function applyTranscriptEvent(event) {
     }
     // An event is not a history page. Unopened threads keep metadata/unread
     // state and load their newest page when selected.
+    var eventMessageId = String(event.message_id || event.messageId || "");
+    var isNewEventMessage = !eventMessageId || !(Array.isArray(thread.messages) && thread.messages.some(function (message) {
+      return message && String(message.messageId || message.message_id || message.id || "") === eventMessageId;
+    }));
     if (thread.historyLoaded || isFocusedThread || thread.historyRequest) {
       mergeTranscriptMessages(thread, [event]);
     }
@@ -1521,7 +1526,8 @@ function applyTranscriptEvent(event) {
     renderThreads();
     if (isFocusedThread) {
       if (
-        String(event.role || "") !== "user"
+        isNewEventMessage
+        && String(event.role || "") !== "user"
         && shellState.transcriptView
         && shellState.transcriptWindow
         && (!shellState.transcriptView.followsLatest || shellState.transcriptView.hasMoreBelow)
@@ -1975,6 +1981,10 @@ function rehydrateThreadTail(thread) {
       ) {
         return;
       }
+      // Invalidate any concurrent loadEarlierHistory that started while this
+      // refresh was in flight so an older page cannot merge across the gap (F1).
+      thread.historyRevision = (thread.historyRevision || 0) + 1;
+      thread.historyRequest = null;
       var pageMessages = Array.isArray(payload.messages) ? payload.messages : [];
       var maxPageSeq = pageMessages.reduce(function (best, msg) {
         return Math.max(best, messageSessionSequence(msg));
@@ -2076,6 +2086,11 @@ function hydrateThread(thread, beforeCursor) {
       return Promise.resolve();
     }
     var authGeneration = sharedState.authSessionGeneration;
+    // Supersede an in-flight tail refresh before capturing this request's
+    // revision so both cannot commit against the same historyRevision (F1).
+    if (thread.tailRehydrateInFlight) {
+      thread.historyRevision = (thread.historyRevision || 0) + 1;
+    }
     var revision = thread.historyRevision || 0;
     if (thread.historyRequest && thread.historyRequest.authGeneration === authGeneration && thread.historyRequest.revision === revision) {
       return thread.historyRequest.promise;
@@ -2477,6 +2492,18 @@ function clearThreadListOverlays() {
     shellState.threadListStatus.clear();
     if (shellState.hydratedThreadLru) {
       shellState.hydratedThreadLru.clear();
+    }
+    if (sharedState.threadList && typeof resetThreadSectionWindows === "function") {
+      resetThreadSectionWindows(sharedState.threadList);
+    }
+    if (typeof createTranscriptWindowState === "function") {
+      shellState.transcriptWindow = createTranscriptWindowState();
+    }
+    if (shellState.jumpToLatestButton) {
+      shellState.jumpToLatestButton.hidden = true;
+      if (shellState.jumpToLatestButton.classList) {
+        shellState.jumpToLatestButton.classList.remove("has-unread");
+      }
     }
     if (shellState.reviewRequestThreads) {
       shellState.reviewRequestThreads.clear();
@@ -3772,6 +3799,13 @@ function renderMessages(options) {
       shellState.liveProgress.sync({ notify: false });
       var liveProgressBubble = shellState.liveProgress.getElement();
       if (liveProgressBubble) {
+        var liveProgressOffWindow = Boolean(windowRange.hasMoreBelow);
+        liveProgressBubble.classList.toggle("live-progress-offwindow", liveProgressOffWindow);
+        if (liveProgressOffWindow) {
+          liveProgressBubble.setAttribute("aria-hidden", "true");
+        } else {
+          liveProgressBubble.removeAttribute("aria-hidden");
+        }
         nodes.push(liveProgressBubble);
       }
     }
@@ -3990,6 +4024,15 @@ function sendMessage(content, options) {
         if (attention.receive({ ...message, session_key: thread.sessionKey }, thread)) hasNewResponse = true;
       });
       if (hasNewResponse) setThreadUnread(thread, !isReadingThread(thread), messageLevelFromPayload(lastMessage));
+      if (
+        hasNewResponse
+        && thread === activeThread()
+        && shellState.transcriptView
+        && shellState.transcriptWindow
+        && (!shellState.transcriptView.followsLatest || shellState.transcriptView.hasMoreBelow)
+      ) {
+        shellState.transcriptWindow.unreadWhileScrolledBack = true;
+      }
       thread.updatedAt = Date.now();
       saveThreads();
       if (thread.sessionAlias) {

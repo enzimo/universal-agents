@@ -32,7 +32,7 @@ _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 # flushed early before the rest of the token arrives (C11).
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
-_EXCESSIVE_ELLIPSIS_RE = re.compile(r"(?:\.{4,}|\.+…|…\.+|…{2,})")
+_EXCESSIVE_ELLIPSIS_RE = re.compile(r"(?:\.+…+[.…]*|…+\.+[.…]*|\.{4,}|…{2,})")
 _MIN_FORCED_FRAGMENT_WORDS = 3
 _MIN_FORCED_FRAGMENT_CHARS = 15
 _SENTENCE_END_CHARS = (".", "!", "?")
