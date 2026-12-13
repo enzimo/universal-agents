@@ -251,7 +251,7 @@ class ActivityPhaseCallbackHandler:
         current_tool_use = kwargs.get("current_tool_use") or {}
         has_tool_use = bool(current_tool_use and current_tool_use.get("name"))
         if self.is_team_lead and (has_tool_use or message_ended or turn_completed):
-            self._flush_thinking(force=True)
+            self._flush_thinking(force=True, at_tool_start=has_tool_use)
             if message_ended or turn_completed:
                 self._thinking_started_at = None
                 self._thinking_lookback = ""
@@ -368,6 +368,7 @@ class ActivityPhaseCallbackHandler:
         force: bool,
         now: Optional[float] = None,
         boundary_end: int = 0,
+        at_tool_start: bool = False,
     ) -> None:
         if self._thinking_suppressed_for_message:
             self._thinking_buffer = ""
@@ -407,9 +408,9 @@ class ActivityPhaseCallbackHandler:
             self._thinking_lookback = (self._thinking_lookback + raw_chunk)[-_THINKING_SCAN_LOOKBACK_CHARS:]
         if not snippet or snippet == self._last_thinking_summary:
             return
-        # Suppress tiny incomplete trailing fragments on forced flushes (e.g. tool start)
-        # only AFTER secret scanning and lookback updates have completed (C11, F1, F2).
-        if force and _is_tiny_incomplete_fragment(snippet):
+        # Suppress tiny incomplete trailing fragments on mid-sentence forced flushes
+        # at tool start only AFTER secret scanning and lookback updates have run (C10, C11, F1, F2).
+        if force and at_tool_start and _is_tiny_incomplete_fragment(snippet):
             return
         emit_time = self._monotonic() if now is None else now
         self._last_thinking_emit = emit_time

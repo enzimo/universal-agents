@@ -10630,8 +10630,8 @@ dialog::after {
    no-preference and :root[data-ui-motion="on"]. */
 .live-progress-bubble {
   justify-self: start;
-  width: min(740px, 88%);
-  max-width: min(875px, 88%);
+  width: min(814px, 92%);
+  max-width: min(875px, 92%);
   display: grid;
   gap: 8px;
   padding: 11px 14px;
@@ -10768,8 +10768,20 @@ dialog::after {
 }
 
 .live-progress-step-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.live-progress-step-elapsed {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 0.76rem;
+  font-weight: 640;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #2d4354;
 }
 
 /* Dark metallic theme overrides (WCAG AA >= 4.5:1 text, >= 3:1 border/icons).
@@ -10816,6 +10828,10 @@ dialog::after {
 
 :root[data-color-mode="dark"] .live-progress-step-icon {
   color: #cedae6;
+}
+
+:root[data-color-mode="dark"] .live-progress-step-elapsed {
+  color: #c7d3e0;
 }
 
 @media (prefers-reduced-motion: no-preference) {

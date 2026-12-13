@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
   DEFAULT_POLL_INTERVAL_MS,
+  LIVE_PROGRESS_MAX_STEPS,
   LIVE_WORKING_STATUS_STORAGE_KEY,
+  WAIT_ELAPSED_REFRESH_INTERVAL_MS,
   createLiveProgressController,
+  findActiveWaitingStepId,
   formatDelegationStatus,
+  formatWaitElapsed,
   readLiveWorkingStatusPreference,
   writeLiveWorkingStatusPreference,
 } from "../assistant_gateway/onboarding_web/assets/chat_live_progress.mjs";
@@ -190,10 +195,12 @@ function makeFakeDocument({ reducedMotion = false, uiMotion = "on" } = {}) {
 function makeFakeLifecycle() {
   let nextId = 1;
   const timers = new Map();
+  const intervals = new Map();
   const frames = [];
   const listeners = [];
   return {
     timers,
+    intervals,
     frames,
     timeout(fn, delay) {
       const id = nextId++;
@@ -202,6 +209,19 @@ function makeFakeLifecycle() {
     },
     clearTimeout(id) {
       timers.delete(id);
+    },
+    interval(fn, delay) {
+      const id = nextId++;
+      intervals.set(id, { fn, delay });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+    runIntervals() {
+      for (const { fn } of Array.from(intervals.values())) {
+        fn();
+      }
     },
     frame(fn) {
       frames.push(fn);
@@ -1030,4 +1050,248 @@ test("F6: active=false while busy stays true clears steps and resets followBotto
     .querySelectorAll((n) => n.hasAttribute("data-step-id"))
     .map((n) => n.textContent);
   assert.deepEqual(stepTexts, ["Run 2 fresh step."]);
+});
+
+test("Feature 4(a): client-side LIVE_PROGRESS_MAX_STEPS=30 caps rendered DOM items", async () => {
+  assert.equal(LIVE_PROGRESS_MAX_STEPS, 30);
+  const { doc, browser } = makeFakeDocument({ reducedMotion: true, uiMotion: "off" });
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+
+  const oversizedSteps = Array.from({ length: 55 }, (_, i) => ({
+    id: `step-${i}`,
+    kind: "thinking",
+    activity_type: "thinking",
+    stage: "running",
+    summary: `Thought number ${i}.`,
+    created_at: "2026-12-13T04:00:00Z",
+  }));
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch() {
+        return jsonResponse({
+          active: true,
+          stage: "running",
+          delegated_total: 0,
+          delegated_responded: 0,
+          source: "activity_collector",
+          steps: oversizedSteps,
+        });
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-cap", busy: true, serverBusy: true }),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+
+  const stepNodes = controller.getElement().querySelectorAll((n) => n.hasAttribute("data-step-id"));
+  assert.equal(stepNodes.length, 30);
+  assert.equal(stepNodes[0].getAttribute("data-step-id"), "step-25");
+  assert.equal(stepNodes[29].getAttribute("data-step-id"), "step-54");
+});
+
+test("Feature 4(e) & C05: formatWaitElapsed and findActiveWaitingStepId handle minutes/hours, multi-round waits, and skip fallback tp: steps", () => {
+  const base = Date.parse("2026-12-13T04:00:00Z");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base - 5000), "< 1m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 59 * 1000), "< 1m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 60 * 1000), "1m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 5 * 60 * 1000), "5m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 12 * 60 * 1000), "12m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 60 * 60 * 1000), "1h 00m");
+  assert.equal(formatWaitElapsed("2026-12-13T04:00:00Z", base + 65 * 60 * 1000), "1h 05m");
+  assert.equal(formatWaitElapsed("", base), "");
+  assert.equal(formatWaitElapsed("not-a-timestamp", base), "");
+
+  // Multi-round delegation: only the active trailing wait is matched.
+  assert.equal(
+    findActiveWaitingStepId({
+      active: true,
+      stage: "waiting",
+      source: "merged",
+      steps: [
+        { id: "w1", activityType: "waiting_on_agent", stage: "waiting", createdAt: "2026-12-13T04:00:00Z" },
+        { id: "r1", activityType: "resumed", stage: "running", createdAt: "2026-12-13T04:02:00Z" },
+        { id: "w2", activityType: "waiting_on_agent", stage: "waiting", createdAt: "2026-12-13T04:03:00Z" },
+      ],
+    }),
+    "w2",
+  );
+
+  // Waiting ended by resumed step -> null.
+  assert.equal(
+    findActiveWaitingStepId({
+      active: true,
+      stage: "running",
+      source: "merged",
+      steps: [
+        { id: "w1", activityType: "waiting_on_agent", stage: "waiting", createdAt: "2026-12-13T04:00:00Z" },
+        { id: "r1", activityType: "resumed", stage: "running", createdAt: "2026-12-13T04:02:00Z" },
+      ],
+    }),
+    null,
+  );
+
+  // C05: tasks_progress fallback and tp:* synthesized blocker steps never get a wait timer.
+  assert.equal(
+    findActiveWaitingStepId({
+      active: true,
+      stage: "waiting",
+      source: "tasks_progress",
+      steps: [
+        { id: "tp:root-1:blocker", activityType: "waiting_on_agent", stage: "waiting", createdAt: "2026-12-13T04:00:00Z" },
+      ],
+    }),
+    null,
+  );
+  assert.equal(
+    findActiveWaitingStepId({
+      active: true,
+      stage: "waiting",
+      source: "merged",
+      steps: [
+        { id: "tp:root-1:blocker", activityType: "waiting_on_agent", stage: "waiting", createdAt: "2026-12-13T04:00:00Z" },
+      ],
+    }),
+    null,
+  );
+});
+
+test("Feature 4(e): active delegation wait line shows 15s elapsed timer outside aria-live=polite and stops on hide/end", async () => {
+  const { doc, browser } = makeFakeDocument({ reducedMotion: true, uiMotion: "off" });
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+  const waitStart = Date.parse("2026-12-13T04:00:00Z");
+  let fakeNow = waitStart + 20 * 1000;
+
+  const payloads = [
+    {
+      active: true,
+      stage: "waiting",
+      delegated_total: 2,
+      delegated_responded: 0,
+      source: "merged",
+      steps: [
+        {
+          id: "del-1",
+          kind: "delegation",
+          activity_type: "delegated",
+          stage: "delegating",
+          summary: "Delegated task to ResearchAgent.",
+          created_at: "2026-12-13T03:59:55Z",
+        },
+        {
+          id: "wait-1",
+          kind: "delegation",
+          activity_type: "waiting_on_agent",
+          stage: "waiting",
+          summary: "Waiting on delegated work to complete.",
+          created_at: "2026-12-13T04:00:00Z",
+        },
+      ],
+    },
+    {
+      active: true,
+      stage: "running",
+      delegated_total: 2,
+      delegated_responded: 2,
+      source: "merged",
+      steps: [
+        {
+          id: "del-1",
+          kind: "delegation",
+          activity_type: "delegated",
+          stage: "delegating",
+          summary: "Delegated task to ResearchAgent.",
+          created_at: "2026-12-13T03:59:55Z",
+        },
+        {
+          id: "wait-1",
+          kind: "delegation",
+          activity_type: "waiting_on_agent",
+          stage: "waiting",
+          summary: "Waiting on delegated work to complete.",
+          created_at: "2026-12-13T04:00:00Z",
+        },
+        {
+          id: "res-1",
+          kind: "step",
+          activity_type: "resumed",
+          stage: "running",
+          summary: "Task resumed after a blocking wait.",
+          created_at: "2026-12-13T05:06:00Z",
+        },
+      ],
+    },
+  ];
+  let pollIdx = 0;
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    now: () => fakeNow,
+    requestClient: {
+      async fetch() {
+        return jsonResponse(payloads[Math.min(pollIdx++, payloads.length - 1)]);
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-wait", busy: true, serverBusy: true }),
+  });
+
+  controller.sync();
+  await flushMicrotasks();
+
+  const root = controller.getElement();
+  const stepsList = root.querySelectorAll((n) => n.hasAttribute("data-live-progress-steps"))[0];
+  assert.equal(stepsList.getAttribute("aria-live"), "off");
+  const elapsedNodes = root.querySelectorAll((n) => n.hasAttribute("data-live-progress-wait-elapsed"));
+  assert.equal(elapsedNodes.length, 1);
+  assert.equal(elapsedNodes[0].textContent, "< 1m");
+  assert.equal(lifecycle.intervals.size, 1);
+  assert.equal(Array.from(lifecycle.intervals.values())[0].delay, WAIT_ELAPSED_REFRESH_INTERVAL_MS);
+
+  // Advance clock to 5m and 1h 05m and tick the 15s interval.
+  fakeNow = waitStart + 5 * 60 * 1000;
+  lifecycle.runIntervals();
+  assert.equal(elapsedNodes[0].textContent, "5m");
+
+  fakeNow = waitStart + 65 * 60 * 1000;
+  lifecycle.runIntervals();
+  assert.equal(elapsedNodes[0].textContent, "1h 05m");
+
+  // Tab hidden stops the interval; tab visible while still waiting restarts it.
+  payloads.splice(1, 0, payloads[0]);
+  doc.hidden = true;
+  doc.dispatchEvent("visibilitychange");
+  assert.equal(lifecycle.intervals.size, 0);
+  doc.hidden = false;
+  doc.dispatchEvent("visibilitychange");
+  await flushMicrotasks();
+  assert.equal(lifecycle.intervals.size, 1);
+  assert.equal(root.querySelectorAll((n) => n.hasAttribute("data-live-progress-wait-elapsed")).length, 1);
+
+  // Next poll returns resumed -> elapsed badge removed & interval stopped.
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(root.querySelectorAll((n) => n.hasAttribute("data-live-progress-wait-elapsed")).length, 0);
+  assert.equal(lifecycle.intervals.size, 0);
+});
+
+test("Feature 4(b): styles.css widens .live-progress-bubble by 10% to min(814px, 92%)", () => {
+  const css = readFileSync(
+    new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    css,
+    /\.live-progress-bubble\s*\{[^}]*width:\s*min\(814px,\s*92%\);[^}]*max-width:\s*min\(875px,\s*92%\);/s,
+  );
+  assert.match(css, /\.live-progress-step-elapsed\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/s);
 });

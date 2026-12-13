@@ -614,20 +614,30 @@ def test_forced_flush_suppresses_tiny_orphan_fragments_without_weakening_secret_
     ]
     assert all(e["summary"] != "The user" for e in emitted)
 
-    # Complete short sentences ending in . ! ? still flush at tool start / turn end.
+    # Complete short sentences ending in . ! ? still flush at tool start.
     emitted.clear()
     clock.advance(2.0)
     cb(message={"role": "assistant", "content": []})
-    for short_sentence in ("Done.", "Ready!", "Why?"):
+    for idx, short_sentence in enumerate(("Done.", "Ready!", "Why?")):
         cb(reasoningText=short_sentence)
-        cb(complete=True)
-    assert [e["summary"] for e in emitted] == ["Done.", "Ready!", "Why?"]
+        cb(current_tool_use={"toolUseId": f"tu-short-{idx}", "name": "read_file", "input": {"i": idx}})
+    assert [e["summary"] for e in emitted if e["activity_type"] == TaskActivityType.THINKING] == [
+        "Done.",
+        "Ready!",
+        "Why?",
+    ]
 
-    # 3+ word phrases still flush even when under 15 chars.
+    # 3+ word phrases still flush at tool start even when under 15 chars; short final
+    # thoughts at message end (not tool start) are preserved (C10).
     emitted.clear()
     cb(reasoningText="Check logs now")
+    cb(current_tool_use={"toolUseId": "tu-3w", "name": "read_file", "input": {"i": 9}})
+    cb(reasoningText="Looks good")
     cb(complete=True)
-    assert [e["summary"] for e in emitted] == ["Check logs now"]
+    assert [e["summary"] for e in emitted if e["activity_type"] == TaskActivityType.THINKING] == [
+        "Check logs now",
+        "Looks good",
+    ]
 
     # Secret-scanning invariant: a tiny trailing fragment completing a split secret
     # MUST still trigger message suppression even though its length is < 15 chars.
@@ -705,8 +715,48 @@ def test_task_manager_deduplicates_waiting_events_and_shares_rule_with_add_task_
         TaskActivityType.WAITING_ON_AGENT
     ]
 
-    # Restart simulation: already WAITING with empty in-memory cache skips duplicate emit.
+    # C08: WAITING (agent) -> add_task_query(REQUEST) -> add_task_query(RESPONSE)
+    # -> WAITING (still waiting on delegated work) must re-emit WAITING_ON_AGENT.
+    assert manager.update_main_task_state("root-1", ProgressState.IN_PROGRESS, "2026-12-13T04:00:08+00:00")
+    emitted.clear()
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:09+00:00")
+    query2 = TaskQuery(
+        task_query_id="tq-2",
+        task_id="root-1",
+        query_type=MessageMetaType.REQUEST,
+        message="Confirm rollout?",
+    )
+    manager.add_task_query("root-1", query2, timestamp="2026-12-13T04:00:10+00:00")
+    reply2 = TaskQuery(
+        task_query_id="tq-2",
+        task_id="root-1",
+        query_type=MessageMetaType.RESPONSE,
+        message="Yes, proceed.",
+    )
+    manager.add_task_query("root-1", reply2, timestamp="2026-12-13T04:00:11+00:00")
+    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:12+00:00")
+    assert [e["activity_type"] for e in emitted] == [
+        TaskActivityType.WAITING_ON_AGENT,
+        TaskActivityType.WAITING_ON_USER,
+        TaskActivityType.RESUMED,
+        TaskActivityType.WAITING_ON_AGENT,
+    ]
+
+    # C09: forgetting a task while WAITING clears its cached waiting kind.
+    assert "root-1" in manager._last_waiting_activity_type
+    assert manager._forget_task("root-1") is True
+    assert "root-1" not in manager._last_waiting_activity_type
+
+    # Restart simulation on a fresh task: already WAITING with empty in-memory cache skips duplicate emit.
+    assert manager.add_task(
+        Task(task_id="root-2", task_type=MessageMetaType.REQUEST, problem_statement="Restart check"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
+        MessageMeta(gateway_context=GatewayContext(canonical_user_id="person")),
+        owner_person_id="person",
+    )
+    assert manager.update_main_task_state("root-2", ProgressState.IN_PROGRESS, "2026-12-13T04:00:13+00:00")
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:14+00:00")
     emitted.clear()
     manager._last_waiting_activity_type.clear()
-    assert manager.update_main_task_state("root-1", ProgressState.WAITING, "2026-12-13T04:00:08+00:00")
+    assert manager.update_main_task_state("root-2", ProgressState.WAITING, "2026-12-13T04:00:15+00:00")
     assert [e for e in emitted if e["activity_type"] in {TaskActivityType.WAITING_ON_AGENT, TaskActivityType.WAITING_ON_USER}] == []

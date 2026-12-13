@@ -3367,7 +3367,10 @@ class TaskManager(
                 details={"task_query_id": task_query.task_query_id},
             )
         else:
-            self._last_waiting_activity_type.pop(parent_task_id, None)
+            # Record RESUMED rather than popping so a subsequent WAITING update
+            # while the task stayed WAITING on delegated work re-emits WAITING_ON_AGENT
+            # instead of hitting the restart guard (C08).
+            self._last_waiting_activity_type[parent_task_id] = TaskActivityType.RESUMED
             self._emit_activity(
                 activity_type=TaskActivityType.RESUMED,
                 stage=TaskActivityStage.RUNNING,
@@ -4091,6 +4094,7 @@ class TaskManager(
                 f"Resetting current in-progress task as {task_id} was removed."
             )
         self.task_state.waiting_top_level_task_ids.discard(task_id)
+        self._last_waiting_activity_type.pop(task_id, None)
 
         original_queue_len = len(self.task_state.task_queue)
         self.task_state.task_queue = deque(
