@@ -10,6 +10,10 @@ import {
   SETTLED_SECTIONS,
   THREAD_MONOGRAM_PALETTE,
   THREAD_SECTION,
+  THREAD_SECTION_WINDOW_CHUNK,
+  THREAD_SECTION_WINDOW_SIZE,
+  THREAD_SECTION_WINDOW_THRESHOLD,
+  computeSectionWindowRange,
   createSectionCollapse,
   defaultThread,
   formatLiveClaims,
@@ -24,6 +28,7 @@ import {
   renderSectionIcon,
   renderThreadMonogram,
   renderThreadSections,
+  slideSectionWindow,
   snoozeChoices,
   threadDetail,
   threadMonogram,
@@ -444,4 +449,161 @@ test("styles.css applies paired side rails on system bubbles, slate fill on live
   assert.match(css, /\.thread-preview-text\s*\{[^}]*line-clamp:\s*3;/s);
   assert.match(css, /\.thread-section-header\s*\{[^}]*color:\s*var\(--ocean\);/s);
   assert.match(css, /:root\[data-color-mode="dark"\]\s+\.thread-section-header\s*\{[^}]*color:\s*#6bc6ee;/s);
+});
+
+test("Feature 3: sections <= 40 rows render unchanged while sections > 40 rows mount <= 50 rows and slide in 25-row chunks", () => {
+  assert.equal(THREAD_SECTION_WINDOW_THRESHOLD, 40);
+  assert.equal(THREAD_SECTION_WINDOW_SIZE, 50);
+  assert.equal(THREAD_SECTION_WINDOW_CHUNK, 25);
+
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "windowing");
+  const makeRow = item => {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    const btn = document.createElement("button");
+    btn.className = "thread-button";
+    btn.textContent = item.id;
+    btn.focus = () => { document.activeElement = btn; };
+    row.appendChild(btn);
+    return row;
+  };
+
+  // Normal section (exactly 40 rows) renders all 40 rows with no window metadata.
+  const normalThreads = Array.from({ length: 40 }, (_, i) =>
+    thread(`norm-${i}`, { lastActivityAt: 10000 - i }),
+  );
+  renderThreadSections({
+    document, container, groups: groupThreadSections(normalThreads), collapse, renderRow: makeRow,
+  });
+  const normalRowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(normalRowsEl.children.length, 40);
+  assert.equal(normalRowsEl.dataset.windowTotal, undefined);
+
+  // Large Recent (120 rows) + large collapsed Dismissed (380 rows).
+  const largeRecent = Array.from({ length: 120 }, (_, i) =>
+    thread(`rec-${i}`, { lastActivityAt: 20000 - i }),
+  );
+  const largeDismissed = Array.from({ length: 380 }, (_, i) =>
+    thread(`dis-${i}`, { listState: LIST_STATE.DISMISSED, lastActivityAt: 10000 - i }),
+  );
+  const largeGroups = groupThreadSections([...largeRecent, ...largeDismissed]);
+  renderThreadSections({
+    document, container, groups: largeGroups, collapse, renderRow: makeRow,
+    activeSessionKey: "rec-0",
+  });
+
+  const primary = byClass(container, "thread-list-primary")[0];
+  const settled = byClass(container, "thread-list-settled")[0];
+  const recentRows = byClass(primary, "thread-section-rows")[0];
+  const dismissedSection = byClass(settled, "thread-section")[0];
+  const dismissedRows = byClass(dismissedSection, "thread-section-rows")[0];
+  const dismissedCount = byClass(dismissedSection, "thread-section-count")[0];
+
+  assert.equal(recentRows.children.length, 50);
+  assert.equal(recentRows.dataset.windowStart, "0");
+  assert.equal(recentRows.dataset.windowEnd, "50");
+  assert.equal(recentRows.dataset.windowTotal, "120");
+  assert.equal(dismissedCount.textContent, "380", "header always shows full count");
+  assert.equal(dismissedRows.hidden, true);
+  assert.equal(dismissedRows.children.length, 0, "collapsed large section mounts 0 rows");
+
+  // Expanding Dismissed mounts <= 50 rows in place while keeping header count 380.
+  const dismissedHeader = byClass(dismissedSection, "thread-section-header")[0];
+  dismissedHeader.dispatchEvent(new Event("click"));
+  assert.equal(dismissedRows.hidden, false);
+  assert.equal(dismissedRows.children.length, 50);
+  assert.equal(dismissedRows.dataset.windowStart, "0");
+  assert.equal(dismissedRows.dataset.windowEnd, "50");
+
+  // Scrolling down near bottom inside .thread-list-primary slides Recent by 25 rows.
+  primary.clientHeight = 400;
+  primary.scrollHeight = 2000;
+  primary.scrollTop = 1520; // distance from bottom = 80 <= 180
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.children.length, 50);
+  assert.equal(recentRows.dataset.windowStart, "25");
+  assert.equal(recentRows.dataset.windowEnd, "75");
+  assert.equal(recentRows.children[0].dataset.sessionKey, "rec-25");
+
+  // Scroll down once more -> [50, 100).
+  primary.scrollTop = 1560;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "50");
+  assert.equal(recentRows.dataset.windowEnd, "100");
+
+  // Scroll up near top -> slides back up by 25 to [25, 75).
+  primary.scrollTop = 80;
+  primary.dispatchEvent(new Event("scroll"));
+  assert.equal(recentRows.dataset.windowStart, "25");
+  assert.equal(recentRows.dataset.windowEnd, "75");
+
+  // Selecting an active thread outside the current window brings it into the mounted window.
+  renderThreadSections({
+    document, container, groups: largeGroups, collapse, renderRow: makeRow,
+    activeSessionKey: "rec-110",
+  });
+  const updatedRecentRows = byClass(primary, "thread-section-rows")[0];
+  assert.equal(updatedRecentRows.children.length, 50);
+  assert.ok(
+    updatedRecentRows.children.some(row => row.dataset.sessionKey === "rec-110"),
+    "newly selected active row is visible inside the mounted window",
+  );
+  // Preserves scrollTop on redraws.
+  assert.equal(primary.scrollTop, 80);
+
+  // Pure range and slide helpers check boundary clamping cleanly.
+  assert.deepEqual(slideSectionWindow({ start: 0, end: 50 }, 120, "up"), { moved: false, start: 0, end: 50 });
+  assert.deepEqual(slideSectionWindow({ start: 70, end: 120 }, 120, "down"), { moved: false, start: 70, end: 120 });
+  assert.equal(computeSectionWindowRange(normalThreads).windowed, false);
+});
+
+test("C07(d): crossing the 40-row threshold in either direction keeps the focused row mounted", () => {
+  const document = fakeDocument();
+  const container = document.createElement("div");
+  const collapse = createSectionCollapse(memoryStorage(), "threshold-cross");
+  const makeRow = item => {
+    const row = document.createElement("div");
+    row.className = "thread-row";
+    row.dataset.sessionKey = item.sessionKey;
+    const btn = document.createElement("button");
+    btn.className = "thread-button";
+    btn.textContent = item.id;
+    row.appendChild(btn);
+    return row;
+  };
+
+  // Start at 40 rows (unwindowed), focus row-35 (near the bottom).
+  const forty = Array.from({ length: 40 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(forty), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-35",
+  });
+  let rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 40);
+  assert.equal(rowsEl.dataset.windowTotal, undefined);
+
+  // Grow to 75 rows (crossing >40 upward) while row-60 is focused -> windowed to 50 rows containing row-60.
+  const seventyFive = Array.from({ length: 75 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(seventyFive), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-60",
+  });
+  rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 50);
+  assert.equal(rowsEl.dataset.windowTotal, "75");
+  assert.ok(rowsEl.children.some(row => row.dataset.sessionKey === "row-60"));
+
+  // Shrink back to 38 rows (crossing <=40 downward) while row-20 is focused -> unwindowed, all 38 mounted.
+  const thirtyEight = Array.from({ length: 38 }, (_, i) => thread(`row-${i}`, { lastActivityAt: 1000 - i }));
+  renderThreadSections({
+    document, container, groups: groupThreadSections(thirtyEight), collapse, renderRow: makeRow,
+    focusedSessionKey: "row-20",
+  });
+  rowsEl = byClass(container, "thread-section-rows")[0];
+  assert.equal(rowsEl.children.length, 38);
+  assert.equal(rowsEl.dataset.windowTotal, undefined);
+  assert.ok(rowsEl.children.some(row => row.dataset.sessionKey === "row-20"));
 });

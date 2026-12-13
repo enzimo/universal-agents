@@ -1529,6 +1529,9 @@ function applyTranscriptEvent(event) {
         shellState.transcriptWindow.unreadWhileScrolledBack = true;
       }
       renderMessages();
+    } else if (thread.historyLoaded && thread.messages.length > THREAD_MEMORY_MAX_MESSAGES) {
+      // Keep hydrated background threads in the 3-thread LRU bounded too (C18).
+      enforceThreadMemoryBudget(thread);
     }
   }
 
@@ -1940,6 +1943,7 @@ function rehydrateThreadTail(thread) {
       || !thread.sessionKey
       || !sharedState.authSessionActive
       || thread.tailRehydrateInFlight
+      || (thread.tailRehydrateRetryAt && Date.now() < thread.tailRehydrateRetryAt)
     ) {
       return Promise.resolve();
     }
@@ -1960,6 +1964,17 @@ function rehydrateThreadTail(thread) {
       if (!payload || !historyRequestIsCurrent(thread, authGeneration, revision)) {
         return;
       }
+      // If the person scrolled up on the active thread while this refresh was
+      // in flight, discard the replacement so their reading rows and position
+      // are never dropped (C16).
+      var isFocused = thread === activeThread();
+      if (
+        isFocused
+        && shellState.transcriptView
+        && (!shellState.transcriptView.followsLatest || shellState.transcriptView.hasMoreBelow)
+      ) {
+        return;
+      }
       var pageMessages = Array.isArray(payload.messages) ? payload.messages : [];
       var maxPageSeq = pageMessages.reduce(function (best, msg) {
         return Math.max(best, messageSessionSequence(msg));
@@ -1974,6 +1989,7 @@ function rehydrateThreadTail(thread) {
       thread.historyBeforeCursor = String(payload.before_cursor || "");
       thread.hasMoreHistory = Boolean(payload.has_more);
       thread.historyLoaded = true;
+      thread.tailRehydrateRetryAt = 0;
       var oldestKept = pageMessages.reduce(function (best, msg) {
         var seq = messageSessionSequence(msg);
         return seq > 0 && (best === 0 || seq < best) ? seq : best;
@@ -1989,11 +2005,23 @@ function rehydrateThreadTail(thread) {
         });
       }
       saveThreads();
-      if (thread === activeThread()) {
-        renderMessages({ scrollToBottom: true });
+      if (isFocused) {
+        renderMessages();
       }
-    }).catch(function () {
-      // Keep existing in-memory history intact if the background tail refresh fails.
+    }).catch(function (error) {
+      if (historyRequestIsCurrent(thread, authGeneration, revision)) {
+        thread.tailRehydrateRetryAt = Date.now() + 30000;
+        if (typeof console !== "undefined" && console && typeof console.warn === "function") {
+          console.warn(
+            "Web Chat background tail history refresh failed; keeping existing messages.",
+            {
+              threadId: thread.id,
+              sessionKey: thread.sessionKey,
+              error: String(error && error.message || error || "unknown"),
+            }
+          );
+        }
+      }
     }).finally(function () {
       thread.tailRehydrateInFlight = false;
     });
@@ -2150,12 +2178,20 @@ function renderThreads() {
       }
       restoreThreadListFocus(focusTarget);
     } else {
+      var active = activeThread();
+      var editing = sharedState.editingThreadId
+        ? sharedState.threads.find(function (candidate) { return candidate.id === sharedState.editingThreadId; })
+        : null;
       renderThreadSections({
         document: document,
         container: sharedState.threadList,
         groups: groupThreadSections(sharedState.threads),
         collapse: threadSectionCollapse(),
         renderRow: threadRow,
+        lifecycle: lifecycle,
+        activeSessionKey: active ? active.sessionKey : "",
+        focusedSessionKey: focusTarget && focusTarget.sessionKey ? focusTarget.sessionKey : "",
+        editingSessionKey: editing ? editing.sessionKey : "",
       });
       restoreThreadListFocus(focusTarget);
     }
@@ -3992,12 +4028,18 @@ lifecycle.listen(sharedState.authReveal, "click", function () {
 
 if (shellState.jumpToLatestButton) {
   lifecycle.listen(shellState.jumpToLatestButton, "click", function () {
+    var button = shellState.jumpToLatestButton;
+    var hadFocus = Boolean(document.activeElement === button);
     var thread = activeThread();
     shellState.transcriptWindow.unreadWhileScrolledBack = false;
     if (thread && thread.messages.length > THREAD_MEMORY_MAX_MESSAGES) {
       enforceThreadMemoryBudget(thread);
     }
     renderMessages({ scrollToBottom: true });
+    // Keep keyboard focus out of <body> when the pill hides itself on activation (C17).
+    if (hadFocus && button.hidden) {
+      focusMessageBox();
+    }
   });
 }
 

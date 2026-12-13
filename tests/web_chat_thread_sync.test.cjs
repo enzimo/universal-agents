@@ -1389,3 +1389,80 @@ test("C07(c): evicted background thread receives an SSE message and reopens with
   assert.equal(threads[0].historyLoaded, true);
   assert.deepEqual(threads[0].messages.map(m => m.sessionSequence), [1, 2, 3, 4, 5, 6]);
 });
+
+test("C16: tail rehydrate discards response when active reader scrolls up and backs off with warning on failure", async () => {
+  const { sandbox, fetchQueue, fetchCalls, renderCalls, makeMsg, makePage, makeThreadObj, finishNextFetch } = memoryHarness();
+  const warnings = [];
+  sandbox.console = { warn(...args) { warnings.push(args); } };
+  const thread = makeThreadObj("tLive");
+  thread.historyLoaded = true;
+  sandbox.sharedState.threads = [thread];
+  sandbox.sharedState.activeThreadId = "tLive";
+  sandbox.mergeTranscriptMessages(thread, Array.from({ length: 160 }, (_, idx) => makeMsg(idx + 1)));
+
+  // (1) Tail refresh starts while following latest; user scrolls up before it returns -> discarded, no scrollToBottom.
+  const firstRes = sandbox.enforceThreadMemoryBudget(thread);
+  assert.equal(firstRes.needsTailRehydrate, true);
+  assert.equal(fetchCalls.length, 1);
+  sandbox.shellState.transcriptView.followsLatest = false;
+  renderCalls.length = 0;
+
+  finishNextFetch(makePage(111, 50, "fresh-cur-111", true));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(thread.messages.length, 160, "reader's scrolled-up messages stay intact");
+  assert.equal(renderCalls.length, 0, "no scrollToBottom jump");
+
+  // (2) Failing tail refresh logs warning with threadId + sessionKey and backs off for 30s.
+  sandbox.shellState.transcriptView.followsLatest = true;
+  sandbox.enforceThreadMemoryBudget(thread);
+  assert.equal(fetchCalls.length, 2);
+  const failing = fetchQueue.shift();
+  failing.reject(new Error("gateway timeout"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0][1].threadId, "tLive");
+  assert.equal(warnings[0][1].sessionKey, "website:web-chat:tLive");
+  assert.ok(thread.tailRehydrateRetryAt > Date.now());
+
+  // Subsequent calls during the 30s backoff window do not issue another fetch.
+  sandbox.enforceThreadMemoryBudget(thread);
+  sandbox.enforceThreadMemoryBudget(thread);
+  assert.equal(fetchCalls.length, 2);
+});
+
+test("C18: hydrated background thread trims automatically when live SSE events push it past 150 messages", async () => {
+  const { sandbox, makeMsg, makePage, makeThreadObj, finishNextFetch } = memoryHarness();
+  const bg = makeThreadObj("tBgLive");
+  const fg = makeThreadObj("tFg");
+  sandbox.sharedState.threads = [bg, fg];
+  sandbox.sharedState.activeThreadId = "tBgLive";
+
+  // Hydrate 3 pages (150 messages: 51..200) on bg with recorded boundaries, then switch to fg.
+  const p1 = sandbox.ensureActiveThreadHistory();
+  finishNextFetch(makePage(151, 50, "cur-151", true));
+  await p1;
+  const p2 = sandbox.loadEarlierHistory();
+  finishNextFetch(makePage(101, 50, "cur-101", true));
+  await p2;
+  const p3 = sandbox.loadEarlierHistory();
+  finishNextFetch(makePage(51, 50, "cur-51", true));
+  await p3;
+  assert.equal(bg.messages.length, 150);
+
+  sandbox.switchActiveThread(fg);
+  assert.equal(bg.historyLoaded, true);
+
+  // Live SSE event arrives on background thread -> pushes to 151 -> trims to 101..201 (101 messages) with cur-101.
+  sandbox.applyTranscriptEvent({
+    session_key: bg.sessionKey,
+    message_id: "m-201",
+    session_sequence: 201,
+    role: "assistant",
+    content: "Background event 201",
+  });
+  assert.equal(bg.messages.length, 101);
+  assert.equal(bg.messages[0].sessionSequence, 101);
+  assert.equal(bg.messages.at(-1).sessionSequence, 201);
+  assert.equal(bg.historyBeforeCursor, "cur-101");
+  assert.equal(bg.hasMoreHistory, true);
+});
