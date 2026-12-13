@@ -412,12 +412,17 @@ function inView(page) {
     const shown = timing.shown.find(time => time >= reached);
     assert.ok(shown - reached >= 350, `nothing before about 400 ms: ${JSON.stringify(timing)}`);
     const card = await wide.page.evaluate(() => ({
+      width: Math.round(document.querySelector(".thread-preview").getBoundingClientRect().width),
       turns: [...document.querySelectorAll(".thread-preview-turn")].length,
       lines: [...document.querySelectorAll(".thread-preview-text")].map(text => Math.round(text.getBoundingClientRect().height / parseFloat(getComputedStyle(text).lineHeight))),
       count: document.querySelector(".thread-preview-count")?.textContent,
+      sectionIcons: [...document.querySelectorAll(".thread-section-header .thread-section-icon-svg")].length,
+      sectionHeaders: [...document.querySelectorAll(".thread-section-header")].length,
     }));
+    assert.ok(card.width >= 490 && card.width <= 520, `hover card is ~510px wide (1.5x): ${JSON.stringify(card)}`);
     assert.ok(card.turns > 0 && card.turns <= 4, JSON.stringify(card));
-    assert.ok(card.lines.every(lines => lines <= 2), JSON.stringify(card));
+    assert.ok(card.lines.every(lines => lines <= 3), JSON.stringify(card));
+    assert.equal(card.sectionIcons, card.sectionHeaders, `every section header has an icon: ${JSON.stringify(card)}`);
     // The footer names who worked in the thread before the count (agent trail, A7).
     assert.equal(card.count, "Team lead, Web Research Agent, Memory Review Agent, Ledger Keeper · 4 turns");
     await wide.page.screenshot({ path: path.join(shots, "thread-hover.png") });
@@ -430,7 +435,7 @@ function inView(page) {
     }, hoverTarget));
     await wide.page.waitForTimeout(700);
     assert.equal(await wide.page.locator(".thread-preview").count(), 0, "it stays closed while the pointer is on the row");
-    checked.push(`hover: ${card.turns} turns of at most two lines after 400 ms, '${card.count}'; Escape closes it`);
+    checked.push(`hover: ${card.width}px wide, ${card.turns} turns of at most three lines after 400 ms, '${card.count}'; Escape closes it`);
 
     // C30: clicking a row opens it and no card comes back over it.
     await wide.page.click(hoverTarget);

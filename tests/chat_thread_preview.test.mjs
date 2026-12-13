@@ -3,10 +3,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   PREVIEW_DELAY_MS,
+  PREVIEW_SNIPPET_MAX_CHARACTERS,
   createThreadPreview,
   previewTurns,
 } from "../assistant_gateway/onboarding_web/assets/chat_thread_preview.mjs";
-import { ATTACHMENT_SNIPPET } from "../assistant_gateway/onboarding_web/assets/chat_thread_list.mjs";
+import { ATTACHMENT_SNIPPET, SNIPPET_MAX_CHARACTERS, plainSnippet } from "../assistant_gateway/onboarding_web/assets/chat_thread_list.mjs";
 import { FakeElement, byClass, fakeDocument, settle } from "./fake_dom.mjs";
 
 FakeElement.prototype.getBoundingClientRect = function () {
@@ -364,4 +365,14 @@ test("scroll listener captures non-bubbling scroll events from nested primary an
   assert.ok(card());
   list.dispatchEvent(new Event("scroll"));
   assert.equal(card(), undefined);
+});
+
+test("previewTurns preserves longer snippets (up to 360 chars) for the larger hover card without changing row plainSnippet", () => {
+  const longMessage = "Detailed update about the deployment pipeline and rollout notes. ".repeat(12);
+  const rowSnippet = plainSnippet(longMessage);
+  const [turn] = previewTurns([message("assistant", longMessage, 1)]);
+  assert.equal(Array.from(rowSnippet).length, SNIPPET_MAX_CHARACTERS);
+  assert.equal(Array.from(turn.text).length, PREVIEW_SNIPPET_MAX_CHARACTERS);
+  assert.ok(turn.text.length > rowSnippet.length * 2, "hover preview holds more than twice as much text as a 1-line row snippet");
+  assert.ok(turn.text.endsWith("…"));
 });
