@@ -1093,3 +1093,44 @@ async def test_live_progress_skips_awaiting_lookup_when_running_and_keys_in_flig
     )
     assert idle is not None and idle.active is False
     assert awaiting_calls == 1
+
+
+def test_parse_collector_steps_collapses_consecutive_waiting_on_agent_before_cap() -> None:
+    """Feature 4(d): gateway parser collapses consecutive waiting_on_agent steps keeping earliest created_at."""
+
+    from assistant_gateway.application.web_chat_live_progress import _parse_collector_steps
+
+    raw_steps = [
+        {
+            "id": f"think-{idx}",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": f"Step {idx}",
+            "created_at": f"2026-12-13T04:00:{idx:02d}+00:00",
+        }
+        for idx in range(29)
+    ] + [
+        {
+            "id": "wait-earliest",
+            "kind": "delegation",
+            "activity_type": "waiting_on_agent",
+            "stage": "waiting",
+            "summary": "Waiting on delegated work to complete.",
+            "created_at": "2026-12-13T04:01:00+00:00",
+        },
+        {
+            "id": "wait-duplicate",
+            "kind": "delegation",
+            "activity_type": "waiting_on_agent",
+            "stage": "waiting",
+            "summary": "Waiting on delegated work to complete.",
+            "created_at": "2026-12-13T04:01:05+00:00",
+        },
+    ]
+
+    parsed = _parse_collector_steps(raw_steps)
+    assert len(parsed) == 30
+    assert parsed[0].id == "think-0"
+    assert parsed[-1].id == "wait-earliest"
+    assert parsed[-1].created_at == "2026-12-13T04:01:00+00:00"

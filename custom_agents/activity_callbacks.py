@@ -32,6 +32,10 @@ _MARKDOWN_LINE_PREFIX_RE = re.compile(r"(?m)^\s*(?:#{1,6}\s+|>\s+|[-*+]\s+)")
 # flushed early before the rest of the token arrives (C11).
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:[.!?]\s+|\n\n|\r?\n)")
 _LAST_WHITESPACE_RE = re.compile(r"\s+(?=\S*$)")
+_EXCESSIVE_ELLIPSIS_RE = re.compile(r"(?:\.{4,}|\.+…|…\.+|…{2,})")
+_MIN_FORCED_FRAGMENT_WORDS = 3
+_MIN_FORCED_FRAGMENT_CHARS = 15
+_SENTENCE_END_CHARS = (".", "!", "?")
 _TRAILING_SENSITIVE_TAIL_CHARS = 64
 # Unambiguous alternating pattern run on the bounded trailing slice so mid-sentence
 # timed flushes hold back partial payment cards or IBANs without any exponential
@@ -62,13 +66,31 @@ def _collapse_thinking_text(raw_text: Any) -> str:
 
 def _truncate_thinking_text(collapsed: str, *, max_chars: int) -> str:
     limit = max(20, int(max_chars))
-    if len(collapsed) <= limit:
-        return collapsed
-    cutoff = collapsed[: limit - 1]
+    normalized = _EXCESSIVE_ELLIPSIS_RE.sub("…", collapsed)
+    if len(normalized) <= limit:
+        return normalized
+    cutoff = normalized[: limit - 1]
     last_space = cutoff.rfind(" ")
     if last_space >= limit // 2:
         cutoff = cutoff[:last_space]
-    return cutoff.rstrip(" ,;:-") + "…"
+    trimmed = cutoff.rstrip(" ,;:-.…")
+    if not trimmed:
+        trimmed = cutoff.rstrip(" ")
+    return trimmed + "…"
+
+
+def _is_tiny_incomplete_fragment(snippet: str) -> bool:
+    """Return True for tiny mid-sentence orphan tails (e.g. 'The user') on forced flushes."""
+
+    stripped = snippet.strip()
+    if not stripped:
+        return True
+    if stripped.endswith(_SENTENCE_END_CHARS):
+        return False
+    return (
+        len(stripped.split()) < _MIN_FORCED_FRAGMENT_WORDS
+        and len(stripped) < _MIN_FORCED_FRAGMENT_CHARS
+    )
 
 
 def _sanitize_thinking_with_findings(
@@ -384,6 +406,10 @@ class ActivityPhaseCallbackHandler:
         if raw_chunk:
             self._thinking_lookback = (self._thinking_lookback + raw_chunk)[-_THINKING_SCAN_LOOKBACK_CHARS:]
         if not snippet or snippet == self._last_thinking_summary:
+            return
+        # Suppress tiny incomplete trailing fragments on forced flushes (e.g. tool start)
+        # only AFTER secret scanning and lookback updates have completed (C11, F1, F2).
+        if force and _is_tiny_incomplete_fragment(snippet):
             return
         emit_time = self._monotonic() if now is None else now
         self._last_thinking_emit = emit_time

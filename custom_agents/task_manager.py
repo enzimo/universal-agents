@@ -199,6 +199,10 @@ class TaskManager(
         # Called for a task another agent took over, before it is dropped
         # (``add_task_release_callback``).
         self._task_release_callbacks: list[Callable[[str, Optional[str]], None]] = []
+        # Last emitted waiting activity kind per task_id so WAITING->WAITING
+        # self-transitions and add_task_query(REQUEST) + WAITING do not emit
+        # duplicate waiting events while still emitting genuine kind switches.
+        self._last_waiting_activity_type: dict[str, TaskActivityType] = {}
         # Called once when protocol 1 custody first confirms for a task
         # (``add_task_custody_confirmed_callback``).
         self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
@@ -3353,6 +3357,7 @@ class TaskManager(
             details={"query_type": task_query.query_type.value},
         )
         if task_query.query_type == MessageMetaType.REQUEST:
+            self._last_waiting_activity_type[parent_task_id] = TaskActivityType.WAITING_ON_USER
             self._emit_activity(
                 activity_type=TaskActivityType.WAITING_ON_USER,
                 stage=TaskActivityStage.WAITING,
@@ -3362,6 +3367,7 @@ class TaskManager(
                 details={"task_query_id": task_query.task_query_id},
             )
         else:
+            self._last_waiting_activity_type.pop(parent_task_id, None)
             self._emit_activity(
                 activity_type=TaskActivityType.RESUMED,
                 stage=TaskActivityStage.RUNNING,
@@ -3850,43 +3856,55 @@ class TaskManager(
             mark_terminal_tracking_effect(self, task_id, new_state)
         if new_state == ProgressState.WAITING:
             waiting_on_user = self.is_waiting_on_task_query(task_id)
-            self._emit_activity(
-                activity_type=(
-                    TaskActivityType.WAITING_ON_USER
-                    if waiting_on_user
-                    else TaskActivityType.WAITING_ON_AGENT
-                ),
-                stage=TaskActivityStage.WAITING,
-                task_id=task_id,
-                summary=(
-                    "Waiting on clarification from the user."
-                    if waiting_on_user
-                    else "Waiting on delegated work to complete."
-                ),
-                detail=(
-                    "An unanswered TaskQuery is blocking progress."
-                    if waiting_on_user
-                    else "The task is blocked on one or more delegated subtasks."
-                ),
-                details={
-                    "from_state": previous_state.value,
-                    "to_state": new_state.value,
-                },
+            wait_activity = (
+                TaskActivityType.WAITING_ON_USER
+                if waiting_on_user
+                else TaskActivityType.WAITING_ON_AGENT
             )
-        elif previous_state == ProgressState.WAITING and self.is_executing_state(
-            new_state
-        ):
-            self._emit_activity(
-                activity_type=TaskActivityType.RESUMED,
-                stage=TaskActivityStage.RUNNING,
-                task_id=task_id,
-                summary="Task resumed after a blocking wait.",
-                detail=f"State transitioned from {previous_state.value} to {new_state.value}.",
-                details={
-                    "from_state": previous_state.value,
-                    "to_state": new_state.value,
-                },
+            previous_wait = self._last_waiting_activity_type.get(task_id)
+            self._last_waiting_activity_type[task_id] = wait_activity
+            # Emit only when the wait kind actually changed, skipping repeated
+            # WAITING->WAITING calls (including after restart when no prior wait
+            # kind is cached for an already-WAITING task) (C06).
+            should_emit_wait = previous_wait != wait_activity and not (
+                previous_state == ProgressState.WAITING and previous_wait is None
             )
+            if should_emit_wait:
+                self._emit_activity(
+                    activity_type=wait_activity,
+                    stage=TaskActivityStage.WAITING,
+                    task_id=task_id,
+                    summary=(
+                        "Waiting on clarification from the user."
+                        if waiting_on_user
+                        else "Waiting on delegated work to complete."
+                    ),
+                    detail=(
+                        "An unanswered TaskQuery is blocking progress."
+                        if waiting_on_user
+                        else "The task is blocked on one or more delegated subtasks."
+                    ),
+                    details={
+                        "from_state": previous_state.value,
+                        "to_state": new_state.value,
+                    },
+                )
+        else:
+            self._last_waiting_activity_type.pop(task_id, None)
+            if previous_state == ProgressState.WAITING and self.is_executing_state(
+                new_state
+            ):
+                self._emit_activity(
+                    activity_type=TaskActivityType.RESUMED,
+                    stage=TaskActivityStage.RUNNING,
+                    task_id=task_id,
+                    summary="Task resumed after a blocking wait.",
+                    detail=f"State transitioned from {previous_state.value} to {new_state.value}.",
+                    details={
+                        "from_state": previous_state.value,
+                        "to_state": new_state.value,
+                    },
+                )
         return True
 
     def add_task_terminal_callback(
@@ -3912,6 +3930,7 @@ class TaskManager(
             self._task_release_callbacks.append(callback)
 
     def _run_task_release_callbacks(self, task_id: str, reason: Optional[str] = None) -> None:
+        self._last_waiting_activity_type.pop(task_id, None)
         for callback in tuple(self._task_release_callbacks):
             try:
                 callback(task_id, reason)

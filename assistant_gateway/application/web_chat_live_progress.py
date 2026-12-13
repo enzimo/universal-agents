@@ -68,7 +68,7 @@ def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, .
     if not isinstance(raw_steps, list):
         return ()
     parsed: list[WebChatLiveProgressStepV1] = []
-    for index, item in enumerate(raw_steps[-LIVE_PROGRESS_MAX_STEPS:]):
+    for index, item in enumerate(raw_steps):
         if not isinstance(item, Mapping):
             continue
         summary = _sanitize_text(item.get("summary"), max_chars=240)
@@ -79,6 +79,14 @@ def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, .
             raw_kind if raw_kind in _ALLOWED_STEP_KINDS else "step"  # type: ignore[assignment]
         )
         activity_type = _sanitize_text(item.get("activity_type") or "tool_phase", max_chars=80) or "tool_phase"
+        if (
+            parsed
+            and activity_type == "waiting_on_agent"
+            and parsed[-1].activity_type == "waiting_on_agent"
+        ):
+            # Defensively collapse consecutive waiting_on_agent duplicates while
+            # keeping the earliest step id and created_at timestamp.
+            continue
         stage = _sanitize_text(item.get("stage") or "running", max_chars=80) or "running"
         step_id = _sanitize_text(item.get("id") or f"step-{index}", max_chars=240) or f"step-{index}"
         created_at = _sanitize_text(item.get("created_at"), max_chars=80) or None
@@ -94,7 +102,7 @@ def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, .
                 tool_name=tool_name,
             )
         )
-    return tuple(parsed)
+    return tuple(parsed[-LIVE_PROGRESS_MAX_STEPS:])
 
 
 def _count_tasks_progress_children(reply: Mapping[str, Any]) -> tuple[int, int]:
