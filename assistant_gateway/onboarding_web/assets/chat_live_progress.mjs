@@ -94,6 +94,13 @@ export function formatWaitElapsed(createdAt, nowMs = Date.now()) {
   return `${hours}h ${String(minutes).padStart(2, "0")}m`;
 }
 
+function hasValidTimestamp(createdAt) {
+  const startedMs = typeof createdAt === "number"
+    ? createdAt
+    : Date.parse(String(createdAt || "").trim());
+  return Number.isFinite(startedMs);
+}
+
 /**
  * Identify the active collector-backed `waiting_on_agent` step eligible for the
  * gentle elapsed timer. Skips synthesized `tasks_progress` fallback steps (`tp:*`)
@@ -130,7 +137,7 @@ export function findActiveWaitingStepId(snapshot) {
       return null;
     }
     const createdAt = step.createdAt !== undefined ? step.createdAt : step.created_at;
-    return formatWaitElapsed(createdAt, Date.now()) ? stepId : null;
+    return hasValidTimestamp(createdAt) ? stepId : null;
   }
   return null;
 }
@@ -210,6 +217,8 @@ function normalizeSnapshot(payload) {
       steps.push(normalized);
     }
   });
+  // Enforce the explicit client-side 30-step cap here so renderSnapshot only
+  // receives bounded snapshots (C11).
   const boundedSteps = steps.length > LIVE_PROGRESS_MAX_STEPS
     ? steps.slice(-LIVE_PROGRESS_MAX_STEPS)
     : steps;
@@ -552,6 +561,9 @@ export function createLiveProgressController({
       return;
     }
     visible = normalized;
+    if (!visible) {
+      clearWaitElapsedTimer();
+    }
     if (notify) {
       onVisibilityChange(visible);
     }
@@ -587,11 +599,8 @@ export function createLiveProgressController({
     }
 
     const { stepsList } = dom;
-    const boundedSteps = snapshot.steps.length > LIVE_PROGRESS_MAX_STEPS
-      ? snapshot.steps.slice(-LIVE_PROGRESS_MAX_STEPS)
-      : snapshot.steps;
-    const nextWaitStepId = findActiveWaitingStepId({ ...snapshot, steps: boundedSteps });
-    if (!boundedSteps.length) {
+    const nextWaitStepId = findActiveWaitingStepId(snapshot);
+    if (!snapshot.steps.length) {
       activeWaitStepId = null;
       activeWaitCreatedAt = "";
       clearWaitElapsedTimer();
@@ -627,7 +636,7 @@ export function createLiveProgressController({
     // .live-progress-viewport uses overflow-anchor: none in styles.css so evicting
     // older steps from the top of the 30-step window does not shift scrollTop and
     // falsely cancel followBottom on the next paint's scroll event (C20, C21).
-    boundedSteps.forEach((step) => {
+    snapshot.steps.forEach((step) => {
       nextIds.add(step.id);
       let entry = renderedStepsById.get(step.id);
       if (entry) {

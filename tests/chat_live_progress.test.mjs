@@ -1284,6 +1284,73 @@ test("Feature 4(e): active delegation wait line shows 15s elapsed timer outside 
   assert.equal(lifecycle.intervals.size, 0);
 });
 
+test("C12: wait elapsed timer stops cleanly when active becomes false or the user switches threads", async () => {
+  const { doc, browser } = makeFakeDocument({ reducedMotion: true, uiMotion: "off" });
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+  const waitStart = Date.parse("2026-12-13T04:00:00Z");
+  const waitingPayload = {
+    active: true,
+    stage: "waiting",
+    delegated_total: 1,
+    delegated_responded: 0,
+    source: "merged",
+    steps: [
+      {
+        id: "wait-c12",
+        kind: "delegation",
+        activity_type: "waiting_on_agent",
+        stage: "waiting",
+        summary: "Waiting on delegated work to complete.",
+        created_at: "2026-12-13T04:00:00Z",
+      },
+    ],
+  };
+  let nextPayload = waitingPayload;
+  let sessionKey = "s-wait-a";
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    now: () => waitStart + 120 * 1000,
+    requestClient: {
+      async fetch() {
+        return jsonResponse(nextPayload);
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey, busy: true, serverBusy: true }),
+  });
+
+  // 1) Active wait starts interval; active=false hides bubble and stops interval.
+  controller.sync();
+  await flushMicrotasks();
+  assert.equal(controller.isVisible(), true);
+  assert.equal(lifecycle.intervals.size, 1);
+
+  nextPayload = { active: false, delegated_total: 0, delegated_responded: 0, steps: [] };
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(controller.isVisible(), false);
+  assert.equal(lifecycle.intervals.size, 0);
+
+  // 2) Active wait resumes; switching to another thread clears interval and elapsed node.
+  nextPayload = waitingPayload;
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  assert.equal(controller.isVisible(), true);
+  assert.equal(lifecycle.intervals.size, 1);
+
+  sessionKey = "s-wait-b";
+  nextPayload = { active: false, delegated_total: 0, delegated_responded: 0, steps: [] };
+  controller.sync();
+  assert.equal(controller.isVisible(), false);
+  assert.equal(lifecycle.intervals.size, 0);
+  await flushMicrotasks();
+  assert.equal(lifecycle.intervals.size, 0);
+});
+
 test("Feature 4(b): styles.css widens .live-progress-bubble by 10% to min(814px, 92%)", () => {
   const css = readFileSync(
     new URL("../assistant_gateway/onboarding_web/assets/styles.css", import.meta.url),
