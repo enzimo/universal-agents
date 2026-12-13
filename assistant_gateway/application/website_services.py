@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-from collections.abc import Callable, Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Sequence, Set as AbstractSet
 import time
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol, cast
@@ -116,7 +118,9 @@ from assistant_gateway.application.workspace_browser import (
 from assistant_gateway.application.request_agents_service import GatewayRequestAgents, agent_name
 from assistant_gateway.application.web_chat_threads import (
     InvalidThreadPlacement,
+    NeedsYouReason,
     ThreadListState,
+    WaitingApproval,
     WebChatThread,
     snooze_wake_time,
     thread_list_state,
@@ -151,6 +155,21 @@ from runtime_settings.appearance import DarkMetalAppearanceSettings, retired_dar
 LOGGER = logging.getLogger(__name__)
 # A failure to read who works on a person's threads is logged at most this often per person (``_with_agents``).
 AGENTS_FAILURE_LOG_SECONDS = 60.0
+# A failure to read waiting approvals for a person's threads is logged at most this often per person.
+APPROVALS_FAILURE_LOG_SECONDS = 60.0
+_APPROVALS_FAILURE_LOG_MAX = 1024
+
+
+class WebsiteWaitingApprovals(Protocol):
+    """Waiting approvals the signed-in person may decide (``assistant_gateway.access_inbox``)."""
+
+    def list_waiting_approvals_for_person(
+        self,
+        person_id: str,
+        *,
+        conversation_ids: AbstractSet[str] | None = None,
+        announced_request_ids: Callable[[Sequence[str]], AbstractSet[str]] | None = None,
+    ) -> Sequence[WaitingApproval]: ...
 
 
 class GatewayBootstrapTokenSource(Protocol):
@@ -395,6 +414,7 @@ class WebsiteSessionApplication:
         clock: GatewayClock,
         request_agents: GatewayRequestAgents | None = None,
         thread_coordination: ThreadCoordinationCache | None = None,
+        waiting_approvals: WebsiteWaitingApprovals | None = None,
     ) -> None:
         self._sessions = sessions
         self._session_repository = session_repository
@@ -417,8 +437,13 @@ class WebsiteSessionApplication:
         self._request_agents = request_agents
         # Live coordination (waiting_for & live claims from tasks.inventory) per person (§7.8).
         self._thread_coordination = thread_coordination
+        # Waiting approvals (access requests & change reviews) this person may decide.
+        self._waiting_approvals = waiting_approvals
         # When a failure to read who works was last logged, per person (``_with_agents``).
         self._agents_failure_logged: dict[str, float] = {}
+        # Rate-limited failure logging for waiting approval reads, guarded across poll worker threads.
+        self._approvals_failure_logged: OrderedDict[str, float] = OrderedDict()
+        self._approvals_failure_lock = threading.Lock()
 
     def _owner_allows(
         self,
@@ -465,7 +490,125 @@ class WebsiteSessionApplication:
             thread = web_chat_thread(record, proactive_session_key=self._proactive_session_key, now=now)
             if thread is not None:
                 threads.append(thread)
+        threads = self._with_approvals(threads, owner_canonical_user_id)
         return self._with_agents(threads, owner_canonical_user_id)
+
+    @staticmethod
+    def _pick_waiting_approval(
+        announced: Sequence[WaitingApproval],
+        by_conversation: Sequence[WaitingApproval],
+    ) -> WaitingApproval | None:
+        pool = announced if announced else by_conversation
+        if not pool:
+            return None
+        for item in pool:
+            if item.requester_agent_type:
+                return item
+        return pool[0]
+
+    def _with_approvals(self, threads: list[WebChatThread], owner_canonical_user_id: str) -> list[WebChatThread]:
+        """Mark threads with waiting approvals this person may decide (NeedsYouReason.APPROVAL).
+
+        Matches by announced ``access_review`` transcript messages in the thread and/or matching
+        ``conversation_id``. Candidate narrowing runs before Cedar (C01); any store/inbox error
+        degrades safely with rate-limited warning logging so listing and 2s polling never fail.
+        """
+
+        source = self._waiting_approvals
+        if source is None or not threads:
+            return threads
+        eligible_keys = [thread.session_key for thread in threads if thread.needs_you is None]
+        if not eligible_keys:
+            return threads
+        conv_ids = frozenset(
+            thread.conversation_id for thread in threads if thread.needs_you is None and thread.conversation_id
+        )
+        announced_by_session: dict[str, list[str]] = {}
+        announced_loaded = False
+
+        def lookup_announced(request_ids: Sequence[str]) -> frozenset[str]:
+            nonlocal announced_loaded
+            announced_loaded = True
+            if not request_ids:
+                return frozenset()
+            finder = getattr(self._session_repository, "find_announced_access_review_sessions", None)
+            if not callable(finder):
+                return frozenset()
+            pairs = finder(
+                owner_canonical_user_id=owner_canonical_user_id,
+                session_keys=eligible_keys,
+                request_ids=request_ids,
+            )
+            matched_ids: set[str] = set()
+            for session_key, req_id in pairs:
+                announced_by_session.setdefault(session_key, []).append(req_id)
+                matched_ids.add(req_id)
+            return frozenset(matched_ids)
+
+        try:
+            approvals = tuple(
+                source.list_waiting_approvals_for_person(
+                    owner_canonical_user_id,
+                    conversation_ids=conv_ids,
+                    announced_request_ids=lookup_announced,
+                )
+            )
+            if not approvals:
+                return threads
+            if not announced_loaded:
+                lookup_announced([item.request_id for item in approvals if item.request_id])
+        except Exception:
+            self._log_approvals_failure(owner_canonical_user_id)
+            return threads
+
+        ordered = sorted(approvals, key=lambda item: (item.created_at_utc, item.request_id), reverse=True)
+        by_request_id = {item.request_id: item for item in ordered if item.request_id}
+        by_conversation: dict[str, list[WaitingApproval]] = {}
+        for item in ordered:
+            if item.conversation_id:
+                by_conversation.setdefault(item.conversation_id, []).append(item)
+
+        enriched: list[WebChatThread] = []
+        for thread in threads:
+            if thread.needs_you is not None:
+                enriched.append(thread)
+                continue
+            announced_matches = [
+                by_request_id[req_id]
+                for req_id in announced_by_session.get(thread.session_key, ())
+                if req_id in by_request_id
+            ]
+            conv_matches = by_conversation.get(thread.conversation_id, ()) if thread.conversation_id else ()
+            matched = self._pick_waiting_approval(announced_matches, conv_matches)
+            if matched is None:
+                enriched.append(thread)
+                continue
+            enriched.append(
+                replace(
+                    thread,
+                    needs_you=NeedsYouReason.APPROVAL,
+                    needs_you_agent_type=matched.requester_agent_type,
+                    needs_you_agent_lead=matched.requester_is_lead,
+                )
+            )
+        return enriched
+
+    def _log_approvals_failure(self, owner_canonical_user_id: str) -> None:
+        now = time.monotonic()
+        with self._approvals_failure_lock:
+            last = self._approvals_failure_logged.get(owner_canonical_user_id)
+            if last is not None and now - last < APPROVALS_FAILURE_LOG_SECONDS:
+                return
+            self._approvals_failure_logged[owner_canonical_user_id] = now
+            self._approvals_failure_logged.move_to_end(owner_canonical_user_id)
+            while len(self._approvals_failure_logged) > _APPROVALS_FAILURE_LOG_MAX:
+                self._approvals_failure_logged.popitem(last=False)
+        LOGGER.warning(
+            "Could not read waiting approvals for a person's Web Chat threads; existing thread reasons are kept. "
+            "event=web_chat_thread_approvals_unreadable person_id=%s",
+            owner_canonical_user_id,
+            exc_info=True,
+        )
 
     def _with_agents(self, threads: list[WebChatThread], owner_canonical_user_id: str) -> list[WebChatThread]:
         """Each thread with who works on its running request now and its trail's agent names (agent trail).
@@ -494,6 +637,8 @@ class WebsiteSessionApplication:
         for thread in threads:
             named = {(agent.agent_type, agent.lead) for agent in thread.trail.agents}
             named |= {(entry.agent.agent_type, entry.agent.lead) for entry in thread.trail.entries if entry.agent}
+            if thread.needs_you_agent_type:
+                named.add((thread.needs_you_agent_type, thread.needs_you_agent_lead))
             names = self._trail_names(sorted(named), catalog_names, owner_canonical_user_id)
             shown.append(
                 replace(

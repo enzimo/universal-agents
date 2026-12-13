@@ -119,6 +119,14 @@ class SessionRepository(Protocol):
         include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
+    def find_announced_access_review_sessions(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_keys: Sequence[str],
+        request_ids: Sequence[str],
+    ) -> list[tuple[str, str]]: ...
+
     def search_sessions(
         self,
         query_text: str,

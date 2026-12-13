@@ -21,9 +21,11 @@ from assistant_gateway.application.web_chat_threads import (
     InvalidThreadPlacement,
     NeedsYouReason,
     ThreadListState,
+    WaitingApproval,
     last_message,
     needs_you_reason,
     snooze_wake_time,
+    thread_list_payload,
     thread_list_state,
 )
 from assistant_gateway.application.website_application import (
@@ -34,7 +36,11 @@ from assistant_gateway.application.website_application import (
 from assistant_gateway.application.website_services import WebsiteSessionApplication
 from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
 from assistant_gateway.domain.sessions import WebChatThreadRecord
-from assistant_gateway.domain.transcript import TranscriptAppendRequest, TranscriptAttachmentReference
+from assistant_gateway.domain.transcript import (
+    TRANSCRIPT_SOURCE_ACCESS_REVIEW,
+    TranscriptAppendRequest,
+    TranscriptAttachmentReference,
+)
 from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
 from assistant_gateway.store import GatewayStateStore
 
@@ -59,7 +65,13 @@ class _Clock:
 class _Threads:
     """The store and the session application's thread listing over it."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        waiting_approvals: Any = None,
+        request_agents: Any = None,
+    ) -> None:
         self.store = GatewayStateStore(str(tmp_path / "gateway.db"))
         self._messages = 0
         self.clock = _Clock()
@@ -75,6 +87,8 @@ class _Threads:
             awaiting_reply_session_keys=frozenset,
             proactive_session_key=HEARTBEAT,
             clock=self.clock,
+            request_agents=request_agents,
+            waiting_approvals=waiting_approvals,
         )
 
     def session(self, session_key: str, *, owner: str = OWNER, channel: str = "website", chat: str = "web-chat") -> None:
@@ -94,6 +108,10 @@ class _Threads:
         content: str,
         *,
         role: str = "user",
+        owner: str = OWNER,
+        message_type: str | None = None,
+        source_kind: str | None = None,
+        source_id: str | None = None,
         attachments: tuple[TranscriptAttachmentReference, ...] = (),
     ) -> None:
         self._messages += 1
@@ -102,16 +120,16 @@ class _Threads:
                 message_id=f"message_{self._messages}",
                 session_key=session_key,
                 conversation_id=f"conversation_{session_key}",
-                owner_canonical_user_id=OWNER,
+                owner_canonical_user_id=owner,
                 channel_name="website",
                 chat_id="web-chat",
                 role=role,
                 content=content,
-                message_type="user_message" if role == "user" else "agent_response",
+                message_type=message_type or ("user_message" if role == "user" else "agent_response"),
                 message_level="normal",
                 correlation_id=None,
-                source_kind="client_request" if role == "user" else "delivery",
-                source_id=f"source_{self._messages}",
+                source_kind=source_kind or ("client_request" if role == "user" else "delivery"),
+                source_id=source_id or f"source_{self._messages}",
                 idempotency_key=f"idempotency_{self._messages}",
                 attachment_references=attachments,
             )
@@ -382,3 +400,176 @@ def test_a_sequence_the_store_cannot_keep_is_refused_and_every_refusal_is_logged
     assert threads.thread().list_state is None
     refusals = [line for line in caplog.text.splitlines() if "event=web_chat_thread_placement outcome=refused" in line]
     assert len(refusals) == 3 and all(THREAD in line and "action=dismiss" in line for line in refusals)
+
+
+class _StubWaitingApprovals:
+    """In-memory waiting approvals source for session-application unit tests."""
+
+    def __init__(self, items: list[WaitingApproval] | None = None, *, error: Exception | None = None) -> None:
+        self.items: list[WaitingApproval] = list(items or [])
+        self.error = error
+        self.calls: int = 0
+        self.may_decide_checks: int = 0
+
+    def list_waiting_approvals_for_person(
+        self,
+        person_id: str,
+        *,
+        conversation_ids=None,
+        announced_request_ids=None,
+    ) -> tuple[WaitingApproval, ...]:
+        del person_id
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        if not self.items:
+            return ()
+        convs = conversation_ids or frozenset()
+        announced = (
+            announced_request_ids([item.request_id for item in self.items if item.request_id])
+            if announced_request_ids is not None
+            else frozenset()
+        )
+        matched = [
+            item
+            for item in self.items
+            if (item.conversation_id and item.conversation_id in convs) or item.request_id in announced
+        ]
+        self.may_decide_checks += len(matched)
+        return tuple(matched)
+
+
+def test_waiting_approval_matches_conversation_and_updates_announcement_and_revision(tmp_path: Path) -> None:
+    approvals = _StubWaitingApprovals()
+    catalog_agents = SimpleNamespace(
+        working=lambda _tasks: {},
+        names=lambda pairs: {
+            agent_type: ("Team lead" if lead else "Web Research Agent" if agent_type == "WebResearchAgent" else agent_type)
+            for agent_type, lead in pairs
+        },
+    )
+    threads = _Threads(tmp_path, waiting_approvals=approvals, request_agents=catalog_agents)
+    threads.session(THREAD)
+    threads.session(HEARTBEAT)
+    threads.message(HEARTBEAT, "Access request announced", role="system", message_type="access_review",
+                    source_kind=TRANSCRIPT_SOURCE_ACCESS_REVIEW, source_id="req_updates")
+    rev_idle = threads.revision()
+
+    # Direct conversation match (lead waiting) and Updates transcript match (worker not in trail, C02).
+    approvals.items = [
+        WaitingApproval(
+            request_id="req_direct",
+            conversation_id=f"conversation_{THREAD}",
+            requester_agent_type="TeamArchitect",
+            requester_is_lead=True,
+            created_at_utc="2026-11-19T15:00:00+00:00",
+        ),
+        WaitingApproval(
+            request_id="req_updates",
+            conversation_id="conversation_someone_else",
+            requester_agent_type="WebResearchAgent",
+            requester_is_lead=False,
+            created_at_utc="2026-11-19T15:01:00+00:00",
+        ),
+    ]
+    direct = threads.thread(THREAD)
+    updates = threads.thread(HEARTBEAT)
+    assert (direct.needs_you, direct.needs_you_agent_type, direct.needs_you_agent_lead) == (
+        NeedsYouReason.APPROVAL, "TeamArchitect", True,
+    )
+    assert (updates.needs_you, updates.needs_you_agent_type, updates.needs_you_agent_lead) == (
+        NeedsYouReason.APPROVAL, "WebResearchAgent", False,
+    )
+    # C02: catalog name for waiting worker not in trail is populated in agent_names and payload.
+    assert updates.agent_names["WebResearchAgent"] == "Web Research Agent"
+    updates_payload = thread_list_payload(updates)
+    assert updates_payload["needs_you"] == "approval"
+    assert updates_payload["needs_you_agent_type"] == "WebResearchAgent"
+    assert updates_payload["needs_you_agent_lead"] is False
+    assert updates_payload["needs_you_agent_name"] == "Web Research Agent"
+
+    rev_waiting = threads.revision()
+    assert rev_waiting != rev_idle
+
+    # Changing waiting agent changes revision; clearing approvals restores idle revision.
+    approvals.items[0] = WaitingApproval(
+        request_id="req_direct",
+        conversation_id=f"conversation_{THREAD}",
+        requester_agent_type="WebResearchAgent",
+        requester_is_lead=False,
+        created_at_utc="2026-11-19T15:00:00+00:00",
+    )
+    assert threads.revision() != rev_waiting
+    approvals.items = []
+    assert threads.thread(THREAD).needs_you is None
+    assert threads.thread(HEARTBEAT).needs_you is None
+    assert threads.revision() == rev_idle
+
+
+def test_announced_access_review_lookup_is_owner_scoped_and_short_circuits_when_empty(tmp_path: Path, monkeypatch) -> None:
+    approvals = _StubWaitingApprovals()
+    threads = _Threads(tmp_path, waiting_approvals=approvals)
+    threads.session(THREAD)
+    threads.session("website:web-chat:other", owner=OTHER_OWNER)
+    threads.message(
+        "website:web-chat:other",
+        "Other owner's card",
+        role="system",
+        owner=OTHER_OWNER,
+        message_type="access_review",
+        source_kind=TRANSCRIPT_SOURCE_ACCESS_REVIEW,
+        source_id="req_other",
+    )
+
+    finder_calls = 0
+    original_finder = threads.store.session_repository.find_announced_access_review_sessions
+
+    def spy_finder(**kwargs: Any) -> list[tuple[str, str]]:
+        nonlocal finder_calls
+        finder_calls += 1
+        return original_finder(**kwargs)
+
+    monkeypatch.setattr(threads.store.session_repository, "find_announced_access_review_sessions", spy_finder)
+
+    # Zero waiting approvals: short-circuits with zero transcript lookups.
+    assert threads.thread(THREAD).needs_you is None
+    assert finder_calls == 0
+
+    # 20 waiting requests matching none of OWNER's threads: one batched lookup, zero may_decide checks (C01).
+    approvals.items = [
+        WaitingApproval(request_id=f"req_unrelated_{i}", conversation_id=f"conv_other_{i}")
+        for i in range(19)
+    ] + [WaitingApproval(request_id="req_other", conversation_id="conv_other_20")]
+    assert threads.thread(THREAD).needs_you is None
+    assert finder_calls == 1
+    assert approvals.may_decide_checks == 0
+
+
+def test_waiting_approval_read_failure_degrades_safely_with_rate_limited_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    approvals = _StubWaitingApprovals(error=RuntimeError("access store locked"))
+    threads = _Threads(tmp_path, waiting_approvals=approvals)
+    threads.session(THREAD)
+    threads.store.request_repository.add_pending_query(
+        session_key=THREAD,
+        correlation_id="request_1",
+        task_query_id="query_1",
+        parent_task_id="task_1",
+        conversation_id=f"conversation_{THREAD}",
+        query_text="Which branch?",
+        owner_canonical_user_id=OWNER,
+    )
+    second = "website:web-chat:second"
+    threads.session(second)
+
+    with caplog.at_level(logging.WARNING):
+        first_list = threads.application.list_web_chat_threads(owner_canonical_user_id=OWNER)
+        second_list = threads.application.list_web_chat_threads(owner_canonical_user_id=OWNER)
+
+    by_key = {item.session_key: item for item in first_list}
+    assert by_key[THREAD].needs_you is NeedsYouReason.QUESTION
+    assert by_key[second].needs_you is None
+    assert len(second_list) == 2
+    warnings = [line for line in caplog.text.splitlines() if "event=web_chat_thread_approvals_unreadable" in line]
+    assert len(warnings) == 1, "rate-limited to one warning per minute per person"

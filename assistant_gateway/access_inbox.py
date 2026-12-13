@@ -57,6 +57,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import quote
@@ -111,6 +112,7 @@ from assistant_gateway.application.gateway_application import GatewayDeliveryEve
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 from assistant_gateway.application.tool_setup import PageEnding
+from assistant_gateway.application.web_chat_threads import WaitingApproval
 from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
 from assistant_gateway.domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
@@ -207,31 +209,34 @@ class GatewayAccessRequestsSource:
         self._person_roles_of = person_roles_of
         self._catalogs = CatalogSource(settings.instance_root, service_urls=settings.service_urls)
         self._service: AccessService | None = None
+        self._service_lock = threading.Lock()
         # Changes the gateway applies when a person approves them (file
         # deliveries, access proposals); see access_control.requests.ChangeApplier.
         self.appliers: dict[str, ChangeApplier] = {}
 
     def requests(self) -> AccessRequests:
-        if self._service is None:
-            store = AccessRepository(self._settings.storage_settings)
-            self._service = AccessService(
-                store=store,
-                catalog=self._catalogs.current(),
-                cedar=CedarAccessClient(binary=self._settings.cedar_binary),
-                team_id=self._settings.team_id,
-                agent_role_of=agent_role_resolver(self._settings.lead_agent_type),
-                lead_agent_type=self._settings.lead_agent_type,
-                folder_roots=folder_roots_provider(
-                    self._settings.instance_root,
-                    store,
-                    self._settings.team_id,
-                    protected=self._settings.protected_locations,
-                ),
-            )
-        self._service.catalog = self._catalogs.current()
+        with self._service_lock:
+            if self._service is None:
+                store = AccessRepository(self._settings.storage_settings)
+                self._service = AccessService(
+                    store=store,
+                    catalog=self._catalogs.current(),
+                    cedar=CedarAccessClient(binary=self._settings.cedar_binary),
+                    team_id=self._settings.team_id,
+                    agent_role_of=agent_role_resolver(self._settings.lead_agent_type),
+                    lead_agent_type=self._settings.lead_agent_type,
+                    folder_roots=folder_roots_provider(
+                        self._settings.instance_root,
+                        store,
+                        self._settings.team_id,
+                        protected=self._settings.protected_locations,
+                    ),
+                )
+            service = self._service
+            service.catalog = self._catalogs.current()
         return AccessRequests(
-            service=self._service,
-            inbox=StoredAccessInbox(self._service.store),
+            service=service,
+            inbox=StoredAccessInbox(service.store),
             lead_agent_type=self._settings.lead_agent_type,
             appliers=dict(self.appliers),
             person_roles_of=self._person_roles_of,
@@ -1210,6 +1215,106 @@ class GatewayAccessInbox:
             if can_decide or person.person_id in {request.person_id, request.requested_by_person_id}:
                 visible.append((request, can_decide))
         return visible
+
+    def _open_unclaimed_change_cases(self, person_id: str) -> list[ChangeCaseRecord]:
+        cr_store = self.change_cases()
+        if cr_store is None:
+            return []
+        cases = cr_store.list_open_reviews_for_person(self._settings.team_id, person_id)
+        if not cases:
+            return []
+        with self._change_resolution_lock:
+            claimed = set(self._claimed_change_resolutions)
+        return [
+            case
+            for case in cases
+            if case.person_id == person_id and (not case.review_request_id or case.review_request_id not in claimed)
+        ]
+
+    def list_waiting_approvals_for_person(
+        self,
+        person_id: str,
+        *,
+        conversation_ids: AbstractSet[str] | None = None,
+        announced_request_ids: Callable[[Sequence[str]], AbstractSet[str]] | None = None,
+    ) -> tuple[WaitingApproval, ...]:
+        """Waiting approvals this person may decide, narrowed to matching threads before calling Cedar (C01).
+
+        Checks both ``AccessRequestV1`` (when authorization is enabled; filtered by
+        ``AccessRequests.may_decide``) and unclaimed ``ChangeCaseRecord`` reviews for
+        ``person_id``. Short-circuits with zero membership or Cedar calls when no waiting
+        request exists or none matches the caller's listed threads.
+        """
+
+        if not person_id:
+            return ()
+        requests_obj: AccessRequests | None = None
+        waiting_access: list[AccessRequestV1] = []
+        if self._settings.authorization_enabled:
+            requests_obj = self.requests()
+            waiting_access = requests_obj.service.store.list_requests(
+                self._settings.team_id, status=AccessRequestStatus.WAITING
+            )
+        waiting_cases = self._open_unclaimed_change_cases(person_id)
+        if not waiting_access and not waiting_cases:
+            return ()
+
+        if conversation_ids is not None or announced_request_ids is not None:
+            convs = conversation_ids or frozenset()
+            candidate_ids = [req.request_id for req in waiting_access]
+            candidate_ids.extend(case.review_request_id for case in waiting_cases if case.review_request_id)
+            announced = (
+                announced_request_ids(candidate_ids)
+                if announced_request_ids is not None and candidate_ids
+                else frozenset()
+            )
+            waiting_access = [
+                req
+                for req in waiting_access
+                if (req.conversation_id and req.conversation_id in convs) or req.request_id in announced
+            ]
+            waiting_cases = [
+                case
+                for case in waiting_cases
+                if (case.conversation_id and case.conversation_id in convs)
+                or (case.review_request_id and case.review_request_id in announced)
+            ]
+            if not waiting_access and not waiting_cases:
+                return ()
+
+        person = self.person(person_id)
+        if person is None:
+            return ()
+
+        lead_type = self._settings.lead_agent_type
+        approvals: list[WaitingApproval] = []
+        if waiting_access and requests_obj is not None:
+            for req in waiting_access:
+                if not self._can_decide(requests_obj, person, req):
+                    continue
+                agent_type = req.requester_agent_type or None
+                approvals.append(
+                    WaitingApproval(
+                        request_id=req.request_id,
+                        conversation_id=req.conversation_id or None,
+                        requester_agent_type=agent_type,
+                        requester_is_lead=bool(agent_type and agent_type == lead_type),
+                        created_at_utc=req.created_at_utc.isoformat(),
+                    )
+                )
+        for case in waiting_cases:
+            agent_type = case.requester_agent_type or None
+            approvals.append(
+                WaitingApproval(
+                    request_id=case.review_request_id,
+                    conversation_id=case.conversation_id or None,
+                    requester_agent_type=agent_type,
+                    requester_is_lead=bool(agent_type and agent_type == lead_type),
+                    created_at_utc=case.opened_at_utc or "",
+                )
+            )
+        approvals.sort(key=lambda item: (item.created_at_utc, item.request_id), reverse=True)
+        return tuple(approvals)
 
     def _inbox(self, person_id: str, notices: NoticeQuery) -> dict[str, Any]:
         person = self.person(person_id)
