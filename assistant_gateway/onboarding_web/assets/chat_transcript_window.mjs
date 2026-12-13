@@ -84,12 +84,11 @@ function clampRangeIncludingAnchor(start, end, total, windowSize, anchorIndex) {
   return { start: nextStart, end: nextEnd };
 }
 
-function writeWindowState(state, timeline, threadId, start, end, pinnedToLatest) {
+function writeWindowState(state, timeline, threadId, start, end) {
   const total = timeline.length;
   state.threadId = String(threadId || "");
   state.start = start;
   state.end = end;
-  state.pinnedToLatest = Boolean(pinnedToLatest);
   state.startKey = total > 0 && start < total ? timelineItemKey(timeline[start]) : "";
   state.endKey = total > 0 && end > 0 && end <= total ? timelineItemKey(timeline[end - 1]) : "";
   return {
@@ -106,7 +105,6 @@ export function createTranscriptWindowState() {
     threadId: "",
     start: 0,
     end: 0,
-    pinnedToLatest: true,
     unreadWhileScrolledBack: false,
     startKey: "",
     endKey: "",
@@ -118,6 +116,7 @@ export function reconcileTranscriptWindow(
   timeline,
   {
     threadId = "",
+    followsLatest = true,
     scrollToBottom = false,
     prepend = false,
     anchorMessageId = "",
@@ -130,15 +129,16 @@ export function reconcileTranscriptWindow(
   const resolvedThreadId = String(threadId || "");
   if (total === 0) {
     state.unreadWhileScrolledBack = false;
-    return writeWindowState(state, list, resolvedThreadId, 0, 0, true);
+    return writeWindowState(state, list, resolvedThreadId, 0, 0);
   }
 
   const threadChanged = state.threadId !== resolvedThreadId;
-  if (scrollToBottom || threadChanged || (state.pinnedToLatest && !prepend)) {
+  // Single source of truth for following latest comes from chat_transcript_view (C13).
+  if (scrollToBottom || threadChanged || (followsLatest && !prepend)) {
     state.unreadWhileScrolledBack = false;
     const end = total;
     const start = Math.max(0, end - windowSize);
-    return writeWindowState(state, list, resolvedThreadId, start, end, true);
+    return writeWindowState(state, list, resolvedThreadId, start, end);
   }
 
   const anchorIndex = findAnchorIndex(list, anchorMessageId);
@@ -151,7 +151,7 @@ export function reconcileTranscriptWindow(
     const rawStart = Math.max(0, baseIndex - chunkSize);
     const rawEnd = Math.min(total, rawStart + windowSize);
     const clamped = clampRangeIncludingAnchor(rawStart, rawEnd, total, windowSize, anchorIndex);
-    return writeWindowState(state, list, resolvedThreadId, clamped.start, clamped.end, false);
+    return writeWindowState(state, list, resolvedThreadId, clamped.start, clamped.end);
   }
 
   // Scrolled back: keep the reader's slice steady. If startKey disappeared (for
@@ -171,7 +171,7 @@ export function reconcileTranscriptWindow(
     start = Math.max(0, end - desiredLength);
   }
   const clamped = clampRangeIncludingAnchor(start, end, total, windowSize, anchorIndex);
-  return writeWindowState(state, list, resolvedThreadId, clamped.start, clamped.end, false);
+  return writeWindowState(state, list, resolvedThreadId, clamped.start, clamped.end);
 }
 
 export function slideWindowUp(
@@ -209,7 +209,7 @@ export function slideWindowUp(
       hasMoreBelow: state.end < total,
     };
   }
-  const next = writeWindowState(state, list, state.threadId, clamped.start, clamped.end, false);
+  const next = writeWindowState(state, list, state.threadId, clamped.start, clamped.end);
   return { moved: true, ...next };
 }
 
@@ -248,15 +248,14 @@ export function slideWindowDown(
       hasMoreBelow: state.end < total,
     };
   }
-  const next = writeWindowState(state, list, state.threadId, clamped.start, clamped.end, false);
+  const next = writeWindowState(state, list, state.threadId, clamped.start, clamped.end);
   return { moved: true, ...next };
 }
 
 /**
  * Center the mounted window on an item matched by key, id, or predicate so
  * navigation actions such as Inbox "Show in the conversation" can scroll to
- * cards outside the current window (C04). Clears pinnedToLatest so restore()
- * keeps the revealed item in view instead of snapping to the bottom.
+ * cards outside the current window (C04).
  */
 export function revealItem(
   state,
@@ -293,7 +292,7 @@ export function revealItem(
   const maxStart = Math.max(0, total - Math.min(total, windowSize));
   const start = Math.max(0, Math.min(maxStart, index - half));
   const end = Math.min(total, start + windowSize);
-  const next = writeWindowState(state, list, resolvedThreadId, start, end, false);
+  const next = writeWindowState(state, list, resolvedThreadId, start, end);
   return { found: true, index, ...next };
 }
 
@@ -585,23 +584,22 @@ export function createHydratedThreadLru({ limit = BACKGROUND_HISTORY_LRU_LIMIT }
         && thread.id !== activeThreadId
         && (thread.historyLoaded || (Array.isArray(thread.messages) && thread.messages.length > 0)));
 
-    let excess = inactiveHydrated.length - maxInactive;
-    if (excess <= 0) {
+    // Evict only idle threads older than the 3 most recently used inactive
+    // hydrated threads; protected older threads stay above the limit until idle
+    // without evicting the 3 most recent inactive threads (C14).
+    const cutoff = Math.max(0, inactiveHydrated.length - maxInactive);
+    if (cutoff <= 0) {
       return [];
     }
 
     const evictedIds = [];
-    for (const candidate of inactiveHydrated) {
-      if (excess <= 0) {
-        break;
-      }
+    for (const candidate of inactiveHydrated.slice(0, cutoff)) {
       if (!canEvictThreadHistory(candidate, { activeThreadId, openBrokerItemIds, isTerminalBrokerCard })) {
         continue;
       }
       evictThreadHistory(candidate);
       remove(candidate.id);
       evictedIds.push(candidate.id);
-      excess -= 1;
     }
     return evictedIds;
   }

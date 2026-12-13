@@ -120,12 +120,6 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
     get distanceFromBottom() {
       return distanceFromBottom();
     },
-    setHasMoreBelow(hasMoreBelow) {
-      state.hasMoreBelow = Boolean(hasMoreBelow);
-      if (state.hasMoreBelow) {
-        state.followsLatest = false;
-      }
-    },
     /** From the list's scroll listener: records the person's position; true when they moved up. */
     noteScroll() {
       const delta = list.scrollTop - state.scrollTop;
@@ -153,15 +147,21 @@ export function createTranscriptView({ list, lifecycle, browser = globalThis }) 
      * still even at the bottom. When `hasMoreBelow` is true (newer items are
      * unloaded below the mounted window), the view never snaps to latest.
      */
-    restore(viewport, { threadId, scrollToBottom = false, prepend = false, hasMoreBelow = false } = {}) {
+    restore(
+      viewport,
+      { threadId, scrollToBottom = false, prepend = false, hasMoreBelow = false, preservePosition = false } = {},
+    ) {
       state.hasMoreBelow = Boolean(hasMoreBelow);
       if (
-        scrollToBottom
-        || (viewport.threadId !== threadId && !state.hasMoreBelow)
-        || (viewport.followsLatest && !prepend && !state.hasMoreBelow)
+        !preservePosition
+        && (
+          scrollToBottom
+          || (viewport.threadId !== threadId && !state.hasMoreBelow)
+          || (viewport.followsLatest && !prepend && !state.hasMoreBelow)
+        )
       ) {
         toLatest();
-      } else if (!toAnchor(viewport.anchor)) {
+      } else if (!preservePosition && !toAnchor(viewport.anchor)) {
         scrollTo(viewport.scrollTop + (prepend ? list.scrollHeight - viewport.scrollHeight : 0));
       }
       state.threadId = threadId;

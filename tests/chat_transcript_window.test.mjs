@@ -80,21 +80,55 @@ test("reconcileTranscriptWindow keeps <= 60 newest items while following latest 
   const state = createTranscriptWindowState();
   const initial = makeTimeline(120, 1);
 
-  const first = reconcileTranscriptWindow(state, initial, { threadId: "t1", scrollToBottom: true });
+  const first = reconcileTranscriptWindow(state, initial, { threadId: "t1", followsLatest: true, scrollToBottom: true });
   assert.equal(first.start, 60);
   assert.equal(first.end, 120);
   assert.equal(first.end - first.start, 60);
   assert.equal(first.hasMoreAbove, true);
   assert.equal(first.hasMoreBelow, false);
-  assert.equal(state.pinnedToLatest, true);
 
   // Two live messages arrive while following latest: oldest two slide past 60.
   const grown = makeTimeline(122, 1);
-  const next = reconcileTranscriptWindow(state, grown, { threadId: "t1" });
+  const next = reconcileTranscriptWindow(state, grown, { threadId: "t1", followsLatest: true });
   assert.equal(next.start, 62);
   assert.equal(next.end, 122);
   assert.equal(next.end - next.start, 60);
   assert.equal(next.hasMoreBelow, false);
+});
+
+test("C13: followsLatest from transcriptView is single source of truth for anchor retention and tail re-follow", () => {
+  // (1) 60 items, reader scrolled to top (followsLatest=false, anchor m-1), 1 arrival:
+  // m-1 stays mounted and hasMoreBelow becomes true.
+  const state1 = createTranscriptWindowState();
+  const sixty = makeTimeline(60, 1);
+  reconcileTranscriptWindow(state1, sixty, { threadId: "t1", followsLatest: true, scrollToBottom: true });
+  const sixtyOne = makeTimeline(61, 1);
+  const held = reconcileTranscriptWindow(state1, sixtyOne, {
+    threadId: "t1",
+    followsLatest: false,
+    anchorMessageId: "m-1",
+  });
+  assert.deepEqual([held.start, held.end], [0, 60]);
+  assert.equal(held.hasMoreBelow, true);
+
+  // (2) Slide up twice, slide down to tail, user scrolls to bottom (followsLatest=true),
+  // 1 arrival mounts the new item with hasMoreBelow=false.
+  const state2 = createTranscriptWindowState();
+  const twoHundred = makeTimeline(200, 1);
+  reconcileTranscriptWindow(state2, twoHundred, { threadId: "t2", followsLatest: true, scrollToBottom: true });
+  slideWindowUp(state2, twoHundred, { anchorMessageId: "m-142" });
+  slideWindowUp(state2, twoHundred, { anchorMessageId: "m-112" });
+  slideWindowDown(state2, twoHundred, { anchorMessageId: "m-138" });
+  const atTail = slideWindowDown(state2, twoHundred, { anchorMessageId: "m-168" });
+  assert.equal(atTail.hasMoreBelow, false);
+
+  const twoHundredOne = makeTimeline(201, 1);
+  const followed = reconcileTranscriptWindow(state2, twoHundredOne, {
+    threadId: "t2",
+    followsLatest: true,
+  });
+  assert.deepEqual([followed.start, followed.end], [141, 201]);
+  assert.equal(followed.hasMoreBelow, false);
 });
 
 test("slideWindowUp and slideWindowDown move in 30-item chunks while preserving the visible anchor row", () => {
@@ -136,13 +170,13 @@ test("slideWindowUp and slideWindowDown move in 30-item chunks while preserving 
 test("prepend mounts up to 30 newly fetched older items above previous start and keeps anchor mounted", () => {
   const state = createTranscriptWindowState();
   const initial = makeTimeline(60, 51); // seq 51..110
-  reconcileTranscriptWindow(state, initial, { threadId: "t1", scrollToBottom: true });
-  state.pinnedToLatest = false; // user scrolled to top of initial page
+  reconcileTranscriptWindow(state, initial, { threadId: "t1", followsLatest: true, scrollToBottom: true });
 
   // Server returns older page seq 1..50 -> timeline is now seq 1..110 (length 110).
   const prepended = makeTimeline(110, 1);
   const range = reconcileTranscriptWindow(state, prepended, {
     threadId: "t1",
+    followsLatest: false,
     prepend: true,
     anchorMessageId: "m-52", // index 51 in prepended timeline
   });
@@ -165,30 +199,28 @@ test("C07(a): startKey disappearing while scrolled back clamps cleanly instead o
   // Slide so window starts right on the transient item (index 50).
   state.start = 50;
   state.end = 110;
-  state.pinnedToLatest = false;
   state.startKey = "transient:sensitive_command_result:1";
 
   // Dismiss that transient item while reader is looking at m-53 (index 52 -> now index 51).
   const afterDismiss = timeline.filter((item) => item.kind !== "transient_item");
   const range = reconcileTranscriptWindow(state, afterDismiss, {
     threadId: "t1",
+    followsLatest: false,
     anchorMessageId: "m-53",
   });
   assert.equal(range.start, 50);
   assert.equal(range.end, 110);
-  assert.equal(state.pinnedToLatest, false);
   assert.equal(state.startKey, "msg:m-51");
 });
 
-test("C04: revealItem centers the window on an off-window card and clears pinnedToLatest", () => {
+test("C04: revealItem centers the window on an off-window card", () => {
   const state = createTranscriptWindowState();
   const timeline = [
     ...makeTimeline(25, 1),
     { kind: "transient_item", value: { itemId: "account_link:req-9:abc", sessionSequence: 25 } },
     ...makeTimeline(175, 26),
   ];
-  reconcileTranscriptWindow(state, timeline, { threadId: "t1", scrollToBottom: true });
-  assert.equal(state.pinnedToLatest, true);
+  reconcileTranscriptWindow(state, timeline, { threadId: "t1", followsLatest: true, scrollToBottom: true });
   assert.equal(state.start, 141);
 
   const revealed = revealItem(
@@ -201,7 +233,6 @@ test("C04: revealItem centers the window on an off-window card and clears pinned
   assert.equal(revealed.index, 25);
   assert.equal(revealed.start, 0);
   assert.equal(revealed.end, 60);
-  assert.equal(state.pinnedToLatest, false);
   assert.ok(revealed.start <= revealed.index && revealed.index < revealed.end);
 });
 
@@ -358,25 +389,32 @@ test("Feature 2: 3-thread LRU evicts idle background threads while protecting ac
   assert.equal(canEvictThreadHistory(t1, { activeThreadId: "active" }), true);
 
   const evicted = lru.evict({ threads, activeThreadId: "active" });
-  // 8 inactive hydrated threads, limit 3 -> excess 5; only t1, t6, t7, t8 are eligible (4 eligible).
-  assert.deepEqual(evicted, ["t1", "t6", "t7", "t8"]);
-  for (const dropped of [t1, t6, t7, t8]) {
-    assert.deepEqual(dropped.messages, []);
-    assert.equal(dropped.historyLoaded, false);
-    assert.equal(dropped.historyBeforeCursor, "");
-    assert.equal(dropped.hasMoreHistory, false);
-    assert.equal(dropped.historyRevision, 1);
-  }
-  // Protected threads + active stay intact.
-  for (const kept of [t2, t3, t4, t5, active]) {
+  // C14: only threads older than the 3 MRU inactive threads (t6, t7, t8) are
+  // candidates; t2-t5 are protected, so only t1 is evicted while t6-t8 stay hydrated.
+  assert.deepEqual(evicted, ["t1"]);
+  assert.deepEqual(t1.messages, []);
+  assert.equal(t1.historyLoaded, false);
+  assert.equal(t1.historyBeforeCursor, "");
+  assert.equal(t1.hasMoreHistory, false);
+  assert.equal(t1.historyRevision, 1);
+  for (const kept of [t2, t3, t4, t5, t6, t7, t8, active]) {
     assert.equal(kept.historyLoaded, true);
     assert.ok(kept.messages.length >= 50);
   }
 
-  // Direct eviction helper resets all history state cleanly.
-  assert.equal(evictThreadHistory(t3), true);
+  // Once a protected older thread becomes idle, the next evict pass removes it without touching t6-t8.
+  t3.pendingReply = false;
+  assert.deepEqual(lru.evict({ threads, activeThreadId: "active" }), ["t3"]);
   assert.equal(t3.historyLoaded, false);
   assert.equal(t3.messages.length, 0);
+  for (const mru of [t6, t7, t8]) {
+    assert.equal(mru.historyLoaded, true);
+  }
+
+  // Direct eviction helper resets all history state cleanly.
+  assert.equal(evictThreadHistory(t6), true);
+  assert.equal(t6.historyLoaded, false);
+  assert.equal(t6.messages.length, 0);
 });
 
 test("chat_transcript_view keeps followsLatest=false while hasMoreBelow is true", () => {

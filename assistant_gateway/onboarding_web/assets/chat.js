@@ -20,6 +20,22 @@ import { FOLLOW_UP_AFTER_REVIEW } from "./access_inbox.mjs";
 import { createSettingsControls } from "./settings_controls.mjs";
 import { createWorkspaceFileActions } from "./workspace_file_actions.mjs";
 import { createTranscriptView } from "./chat_transcript_view.mjs";
+import {
+  BACKGROUND_HISTORY_LRU_LIMIT,
+  THREAD_MEMORY_MAX_MESSAGES,
+  TRANSCRIPT_SCROLL_EDGE_PX,
+  createHydratedThreadLru,
+  createTranscriptWindowState,
+  messageSessionSequence,
+  reconcileTranscriptWindow,
+  recordHistoryPageBoundary,
+  revealItem,
+  selectWindowedTimelineItems,
+  shouldShowJumpToLatest,
+  slideWindowDown,
+  slideWindowUp,
+  trimThreadHistoryToBudget,
+} from "./chat_transcript_window.mjs";
 import { createStatusPage } from "./status_page.mjs";
 import { createKnowledgeClient, createKnowledgePage, readPendingProposals } from "./knowledge_page.mjs";
 import { createActivityMesh } from "./activity_mesh.mjs";
@@ -99,7 +115,7 @@ const attention = createChatAttention({
   openThread: thread => {
     if (!(sharedState.threads || []).includes(thread)) return;
     sharedState.settingsControls.close();
-    sharedState.activeThreadId = thread.id;
+    switchActiveThread(thread);
     saveThreads(); renderThreads(); renderMessages(); ensureActiveThreadHistory();
   },
 });
@@ -370,6 +386,16 @@ sharedState.messageList = document.getElementById("message-list");
 // Keeps the person at the latest message, or on the rows they are reading,
 // across renders and later size changes (cards filling in, images loading).
 shellState.transcriptView = createTranscriptView({ list: sharedState.messageList, lifecycle: lifecycle });
+
+shellState.transcriptWindow = createTranscriptWindowState();
+
+shellState.hydratedThreadLru = createHydratedThreadLru({ limit: BACKGROUND_HISTORY_LRU_LIMIT });
+
+shellState.jumpToLatestButton = document.getElementById("jump-to-latest-button");
+
+// Maps accessRequestId -> thread.id so approved credential forms still land in
+// the review's conversation after an LRU eviction or trim (C03).
+shellState.reviewRequestThreads = new Map();
 
 sharedState.messageForm = document.getElementById("message-form");
 
@@ -688,9 +714,24 @@ function normalizeMessageList(messages) {
   }
 
 function mergeTranscriptMessages(thread, messages) {
+    var normalizedIncoming = normalizeMessageList(messages);
+    if (thread && thread.id && shellState.reviewRequestThreads) {
+      normalizedIncoming.forEach(function (message) {
+        var reqId = String(message && message.accessRequestId || "").trim();
+        if (!reqId) {
+          return;
+        }
+        shellState.reviewRequestThreads.delete(reqId);
+        shellState.reviewRequestThreads.set(reqId, thread.id);
+      });
+      while (shellState.reviewRequestThreads.size > 512) {
+        var oldestKey = shellState.reviewRequestThreads.keys().next().value;
+        shellState.reviewRequestThreads.delete(oldestKey);
+      }
+    }
     var reconciliation = window.UAChatDelivery.reconcileMessages(
       normalizeMessageList(thread.messages),
-      normalizeMessageList(messages)
+      normalizedIncoming
     );
     reconciliation.acknowledgedMessages.forEach(function (message) {
       shellState.deliveryTracker.acknowledge(message.clientRequestId);
@@ -963,6 +1004,7 @@ function threadFromSeed(seed) {
       historyBeforeCursor: String(seed.historyBeforeCursor || ""),
       hasMoreHistory: Boolean(seed.hasMoreHistory),
       historyLoaded: Boolean(seed.historyLoaded),
+      historyPageBoundaries: [],
       transientError: null,
       transientItems: [],
       // The thread's Run concurrently setting as the server saved it, and
@@ -1040,6 +1082,9 @@ function removeArchivedThread(threadId) {
       return thread.id === threadId;
     });
     clearThreadOptimisticDeliveries(archivedThread);
+    if (shellState.hydratedThreadLru) {
+      shellState.hydratedThreadLru.remove(threadId);
+    }
     sharedState.threads = sharedState.threads.filter(function (thread) {
       return thread.id !== threadId;
     });
@@ -1475,6 +1520,14 @@ function applyTranscriptEvent(event) {
     saveThreads();
     renderThreads();
     if (isFocusedThread) {
+      if (
+        String(event.role || "") !== "user"
+        && shellState.transcriptView
+        && shellState.transcriptWindow
+        && (!shellState.transcriptView.followsLatest || shellState.transcriptView.hasMoreBelow)
+      ) {
+        shellState.transcriptWindow.unreadWhileScrolledBack = true;
+      }
       renderMessages();
     }
   }
@@ -1737,6 +1790,8 @@ function fetchSessions(options) {
             existing.historyLoaded = false;
             existing.historyBeforeCursor = "";
             existing.hasMoreHistory = false;
+            existing.historyPageBoundaries = [];
+            existing.historyRequest = null;
             existing.messages = existing.messages.filter(function (message) { return message.optimistic; });
           }
           existing.title = title;
@@ -1767,6 +1822,9 @@ function fetchSessions(options) {
       sharedState.threads.sort(function (left, right) {
         return right.updatedAt - left.updatedAt;
       });
+      if (options.resetHistory && shellState.hydratedThreadLru) {
+        shellState.hydratedThreadLru.clear();
+      }
       if (!sharedState.activeThreadId || !sharedState.threads.find(function (thread) { return thread.id === sharedState.activeThreadId; })) {
         var firstThread = defaultThread(sharedState.threads);
         sharedState.activeThreadId = firstThread ? firstThread.id : "";
@@ -1844,7 +1902,10 @@ function createServerThread() {
       });
       // Creating a destination does not replace a conversation the person
       // selected while the request was in flight. Its sender keeps `thread`.
-      if (sharedState.activeThreadId === previousSelection) sharedState.activeThreadId = thread.id;
+      if (sharedState.activeThreadId === previousSelection) {
+        switchActiveThread(thread);
+      }
+      touchAndEvictHydratedThreads(thread);
       clearSystemError(previousThread, shellState.SYSTEM_ERROR_SOURCE.CREATE_THREAD);
       clearSystemError(null, shellState.SYSTEM_ERROR_SOURCE.CREATE_THREAD);
       saveThreads();
@@ -1856,6 +1917,130 @@ function createServerThread() {
     });
     shellState.threadCreationRequest = request;
     return request;
+  }
+
+function openBrokerItemIdSet() {
+    if (typeof brokerCards !== "undefined" && brokerCards && typeof brokerCards.openItemIds === "function") {
+      return new Set(brokerCards.openItemIds());
+    }
+    return new Set();
+  }
+
+function isBrokerCardTerminalForThread(thread, item) {
+    if (!thread || !thread.brokerCardStates || !item || !item.itemId) {
+      return false;
+    }
+    return typeof isTerminalBrokerCardState === "function"
+      && isTerminalBrokerCardState(thread.brokerCardStates.get(item.itemId));
+  }
+
+function rehydrateThreadTail(thread) {
+    if (
+      !thread
+      || !thread.sessionKey
+      || !sharedState.authSessionActive
+      || thread.tailRehydrateInFlight
+    ) {
+      return Promise.resolve();
+    }
+    var authGeneration = sharedState.authSessionGeneration;
+    thread.historyRevision = (thread.historyRevision || 0) + 1;
+    thread.historyRequest = null;
+    var revision = thread.historyRevision;
+    thread.tailRehydrateInFlight = true;
+    return requestClient.fetch(
+      "/api/web-chat/sessions/" + encodeURIComponent(thread.sessionKey) + "/messages?limit=50",
+      { cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(10000) }
+    ).then(function (response) {
+      if (!historyRequestIsCurrent(thread, authGeneration, revision)) {
+        return null;
+      }
+      return parseApiResponse(response, "Unable to refresh durable thread history.");
+    }).then(function (payload) {
+      if (!payload || !historyRequestIsCurrent(thread, authGeneration, revision)) {
+        return;
+      }
+      var pageMessages = Array.isArray(payload.messages) ? payload.messages : [];
+      var maxPageSeq = pageMessages.reduce(function (best, msg) {
+        return Math.max(best, messageSessionSequence(msg));
+      }, 0);
+      var preserved = (Array.isArray(thread.messages) ? thread.messages : []).filter(function (message) {
+        return Boolean(message && message.optimistic) || messageSessionSequence(message) > maxPageSeq;
+      });
+      thread.messages = preserved;
+      mergeTranscriptMessages(thread, pageMessages);
+      thread.historyPageBoundaries = [];
+      recordHistoryPageBoundary(thread, pageMessages, payload.before_cursor, payload.has_more);
+      thread.historyBeforeCursor = String(payload.before_cursor || "");
+      thread.hasMoreHistory = Boolean(payload.has_more);
+      thread.historyLoaded = true;
+      var oldestKept = pageMessages.reduce(function (best, msg) {
+        var seq = messageSessionSequence(msg);
+        return seq > 0 && (best === 0 || seq < best) ? seq : best;
+      }, 0);
+      if (oldestKept > 0 && Array.isArray(thread.transientItems)) {
+        var openIds = openBrokerItemIdSet();
+        thread.transientItems = thread.transientItems.filter(function (item) {
+          if (!item) return false;
+          if (openIds.has(item.itemId) || (item.frameUrl && !isBrokerCardTerminalForThread(thread, item))) {
+            return true;
+          }
+          return Number(item.sessionSequence || 0) >= oldestKept;
+        });
+      }
+      saveThreads();
+      if (thread === activeThread()) {
+        renderMessages({ scrollToBottom: true });
+      }
+    }).catch(function () {
+      // Keep existing in-memory history intact if the background tail refresh fails.
+    }).finally(function () {
+      thread.tailRehydrateInFlight = false;
+    });
+  }
+
+function enforceThreadMemoryBudget(thread) {
+    if (!thread || !Array.isArray(thread.messages) || thread.messages.length <= THREAD_MEMORY_MAX_MESSAGES) {
+      return { trimmed: false, droppedCount: 0, needsTailRehydrate: false, boundary: null };
+    }
+    var result = trimThreadHistoryToBudget(thread, {
+      maxMessages: THREAD_MEMORY_MAX_MESSAGES,
+      openBrokerItemIds: openBrokerItemIdSet(),
+      isTerminalBrokerCard: isBrokerCardTerminalForThread,
+    });
+    if (result.needsTailRehydrate) {
+      rehydrateThreadTail(thread);
+    }
+    return result;
+  }
+
+function touchAndEvictHydratedThreads(thread) {
+    if (!shellState.hydratedThreadLru || !thread || !thread.id) {
+      return [];
+    }
+    shellState.hydratedThreadLru.touch(thread.id);
+    return shellState.hydratedThreadLru.evict({
+      threads: sharedState.threads,
+      activeThreadId: sharedState.activeThreadId,
+      openBrokerItemIds: openBrokerItemIdSet(),
+      isTerminalBrokerCard: isBrokerCardTerminalForThread,
+    });
+  }
+
+function switchActiveThread(nextThread) {
+    if (!nextThread) {
+      return;
+    }
+    var previous = activeThread();
+    sharedState.activeThreadId = nextThread.id;
+    // Trim outgoing thread before it enters the 3-thread LRU so scrolled-up
+    // histories stay bounded in RAM too (C02).
+    if (previous && previous !== nextThread && previous.historyLoaded) {
+      enforceThreadMemoryBudget(previous);
+    }
+    if (nextThread.historyLoaded) {
+      touchAndEvictHydratedThreads(nextThread);
+    }
   }
 
 function hydrateThread(thread, beforeCursor) {
@@ -1885,12 +2070,15 @@ function hydrateThread(thread, beforeCursor) {
       if (!payload || !historyRequestIsCurrent(thread, authGeneration, revision)) {
         return;
       }
-      mergeTranscriptMessages(thread, payload.messages || []);
+      var pageMessages = payload.messages || [];
+      mergeTranscriptMessages(thread, pageMessages);
       if (initialPage || beforeCursor) {
+        recordHistoryPageBoundary(thread, pageMessages, payload.before_cursor, payload.has_more);
         thread.historyBeforeCursor = String(payload.before_cursor || "");
         thread.hasMoreHistory = Boolean(payload.has_more);
       }
       thread.historyLoaded = true;
+      touchAndEvictHydratedThreads(thread);
       clearSystemError(thread, shellState.SYSTEM_ERROR_SOURCE.HYDRATE_THREAD);
       saveThreads();
     }).catch(function (error) {
@@ -1919,7 +2107,14 @@ function historyRequestIsCurrent(thread, authGeneration, revision) {
 
 function ensureActiveThreadHistory() {
     var thread = activeThread();
-    return thread && !thread.historyLoaded ? hydrateThread(thread, "") : Promise.resolve();
+    if (!thread) {
+      return Promise.resolve();
+    }
+    if (thread.historyLoaded) {
+      touchAndEvictHydratedThreads(thread);
+      return Promise.resolve();
+    }
+    return hydrateThread(thread, "");
   }
 
 function loadEarlierHistory() {
@@ -2092,7 +2287,7 @@ function threadRow(thread, options) {
       }
     });
     lifecycle.listen(button, "click", function () {
-      sharedState.activeThreadId = thread.id;
+      switchActiveThread(thread);
       sharedState.editingThreadId = "";
       setThreadUnread(thread, false);
       hideThreadTitleTooltip();
@@ -2244,6 +2439,12 @@ function clearThreadListOverlays() {
     // person who signed out (review F3).
     shellState.placementChains = new Map();
     shellState.threadListStatus.clear();
+    if (shellState.hydratedThreadLru) {
+      shellState.hydratedThreadLru.clear();
+    }
+    if (shellState.reviewRequestThreads) {
+      shellState.reviewRequestThreads.clear();
+    }
   }
 
 function cancelThreadRename() {
@@ -3053,9 +3254,18 @@ function isReviewOf(requestId) {
   }
 
 function addFollowUpPages(requestId, links, placement) {
-    var reviewThread = placement === FOLLOW_UP_AFTER_REVIEW
-      ? sharedState.threads.find(function (candidate) { return candidate.messages.some(isReviewOf(requestId)); })
-      : null;
+    var reviewThread = null;
+    if (placement === FOLLOW_UP_AFTER_REVIEW) {
+      reviewThread = sharedState.threads.find(function (candidate) { return candidate.messages.some(isReviewOf(requestId)); }) || null;
+      // Fall back to the recorded requestId -> threadId map when the review's
+      // thread was evicted by the 3-thread LRU or trimmed (C03).
+      if (!reviewThread && shellState.reviewRequestThreads) {
+        var mappedThreadId = shellState.reviewRequestThreads.get(String(requestId || ""));
+        if (mappedThreadId) {
+          reviewThread = sharedState.threads.find(function (candidate) { return candidate.id === mappedThreadId; }) || null;
+        }
+      }
+    }
     var thread = reviewThread || activeThread();
     if (!thread) {
       return [];
@@ -3063,7 +3273,10 @@ function addFollowUpPages(requestId, links, placement) {
     var review = reviewThread ? reviewThread.messages.find(isReviewOf(requestId)) : null;
     var position = review
       ? Number(review.sessionSequence || 0)
-      : window.UAChatDelivery.latestDurableSessionSequence(thread.messages);
+      : Math.max(
+          window.UAChatDelivery.latestDurableSessionSequence(thread.messages),
+          Number(thread.lastSequence || 0)
+        );
     var pages = window.UAChatDelivery.followUpPageItems(requestId, position, links, window.location.origin);
     if (!pages.length) {
       console.warn("An approved request's credential forms could not be shown as cards; they stay links.", requestId);
@@ -3097,11 +3310,29 @@ function addFollowUpPages(requestId, links, placement) {
 function showFollowUpPages(requestId) {
     lifecycle.timeout(function () {
       var prefix = "account_link:" + String(requestId || "") + ":";
+      var thread = activeThread();
+      if (thread && shellState.transcriptWindow) {
+        var timeline = window.UAChatDelivery.buildTimeline(thread.messages, thread.transientItems);
+        var revealed = revealItem(
+          shellState.transcriptWindow,
+          timeline,
+          function (item) {
+            return item && item.kind === "transient_item"
+              && String(item.value && item.value.itemId || "").indexOf(prefix) === 0;
+          },
+          { threadId: thread.id }
+        );
+        if (revealed.found) {
+          renderMessages({ windowAdjusted: true, reveal: true });
+        }
+      }
       var card = Array.from(sharedState.messageList.querySelectorAll("[data-broker-card]")).find(function (node) {
         return String(node.getAttribute("data-item-id") || "").indexOf(prefix) === 0;
       });
       if (card) {
         card.scrollIntoView({ block: "center" });
+        shellState.transcriptView.noteScroll();
+        syncJumpToLatestButton();
       }
     }, 0);
   }
@@ -3335,11 +3566,82 @@ function createTransientItemCard(thread, item) {
     return transientNotice;
   }
 
+function syncJumpToLatestButton(totalCount, hasMoreBelow) {
+    var button = shellState.jumpToLatestButton;
+    if (!button || !shellState.transcriptView || !shellState.transcriptWindow) {
+      return;
+    }
+    var resolvedTotal = typeof totalCount === "number"
+      ? totalCount
+      : shellState.transcriptWindow.end;
+    var resolvedMoreBelow = typeof hasMoreBelow === "boolean"
+      ? hasMoreBelow
+      : shellState.transcriptView.hasMoreBelow;
+    var visible = shouldShowJumpToLatest({
+      followsLatest: shellState.transcriptView.followsLatest,
+      hasMoreBelow: resolvedMoreBelow,
+      distanceFromBottom: shellState.transcriptView.distanceFromBottom,
+      unreadWhileScrolledBack: shellState.transcriptWindow.unreadWhileScrolledBack,
+      total: resolvedTotal,
+    });
+    button.hidden = !visible;
+    var hasUnread = Boolean(visible && shellState.transcriptWindow.unreadWhileScrolledBack);
+    button.classList.toggle("has-unread", hasUnread);
+    if (hasUnread) {
+      button.setAttribute("data-has-unread", "true");
+    } else {
+      button.removeAttribute("data-has-unread");
+    }
+    var label = button.querySelector(".jump-to-latest-label");
+    var text = hasUnread ? "Jump to latest · New reply" : "Jump to latest";
+    if (label) {
+      if (label.textContent !== text) {
+        label.textContent = text;
+      }
+    } else if (button.textContent !== text) {
+      button.textContent = text;
+    }
+  }
+
+function slideTranscriptWindowUpFromMemory() {
+    var thread = activeThread();
+    if (!thread || !shellState.transcriptWindow || shellState.transcriptWindow.start <= 0) {
+      return false;
+    }
+    var timeline = window.UAChatDelivery.buildTimeline(thread.messages, thread.transientItems);
+    var anchor = shellState.transcriptView.capture().anchor;
+    var moved = slideWindowUp(shellState.transcriptWindow, timeline, {
+      anchorMessageId: anchor ? anchor.id : "",
+    });
+    if (moved.moved) {
+      renderMessages({ windowAdjusted: true });
+      return true;
+    }
+    return false;
+  }
+
 function renderMessages(options) {
     options = options || {};
     var viewport = shellState.transcriptView.capture();
     stopTransientCountdown();
     var thread = activeThread();
+    // Enforce the 150-message RAM cap while following latest (C02) before building the timeline.
+    if (
+      thread
+      && thread.messages.length > THREAD_MEMORY_MAX_MESSAGES
+      && (
+        Boolean(options.scrollToBottom)
+        || (
+          viewport.threadId === thread.id
+          && viewport.followsLatest
+          && !options.prepend
+          && !options.windowAdjusted
+          && !options.reveal
+        )
+      )
+    ) {
+      enforceThreadMemoryBudget(thread);
+    }
     // The switch shows the selected thread's setting.
     renderParallelSwitch();
     // Built first, then placed: a live broker card stays in the page while the
@@ -3373,28 +3675,61 @@ function renderMessages(options) {
       errorBanner.appendChild(retryButton);
       nodes.push(errorBanner);
     }
-    nodes.push(createWelcomeGuidance());
-    if (thread && thread.hasMoreHistory && thread.historyBeforeCursor) {
+    var timeline = thread
+      ? window.UAChatDelivery.buildTimeline(thread.messages, thread.transientItems)
+      : [];
+    var windowRange = options.windowAdjusted
+      ? {
+          start: Math.max(0, Math.min(shellState.transcriptWindow.start, timeline.length)),
+          end: Math.max(0, Math.min(shellState.transcriptWindow.end, timeline.length)),
+          total: timeline.length,
+          hasMoreAbove: shellState.transcriptWindow.start > 0,
+          hasMoreBelow: shellState.transcriptWindow.end < timeline.length,
+        }
+      : reconcileTranscriptWindow(shellState.transcriptWindow, timeline, {
+          threadId: thread ? thread.id : "",
+          followsLatest: viewport.followsLatest,
+          scrollToBottom: Boolean(options.scrollToBottom),
+          prepend: Boolean(options.prepend),
+          anchorMessageId: viewport.anchor ? viewport.anchor.id : "",
+        });
+    if (!thread || windowRange.start === 0) {
+      nodes.push(createWelcomeGuidance());
+    }
+    if (thread && (windowRange.start > 0 || (thread.hasMoreHistory && thread.historyBeforeCursor))) {
       var earlierButton = document.createElement("button");
       earlierButton.type = "button";
       earlierButton.className = "button secondary small history-load-earlier";
       earlierButton.textContent = thread.historyRequest ? "Loading earlier messages…" : "Load earlier messages";
       earlierButton.disabled = Boolean(thread.historyRequest);
       lifecycle.listen(earlierButton, "click", function () {
-        loadEarlierHistory();
+        if (!slideTranscriptWindowUpFromMemory()) {
+          loadEarlierHistory();
+        }
       });
       nodes.push(earlierButton);
     }
     if (thread) {
-      window.UAChatDelivery.buildTimeline(
-        thread.messages,
-        thread.transientItems
-      ).forEach(function (item) {
-        if (item.kind === "transient_item") {
-          nodes.push(createTransientItemCard(thread, item.value));
-          return;
+      var windowedEntries = selectWindowedTimelineItems(
+        timeline,
+        windowRange,
+        function (item) {
+          return item && item.kind === "transient_item" && Boolean(brokerCards.live(item.value.itemId));
         }
-        nodes.push(createMessageBubble(item.value, thread));
+      );
+      windowedEntries.forEach(function (entry) {
+        var node = entry.item.kind === "transient_item"
+          ? createTransientItemCard(thread, entry.item.value)
+          : createMessageBubble(entry.item.value, thread);
+        if (node.hasAttribute && node.hasAttribute("data-broker-frame")) {
+          node.classList.toggle("broker-card-offwindow", Boolean(entry.offWindow));
+          if (entry.offWindow) {
+            node.setAttribute("aria-hidden", "true");
+          } else {
+            node.removeAttribute("aria-hidden");
+          }
+        }
+        nodes.push(node);
       });
     }
     if (shellState.liveProgress) {
@@ -3411,6 +3746,9 @@ function renderMessages(options) {
       return node.getAttribute("data-item-id");
     }));
     var list = sharedState.messageList;
+    list.setAttribute("data-window-start", String(windowRange.start));
+    list.setAttribute("data-window-end", String(windowRange.end));
+    list.setAttribute("data-window-total", String(windowRange.total));
     // Focus on a broker card's control (such as "Open in its own tab") that this
     // render replaces goes to the message box, not to the page body.
     var focused = document.activeElement;
@@ -3433,7 +3771,10 @@ function renderMessages(options) {
       threadId: thread && thread.id,
       scrollToBottom: Boolean(options.scrollToBottom),
       prepend: Boolean(options.prepend),
+      hasMoreBelow: Boolean(windowRange.hasMoreBelow),
+      preservePosition: Boolean(options.reveal),
     });
+    syncJumpToLatestButton(windowRange.total, windowRange.hasMoreBelow);
   }
 
 function appendSystemError(thread, source, message, retry) {
@@ -3649,13 +3990,63 @@ lifecycle.listen(sharedState.authReveal, "click", function () {
     revealPassword(authenticationState.authInput, sharedState.authReveal);
   });
 
-lifecycle.listen(sharedState.messageList, "scroll", function () {
-    var top = sharedState.messageList.scrollTop;
-    var movingUp = shellState.transcriptView.noteScroll();
+if (shellState.jumpToLatestButton) {
+  lifecycle.listen(shellState.jumpToLatestButton, "click", function () {
     var thread = activeThread();
-    if (movingUp && top <= 160 && thread && !thread.transientError) {
-      loadEarlierHistory();
+    shellState.transcriptWindow.unreadWhileScrolledBack = false;
+    if (thread && thread.messages.length > THREAD_MEMORY_MAX_MESSAGES) {
+      enforceThreadMemoryBudget(thread);
     }
+    renderMessages({ scrollToBottom: true });
+  });
+}
+
+lifecycle.listen(sharedState.messageList, "scroll", function () {
+    var list = sharedState.messageList;
+    var top = list.scrollTop;
+    var movingUp = shellState.transcriptView.noteScroll();
+    var delta = shellState.transcriptView.lastScrollDelta;
+    var distanceFromBottom = shellState.transcriptView.distanceFromBottom;
+    var thread = activeThread();
+    if (!thread) {
+      syncJumpToLatestButton(0, false);
+      return;
+    }
+    var timeline = window.UAChatDelivery.buildTimeline(thread.messages, thread.transientItems);
+    var anchor = shellState.transcriptView.capture().anchor;
+    var anchorMessageId = anchor ? anchor.id : "";
+    if (movingUp && top <= TRANSCRIPT_SCROLL_EDGE_PX) {
+      if (shellState.transcriptWindow.start > 0) {
+        var up = slideWindowUp(shellState.transcriptWindow, timeline, { anchorMessageId: anchorMessageId });
+        if (up.moved) {
+          renderMessages({ windowAdjusted: true });
+          return;
+        }
+      } else if (!thread.transientError) {
+        loadEarlierHistory();
+      }
+    } else if (
+      delta > 0
+      && distanceFromBottom <= TRANSCRIPT_SCROLL_EDGE_PX
+      && shellState.transcriptWindow.end < timeline.length
+    ) {
+      var down = slideWindowDown(shellState.transcriptWindow, timeline, { anchorMessageId: anchorMessageId });
+      if (down.moved) {
+        renderMessages({ windowAdjusted: true });
+        return;
+      }
+    }
+    if (shellState.transcriptView.followsLatest && shellState.transcriptWindow.end >= timeline.length) {
+      shellState.transcriptWindow.unreadWhileScrolledBack = false;
+      if (thread.messages.length > THREAD_MEMORY_MAX_MESSAGES) {
+        var trimmed = enforceThreadMemoryBudget(thread);
+        if (trimmed.trimmed) {
+          renderMessages({ scrollToBottom: true });
+          return;
+        }
+      }
+    }
+    syncJumpToLatestButton(timeline.length, shellState.transcriptWindow.end < timeline.length);
   }, { passive: true });
 
 lifecycle.listen(authenticationState.enrollmentReveal, "click", function () {
