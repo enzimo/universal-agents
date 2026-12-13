@@ -409,7 +409,7 @@ class _StubWaitingApprovals:
         self.items: list[WaitingApproval] = list(items or [])
         self.error = error
         self.calls: int = 0
-        self.may_decide_checks: int = 0
+        self.matches_returned: int = 0
 
     def list_waiting_approvals_for_person(
         self,
@@ -435,7 +435,7 @@ class _StubWaitingApprovals:
             for item in self.items
             if (item.conversation_id and item.conversation_id in convs) or item.request_id in announced
         ]
-        self.may_decide_checks += len(matched)
+        self.matches_returned += len(matched)
         return tuple(matched)
 
 
@@ -535,14 +535,14 @@ def test_announced_access_review_lookup_is_owner_scoped_and_short_circuits_when_
     assert threads.thread(THREAD).needs_you is None
     assert finder_calls == 0
 
-    # 20 waiting requests matching none of OWNER's threads: one batched lookup, zero may_decide checks (C01).
+    # 20 waiting requests matching none of OWNER's threads: one batched lookup, zero matches returned.
     approvals.items = [
         WaitingApproval(request_id=f"req_unrelated_{i}", conversation_id=f"conv_other_{i}")
         for i in range(19)
     ] + [WaitingApproval(request_id="req_other", conversation_id="conv_other_20")]
     assert threads.thread(THREAD).needs_you is None
     assert finder_calls == 1
-    assert approvals.may_decide_checks == 0
+    assert approvals.matches_returned == 0
 
 
 def test_waiting_approval_read_failure_degrades_safely_with_rate_limited_warning(
@@ -573,3 +573,314 @@ def test_waiting_approval_read_failure_degrades_safely_with_rate_limited_warning
     assert len(second_list) == 2
     warnings = [line for line in caplog.text.splitlines() if "event=web_chat_thread_approvals_unreadable" in line]
     assert len(warnings) == 1, "rate-limited to one warning per minute per person"
+
+
+def _make_access_request(
+    request_id: str,
+    *,
+    conversation_id: str | None = None,
+    person_id: str | None = OWNER,
+    requester_agent_type: str | None = "TeamArchitect",
+    person_lacks_access: bool = False,
+    proposal: bool = False,
+    status: Any = None,
+) -> Any:
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestKind,
+        AccessRequestStatus,
+        AccessRequestV1,
+        ChangeProposalV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    change = (
+        ChangeProposalV1(
+            kind="access_proposal",
+            change_id=f"chg_{request_id}",
+            plan_digest="a" * 64,
+            title="Enable GitHub integration",
+            summary="Grant read access to GitHub",
+            effect=("Grant GitHub read access",),
+        )
+        if proposal
+        else None
+    )
+    return AccessRequestV1(
+        request_id=request_id,
+        team_id="team_1",
+        kind=AccessRequestKind.CHANGE if proposal else AccessRequestKind.ACCESS,
+        change=change,
+        requester_agent_id=f"agent_{request_id}" if requester_agent_type else None,
+        requester_agent_type=requester_agent_type,
+        requested_by_person_id=None if requester_agent_type else OTHER_OWNER,
+        person_id=person_id,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=requester_agent_type or "TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+        level=AccessLevel.WRITE,
+        reason="Need approval to proceed.",
+        conversation_id=conversation_id,
+        person_lacks_access=person_lacks_access,
+        status=status or AccessRequestStatus.WAITING,
+        created_at_utc=NOW,
+    )
+
+
+def _seed_asked_change_case(
+    storage_settings: Any,
+    *,
+    case_id: str,
+    review_request_id: str,
+    person_id: str,
+    conversation_id: str,
+    requester_agent_type: str = "WebResearchAgent",
+) -> None:
+    from custom_messages.enums import ChangeRecordKind
+    from storage.change_cases import ChangeCaseStore
+    from storage.change_ledger import CaseState, ensure_ledger_tables
+    from storage.sql_dialect import SQLITE
+    from storage.sqlite_connection import connect_sqlite
+
+    ChangeCaseStore(storage_settings)
+    with connect_sqlite(storage_settings.sqlite_path) as conn:
+        conn.begin_write()
+        ensure_ledger_tables(conn, SQLITE)
+        conn.execute(
+            """
+            INSERT INTO change_cases (
+                team_id, request_id, record_kind, record_key, case_id, shown_position,
+                person_id, state, opened_at_utc, updated_at_utc, review_request_id,
+                question, expires_at_utc, task_id, requester_agent_id, requester_agent_type,
+                conversation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "team_1",
+                f"req_{case_id}",
+                ChangeRecordKind.FILE.value,
+                "team/plan.md",
+                case_id,
+                1,
+                person_id,
+                CaseState.ASKED.value,
+                NOW.isoformat(),
+                NOW.isoformat(),
+                review_request_id,
+                "plan.md changed since this request started.",
+                LATER,
+                f"task_{case_id}",
+                "agent-1",
+                requester_agent_type,
+                conversation_id,
+            ),
+        )
+        conn.commit()
+
+
+def _real_access_inbox(
+    tmp_path: Path,
+    *,
+    roles: dict[str, tuple[str, ...]],
+    authorization_enabled: bool = True,
+    session_repository: Any = None,
+) -> Any:
+    from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+    from storage.config import resolve_storage_settings
+
+    storage_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}}
+    )
+    memberships = SimpleNamespace(
+        roles_of=lambda person_id, team_id: roles.get(person_id) if team_id == "team_1" else None,
+        display_name=lambda person_id: person_id,
+        team_people=lambda team_id: [],
+        user_events=None,
+    )
+
+    async def _noop_emit(_event: Any) -> None:
+        return None
+
+    return GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id="team_1",
+            instance_name="test-team",
+            lead_agent_type="TeamArchitect",
+            inbox_url="/webchat",
+            instance_root=tmp_path,
+            storage_settings=storage_settings,
+            cedar_binary=None,
+            authorization_enabled=authorization_enabled,
+        ),
+        memberships=cast(Any, memberships),
+        session_repository=session_repository,
+        proactive_session=lambda: None,
+        emit_delivery_event=_noop_emit,
+    )
+
+
+def test_real_access_inbox_narrowing_privacy_change_cases_and_decision_clearing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C01, C08, C09: test real GatewayAccessInbox.list_waiting_approvals_for_person against SQLite stores."""
+
+    inbox = _real_access_inbox(
+        tmp_path,
+        roles={OWNER: ("owner",), OTHER_OWNER: ("member",)},
+        authorization_enabled=True,
+    )
+    threads = _Threads(tmp_path, waiting_approvals=inbox)
+    threads.session(THREAD, owner=OWNER)
+    threads.session(HEARTBEAT, owner=OWNER)
+    threads.session("website:web-chat:member", owner=OTHER_OWNER)
+
+    # Spy on requests(), person(), and _can_decide() to prove zero catalog/Cedar/person work when narrowed out.
+    requests_calls = 0
+    person_calls = 0
+    can_decide_calls = 0
+    orig_requests = inbox.requests
+    orig_person = inbox.person
+
+    def spy_requests() -> Any:
+        nonlocal requests_calls
+        requests_calls += 1
+        return orig_requests()
+
+    def spy_person(person_id: str) -> Any:
+        nonlocal person_calls
+        person_calls += 1
+        return orig_person(person_id)
+
+    def fake_can_decide(_requests: Any, person: Any, request: Any) -> bool:
+        nonlocal can_decide_calls
+        can_decide_calls += 1
+        # Enforce real multi-user rule: non-admins cannot decide person_lacks_access or proposals.
+        if "owner" in person.roles or "admin" in person.roles:
+            return True
+        if request.change is not None or request.person_lacks_access:
+            return False
+        return request.person_id == person.person_id
+
+    monkeypatch.setattr(inbox, "requests", spy_requests)
+    monkeypatch.setattr(inbox, "person", spy_person)
+    monkeypatch.setattr(inbox, "_can_decide", fake_can_decide)
+
+    # 0 waiting requests: zero requests()/catalog scans, zero person(), zero _can_decide().
+    assert threads.thread(THREAD).needs_you is None
+    assert (requests_calls, person_calls, can_decide_calls) == (0, 0, 0)
+
+    # (a) 20 WAITING requests matching no listed conversation or announcement: 0 requests/person/_can_decide calls.
+    access_store = inbox._source.store()
+    for i in range(20):
+        access_store.create_request(_make_access_request(f"req_unrelated_{i}", conversation_id=f"conv_elsewhere_{i}"))
+    assert threads.thread(THREAD).needs_you is None
+    assert (requests_calls, person_calls, can_decide_calls) == (0, 0, 0)
+
+    # (b) Matching request that OTHER_OWNER cannot decide (person_lacks_access=True), announced in OWNER's Updates.
+    proposal_req = _make_access_request(
+        "req_proposal_admin",
+        conversation_id="conversation_website:web-chat:member",
+        person_id=OTHER_OWNER,
+        requester_agent_type="WebResearchAgent",
+        person_lacks_access=True,
+        proposal=True,
+    )
+    access_store.create_request(proposal_req)
+    threads.message(
+        HEARTBEAT,
+        "Proposal awaits admin approval",
+        role="system",
+        owner=OWNER,
+        message_type="access_review",
+        source_kind=TRANSCRIPT_SOURCE_ACCESS_REVIEW,
+        source_id="req_proposal_admin",
+    )
+    member_threads = threads.application.list_web_chat_threads(owner_canonical_user_id=OTHER_OWNER)
+    assert member_threads[0].needs_you is None, "non-decider must never see approval indicator"
+    assert can_decide_calls == 1
+
+    owner_updates = threads.thread(HEARTBEAT)
+    assert owner_updates.needs_you is NeedsYouReason.APPROVAL
+    assert owner_updates.needs_you_agent_type == "WebResearchAgent"
+    assert owner_updates.needs_you_agent_lead is False
+    assert can_decide_calls == 2
+
+    # (e) Deciding the access request (status -> GRANTED) clears the thread and changes revision.
+    from custom_messages.contracts.access_v2 import AccessRequestStatus
+
+    rev_before = threads.revision()
+    decided = proposal_req.model_copy(update={"status": AccessRequestStatus.GRANTED, "decided_at_utc": NOW})
+    assert access_store.finish_request(decided).status is AccessRequestStatus.GRANTED
+    assert threads.thread(HEARTBEAT).needs_you is None
+    assert threads.revision() != rev_before
+
+    # (c) ChangeCaseRecord waiting for OWNER, excluded once claimed in _claimed_change_resolutions,
+    # and an empty review_request_id still matches safely by conversation_id.
+    _seed_asked_change_case(
+        inbox._settings.storage_settings,
+        case_id="case_1",
+        review_request_id="cr_req_1",
+        person_id=OWNER,
+        conversation_id=f"conversation_{THREAD}",
+        requester_agent_type="TeamArchitect",
+    )
+    rev_before_claim = threads.revision()
+    waiting_thread = threads.thread(THREAD)
+    assert waiting_thread.needs_you is NeedsYouReason.APPROVAL
+    assert waiting_thread.needs_you_agent_type == "TeamArchitect"
+    assert waiting_thread.needs_you_agent_lead is True
+    # Privacy: OTHER_OWNER cannot see OWNER's change case.
+    assert inbox.list_waiting_approvals_for_person(OTHER_OWNER) == ()
+
+    # Claiming resolution immediately clears the thread before team_services updates DB state.
+    with inbox._change_resolution_lock:
+        inbox._claimed_change_resolutions["cr_req_1"] = "use_change"
+    assert threads.thread(THREAD).needs_you is None
+    assert threads.revision() != rev_before_claim
+
+    # Empty review_request_id still matches by conversation_id without crashing.
+    _seed_asked_change_case(
+        inbox._settings.storage_settings,
+        case_id="case_empty_req",
+        review_request_id="",
+        person_id=OWNER,
+        conversation_id=f"conversation_{THREAD}",
+        requester_agent_type="WebResearchAgent",
+    )
+    assert threads.thread(THREAD).needs_you is NeedsYouReason.APPROVAL
+
+    # Inactive/unknown person returns empty.
+    assert inbox.list_waiting_approvals_for_person("usr_removed") == ()
+    inbox.close()
+
+
+def test_real_access_inbox_auth_disabled_skips_access_requests_and_reads_change_cases(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """C08(d): with authorization_enabled=False, only change cases are read and requests()/store() are never called."""
+
+    inbox = _real_access_inbox(tmp_path, roles={OWNER: ("owner",)}, authorization_enabled=False)
+    threads = _Threads(tmp_path, waiting_approvals=inbox)
+    threads.session(THREAD, owner=OWNER)
+
+    def fail_if_called() -> Any:
+        raise AssertionError("requests()/store() must not be called when authorization is disabled")
+
+    monkeypatch.setattr(inbox, "requests", fail_if_called)
+    monkeypatch.setattr(inbox._source, "store", fail_if_called)
+
+    assert threads.thread(THREAD).needs_you is None
+    _seed_asked_change_case(
+        inbox._settings.storage_settings,
+        case_id="case_auth_off",
+        review_request_id="cr_auth_off",
+        person_id=OWNER,
+        conversation_id=f"conversation_{THREAD}",
+        requester_agent_type="TeamArchitect",
+    )
+    row = threads.thread(THREAD)
+    assert row.needs_you is NeedsYouReason.APPROVAL
+    assert row.needs_you_agent_type == "TeamArchitect"
+    assert row.needs_you_agent_lead is True

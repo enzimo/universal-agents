@@ -560,3 +560,73 @@ async def test_the_history_route_counts_turns_only_when_asked(tmp_path: Path, mo
         assert "turn_count" not in plain
         missing = await client.get(f"/api/web-chat/sessions/{OTHER_THREAD}/messages?turn_count=1", headers=browser.headers)
         assert missing.status == 404
+
+
+@pytest.mark.asyncio
+async def test_waiting_approval_shows_in_sessions_and_updates_events_revision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A1: gateway wires waiting approvals into /api/web-chat/sessions and /api/web-chat/events revision."""
+
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestStatus,
+        AccessRequestV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+
+    clock = _Clock()
+    gateway = _gateway(tmp_path, monkeypatch, clock)
+    gateway.access_inbox._settings = gateway.access_inbox._settings.__class__(
+        **{**gateway.access_inbox._settings.__dict__, "authorization_enabled": True}
+    )
+    owner_id = gateway.config.user.canonical_user_id
+    monkeypatch.setattr(
+        gateway.access_inbox,
+        "person",
+        lambda pid: SimpleNamespace(person_id=pid, team_id=gateway.config.manager.team_id, roles=("owner",))
+        if pid == owner_id
+        else None,
+    )
+    monkeypatch.setattr(gateway.access_inbox, "_can_decide", lambda _reqs, person, _req: person.person_id == owner_id)
+
+    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
+    async with TestClient(TestServer(app.build_app())) as client:
+        browser = await _Browser.sign_in(client)
+        thread = await browser.new_thread()
+        key = thread["session_key"]
+        conv_id = thread["conversation_id"]
+        rev_before = await browser.revision()
+        assert (await browser.listed(key))["needs_you"] is None
+
+        req = AccessRequestV1(
+            request_id="req_http_approval",
+            team_id=gateway.config.manager.team_id,
+            requester_agent_id="agent_lead_1",
+            requester_agent_type=gateway.config.manager.named_agent_type,
+            person_id=owner_id,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=gateway.config.manager.named_agent_type),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
+            level=AccessLevel.WRITE,
+            reason="Need schedule access",
+            conversation_id=conv_id,
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=clock.now,
+        )
+        store = gateway.access_inbox._source.store()
+        store.create_request(req)
+
+        rev_waiting = await browser.revision()
+        assert rev_waiting != rev_before
+        row = await browser.listed(key)
+        assert row["needs_you"] == "approval"
+        assert row["needs_you_agent_type"] == gateway.config.manager.named_agent_type
+        assert row["needs_you_agent_lead"] is True
+
+        decided = req.model_copy(update={"status": AccessRequestStatus.GRANTED, "decided_at_utc": clock.now})
+        assert store.finish_request(decided).status is AccessRequestStatus.GRANTED
+        assert (await browser.listed(key))["needs_you"] is None
+        assert await browser.revision() == rev_before

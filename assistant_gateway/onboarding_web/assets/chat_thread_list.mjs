@@ -49,12 +49,14 @@ export const NEEDS_YOU_LABELS = Object.freeze({
   // Fits beside six agent-trail triangles at the usual sidebar width (review C21).
   setup: "Finish the setup page",
   credential: "Needs a sign-in or key",
+  approval: "Needs your approval",
 });
 
 export const NEEDS_YOU_DESCRIPTIONS = Object.freeze({
   question: "The team asked you a question and is waiting for your answer.",
   setup: "A setup page in this chat is waiting for you to finish it.",
   credential: "A form in this chat is waiting for a sign-in or key you enter.",
+  approval: "A request in this chat is waiting for your approval.",
 });
 
 // Sections that settle to the bottom of the list, start collapsed, and show

@@ -913,12 +913,65 @@ test("a row draws its agent trail before the snippet and no busy dot (A4, A5)", 
   assert.equal(still.said, undefined);
   assert.ok(still.line.className.includes("is-message"));
   assert.equal(still.line.children[1].textContent, "Ava: Here is the comparison.");
-  // A waiting reason wins over who works.
+  // A waiting reason wins over who works; the waiting lead triangle stays paused while parallel specialist pulses.
   const waiting = trailRow({ needsYou: "setup", serverBusy: true,
     working: [{ agent_type: "WebResearchAgent", lead: false, name: "Web Research Agent" }] });
   assert.ok(waiting.line.className.includes("is-waiting"));
   assert.equal(waiting.line.children[1].textContent, "Finish the setup page");
   assert.deepEqual(waiting.pulsing, ["agent"]);
+  assert.deepEqual(
+    waiting.triangles.filter(svg => String(svg.getAttribute("class") || "").includes("is-needs-input")).map(svg => svg.getAttribute("data-who")),
+    ["lead"],
+  );
+
+  // Approval waiting with serverBusy + pendingReply: never pulses or says "Team lead working", marks waiting triangle is-needs-input.
+  const approval = trailRow({
+    needsYou: "approval",
+    needsYouAgentType: "TeamArchitect",
+    needsYouAgentLead: true,
+    serverBusy: true,
+    pendingReply: true,
+    trailAtSend: agentTrail.trailKey({ trail: TRAIL }),
+  });
+  assert.ok(approval.line.className.includes("is-waiting"));
+  assert.equal(approval.line.children[1].textContent, "Needs your approval");
+  assert.deepEqual(approval.pulsing, []);
+  assert.equal(approval.said, undefined, "accessible row mark never says Working: team lead while paused for approval");
+  assert.deepEqual(
+    approval.triangles.filter(svg => String(svg.getAttribute("class") || "").includes("is-needs-input")).map(svg => svg.getAttribute("data-who")),
+    ["lead"],
+  );
+
+  // Resuming after decision (needsYou cleared while serverBusy stays true): resumes pulsing and wording.
+  const resumed = trailRow({ needsYou: "", needsYouAgentType: "", serverBusy: true });
+  assert.ok(resumed.line.className.includes("is-working"));
+  assert.equal(resumed.line.children[1].textContent, "Team lead working");
+  assert.deepEqual(resumed.pulsing, ["lead"]);
+  assert.equal(resumed.said, "Working: team lead");
+});
+
+test("applyServerThreadRow syncs needs_you_agent_* fields and liveProgress suppresses working bubble when needsYou is set (C07)", async () => {
+  const { sandbox, server, thread } = harness();
+  let syncCalls = 0;
+  sandbox.shellState.liveProgress = { sync() { syncCalls += 1; } };
+  server.sessions = [{
+    session_key: "alpha",
+    session_alias: "Approve deploy",
+    updated_at: "2026-11-19T09:00:00Z",
+    needs_you: "approval",
+    needs_you_agent_type: "WebResearchAgent",
+    needs_you_agent_lead: false,
+    needs_you_agent_name: "Web Research Agent",
+  }];
+  await sandbox.fetchSessions();
+  assert.equal(thread("alpha").needsYou, "approval");
+  assert.equal(thread("alpha").needsYouAgentType, "WebResearchAgent");
+  assert.equal(thread("alpha").needsYouAgentLead, false);
+  assert.equal(thread("alpha").needsYouAgentName, "Web Research Agent");
+  assert.equal(syncCalls, 1, "fetchSessions syncs liveProgress when thread needsYou changes");
+  // C07: chat.js liveProgress getContext gates busy/serverBusy off while thread.needsYou is set.
+  assert.match(source, /const waitingForInput = Boolean\(thread && thread\.needsYou\);/);
+  assert.match(source, /const activeWork = Boolean\(thread && !waitingForInput && \(threadIsBusy\(thread\) \|\| thread\.serverRequestOpen\)\);/);
 });
 
 test("a reply this page sent before any agent reported pulses the new team-lead triangle (A5, C10)", () => {

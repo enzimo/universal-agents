@@ -208,16 +208,27 @@ class GatewayAccessRequestsSource:
         self._settings = settings
         self._person_roles_of = person_roles_of
         self._catalogs = CatalogSource(settings.instance_root, service_urls=settings.service_urls)
+        self._store: AccessRepository | None = None
         self._service: AccessService | None = None
         self._service_lock = threading.Lock()
         # Changes the gateway applies when a person approves them (file
         # deliveries, access proposals); see access_control.requests.ChangeApplier.
         self.appliers: dict[str, ChangeApplier] = {}
 
+    def store(self) -> AccessRepository:
+        """The cached access store without refreshing the tool catalog or starting Cedar (C09)."""
+
+        with self._service_lock:
+            if self._store is None:
+                self._store = AccessRepository(self._settings.storage_settings)
+            return self._store
+
     def requests(self) -> AccessRequests:
         with self._service_lock:
             if self._service is None:
-                store = AccessRepository(self._settings.storage_settings)
+                if self._store is None:
+                    self._store = AccessRepository(self._settings.storage_settings)
+                store = self._store
                 self._service = AccessService(
                     store=store,
                     catalog=self._catalogs.current(),
@@ -278,9 +289,10 @@ class GatewayAccessRequestsSource:
         return AccessRepository(self._settings.storage_settings).create_notice_if_absent(notice)
 
     def close(self) -> None:
-        if self._service is not None:
-            self._service.cedar.close()
-            self._service = None
+        with self._service_lock:
+            if self._service is not None:
+                self._service.cedar.close()
+                self._service = None
 
 
 def access_review_url(inbox_url: str | None, request_id: str | None = None) -> str:
@@ -1248,11 +1260,9 @@ class GatewayAccessInbox:
 
         if not person_id:
             return ()
-        requests_obj: AccessRequests | None = None
         waiting_access: list[AccessRequestV1] = []
         if self._settings.authorization_enabled:
-            requests_obj = self.requests()
-            waiting_access = requests_obj.service.store.list_requests(
+            waiting_access = self._source.store().list_requests(
                 self._settings.team_id, status=AccessRequestStatus.WAITING
             )
         waiting_cases = self._open_unclaimed_change_cases(person_id)
@@ -1288,7 +1298,8 @@ class GatewayAccessInbox:
 
         lead_type = self._settings.lead_agent_type
         approvals: list[WaitingApproval] = []
-        if waiting_access and requests_obj is not None:
+        if waiting_access:
+            requests_obj = self.requests()
             for req in waiting_access:
                 if not self._can_decide(requests_obj, person, req):
                     continue
