@@ -47,13 +47,20 @@ async function worstContrast(page, selectors) {
   for (const [name, selector] of Object.entries(selectors)) {
     const boxes = await page.evaluate(sel => {
       const list = document.querySelector("#thread-list").getBoundingClientRect();
-      return [...document.querySelectorAll(sel)].filter(node => {
+      const visible = node => {
         const box = node.getBoundingClientRect();
         const region = node.closest(".thread-list-primary, .thread-list-settled");
         const bounds = region ? region.getBoundingClientRect() : list;
         const inList = !node.closest("#thread-list") || (box.top >= bounds.top - 1 && box.bottom <= bounds.bottom + 1);
         return box.height > 0 && !node.closest("[hidden]") && inList;
-      }).slice(0, 8).map(node => {
+      };
+      const all = [...document.querySelectorAll(sel)].filter(node => !node.closest("[hidden]"));
+      let shown = all.filter(visible);
+      if (!shown.length && all.length) {
+        all[0].scrollIntoView({ block: "nearest" });
+        shown = all.filter(visible);
+      }
+      return shown.slice(0, 8).map(node => {
         const box = node.getBoundingClientRect();
         const color = getComputedStyle(node).color.match(/[\d.]+/g).slice(0, 3).map(Number);
         [node, ...node.querySelectorAll("*")].forEach(part => { part.dataset.probeColor = part.style.color; part.style.color = "transparent"; });
@@ -557,6 +564,10 @@ function inView(page) {
       await themed.page.click('.thread-row[data-session-key="website:web-chat:onboarding"] .thread-button', { button: "right" });
       await themed.page.click('.thread-menu-item:has-text("Pin to top")');
       await themed.page.waitForSelector("#thread-list-status.is-error");
+      await themed.page.evaluate(() => {
+        const primary = document.querySelector(".thread-list-primary");
+        if (primary) primary.scrollTop = 0;
+      });
       await themed.page.mouse.move(700, 500);
       await themed.page.waitForTimeout(300);
       await themed.page.screenshot({ path: path.join(shots, `thread-list-${scheme}.png`), clip: { x: 0, y: 0, width: 320, height: 880 } });

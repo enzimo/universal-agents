@@ -853,7 +853,16 @@ def test_real_access_inbox_narrowing_privacy_change_cases_and_decision_clearing(
 
     # Inactive/unknown person returns empty.
     assert inbox.list_waiting_approvals_for_person("usr_removed") == ()
+    # C10: close() prevents late shutdown polls from creating a new AccessService/Cedar process.
     inbox.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        inbox.requests()
+    access_store.create_request(
+        _make_access_request("req_after_close", conversation_id=f"conversation_{THREAD}", person_id=OWNER)
+    )
+    # Degrades safely through WebsiteSessionApplication without raising or spawning Cedar.
+    listed_after_close = threads.application.list_web_chat_threads(owner_canonical_user_id=OWNER)
+    assert any(item.session_key == THREAD for item in listed_after_close)
 
 
 def test_real_access_inbox_auth_disabled_skips_access_requests_and_reads_change_cases(

@@ -950,7 +950,7 @@ test("a row draws its agent trail before the snippet and no busy dot (A4, A5)", 
   assert.equal(resumed.said, "Working: team lead");
 });
 
-test("applyServerThreadRow syncs needs_you_agent_* fields and liveProgress suppresses working bubble when needsYou is set (C07)", async () => {
+test("applyServerThreadRow syncs needs_you_agent_* fields and liveProgress suppresses working bubble when needsYou is set (C07, C11)", async () => {
   const { sandbox, server, thread } = harness();
   let syncCalls = 0;
   sandbox.shellState.liveProgress = { sync() { syncCalls += 1; } };
@@ -969,9 +969,47 @@ test("applyServerThreadRow syncs needs_you_agent_* fields and liveProgress suppr
   assert.equal(thread("alpha").needsYouAgentLead, false);
   assert.equal(thread("alpha").needsYouAgentName, "Web Research Agent");
   assert.equal(syncCalls, 1, "fetchSessions syncs liveProgress when thread needsYou changes");
-  // C07: chat.js liveProgress getContext gates busy/serverBusy off while thread.needsYou is set.
-  assert.match(source, /const waitingForInput = Boolean\(thread && thread\.needsYou\);/);
-  assert.match(source, /const activeWork = Boolean\(thread && !waitingForInput && \(threadIsBusy\(thread\) \|\| thread\.serverRequestOpen\)\);/);
+
+  // C11: Execute the real liveProgress getContext from chat.js against an active thread.
+  const lpStart = source.indexOf("const liveProgress = createLiveProgressController(");
+  const lpEnd = source.indexOf("\nconst appearance =", lpStart);
+  assert.ok(lpStart >= 0 && lpEnd > lpStart, "chat.js defines liveProgress controller");
+  let capturedGetContext = null;
+  const lpSandbox = {
+    window: {},
+    document: { querySelector: () => null },
+    lifecycle: {},
+    requestClient: {},
+    sharedState: { authSessionActive: true },
+    shellState: {},
+    authentication: { handleUnauthorizedResponse() {} },
+    renderMessages() {},
+    threadIsBusy: sandbox.threadIsBusy,
+    activeThread: () => currentThread,
+    createLiveProgressController(opts) {
+      capturedGetContext = opts.getContext;
+      return { sync() {} };
+    },
+  };
+  let currentThread = {
+    sessionKey: "alpha",
+    serverBusy: true,
+    serverRequestOpen: true,
+    pendingReply: true,
+    needsYou: "approval",
+  };
+  vm.createContext(lpSandbox);
+  vm.runInContext(source.slice(lpStart, lpEnd), lpSandbox);
+  assert.equal(typeof capturedGetContext, "function");
+
+  const pausedCtx = capturedGetContext();
+  assert.equal(pausedCtx.busy, false, "live-progress bubble stays hidden while approval waits");
+  assert.equal(pausedCtx.serverBusy, false, "serverBusy gated off while approval waits");
+
+  currentThread = { ...currentThread, needsYou: "" };
+  const resumedCtx = capturedGetContext();
+  assert.equal(resumedCtx.busy, true, "live-progress bubble resumes once needsYou clears");
+  assert.equal(resumedCtx.serverBusy, true, "serverBusy resumes once needsYou clears");
 });
 
 test("a reply this page sent before any agent reported pulses the new team-lead triangle (A5, C10)", () => {

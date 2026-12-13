@@ -210,6 +210,7 @@ class GatewayAccessRequestsSource:
         self._catalogs = CatalogSource(settings.instance_root, service_urls=settings.service_urls)
         self._store: AccessRepository | None = None
         self._service: AccessService | None = None
+        self._closed = False
         self._service_lock = threading.Lock()
         # Changes the gateway applies when a person approves them (file
         # deliveries, access proposals); see access_control.requests.ChangeApplier.
@@ -225,6 +226,8 @@ class GatewayAccessRequestsSource:
 
     def requests(self) -> AccessRequests:
         with self._service_lock:
+            if self._closed:
+                raise RuntimeError("Access requests source is closed.")
             if self._service is None:
                 if self._store is None:
                     self._store = AccessRepository(self._settings.storage_settings)
@@ -290,6 +293,7 @@ class GatewayAccessRequestsSource:
 
     def close(self) -> None:
         with self._service_lock:
+            self._closed = True
             if self._service is not None:
                 self._service.cedar.close()
                 self._service = None
