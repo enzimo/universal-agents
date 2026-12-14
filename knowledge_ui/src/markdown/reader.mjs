@@ -110,7 +110,8 @@ function renderInlineTokens(children, ctx) {
         const src = child.attrGet("src") || "";
         const alt = child.content || "";
         const title = child.attrGet("title") || "";
-        if (isSafeImageSrc(src)) {
+        // Render `[Image: alt]` placeholder for blob: URLs (DOMPurify strips blob: srcs) and unsafe URLs (C63).
+        if (isSafeImageSrc(src) && !/^blob:/i.test(src.trim())) {
           const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
           parts.push(`<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${titleAttr}>`);
         } else {
@@ -158,7 +159,12 @@ function renderInlineTokens(children, ctx) {
       }
       case "footnote_ref": {
         const id = child.meta?.id || child.content;
-        parts.push(`<sup data-footnote-ref="${escapeHtml(id)}">[${escapeHtml(id)}]</sup>`);
+        const safeId = escapeHtml(id);
+        if (ctx.definedFootnotes && ctx.definedFootnotes.has(id)) {
+          parts.push(`<sup data-footnote-ref="${safeId}"><a href="#fn-${safeId}">[${safeId}]</a></sup>`);
+        } else {
+          parts.push(`<sup data-footnote-ref="${safeId}">[${safeId}]</sup>`);
+        }
         break;
       }
       case "html_inline":
@@ -170,9 +176,21 @@ function renderInlineTokens(children, ctx) {
   return parts.join("");
 }
 
+function collectDefinedFootnoteIds(tokens) {
+  const defined = new Set();
+  for (const tok of tokens) {
+    if (tok.type === "footnote_def_open") {
+      defined.add(tok.meta?.id || "1");
+    }
+  }
+  return defined;
+}
+
 function renderTokensToHtml(tokens, ctx) {
   const parts = [];
   const footnotes = [];
+  const seenFootnoteIds = new Set();
+  ctx.definedFootnotes = collectDefinedFootnoteIds(tokens);
   let idx = 0;
 
   while (idx < tokens.length) {
@@ -302,10 +320,13 @@ function renderTokensToHtml(tokens, ctx) {
       case "footnote_def_open": {
         const id = tok.meta?.id || "1";
         const inlineTok = tokens[idx + 1];
-        const bodyHtml = inlineTok && inlineTok.type === "inline"
-          ? renderInlineTokens(inlineTok.children, ctx)
-          : "";
-        footnotes.push({ id, bodyHtml });
+        if (!seenFootnoteIds.has(id)) {
+          seenFootnoteIds.add(id);
+          const bodyHtml = inlineTok && inlineTok.type === "inline"
+            ? renderInlineTokens(inlineTok.children, ctx)
+            : "";
+          footnotes.push({ id, bodyHtml });
+        }
         idx += 2; // Skip inline + footnote_def_close on next increment.
         break;
       }
@@ -322,11 +343,12 @@ function renderTokensToHtml(tokens, ctx) {
   }
 
   if (footnotes.length > 0) {
-    parts.push('<section data-footnotes="true"><ol>\n');
+    parts.push('<section data-footnotes="true"><ul>\n');
     for (const fn of footnotes) {
-      parts.push(`<li data-footnote-def="${escapeHtml(fn.id)}">${fn.bodyHtml}</li>\n`);
+      const safeId = escapeHtml(fn.id);
+      parts.push(`<li data-footnote-def="${safeId}"><span>[${safeId}]</span> ${fn.bodyHtml}</li>\n`);
     }
-    parts.push("</ol></section>\n");
+    parts.push("</ul></section>\n");
   }
 
   return parts.join("");

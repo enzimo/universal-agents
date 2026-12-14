@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Accepts both `[[target|label]]` and Obsidian's table-escaped `[[target\|label]]`.
 WIKILINK_RE = re.compile(r"\[\[([^\[\]|\r\n]{1,200}?)(?:\\?\|([^\[\]\r\n]{0,200}))?\]\]")
 FOOTNOTE_DEF_RE = re.compile(r"^\[\^([A-Za-z0-9_-]{1,64})\]:[ \t]*(.*)$")
-FOOTNOTE_REF_RE = re.compile(r"^\[\^([A-Za-z0-9_-]{1,64})\]")
+FOOTNOTE_REF_RE = re.compile(r"\[\^([A-Za-z0-9_-]{1,64})\]")
 _FOOTNOTE_CONT_INDENT_RE = re.compile(r"^(?: {1,4}|\t)")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 _LINE_SPLIT_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
@@ -140,9 +140,6 @@ def has_odd_preceding_backslashes(text: str, pos: int) -> bool:
     return (count % 2) == 1
 
 
-_has_odd_preceding_backslashes = has_odd_preceding_backslashes
-
-
 def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
     """Find the closing ``$`` for an inline math span starting after ``$`` at ``start - 1``."""
 
@@ -151,7 +148,7 @@ def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
         ch = src[end]
         if ch in ("\n", "\r"):
             return -1
-        if ch == "$" and not _has_odd_preceding_backslashes(src, end):
+        if ch == "$" and not has_odd_preceding_backslashes(src, end):
             if src[end - 1] in (" ", "\t"):
                 return -1
             # Standard Pandoc/KaTeX guard so currency amounts like "$5-$10" are not parsed as math.
@@ -165,7 +162,7 @@ def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
 def match_inline_math_end(src: str, pos: int, pos_max: int) -> int:
     """Return closing ``$`` index if ``src[pos]`` starts an inline math span, else ``-1``."""
 
-    if src[pos] != "$" or _has_odd_preceding_backslashes(src, pos):
+    if src[pos] != "$" or has_odd_preceding_backslashes(src, pos):
         return -1
     if pos + 1 >= pos_max or src[pos + 1] in ("$", " ", "\t", "\n", "\r"):
         return -1
@@ -375,7 +372,7 @@ def _match_backtick_span_end(
     length: int,
     backtick_runs: dict[int, list[int]],
 ) -> tuple[int, int]:
-    if _has_odd_preceding_backslashes(segment, special):
+    if has_odd_preceding_backslashes(segment, special):
         return -1, special + 1
     tick_end = special
     while tick_end < length and segment[tick_end] == "`":
@@ -398,7 +395,7 @@ def _match_inline_token_end(
 
     ch = segment[special]
     if ch == "[":
-        if _has_odd_preceding_backslashes(segment, special):
+        if has_odd_preceding_backslashes(segment, special):
             # Emit the escaped '[' verbatim so replace_plain never sees '[['.
             return special + 1, special + 1
         match = WIKILINK_RE.match(segment, special)
@@ -453,7 +450,7 @@ def _split_table_row_cells(row: str) -> list[str]:
     while pos < length:
         ch = row[pos]
         if ch == "[" and pos + 1 < length and row[pos + 1] == "[":
-            if not _has_odd_preceding_backslashes(row, pos):
+            if not has_odd_preceding_backslashes(row, pos):
                 match = WIKILINK_RE.match(row, pos)
                 if match is not None:
                     pos = match.end()

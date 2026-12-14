@@ -175,6 +175,17 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
   const titledOnly = "---\ntitle: Architecture\n---\nflowchart TD\n  A --> B";
   assert.equal(prepareMermaidSource(titledOnly), titledOnly);
 
+  // Quoted and flow-style `config:` front-matter variants are stripped too (C63).
+  for (const variant of [
+    '---\ntitle: Quoted\n"config":\n  securityLevel: loose\n---\nflowchart TD\n  A --> B',
+    "---\ntitle: SingleQuoted\n'config':\n  securityLevel: loose\n---\nflowchart TD\n  A --> B",
+    "---\n{title: Inline, config: {securityLevel: loose}}\n---\nflowchart TD\n  A --> B",
+  ]) {
+    const cleaned = prepareMermaidSource(variant);
+    assert.ok(!cleaned.includes("securityLevel"), `config leaked for variant: ${cleaned}`);
+    assert.ok(cleaned.includes("flowchart TD\n  A --> B"));
+  }
+
   const hostileSvg = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">',
     "<script>alert(1)</script>",
@@ -216,4 +227,42 @@ test("raster data: images render safely in reader while data: links and SVG data
   assert.equal(imgs[0].getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=");
   assert.equal(imgs[0].getAttribute("alt"), "Pixel");
   assert.equal(dom.querySelectorAll("a").length, 0);
+});
+
+test("reader shows placeholder for blob: images and renders matched, deduplicated footnotes (C63)", () => {
+  const md = [
+    "Diagram: ![Flow](blob:https://app.example/1234)",
+    "",
+    "Claim B[^b], claim A[^a], and missing[^none].",
+    "",
+    "[^a]: First definition of A.",
+    "[^b]: Definition of B.",
+    "[^a]: Duplicate definition of A ignored.",
+  ].join("\n");
+
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+  const dom = new JSDOM(`<body>${rendered.html}</body>`).window.document;
+
+  // blob: image renders placeholder text instead of disappearing.
+  assert.equal(dom.querySelectorAll("img").length, 0);
+  assert.ok(dom.body.textContent.includes("[Image: Flow]"));
+
+  // Defined footnote refs link to `#fn-<id>`; undefined ref stays unlinked.
+  const refA = dom.querySelector('sup[data-footnote-ref="a"] a');
+  const refB = dom.querySelector('sup[data-footnote-ref="b"] a');
+  const refMissing = dom.querySelector('sup[data-footnote-ref="none"]');
+  assert.equal(refA?.getAttribute("href"), "#fn-a");
+  assert.equal(refB?.getAttribute("href"), "#fn-b");
+  assert.equal(refMissing?.querySelector("a"), null);
+
+  // Footnotes list is an unnumbered <ul> showing `[id]` labels and deduplicating repeated ids.
+  const items = Array.from(dom.querySelectorAll('section[data-footnotes="true"] ul li'));
+  assert.equal(items.length, 2);
+  assert.equal(items[0].getAttribute("data-footnote-def"), "a");
+  assert.ok(items[0].textContent.includes("[a]") && items[0].textContent.includes("First definition of A."));
+  assert.equal(items[1].getAttribute("data-footnote-def"), "b");
+  assert.ok(items[1].textContent.includes("[b]") && items[1].textContent.includes("Definition of B."));
+  assert.ok(!dom.body.textContent.includes("Duplicate definition of A"));
+  // DOMPurify `id` ban stays intact.
+  assert.equal(dom.querySelectorAll("[id]").length, 0);
 });

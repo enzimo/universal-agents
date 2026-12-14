@@ -1670,16 +1670,17 @@ def test_exporter_core_module_avoids_offline_storage_and_cli_imports() -> None:
 
 
 def test_static_html_and_wikilink_extraction_handle_footnotes_consistently() -> None:
-    """Footnotes with URL, wikilink-only, and prose definitions match the browser parser (C57)."""
+    """Footnotes match ids to definitions, deduplicate repeats, link anchors, and match browser parser (C57, C63)."""
 
-    from knowledge_base.export_html import render_markdown_to_static_html
+    from knowledge_base.export_html import _STATIC_WIKI_CSS, render_markdown_to_static_html
     from knowledge_base.export_links import extract_wikilinks
 
     body = (
-        "Claim one.[^1] Claim two.[^src] Claim three.[^3]\n\n"
+        "Claim two.[^src] Claim one.[^1] Claim three.[^3] Missing.[^missing]\n\n"
         "[^1]: https://example.test/source\n"
         "[^src]: [[roadmap]]\n"
         "[^3]: See the [[roadmap|Roadmap]] for details.\n"
+        "[^1]: Duplicate ignored.\n"
     )
     links = extract_wikilinks(KnowledgeSpace.TEAM, body)
     assert [(link.target_slug, link.label) for link in links] == [
@@ -1694,11 +1695,53 @@ def test_static_html_and_wikilink_extraction_handle_footnotes_consistently() -> 
         html_paths={(KnowledgeSpace.TEAM, "roadmap"): "pages/team/roadmap.html"},
         redirects={},
     )
-    assert '<sup class="footnote-ref">[1]</sup>' in rendered
-    assert '<sup class="footnote-ref">[src]</sup>' in rendered
-    assert '<sup class="footnote-ref">[3]</sup>' in rendered
-    assert '<section class="offline-footnotes"><ol>' in rendered
-    assert 'data-footnote-def="1">https://example.test/source</li>' in rendered
-    assert 'data-footnote-def="src"><a class="wikilink" href="roadmap.html">roadmap</a></li>' in rendered
-    assert 'data-footnote-def="3">See the <a class="wikilink" href="roadmap.html">Roadmap</a> for details.</li>' in rendered
+    assert '<sup class="footnote-ref"><a href="#fn-1">[1]</a></sup>' in rendered
+    assert '<sup class="footnote-ref"><a href="#fn-src">[src]</a></sup>' in rendered
+    assert '<sup class="footnote-ref"><a href="#fn-3">[3]</a></sup>' in rendered
+    assert '<sup class="footnote-ref footnote-ref-missing">[missing]</sup>' in rendered
+    assert '<section class="offline-footnotes"><ul class="footnote-list">' in rendered
+    assert 'id="fn-1" data-footnote-def="1"><span class="footnote-label">[1]</span> https://example.test/source</li>' in rendered
+    assert 'id="fn-src" data-footnote-def="src"><span class="footnote-label">[src]</span> <a class="wikilink" href="roadmap.html">roadmap</a></li>' in rendered
+    assert 'id="fn-3" data-footnote-def="3"><span class="footnote-label">[3]</span> See the <a class="wikilink" href="roadmap.html">Roadmap</a> for details.</li>' in rendered
+    assert "Duplicate ignored." not in rendered
     assert "%5B%5Broadmap%5D%5D" not in rendered
+    assert ".offline-footnotes" in _STATIC_WIKI_CSS and ".footnote-label" in _STATIC_WIKI_CSS
+
+
+def test_static_html_data_images_use_placeholder_and_footnote_scan_is_linear() -> None:
+    """data: images emit compact placeholders, data: links emit no anchor, and unfinished [^ scans linearly (C62, C63)."""
+
+    import time
+    from knowledge_base.export_html import render_markdown_to_static_html
+
+    payload = "A" * 2048
+    body = (
+        f"![Chart](data:image/png;base64,{payload})\n\n"
+        f"![Svg](data:image/svg+xml;base64,{payload})\n\n"
+        f"[BadLink](data:image/png;base64,{payload})\n\n"
+        "[BadHtml](data:text/html,<script>alert(1)</script>)\n"
+    )
+    rendered = render_markdown_to_static_html(
+        body,
+        source_space=KnowledgeSpace.TEAM,
+        current_rel="pages/team/images.html",
+        html_paths={},
+        redirects={},
+    )
+    assert '<span class="offline-image-blocked">Image: Chart</span>' in rendered
+    assert '<span class="offline-image-blocked">Image: Svg</span>' in rendered
+    assert payload not in rendered
+    assert "<a " not in rendered
+    assert "<script>" not in rendered
+
+    # Unfinished footnote references must not copy the remaining string on every `[^` (C62).
+    t0 = time.monotonic()
+    _ = render_markdown_to_static_html(
+        "[^" * 20_000,
+        source_space=KnowledgeSpace.TEAM,
+        current_rel="pages/team/perf.html",
+        html_paths={},
+        redirects={},
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"Unfinished footnote reference render was unexpectedly slow: {elapsed:.2f}s"

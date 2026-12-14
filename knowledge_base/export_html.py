@@ -61,6 +61,7 @@ _PAGE_CSP = (
     "img-src 'none'; base-uri 'none'; form-action 'none'"
 )
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+_DATA_IMAGE_URL_RE = re.compile(r"^data:image/", re.IGNORECASE)
 _CALLOUT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)", re.IGNORECASE)
 _TASK_RE = re.compile(r"^\[( |x|X)\](?:[ \t]+|$)")
 _TABLE_ALIGN_CLASSES: dict[str, str] = {
@@ -299,6 +300,42 @@ def _rewrite_table_alignment_core(state: StateCore) -> None:
             token.attrJoin("class", align_class)
 
 
+def _validate_export_markdown_url(url: str) -> bool:
+    """Allow safe export URLs plus data:image/ URLs during parsing so data images render as placeholders (C63)."""
+
+    if is_safe_export_url(url):
+        return True
+    candidate = (url or "").strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return False
+    return bool(_DATA_IMAGE_URL_RE.match(candidate))
+
+
+def _strip_unsafe_links_in_children(children: list[Token]) -> list[Token]:
+    cleaned: list[Token] = []
+    link_stack: list[bool] = []
+    for child in children:
+        if child.type == "link_open":
+            is_safe = is_safe_export_url(str(child.attrGet("href") or ""))
+            link_stack.append(is_safe)
+            if is_safe:
+                cleaned.append(child)
+        elif child.type == "link_close":
+            if link_stack and link_stack.pop():
+                cleaned.append(child)
+        else:
+            cleaned.append(child)
+    return cleaned
+
+
+def _strip_unsafe_links_core(state: StateCore) -> None:
+    """Strip any link tokens whose href is not allowed by is_safe_export_url (keeps data: links out of <a>, C63)."""
+
+    for token in state.tokens:
+        if token.type == "inline" and token.children:
+            token.children = _strip_unsafe_links_in_children(token.children)
+
+
 def _mark_images_inside_links_core(state: StateCore) -> None:
     """Flag image tokens nested inside links in a single linear pass per inline token (C30)."""
 
@@ -352,7 +389,7 @@ def _footnote_ref_inline_rule(state: StateInline, silent: bool) -> bool:
         return False
     if has_odd_preceding_backslashes(state.src, pos):
         return False
-    match = FOOTNOTE_REF_RE.match(state.src[pos:])
+    match = FOOTNOTE_REF_RE.match(state.src, pos)
     if match is None:
         return False
     after = pos + len(match.group(0))
@@ -381,11 +418,19 @@ def _append_footnote_section(
     kept.append(Token("offline_footnotes_close", "section", -1))
 
 
+def _advance_past_footnote_close(tokens: list[Token], idx: int) -> int:
+    idx += 1
+    while idx < len(tokens) and tokens[idx].type != "footnote_def_close":
+        idx += 1
+    return idx + 1
+
+
 def _collect_footnotes_core(state: StateCore) -> None:
-    """Move ``[^id]: ...`` definitions into a bottom footnotes section (matches JS reader.mjs, C57)."""
+    """Move ``[^id]: ...`` definitions into a bottom footnotes section (matches JS reader.mjs, C57, C63)."""
 
     kept: list[Token] = []
     footnotes: list[tuple[str, Token | None]] = []
+    seen_ids: set[str] = set()
     tokens = state.tokens
     idx = 0
     while idx < len(tokens):
@@ -395,35 +440,43 @@ def _collect_footnotes_core(state: StateCore) -> None:
             idx += 1
             continue
         fn_id = str((tok.meta or {}).get("id") or "1")
-        next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
-        inline_tok = next_tok if next_tok is not None and next_tok.type == "inline" else None
-        footnotes.append((fn_id, inline_tok))
-        idx += 1
-        while idx < len(tokens) and tokens[idx].type != "footnote_def_close":
-            idx += 1
-        idx += 1
+        if fn_id not in seen_ids:
+            seen_ids.add(fn_id)
+            next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
+            inline_tok = next_tok if next_tok is not None and next_tok.type == "inline" else None
+            footnotes.append((fn_id, inline_tok))
+        idx = _advance_past_footnote_close(tokens, idx)
 
+    state.env["defined_footnotes"] = seen_ids
     if footnotes:
         _append_footnote_section(kept, footnotes)
         state.tokens = kept
 
 
-def _render_footnote_ref(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+def _render_footnote_ref(tokens: Any, idx: int, _options: Any, env: Any) -> str:
     fn_id = str((tokens[idx].meta or {}).get("id") or tokens[idx].content or "")
-    return f'<sup class="footnote-ref">[{_esc(fn_id)}]</sup>'
+    safe_id = _esc(fn_id)
+    defined = env.get("defined_footnotes") if isinstance(env, dict) else None
+    if isinstance(defined, set) and fn_id in defined:
+        return f'<sup class="footnote-ref"><a href="#fn-{safe_id}">[{safe_id}]</a></sup>'
+    return f'<sup class="footnote-ref footnote-ref-missing">[{safe_id}]</sup>'
 
 
 def _render_footnotes_open(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
-    return '<section class="offline-footnotes"><ol>\n'
+    return '<section class="offline-footnotes"><ul class="footnote-list">\n'
 
 
 def _render_footnotes_close(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
-    return "</ol></section>\n"
+    return "</ul></section>\n"
 
 
 def _render_footnote_item_open(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
     fn_id = str((tokens[idx].meta or {}).get("id") or "1")
-    return f'<li class="footnote-item" data-footnote-def="{_esc(fn_id)}">'
+    safe_id = _esc(fn_id)
+    return (
+        f'<li class="footnote-item" id="fn-{safe_id}" data-footnote-def="{safe_id}">'
+        f'<span class="footnote-label">[{safe_id}]</span> '
+    )
 
 
 def _render_footnote_item_close(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
@@ -439,7 +492,7 @@ def _build_markdown_renderer() -> MarkdownIt:
         .enable("table")
         .enable("strikethrough")
     )
-    md.validateLink = is_safe_export_url
+    md.validateLink = _validate_export_markdown_url
     md.core.ruler.before("block", "ua_protect_table_wikilinks", _protect_table_wikilinks_core)
     md.block.ruler.before("fence", "offline_math_block", math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
     md.block.ruler.before("reference", "footnote_def", footnote_def_rule, {"alt": ["paragraph", "reference", "blockquote"]})
@@ -449,7 +502,8 @@ def _build_markdown_renderer() -> MarkdownIt:
     md.core.ruler.after("inline", "ua_callouts", _rewrite_callouts_core)
     md.core.ruler.after("ua_callouts", "ua_tasks", _rewrite_tasks_core)
     md.core.ruler.after("ua_tasks", "ua_table_align", _rewrite_table_alignment_core)
-    md.core.ruler.after("ua_table_align", "ua_mark_linked_images", _mark_images_inside_links_core)
+    md.core.ruler.after("ua_table_align", "ua_strip_unsafe_links", _strip_unsafe_links_core)
+    md.core.ruler.after("ua_strip_unsafe_links", "ua_mark_linked_images", _mark_images_inside_links_core)
     md.core.ruler.after("ua_mark_linked_images", "ua_footnotes", _collect_footnotes_core)
 
     md.renderer.rules["fence"] = _make_fence_renderer(md.renderer.rules.get("fence"))
@@ -888,6 +942,17 @@ a:hover { text-decoration: underline; }
 }
 .offline-block pre { margin: 0; border-radius: 0; }
 .task-item { list-style: none; }
+.footnote-ref { font-size: 0.78em; margin-left: 0.1rem; }
+.footnote-ref-missing { color: var(--muted); }
+.offline-footnotes {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.92rem;
+}
+.footnote-list { list-style: none; padding-left: 0; margin: 0; display: grid; gap: 0.45rem; }
+.footnote-item { color: var(--text); }
+.footnote-label { font-weight: 600; color: var(--muted); margin-right: 0.25rem; }
 .page-section { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
 """
 

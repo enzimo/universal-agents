@@ -25,7 +25,7 @@ export const CALLOUT_TYPES = Object.freeze(["note", "tip", "important", "warning
 const CALLOUT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/i;
 const TASK_PREFIX_RE = /^\[( |x|X)\](?:[ \t]+|$)/;
 const FOOTNOTE_DEF_RE = /^\[\^([A-Za-z0-9_-]{1,64})\]:[ \t]*(.*)$/;
-const FOOTNOTE_REF_RE = /^\[\^([A-Za-z0-9_-]{1,64})\]/;
+const FOOTNOTE_REF_RE = /\[\^([A-Za-z0-9_-]{1,64})\]/y;
 const LINE_SPLIT_RE = /[^\r\n]*(?:\r\n|\r|\n|$)/g;
 
 function mathBlockRule(state, startLine, endLine, silent) {
@@ -152,7 +152,8 @@ function wikilinkInlineRule(state, silent) {
 function footnoteRefInlineRule(state, silent) {
   if (state.src[state.pos] !== "[" || state.src[state.pos + 1] !== "^") return false;
   if (hasOddPrecedingBackslashes(state.src, state.pos)) return false;
-  const match = FOOTNOTE_REF_RE.exec(state.src.slice(state.pos));
+  FOOTNOTE_REF_RE.lastIndex = state.pos;
+  const match = FOOTNOTE_REF_RE.exec(state.src);
   if (!match) return false;
   // Do not match a footnote definition header `[^id]:`.
   if (state.src[state.pos + match[0].length] === ":") return false;

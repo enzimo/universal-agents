@@ -164,7 +164,16 @@ export function sanitizeMarkdownHtml(renderedHtml, dompurify = null) {
   return runHtmlSanitize(renderedHtml, { dompurify, allowReaderDataAttrs: true });
 }
 
+const FRONT_MATTER_CONFIG_KEY_RE = /^([ \t]*)(?:config|"config"|'config')[ \t]*:(.*)$/;
+const FLOW_MAPPING_CONFIG_KEY_RE = /(?:^|[{,\s])(?:config|"config"|'config')[ \t]*:/;
+
 function stripConfigFromFrontMatter(blockBody) {
+  const trimmedBody = blockBody.trim();
+  if (trimmedBody.startsWith("{")) {
+    // Flow-style YAML mapping front matter (`{title: T, config: {...}}`): drop if it carries a config key (C63).
+    return FLOW_MAPPING_CONFIG_KEY_RE.test(trimmedBody) ? "" : trimmedBody;
+  }
+
   const lines = blockBody.split("\n");
   const kept = [];
   let skippingConfig = false;
@@ -177,7 +186,7 @@ function stripConfigFromFrontMatter(blockBody) {
       if (indent > configIndent) continue;
       skippingConfig = false;
     }
-    const configMatch = /^([ \t]*)config[ \t]*:(.*)$/.exec(line);
+    const configMatch = FRONT_MATTER_CONFIG_KEY_RE.exec(line);
     if (configMatch) {
       skippingConfig = true;
       configIndent = configMatch[1].length;
@@ -191,10 +200,13 @@ function stripConfigFromFrontMatter(blockBody) {
 }
 
 /**
- * Prepares a render-only copy of a Mermaid diagram by stripping only the
- * `config:` section from a leading YAML front-matter block (keeping `title:`
- * and other metadata) and stripping leading `%%{...}%%` init directives
- * (C04, C58). Never modifies node labels or stored Markdown.
+ * Prepares a render-only copy of a Mermaid diagram by stripping the `config:`
+ * section (unquoted, quoted, or flow-style) from a leading YAML front-matter
+ * block (keeping `title:` and other metadata) and stripping leading
+ * `%%{...}%%` init directives (C04, C58, C63). This cleanup is for rendering
+ * consistency; Mermaid's `securityLevel: 'strict'`, `secure` protected keys,
+ * and DOMPurify SVG sanitization enforce diagram security. Never modifies node
+ * labels or stored Markdown.
  */
 export function prepareMermaidSource(source) {
   let rest = String(source ?? "").replace(/\r\n?/g, "\n");

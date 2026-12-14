@@ -137,14 +137,14 @@ test("unmodeled block constructs survive visual edits untouched via opaque rawMa
   assert.ok(saved.includes("Final paragraph."));
 });
 
-test("fidelity guard trips to Raw Markdown for cross-block or 100%-raw pages and isolates single non-canonical blocks (C01, C56)", () => {
+test("fidelity guard trips to Raw Markdown for cross-block or 100%-raw pages and isolates single unmodeled blocks (C01, C56, C61)", () => {
   const rawModeCases = [
     { name: "reference-link", body: "See [Release Docs][ref].\n\n[ref]: https://example.test/release" },
-    { name: "underscore-emphasis-only", body: "Use _underscore italic_ and __underscore bold__." },
-    { name: "setext-heading-only", body: "Legacy Title\n============" },
-    { name: "two-space-hard-break-only", body: "First line  \nSecond line" },
-    { name: "custom-table-spacing-only", body: "|A|B|\n|-|-|\n|1|2|" },
     { name: "inline-image-only", body: "![diagram](arch.png)" },
+    { name: "empty-link-only", body: "[the runbook]()" },
+    { name: "unsafe-data-link-only", body: "[payload](data:image/png;base64,iVBORw0KGgo=)" },
+    { name: "indented-code-only", body: "    indented_code()" },
+    { name: "deeply-nested-only", body: `${"> ".repeat(130)}leaf text` },
     { name: "mixed-line-endings", body: "Line one\r\n\nLine two\n" },
   ];
 
@@ -158,20 +158,25 @@ test("fidelity guard trips to Raw Markdown for cross-block or 100%-raw pages and
     assert.ok(check.reason.length > 0);
   }
 
-  // A page mixing normal blocks with an inline image opens in Visual mode with the image block isolated verbatim.
-  const mixedPage = "Architecture:\n\n![diagram](arch.png)\n\nNext paragraph.";
+  // A page mixing normal blocks with an inline image or empty/unsafe link opens in Visual mode
+  // with only the unmodeled block isolated verbatim as rawMarkdownBlock (C61).
+  const mixedPage = "Architecture:\n\n![diagram](arch.png)\n\nSee [draft]() later.\n\nNext paragraph.";
   const mixedCheck = checkVisualEditorFidelity(mixedPage);
   assert.equal(mixedCheck.safeForVisual, true);
   assert.equal(mixedCheck.visualBlocks, 2);
-  assert.equal(mixedCheck.preservedRawBlocks, 1);
+  assert.equal(mixedCheck.preservedRawBlocks, 2);
+  assert.equal(mixedCheck.doc.content[1].type, "rawMarkdownBlock");
+  assert.equal(mixedCheck.doc.content[2].type, "rawMarkdownBlock");
   assert.equal(serializeDocToMarkdown(mixedCheck.doc, mixedCheck.sourceMap), mixedPage);
 
-  // Editing only the first paragraph preserves the image block and third paragraph byte-for-byte.
+  // Editing only the first paragraph preserves the raw blocks and final paragraph byte-for-byte.
   const edited = structuredClone(mixedCheck.doc);
   edited.content[0].content = [{ type: "text", text: "System Architecture:" }];
+  const checkedEdit = serializeDocChecked(edited, mixedCheck.sourceMap);
+  assert.equal(checkedEdit.ok, true, checkedEdit.error);
   assert.equal(
-    serializeDocToMarkdown(edited, mixedCheck.sourceMap),
-    "System Architecture:\n\n![diagram](arch.png)\n\nNext paragraph.",
+    checkedEdit.markdown,
+    "System Architecture:\n\n![diagram](arch.png)\n\nSee [draft]() later.\n\nNext paragraph.",
   );
 });
 
@@ -453,49 +458,69 @@ test("per-block source preservation keeps CRLF line endings and untouched layout
   assert.equal(changedRows.length, 2, "Only 1 removed + 1 added line should appear in the diff");
 });
 
-test("everyday Markdown constructs and repository Markdown files open in visual mode with byte-for-byte preservation (C56)", () => {
-  // 23 everyday constructs from C56 embedded in a two-block page: all 23 open in visual mode with 0 bytes rewritten.
+test("everyday Markdown constructs open as editable blocks and repo Markdown files meet page and block floors (C56, C61)", () => {
+  // Everyday constructs (from C56/C61): assert the construct's own block type directly, not just page safety.
   const everydayConstructs = [
-    ["list under heading", "# Title\n- item one\n- item two"],
-    ["two blank lines", "# Title\n\n\nSecond paragraph."],
-    ["leading blank line", "\n# Title\n\nBody text."],
-    ["padded table", "# Data\n\n| Name    | Value |\n| ------- | ----- |\n| alpha   | 1     |"],
-    ["compact table divider", "# Data\n\n| A | B |\n|---|---|\n| 1 | 2 |"],
-    ["bold over line break", "# Note\n\n**bold across\ntwo lines** here."],
-    ["bold with code", "# Note\n\n**Run `pytest` now**."],
-    ["bold link", "# Note\n\n**[Docs](https://example.test)**."],
-    ["link with bold", "# Note\n\n[See **Docs**](https://example.test)."],
-    ["ordered 1. repeated", "# Steps\n\n1. First\n1. Second"],
-    ["4-space nested list", "# Nested\n\n- Parent\n    - Child"],
-    ["heading then text", "# Heading\nParagraph immediately below."],
-    ["angle-bracket href", "# Link\n\n[Spec](<https://example.test/a_(b>)."],
-    ["HTML entity", "# Entities\n\nCopyright &copy; 2026."],
-    ["tilde fence", "# Code\n\n~~~python\nprint(1)\n~~~"],
-    ["fence with extra info", "# Code\n\n```python title=\"demo.py\"\nprint(1)\n```"],
-    ["underscore emphasis", "# Style\n\nUse _italic_ and __bold__."],
-    ["escaped underscore", "# Style\n\nKeep \\_literal\\_ text."],
-    ["lowercase callout", "# Alert\n\n> [!note]\n> Lowercase header."],
-    ["inline image", "# Diagram\n\n![arch](arch.png)"],
-    ["asterisk hr", "# Split\n\n***\n\nAfter."],
-    ["closing hashes heading", "# Title #\n\nBody."],
-    ["asterisk bullet list", "# Bullets\n\n* First\n* Second"],
+    ["list under heading", "# Title\n- item one\n- item two", 1, "bulletList"],
+    ["two blank lines", "# Title\n\n\nSecond paragraph.", 1, "paragraph"],
+    ["leading blank line", "\n# Title\n\nBody text.", 1, "paragraph"],
+    ["padded table", "# Data\n\n| Name    | Value |\n| ------- | ----- |\n| alpha   | 1     |", 1, "table"],
+    ["compact table divider", "# Data\n\n| A | B |\n|---|---|\n| 1 | 2 |", 1, "table"],
+    ["table with alignment", "# Data\n\n| A | B |\n|:--|--:|\n| 1 | 2 |", 1, "table"],
+    ["bold over line break", "# Note\n\n**bold across\ntwo lines** here.", 1, "paragraph"],
+    ["bold with code", "# Note\n\n**Run `pytest` now**.", 1, "paragraph"],
+    ["bold link", "# Note\n\n**[Docs](https://example.test)**.", 1, "paragraph"],
+    ["link with bold", "# Note\n\n[See **Docs**](https://example.test).", 1, "paragraph"],
+    ["ordered 1. repeated", "# Steps\n\n1. First\n1. Second", 1, "orderedList"],
+    ["4-space nested list", "# Nested\n\n- Parent\n    - Child", 1, "bulletList"],
+    ["nested task list", "# Tasks\n\n- [ ] parent\n  - [ ] child\n  - [x] done", 1, "taskList"],
+    ["task with sub-bullets", "# Tasks\n\n- [x] parent\n  - note", 1, "taskList"],
+    ["list item with code block", "# L\n\n1. Run:\n\n   ```sh\n   ls\n   ```\n2. Done", 1, "orderedList"],
+    ["heading then text", "# Heading\nParagraph immediately below.", 1, "paragraph"],
+    ["angle-bracket href", "# Link\n\n[Spec](<https://example.test/a_(b>).", 1, "paragraph"],
+    ["HTML entity", "# Entities\n\nCopyright &copy; 2026.", 1, "paragraph"],
+    ["tilde fence", "# Code\n\n~~~python\nprint(1)\n~~~", 1, "codeBlock"],
+    ["fence with extra info", "# Code\n\n```python title=\"demo.py\"\nprint(1)\n```", 1, "codeBlock"],
+    ["underscore emphasis", "# Style\n\nUse _italic_ and __bold__.", 1, "paragraph"],
+    ["escaped underscore", "# Style\n\nKeep \\_literal\\_ text.", 1, "paragraph"],
+    ["lowercase callout", "# Alert\n\n> [!note]\n> Lowercase header.", 1, "callout"],
+    ["two-space hard break", "# N\n\nline one  \nline two", 1, "paragraph"],
+    ["setext heading", "Title\n=====\n\nBody.", 0, "heading"],
+    ["asterisk hr", "# Split\n\n***\n\nAfter.", 1, "horizontalRule"],
+    ["closing hashes heading", "# Title #\n\nBody.", 0, "heading"],
+    ["asterisk bullet list", "# Bullets\n\n* First\n* Second", 1, "bulletList"],
+    ["nested blockquote", "# N\n\n> a\n> > b", 1, "blockquote"],
+    // Unmodeled constructs stay isolated as rawMarkdownBlock.
+    ["inline image", "# Diagram\n\n![arch](arch.png)", 1, "rawMarkdownBlock"],
+    ["indented code", "# Code\n\n    indented()", 1, "rawMarkdownBlock"],
   ];
 
-  let visualConstructs = 0;
-  for (const [name, body] of everydayConstructs) {
+  for (const [name, body, blockIndex, expectedType] of everydayConstructs) {
     const check = checkVisualEditorFidelity(body);
-    if (check.safeForVisual) {
-      visualConstructs += 1;
-      assert.equal(
-        serializeDocToMarkdown(check.doc, check.sourceMap),
-        body,
-        `Byte-for-byte preservation failed for construct "${name}"`,
-      );
-    }
+    assert.equal(check.safeForVisual, true, `Expected "${name}" to open in visual mode: ${check.reason}`);
+    assert.equal(
+      check.doc.content[blockIndex]?.type,
+      expectedType,
+      `Expected block ${blockIndex} of "${name}" to be "${expectedType}", got "${check.doc.content[blockIndex]?.type}"`,
+    );
+    assert.equal(
+      serializeDocToMarkdown(check.doc, check.sourceMap),
+      body,
+      `Byte-for-byte preservation failed for construct "${name}"`,
+    );
   }
-  assert.equal(visualConstructs, everydayConstructs.length, "All 23 everyday constructs should open in visual mode");
 
-  // Repository Markdown files regression floor: >= 95% open in visual mode with exact preservation.
+  // Editing an editable padded table rewrites only that table while keeping sibling blocks verbatim.
+  const paddedTablePage = "# Data\n\n| Name    | Value |\n| ------- | ----- |\n| alpha   | 1     |\n\nFooter  \nline.";
+  const tableCheck = checkVisualEditorFidelity(paddedTablePage);
+  assert.equal(tableCheck.doc.content[1].type, "table");
+  const editedTableDoc = structuredClone(tableCheck.doc);
+  editedTableDoc.content[1].content[1].content[1].content[0].content = [{ type: "text", text: "2" }];
+  const savedTable = serializeDocChecked(editedTableDoc, tableCheck.sourceMap);
+  assert.equal(savedTable.ok, true, savedTable.error);
+  assert.equal(savedTable.markdown, "# Data\n\n| Name | Value |\n| --- | --- |\n| alpha | 2 |\n\nFooter  \nline.");
+
+  // Repository Markdown files regression floor: >= 95% of pages AND >= 98% of top-level blocks visually editable.
   const mdFiles = [];
   const walk = dir => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -511,11 +536,15 @@ test("everyday Markdown constructs and repository Markdown files open in visual 
   assert.ok(mdFiles.length >= 20, `Expected repository Markdown files, found ${mdFiles.length}`);
 
   let repoVisual = 0;
+  let totalBlocks = 0;
+  let editableBlocks = 0;
   for (const filePath of mdFiles) {
     const content = fs.readFileSync(filePath, "utf8");
     const check = checkVisualEditorFidelity(content);
     if (check.safeForVisual) {
       repoVisual += 1;
+      totalBlocks += check.visualBlocks + check.preservedRawBlocks;
+      editableBlocks += check.visualBlocks;
       assert.equal(
         serializeDocToMarkdown(check.doc, check.sourceMap),
         content,
@@ -523,9 +552,164 @@ test("everyday Markdown constructs and repository Markdown files open in visual 
       );
     }
   }
-  const ratio = repoVisual / mdFiles.length;
+  const pageRatio = repoVisual / mdFiles.length;
   assert.ok(
-    ratio >= 0.95,
+    pageRatio >= 0.95,
     `Expected >= 95% of repo Markdown files to open in visual mode, got ${repoVisual}/${mdFiles.length}`,
   );
+  const blockRatio = editableBlocks / Math.max(1, totalBlocks);
+  assert.ok(
+    blockRatio >= 0.98,
+    `Expected >= 98% of top-level blocks in visual repo files to be editable, got ${editableBlocks}/${totalBlocks}`,
+  );
+});
+
+test("source-map structural edits preserve valid block boundaries across insertions, deletions, moves, splits, and type changes (C59)", () => {
+  const p = text => ({ type: "paragraph", content: [{ type: "text", text }] });
+  const page = "# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n";
+
+  const scenarios = [
+    ["insert paragraph above first block", page, d => d.content.unshift(p("Intro line.")), "Intro line.\n\n# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["insert heading above first block", page, d => d.content.unshift({ type: "heading", attrs: { level: 1 }, content: [{ type: "text", text: "New title" }] }), "# New title\n\n# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["insert above first block with leading blank lines", "\n\n# Title\n\nBody.\n", d => d.content.unshift(p("Intro.")), "Intro.\n\n# Title\n\nBody.\n"],
+    ["insert paragraph in middle", page, d => d.content.splice(2, 0, p("Inserted.")), "# Title\n\nFirst paragraph.\n\nInserted.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["insert paragraph at end", page, d => d.content.push(p("Appendix.")), "# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n\nAppendix.\n"],
+    ["delete first block", page, d => d.content.shift(), "First paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["delete last block", page, d => d.content.pop(), "# Title\n\nFirst paragraph.\n\n- one\n- two\n\n"],
+    ["move first block to end", page, d => d.content.push(d.content.shift()), "First paragraph.\n\n- one\n- two\n\nLast paragraph.\n\n# Title\n"],
+    ["duplicate first block", page, d => d.content.unshift(structuredClone(d.content[0])), "# Title\n\n# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["split first block", page, d => { const h2 = structuredClone(d.content[0]); d.content[0].content = [{ type: "text", text: "Ti" }]; h2.content = [{ type: "text", text: "tle" }]; d.content.splice(1, 0, h2); }, "# Ti\n\n# tle\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
+    ["heading directly above rule turned into paragraph", "# Title\n---\n\nBody.\n", d => { d.content[0] = { type: "paragraph", attrs: { sourceBlockId: d.content[0].attrs.sourceBlockId }, content: d.content[0].content }; }, "Title\n\n---\n\nBody.\n"],
+    ["heading directly above indented code turned into paragraph", "# Title\n    code\n\nBody.\n", d => { d.content[0] = { type: "paragraph", attrs: { sourceBlockId: d.content[0].attrs.sourceBlockId }, content: d.content[0].content }; }, "Title\n\n    code\n\nBody.\n"],
+    ["tight list under paragraph changed to ordered start=2", "Steps:\n- one\n- two\n", d => { d.content[1] = { type: "orderedList", attrs: { start: 2, tight: true, sourceBlockId: d.content[1].attrs.sourceBlockId }, content: d.content[1].content }; }, "Steps:\n\n2. one\n3. two\n"],
+  ];
+
+  for (const [name, src, mutate, expected] of scenarios) {
+    const g = checkVisualEditorFidelity(src);
+    assert.equal(g.safeForVisual, true, `Setup failed for "${name}"`);
+    const edited = structuredClone(g.doc);
+    mutate(edited);
+    const checked = serializeDocChecked(edited, g.sourceMap);
+    assert.equal(checked.ok, true, `serializeDocChecked failed for "${name}": ${checked.error}`);
+    assert.equal(checked.markdown, expected, `Unexpected Markdown for "${name}"`);
+  }
+});
+
+test("save check handles edge spaces, TipTap defaults, tricky escapes, link normalization, table errors, and never throws (C60)", () => {
+  const p = (...content) => ({ type: "paragraph", content });
+  const t = (text, ...marks) => (
+    marks.length
+      ? { type: "text", text, marks: marks.map(m => (typeof m === "string" ? { type: m } : m)) }
+      : { type: "text", text }
+  );
+  const doc = (...content) => ({ type: "doc", content });
+
+  const mustPass = [
+    ["trailing space in paragraph", doc(p(t("First paragraph. More ")))],
+    ["leading space in paragraph", doc(p(t(" Hello world")))],
+    ["split paragraph with trailing space", doc(p(t("First ")), p(t("paragraph.")))],
+    ["heading trailing space", doc({ type: "heading", attrs: { level: 2 }, content: [t("Title ")] })],
+    ["list item trailing space", doc({ type: "bulletList", attrs: { tight: true }, content: [{ type: "listItem", content: [p(t("item "))] }] })],
+    ["table cell trailing space", doc({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableHeader", attrs: { align: null, colspan: 1, rowspan: 1, colwidth: null }, content: [p(t("A "))] }] }, { type: "tableRow", content: [{ type: "tableCell", attrs: { align: null, colspan: 1, rowspan: 1, colwidth: null }, content: [p(t("val "))] }] }] })],
+    ["trailing hardBreak dropped", doc(p(t("First paragraph."), { type: "hardBreak" }))],
+    ["space after hardBreak", doc(p(t("line"), { type: "hardBreak" }, t(" next")))],
+    ["hardBreak-only paragraph", doc(p({ type: "hardBreak" }))],
+    ["nested task list", doc({ type: "taskList", attrs: { tight: true }, content: [{ type: "taskItem", attrs: { checked: false }, content: [p(t("parent")), { type: "taskList", attrs: { tight: true }, content: [{ type: "taskItem", attrs: { checked: false }, content: [p(t("child"))] }] }] }] })],
+    ["leading $$ not double-escaped", doc(p(t("$$ is two dollars")))],
+    ["leading $$$ not double-escaped", doc(p(t("$$$ pricing")))],
+    ["x[^2](y) not double-escaped", doc(p(t("x[^2](y)")))],
+    ["[[a]( not double-escaped", doc(p(t("[[a](")))],
+    ["[[a]() never crashes", doc(p(t("[[a]()")))],
+    ["wow! before link does not become image", doc(p(t("wow!"), t("docs", { type: "link", attrs: { href: "https://example.test/", title: null } })))],
+    ["tilde next to strikethrough", doc(p(t("~10", "strike")))],
+    ["heading with hardBreak", doc({ type: "heading", attrs: { level: 2 }, content: [t("a"), { type: "hardBreak" }, t("b")] })],
+    ["heading with newline", doc({ type: "heading", attrs: { level: 2 }, content: [t("a\nb")] })],
+    ["TipTap orderedList with type:null", doc({ type: "orderedList", attrs: { start: 1, type: null, tight: true }, content: [{ type: "listItem", content: [p(t("one"))] }] })],
+    ["TipTap codeBlock with language:null", doc({ type: "codeBlock", attrs: { language: null }, content: [t("x = 1")] })],
+    ["TipTap link with target/rel/class", doc(p(t("docs", { type: "link", attrs: { href: "https://example.test/", target: "_blank", rel: "noopener noreferrer", class: null, title: null } })))],
+    ["unicode/angle/backslash link hrefs", doc(p(t("u", { type: "link", attrs: { href: "https://example.test/ünï?q=a\\b<c>", title: null } })))],
+    ["overlapping bold+strike space boundary", doc(p(t("tests ", "strike"), t("done? ", "italic", "strike"), t("API", "italic")))],
+  ];
+
+  for (const [name, d] of mustPass) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `Expected "${name}" to pass serializeDocChecked: ${r.code} ${r.error}\nmd=${r.markdown}`);
+  }
+
+  // parseMarkdownToDoc never returns `__unsafe_link__` marks (C60).
+  for (const md of ["[x]()", "[x](data:image/png;base64,iVBORw0KGgo=)", "[x](javascript:alert(1))"]) {
+    const parsed = parseMarkdownToDoc(md);
+    assert.ok(!JSON.stringify(parsed).includes("__unsafe_link__"), `Unexpected __unsafe_link__ in ${md}`);
+  }
+
+  // Table shape errors and multi-paragraph footnote fail cleanly with named codes (never silently dropping cells).
+  const tableHeader = text => ({ type: "tableHeader", attrs: { align: null }, content: [p(t(text))] });
+  const tableCell = (text, extra = {}) => ({ type: "tableCell", attrs: { align: null, ...extra }, content: [p(t(text))] });
+  const mustReject = [
+    ["ragged extra body cell", doc({ type: "table", content: [{ type: "tableRow", content: [tableHeader("A")] }, { type: "tableRow", content: [tableCell("1"), tableCell("LOST?")] }] }), "UNSUPPORTED_TABLE_SHAPE"],
+    ["merged cell colspan", doc({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableHeader", attrs: { align: null, colspan: 2 }, content: [p(t("A"))] }] }, { type: "tableRow", content: [tableCell("1"), tableCell("2")] }] }), "UNSUPPORTED_TABLE_SHAPE"],
+    ["headerless table", doc({ type: "table", content: [{ type: "tableRow", content: [tableCell("a")] }, { type: "tableRow", content: [tableCell("b")] }] }), "UNSUPPORTED_TABLE_SHAPE"],
+    ["header column in body", doc({ type: "table", content: [{ type: "tableRow", content: [tableHeader("A"), tableHeader("B")] }, { type: "tableRow", content: [tableHeader("C"), tableCell("D")] }] }), "UNSUPPORTED_TABLE_SHAPE"],
+    ["multi-paragraph footnote", doc({ type: "footnoteDefinition", attrs: { id: "1" }, content: [p(t("one")), p(t("two"))] }), "UNSUPPORTED_FOOTNOTE_BLOCK"],
+  ];
+
+  for (const [name, d, expectedCode] of mustReject) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, false, `Expected "${name}" to be refused`);
+    assert.equal(r.code, expectedCode, `Unexpected code for "${name}"`);
+  }
+
+  // Untouched snapshot survives TipTap-style key reordering, merged text nodes, and default attributes (C61).
+  const multiLinePage = "# Title\n\nFirst line\nsecond line with **bold** and [docs](https://example.test/).\n\n1. one\n1. two\n";
+  const g = checkVisualEditorFidelity(multiLinePage);
+  const tiptapSimulated = {
+    type: "doc",
+    content: [
+      g.doc.content[0],
+      {
+        type: "paragraph",
+        attrs: { sourceBlockId: g.doc.content[1].attrs.sourceBlockId },
+        content: [
+          { type: "text", text: "First line\nsecond line with " },
+          { marks: [{ type: "bold" }], type: "text", text: "bold" },
+          { type: "text", text: " and " },
+          { marks: [{ type: "link", attrs: { href: "https://example.test/", target: "_blank", rel: "noopener", class: null, title: null } }], type: "text", text: "docs" },
+          { type: "text", text: "." },
+        ],
+      },
+      {
+        type: "orderedList",
+        attrs: { start: 1, type: null, tight: true, sourceBlockId: g.doc.content[2].attrs.sourceBlockId },
+        content: g.doc.content[2].content,
+      },
+    ],
+  };
+  const unmodified = serializeDocChecked(tiptapSimulated, g.sourceMap);
+  assert.equal(unmodified.ok, true, unmodified.error);
+  assert.equal(unmodified.markdown, multiLinePage);
+
+  // ROUND_TRIP_MISMATCH names the first differing block and opening words (C60).
+  const mismatch = serializeDocChecked(doc(p(t("First ok.")), p(t("e"), t(".g.", "bold"))));
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.code, "ROUND_TRIP_MISMATCH");
+  assert.equal(mismatch.diffBlockIndex, 2);
+  assert.ok(mismatch.error.includes("block 2"), mismatch.error);
+  assert.ok(mismatch.error.includes("e .g.") || mismatch.error.includes("e.g."), mismatch.error);
+});
+
+test("long bracket and footnote lines serialize and parse in linear time without stalling (C62)", () => {
+  const inputs = [
+    "[ ".repeat(60000),
+    "[a] ".repeat(40000),
+    "[^".repeat(40000),
+  ];
+  for (const text of inputs) {
+    const start = performance.now();
+    const check = checkVisualEditorFidelity(text);
+    const saved = serializeDocChecked(check.doc, check.sourceMap);
+    const elapsedMs = performance.now() - start;
+    assert.equal(check.safeForVisual, true);
+    assert.equal(saved.ok, true, saved.error);
+    assert.ok(elapsedMs < 3000, `Expected linear runtime (<3s), took ${elapsedMs.toFixed(0)}ms`);
+  }
 });
