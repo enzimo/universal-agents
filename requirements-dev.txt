@@ -3,21 +3,21 @@
 
 # Documentation
 mkdocs>=1.6.1,<2  # MkDocs 2.0 breaks the Material theme; lift after the theme upgrade.
-mkdocs-material>=9.8.0
+mkdocs-material>=9.8.2
 
 # Development and verification
-coverage>=7.17.0
-complexipy>=8.3.0
-mypy==2.4.0
+coverage>=7.18.0
+complexipy>=9.0.0
+mypy==2.4.1
 pip-audit>=2.10.0
 setuptools>=84.2.1
 pytest>=9.2.0
-pytest-asyncio>=1.4.1
+pytest-asyncio>=1.5.0
 pytest-timeout>=2.4.0  # fails a hung test instead of stalling the run (pytest.ini timeout)
-ruff>=0.15.12
+ruff>=0.17.7
 types-jsonschema>=4.26.0.20260518
-types-PyYAML>=6.0.12.20260724
+types-PyYAML>=6.0.12.20261206
 vulture>=2.16
 
 # Reproducible lock generation
-uv==0.13.6
+uv==0.13.15

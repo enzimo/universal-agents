@@ -113,13 +113,13 @@ deadlocks rather than enforcing a cold-start speed target; thread stacks are
 captured every 20 seconds and included if the subprocess times out.
 
 After editing an input, regenerate the universal, hash-checked locks with the
-development environment's uv 0.13.6:
+development environment's uv 0.13.15:
 
 ```bash
 UV_BIN="$PWD/.venv/bin/uv" ./scripts/regenerate_python_lockfiles.sh
 ```
 
-The uv pin and the generator's required version move together. Version 0.13.6
+The uv pin and the generator's required version move together. Version 0.13.15
 retains the compromised certificate root removal introduced in 0.13.4 in uv's
 own HTTPS trust store; fixing certifi alone does not fix uv's separate bundle.
 
@@ -134,21 +134,16 @@ system or Node trust.
 
 Generation retains existing versions where constraints permit. Pass `--upgrade`
 for an intentional dependency refresh. Do not hand-edit generated lockfiles.
-LiteLLM is pinned to the audited 1.103.10 maintenance release so the runtime
-can install filelock 4.2.6. LiteLLM 1.104 through the current 1.106 releases
-cap filelock below 4; the older filelock 3.20.3 pin is affected by
-[Windows lock-file permissions](https://github.com/advisories/GHSA-8mx5-7m5m-r77g)
-and [Unix lock-path substitution](https://github.com/advisories/GHSA-69hj-f68j-2879)
-vulnerabilities fixed in 4.2.1. The 1.103.10 maintenance release has the
-security fixes missing from 1.103.0 and no filelock cap. This uses published,
-hash-locked packages without modifying package metadata or ignoring advisories.
-Revisit the LiteLLM pin when a newer audited release permits patched filelock.
-Before changing this pair, run the installed Strands/LiteLLM HTTP round-trip,
-startup and reasoning tests, the runtime-install check and the Python audits.
-The model-provider major-version limits remain until their adapter contracts
-are deliberately updated and verified.
+LiteLLM 1.113.4+ permits `filelock<5`, allowing the runtime to install patched
+`filelock>=4.5.3` (clearing the 4.2.x lock-file advisories) without modifying
+package metadata or ignoring advisories. Before changing the LiteLLM or Strands
+lines, run the installed Strands/LiteLLM HTTP round-trip, startup and reasoning
+tests, the runtime-install check and the Python audits. The model-provider
+major-version limits (`anthropic<1`, `google-genai<3`, `openai<3`, `mcp<2`,
+`huggingface-hub<1.29`) remain until their adapter contracts are deliberately
+updated and verified.
 
-Strands 1.62 makes model-call middleware public. Context-debug capture uses
+Strands 1.62+ makes model-call middleware public. Context-debug capture uses
 `agent.add_middleware` with `strands.middleware.InvokeModelStage.Wrap`, not the
 removed private middleware package. Test upgrades with a real SDK invocation
 so diagnostic capture cannot silently disappear after an SDK change.
@@ -158,9 +153,9 @@ from an existing environment requires recreating that environment; installing th
 runtime lock alone does not uninstall packages already present.
 The scanner environment requires langgraph-api 0.15.0 or newer to include the
 [custom-authentication Store access fix](https://github.com/advisories/GHSA-4hm6-w6qq-w73v).
-Its lock pins 0.17.0 and the required in-memory runtime without changing the
-scanner source release or the agent runtime. Verify `skillspector --version`
-and a local `skillspector scan --no-llm` after updating this isolated graph.
+Its lock pins SkillSpector 2.13.9 and langgraph-api 0.20.2 without altering the
+agent runtime. Verify `skillspector --version` and a local
+`skillspector scan --no-llm` after updating this isolated graph.
 
 SkillSpector itself is pinned by its source archive and SHA-256. `pip-audit`
 checks its registry dependencies, but skips the SkillSpector package because
