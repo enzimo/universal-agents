@@ -1,0 +1,194 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import createDOMPurify from "dompurify";
+import { JSDOM } from "jsdom";
+
+import {
+  LINK_REL,
+  MERMAID_CONFIG,
+  isSafeImageSrc,
+  isSafeLinkHref,
+  prepareMermaidSource,
+  renderMarkdownToSafeHtml,
+  renderMathToHtml,
+  sanitizeHtml,
+  sanitizeSvg,
+} from "../src/markdown/index.mjs";
+
+const { window } = new JSDOM("");
+const dompurify = createDOMPurify(window);
+
+test("URL and image allowlists block active schemes and external images (C03)", () => {
+  assert.equal(isSafeLinkHref("https://example.test/page"), true);
+  assert.equal(isSafeLinkHref("http://example.test/page"), true);
+  assert.equal(isSafeLinkHref("mailto:ops@example.test"), true);
+  assert.equal(isSafeLinkHref("/knowledge"), true);
+  assert.equal(isSafeLinkHref("#section-1"), true);
+
+  assert.equal(isSafeLinkHref("javascript:alert(1)"), false);
+  assert.equal(isSafeLinkHref("  JaVaScRiPt:alert(1)"), false);
+  assert.equal(isSafeLinkHref("java\tscript:alert(1)"), false);
+  assert.equal(isSafeLinkHref("vbscript:msgbox(1)"), false);
+  assert.equal(isSafeLinkHref("data:text/html,<script>alert(1)</script>"), false);
+  assert.equal(isSafeLinkHref("//evil.example/x"), false);
+  assert.equal(isSafeLinkHref("/\\evil.example/x"), false);
+  assert.equal(isSafeLinkHref("\\\\evil.example/x"), false);
+
+  assert.equal(isSafeImageSrc("data:image/png;base64,iVBORw0KGgo="), true);
+  assert.equal(isSafeImageSrc("blob:https://app.example/1234"), true);
+  assert.equal(isSafeImageSrc("/knowledge-assets/icon.png"), true);
+  assert.equal(isSafeImageSrc("https://evil.example/tracker.png"), false);
+  assert.equal(isSafeImageSrc("data:image/svg+xml;base64,PHN2Zz4="), false);
+  assert.equal(isSafeImageSrc("javascript:alert(1)"), false);
+  assert.equal(isSafeImageSrc("/\\evil.example/pixel.png"), false);
+});
+
+test("sanitizeHtml strips scripts, style/class/id, form controls, event handlers, and unsafe URLs (C03)", () => {
+  const hostile = [
+    '<script>alert("xss")</script>',
+    '<style>body{display:none}</style>',
+    '<iframe src="https://evil.example"></iframe>',
+    '<div style="position:fixed;inset:0" class="workspace-overlay" id="app-root" onclick="alert(1)">',
+    '<form action="/steal"><input type="checkbox" checked><button>Fake Publish</button><textarea>x</textarea></form>',
+    '<a href="javascript:alert(1)">Bad Link</a>',
+    '<a href="https://example.test/ok">Good Link</a>',
+    '<img src="https://evil.example/track.png" alt="tracker">',
+    '<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+" alt="svg">',
+    '<img src="data:image/png;base64,iVBORw0KGgo=" alt="safe">',
+    "</div>",
+  ].join("");
+
+  const clean = sanitizeHtml(hostile, dompurify);
+  assert.ok(!clean.includes("<script"));
+  assert.ok(!clean.includes("<style"));
+  assert.ok(!clean.includes("<iframe"));
+  assert.ok(!clean.includes("<form"));
+  assert.ok(!clean.includes("<input"));
+  assert.ok(!clean.includes("<button"));
+  assert.ok(!clean.includes("<textarea"));
+  assert.ok(!clean.includes("style="));
+  assert.ok(!clean.includes("class="));
+  assert.ok(!clean.includes("id="));
+  assert.ok(!clean.includes("onclick"));
+  assert.ok(!clean.includes("javascript:"));
+  assert.ok(!clean.includes("evil.example"));
+  assert.ok(!clean.includes("image/svg+xml"));
+  assert.ok(clean.includes(`href="https://example.test/ok"`));
+  assert.ok(clean.includes(`rel="${LINK_REL}"`));
+  assert.ok(clean.includes('src="data:image/png;base64,iVBORw0KGgo="'));
+});
+
+test("renderMarkdownToSafeHtml escapes raw HTML, blocks XSS links, and renders safe KaTeX after sanitization (C03)", () => {
+  const hostileMarkdown = [
+    "# Security Check",
+    "",
+    '<script>alert("xss")</script>',
+    '<div style="position:fixed" class="fake-ui" id="root"><button>Fake</button></div>',
+    '<img src=x onerror="alert(1)">',
+    "",
+    "[Evil](javascript:alert(1)) and [Safe](https://example.test/guide)",
+    "",
+    "![Tracker](https://evil.example/pixel.png)",
+    "",
+    "- [x] Task with zero input elements",
+    "",
+    "Math: $a^2 + b^2 = c^2$ and blocked macro $\\href{javascript:alert(1)}{click}$ and $\\htmlStyle{color:red}{styled}$.",
+    "",
+    "Link: [[release-process|Release]] and [[missing-page]].",
+  ].join("\n");
+
+  const result = renderMarkdownToSafeHtml(hostileMarkdown, {
+    sourceSpace: "team",
+    knownLinks: [
+      { written: "release-process", space: "team", page: "release-process", exists: true },
+      { written: "missing-page", space: "team", page: "missing-page", exists: false },
+    ],
+    dompurify,
+  });
+
+  // Parse rendered HTML in a real DOM to prove zero executable tags, controls, styles, or XSS links.
+  const renderedDoc = new JSDOM(`<body>${result.html}</body>`).window.document;
+  assert.equal(renderedDoc.querySelectorAll("script, iframe, object, embed, style, form, input, button, img").length, 0);
+
+  for (const el of renderedDoc.querySelectorAll("*")) {
+    for (const attr of Array.from(el.attributes)) {
+      assert.ok(!/^on/i.test(attr.name), `Unexpected event handler attribute: ${attr.name}`);
+      if (!el.closest("[data-math-mode]")) {
+        assert.notEqual(attr.name, "style", `Unexpected style outside KaTeX on <${el.tagName}>`);
+        assert.notEqual(attr.name, "class", `Unexpected class outside KaTeX on <${el.tagName}>`);
+        assert.notEqual(attr.name, "id", `Unexpected id outside KaTeX on <${el.tagName}>`);
+      }
+    }
+  }
+  const anchors = Array.from(renderedDoc.querySelectorAll("a"));
+  assert.equal(anchors.length, 1);
+  assert.equal(anchors[0].getAttribute("href"), "https://example.test/guide");
+  assert.equal(anchors[0].getAttribute("rel"), LINK_REL);
+
+  // Raw HTML stays escaped text; task lists use data-task-checked; wikilinks resolve exists.
+  assert.ok(result.html.includes("&lt;script&gt;"));
+  assert.ok(result.html.includes('data-task-checked="true"'));
+  assert.ok(result.html.includes('data-wikilink-slug="release-process" data-wikilink-exists="true"'));
+  assert.ok(result.html.includes('data-wikilink-slug="missing-page" data-wikilink-exists="false"'));
+
+  // KaTeX hydrated after sanitization; trust:false blocked \href and \htmlStyle.
+  assert.ok(renderedDoc.querySelector(".katex") !== null);
+  assert.equal(renderedDoc.querySelectorAll('[style*="color:red"]').length, 0);
+});
+
+test("KaTeX trust:false blocks active LaTeX macros directly (C03)", () => {
+  const html = renderMathToHtml("\\href{javascript:alert(1)}{click} + \\htmlClass{evil}{x} + \\htmlId{root}{y}");
+  const doc = new JSDOM(`<body>${html}</body>`).window.document;
+  assert.equal(doc.querySelectorAll("a").length, 0);
+  assert.equal(doc.querySelectorAll("[href]").length, 0);
+  assert.equal(doc.querySelectorAll(".evil").length, 0);
+  assert.equal(doc.querySelectorAll("#root").length, 0);
+});
+
+test("Mermaid config, leading-directive stripping, and SVG sanitization enforce strict safety (C04)", () => {
+  assert.equal(MERMAID_CONFIG.startOnLoad, false);
+  assert.equal(MERMAID_CONFIG.securityLevel, "strict");
+  assert.equal(MERMAID_CONFIG.htmlLabels, false);
+  assert.equal(MERMAID_CONFIG.flowchart.htmlLabels, false);
+  assert.equal(MERMAID_CONFIG.suppressErrorRendering, true);
+
+  const rawWithDirectives = [
+    "---",
+    "config:",
+    "  securityLevel: loose",
+    "---",
+    "%%{init: {'securityLevel': 'loose', 'theme': 'base'}}%%",
+    "flowchart LR",
+    '  A["Click to inspect href"] --> B["Init step"]',
+  ].join("\n");
+
+  const renderCopy = prepareMermaidSource(rawWithDirectives);
+  assert.ok(!renderCopy.includes("securityLevel"));
+  assert.ok(!renderCopy.includes("%%{init"));
+  // Legitimate diagram labels containing "Click", "href", and "Init" stay untouched!
+  assert.ok(renderCopy.includes('A["Click to inspect href"] --> B["Init step"]'));
+
+  const hostileSvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">',
+    "<script>alert(1)</script>",
+    '<foreignObject width="50" height="50"><body xmlns="http://www.w3.org/1999/xhtml"><img src=x onerror=alert(1)></body></foreignObject>',
+    '<a xlink:href="javascript:alert(1)"><text x="10" y="20" onclick="alert(1)">Node Label</text></a>',
+    '<g><rect width="40" height="20"/><path d="M0 0 L10 10"/></g>',
+    "</svg>",
+  ].join("");
+
+  const cleanSvg = sanitizeSvg(hostileSvg, dompurify);
+  const svgDoc = new JSDOM(`<body>${cleanSvg}</body>`).window.document;
+  assert.equal(svgDoc.querySelectorAll("script, foreignObject, iframe, object, embed, animate, set").length, 0);
+  for (const el of svgDoc.querySelectorAll("*")) {
+    for (const attr of Array.from(el.attributes)) {
+      assert.ok(!/^on/i.test(attr.name), `Unexpected SVG event attribute: ${attr.name}`);
+      if (attr.name === "href" || attr.name === "xlink:href") {
+        assert.ok(!attr.value.toLowerCase().includes("javascript:"));
+      }
+    }
+  }
+  assert.ok(svgDoc.querySelector("rect") !== null);
+  assert.ok(svgDoc.querySelector("path") !== null);
+  assert.equal(svgDoc.querySelector("text")?.textContent, "Node Label");
+});

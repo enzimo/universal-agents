@@ -1,0 +1,249 @@
+/**
+ * Strict XSS sanitization for rendered Markdown HTML, KaTeX math, and Mermaid SVGs (C03, C04).
+ *
+ * Defense-in-depth rules:
+ * 1. User Markdown is parsed with raw HTML disabled (`html: false`) and sanitized
+ *    through DOMPurify with an explicit `ALLOWED_TAGS` / `ALLOWED_ATTR` allowlist
+ *    that omits `style`, `class`, `id`, form controls, scripts, frames, and
+ *    external/SVG images.
+ * 2. KaTeX (`trust: false`) and sanitized Mermaid SVGs are inserted into
+ *    app-controlled containers AFTER Markdown sanitization, so untrusted page
+ *    text never needs `style` or `class` allowances.
+ * 3. Mermaid uses `securityLevel: 'strict'`, `htmlLabels: false`, and
+ *    `suppressErrorRendering: true`; leading config directives are stripped only
+ *    from the render copy (never mutating stored Markdown), and SVG output is
+ *    sanitized with DOMPurify's SVG profile.
+ */
+
+import DOMPurify from "dompurify";
+import katex from "katex";
+import { LINK_REL, isExternalHttpHref, isSafeImageSrc, isSafeLinkHref } from "./urls.mjs";
+
+export const ALLOWED_HTML_TAGS = Object.freeze([
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "p", "br", "hr", "blockquote", "pre",
+  "ul", "ol", "li", "dl", "dt", "dd",
+  "section", "aside", "div", "span",
+  "strong", "b", "em", "i", "s", "del", "code", "kbd", "mark", "sub", "sup", "a",
+  "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+  "img",
+]);
+
+export const FORBIDDEN_HTML_TAGS = Object.freeze([
+  "script", "style", "iframe", "object", "embed", "noscript", "template",
+  "svg", "math", "foreignObject",
+  "form", "input", "button", "textarea", "select", "option", "label",
+  "link", "meta", "base",
+]);
+
+// Plain HTML allowlist: intentionally omits `style`, `class`, `id`, and all `on*` / `data-*`.
+export const ALLOWED_HTML_ATTRS = Object.freeze([
+  "href", "title", "rel", "src", "alt", "start", "colspan", "rowspan",
+]);
+
+// Structural `data-*` attributes emitted exclusively by our own Markdown reader
+// (never present in untrusted raw HTML because `markdown-it` runs with `html: false`).
+export const ALLOWED_READER_DATA_ATTRS = Object.freeze([
+  "data-callout",
+  "data-callout-title",
+  "data-task-list",
+  "data-task-checked",
+  "data-wikilink-raw",
+  "data-wikilink-space",
+  "data-wikilink-slug",
+  "data-wikilink-exists",
+  "data-code-lang",
+  "data-math-mode",
+  "data-math-tex",
+  "data-mermaid-source",
+  "data-footnote-ref",
+  "data-footnote-def",
+  "data-footnotes",
+  "data-heading-slug",
+  "data-align",
+]);
+
+export const MERMAID_CONFIG = Object.freeze({
+  startOnLoad: false,
+  securityLevel: "strict",
+  htmlLabels: false,
+  flowchart: Object.freeze({ htmlLabels: false }),
+  suppressErrorRendering: true,
+  maxTextSize: 50000,
+  secure: Object.freeze(["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels"]),
+});
+
+const CALLOUT_VALUE_SET = Object.freeze(new Set(["note", "tip", "important", "warning", "caution"]));
+const ALIGN_VALUE_SET = Object.freeze(new Set(["left", "center", "right"]));
+const SVG_FORBIDDEN_TAGS = Object.freeze([
+  "script", "foreignObject", "iframe", "object", "embed", "animate", "set", "handler",
+]);
+const SVG_EVENT_ATTR_RE = /^on/i;
+
+function resolvePurifier(dompurify) {
+  const purifier = dompurify || DOMPurify;
+  if (!purifier || typeof purifier.sanitize !== "function") {
+    throw new Error("A DOMPurify instance with .sanitize() is required in non-browser environments.");
+  }
+  return purifier;
+}
+
+function sanitizeHtmlAttributesHook(node) {
+  if (!node || typeof node.tagName !== "string") return;
+  const tag = node.tagName.toLowerCase();
+
+  if (tag === "a") {
+    const href = node.getAttribute("href");
+    if (href !== null && !isSafeLinkHref(href)) {
+      node.removeAttribute("href");
+      node.removeAttribute("rel");
+    } else if (href !== null && isExternalHttpHref(href)) {
+      node.setAttribute("rel", LINK_REL);
+    } else {
+      node.removeAttribute("rel");
+    }
+  }
+
+  if (tag === "img") {
+    const src = node.getAttribute("src");
+    if (!src || !isSafeImageSrc(src)) {
+      node.removeAttribute("src");
+      if (node.parentNode) node.parentNode.removeChild(node);
+    }
+  }
+
+  if (node.hasAttribute("data-callout")) {
+    const kind = String(node.getAttribute("data-callout") || "").toLowerCase();
+    if (!CALLOUT_VALUE_SET.has(kind)) node.removeAttribute("data-callout");
+  }
+  if (node.hasAttribute("data-align")) {
+    const align = String(node.getAttribute("data-align") || "").toLowerCase();
+    if (!ALIGN_VALUE_SET.has(align)) node.removeAttribute("data-align");
+  }
+  if (node.hasAttribute("data-task-checked")) {
+    const checked = node.getAttribute("data-task-checked");
+    if (checked !== "true" && checked !== "false") node.removeAttribute("data-task-checked");
+  }
+}
+
+function runHtmlSanitize(dirtyHtml, { dompurify = null, allowReaderDataAttrs = false } = {}) {
+  const purifier = resolvePurifier(dompurify);
+  const allowedAttrs = allowReaderDataAttrs
+    ? [...ALLOWED_HTML_ATTRS, ...ALLOWED_READER_DATA_ATTRS]
+    : [...ALLOWED_HTML_ATTRS];
+  const hook = node => sanitizeHtmlAttributesHook(node);
+  purifier.addHook("afterSanitizeAttributes", hook);
+  try {
+    return purifier.sanitize(String(dirtyHtml ?? ""), {
+      ALLOWED_TAGS: [...ALLOWED_HTML_TAGS],
+      FORBID_TAGS: [...FORBIDDEN_HTML_TAGS],
+      ALLOWED_ATTR: allowedAttrs,
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    });
+  } finally {
+    purifier.removeHook("afterSanitizeAttributes", hook);
+  }
+}
+
+/**
+ * Sanitizes untrusted HTML with an explicit allowlist omitting `style`,
+ * `class`, `id`, form controls, scripts, frames, and unsafe links/images.
+ */
+export function sanitizeHtml(dirtyHtml, dompurify = null) {
+  return runHtmlSanitize(dirtyHtml, { dompurify, allowReaderDataAttrs: false });
+}
+
+/**
+ * Second-line DOMPurify pass for HTML emitted by `renderMarkdownToSafeHtml`.
+ * Enforces the same strict tag/URL/style/class/id restrictions while preserving
+ * the reader's structural `data-*` markers.
+ */
+export function sanitizeMarkdownHtml(renderedHtml, dompurify = null) {
+  return runHtmlSanitize(renderedHtml, { dompurify, allowReaderDataAttrs: true });
+}
+
+/**
+ * Prepares a render-only copy of a Mermaid diagram by stripping ONLY leading
+ * YAML front-matter config blocks (`---\n...\n---`) and leading `%%{...}%%`
+ * init directives (C04). Never modifies node labels or stored Markdown.
+ */
+export function prepareMermaidSource(source) {
+  let rest = String(source ?? "").replace(/\r\n?/g, "\n");
+  // Repeat while leading blank lines, front-matter, or `%%{...}%%` directives remain.
+  for (;;) {
+    const trimmedStart = rest.replace(/^[ \t]*\n/, "");
+    if (trimmedStart !== rest) {
+      rest = trimmedStart;
+      continue;
+    }
+    if (rest.startsWith("---\n") || rest.startsWith("--- \n")) {
+      const endMatch = /\n---[ \t]*(?:\n|$)/.exec(rest);
+      if (endMatch) {
+        rest = rest.slice(endMatch.index + endMatch[0].length);
+        continue;
+      }
+    }
+    const directiveMatch = /^[ \t]*%%\{[\s\S]*?\}%%[ \t]*(?:\n|$)/.exec(rest);
+    if (directiveMatch) {
+      rest = rest.slice(directiveMatch[0].length);
+      continue;
+    }
+    break;
+  }
+  return rest.trim();
+}
+
+function sanitizeSvgAttributesHook(node) {
+  if (!node || !node.attributes) return;
+  for (const attr of Array.from(node.attributes)) {
+    const name = attr.name.toLowerCase();
+    if (SVG_EVENT_ATTR_RE.test(name)) {
+      node.removeAttribute(attr.name);
+      continue;
+    }
+    if (name === "href" || name === "xlink:href") {
+      const value = String(attr.value || "").trim();
+      const isInternalFragment = value.startsWith("#") && !/[\s"'<>]/.test(value);
+      if (!isInternalFragment && !isSafeLinkHref(value)) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  }
+}
+
+/**
+ * Sanitizes rendered Mermaid SVG output using DOMPurify's SVG profile while
+ * forbidding scripts, `foreignObject`, embedded frames, animation script hooks,
+ * event attributes, and unsafe `href` / `xlink:href` protocols (C04).
+ */
+export function sanitizeSvg(svgMarkup, dompurify = null) {
+  const purifier = resolvePurifier(dompurify);
+  const hook = node => sanitizeSvgAttributesHook(node);
+  purifier.addHook("afterSanitizeAttributes", hook);
+  try {
+    return purifier.sanitize(String(svgMarkup ?? ""), {
+      USE_PROFILES: { svg: true, svgFilters: true },
+      FORBID_TAGS: [...SVG_FORBIDDEN_TAGS],
+      ALLOW_UNKNOWN_PROTOCOLS: false,
+    });
+  } finally {
+    purifier.removeHook("afterSanitizeAttributes", hook);
+  }
+}
+
+/**
+ * Renders LaTeX math locally via KaTeX with `trust: false` and `throwOnError: false`
+ * so `\href{javascript:...}`, `\htmlStyle`, `\htmlClass`, and `\htmlId` are refused.
+ */
+export function renderMathToHtml(tex, { displayMode = false } = {}) {
+  return katex.renderToString(String(tex ?? ""), {
+    displayMode: Boolean(displayMode),
+    throwOnError: false,
+    strict: "ignore",
+    trust: false,
+    maxSize: 10,
+    maxExpand: 1000,
+  });
+}

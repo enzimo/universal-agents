@@ -117,10 +117,17 @@ def match_inline_math_end(src: str, pos: int, pos_max: int) -> int:
 
 
 def precompile_markdown_parser(md: MarkdownIt) -> None:
-    """Pre-compile every ruler chain at import so concurrent threads never race in ``Ruler.getRules`` (C53)."""
+    """Pre-compile rule and link-address tables at import so concurrent threads never race (C53, C54).
+
+    Builds all four ``Ruler.getRules`` caches plus ``mdurl``'s ``encode_cache``
+    and ``decode_cache`` (via ``normalizeLink`` / ``normalizeLinkText``) before
+    worker threads invoke the shared parsers.
+    """
 
     for ruler in (md.core.ruler, md.block.ruler, md.inline.ruler, md.inline.ruler2):
         ruler.getRules("")
+    md.normalizeLink("http://a/")
+    md.normalizeLinkText("http://a/")
 
 
 # Block-only CommonMark + GFM table + math-block parser so table rows, fenced/indented

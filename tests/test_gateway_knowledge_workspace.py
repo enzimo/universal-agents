@@ -887,7 +887,10 @@ async def test_health_and_export_link_scans_run_off_loop_and_cache_unchanged_pag
                 gc.enable()
         return result, max_pause
 
-    # Shared module-level Markdown parsers pre-compile their rule tables at import (C53).
+    # Shared module-level Markdown parsers pre-compile their rule and link-address tables at import (C53, C54).
+    import mdurl._decode
+    import mdurl._encode
+
     from knowledge_base.export_html import _MD_RENDERER
     from knowledge_base.export_links import _BLOCK_PARSER
 
@@ -899,6 +902,8 @@ async def test_health_and_export_link_scans_run_off_loop_and_cache_unchanged_pag
             parser.inline.ruler2,
         ):
             assert ruler.__cache__ is not None
+    assert mdurl._encode.encode_cache
+    assert mdurl._decode.decode_cache
 
     # 1. Health scan over 200 ~4KB pages keeps event-loop pauses under 100 ms.
     health_report, health_pause = await _measure_max_loop_pause(
