@@ -1,6 +1,6 @@
 # Isolated scanner environment used only for untrusted skill inspection.
-# Pinned to NVIDIA SkillSpector v2.5.1's immutable release commit and archive digest.
-skillspector @ https://github.com/NVIDIA/skillspector/archive/3f11bfa4117ed8beff02d45f660f557489f6bbe5.tar.gz#sha256=f8f625d5294b29a8ee9dfdfdf4082eb8b5a14e0556db223b1c6ec499ccba3143
+# Pinned to NVIDIA SkillSpector v2.13.9's immutable release commit and archive digest.
+skillspector @ https://github.com/NVIDIA/skillspector/archive/9af01233e8f77a83c230829787e243e56d5c24e7.tar.gz#sha256=a27afe2dcb182043bdd94ee2eea54bc6bebe449a9f65a79e19040d6e50798637
 
 # Keep the scanner's transitive server dependency beyond its cross-user Store fix.
 langgraph-api>=0.15.0

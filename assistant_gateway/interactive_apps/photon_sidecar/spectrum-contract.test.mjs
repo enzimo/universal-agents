@@ -77,6 +77,7 @@ test("text, markdown, and typing builders retain the sidecar contract", async ()
   assert.deepEqual(await typing("start").build(), {
     type: "typing",
     state: "start",
+    target: undefined,
   });
 });
 
