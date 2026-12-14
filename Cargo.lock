@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "ua-cedar-authorizer"
-version = "0.9.15"
+version = "0.10.0"
 dependencies = [
  "cedar-policy",
  "serde",
