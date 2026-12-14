@@ -3,6 +3,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { Editor } from "@tiptap/core";
 import { DOMParser as PMDOMParser } from "@tiptap/pm/model";
+import { CellSelection } from "@tiptap/pm/tables";
 import {
   checkVisualEditorFidelity,
   serializeDocChecked,
@@ -148,6 +149,32 @@ function typeText(editor, text) {
       view.dispatch(view.state.tr.insertText(ch, from, to));
     }
   }
+}
+
+function pressEnter(editor) {
+  const { view } = editor;
+  const evt = new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, which: 13 });
+  let handled = false;
+  view.someProp("handleKeyDown", fn => {
+    if (fn(view, evt)) {
+      handled = true;
+      return true;
+    }
+    return false;
+  });
+  if (!handled) {
+    editor.commands.enter();
+  }
+}
+
+function findTableCells(editor) {
+  const cells = [];
+  editor.state.doc.descendants((node, pos) => {
+    if (node.type.name === "tableCell" || node.type.name === "tableHeader") {
+      cells.push({ type: node.type.name, pos, text: node.textContent });
+    }
+  });
+  return cells;
 }
 
 function findTextOffset(editor, needle) {
@@ -367,19 +394,66 @@ test("wrapped paragraphs and list items keep newlines when converted to or joine
         editor.destroy();
       }
     }
+    // 6. C94.1: Turning a paragraph with wikilink, mathInline, and footnoteRef into a code block keeps their source text.
+    {
+      const md = "See [[roadmap]] and [[plan|Plan]] and $x^2$ and a note[^1] here.\n\n[^1]: Footnote text.";
+      const { editor, sourceMap } = createRealEditor(md);
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "See "));
+        assert.equal(runEditorInsertCommand(editor, "codeBlock"), true);
+        const saved = saveChecked(editor, sourceMap);
+        assert.equal(
+          saved,
+          "```\nSee [[roadmap]] and [[plan|Plan]] and $x^2$ and a note[^1] here.\n```\n\n[^1]: Footnote text.",
+        );
+        // Undo restores the inline atoms in the paragraph.
+        assert.equal(editor.commands.undo(), true);
+        assert.equal(saveChecked(editor, sourceMap), md);
+      } finally {
+        editor.destroy();
+      }
+    }
   });
 });
 
-test("every SLASH_COMMANDS entry runs cleanly via runEditorInsertCommand in a paragraph, list item, and table cell (C85, C90.1, C91.4)", () => {
+test("every SLASH_COMMANDS entry produces expected Markdown in a paragraph and respects list, table, and footnote boundaries (C85, C90.1, C91.4, C94.2, C94.5)", () => {
   withJsdom(() => {
-    // Paragraph context: every slash command succeeds and saves cleanly.
+    // Paragraph context (C94.5): assert exact saved Markdown for every slash command.
+    const expectedInParagraph = {
+      h1: "# Start",
+      h2: "## Start",
+      h3: "### Start",
+      bulletList: "- Start",
+      orderedList: "1. Start",
+      taskList: "- [ ] Start",
+      calloutNote: "Start\n\n> [!NOTE]",
+      calloutWarning: "Start\n\n> [!WARNING]",
+      blockquote: "> Start",
+      table: "Start\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |",
+      codeBlock: "```\nStart\n```",
+      mathBlock: "Start\n\n$$\nE = mc^2\n$$",
+      mathInline: "Start$x^2$",
+      mermaidBlock: "Start\n\n```mermaid\ngraph TD\n  A[Start] --> B[End]\n```",
+      wikilink: "Start[[home]]",
+      horizontalRule: "Start\n\n---",
+    };
+    assert.equal(
+      Object.keys(expectedInParagraph).length,
+      SLASH_COMMANDS.length,
+      "Expected exact Markdown table to cover every SLASH_COMMANDS entry",
+    );
     for (const cmd of SLASH_COMMANDS) {
       const { editor } = createRealEditor("Start");
       try {
         editor.commands.setTextSelection(findTextOffset(editor, "Start") + "Start".length);
         assert.equal(runEditorInsertCommand(editor, cmd.id), true, `Expected ${cmd.id} to run in paragraph`);
         assertNoNewlinesInTextNodes(editor.state.doc);
-        saveChecked(editor);
+        const saved = saveChecked(editor);
+        assert.equal(
+          saved,
+          expectedInParagraph[cmd.id],
+          `Paragraph command ${cmd.id} produced unexpected Markdown`,
+        );
       } finally {
         editor.destroy();
       }
@@ -398,9 +472,14 @@ test("every SLASH_COMMANDS entry runs cleanly via runEditorInsertCommand in a pa
       }
     }
 
-    // Table cell context (C91.4): block commands are hidden & refused; inline commands succeed; table never splits.
+    // Table cell & footnote definition contexts (C91.4, C94.2): block commands are hidden & refused;
+    // inline commands succeed; typing `---` stays literal instead of splitting the container.
     assert.deepEqual(
       filterSlashCommands("", { inTable: true }).map(c => c.id),
+      ["mathInline", "wikilink"],
+    );
+    assert.deepEqual(
+      filterSlashCommands("", { inSingleParagraph: true }).map(c => c.id),
       ["mathInline", "wikilink"],
     );
     for (const cmd of SLASH_COMMANDS) {
@@ -415,6 +494,71 @@ test("every SLASH_COMMANDS entry runs cleanly via runEditorInsertCommand in a pa
         }
         assertNoNewlinesInTextNodes(editor.state.doc);
         saveChecked(editor);
+      } finally {
+        editor.destroy();
+      }
+    }
+    for (const cmd of SLASH_COMMANDS) {
+      const { editor } = createRealEditor("Ref[^1]\n\n[^1]: Note text");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "Note text") + "Note text".length);
+        const ran = runEditorInsertCommand(editor, cmd.id);
+        if (isBlockInsertCommand(cmd.id)) {
+          assert.equal(
+            ran,
+            false,
+            `Block command ${cmd.id} must be refused inside a footnote definition`,
+          );
+        } else {
+          assert.equal(ran, true, `Inline command ${cmd.id} must work inside a footnote definition`);
+        }
+        assertNoNewlinesInTextNodes(editor.state.doc);
+        saveChecked(editor);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // C94.2: Typing `---` in an empty table cell or footnote definition keeps literal `---`
+    // and never splits the table or footnote; pasting 3 lines into a footnote flattens cleanly.
+    {
+      const { editor } = createRealEditor("| A | B |\n| --- | --- |\n|  | 2 |");
+      try {
+        const cells = findTableCells(editor);
+        editor.commands.setTextSelection(cells[2].pos + 2);
+        typeText(editor, "---");
+        assert.equal(saveChecked(editor), "| A | B |\n| --- | --- |\n| --- | 2 |");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("Ref[^1]\n\n[^1]: Note", {
+        onPasteNotice: msg => notices.push(msg),
+      });
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "Note") + "Note".length);
+        typeText(editor, " ");
+        editor.view.pasteText("Alice\nBob\nCarol");
+        assert.equal(saveChecked(editor), "Ref[^1]\n\n[^1]: Note Alice Bob Carol");
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("Ref[^1]\n\n[^1]: ");
+      try {
+        let fnParaPos = null;
+        editor.state.doc.descendants((node, pos) => {
+          if (node.type.name === "footnoteDefinition" && fnParaPos === null) {
+            fnParaPos = pos + 2;
+          }
+        });
+        editor.commands.setTextSelection(fnParaPos);
+        typeText(editor, "---");
+        assert.equal(saveChecked(editor), "Ref[^1]\n\n[^1]: ---");
       } finally {
         editor.destroy();
       }
@@ -481,6 +625,13 @@ test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, price ranges
       { input: "Formula $x^2$ here", expected: "Formula $x^2$ here" },
       { input: "Formula $x^2$.", expected: "Formula $x^2$." },
       { input: "Formula $2x + 1$ here", expected: "Formula $2x + 1$ here" },
+      // C94.3: Mathematical prose with hyphen, apostrophe, quotes, and slash converts cleanly.
+      {
+        input: "an $n$-dimensional space, the $k$-th, $x$'s",
+        expected: "an $n$-dimensional space, the $k$-th, $x$'s",
+      },
+      { input: "ratio $a$/$b$ holds", expected: "ratio $a$/$b$ holds" },
+      { input: 'quoted "$x$" here', expected: 'quoted "$x$" here' },
       // C88: Price ranges and double-star expressions stay plain text and save cleanly.
       { input: "costs $5-$10 a month", expected: "costs $5-$10 a month" },
       { input: "costs $5/$10 or $5,$10", expected: "costs $5/$10 or $5,$10" },
@@ -535,6 +686,32 @@ test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, price ranges
         editor.commands.setTextSelection(1);
         typeText(editor, "[[home]]**bold**");
         assert.equal(saveChecked(editor), "[[home]]**bold**");
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // C94.3: Inline math right before Enter converts to mathInline and starts a new paragraph/list item.
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        typeText(editor, "see $x^2$");
+        pressEnter(editor);
+        typeText(editor, "next line");
+        assert.equal(saveChecked(editor), "see $x^2$\n\nnext line");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        typeText(editor, "- see $x^2$");
+        pressEnter(editor);
+        typeText(editor, "second");
+        assert.equal(saveChecked(editor), "- see $x^2$\n- second");
       } finally {
         editor.destroy();
       }
@@ -670,20 +847,76 @@ test("view.pasteText, view.pasteHTML (spreadsheet, row-span, list-in-cell fallba
       }
     }
 
-    // 6. Table with list inside a cell and table pasted inside a table body cell both save cleanly (C89).
+    // 6. C93: Multi-paragraph (Docs/Word), multi-div, list, heading, and code-block table cells
+    // flatten cleanly into one cell per column with no column shift or table split.
     {
-      const { editor } = createRealEditor("");
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><td><p>Name</p></td><td><p>Role</p></td></tr><tr><td><p>Ann</p><p>Smith</p></td><td><p>Lead</p></td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| Name | Role |\n| --- | --- |\n| Ann Smith | Lead |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><td><div>Name</div></td><td><div>Role</div></td></tr><tr><td><div>Ann</div><div>Smith</div></td><td><div>Lead</div></td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| Name | Role |\n| --- | --- |\n| Ann Smith | Lead |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
       try {
         editor.commands.setTextSelection(1);
         editor.view.pasteHTML(
           "<table><tr><th>H1</th><th>H2</th></tr><tr><td><ul><li>a</li><li>b</li></ul></td><td>ok</td></tr></table>",
         );
-        const saved = saveChecked(editor);
-        assert.ok(saved.includes("H1") && saved.includes("a") && saved.includes("b") && saved.includes("ok"));
+        assert.equal(saveChecked(editor), "| H1 | H2 |\n| --- | --- |\n| a; b | ok |");
+        assert.deepEqual(notices, []);
       } finally {
         editor.destroy();
       }
     }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><th>H1</th><th>H2</th></tr><tr><td><h3>Title</h3><p>Body</p></td><td><pre><code>let x = 1;\nlet y = 2;</code></pre></td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| H1 | H2 |\n| --- | --- |\n| Title Body | `let x = 1; let y = 2;` |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 7. C92: Pasting cells inside a table (from spreadsheet HTML or copied table cells)
+    // overwrites target cells via prosemirror-tables, and web tables with <caption> save cleanly.
     {
       const notices = [];
       const { editor } = createRealEditor("| A | B |\n| --- | --- |\n| 1 | 2 |", {
@@ -692,30 +925,103 @@ test("view.pasteText, view.pasteHTML (spreadsheet, row-span, list-in-cell fallba
       try {
         editor.commands.setTextSelection(findTextOffset(editor, "1") + 1);
         editor.view.pasteHTML("<table><tr><td>X</td><td>Y</td></tr></table>");
-        const saved = saveChecked(editor);
-        assert.equal(saved, "| A | B |\n| --- | --- |\n| 1X Y | 2 |");
-        assert.deepEqual(notices, [PASTE_PLAIN_TEXT_FALLBACK_NOTICE]);
+        assert.equal(saveChecked(editor), "| A | B |\n| --- | --- |\n| X | Y |");
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const md = "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n| five | six |";
+      const { editor } = createRealEditor(md, { onPasteNotice: msg => notices.push(msg) });
+      try {
+        const cells = findTableCells(editor);
+        // Copy two body cells ("one", "two") and paste into "five".
+        const sel2 = CellSelection.create(editor.state.doc, cells[2].pos, cells[3].pos);
+        editor.view.dispatch(editor.state.tr.setSelection(sel2));
+        const ser2 = editor.view.serializeForClipboard(editor.state.selection.content());
+        editor.commands.setTextSelection(findTextOffset(editor, "five"));
+        editor.view.pasteHTML(ser2.dom.innerHTML);
+        assert.equal(
+          saveChecked(editor),
+          "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n| one | two |",
+        );
+        assert.deepEqual(notices, []);
+
+        // Copy four cells ("one".."four") and paste into row 3 (overwrites row 3 and adds row 4).
+        const cellsAfter = findTableCells(editor);
+        const sel4 = CellSelection.create(editor.state.doc, cellsAfter[2].pos, cellsAfter[5].pos);
+        editor.view.dispatch(editor.state.tr.setSelection(sel4));
+        const ser4 = editor.view.serializeForClipboard(editor.state.selection.content());
+        editor.commands.setTextSelection(cellsAfter[6].pos + 2);
+        editor.view.pasteHTML(ser4.dom.innerHTML);
+        assert.equal(
+          saveChecked(editor),
+          "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n| one | two |\n| three | four |",
+        );
+
+        // Copy two header cells ("a", "b") and paste into a body row (stays valid body cells).
+        const cellsHeader = findTableCells(editor);
+        const selH = CellSelection.create(editor.state.doc, cellsHeader[0].pos, cellsHeader[1].pos);
+        editor.view.dispatch(editor.state.tr.setSelection(selH));
+        const serH = editor.view.serializeForClipboard(editor.state.selection.content());
+        editor.commands.setTextSelection(cellsHeader[8].pos + 2);
+        editor.view.pasteHTML(serH.dom.innerHTML);
+        assert.equal(
+          saveChecked(editor),
+          "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n| one | two |\n| a | b |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><caption>Population</caption><tbody><tr><th>City</th><th>People</th></tr><tr><td>A</td><td>10</td></tr></tbody></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "Population\n\n| City | People |\n| --- | --- |\n| A | 10 |",
+        );
+        assert.deepEqual(notices, []);
       } finally {
         editor.destroy();
       }
     }
 
-    // 7. Unsaveable HTML paste falls back to plain text and emits the notice (C89).
+    // 8. Unsaveable HTML paste falls back to plain text, emits the notice, and a later valid paste clears it (C89, C94.4).
     {
-      const notices = [];
-      const { editor } = createRealEditor("Last one", { onPasteNotice: msg => notices.push(msg) });
+      let currentNotice = "";
+      const { editor } = createRealEditor("Last one", {
+        onPasteNotice: msg => {
+          currentNotice = msg;
+        },
+      });
       try {
         const endPos = findTextOffset(editor, "Last one") + "Last one".length;
         editor.commands.setTextSelection(endPos);
         editor.view.pasteHTML("<strong>.</strong>");
         assert.equal(saveChecked(editor), "Last one.");
-        assert.deepEqual(notices, [PASTE_PLAIN_TEXT_FALLBACK_NOTICE]);
+        assert.equal(currentNotice, PASTE_PLAIN_TEXT_FALLBACK_NOTICE);
+
+        // Subsequent valid paste clears the stale fallback notice immediately.
+        const nextEnd = findTextOffset(editor, "Last one.") + "Last one.".length;
+        editor.commands.setTextSelection(nextEnd);
+        editor.view.pasteHTML("<em>ok</em>");
+        assert.equal(saveChecked(editor), "Last one.*ok*");
+        assert.equal(currentNotice, "");
       } finally {
         editor.destroy();
       }
     }
 
-    // 8. VS Code Markdown clipboard (`vscode-editor-data` with HTML + plain text) pastes as Markdown (C91.6).
+    // 9. VS Code Markdown clipboard (`vscode-editor-data` with HTML + plain text) pastes as Markdown (C91.6).
     {
       const { editor } = createRealEditor("");
       try {

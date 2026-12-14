@@ -41,6 +41,7 @@ const EMPTY_TOOLBAR_STATE = Object.freeze({
   taskList: false,
   inTable: false,
   inTableHeader: false,
+  inSingleParagraph: false,
   canUndo: false,
 });
 
@@ -246,7 +247,7 @@ export function QuietMarkdownEditor({
     },
     onUpdate({ editor: ed, transaction }) {
       syncOverlays(ed);
-      if (!transaction?.getMeta?.("paste")) {
+      if (!transaction?.getMeta?.("knowledgePasteFallback")) {
         setPasteNotice("");
       }
       // Notify parent immediately before debounced serialization so refused or
@@ -283,6 +284,7 @@ export function QuietMarkdownEditor({
           taskList: ed.isActive("taskList"),
           inTable: ed.isActive("table"),
           inTableHeader: ed.isActive("tableHeader"),
+          inSingleParagraph: ed.isActive("table") || ed.isActive("footnoteDefinition"),
           canUndo: ed.can().undo(),
         };
       },
@@ -345,9 +347,9 @@ export function QuietMarkdownEditor({
   const slashItems = useMemo(
     () =>
       trigger?.kind === "slash"
-        ? filterSlashCommands(trigger.query, { inTable: toolbarState.inTable })
+        ? filterSlashCommands(trigger.query, { inSingleParagraph: toolbarState.inSingleParagraph })
         : [],
-    [trigger, toolbarState.inTable],
+    [trigger, toolbarState.inSingleParagraph],
   );
 
   const wikiMenuItems = useMemo(() => {
@@ -500,6 +502,8 @@ export function QuietMarkdownEditor({
   }
 
   const inTable = toolbarState.inTable;
+  const blockInsertDisabled = toolbarState.inSingleParagraph;
+  const singleParagraphPlace = inTable ? "a table cell" : "a footnote definition";
 
   return (
     <div
@@ -514,27 +518,39 @@ export function QuietMarkdownEditor({
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h1 ? " kb-btn-primary" : ""}`}
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("h1")}
-              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 1"}
+              title={
+                blockInsertDisabled
+                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
+                  : "Heading 1"
+              }
             >
               H1
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h2 ? " kb-btn-primary" : ""}`}
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("h2")}
-              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 2"}
+              title={
+                blockInsertDisabled
+                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
+                  : "Heading 2"
+              }
             >
               H2
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h3 ? " kb-btn-primary" : ""}`}
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("h3")}
-              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 3"}
+              title={
+                blockInsertDisabled
+                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
+                  : "Heading 3"
+              }
             >
               H3
             </button>
@@ -581,63 +597,91 @@ export function QuietMarkdownEditor({
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.bulletList ? " kb-btn-primary" : ""}`}
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("bulletList")}
-              title={inTable ? "Lists cannot be placed inside a table cell" : "Bullet list"}
+              title={
+                blockInsertDisabled
+                  ? `Lists cannot be placed inside ${singleParagraphPlace}`
+                  : "Bullet list"
+              }
             >
               List
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.taskList ? " kb-btn-primary" : ""}`}
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("taskList")}
-              title={inTable ? "Task lists cannot be placed inside a table cell" : "Task checklist"}
+              title={
+                blockInsertDisabled
+                  ? `Task lists cannot be placed inside ${singleParagraphPlace}`
+                  : "Task checklist"
+              }
             >
               Tasks
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("calloutNote")}
-              title={inTable ? "Callouts cannot be placed inside a table cell" : "Insert callout"}
+              title={
+                blockInsertDisabled
+                  ? `Callouts cannot be placed inside ${singleParagraphPlace}`
+                  : "Insert callout"
+              }
             >
               Callout
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("table")}
-              title={inTable ? "Nested tables are not supported in Markdown" : "Insert table"}
+              title={
+                blockInsertDisabled
+                  ? `Tables cannot be placed inside ${singleParagraphPlace}`
+                  : "Insert table"
+              }
             >
               Table
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("codeBlock")}
-              title={inTable ? "Code blocks cannot be placed inside a table cell" : "Insert code block"}
+              title={
+                blockInsertDisabled
+                  ? `Code blocks cannot be placed inside ${singleParagraphPlace}`
+                  : "Insert code block"
+              }
             >
               Code
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("mathBlock")}
-              title={inTable ? "Math blocks cannot be placed inside a table cell" : "Insert LaTeX math block"}
+              title={
+                blockInsertDisabled
+                  ? `Math blocks cannot be placed inside ${singleParagraphPlace}`
+                  : "Insert LaTeX math block"
+              }
             >
               Math
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
-              disabled={inTable}
+              disabled={blockInsertDisabled}
               onClick={() => runInsertCommand("mermaidBlock")}
-              title={inTable ? "Diagrams cannot be placed inside a table cell" : "Insert Mermaid diagram"}
+              title={
+                blockInsertDisabled
+                  ? `Diagrams cannot be placed inside ${singleParagraphPlace}`
+                  : "Insert Mermaid diagram"
+              }
             >
               Diagram
             </button>

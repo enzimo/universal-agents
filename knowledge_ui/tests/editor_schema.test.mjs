@@ -83,9 +83,10 @@ test("Code mark allows co-occurring marks (C66.1), table cells hold one paragrap
   assert.equal(checked.ok, true, checked.error);
   assert.equal(checked.markdown, md);
 
-  // C66.2: TableHeader and TableCell declare single-paragraph content.
+  // C66.2, C94.2: TableHeader, TableCell, and FootnoteDefinition declare single-paragraph content.
   assert.equal(schema.nodes.tableHeader.spec.content, "paragraph");
   assert.equal(schema.nodes.tableCell.spec.content, "paragraph");
+  assert.equal(schema.nodes.footnoteDefinition.spec.content, "paragraph");
 
   // C66.4: Link extension rejects unsafe protocols and accepts safe ones.
   const linkExt = extensions.find(ext => ext.name === "link");

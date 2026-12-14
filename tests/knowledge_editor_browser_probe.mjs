@@ -636,6 +636,98 @@ async function main() {
     );
     checks.push("C83/C88/C89: Typed [[home]], $x^2$, $5-$10, 2 ** 3 ** 4, pasted Markdown, and spreadsheet table saved cleanly");
 
+    // --- C92/C93/C94: Cell paste in table, <caption> table, Docs multi-paragraph cell, `---` in cell, math prose + Enter, paste notice clearing ---
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="tiptap-editor-content"]');
+
+    // 1. C92: Paste 2 spreadsheet cells into Bob's cell -> overwrites row to `| X | Y |` with no notice.
+    await page.locator('[data-testid="tiptap-editor-content"] td', { hasText: "Bob" }).click();
+    await page.waitForTimeout(50);
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData("text/html", "<table><tr><td>X</td><td>Y</td></tr></table>");
+      dt.setData("text/plain", "X\tY");
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('[data-testid="fidelity-notice-banner"]').count(), 0);
+
+    // 2. C94.2: Typing `---` in a table cell stays literal `---` and does not split the table.
+    await placeCaretInText(page, "Lead", 0);
+    await page.keyboard.type("--- ");
+
+    // 3. C92 + C93 + C94.3 + C94.4: Caption table, Docs multi-paragraph cell, math prose + Enter, and notice clearing.
+    await placeCaretInText(page, "Last one.", "Last one.".length);
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("an $n$-dimensional ratio $a$/$b$ and see $x^2$");
+    await page.keyboard.press("Enter");
+
+    // Trigger fallback paste notice via unsaveable inline HTML, then verify an immediate valid paste clears it (C94.4).
+    await page.keyboard.type("Guard");
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData("text/html", "<strong>.</strong>");
+      dt.setData("text/plain", ".");
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForSelector('[data-testid="fidelity-notice-banner"]');
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData("text/html", "<em>ok</em>");
+      dt.setData("text/plain", "ok");
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForSelector('[data-testid="fidelity-notice-banner"]', { state: "detached" });
+
+    await page.keyboard.press("Enter");
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/html",
+        "<table><caption>Population</caption><tbody><tr><th>City</th><th>People</th></tr><tr><td>A</td><td>10</td></tr></tbody></table>",
+      );
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(80);
+    assert.equal(await page.locator('[data-testid="fidelity-notice-banner"]').count(), 0);
+
+    await page.keyboard.press("Enter");
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/html",
+        "<table><tr><td><p>Who</p></td><td><p>Team</p></td></tr><tr><td><p>Ann</p><p>Smith</p></td><td><p>Core</p></td></tr></table>",
+      );
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(350);
+
+    await page.click('[data-testid="save-page-btn"]');
+    await page.waitForSelector('[data-testid="article-reader"]');
+    const savedAfterC92 = savedBodies[savedBodies.length - 1];
+    assert.ok(
+      savedAfterC92.includes("| Alice | --- Lead |\n| X | Y |"),
+      `Expected table cell paste and literal --- in cell; got:\n${savedAfterC92}`,
+    );
+    assert.ok(
+      savedAfterC92.includes("an $n$-dimensional ratio $a$/$b$ and see $x^2$"),
+      `Expected math prose and Enter-terminated $x^2$ preserved; got:\n${savedAfterC92}`,
+    );
+    assert.ok(
+      savedAfterC92.includes("Population\n\n| City | People |\n| --- | --- |\n| A | 10 |"),
+      `Expected caption table preserved; got:\n${savedAfterC92}`,
+    );
+    assert.ok(
+      savedAfterC92.includes("| Who | Team |\n| --- | --- |\n| Ann Smith | Core |"),
+      `Expected Docs multi-paragraph cell flattened without column shift; got:\n${savedAfterC92}`,
+    );
+    checks.push("C92/C93/C94: Table cell paste, caption table, multi-paragraph cells, literal --- in cell, math prose + Enter, and notice clear verified in Chromium");
+
     // --- C86.2 & C86.5: Slash menu near viewport bottom opens above; dark theme re-renders Mermaid ---
     await page.click('[data-testid="edit-page-btn"]');
     await page.waitForSelector('[data-testid="tiptap-editor-content"]');
