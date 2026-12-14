@@ -21,14 +21,26 @@
  *   surrounding inline marks on save so Markdown round-trips stay deterministic.
  */
 
-import { Extension, Node } from "@tiptap/core";
+import { Extension, InputRule, Mark, Node, markInputRule, markPasteRule, mergeAttributes } from "@tiptap/core";
+import { Fragment, Node as PMNode, Slice } from "@tiptap/pm/model";
+import { Plugin, PluginKey } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
 import Code from "@tiptap/extension-code";
 import Link from "@tiptap/extension-link";
 import { BulletList, OrderedList, TaskItem, TaskList } from "@tiptap/extension-list";
 import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
+import { createLowlight } from "lowlight";
+import { checkVisualEditorFidelity } from "../markdown/codec.mjs";
 import { isSafeLinkHref } from "../markdown/urls.mjs";
+import { matchInlineMathEnd } from "../markdown/wikilinks.mjs";
+
+const DEFAULT_EMPTY_LOWLIGHT = createLowlight();
+const WIKILINK_INPUT_RE = /(?<!\\)\[\[([^[\]\r\n|]+?)(?:\|([^[\]\r\n]+?))?\]\]$/;
+const MATH_INLINE_INPUT_RE = /(?<!\\)(?<!\$)\$([^\s$](?:[^$\r\n]*?[^\s$\\])?)\$$/;
+const UNDERSCORE_ITALIC_INPUT_RE = /(?:^|\s)(_(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))_)$/;
+const UNDERSCORE_ITALIC_PASTE_RE = /(?:^|\s)(_(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))_)/g;
+const WIKILINK_FORBIDDEN_RE = /[\[\]\r\n]/;
 
 /**
  * Explicit allowlist of TipTap default attributes that the editor schema
@@ -160,6 +172,97 @@ export function filterSlashCommands(query) {
   );
 }
 
+function isInsideCodeContext(state) {
+  const { $from } = state.selection;
+  if ($from.parent.type.spec.code) return true;
+  const marks = state.storedMarks || $from.marks();
+  return marks.some(m => m.type.name === "code");
+}
+
+function docHasMarkdownStructure(doc) {
+  const blocks = Array.isArray(doc?.content) ? doc.content : [];
+  if (blocks.length === 0) return false;
+  if (blocks.length > 1) return true;
+  const only = blocks[0];
+  if (only.type !== "paragraph") return true;
+  const inline = Array.isArray(only.content) ? only.content : [];
+  for (const child of inline) {
+    if (child.type !== "text") return true;
+    if (Array.isArray(child.marks) && child.marks.length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Parses plain-text Markdown on paste (when no HTML clipboard payload is present)
+ * into a ProseMirror Slice if it contains real Markdown structure and opens cleanly
+ * in the visual editor without opaque `rawMarkdownBlock` fallbacks (C83).
+ */
+export function parsePlainTextMarkdownForPaste(
+  text,
+  schema,
+  { isInCodeBlock = false, canInsertBlocks = true } = {},
+) {
+  if (isInCodeBlock) return null;
+  const raw = String(text ?? "");
+  if (!raw.trim()) return null;
+  const fidelity = checkVisualEditorFidelity(raw);
+  if (!fidelity.safeForVisual) return null;
+  const blocks = Array.isArray(fidelity.doc?.content) ? fidelity.doc.content : [];
+  if (blocks.length === 0) return null;
+  if (blocks.some(b => b.type === "rawMarkdownBlock")) return null;
+  if (!docHasMarkdownStructure(fidelity.doc)) return null;
+  try {
+    const pmDoc = PMNode.fromJSON(schema, fidelity.doc);
+    pmDoc.check();
+    if (pmDoc.childCount === 1 && pmDoc.firstChild.type.name === "paragraph") {
+      return new Slice(pmDoc.firstChild.content, 0, 0);
+    }
+    if (!canInsertBlocks) return null;
+    return new Slice(pmDoc.content, 0, 0);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeFragmentTableSpans(fragment) {
+  let changed = false;
+  const children = [];
+  fragment.forEach(node => {
+    let nextNode = node;
+    if (
+      (node.type.name === "tableCell" || node.type.name === "tableHeader") &&
+      (Number(node.attrs?.colspan ?? 1) > 1 || Number(node.attrs?.rowspan ?? 1) > 1)
+    ) {
+      nextNode = node.type.create(
+        { ...node.attrs, colspan: 1, rowspan: 1 },
+        normalizeFragmentTableSpans(node.content),
+        node.marks,
+      );
+      changed = true;
+    } else if (node.content && node.content.childCount > 0) {
+      const nextContent = normalizeFragmentTableSpans(node.content);
+      if (nextContent !== node.content) {
+        nextNode = node.copy(nextContent);
+        changed = true;
+      }
+    }
+    children.push(nextNode);
+  });
+  return changed ? Fragment.fromArray(children) : fragment;
+}
+
+/**
+ * Resets merged table cell spans (`colspan`/`rowspan` > 1) back to 1 on pasted
+ * HTML tables so Markdown tables never fail the save check after a paste (C86).
+ */
+export function stripMergedTableSpansFromSlice(slice) {
+  if (!slice || !slice.content) return slice;
+  const nextContent = normalizeFragmentTableSpans(slice.content);
+  if (nextContent === slice.content) return slice;
+  return new Slice(nextContent, slice.openStart, slice.openEnd);
+}
+
 /**
  * Builds the exact TipTap extension list shared between the real ProseMirror
  * schema tests and the browser `QuietMarkdownEditor`.
@@ -168,6 +271,80 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
   const KnowledgeCode = Code.extend({
     // C66.1: allow bold, italic, strike, and link marks alongside inline code.
     excludes: "",
+  });
+
+  // C83.4: Keep `_italic_` and Ctrl+I, disable TipTap's `*...*` italic input rule
+  // so typing expressions like `2 * 3 * 4` never silently italicizes `3`.
+  const KnowledgeItalic = Mark.create({
+    name: "italic",
+    addOptions() {
+      return { HTMLAttributes: {} };
+    },
+    parseHTML() {
+      return [
+        { tag: "em" },
+        {
+          tag: "i",
+          getAttrs: node => node.style.fontStyle !== "normal" && null,
+        },
+        {
+          style: "font-style=normal",
+          clearMark: mark => mark.type.name === this.name,
+        },
+        { style: "font-style=italic" },
+      ];
+    },
+    renderHTML({ HTMLAttributes }) {
+      return ["em", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes), 0];
+    },
+    addCommands() {
+      return {
+        setItalic: () => ({ commands }) => commands.setMark(this.name),
+        toggleItalic: () => ({ commands }) => commands.toggleMark(this.name),
+        unsetItalic: () => ({ commands }) => commands.unsetMark(this.name),
+      };
+    },
+    addKeyboardShortcuts() {
+      return {
+        "Mod-i": () => this.editor.commands.toggleItalic(),
+        "Mod-I": () => this.editor.commands.toggleItalic(),
+      };
+    },
+    addInputRules() {
+      return [
+        markInputRule({
+          find: UNDERSCORE_ITALIC_INPUT_RE,
+          type: this.type,
+        }),
+      ];
+    },
+    addPasteRules() {
+      return [
+        markPasteRule({
+          find: UNDERSCORE_ITALIC_PASTE_RE,
+          type: this.type,
+        }),
+      ];
+    },
+  });
+
+  // C78: Represent wrapped Markdown paragraph line ends as an explicit inline atom
+  // rendered as a flowing space so ProseMirror never replaces `\n` with HardBreak.
+  const SoftBreakNode = Node.create({
+    name: "softBreak",
+    group: "inline",
+    inline: true,
+    atom: true,
+    selectable: false,
+    parseHTML() {
+      return [{ tag: "span[data-soft-break]" }];
+    },
+    renderHTML() {
+      return ["span", { "data-soft-break": "true", class: "kb-ed-soft-break" }, " "];
+    },
+    renderText() {
+      return " ";
+    },
   });
 
   const KnowledgeLink = Link.extend({
@@ -244,9 +421,11 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
     },
   });
 
-  const baseCodeBlock = lowlight
-    ? CodeBlockLowlight.configure({ lowlight, defaultLanguage: null })
-    : CodeBlockLowlight.configure({ lowlight: { registered: () => false }, defaultLanguage: null });
+  const effectiveLowlight = lowlight || DEFAULT_EMPTY_LOWLIGHT;
+  const baseCodeBlock = CodeBlockLowlight.configure({
+    lowlight: effectiveLowlight,
+    defaultLanguage: null,
+  });
 
   const KnowledgeCodeBlock = nodeViews.codeBlock
     ? baseCodeBlock.extend({
@@ -423,6 +602,26 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
         `[[${display}]]`,
       ];
     },
+    addInputRules() {
+      return [
+        new InputRule({
+          find: WIKILINK_INPUT_RE,
+          handler: ({ state, range, match }) => {
+            if (isInsideCodeContext(state)) return null;
+            const target = String(match[1] ?? "").trim();
+            const rawLabel = match[2] !== undefined ? String(match[2]).trim() : null;
+            if (!target || WIKILINK_FORBIDDEN_RE.test(target)) return null;
+            if (rawLabel && WIKILINK_FORBIDDEN_RE.test(rawLabel)) return null;
+            const label = rawLabel && rawLabel !== target ? rawLabel : null;
+            state.tr.replaceWith(
+              range.from,
+              range.to,
+              this.type.create({ target, label, pipeEscaped: false }),
+            );
+          },
+        }),
+      ];
+    },
     ...(nodeViews.wikilink
       ? {
           addNodeView() {
@@ -451,6 +650,21 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
         "span",
         { ...HTMLAttributes, "data-editor-math-inline": node.attrs.tex || "" },
         `$${node.attrs.tex || ""}$`,
+      ];
+    },
+    addInputRules() {
+      return [
+        new InputRule({
+          find: MATH_INLINE_INPUT_RE,
+          handler: ({ state, range, match }) => {
+            if (isInsideCodeContext(state)) return null;
+            const full = match[0];
+            if (matchInlineMathEnd(full, 0, full.length) !== full.length - 1) return null;
+            const tex = String(match[1] ?? "").trim();
+            if (!tex || /[\r\n]/.test(tex)) return null;
+            state.tr.replaceWith(range.from, range.to, this.type.create({ tex }));
+          },
+        }),
       ];
     },
     ...(nodeViews.mathInline
@@ -502,9 +716,36 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
             sourceBlockId: {
               default: null,
               rendered: false,
+              keepOnSplit: false,
             },
           },
         },
+      ];
+    },
+    addProseMirrorPlugins() {
+      const key = new PluginKey("uniqueSourceBlockId");
+      return [
+        new Plugin({
+          key,
+          appendTransaction(transactions, _oldState, newState) {
+            if (!transactions.some(tr => tr.docChanged)) return null;
+            // Clear duplicated top-level sourceBlockId values (e.g. from mid-block
+            // Enter splits or block copy/paste, C86.4) so each id stays unique.
+            const seen = new Set();
+            let tr = null;
+            newState.doc.forEach((child, offset) => {
+              const id = child.attrs?.sourceBlockId;
+              if (!id) return;
+              if (seen.has(id)) {
+                if (!tr) tr = newState.tr;
+                tr.setNodeMarkup(offset, undefined, { ...child.attrs, sourceBlockId: null });
+              } else {
+                seen.add(id);
+              }
+            });
+            return tr;
+          },
+        }),
       ];
     },
   });
@@ -513,6 +754,7 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
     StarterKit.configure({
       // Disable built-ins we replace or intentionally exclude from our codec schema.
       underline: false,
+      italic: false,
       code: false,
       link: false,
       codeBlock: false,
@@ -520,6 +762,8 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
       orderedList: false,
     }),
     SourceBlockIdExtension,
+    SoftBreakNode,
+    KnowledgeItalic,
     KnowledgeCode,
     KnowledgeLink,
     KnowledgeBulletList,

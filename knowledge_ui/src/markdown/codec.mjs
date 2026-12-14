@@ -177,6 +177,7 @@ export const KNOWN_BLOCK_TYPES = Object.freeze(new Set([
 export const KNOWN_INLINE_TYPES = Object.freeze(new Set([
   "text",
   "hardBreak",
+  "softBreak",
   "wikilink",
   "mathInline",
   "footnoteRef",
@@ -217,6 +218,7 @@ export const KNOWN_NODE_ATTRS = Object.freeze({
   rawMarkdownBlock: Object.freeze(["raw"]),
   text: Object.freeze([]),
   hardBreak: Object.freeze([]),
+  softBreak: Object.freeze([]),
   wikilink: Object.freeze(["target", "label", "pipeEscaped"]),
   mathInline: Object.freeze(["tex"]),
   footnoteRef: Object.freeze(["id"]),
@@ -284,10 +286,35 @@ function cloneMarks(marks) {
   return marks.map(mark => (mark.attrs ? { type: mark.type, attrs: { ...mark.attrs } } : { type: mark.type }));
 }
 
+function pushSoftBreakNode(out, marks) {
+  const outerMarks = marks.filter(m => m.type !== "code");
+  out.push(outerMarks.length > 0 ? { type: "softBreak", marks: cloneMarks(outerMarks) } : { type: "softBreak" });
+}
+
 function pushTextNode(out, text, marks) {
   if (!text) return;
-  const node = marks.length > 0 ? { type: "text", text, marks: cloneMarks(marks) } : { type: "text", text };
-  out.push(node);
+  const hasCode = marks.some(m => m.type === "code");
+  if (hasCode) {
+    const cleaned = text.replace(/\r?\n/g, " ");
+    if (!cleaned) return;
+    out.push({ type: "text", text: cleaned, marks: cloneMarks(marks) });
+    return;
+  }
+  if (!/[\r\n]/.test(text)) {
+    const node = marks.length > 0 ? { type: "text", text, marks: cloneMarks(marks) } : { type: "text", text };
+    out.push(node);
+    return;
+  }
+  // Never emit literal newline characters inside ProseMirror text nodes (C78);
+  // represent source line breaks as explicit `softBreak` inline atom nodes.
+  const parts = text.split(/\r?\n/);
+  for (let i = 0; i < parts.length; i += 1) {
+    if (i > 0) pushSoftBreakNode(out, marks);
+    if (parts[i]) {
+      const node = marks.length > 0 ? { type: "text", text: parts[i], marks: cloneMarks(marks) } : { type: "text", text: parts[i] };
+      out.push(node);
+    }
+  }
 }
 
 function parseCellAlign(token) {
@@ -323,7 +350,7 @@ function convertInlineChildren(children, ctx, lineIndex) {
         break;
       }
       case "softbreak":
-        pushTextNode(nodes, "\n", activeMarks);
+        pushSoftBreakNode(nodes, activeMarks);
         break;
       case "hardbreak":
         nodes.push({ type: "hardBreak" });
@@ -1038,7 +1065,28 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     }
     if (node.type === "text") {
       const { hasCode, outerMarks } = validateAndFilterMarks(node.marks);
-      prepared.push({ type: "text", text: String(node.text ?? ""), hasCode, outerMarks });
+      const rawText = String(node.text ?? "");
+      if (!hasCode && /[\r\n]/.test(rawText)) {
+        const parts = rawText.split(/\r?\n/);
+        for (let i = 0; i < parts.length; i += 1) {
+          if (i > 0) {
+            prepared.push({
+              type: "softBreak",
+              node: outerMarks.length > 0 ? { type: "softBreak", marks: outerMarks } : { type: "softBreak" },
+              hasCode: false,
+              outerMarks,
+            });
+          }
+          if (parts[i]) {
+            prepared.push({ type: "text", text: parts[i], hasCode: false, outerMarks });
+          }
+        }
+      } else {
+        prepared.push({ type: "text", text: rawText, hasCode, outerMarks });
+      }
+    } else if (node.type === "softBreak") {
+      const { outerMarks } = validateAndFilterMarks(node.marks);
+      prepared.push({ type: "softBreak", node, hasCode: false, outerMarks });
     } else {
       // Validate any marks ProseMirror attached to non-text inline nodes (rejecting unknown marks),
       // while leaving formatting marks off inline atoms unless bridged between formatted text (C64).
@@ -1066,10 +1114,15 @@ function preprocessInlineNodesForMarkRuns(nodes) {
 
   // Keep emphasis (bold/italic/strike) open across non-text inline nodes (wikilink, hardBreak,
   // mathInline, footnoteRef) when non-whitespace text on both sides shares the mark (C64).
+  // `softBreak` already carries its own marks so `**a**\n**b**` stays distinct from `**a\nb**`.
   for (let idx = 0; idx < merged.length; idx += 1) {
-    if (merged[idx].type === "text") continue;
+    if (merged[idx].type === "text" || merged[idx].type === "softBreak") continue;
     let runEnd = idx;
-    while (runEnd + 1 < merged.length && merged[runEnd + 1].type !== "text") {
+    while (
+      runEnd + 1 < merged.length &&
+      merged[runEnd + 1].type !== "text" &&
+      merged[runEnd + 1].type !== "softBreak"
+    ) {
       runEnd += 1;
     }
     const left = idx > 0 ? merged[idx - 1] : null;
@@ -1098,12 +1151,22 @@ function preprocessInlineNodesForMarkRuns(nodes) {
   const out = [];
   for (let idx = 0; idx < merged.length; idx += 1) {
     const item = merged[idx];
+    const prevMarks = idx > 0 ? merged[idx - 1].outerMarks : [];
+    const nextMarks = idx + 1 < merged.length ? merged[idx + 1].outerMarks : [];
+    if (item.type === "softBreak") {
+      // Like pure whitespace in CommonMark, a softBreak cannot open or close
+      // emphasis; keep emphasis marks only when shared with both sides, while
+      // preserving link marks intact.
+      const keepMarks = item.outerMarks.filter(
+        m => !EMPHASIS_MARKS.has(m.type) || (hasMark(prevMarks, m) && hasMark(nextMarks, m)),
+      );
+      out.push({ ...item, outerMarks: keepMarks });
+      continue;
+    }
     if (item.type !== "text" || item.hasCode || item.text.length === 0) {
       out.push(item);
       continue;
     }
-    const prevMarks = idx > 0 ? merged[idx - 1].outerMarks : [];
-    const nextMarks = idx + 1 < merged.length ? merged[idx + 1].outerMarks : [];
     const emphasisHere = item.outerMarks.filter(m => EMPHASIS_MARKS.has(m.type));
     if (emphasisHere.length === 0) {
       out.push(item);
@@ -1277,7 +1340,7 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
   const singleLine = inTable || inHeading;
   const out = [];
   for (const item of prepared) {
-    if (item.type === "hardBreak" && singleLine) {
+    if ((item.type === "hardBreak" || item.type === "softBreak") && singleLine) {
       out.push({ type: "text", text: " ", hasCode: false, outerMarks: item.outerMarks || [] });
       continue;
     }
@@ -1292,44 +1355,58 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
     }
   }
 
-  // Drop trailing hard breaks and trailing edge whitespace that Markdown strips on parse.
-  // Table cells match markdown-it's String.prototype.trim() character set (including NBSP/U+3000, C67).
-  while (out.length > 0) {
-    const last = out[out.length - 1];
-    if (last.type === "hardBreak") {
-      out.pop();
-      continue;
-    }
-    if (isEdgeTrimmableText(last)) {
-      const trimmed = inTable ? last.text.trimEnd() : trimEndChars(last.text, true);
-      if (trimmed.length === 0) {
+  const trimEdges = () => {
+    // Drop trailing breaks and trailing edge whitespace that Markdown strips on parse.
+    // Table cells match markdown-it's String.prototype.trim() character set (including NBSP/U+3000, C67).
+    while (out.length > 0) {
+      const last = out[out.length - 1];
+      if (last.type === "hardBreak" || last.type === "softBreak") {
         out.pop();
         continue;
       }
-      last.text = trimmed;
+      if (isEdgeTrimmableText(last)) {
+        const trimmed = inTable ? last.text.trimEnd() : trimEndChars(last.text, true);
+        if (trimmed.length === 0) {
+          out.pop();
+          continue;
+        }
+        last.text = trimmed;
+      }
+      break;
     }
-    break;
-  }
 
-  // Drop leading edge whitespace that Markdown strips on parse.
-  while (out.length > 0) {
-    const first = out[0];
-    if (isEdgeTrimmableText(first)) {
-      const trimmed = inTable ? first.text.trimStart() : trimStartChars(first.text, true);
-      if (trimmed.length === 0) {
+    // Drop leading soft breaks and leading edge whitespace that Markdown strips on parse.
+    while (out.length > 0) {
+      const first = out[0];
+      if (first.type === "softBreak") {
         out.shift();
         continue;
       }
-      first.text = trimmed;
+      if (isEdgeTrimmableText(first)) {
+        const trimmed = inTable ? first.text.trimStart() : trimStartChars(first.text, true);
+        if (trimmed.length === 0) {
+          out.shift();
+          continue;
+        }
+        first.text = trimmed;
+      }
+      break;
     }
-    break;
-  }
+  };
 
-  // Strip spaces immediately after hard breaks or around cross-item soft breaks (linear scan, C65).
+  trimEdges();
+
+  // Strip spaces immediately after hard/soft breaks or before soft breaks, and collapse
+  // consecutive soft breaks (or soft breaks adjacent to hard breaks) so deleting a middle
+  // wrapped line never emits `\n\n` inside a paragraph (C65, C78).
   if (!singleLine) {
     for (let idx = 0; idx < out.length; idx += 1) {
       const curr = out[idx];
-      if (curr.type === "hardBreak" || (curr.type === "text" && curr.text.endsWith("\n"))) {
+      if (
+        curr.type === "hardBreak" ||
+        curr.type === "softBreak" ||
+        (curr.type === "text" && curr.text.endsWith("\n"))
+      ) {
         while (idx + 1 < out.length && isEdgeTrimmableText(out[idx + 1])) {
           const trimmed = trimStartChars(out[idx + 1].text, false);
           if (trimmed.length === 0) {
@@ -1340,16 +1417,36 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
           }
         }
       }
-      if (curr.type === "text" && curr.text.startsWith("\n") && idx > 0 && isEdgeTrimmableText(out[idx - 1])) {
-        const trimmed = trimEndChars(out[idx - 1].text, false);
-        if (trimmed.length === 0) {
-          out.splice(idx - 1, 1);
-          idx -= 1;
-        } else {
-          out[idx - 1].text = trimmed;
+      if (
+        (curr.type === "softBreak" || (curr.type === "text" && curr.text.startsWith("\n"))) &&
+        idx > 0
+      ) {
+        while (idx > 0 && isEdgeTrimmableText(out[idx - 1])) {
+          const trimmed = trimEndChars(out[idx - 1].text, false);
+          if (trimmed.length === 0) {
+            out.splice(idx - 1, 1);
+            idx -= 1;
+          } else {
+            out[idx - 1].text = trimmed;
+            break;
+          }
         }
       }
+      if (
+        curr.type === "softBreak" &&
+        idx > 0 &&
+        (out[idx - 1].type === "softBreak" || out[idx - 1].type === "hardBreak")
+      ) {
+        out.splice(idx, 1);
+        idx -= 1;
+        continue;
+      }
+      if (curr.type === "hardBreak" && idx > 0 && out[idx - 1].type === "softBreak") {
+        out.splice(idx - 1, 1);
+        idx -= 1;
+      }
     }
+    trimEdges();
   }
 
   return out;
@@ -1472,6 +1569,12 @@ function serializeInline(nodes, { inTable = false, inHeading = false, escapeLine
       } else {
         pushSyntax("\\\n");
       }
+    } else if (item.type === "softBreak") {
+      if (inTable || inHeading) {
+        pushSyntax(" ");
+      } else {
+        pushSyntax("\n");
+      }
     } else if (item.type === "wikilink") {
       pushSyntax(serializeWikilinkNode(item.node, { inTable }));
     } else if (item.type === "mathInline") {
@@ -1521,7 +1624,7 @@ function serializeTableCell(cell) {
   for (const block of cell.content) {
     if (block.type !== "paragraph") {
       throw new CodecSerializationError(
-        `GFM table cells can only contain paragraphs, not "${block.type}".`,
+        `Markdown table cells can only contain paragraphs, not "${block.type}".`,
         { code: "UNSUPPORTED_TABLE_CELL_BLOCK", nodeType: block.type },
       );
     }
@@ -1545,7 +1648,7 @@ function serializeTable(node) {
       const rowspan = Number(cell?.attrs?.rowspan ?? 1);
       if (colspan > 1 || rowspan > 1) {
         throw new CodecSerializationError(
-          "GFM Markdown tables do not support merged cells (colspan or rowspan).",
+          "Markdown tables do not support merged cells (colspan or rowspan).",
           { code: "UNSUPPORTED_TABLE_SHAPE", nodeType: cell?.type || "tableCell" },
         );
       }
@@ -1555,7 +1658,7 @@ function serializeTable(node) {
   assertNoMergedCells(headerCells);
   if (!headerCells.every(c => c?.type === "tableHeader")) {
     throw new CodecSerializationError(
-      "GFM Markdown tables require a complete header row in the first row.",
+      "Markdown tables require a complete header row in the first row.",
       { code: "UNSUPPORTED_TABLE_SHAPE", nodeType: "table" },
     );
   }
@@ -1571,7 +1674,7 @@ function serializeTable(node) {
     }
     if (cells.some(c => c?.type === "tableHeader")) {
       throw new CodecSerializationError(
-        "GFM Markdown tables do not support header cells in body rows.",
+        "Markdown tables do not support header cells in body rows.",
         { code: "UNSUPPORTED_TABLE_SHAPE", nodeType: "tableHeader" },
       );
     }
@@ -1677,7 +1780,7 @@ function isEmptyParagraph(node) {
   if (!Array.isArray(node.content) || node.content.length === 0) return true;
   return node.content.every(child => {
     if (!child || typeof child.type !== "string") return false;
-    if (child.type === "hardBreak") return true;
+    if (child.type === "hardBreak" || child.type === "softBreak") return true;
     if (child.type !== "text") return false;
     const marks = Array.isArray(child.marks) ? child.marks : [];
     for (const m of marks) {
@@ -2415,6 +2518,15 @@ function normalizeInlineListForEquivalence(nodes, { inTable = false, inHeading =
       } else {
         pushNormalizedText(out, item.text, allMarks);
       }
+    } else if (item.type === "softBreak") {
+      const linkMarks = item.outerMarks
+        .filter(m => m.type === "link")
+        .map(m => {
+          const href = markdownParser.normalizeLink(String(m.attrs?.href ?? ""));
+          const title = m.attrs?.title || null;
+          return title ? { type: "link", attrs: { href, title } } : { type: "link", attrs: { href } };
+        });
+      out.push(linkMarks.length > 0 ? { type: "softBreak", marks: linkMarks } : { type: "softBreak" });
     } else {
       out.push(normalizeNodeForEquivalence(item.node));
     }
@@ -2583,7 +2695,7 @@ function extractNodePreviewText(node, maxChars = 48) {
     if (!cur || len >= maxChars) return;
     if (typeof cur.text === "string" && cur.text) {
       push(cur.text);
-    } else if (cur.type === "hardBreak") {
+    } else if (cur.type === "hardBreak" || cur.type === "softBreak") {
       push(" ");
     } else if (cur.type === "wikilink") {
       const label = cur.attrs?.label || cur.attrs?.target || "";
@@ -2698,7 +2810,7 @@ export function serializeDocChecked(doc, sourceMap = null) {
       return {
         ok: false,
         markdown,
-        error: `Cannot save because block ${first.blockIndex} (${first.kind}) has a link with an unsupported address ("${shownHref}"). Use http://, https://, mailto:, or a relative path, or switch to Raw Markdown.`,
+        error: `Cannot save because block ${first.blockIndex} (${first.kind}) has a link with an unsupported address ("${shownHref}"). Use http://, https://, mailto:, or a relative path, or undo the last change.`,
         code: "UNSUPPORTED_LINK_ADDRESS",
         diffBlockIndex: first.blockIndex,
         droppedLinks,
@@ -2717,7 +2829,7 @@ export function serializeDocChecked(doc, sourceMap = null) {
       return {
         ok: false,
         markdown,
-        error: `Saving this visual edit would change how ${description} reads back in Markdown. Switch to Raw Markdown to review and save safely.`,
+        error: `Cannot save this change because it would alter how ${description} reads back in Markdown. Undo the last change (Ctrl+Z) to keep editing.`,
         code: "ROUND_TRIP_MISMATCH",
         diffBlockIndex,
       };

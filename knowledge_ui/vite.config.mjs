@@ -10,16 +10,7 @@ const OUT_DIR = path.resolve(
   "../assistant_gateway/onboarding_web/assets/knowledge_app",
 );
 
-const LICENSE_FILE_NAMES = [
-  "LICENSE",
-  "LICENSE.md",
-  "LICENSE.txt",
-  "LICENCE",
-  "LICENCE.md",
-  "LICENCE.txt",
-  "COPYING",
-  "NOTICE",
-];
+const LICENSE_FILE_PREFIX_RE = /^(?:licen|copying|notice)/i;
 
 /**
  * Resolves the enclosing `node_modules/<pkg>` directory for a bundled module ID.
@@ -38,17 +29,29 @@ function findNodeModulePackageDir(moduleId) {
 
 function readPackageLicenseText(pkgDir) {
   const found = [];
-  for (const name of LICENSE_FILE_NAMES) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(pkgDir).sort((a, b) => a.localeCompare(b));
+  } catch {
+    entries = [];
+  }
+  for (const name of entries) {
+    if (!LICENSE_FILE_PREFIX_RE.test(name)) continue;
     const candidate = path.join(pkgDir, name);
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      found.push(fs.readFileSync(candidate, "utf8").trim());
-      break;
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        const text = fs.readFileSync(candidate, "utf8").trim();
+        if (text) found.push(text);
+      }
+    } catch {
+      // Skip unreadable entries.
     }
   }
   // KaTeX fonts are licensed under SIL Open Font License 1.1; include if present.
   const katexFontLicense = path.join(pkgDir, "dist", "fonts", "LICENSE");
   if (fs.existsSync(katexFontLicense) && fs.statSync(katexFontLicense).isFile()) {
-    found.push(fs.readFileSync(katexFontLicense, "utf8").trim());
+    const text = fs.readFileSync(katexFontLicense, "utf8").trim();
+    if (text) found.push(text);
   }
   return found.join("\n\n");
 }
@@ -108,22 +111,30 @@ function emitThirdPartyLicenses() {
         if (!pkgDir) continue;
         const pkgJsonPath = path.join(pkgDir, "package.json");
         if (!fs.existsSync(pkgJsonPath)) continue;
+        let meta;
         try {
-          const meta = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
-          const name = String(meta.name || "").trim();
-          const version = String(meta.version || "").trim();
-          if (!name) continue;
-          const key = `${name}@${version}`;
-          if (packages.has(key)) continue;
-          const licenseField =
-            typeof meta.license === "string"
-              ? meta.license
-              : meta.license?.type || "See license text below";
-          const licenseText = readPackageLicenseText(pkgDir);
-          packages.set(key, { name, version, license: licenseField, licenseText });
+          meta = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
         } catch {
           // Ignore unreadable non-package directories.
+          continue;
         }
+        const name = String(meta.name || "").trim();
+        const version = String(meta.version || "").trim();
+        if (!name) continue;
+        const key = `${name}@${version}`;
+        if (packages.has(key)) continue;
+        const rawLicenseField =
+          typeof meta.license === "string"
+            ? meta.license.trim()
+            : String(meta.license?.type || "").trim();
+        const licenseText = readPackageLicenseText(pkgDir);
+        if (!licenseText && !rawLicenseField) {
+          throw new Error(
+            `ua-emit-third-party-licenses: bundled package ${name}@${version} has neither a license file nor a package.json license field`,
+          );
+        }
+        const licenseField = rawLicenseField || "See license text below";
+        packages.set(key, { name, version, license: licenseField, licenseText });
       }
 
       const sorted = Array.from(packages.values()).sort((a, b) =>

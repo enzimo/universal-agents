@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { EditorContent, ReactNodeViewRenderer, useEditor } from "@tiptap/react";
+import { EditorContent, ReactNodeViewRenderer, useEditor, useEditorState } from "@tiptap/react";
 import { common, createLowlight } from "lowlight";
 import {
   CodecSerializationError,
@@ -11,20 +11,47 @@ import {
   createKnowledgeExtensions,
   detectTriggerContext,
   filterSlashCommands,
+  parsePlainTextMarkdownForPaste,
+  stripMergedTableSpansFromSlice,
 } from "./extensions.mjs";
 import {
   CalloutNodeView,
   CodeBlockNodeView,
+  EditorThemeContext,
   FootnoteDefinitionNodeView,
   FootnoteRefNodeView,
   MathBlockNodeView,
   MathInlineNodeView,
+  MermaidBlockNodeView,
   RawMarkdownBlockNodeView,
   WikilinkNodeView,
-  createMermaidNodeView,
 } from "./NodeViews.jsx";
 
 const editorLowlight = createLowlight(common);
+const SERIALIZE_DEBOUNCE_MS = 250;
+const EMPTY_TOOLBAR_STATE = Object.freeze({
+  h1: false,
+  h2: false,
+  h3: false,
+  bold: false,
+  italic: false,
+  strike: false,
+  code: false,
+  link: false,
+  bulletList: false,
+  taskList: false,
+  inTable: false,
+  inTableHeader: false,
+  canUndo: false,
+});
+
+function isInsideTableCell($pos) {
+  for (let depth = $pos.depth; depth >= 0; depth -= 1) {
+    const name = $pos.node(depth).type.name;
+    if (name === "tableCell" || name === "tableHeader") return true;
+  }
+  return false;
+}
 
 export function QuietMarkdownEditor({
   markdown,
@@ -32,6 +59,7 @@ export function QuietMarkdownEditor({
   theme = "paper",
   apiClient,
   onChangeMarkdown,
+  onVisualDirtyChange = null,
   flushRef = null,
 }) {
   const initialFidelity = useMemo(() => checkVisualEditorFidelity(markdown || ""), []);
@@ -45,7 +73,7 @@ export function QuietMarkdownEditor({
   );
 
   // Trigger menus (`/` slash command and `[[` wikilink autocomplete)
-  const [trigger, setTrigger] = useState(null); // { kind, query, from, to, top, left }
+  const [trigger, setTrigger] = useState(null); // { kind, query, from, to, top, left, openAbove }
   const [triggerIndex, setTriggerIndex] = useState(0);
   const [wikiResults, setWikiResults] = useState([]);
   const [wikiSearching, setWikiSearching] = useState(false);
@@ -54,16 +82,14 @@ export function QuietMarkdownEditor({
   const [bubblePos, setBubblePos] = useState(null); // { top, left } | null
 
   const wrapperRef = useRef(null);
-  const themeRef = useRef(theme);
-  themeRef.current = theme;
-
+  const initialMarkdownRef = useRef(markdown || "");
   const sourceMapRef = useRef(initialFidelity.sourceMap);
   const lastEmittedRef = useRef(markdown || "");
-
-  const MermaidViewComponent = useMemo(
-    () => createMermaidNodeView(() => themeRef.current),
-    [],
-  );
+  const checkTimerRef = useRef(null);
+  const onChangeMarkdownRef = useRef(onChangeMarkdown);
+  onChangeMarkdownRef.current = onChangeMarkdown;
+  const onVisualDirtyChangeRef = useRef(onVisualDirtyChange);
+  onVisualDirtyChangeRef.current = onVisualDirtyChange;
 
   const extensions = useMemo(
     () =>
@@ -72,7 +98,7 @@ export function QuietMarkdownEditor({
         nodeViews: {
           callout: ReactNodeViewRenderer(CalloutNodeView),
           codeBlock: ReactNodeViewRenderer(CodeBlockNodeView),
-          mermaidBlock: ReactNodeViewRenderer(MermaidViewComponent),
+          mermaidBlock: ReactNodeViewRenderer(MermaidBlockNodeView),
           mathBlock: ReactNodeViewRenderer(MathBlockNodeView),
           mathInline: ReactNodeViewRenderer(MathInlineNodeView),
           wikilink: ReactNodeViewRenderer(WikilinkNodeView),
@@ -81,21 +107,65 @@ export function QuietMarkdownEditor({
           rawMarkdownBlock: ReactNodeViewRenderer(RawMarkdownBlockNodeView),
         },
       }),
-    [MermaidViewComponent],
+    [],
   );
+
+  const clearPendingCheck = useCallback(() => {
+    if (checkTimerRef.current !== null) {
+      clearTimeout(checkTimerRef.current);
+      checkTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearPendingCheck, [clearPendingCheck]);
+
+  const runSerializationCheck = useCallback(ed => {
+    if (!ed || ed.isDestroyed) {
+      return { ok: true, markdown: lastEmittedRef.current };
+    }
+    try {
+      const res = serializeDocChecked(ed.getJSON(), sourceMapRef.current);
+      if (!res.ok) {
+        const message = res.error || "Could not convert this document to Markdown.";
+        setCodecError(message);
+        onVisualDirtyChangeRef.current?.(true);
+        return { ok: false, error: message };
+      }
+      setCodecError("");
+      lastEmittedRef.current = res.markdown;
+      setRawText(res.markdown);
+      onChangeMarkdownRef.current?.(res.markdown);
+      onVisualDirtyChangeRef.current?.(res.markdown !== initialMarkdownRef.current);
+      return { ok: true, markdown: res.markdown };
+    } catch (err) {
+      const message =
+        err instanceof CodecSerializationError
+          ? err.message
+          : String(err?.message || "Could not convert this document to Markdown.");
+      setCodecError(message);
+      onVisualDirtyChangeRef.current?.(true);
+      return { ok: false, error: message };
+    }
+  }, []);
 
   const computeRelativeCoords = useCallback((view, pos) => {
     const wrap = wrapperRef.current;
-    if (!wrap) return { top: 48, left: 16 };
+    if (!wrap) return { top: 48, left: 16, openAbove: false };
     try {
       const coords = view.coordsAtPos(pos);
       const rect = wrap.getBoundingClientRect();
+      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 900;
+      const spaceBelow = viewportHeight - coords.bottom;
+      const openAbove = spaceBelow < 268 && coords.top > spaceBelow;
       return {
-        top: Math.max(8, coords.bottom - rect.top + 6),
-        left: Math.max(8, Math.min(rect.width - 260, coords.left - rect.left)),
+        top: openAbove
+          ? Math.max(8, coords.top - rect.top - 6)
+          : Math.max(8, coords.bottom - rect.top + 6),
+        left: Math.max(8, Math.min(rect.width - 280, coords.left - rect.left)),
+        openAbove,
       };
     } catch {
-      return { top: 48, left: 16 };
+      return { top: 48, left: 16, openAbove: false };
     }
   }, []);
 
@@ -131,13 +201,24 @@ export function QuietMarkdownEditor({
       // Cursor trigger detection (`/` slash menu and `[[` wikilink autocomplete).
       const $from = selection.$from;
       if ($from.parent.isTextblock && $from.parent.type.name !== "codeBlock") {
-        const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, "\ufffc");
+        const textBefore = $from.parent.textBetween(
+          0,
+          $from.parentOffset,
+          undefined,
+          leaf => (leaf.type.name === "softBreak" ? " " : "\ufffc"),
+        );
         const detected = detectTriggerContext(textBefore);
         if (detected) {
           const from = selection.from - detected.matchLength;
           const pos = computeRelativeCoords(view, selection.from);
           setTrigger(prev => {
-            if (prev && prev.kind === detected.kind && prev.query === detected.query && prev.from === from) {
+            if (
+              prev &&
+              prev.kind === detected.kind &&
+              prev.query === detected.query &&
+              prev.from === from &&
+              prev.openAbove === pos.openAbove
+            ) {
               return prev;
             }
             setTriggerIndex(0);
@@ -148,6 +229,7 @@ export function QuietMarkdownEditor({
               to: selection.from,
               top: pos.top,
               left: pos.left,
+              openAbove: pos.openAbove,
             };
           });
           return;
@@ -167,64 +249,82 @@ export function QuietMarkdownEditor({
         "data-testid": "tiptap-editor-content",
         "aria-label": "Visual Markdown editor",
       },
+      handlePaste(view, event) {
+        const html = event.clipboardData?.getData("text/html") || "";
+        if (html) return false;
+        const text = event.clipboardData?.getData("text/plain") || "";
+        if (!text) return false;
+        const $from = view.state.selection.$from;
+        const slice = parsePlainTextMarkdownForPaste(text, view.state.schema, {
+          isInCodeBlock: Boolean($from.parent.type.spec.code),
+          canInsertBlocks: !isInsideTableCell($from),
+        });
+        if (!slice) return false;
+        view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());
+        return true;
+      },
+      transformPasted(slice) {
+        return stripMergedTableSpansFromSlice(slice);
+      },
     },
     onUpdate({ editor: ed }) {
       syncOverlays(ed);
-      try {
-        const res = serializeDocChecked(ed.getJSON(), sourceMapRef.current);
-        if (!res.ok) {
-          setCodecError(res.error || "Could not serialize the document to Markdown.");
-          return;
-        }
-        setCodecError("");
-        lastEmittedRef.current = res.markdown;
-        setRawText(res.markdown);
-        onChangeMarkdown?.(res.markdown);
-      } catch (err) {
-        if (err instanceof CodecSerializationError) {
-          setCodecError(err.message);
-        } else {
-          setCodecError(String(err?.message || "Could not serialize the document to Markdown."));
-        }
-      }
+      // Notify parent immediately before debounced serialization so refused or
+      // pending edits still count as unsaved work (C81, C86.1).
+      onVisualDirtyChangeRef.current?.(true);
+      clearPendingCheck();
+      checkTimerRef.current = setTimeout(() => {
+        checkTimerRef.current = null;
+        runSerializationCheck(ed);
+      }, SERIALIZE_DEBOUNCE_MS);
     },
     onSelectionUpdate({ editor: ed }) {
       syncOverlays(ed);
     },
   });
 
+  // C82: Subscribe only to the flags displayed by the toolbar, table bar, and BubbleMenu
+  // so selection moves update active button states without redrawing on every keystroke.
+  const toolbarState =
+    useEditorState({
+      editor,
+      selector: ({ editor: ed }) => {
+        if (!ed || ed.isDestroyed) return EMPTY_TOOLBAR_STATE;
+        return {
+          h1: ed.isActive("heading", { level: 1 }),
+          h2: ed.isActive("heading", { level: 2 }),
+          h3: ed.isActive("heading", { level: 3 }),
+          bold: ed.isActive("bold"),
+          italic: ed.isActive("italic"),
+          strike: ed.isActive("strike"),
+          code: ed.isActive("code"),
+          link: ed.isActive("link"),
+          bulletList: ed.isActive("bulletList"),
+          taskList: ed.isActive("taskList"),
+          inTable: ed.isActive("table"),
+          inTableHeader: ed.isActive("tableHeader"),
+          canUndo: ed.can().undo(),
+        };
+      },
+    }) || EMPTY_TOOLBAR_STATE;
+
   // Expose flushRef so PageEditorShell's Save always gets the latest validated Markdown.
   useEffect(() => {
     if (!flushRef) return undefined;
     flushRef.current = () => {
+      clearPendingCheck();
       if (editorMode === "raw") {
         return { ok: true, markdown: rawText };
       }
       if (!editor) {
         return { ok: true, markdown: lastEmittedRef.current };
       }
-      try {
-        const res = serializeDocChecked(editor.getJSON(), sourceMapRef.current);
-        if (!res.ok) {
-          const message = res.error || "Could not convert this document to Markdown.";
-          setCodecError(message);
-          return { ok: false, error: message };
-        }
-        setCodecError("");
-        lastEmittedRef.current = res.markdown;
-        setRawText(res.markdown);
-        onChangeMarkdown?.(res.markdown);
-        return { ok: true, markdown: res.markdown };
-      } catch (err) {
-        const message = String(err?.message || "Could not convert this document to Markdown.");
-        setCodecError(message);
-        return { ok: false, error: message };
-      }
+      return runSerializationCheck(editor);
     };
     return () => {
       flushRef.current = null;
     };
-  }, [flushRef, editorMode, rawText, editor, onChangeMarkdown]);
+  }, [flushRef, editorMode, rawText, editor, clearPendingCheck, runSerializationCheck]);
 
   // Fetch wikilink autocomplete candidates when `[[` trigger is open.
   useEffect(() => {
@@ -420,27 +520,39 @@ export function QuietMarkdownEditor({
   }
 
   function toggleMode() {
+    clearPendingCheck();
     if (editorMode === "visual") {
       if (!editor) {
         setEditorMode("raw");
         return;
       }
-      try {
-        const res = serializeDocChecked(editor.getJSON(), sourceMapRef.current);
-        if (!res.ok) {
-          setCodecError(res.error || "Could not serialize the visual editor to Markdown.");
-          return;
+      const res = runSerializationCheck(editor);
+      if (!res.ok) {
+        // C81: Never trap the user in a dead-end refused state; allow switching
+        // to Raw Markdown with the last valid Markdown after explicit confirmation.
+        if (
+          typeof window.confirm === "function" &&
+          window.confirm(
+            "The last visual change could not be converted to Markdown. Switch to Raw Markdown using the last valid text instead? Unconverted changes since then will not be carried over.",
+          )
+        ) {
+          const fallback = lastEmittedRef.current;
+          setCodecError("");
+          setRawText(fallback);
+          onChangeMarkdownRef.current?.(fallback);
+          onVisualDirtyChangeRef.current?.(fallback !== initialMarkdownRef.current);
+          setFidelityNotice(
+            "Switched to Raw Markdown using the last valid text. Changes that could not be converted were not carried over.",
+          );
+          setTrigger(null);
+          setBubblePos(null);
+          setEditorMode("raw");
         }
-        setCodecError("");
-        lastEmittedRef.current = res.markdown;
-        setRawText(res.markdown);
-        onChangeMarkdown?.(res.markdown);
-        setTrigger(null);
-        setBubblePos(null);
-        setEditorMode("raw");
-      } catch (err) {
-        setCodecError(String(err?.message || "Could not serialize the visual editor to Markdown."));
+        return;
       }
+      setTrigger(null);
+      setBubblePos(null);
+      setEditorMode("raw");
       return;
     }
 
@@ -490,7 +602,7 @@ export function QuietMarkdownEditor({
     }
   }
 
-  const inTable = Boolean(editor?.isActive("table"));
+  const inTable = toolbarState.inTable;
 
   return (
     <div
@@ -504,7 +616,7 @@ export function QuietMarkdownEditor({
           <div className="kb-ed-toolbar-group">
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("heading", { level: 1 }) ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.h1 ? " kb-btn-primary" : ""}`}
               onClick={() => runInsertCommand("h1")}
               title="Heading 1"
             >
@@ -512,7 +624,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("heading", { level: 2 }) ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.h2 ? " kb-btn-primary" : ""}`}
               onClick={() => runInsertCommand("h2")}
               title="Heading 2"
             >
@@ -520,7 +632,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("heading", { level: 3 }) ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.h3 ? " kb-btn-primary" : ""}`}
               onClick={() => runInsertCommand("h3")}
               title="Heading 3"
             >
@@ -528,7 +640,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("bold") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.bold ? " kb-btn-primary" : ""}`}
               onClick={() => editor.chain().focus().toggleBold().run()}
               title="Bold"
             >
@@ -536,7 +648,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("italic") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.italic ? " kb-btn-primary" : ""}`}
               onClick={() => editor.chain().focus().toggleItalic().run()}
               title="Italic"
             >
@@ -544,7 +656,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("strike") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.strike ? " kb-btn-primary" : ""}`}
               onClick={() => editor.chain().focus().toggleStrike().run()}
               title="Strikethrough"
             >
@@ -552,7 +664,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("code") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.code ? " kb-btn-primary" : ""}`}
               onClick={() => editor.chain().focus().toggleCode().run()}
               title="Inline code"
             >
@@ -560,7 +672,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("link") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.link ? " kb-btn-primary" : ""}`}
               onClick={promptSetLink}
               title="Insert or edit link"
             >
@@ -568,7 +680,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("bulletList") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.bulletList ? " kb-btn-primary" : ""}`}
               onClick={() => runInsertCommand("bulletList")}
               title="Bullet list"
             >
@@ -576,7 +688,7 @@ export function QuietMarkdownEditor({
             </button>
             <button
               type="button"
-              className={`kb-btn kb-btn-sm${editor.isActive("taskList") ? " kb-btn-primary" : ""}`}
+              className={`kb-btn kb-btn-sm${toolbarState.taskList ? " kb-btn-primary" : ""}`}
               onClick={() => runInsertCommand("taskList")}
               title="Task checklist"
             >
@@ -658,6 +770,12 @@ export function QuietMarkdownEditor({
           <button
             type="button"
             className="kb-btn kb-btn-sm"
+            disabled={toolbarState.inTableHeader}
+            title={
+              toolbarState.inTableHeader
+                ? "Cannot remove the table header row"
+                : "Remove current table row"
+            }
             onClick={() => editor.chain().focus().deleteRow().run()}
           >
             - Row
@@ -694,7 +812,21 @@ export function QuietMarkdownEditor({
 
       {codecError ? (
         <div className="kb-banner kb-banner-error" role="alert" data-testid="codec-error-banner">
-          <span>{codecError}</span>
+          <span style={{ flex: "1 1 auto" }}>{codecError}</span>
+          {editorMode === "visual" && editor && toolbarState.canUndo ? (
+            <button
+              type="button"
+              className="kb-btn kb-btn-sm"
+              data-testid="codec-error-undo-btn"
+              onClick={() => {
+                clearPendingCheck();
+                editor.chain().focus().undo().run();
+                runSerializationCheck(editor);
+              }}
+            >
+              Undo last change
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -711,35 +843,35 @@ export function QuietMarkdownEditor({
             >
               <button
                 type="button"
-                className={`kb-btn kb-btn-sm${editor.isActive("bold") ? " kb-btn-primary" : ""}`}
+                className={`kb-btn kb-btn-sm${toolbarState.bold ? " kb-btn-primary" : ""}`}
                 onClick={() => editor.chain().focus().toggleBold().run()}
               >
                 B
               </button>
               <button
                 type="button"
-                className={`kb-btn kb-btn-sm${editor.isActive("italic") ? " kb-btn-primary" : ""}`}
+                className={`kb-btn kb-btn-sm${toolbarState.italic ? " kb-btn-primary" : ""}`}
                 onClick={() => editor.chain().focus().toggleItalic().run()}
               >
                 I
               </button>
               <button
                 type="button"
-                className={`kb-btn kb-btn-sm${editor.isActive("strike") ? " kb-btn-primary" : ""}`}
+                className={`kb-btn kb-btn-sm${toolbarState.strike ? " kb-btn-primary" : ""}`}
                 onClick={() => editor.chain().focus().toggleStrike().run()}
               >
                 S
               </button>
               <button
                 type="button"
-                className={`kb-btn kb-btn-sm${editor.isActive("code") ? " kb-btn-primary" : ""}`}
+                className={`kb-btn kb-btn-sm${toolbarState.code ? " kb-btn-primary" : ""}`}
                 onClick={() => editor.chain().focus().toggleCode().run()}
               >
                 {"</>"}
               </button>
               <button
                 type="button"
-                className={`kb-btn kb-btn-sm${editor.isActive("link") ? " kb-btn-primary" : ""}`}
+                className={`kb-btn kb-btn-sm${toolbarState.link ? " kb-btn-primary" : ""}`}
                 onClick={promptSetLink}
               >
                 Link
@@ -750,7 +882,12 @@ export function QuietMarkdownEditor({
           {trigger?.kind === "slash" ? (
             <div
               className="kb-ed-popover"
-              style={{ top: trigger.top, left: trigger.left }}
+              style={{
+                top: trigger.top,
+                left: trigger.left,
+                transform: trigger.openAbove ? "translateY(-100%)" : undefined,
+              }}
+              data-placement={trigger.openAbove ? "above" : "below"}
               role="listbox"
               aria-label="Insert block menu"
               data-testid="slash-menu"
@@ -782,7 +919,12 @@ export function QuietMarkdownEditor({
           {trigger?.kind === "wikilink" ? (
             <div
               className="kb-ed-popover"
-              style={{ top: trigger.top, left: trigger.left }}
+              style={{
+                top: trigger.top,
+                left: trigger.left,
+                transform: trigger.openAbove ? "translateY(-100%)" : undefined,
+              }}
+              data-placement={trigger.openAbove ? "above" : "below"}
               role="listbox"
               aria-label="Wikilink suggestions"
               data-testid="wikilink-menu"
@@ -817,10 +959,12 @@ export function QuietMarkdownEditor({
             </div>
           ) : null}
 
-          <EditorContent editor={editor} />
+          <EditorThemeContext.Provider value={theme}>
+            <EditorContent editor={editor} />
+          </EditorThemeContext.Provider>
 
           <div className="kb-brand-sub" style={{ marginTop: 8, fontSize: "0.78rem" }}>
-            Tip: Type <code>/</code> to insert blocks, <code>[[</code> to link pages, or switch to Raw Markdown anytime. Formatting marks around inline wikilinks, math, or footnotes are kept plain on save.
+            Tip: Type <code>/</code> to insert blocks, <code>[[page]]</code> to link pages, <code>$x^2$</code> for inline math, or switch to Raw Markdown anytime. Formatting marks around inline wikilinks, math, or footnotes are kept plain on save.
           </div>
         </div>
       ) : (
@@ -833,6 +977,7 @@ export function QuietMarkdownEditor({
             setRawText(next);
             lastEmittedRef.current = next;
             onChangeMarkdown?.(next);
+            onVisualDirtyChange?.(next !== initialMarkdownRef.current);
           }}
           data-testid="raw-markdown-textarea"
         />

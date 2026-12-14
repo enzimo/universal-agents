@@ -35,6 +35,7 @@ export function PageEditorShell({
   const [summary, setSummary] = useState(initialSnapshot.summary);
   const [tagsText, setTagsText] = useState(initialSnapshot.tagsText);
   const [body, setBody] = useState(initialSnapshot.body);
+  const [editorVisualDirty, setEditorVisualDirty] = useState(false);
   const [baseRevision, setBaseRevision] = useState(isCreate ? 0 : Number(initialPage?.revision || 0));
 
   const [busy, setBusy] = useState(false);
@@ -51,7 +52,8 @@ export function PageEditorShell({
     slug !== initialSnapshot.slug ||
     summary !== initialSnapshot.summary ||
     tagsText !== initialSnapshot.tagsText ||
-    body !== initialSnapshot.body;
+    body !== initialSnapshot.body ||
+    editorVisualDirty;
 
   useEffect(() => {
     onDirtyChange?.(isDirty);
@@ -63,6 +65,7 @@ export function PageEditorShell({
     setErrorCode("");
     setFlags([]);
     setLatestPage(null);
+    setEditorVisualDirty(false);
   }, [mode, space, initialPage?.page, initialPage?.slug]);
 
   async function loadLatestForConflict() {
@@ -132,6 +135,7 @@ export function PageEditorShell({
         });
       }
       if (res?.page) {
+        setEditorVisualDirty(false);
         onDirtyChange?.(false);
         onSaved?.(res.page);
       }
@@ -152,6 +156,7 @@ export function PageEditorShell({
         return;
       }
     }
+    setEditorVisualDirty(false);
     onDirtyChange?.(false);
     onCancel?.();
   }
@@ -305,6 +310,7 @@ export function PageEditorShell({
           theme={theme}
           apiClient={apiClient}
           onChangeMarkdown={setBody}
+          onVisualDirtyChange={setEditorVisualDirty}
           flushRef={editorFlushRef}
         />
       ) : (
