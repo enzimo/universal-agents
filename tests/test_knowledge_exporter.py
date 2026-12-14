@@ -1,4 +1,4 @@
-"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C32)."""
+"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C36)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import yaml
 
 from assistant_gateway.config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
 from knowledge_base.export_html import is_safe_export_url, render_markdown_to_static_html
-from knowledge_base.export_links import extract_wikilinks
+from knowledge_base.export_links import MarkdownBlockLayout, extract_wikilinks, protect_table_wikilinks
 from knowledge_base.export_offline import (
     EXPORT_MARKER_FILENAME,
     collect_export_bundle_from_storage,
@@ -1077,6 +1077,228 @@ def test_many_linked_images_in_one_paragraph_render_linearly_without_nested_anch
     assert rendered.count('<span class="offline-image-inline">Image: badge ') == count
     assert "<img" not in rendered
     assert 'class="offline-image-link"' not in rendered
+
+
+def test_trailing_whitespace_fences_and_page_render_error_wrapping(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Trailing-space/tab fences render cleanly and unexpected page errors name the page (C33)."""
+
+    for opener in ("``` ", "```\t", "~~~ ", "~~~\t"):
+        fence = opener[:3]
+        page = ExportPage(
+            space=KnowledgeSpace.TEAM,
+            slug="fence-whitespace",
+            title="Fence Whitespace",
+            page_type="reference",
+            summary="",
+            tags=(),
+            body=f"Install:\n\n{opener}\nline one\n{fence}\n\nDone.\n",
+            status=PageStatus.ACTIVE,
+            revision=1,
+            created_at_utc="2026-10-10T12:00:00Z",
+            updated_at_utc="2026-10-10T12:00:00Z",
+            updated_by="Person",
+        )
+        bundle = ExportBundle(
+            team_id=TEAM,
+            space=ExportSpace.TEAM,
+            exported_at_utc="2026-10-10T12:00:00Z",
+            pages=(page,),
+        )
+        files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+        page_html = files["pages/team/fence-whitespace.html"].decode("utf-8")
+        assert page_html.count("<pre>") == 1, f"Expected one <pre> for opener {opener!r}"
+        assert "line one" in page_html
+
+    # Unexpected exception during HTML rendering of one page is logged and wrapped with the page name.
+    import knowledge_base.export_html as html_mod
+
+    failing_page = ExportPage(
+        space=KnowledgeSpace.TEAM,
+        slug="broken-render-page",
+        title="Broken Render",
+        page_type="reference",
+        summary="",
+        tags=(),
+        body="Hello",
+        status=PageStatus.ACTIVE,
+        revision=1,
+        created_at_utc="2026-10-10T12:00:00Z",
+        updated_at_utc="2026-10-10T12:00:00Z",
+        updated_by="Person",
+    )
+    failing_bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(failing_page,),
+    )
+    monkeypatch.setattr(
+        html_mod,
+        "_render_page_html",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom in renderer")),
+    )
+    with caplog.at_level("ERROR", logger="knowledge_base.export_html"):
+        with pytest.raises(KnowledgeExportError, match=r"Could not render team/broken-render-page: boom in renderer") as exc_info:
+            render_export_files(failing_bundle, ExportOptions(format=ExportFormat.HTML))
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert "knowledge_export_html_render_failed" in caplog.text
+    assert "team/broken-render-page" in caplog.text
+    monkeypatch.undo()
+
+    # ExportSizeLimitError still propagates directly without being re-wrapped as a render error.
+    with pytest.raises(ExportSizeLimitError):
+        render_export_files(
+            failing_bundle,
+            ExportOptions(format=ExportFormat.HTML, max_uncompressed_bytes=64),
+        )
+
+
+def test_html_export_line_endings_parity_and_stale_layout_guard(caplog: pytest.LogCaptureFixture) -> None:
+    """LF, CR LF, and CR line endings render identical HTML structure, and stale layouts self-heal (C34)."""
+
+    base_body = (
+        "# Heading\n\n"
+        "See [[roadmap|Plan]].\n\n"
+        "| Page | Owner |\n"
+        "| --- | --- |\n"
+        "| [[roadmap|Row Link]] | ops |\n\n"
+        "```python\n"
+        "print('hello')\n"
+        "```\n\n"
+        "```\n"
+        "plain block\n"
+        "```\n\n"
+        "- first item\n"
+        "- second item\n"
+    )
+    roadmap = ExportPage(
+        space=KnowledgeSpace.TEAM,
+        slug="roadmap",
+        title="Roadmap",
+        page_type="reference",
+        summary="",
+        tags=(),
+        body="Milestones.",
+        status=PageStatus.ACTIVE,
+        revision=1,
+        created_at_utc="2026-10-10T12:00:00Z",
+        updated_at_utc="2026-10-10T12:00:00Z",
+        updated_by="Person",
+    )
+
+    observed: dict[str, tuple[int, int, int, int, int]] = {}
+    for label, sep in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+        page = ExportPage(
+            space=KnowledgeSpace.TEAM,
+            slug="line-endings",
+            title="Line Endings",
+            page_type="reference",
+            summary="",
+            tags=(),
+            body=base_body.replace("\n", sep),
+            status=PageStatus.ACTIVE,
+            revision=1,
+            created_at_utc="2026-10-10T12:00:00Z",
+            updated_at_utc="2026-10-10T12:00:00Z",
+            updated_by="Person",
+        )
+        bundle = ExportBundle(
+            team_id=TEAM,
+            space=ExportSpace.TEAM,
+            exported_at_utc="2026-10-10T12:00:00Z",
+            pages=(roadmap, page),
+        )
+        html_files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+        page_html = html_files["pages/team/line-endings.html"].decode("utf-8")
+        observed[label] = (
+            page_html.count("<table>"),
+            page_html.count("<pre>"),
+            page_html.count("<h1>Heading</h1>"),
+            page_html.count("<li>"),
+            page_html.count('href="roadmap.html"'),
+        )
+        assert "Line Endings" in html_files["pages/team/roadmap.html"].decode("utf-8")
+
+    assert observed["lf"] == observed["crlf"] == observed["cr"] == (1, 2, 1, 2, 2)
+
+    # Guard: a mismatched MarkdownBlockLayout logs a warning and re-classifies cleanly.
+    stale_layout = MarkdownBlockLayout(line_count=99, inline_spans=(), table_lines=frozenset())
+    table_text = "| Page | Owner |\n| --- | --- |\n| [[roadmap|Plan]] | ops |"
+    with caplog.at_level("WARNING", logger="knowledge_base.export_links"):
+        protected = protect_table_wikilinks(table_text, layout=stale_layout)
+    assert "[[roadmap\\|Plan]]" in protected
+    assert "markdown_block_layout_line_count_mismatch" in caplog.text
+
+
+def test_wikilink_edge_cases_and_indexed_backtick_scanner_parity() -> None:
+    """Currency labels, escaped links, single-link table headers, and many backtick runs agree everywhere (C35, C36)."""
+
+    def _page(slug: str, title: str, body: str) -> ExportPage:
+        return ExportPage(
+            space=KnowledgeSpace.TEAM,
+            slug=slug,
+            title=title,
+            page_type="reference",
+            summary="",
+            tags=(),
+            body=body,
+            status=PageStatus.ACTIVE,
+            revision=1,
+            created_at_utc="2026-10-10T12:00:00Z",
+            updated_at_utc="2026-10-10T12:00:00Z",
+            updated_by="Person",
+        )
+
+    pricing_us = _page("pricing-us", "US Pricing", "US list.")
+    pricing_ca = _page("pricing-ca", "CA Pricing", "CA list.")
+    roadmap = _page("roadmap", "Roadmap", "Milestones.")
+    unmatched_ticks = "".join(("`" * n) + "x" for n in range(1, 201))
+
+    currency_page = _page("currency-links", "Currency Links", "Prices: [[pricing-us|US$]] and [[pricing-ca|CA$]] lists.")
+    escaped_page = _page("escaped-link", "Escaped Link", r"Write \[[roadmap]] to link a page.")
+    header_link_page = _page("header-link", "Header Link", "[[roadmap|Plan]]\n| --- | --- |\n| a | b |")
+    ticks_page = _page("many-ticks", "Many Ticks", f"{unmatched_ticks} see [[roadmap]].")
+
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(pricing_us, pricing_ca, roadmap, currency_page, escaped_page, header_link_page, ticks_page),
+    )
+
+    vault_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN))
+    html_files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+
+    # 1. Currency labels ending in '$' resolve in vault, HTML, and backlinks.
+    assert "[[team/pricing-us|US$]]" in vault_files["team/currency-links.md"].decode("utf-8")
+    assert "[[team/pricing-ca|CA$]]" in vault_files["team/currency-links.md"].decode("utf-8")
+    currency_html = html_files["pages/team/currency-links.html"].decode("utf-8")
+    assert '<a class="wikilink" href="pricing-us.html">US$</a>' in currency_html
+    assert '<a class="wikilink" href="pricing-ca.html">CA$</a>' in currency_html
+    assert "Currency Links" in html_files["pages/team/pricing-us.html"].decode("utf-8")
+    assert "Currency Links" in html_files["pages/team/pricing-ca.html"].decode("utf-8")
+
+    # 2. Escaped \[[roadmap]] stays literal in vault and HTML and does not appear in backlinks.
+    assert r"Write \[[roadmap]] to link a page." in vault_files["team/escaped-link.md"].decode("utf-8")
+    escaped_html = html_files["pages/team/escaped-link.html"].decode("utf-8")
+    assert "Write [[roadmap]] to link a page." in escaped_html
+    assert 'href="roadmap.html"' not in escaped_html
+    roadmap_html = html_files["pages/team/roadmap.html"].decode("utf-8")
+    assert "Escaped Link" not in roadmap_html
+
+    # 3. Single aliased wikilink above '| --- | --- |' renders as a link (not a broken table) and links back.
+    assert "[[team/roadmap|Plan]]" in vault_files["team/header-link.md"].decode("utf-8")
+    header_html = html_files["pages/team/header-link.html"].decode("utf-8")
+    assert "<table>" not in header_html
+    assert '<a class="wikilink" href="roadmap.html">Plan</a>' in header_html
+    assert "Header Link" in roadmap_html
+
+    # 4. Many distinct unmatched backtick runs still resolve trailing wikilink linearly.
+    assert "[[team/roadmap|roadmap]]" in vault_files["team/many-ticks.md"].decode("utf-8")
+    assert '<a class="wikilink" href="roadmap.html">roadmap</a>' in html_files["pages/team/many-ticks.html"].decode("utf-8")
+    assert "Many Ticks" in roadmap_html
 
 
 def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(

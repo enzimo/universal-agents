@@ -10,6 +10,7 @@ with zero interpolated content.
 from __future__ import annotations
 
 import html
+import logging
 import posixpath
 import re
 from collections.abc import Callable, Mapping
@@ -21,6 +22,7 @@ from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
+from knowledge_base.export_errors import KnowledgeExportError
 from knowledge_base.export_links import (
     MARKDOWN_MAX_NESTING,
     WIKILINK_RE,
@@ -38,6 +40,8 @@ from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
 
 if TYPE_CHECKING:
     from knowledge_base.exporter import ExportBundle, ExportPage
+
+logger = logging.getLogger(__name__)
 
 _INDEX_CSP = (
     "default-src 'none'; style-src 'self'; script-src 'self'; "
@@ -249,7 +253,8 @@ def _render_wikilink(tokens: Any, idx: int, _options: Any, env: Any) -> str:
 def _make_fence_renderer(default_fence: Any) -> Any:
     def _render_fence(tokens: Any, idx: int, options: Any, env: Any) -> str:
         token = tokens[idx]
-        info = (token.info or "").strip().split(None, 1)[0].lower() if token.info else ""
+        parts = (token.info or "").split(None, 1)
+        info = parts[0].lower() if parts else ""
         if info == "mermaid":
             return (
                 '<div class="offline-block offline-mermaid">'
@@ -810,6 +815,12 @@ _STATIC_WIKI_JS = """\
 """
 
 
+def _wrap_page_render_error(page: ExportPage, exc: Exception) -> KnowledgeExportError:
+    page_ref = f"{page.space.value}/{page.slug}"
+    logger.exception("event=knowledge_export_html_render_failed page=%s", page_ref)
+    return KnowledgeExportError(f"Could not render {page_ref}: {exc}")
+
+
 def render_static_html_files(
     bundle: ExportBundle,
     *,
@@ -822,12 +833,17 @@ def render_static_html_files(
         (page.space, page.slug): html_page_relpath(page) for page in bundle.pages
     }
     # Classify each page's Markdown blocks once so backlink extraction and table-wikilink
-    # protection share the result without retaining bodies after the export returns (C30).
-    block_layouts: dict[PageTarget, MarkdownBlockLayout] = {
-        (page.space, page.slug): classify_markdown_blocks(page.body)
-        for page in bundle.pages
-        if "[[" in page.body
-    }
+    # protection share the result without retaining bodies after the export returns (C30, C34).
+    block_layouts: dict[PageTarget, MarkdownBlockLayout] = {}
+    for page in bundle.pages:
+        if "[[" not in page.body:
+            continue
+        try:
+            block_layouts[(page.space, page.slug)] = classify_markdown_blocks(page.body)
+        except KnowledgeExportError:
+            raise
+        except Exception as exc:
+            raise _wrap_page_render_error(page, exc) from exc
     backlinks = _compute_backlinks(bundle, html_paths, block_layouts)
 
     files: dict[str, bytes] = {}
@@ -844,13 +860,18 @@ def render_static_html_files(
     for page in bundle.pages:
         key = (page.space, page.slug)
         rel = html_paths[key]
-        page_html = _render_page_html(
-            bundle,
-            page,
-            current_rel=rel,
-            html_paths=html_paths,
-            backlinks=backlinks.get(key, []),
-            block_layout=block_layouts.get(key),
-        )
+        try:
+            page_html = _render_page_html(
+                bundle,
+                page,
+                current_rel=rel,
+                html_paths=html_paths,
+                backlinks=backlinks.get(key, []),
+                block_layout=block_layouts.get(key),
+            )
+        except KnowledgeExportError:
+            raise
+        except Exception as exc:
+            raise _wrap_page_render_error(page, exc) from exc
         _add(rel, page_html.encode("utf-8"))
     return files

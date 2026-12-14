@@ -104,16 +104,14 @@ def _sqlite_open_error_message(storage_settings: StorageSettings) -> str:
     sqlite_path = storage_settings.sqlite_path
     if storage_settings.backend == "sqlite" and sqlite_path:
         path = Path(sqlite_path).expanduser()
+        missing = False
         try:
             os.lstat(path)
         except FileNotFoundError:
-            pass
+            missing = True
         except PermissionError:
-            return (
-                f"Cannot read the knowledge database at {path}: permission denied. "
-                "Run the command as the user that owns the instance files."
-            )
-        else:
+            pass
+        if not missing:
             return (
                 f"Cannot read the knowledge database at {path}: permission denied. "
                 "Run the command as the user that owns the instance files."

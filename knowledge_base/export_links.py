@@ -7,9 +7,12 @@ code blocks identically to ``knowledge_base.text``.
 
 from __future__ import annotations
 
+from bisect import bisect_left
+import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock
@@ -17,8 +20,10 @@ from markdown_it.rules_block import StateBlock
 from knowledge_base.text import slugify
 from knowledge_base.vocabulary import KnowledgeSpace
 
+logger = logging.getLogger(__name__)
+
 # Accepts both `[[target|label]]` and Obsidian's table-escaped `[[target\|label]]`.
-WIKILINK_RE = re.compile(r"\[\[([^\[\]|\n]{1,200}?)(?:\\?\|([^\[\]\n]{0,200}))?\]\]")
+WIKILINK_RE = re.compile(r"\[\[([^\[\]|\r\n]{1,200}?)(?:\\?\|([^\[\]\r\n]{0,200}))?\]\]")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 _LINE_SPLIT_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _MAX_REDIRECT_HOPS = 5
@@ -70,15 +75,24 @@ def math_block_rule(state: StateBlock, start_line: int, end_line: int, silent: b
     return True
 
 
+def _has_odd_preceding_backslashes(text: str, pos: int) -> bool:
+    count = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return (count % 2) == 1
+
+
 def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
     """Find the closing ``$`` for an inline math span starting after ``$`` at ``start - 1``."""
 
     end = start
     while end < pos_max:
         ch = src[end]
-        if ch == "\n":
+        if ch in ("\n", "\r"):
             return -1
-        if ch == "$" and src[end - 1] != "\\":
+        if ch == "$" and not _has_odd_preceding_backslashes(src, end):
             if src[end - 1] in (" ", "\t"):
                 return -1
             # Standard Pandoc/KaTeX guard so currency amounts like "$5-$10" are not parsed as math.
@@ -92,9 +106,9 @@ def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
 def match_inline_math_end(src: str, pos: int, pos_max: int) -> int:
     """Return closing ``$`` index if ``src[pos]`` starts an inline math span, else ``-1``."""
 
-    if src[pos] != "$" or (pos > 0 and src[pos - 1] == "\\"):
+    if src[pos] != "$" or _has_odd_preceding_backslashes(src, pos):
         return -1
-    if pos + 1 >= pos_max or src[pos + 1] in ("$", " ", "\t", "\n"):
+    if pos + 1 >= pos_max or src[pos + 1] in ("$", " ", "\t", "\n", "\r"):
         return -1
     end = find_inline_math_end(src, pos + 1, pos_max)
     if end == -1 or end == pos + 1:
@@ -121,11 +135,12 @@ PageTarget = tuple[KnowledgeSpace, str]
 
 @dataclass(frozen=True)
 class MarkdownBlockLayout:
-    """Pre-classified inline spans and GFM table-row lines for one Markdown body (C30)."""
+    """Pre-classified inline spans and GFM table-row positions for one Markdown body (C30, C34, C35)."""
 
-    lines: tuple[str, ...]
+    line_count: int
     inline_spans: tuple[tuple[int, int], ...]
     table_lines: frozenset[int]
+    table_escape_lines: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -166,7 +181,8 @@ def parse_wikilink_parts(
         return None
     if target_space is KnowledgeSpace.PERSONAL and source_space is KnowledgeSpace.TEAM:
         return None
-    label = raw_label.strip() if raw_label is not None and raw_label.strip() else written
+    cleaned_label = raw_label.replace("\\|", "|").strip() if raw_label is not None else ""
+    label = cleaned_label if cleaned_label else written
     return ParsedWikilink(
         raw=raw or (f"[[{raw_target}|{raw_label}]]" if raw_label is not None else f"[[{raw_target}]]"),
         raw_target=written,
@@ -218,28 +234,83 @@ def _escape_wikilink_pipes_text(plain: str) -> str:
     return WIKILINK_RE.sub(_escape_match, plain)
 
 
-def _next_inline_verbatim_pos(segment: str, start: int) -> int:
-    tick = segment.find("`", start)
-    dollar = segment.find("$", start)
-    if tick == -1:
-        return dollar
-    if dollar == -1:
-        return tick
-    return tick if tick < dollar else dollar
+def _next_inline_token_pos(segment: str, start: int) -> int:
+    """Return the earliest index of `` ` ``, ``$``, or ``[[`` at or after ``start``, or ``-1``."""
+
+    best = -1
+    for needle in ("`", "$", "[["):
+        idx = segment.find(needle, start)
+        if idx != -1 and (best == -1 or idx < best):
+            best = idx
+    return best
 
 
-def _match_inline_verbatim_end(segment: str, special: int, length: int) -> tuple[int, int]:
-    """Return ``(span_end, next_scan)`` for a `` ` `` or ``$`` delimiter (``span_end=-1`` if unmatched)."""
+def _index_backtick_runs(text: str, start: int) -> dict[int, list[int]]:
+    """Index every backtick run in ``text[start:]`` by length in one linear pass (C36)."""
 
-    if segment[special] == "`":
-        tick_end = special
-        while tick_end < length and segment[tick_end] == "`":
-            tick_end += 1
-        close = _find_closing_backticks(segment, tick_end, tick_end - special)
-        if close == -1:
-            return -1, tick_end
-        end = close + (tick_end - special)
-        return end, end
+    runs: dict[int, list[int]] = {}
+    pos = start
+    length = len(text)
+    while pos < length:
+        idx = text.find("`", pos)
+        if idx == -1:
+            break
+        end = idx + 1
+        while end < length and text[end] == "`":
+            end += 1
+        runs.setdefault(end - idx, []).append(idx)
+        pos = end
+    return runs
+
+
+def _find_closing_backticks_indexed(
+    runs: dict[int, list[int]],
+    start: int,
+    delim_len: int,
+) -> int:
+    positions = runs.get(delim_len)
+    if not positions:
+        return -1
+    idx = bisect_left(positions, start)
+    return positions[idx] if idx < len(positions) else -1
+
+
+def _match_backtick_span_end(
+    segment: str,
+    special: int,
+    length: int,
+    backtick_runs: dict[int, list[int]],
+) -> tuple[int, int]:
+    if _has_odd_preceding_backslashes(segment, special):
+        return -1, special + 1
+    tick_end = special
+    while tick_end < length and segment[tick_end] == "`":
+        tick_end += 1
+    delim_len = tick_end - special
+    close = _find_closing_backticks_indexed(backtick_runs, tick_end, delim_len)
+    if close == -1:
+        return -1, tick_end
+    end = close + delim_len
+    return end, end
+
+
+def _match_inline_token_end(
+    segment: str,
+    special: int,
+    length: int,
+    backtick_runs: dict[int, list[int]] | None,
+) -> tuple[int, int]:
+    """Return ``(verbatim_end, next_scan)`` for ``[[``, `` ` ``, or ``$`` (``verbatim_end=-1`` if plain)."""
+
+    ch = segment[special]
+    if ch == "[":
+        if _has_odd_preceding_backslashes(segment, special):
+            # Emit the escaped '[' verbatim so replace_plain never sees '[['.
+            return special + 1, special + 1
+        match = WIKILINK_RE.match(segment, special)
+        return -1, (match.end() if match is not None else special + 1)
+    if ch == "`":
+        return _match_backtick_span_end(segment, special, length, backtick_runs or {})
     close = match_inline_math_end(segment, special, length)
     if close == -1:
         return -1, special + 1
@@ -250,17 +321,20 @@ def _transform_non_fence_segment(
     segment: str,
     replace_plain: Callable[[str], str],
 ) -> str:
-    """Apply ``replace_plain`` only outside inline backtick code spans and ``$...$`` math spans."""
+    """Apply ``replace_plain`` outside inline code/math spans and escaped ``\\[[`` (C32, C35, C36)."""
 
     parts: list[str] = []
     plain_start = 0
     scan = 0
     length = len(segment)
+    backtick_runs: dict[int, list[int]] | None = None
     while scan < length:
-        special = _next_inline_verbatim_pos(segment, scan)
+        special = _next_inline_token_pos(segment, scan)
         if special == -1:
             break
-        span_end, next_scan = _match_inline_verbatim_end(segment, special, length)
+        if segment[special] == "`" and backtick_runs is None:
+            backtick_runs = _index_backtick_runs(segment, special)
+        span_end, next_scan = _match_inline_token_end(segment, special, length, backtick_runs)
         if span_end == -1:
             scan = next_scan
             continue
@@ -274,22 +348,6 @@ def _transform_non_fence_segment(
     return "".join(parts)
 
 
-def _find_closing_backticks(text: str, start: int, delim_len: int) -> int:
-    pos = start
-    length = len(text)
-    while pos < length:
-        idx = text.find("`", pos)
-        if idx == -1:
-            return -1
-        end = idx
-        while end < length and text[end] == "`":
-            end += 1
-        if end - idx == delim_len:
-            return idx
-        pos = end
-    return -1
-
-
 def _split_table_row_cells(row: str) -> list[str]:
     """Split a GFM table row on unescaped ``|`` without splitting inside ``[[target|label]]`` (C32)."""
 
@@ -300,11 +358,12 @@ def _split_table_row_cells(row: str) -> list[str]:
     while pos < length:
         ch = row[pos]
         if ch == "[" and pos + 1 < length and row[pos + 1] == "[":
-            match = WIKILINK_RE.match(row, pos)
-            if match is not None:
-                pos = match.end()
-                continue
-        if ch == "|" and not (pos > 0 and row[pos - 1] == "\\"):
+            if not _has_odd_preceding_backslashes(row, pos):
+                match = WIKILINK_RE.match(row, pos)
+                if match is not None:
+                    pos = match.end()
+                    continue
+        if ch == "|" and not _has_odd_preceding_backslashes(row, pos):
             cells.append(row[start:pos])
             start = pos + 1
         pos += 1
@@ -324,14 +383,25 @@ def _transform_table_row_cells(
     )
 
 
+def _extract_table_lines(tokens: list[Any]) -> frozenset[int]:
+    return frozenset(
+        line_no
+        for tok in tokens
+        if tok.type == "tr_open" and tok.map
+        for line_no in range(tok.map[0], tok.map[1])
+    )
+
+
 def classify_markdown_blocks(body: str) -> MarkdownBlockLayout:
-    """Classify inline-text line spans and GFM table-row lines once for a Markdown body (C30)."""
+    """Classify inline-text line spans and GFM table-row lines once for a Markdown body (C30, C34, C35)."""
 
     lines = _split_markdown_lines(body)
     tokens = _BLOCK_PARSER.parse(body)
+    raw_table_lines = _extract_table_lines(tokens)
     if "[[" in body and "|" in body:
         # Escaping wikilink pipes on non-verbatim lines lets markdown-it recognize table header
-        # rows whose own wikilink aliases carry unescaped '|'.
+        # rows whose own wikilink aliases carry unescaped '|', and reject false table headers
+        # whose only '|' lives inside a wikilink alias (C35).
         verbatim_lines = {
             line_no
             for tok in tokens
@@ -348,20 +418,47 @@ def classify_markdown_blocks(body: str) -> MarkdownBlockLayout:
         if probe != body:
             tokens = _BLOCK_PARSER.parse(probe)
 
-    table_lines = frozenset(
-        line_no
-        for tok in tokens
-        if tok.type == "tr_open" and tok.map
-        for line_no in range(tok.map[0], tok.map[1])
-    )
+    table_lines = _extract_table_lines(tokens)
     inline_spans = tuple(
         sorted({(tok.map[0], tok.map[1]) for tok in tokens if tok.type == "inline" and tok.map})
     )
     return MarkdownBlockLayout(
-        lines=tuple(lines),
+        line_count=len(lines),
         inline_spans=inline_spans,
         table_lines=table_lines,
+        table_escape_lines=table_lines | raw_table_lines,
     )
+
+
+def _resolve_block_layout(
+    body: str,
+    line_count: int,
+    layout: MarkdownBlockLayout | None,
+) -> MarkdownBlockLayout:
+    if layout is None:
+        return classify_markdown_blocks(body)
+    if layout.line_count != line_count:
+        logger.warning(
+            "event=markdown_block_layout_line_count_mismatch expected=%d actual=%d",
+            layout.line_count,
+            line_count,
+        )
+        return classify_markdown_blocks(body)
+    return layout
+
+
+def _spans_for_transform(
+    layout: MarkdownBlockLayout,
+    *,
+    include_false_table_lines: bool,
+) -> tuple[tuple[int, int], ...]:
+    if not include_false_table_lines or not layout.table_escape_lines:
+        return layout.inline_spans
+    covered = {ln for start, end in layout.inline_spans for ln in range(start, end)}
+    missing = [ln for ln in layout.table_escape_lines if ln not in covered]
+    if not missing:
+        return layout.inline_spans
+    return tuple(sorted((*layout.inline_spans, *((ln, ln + 1) for ln in missing))))
 
 
 def _transform_outside_code_with_context(
@@ -369,32 +466,44 @@ def _transform_outside_code_with_context(
     replace_plain: Callable[[str, bool], str],
     *,
     layout: MarkdownBlockLayout | None = None,
+    include_false_table_lines: bool = False,
 ) -> str:
     """Transform Markdown inside parsed inline blocks, preserving code and math spans/blocks."""
 
     if not body:
         return ""
-    resolved_layout = layout if layout is not None else classify_markdown_blocks(body)
-    if not resolved_layout.inline_spans:
+    lines = _split_markdown_lines(body)
+    resolved_layout = _resolve_block_layout(body, len(lines), layout)
+    spans = _spans_for_transform(
+        resolved_layout,
+        include_false_table_lines=include_false_table_lines,
+    )
+    if not spans:
         return body
 
-    lines = resolved_layout.lines
     output: list[str] = []
     cursor = 0
     total = len(lines)
-    for start, end in resolved_layout.inline_spans:
+    for start, end in spans:
         clamped_start = max(cursor, min(start, total))
         clamped_end = max(clamped_start, min(end, total))
         if clamped_start > cursor:
             output.extend(lines[cursor:clamped_start])
         if clamped_end > clamped_start:
             in_table = clamped_start in resolved_layout.table_lines
+            needs_table_flag = in_table or (
+                include_false_table_lines
+                and any(
+                    line_no in resolved_layout.table_escape_lines
+                    for line_no in range(clamped_start, clamped_end)
+                )
+            )
             segment = "".join(lines[clamped_start:clamped_end])
             transform = _transform_table_row_cells if in_table else _transform_non_fence_segment
             output.append(
                 transform(
                     segment,
-                    lambda plain, flag=in_table: replace_plain(plain, flag),
+                    lambda plain, flag=needs_table_flag: replace_plain(plain, flag),
                 )
             )
             cursor = clamped_end
@@ -461,7 +570,12 @@ def protect_table_wikilinks(
             return plain
         return _escape_wikilink_pipes_text(plain)
 
-    return _transform_outside_code_with_context(body, _protect, layout=layout)
+    return _transform_outside_code_with_context(
+        body,
+        _protect,
+        layout=layout,
+        include_false_table_lines=True,
+    )
 
 
 def rewrite_vault_wikilinks(

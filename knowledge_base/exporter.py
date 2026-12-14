@@ -20,6 +20,7 @@ from typing import Any
 
 import yaml
 
+from knowledge_base.export_errors import ExportSizeLimitError, KnowledgeExportError
 from knowledge_base.export_html import render_static_html_files
 from knowledge_base.export_links import PageTarget, rewrite_vault_wikilinks
 from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
@@ -31,17 +32,28 @@ _ZIP_MEMBER_MODE = 0o644
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 _MAX_SLUG_LENGTH = 120
 
-
-class KnowledgeExportError(Exception):
-    """Plain-language error raised when a knowledge export cannot proceed."""
-
-
-class ExportSizeLimitError(KnowledgeExportError):
-    """Raised when rendered export bytes exceed ``ExportOptions.max_uncompressed_bytes``."""
-
-    def __init__(self, limit_bytes: int, message: str) -> None:
-        super().__init__(message)
-        self.limit_bytes = limit_bytes
+__all__ = [
+    "DEFAULT_MAX_UNCOMPRESSED_BYTES",
+    "EXPORTER_ID",
+    "EXPORT_SCHEMA_VERSION",
+    "ExportBundle",
+    "ExportFormat",
+    "ExportNote",
+    "ExportOptions",
+    "ExportPage",
+    "ExportRevision",
+    "ExportSizeLimitError",
+    "ExportSpace",
+    "KnowledgeExportError",
+    "build_export_manifest",
+    "build_export_zip_bytes",
+    "format_editor_label",
+    "render_export_files",
+    "render_markdown_vault_files",
+    "validate_archive_relpath",
+    "validate_slug_component",
+    "zip_export_files",
+]
 
 
 class ExportFormat(StrEnum):

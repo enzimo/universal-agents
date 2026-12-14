@@ -241,6 +241,76 @@
           "target_slug": "budget"
         }
       ]
+    },
+    {
+      "name": "crlf_table_and_code_blocks",
+      "source_space": "team",
+      "text": "# Plan\r\n\r\nSee [[roadmap|Plan]].\r\n\r\n| Page | Note |\r\n| --- | --- |\r\n| [[roadmap|Table Plan]] | ok |\r\n\r\n```python\r\n[[ignored-in-crlf-code]]\r\n```\r\n\r\n- item 1\r\n- item 2\r\n",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[roadmap|Table Plan]]",
+          "raw_target": "roadmap",
+          "label": "Table Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "label_ending_in_dollar_sign",
+      "source_space": "team",
+      "text": "Prices: [[pricing-us|US$]] and [[pricing-ca|CA$]] lists.",
+      "expected_links": [
+        {
+          "raw": "[[pricing-us|US$]]",
+          "raw_target": "pricing-us",
+          "label": "US$",
+          "target_space": "team",
+          "target_slug": "pricing-us"
+        },
+        {
+          "raw": "[[pricing-ca|CA$]]",
+          "raw_target": "pricing-ca",
+          "label": "CA$",
+          "target_space": "team",
+          "target_slug": "pricing-ca"
+        }
+      ]
+    },
+    {
+      "name": "escaped_wikilink_ignored",
+      "source_space": "team",
+      "text": "Write \\[[roadmap]] literally, and \\\\[[roadmap]] as a real link.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "single_aliased_wikilink_above_table_separator",
+      "source_space": "team",
+      "text": "[[roadmap|Plan]]\n| --- | --- |\n| a | b |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
     }
   ]
 }
