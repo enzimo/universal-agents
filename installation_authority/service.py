@@ -153,6 +153,11 @@ from installation_authority.expected_hosts import (
     read_expected_hosts,
     validate_expected_host_edges,
 )
+from installation_authority.joins import (
+    DEFAULT_RETRY_AFTER_SECONDS,
+    HostJoinStore,
+    validate_scope_bounds,
+)
 from installation_authority.ledger import ISSUED_FILENAME, IssueLedger
 from installation_authority.placements import PlacedConsumers, ReleasedPartitionWatcher
 from installation_authority.queues import QueueTopology
@@ -232,6 +237,7 @@ class CertificateRequest:
     public_key: str
     nats_public_key: str
     deployment: str = "local"
+    tools: Optional[tuple[str, ...]] = None
 
     def profile_sha256(self) -> str:
         """The digest of the profile this certificate grants (README "Identifiers": the certificate states it)."""
@@ -326,6 +332,7 @@ class InstallationAuthority:
         self._advisory_watches: dict[str, DeliveryAdvisoryWatch] = {}
         self._ledger = IssueLedger(layout.host_trust_dir(AUTHORITY_RUNTIME) / ISSUED_FILENAME, self.installation,
                                    logger=logger)
+        self._joins = HostJoinStore.open(layout.trust_authority_dir, self.installation, logger=logger)
         # The authority host's trust store, opened first at start: it keeps the newest
         # revocations record across restarts and serves the live host afterwards.
         self._trust: Optional[PersistentTrustStore] = None
@@ -358,6 +365,8 @@ class InstallationAuthority:
             "issued_at": format_timestamp(issued),
             "expires_at": format_timestamp(issued + CERTIFICATE_LIFETIME),
         }
+        if request.tools is not None:
+            body["tools"] = sorted(set(request.tools))
         if replaces is not None:
             body["replaces"] = replaces
         document = {"record": "certificate", "protocol": PROTOCOL,
@@ -2082,7 +2091,187 @@ class InstallationAuthority:
             return await self.answer_join(verified, deferred=deferred)
         if verified.frame.kind == "host.renew":
             return await self.answer_renew(verified, deferred=deferred)
+        if verified.frame.kind == "host_joins.list":
+            return await self.answer_host_joins_list(verified)
+        if verified.frame.kind == "host_joins.decide":
+            return await self.answer_host_joins_decide(verified)
+        if verified.frame.kind == "host_joins.recommend":
+            return await self.answer_host_joins_recommend(verified)
+        if verified.frame.kind == "host_invites.create":
+            return await self.answer_host_invites_create(verified)
+        if verified.frame.kind == "host_invites.list":
+            return await self.answer_host_invites_list(verified)
+        if verified.frame.kind == "host_invites.revoke":
+            return await self.answer_host_invites_revoke(verified)
+        if verified.frame.kind == "hosts.retire":
+            return await self.answer_hosts_retire(verified)
         raise Unsupported(verified.frame.kind)
+
+    def _approved_remote_expected(self, runtime: str) -> Optional[ExpectedHost]:
+        """Convert an administrator-approved remote host record into an ``ExpectedHost``."""
+
+        approved = self._joins.approved_host(runtime)
+        if approved is None:
+            return None
+        scope = approved["scope"]
+        return ExpectedHost(
+            runtime=str(approved["runtime"]),
+            key_id=str(approved["key_id"]),
+            public_key=str(approved["public_key"]),
+            roles=frozenset(scope["roles"]),
+            teams=frozenset(scope["teams"]),
+            agent_types=frozenset(scope["agent_types"]),
+            session_limit=int(scope["session_limit"]),
+            agent_types_from_catalog=False,
+            connection_class=str(scope["connection_class"]),
+            deployment=str(scope["deployment"]),
+        )
+
+    @staticmethod
+    def _require_sender_role(verified: VerifiedFrame, required_role: str) -> Optional[dict[str, Any]]:
+        cert = verified.certificate
+        if cert is None or required_role not in cert.roles:
+            return {
+                "outcome": "not_allowed",
+                "message": f"Only a {required_role} host may call {verified.frame.kind}.",
+            }
+        return None
+
+    async def answer_host_joins_list(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        states = body.get("states")
+        limit = body.get("limit")
+        async with self._issue_lock:
+            joins = self._joins.list_joins(
+                states=tuple(str(s) for s in states) if states else None,
+                limit=int(limit) if limit is not None else None,
+                now=self.clock(),
+            )
+        return {"outcome": "ok", "joins": joins}
+
+    async def answer_host_joins_decide(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        async with self._issue_lock:
+            outcome, join_record, message = self._joins.decide_join(
+                str(body["join_id"]),
+                decision=str(body["decision"]),
+                actor_person_id=str(body["actor_person_id"]),
+                known_teams=self._known_teams(),
+                now=self.clock(),
+                approved_scope=body.get("approved_scope"),
+                note=body.get("note"),
+            )
+        if outcome == "ok" and join_record is not None:
+            return {"outcome": "ok", "join": join_record}
+        return {"outcome": outcome, "message": message}
+
+    async def answer_host_joins_recommend(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "lead_host")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        async with self._issue_lock:
+            outcome, join_record, message = self._joins.recommend_join(
+                str(body["join_id"]),
+                suggested_decision=str(body["suggested_decision"]),
+                recommended_by_runtime=verified.frame.issuer.runtime,
+                summary=str(body["summary"]),
+                notes=body.get("notes"),
+                now=self.clock(),
+            )
+        if outcome == "ok" and join_record is not None:
+            return {"outcome": "ok", "join": join_record}
+        return {"outcome": outcome, "message": message}
+
+    async def answer_host_invites_create(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        scope = body["scope"]
+        scope_err = validate_scope_bounds(scope, known_teams=self._known_teams())
+        if scope_err is not None:
+            return {"outcome": "invalid_scope", "message": scope_err}
+        async with self._issue_lock:
+            invite_record, secret = self._joins.create_invite(
+                scope=scope,
+                ttl_seconds=int(body["ttl_seconds"]),
+                actor_person_id=str(body["actor_person_id"]),
+                now=self.clock(),
+                pinned_public_key_sha256=body.get("pinned_public_key_sha256"),
+                note=body.get("note"),
+            )
+        return {"outcome": "ok", "invite": invite_record, "secret": secret}
+
+    async def answer_host_invites_list(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        states = body.get("states")
+        limit = body.get("limit")
+        async with self._issue_lock:
+            invites = self._joins.list_invites(
+                states=tuple(str(s) for s in states) if states else None,
+                limit=int(limit) if limit is not None else None,
+                now=self.clock(),
+            )
+        return {"outcome": "ok", "invites": invites}
+
+    async def answer_host_invites_revoke(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        async with self._issue_lock:
+            outcome, invite_record = self._joins.revoke_invite(
+                str(body["invite_id"]),
+                actor_person_id=str(body["actor_person_id"]),
+                now=self.clock(),
+                note=body.get("note"),
+            )
+        if outcome == "ok" and invite_record is not None:
+            return {"outcome": "ok", "invite": invite_record}
+        if outcome == "already_used":
+            return {"outcome": "already_used", "message": "This invite has already been used."}
+        return {"outcome": "not_found", "message": f"Host invite {body['invite_id']!r} was not found."}
+
+    async def answer_hosts_retire(self, verified: VerifiedFrame) -> dict[str, Any]:
+        refused = self._require_sender_role(verified, "gateway")
+        if refused is not None:
+            return refused
+        body = verified.raw["body"]
+        runtime = str(body["runtime"])
+        raw_reason = str(body.get("reason") or "decommissioned").strip()
+        revocation_reason = raw_reason if raw_reason in _REVOCATION_REASONS else "decommissioned"
+        actor = str(body["actor_person_id"])
+        now = self.clock()
+        async with self._issue_lock:
+            if self._joins.is_retired(runtime):
+                return {"outcome": "already_retired", "message": f"Host {runtime!r} is already retired."}
+            revoked_certs = await self._host_certificates_for_revocation(runtime, now)
+            has_approved = self._joins.approved_host(runtime) is not None
+            all_expected = read_expected_hosts(self.layout.trust_expected_hosts_path)
+            if not revoked_certs and not has_approved and runtime not in all_expected:
+                return {"outcome": "not_found", "message": f"Host {runtime!r} was not found."}
+        if revoked_certs:
+            await self.retire_host(runtime, reason=revocation_reason)
+        async with self._issue_lock:
+            self._joins.mark_host_retired(runtime, actor_person_id=actor, reason=raw_reason, now=now)
+            rev_epoch = int((self._revocations.get("body") or {}).get("revocation_epoch", 1))
+        return {
+            "outcome": "ok",
+            "runtime": runtime,
+            "retired_at": format_timestamp(now),
+            "revoked_certificate_ids": [str(cert.certificate_id) for cert in revoked_certs],
+            "revocation_epoch": rev_epoch,
+        }
 
     def _protocol_mismatch(self) -> dict[str, Any]:
         """The answer to a host on another pre-release contract: the digest this authority runs, and what to install."""
@@ -2156,7 +2345,136 @@ class InstallationAuthority:
         async with self._issue_lock:
             all_expected = read_expected_hosts(self.layout.trust_expected_hosts_path)
             self._sync_expected_bootstrap_keys(all_expected, now)
+            if self._joins.is_retired(runtime):
+                return {
+                    "outcome": "denied",
+                    "reason": "host_retired",
+                    "message": f"Host {runtime!r} has been retired by an administrator.",
+                }
             expected = all_expected.get(runtime)
+            effective_body: dict[str, Any] = dict(body)
+            approved_remote_tools: Optional[tuple[str, ...]] = None
+            raw_invite = body.get("invite")
+            if expected is None and (raw_invite is not None or str(body.get("deployment") or "local") != "local"):
+                requested_scope: dict[str, Any] = {
+                    "teams": list(body["teams"]),
+                    "roles": list(body["roles"]),
+                    "agent_types": list(body["agent_types"]),
+                    "session_limit": int(body["session_limit"]),
+                    "connection_class": str(body["connection_class"]),
+                    "deployment": str(body["deployment"]),
+                }
+                if "tools" in body and body["tools"] is not None:
+                    requested_scope["tools"] = list(body["tools"])
+                if raw_invite is not None:
+                    inv_check = self._joins.verify_invite_for_join(
+                        invite_id=str(raw_invite["invite_id"]),
+                        secret=str(raw_invite["secret"]),
+                        runtime=runtime,
+                        public_key=str(key["public_key"]),
+                        requested_scope=requested_scope,
+                        now=now,
+                    )
+                    if inv_check.status in {"invite_invalid", "invite_expired", "invite_used"}:
+                        return {
+                            "outcome": "denied",
+                            "reason": inv_check.status,
+                            "message": inv_check.message,
+                        }
+                    assert inv_check.invite is not None
+                    inv_id = str(inv_check.invite["invite_id"])
+                    if inv_check.status == "ok_pinned":
+                        self._joins.mark_invite_used(inv_id, runtime=runtime, public_key=str(key["public_key"]), now=now)
+                        self._joins.record_approved_host(
+                            runtime=runtime,
+                            key_id=str(key["key_id"]),
+                            public_key=str(key["public_key"]),
+                            scope=requested_scope,
+                            now=now,
+                            invite_id=inv_id,
+                            approved_by=str(inv_check.invite["created_by"]),
+                        )
+                        expected = self._approved_remote_expected(runtime)
+                        if "tools" in requested_scope:
+                            approved_remote_tools = tuple(requested_scope["tools"])
+                    else:
+                        pending = self._joins.open_or_reuse_pending_join(
+                            join_id=str(body["join_id"]),
+                            runtime=runtime,
+                            application_key=key,
+                            nats_public_key=join_nats_key,
+                            requested_scope=requested_scope,
+                            protocol=str(body["protocol"]),
+                            contract_sha256=str(body["contract_sha256"]),
+                            profile_sha256=str(body["profile_sha256"]),
+                            software=body.get("software"),
+                            now=now,
+                            invite_id=inv_id,
+                        )
+                        self._joins.mark_invite_pending_confirm(
+                            inv_id,
+                            runtime=runtime,
+                            public_key=str(key["public_key"]),
+                            join_id=str(pending["join_id"]),
+                        )
+                        return {
+                            "outcome": "pending",
+                            "join_id": pending["join_id"],
+                            "review_code": pending["review_code"],
+                            "retry_after_seconds": DEFAULT_RETRY_AFTER_SECONDS,
+                            "invite_id": inv_id,
+                        }
+                else:
+                    existing_join = self._joins.find_join_for_presentation(
+                        runtime=runtime,
+                        key_id=str(key["key_id"]),
+                        public_key=str(key["public_key"]),
+                        now=now,
+                    )
+                    if existing_join is not None and existing_join["state"] == "approved":
+                        expected = self._approved_remote_expected(runtime)
+                        approved_scope = existing_join.get("approved_scope") or existing_join["requested"]
+                        effective_body["teams"] = list(approved_scope["teams"])
+                        effective_body["roles"] = list(approved_scope["roles"])
+                        effective_body["agent_types"] = list(approved_scope["agent_types"])
+                        effective_body["session_limit"] = int(approved_scope["session_limit"])
+                        if "tools" in approved_scope and approved_scope["tools"] is not None:
+                            approved_remote_tools = tuple(approved_scope["tools"])
+                            effective_body["tools"] = list(approved_remote_tools)
+                    elif existing_join is not None and existing_join["state"] == "denied":
+                        return {
+                            "outcome": "denied",
+                            "reason": "not_approved",
+                            "message": str(existing_join.get("decision_note") or "This host join request was denied."),
+                        }
+                    else:
+                        bounds_err = validate_scope_bounds(requested_scope, known_teams=self._known_teams())
+                        if bounds_err is not None:
+                            reason = "team_not_allowed" if "team" in bounds_err.lower() else "role_not_allowed"
+                            return {"outcome": "denied", "reason": reason, "message": bounds_err}
+                        pending = self._joins.open_or_reuse_pending_join(
+                            join_id=str(body["join_id"]),
+                            runtime=runtime,
+                            application_key=key,
+                            nats_public_key=join_nats_key,
+                            requested_scope=requested_scope,
+                            protocol=str(body["protocol"]),
+                            contract_sha256=str(body["contract_sha256"]),
+                            profile_sha256=str(body["profile_sha256"]),
+                            software=body.get("software"),
+                            now=now,
+                        )
+                        return {
+                            "outcome": "pending",
+                            "join_id": pending["join_id"],
+                            "review_code": pending["review_code"],
+                            "retry_after_seconds": DEFAULT_RETRY_AFTER_SECONDS,
+                        }
+            elif expected is None:
+                expected = self._approved_remote_expected(runtime)
+            if approved_remote_tools is None and "tools" in effective_body and effective_body["tools"] is not None:
+                approved_remote_tools = tuple(str(t) for t in effective_body["tools"])
+            body = effective_body
             # verify_frame already refused a join presenting a revoked key (README "Joining").
             bootstrap_key = expected.bootstrap_nats_public_key if expected is not None else None
             if self._ledger.is_nats_key_revoked(join_nats_key) or self._ledger.is_bootstrap_nats_key(join_nats_key):
@@ -2313,7 +2631,8 @@ class InstallationAuthority:
                                              agent_types=tuple(body["agent_types"]), session_limit=int(body["session_limit"]),
                                              connection_class=str(body["connection_class"]), key_id=key["key_id"],
                                              public_key=key["public_key"], nats_public_key=join_nats_key,
-                                             deployment=str(body["deployment"]))
+                                             deployment=str(body["deployment"]),
+                                             tools=approved_remote_tools)
                 if request.profile_sha256() != body["profile_sha256"]:
                     self.logger.info("A join's profile digest differs from the profile granted; the certificate states the "
                                      "granted one. event=host_join_profile_differs runtime=%s", runtime)
@@ -2562,7 +2881,7 @@ class InstallationAuthority:
         async with self._issue_lock:
             all_expected = read_expected_hosts(self.layout.trust_expected_hosts_path)
             self._sync_expected_bootstrap_keys(all_expected, now)
-            expected = all_expected.get(certificate.runtime)
+            expected = all_expected.get(certificate.runtime) or self._approved_remote_expected(certificate.runtime)
 
             retry_key, body_sha256 = verified.frame.idempotency_key, _body_sha256(body)
             stored = self._ledger.renewal(retry_key, now)
@@ -2815,13 +3134,16 @@ class InstallationAuthority:
                 renew_pool_types,
             )
 
+        cert_tools = getattr(certificate, "tools", None)
+        kept_tools = tuple(sorted(cert_tools)) if cert_tools is not None else None
         request = CertificateRequest(runtime=certificate.runtime, teams=tuple(sorted(certificate.teams)),
                                      roles=tuple(sorted(certificate.roles)), agent_types=agent_types,
                                      session_limit=0 if full_give_up else certificate.session_limit,
                                      connection_class=certificate.connection_class,
                                      key_id=key["key_id"], public_key=key["public_key"],
                                      nats_public_key=target_nats_key,
-                                     deployment=expected.deployment if expected is not None else "local")
+                                     deployment=expected.deployment if expected is not None else "local",
+                                     tools=kept_tools)
         if request.profile_sha256() != body["profile_sha256"]:
             self.logger.info("A renewal asked for another profile than the one it keeps; the certificate states the "
                              "granted one. event=host_renewal_profile_differs runtime=%s", certificate.runtime)
