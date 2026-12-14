@@ -248,6 +248,17 @@ class PageProblems:
 
 
 @dataclass(frozen=True)
+class KnowledgeExportSnapshot:
+    """Point-in-time read-only snapshot of knowledge records for export."""
+
+    team_id: str
+    pages: tuple[KnowledgePage, ...]
+    notes_by_page_id: dict[str, tuple[KnowledgeNote, ...]]
+    revisions_by_page_id: dict[str, tuple[KnowledgeRevision, ...]]
+    redirects: dict[tuple[KnowledgeSpace, str], tuple[KnowledgeSpace, str]]
+
+
+@dataclass(frozen=True)
 class ConfirmedChange:
     """What a person's write or note stored, with the review kinds the person confirmed.
 

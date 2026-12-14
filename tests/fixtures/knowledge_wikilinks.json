@@ -1,0 +1,116 @@
+{
+  "cases": [
+    {
+      "name": "free_text_team_target",
+      "source_space": "team",
+      "text": "See [[GitHub Release Process]] before tagging.",
+      "expected_links": [
+        {
+          "raw": "[[GitHub Release Process]]",
+          "raw_target": "GitHub Release Process",
+          "label": "GitHub Release Process",
+          "target_space": "team",
+          "target_slug": "github-release-process"
+        }
+      ]
+    },
+    {
+      "name": "aliased_link",
+      "source_space": "team",
+      "text": "Follow [[GitHub Release Process|the release guide]].",
+      "expected_links": [
+        {
+          "raw": "[[GitHub Release Process|the release guide]]",
+          "raw_target": "GitHub Release Process",
+          "label": "the release guide",
+          "target_space": "team",
+          "target_slug": "github-release-process"
+        }
+      ]
+    },
+    {
+      "name": "bare_slug_stays_in_personal_space",
+      "source_space": "personal",
+      "text": "My [[roadmap]] notes.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "personal",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "team_prefix_from_personal_page",
+      "source_space": "personal",
+      "text": "Compare [[roadmap]] with [[team/roadmap|Team Roadmap]].",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "personal",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[team/roadmap|Team Roadmap]]",
+          "raw_target": "team/roadmap",
+          "label": "Team Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "team_page_cannot_link_to_personal_space",
+      "source_space": "team",
+      "text": "Private [[personal/diary]] and unknown [[other/page]] are ignored, [[home]] works.",
+      "expected_links": [
+        {
+          "raw": "[[home]]",
+          "raw_target": "home",
+          "label": "home",
+          "target_space": "team",
+          "target_slug": "home"
+        }
+      ]
+    },
+    {
+      "name": "inline_code_spans_ignored",
+      "source_space": "team",
+      "text": "Write `[[not-a-link]]` or `` `[[also-ignored]]` ``, then link [[real-page]].",
+      "expected_links": [
+        {
+          "raw": "[[real-page]]",
+          "raw_target": "real-page",
+          "label": "real-page",
+          "target_space": "team",
+          "target_slug": "real-page"
+        }
+      ]
+    },
+    {
+      "name": "fenced_code_blocks_ignored",
+      "source_space": "team",
+      "text": "Before [[before-page]]\n\n```markdown\n[[inside-backtick-fence]]\n```\n\n~~~text\n[[inside-tilde-fence]]\n~~~\n\nAfter [[after-page]]",
+      "expected_links": [
+        {
+          "raw": "[[before-page]]",
+          "raw_target": "before-page",
+          "label": "before-page",
+          "target_space": "team",
+          "target_slug": "before-page"
+        },
+        {
+          "raw": "[[after-page]]",
+          "raw_target": "after-page",
+          "label": "after-page",
+          "target_space": "team",
+          "target_slug": "after-page"
+        }
+      ]
+    }
+  ]
+}

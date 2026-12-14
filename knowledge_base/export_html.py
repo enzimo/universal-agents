@@ -1,0 +1,808 @@
+"""Self-contained offline static HTML wiki renderer for knowledge exports.
+
+Uses ``markdown-it-py`` with raw HTML disabled and an explicit URL scheme
+allowlist. Every generated HTML page carries a no-inline-script
+Content-Security-Policy meta header, stores index filter metadata strictly in
+escaped HTML text and ``data-*`` attributes, and ships a fixed ``assets/wiki.js``
+with zero interpolated content.
+"""
+
+from __future__ import annotations
+
+import html
+import posixpath
+import re
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock
+from markdown_it.rules_core import StateCore
+from markdown_it.rules_inline import StateInline
+from markdown_it.token import Token
+
+from knowledge_base.export_links import (
+    WIKILINK_RE,
+    PageTarget,
+    extract_wikilinks,
+    parse_wikilink_parts,
+    resolve_redirect_target,
+)
+from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
+
+if TYPE_CHECKING:
+    from knowledge_base.exporter import ExportBundle, ExportPage
+
+_INDEX_CSP = (
+    "default-src 'none'; style-src 'self'; script-src 'self'; "
+    "img-src 'self' https: http:; base-uri 'none'; form-action 'none'"
+)
+_PAGE_CSP = (
+    "default-src 'none'; style-src 'self'; script-src 'none'; "
+    "img-src 'self' https: http:; base-uri 'none'; form-action 'none'"
+)
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+_CALLOUT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)", re.IGNORECASE)
+_TASK_RE = re.compile(r"^\[( |x|X)\]\s+")
+_CALLOUT_LABELS: dict[str, str] = {
+    "note": "Note",
+    "tip": "Tip",
+    "important": "Important",
+    "warning": "Warning",
+    "caution": "Caution",
+}
+
+
+def is_safe_export_url(url: str) -> bool:
+    """Explicit URL scheme allowlist for static HTML exports (http, https, mailto, relative)."""
+
+    candidate = (url or "").strip()
+    if not candidate:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return False
+    if candidate.startswith("//"):
+        return False
+    parsed = urlsplit(candidate)
+    if not parsed.scheme:
+        return True
+    return parsed.scheme.lower() in _ALLOWED_URL_SCHEMES
+
+
+def _esc(value: str) -> str:
+    return html.escape(value or "", quote=True)
+
+
+def html_page_relpath(page: ExportPage) -> str:
+    """Relative POSIX path of one page's HTML file inside the static export."""
+
+    if page.status is PageStatus.ARCHIVED:
+        return f"pages/archived/{page.space.value}/{page.slug}.html"
+    return f"pages/{page.space.value}/{page.slug}.html"
+
+
+def _math_block_rule(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    pos = state.bMarks[start_line] + state.tShift[start_line]
+    maximum = state.eMarks[start_line]
+    first = state.src[pos:maximum].strip()
+    if not first.startswith("$$"):
+        return False
+    if first != "$$" and first.endswith("$$") and len(first) > 4:
+        if silent:
+            return True
+        token = state.push("offline_math_block", "div", 0)
+        token.content = first[2:-2].strip()
+        token.map = [start_line, start_line + 1]
+        state.line = start_line + 1
+        return True
+    if first != "$$":
+        return False
+    next_line = start_line + 1
+    found = False
+    while next_line < end_line:
+        line_pos = state.bMarks[next_line] + state.tShift[next_line]
+        line_max = state.eMarks[next_line]
+        if state.src[line_pos:line_max].strip() == "$$":
+            found = True
+            break
+        next_line += 1
+    if not found:
+        return False
+    if silent:
+        return True
+    lines = [
+        state.src[state.bMarks[idx] : state.eMarks[idx]]
+        for idx in range(start_line + 1, next_line)
+    ]
+    token = state.push("offline_math_block", "div", 0)
+    token.content = "\n".join(lines).strip()
+    token.map = [start_line, next_line + 1]
+    state.line = next_line + 1
+    return True
+
+
+def _find_inline_math_end(src: str, start: int, pos_max: int) -> int:
+    end = start
+    while end < pos_max:
+        ch = src[end]
+        if ch == "\n":
+            return -1
+        if ch == "$" and src[end - 1] != "\\":
+            return -1 if src[end - 1] in (" ", "\t") else end
+        end += 1
+    return -1
+
+
+def _inline_math_rule(state: StateInline, silent: bool) -> bool:
+    pos = state.pos
+    if state.src[pos] != "$" or (pos > 0 and state.src[pos - 1] == "\\"):
+        return False
+    if pos + 1 >= state.posMax or state.src[pos + 1] in ("$", " ", "\t", "\n"):
+        return False
+    end = _find_inline_math_end(state.src, pos + 1, state.posMax)
+    if end == -1 or end == pos + 1:
+        return False
+    if not silent:
+        token = state.push("offline_math_inline", "code", 0)
+        token.content = state.src[pos + 1 : end]
+    state.pos = end + 1
+    return True
+
+
+def _wikilink_inline_rule(state: StateInline, silent: bool) -> bool:
+    if state.src[state.pos : state.pos + 2] != "[[":
+        return False
+    match = WIKILINK_RE.match(state.src, state.pos)
+    if match is None:
+        return False
+    if not silent:
+        token = state.push("wikilink", "", 0)
+        token.meta = {
+            "raw": match.group(0),
+            "raw_target": match.group(1),
+            "raw_label": match.group(2),
+        }
+    state.pos = match.end()
+    return True
+
+
+def _rewrite_callouts_core(state: StateCore) -> None:
+    tokens = state.tokens
+    index = 0
+    while index < len(tokens):
+        if tokens[index].type != "blockquote_open":
+            index += 1
+            continue
+        if (
+            index + 2 < len(tokens)
+            and tokens[index + 1].type == "paragraph_open"
+            and tokens[index + 2].type == "inline"
+        ):
+            inline_token = tokens[index + 2]
+            match = _CALLOUT_RE.match(inline_token.content or "")
+            if match:
+                kind = match.group(1).lower()
+                tokens[index].attrJoin("class", f"callout callout-{kind}")
+                title_token = Token("callout_title", "div", 0)
+                title_token.content = _CALLOUT_LABELS.get(kind, kind.title())
+                stripped = inline_token.content[match.end() :]
+                inline_token.content = stripped
+                if inline_token.children:
+                    _strip_prefix_from_children(inline_token.children, match.end())
+                tokens.insert(index + 1, title_token)
+                index += 2
+                continue
+        index += 1
+
+
+def _strip_prefix_from_children(children: list[Token], chars_to_strip: int) -> None:
+    remaining = chars_to_strip
+    while children and remaining > 0:
+        first = children[0]
+        if first.type == "softbreak":
+            children.pop(0)
+            remaining -= 1
+            continue
+        if first.type != "text":
+            break
+        text = first.content or ""
+        if len(text) <= remaining:
+            remaining -= len(text)
+            children.pop(0)
+        else:
+            first.content = text[remaining:]
+            remaining = 0
+
+
+def _rewrite_tasks_core(state: StateCore) -> None:
+    tokens = state.tokens
+    for index, token in enumerate(tokens):
+        if token.type != "list_item_open":
+            continue
+        if (
+            index + 2 < len(tokens)
+            and tokens[index + 1].type == "paragraph_open"
+            and tokens[index + 2].type == "inline"
+        ):
+            inline_token = tokens[index + 2]
+            match = _TASK_RE.match(inline_token.content or "")
+            if not match:
+                continue
+            checked = match.group(1).lower() == "x"
+            token.attrJoin("class", "task-item")
+            inline_token.content = inline_token.content[match.end() :]
+            if inline_token.children:
+                _strip_prefix_from_children(inline_token.children, match.end())
+                badge = Token("offline_task_box", "span", 0)
+                badge.meta = {"checked": checked}
+                inline_token.children.insert(0, badge)
+
+
+def _render_math_block(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    return (
+        '<div class="offline-block offline-math">'
+        '<div class="offline-block-label">LaTeX math (source)</div>'
+        f'<pre><code class="language-latex">{_esc(tokens[idx].content)}</code></pre>'
+        "</div>\n"
+    )
+
+
+def _render_math_inline(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    return f'<code class="offline-inline-math" title="LaTeX math">{_esc(tokens[idx].content)}</code>'
+
+
+def _render_callout_title(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    return f'<div class="callout-title">{_esc(tokens[idx].content)}</div>\n'
+
+
+def _render_task_box(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    checked = bool((tokens[idx].meta or {}).get("checked"))
+    if checked:
+        return '<span class="task-box task-box-checked" aria-label="Completed">&#9745;</span> '
+    return '<span class="task-box" aria-label="Open">&#9744;</span> '
+
+
+def _render_wikilink(tokens: Any, idx: int, _options: Any, env: Any) -> str:
+    meta = tokens[idx].meta or {}
+    source_space: KnowledgeSpace = env["source_space"]
+    current_rel: str = env["current_rel"]
+    html_paths: Mapping[PageTarget, str] = env["html_paths"]
+    redirects: Mapping[PageTarget, PageTarget] = env["redirects"]
+    parsed = parse_wikilink_parts(
+        source_space,
+        str(meta.get("raw_target") or ""),
+        meta.get("raw_label"),
+        raw=str(meta.get("raw") or ""),
+    )
+    if parsed is None:
+        return _esc(str(meta.get("raw") or ""))
+    resolved = resolve_redirect_target(
+        source_space,
+        (parsed.target_space, parsed.target_slug),
+        redirects,
+    )
+    target_rel = html_paths.get(resolved)
+    if target_rel is None:
+        return (
+            '<span class="wikilink wikilink-missing" title="Page not in this export">'
+            f"{_esc(parsed.label)}</span>"
+        )
+    href = posixpath.relpath(target_rel, posixpath.dirname(current_rel))
+    return f'<a class="wikilink" href="{_esc(href)}">{_esc(parsed.label)}</a>'
+
+
+def _make_fence_renderer(default_fence: Any) -> Any:
+    def _render_fence(tokens: Any, idx: int, options: Any, env: Any) -> str:
+        token = tokens[idx]
+        info = (token.info or "").strip().split(None, 1)[0].lower() if token.info else ""
+        if info == "mermaid":
+            return (
+                '<div class="offline-block offline-mermaid">'
+                '<div class="offline-block-label">Mermaid diagram (source)</div>'
+                f'<pre><code class="language-mermaid">{_esc(token.content)}</code></pre>'
+                "</div>\n"
+            )
+        if default_fence is not None:
+            return default_fence(tokens, idx, options, env)
+        return f"<pre><code>{_esc(token.content)}</code></pre>\n"
+
+    return _render_fence
+
+
+def _make_link_open_renderer(md: MarkdownIt) -> Any:
+    def _render_link_open(tokens: Any, idx: int, options: Any, env: Any) -> str:
+        token = tokens[idx]
+        href = str(token.attrGet("href") or "")
+        if urlsplit(href).scheme.lower() in _ALLOWED_URL_SCHEMES:
+            token.attrSet("rel", "noopener noreferrer")
+        return md.renderer.renderToken(tokens, idx, options, env)
+
+    return _render_link_open
+
+
+def _build_markdown_renderer() -> MarkdownIt:
+    md = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough")
+    md.validateLink = is_safe_export_url
+    md.block.ruler.before("fence", "offline_math_block", _math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
+    md.inline.ruler.before("link", "wikilink", _wikilink_inline_rule)
+    md.inline.ruler.before("link", "offline_math_inline", _inline_math_rule)
+    md.core.ruler.after("inline", "ua_callouts", _rewrite_callouts_core)
+    md.core.ruler.after("ua_callouts", "ua_tasks", _rewrite_tasks_core)
+
+    md.renderer.rules["fence"] = _make_fence_renderer(md.renderer.rules.get("fence"))
+    md.renderer.rules["offline_math_block"] = _render_math_block
+    md.renderer.rules["offline_math_inline"] = _render_math_inline
+    md.renderer.rules["callout_title"] = _render_callout_title
+    md.renderer.rules["offline_task_box"] = _render_task_box
+    md.renderer.rules["wikilink"] = _render_wikilink
+    md.renderer.rules["link_open"] = _make_link_open_renderer(md)
+    return md
+
+
+_MD_RENDERER = _build_markdown_renderer()
+
+
+def render_markdown_to_static_html(
+    body: str,
+    *,
+    source_space: KnowledgeSpace,
+    current_rel: str,
+    html_paths: Mapping[PageTarget, str],
+    redirects: Mapping[PageTarget, PageTarget],
+) -> str:
+    """Render one knowledge page's Markdown body into safe offline HTML."""
+
+    env = {
+        "source_space": source_space,
+        "current_rel": current_rel,
+        "html_paths": html_paths,
+        "redirects": redirects,
+    }
+    return _MD_RENDERER.render(body or "", env)
+
+
+def _compute_backlinks(
+    bundle: ExportBundle,
+    html_paths: Mapping[PageTarget, str],
+) -> dict[PageTarget, list[ExportPage]]:
+    backlinks: dict[PageTarget, list[ExportPage]] = {}
+    for page in bundle.pages:
+        source_key = (page.space, page.slug)
+        seen_targets: set[PageTarget] = set()
+        for link in extract_wikilinks(page.space, page.body):
+            resolved = resolve_redirect_target(
+                page.space,
+                (link.target_space, link.target_slug),
+                bundle.redirects,
+            )
+            if resolved == source_key or resolved in seen_targets or resolved not in html_paths:
+                continue
+            seen_targets.add(resolved)
+            backlinks.setdefault(resolved, []).append(page)
+    for items in backlinks.values():
+        items.sort(key=lambda item: (item.space.value, item.title.lower(), item.slug))
+    return backlinks
+
+
+def _render_manifest_banner(bundle: ExportBundle) -> str:
+    parts = [
+        f"Team <strong>{_esc(bundle.team_id)}</strong>",
+        f"Scope <strong>{_esc(bundle.space.value)}</strong>",
+        f"Pages <strong>{len(bundle.pages)}</strong>",
+        f"Exported <strong>{_esc(bundle.exported_at_utc)}</strong>",
+    ]
+    banner = f'<p class="export-meta">{" &middot; ".join(parts)}</p>'
+    if bundle.truncated:
+        limit_text = str(bundle.page_limit) if bundle.page_limit is not None else str(len(bundle.pages))
+        total_hint = (
+            f" of {bundle.total_available_pages}"
+            if bundle.total_available_pages is not None
+            else ""
+        )
+        banner += (
+            '<div class="truncation-notice" role="status">'
+            f"This export was cut short at the {limit_text}-page limit "
+            f"({len(bundle.pages)}{total_hint} pages included). "
+            "Use the offline CLI exporter (<code>assistant_cli knowledge export</code>) for a complete archive."
+            "</div>"
+        )
+    return banner
+
+
+def _render_index_html(bundle: ExportBundle, html_paths: Mapping[PageTarget, str]) -> str:
+    items_html: list[str] = []
+    for page in bundle.pages:
+        rel = html_paths[(page.space, page.slug)]
+        tags_html = "".join(f'<span class="tag">{_esc(tag)}</span>' for tag in page.tags)
+        search_blob = " ".join(
+            [page.title, page.slug, page.summary, page.page_type, " ".join(page.tags)]
+        ).lower()
+        archived_badge = (
+            '<span class="badge badge-archived">archived</span>'
+            if page.status is PageStatus.ARCHIVED
+            else ""
+        )
+        summary_html = f'<p class="card-summary">{_esc(page.summary)}</p>' if page.summary else ""
+        items_html.append(
+            "<li class=\"page-item\" "
+            f'data-space="{_esc(page.space.value)}" '
+            f'data-status="{_esc(page.status.value)}" '
+            f'data-type="{_esc(page.page_type)}" '
+            f'data-search="{_esc(search_blob)}">'
+            f'<div class="card-head">'
+            f'<a class="card-title" href="{_esc(rel)}">{_esc(page.title)}</a>'
+            f'<span class="badge">{_esc(page.space.value)}</span>'
+            f'<span class="badge badge-muted">{_esc(page.page_type)}</span>'
+            f"{archived_badge}"
+            "</div>"
+            f"{summary_html}"
+            f'<div class="card-foot"><span>Rev {page.revision} &middot; {_esc(page.updated_at_utc)} &middot; {_esc(page.updated_by)}</span>'
+            f'<span class="tags">{tags_html}</span></div>'
+            "</li>"
+        )
+
+    list_content = "\n".join(items_html) or '<li class="empty-state">No pages in this export.</li>'
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{_INDEX_CSP}">
+<title>Knowledge Export &mdash; {_esc(bundle.team_id)}</title>
+<link rel="stylesheet" href="assets/wiki.css">
+<script src="assets/wiki.js" defer></script>
+</head>
+<body>
+<main class="shell">
+  <header class="index-header">
+    <h1>Knowledge Base Export</h1>
+    {_render_manifest_banner(bundle)}
+  </header>
+  <section class="controls" aria-label="Filter pages">
+    <input id="wiki-search" type="search" placeholder="Filter by title, slug, tag, or summary..." autocomplete="off">
+    <div class="filter-group" role="group" aria-label="Space filter">
+      <button type="button" class="filter-btn is-active" data-filter-space="all">All spaces</button>
+      <button type="button" class="filter-btn" data-filter-space="team">Team</button>
+      <button type="button" class="filter-btn" data-filter-space="personal">Personal</button>
+    </div>
+    <span id="wiki-count" class="result-count">{len(bundle.pages)} pages</span>
+  </section>
+  <ul id="wiki-list" class="page-list">
+{list_content}
+  </ul>
+</main>
+</body>
+</html>
+"""
+
+
+def _render_page_html(
+    bundle: ExportBundle,
+    page: ExportPage,
+    *,
+    current_rel: str,
+    html_paths: Mapping[PageTarget, str],
+    backlinks: list[ExportPage],
+) -> str:
+    current_dir = posixpath.dirname(current_rel)
+    index_href = posixpath.relpath("index.html", current_dir)
+    css_href = posixpath.relpath("assets/wiki.css", current_dir)
+    rendered_body = render_markdown_to_static_html(
+        page.body,
+        source_space=page.space,
+        current_rel=current_rel,
+        html_paths=html_paths,
+        redirects=bundle.redirects,
+    )
+    tags_html = "".join(f'<span class="tag">{_esc(tag)}</span>' for tag in page.tags)
+    archived_banner = (
+        '<div class="archived-banner">This page is archived.</div>'
+        if page.status is PageStatus.ARCHIVED
+        else ""
+    )
+    summary_html = f'<p class="page-summary">{_esc(page.summary)}</p>' if page.summary else ""
+
+    backlinks_html = ""
+    if backlinks:
+        links = "".join(
+            f'<li><a href="{_esc(posixpath.relpath(html_paths[(src.space, src.slug)], current_dir))}">'
+            f"{_esc(src.title)}</a> "
+            f'<span class="badge badge-muted">{_esc(src.space.value)}</span></li>'
+            for src in backlinks
+        )
+        backlinks_html = f'<section class="page-section"><h2>Linked from</h2><ul class="backlinks">{links}</ul></section>'
+
+    notes_html = ""
+    if bundle.include_notes and page.notes:
+        note_items = "".join(
+            f'<li><div class="note-meta"><strong>{_esc(note.author)}</strong> '
+            f"&middot; {_esc(note.created_at_utc)}</div>"
+            f'<p class="note-body">{_esc(note.body)}</p></li>'
+            for note in page.notes
+        )
+        notes_html = f'<section class="page-section"><h2>Open notes</h2><ul class="notes-list">{note_items}</ul></section>'
+
+    history_html = ""
+    if bundle.include_history and page.revisions:
+        rev_items = "".join(
+            f'<li><strong>Rev {rev.revision}</strong> ({_esc(rev.change_kind)}) &middot; '
+            f"{_esc(rev.author)} &middot; {_esc(rev.created_at_utc)}"
+            + (f" &mdash; {_esc(rev.change_summary)}" if rev.change_summary else "")
+            + "</li>"
+            for rev in reversed(page.revisions)
+        )
+        history_html = (
+            f'<section class="page-section"><h2>Revision history</h2>'
+            f'<ul class="history-list">{rev_items}</ul></section>'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{_PAGE_CSP}">
+<title>{_esc(page.title)} &mdash; Knowledge Export</title>
+<link rel="stylesheet" href="{_esc(css_href)}">
+</head>
+<body>
+<main class="shell article-shell">
+  <nav class="breadcrumb"><a href="{_esc(index_href)}">&larr; All pages</a></nav>
+  <article class="article">
+    <header class="article-header">
+      <div class="article-badges">
+        <span class="badge">{_esc(page.space.value)}</span>
+        <span class="badge badge-muted">{_esc(page.page_type)}</span>
+        <span class="badge badge-muted">rev {page.revision}</span>
+      </div>
+      <h1>{_esc(page.title)}</h1>
+      {archived_banner}
+      {summary_html}
+      <p class="article-meta">Updated {_esc(page.updated_at_utc)} by {_esc(page.updated_by)} &middot; Slug <code>{_esc(page.slug)}</code></p>
+      <div class="tags">{tags_html}</div>
+    </header>
+    <div class="article-body">
+{rendered_body}
+    </div>
+    {backlinks_html}
+    {notes_html}
+    {history_html}
+  </article>
+</main>
+</body>
+</html>
+"""
+
+
+_STATIC_WIKI_CSS = """\
+:root {
+  color-scheme: light dark;
+  --bg: #faf9f6;
+  --surface: #ffffff;
+  --text: #1f1f1c;
+  --muted: #5d5c56;
+  --border: #e5e2d9;
+  --accent: #2557a7;
+  --missing: #b42318;
+  --code-bg: #f3f1eb;
+  --callout-bg: #f4f6fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161614;
+    --surface: #1e1e1b;
+    --text: #ecebe4;
+    --muted: #a1a098;
+    --border: #31312b;
+    --accent: #7aa7ff;
+    --missing: #f97066;
+    --code-bg: #252521;
+    --callout-bg: #1d2433;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.65;
+}
+.shell {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 2.5rem 1.5rem 4rem;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.export-meta, .article-meta, .result-count, .note-meta {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.truncation-notice, .archived-banner {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid #b54708;
+  background: var(--surface);
+  border-radius: 6px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+  margin: 1.5rem 0;
+}
+#wiki-search {
+  flex: 1 1 240px;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.95rem;
+}
+.filter-group { display: flex; gap: 0.35rem; }
+.filter-btn {
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.filter-btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.page-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.75rem; }
+.page-item {
+  padding: 1rem 1.15rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.page-item[hidden] { display: none; }
+.card-head { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.card-title { font-weight: 600; font-size: 1.05rem; }
+.card-summary, .page-summary { margin: 0.4rem 0 0.6rem; color: var(--muted); }
+.card-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem; font-size: 0.85rem; color: var(--muted); }
+.badge, .tag {
+  display: inline-block;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  border: 1px solid var(--border);
+}
+.badge-muted { color: var(--muted); }
+.badge-archived { color: #b54708; }
+.tags { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.breadcrumb { margin-bottom: 1.25rem; font-size: 0.9rem; }
+.article-header h1 { margin: 0.35rem 0 0.5rem; font-size: 2rem; line-height: 1.25; }
+.article-body { margin-top: 1.75rem; }
+.article-body pre {
+  padding: 0.9rem 1rem;
+  background: var(--code-bg);
+  border-radius: 6px;
+  overflow-x: auto;
+}
+.article-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+  background: var(--code-bg);
+  padding: 0.1rem 0.3rem;
+  border-radius: 4px;
+}
+.article-body pre code { background: none; padding: 0; }
+.article-body table { width: 100%; border-collapse: collapse; margin: 1.25rem 0; }
+.article-body th, .article-body td {
+  border: 1px solid var(--border);
+  padding: 0.5rem 0.7rem;
+  text-align: left;
+}
+.article-body blockquote {
+  margin: 1rem 0;
+  padding: 0.75rem 1rem;
+  border-left: 3px solid var(--border);
+  background: var(--callout-bg);
+  border-radius: 0 6px 6px 0;
+}
+.callout-title { font-weight: 700; margin-bottom: 0.35rem; }
+.callout-warning, .callout-caution { border-left-color: #b54708; }
+.callout-tip { border-left-color: #16794f; }
+.callout-note, .callout-important { border-left-color: var(--accent); }
+.wikilink-missing { color: var(--missing); border-bottom: 1px dashed var(--missing); }
+.offline-block {
+  margin: 1rem 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.offline-block-label {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.offline-block pre { margin: 0; border-radius: 0; }
+.task-item { list-style: none; }
+.page-section { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
+"""
+
+_STATIC_WIKI_JS = """\
+(function () {
+  "use strict";
+  var search = document.getElementById("wiki-search");
+  var list = document.getElementById("wiki-list");
+  var countEl = document.getElementById("wiki-count");
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-filter-space]"));
+  if (!list) return;
+  var items = Array.prototype.slice.call(list.querySelectorAll(".page-item"));
+  var activeSpace = "all";
+
+  function applyFilter() {
+    var query = search ? search.value.trim().toLowerCase() : "";
+    var visible = 0;
+    items.forEach(function (item) {
+      var space = item.getAttribute("data-space") || "";
+      var haystack = item.getAttribute("data-search") || "";
+      var spaceOk = activeSpace === "all" || space === activeSpace;
+      var queryOk = !query || haystack.indexOf(query) !== -1;
+      var show = spaceOk && queryOk;
+      item.hidden = !show;
+      if (show) visible += 1;
+    });
+    if (countEl) {
+      countEl.textContent = visible + (visible === 1 ? " page" : " pages");
+    }
+  }
+
+  if (search) {
+    search.addEventListener("input", applyFilter);
+  }
+  buttons.forEach(function (button) {
+    button.addEventListener("click", function () {
+      activeSpace = button.getAttribute("data-filter-space") || "all";
+      buttons.forEach(function (other) {
+        other.classList.toggle("is-active", other === button);
+      });
+      applyFilter();
+    });
+  });
+})();
+"""
+
+
+def render_static_html_files(
+    bundle: ExportBundle,
+    *,
+    manifest_bytes: bytes,
+) -> dict[str, bytes]:
+    """Build the complete static HTML wiki file map (relative POSIX path -> UTF-8 bytes)."""
+
+    html_paths: dict[PageTarget, str] = {
+        (page.space, page.slug): html_page_relpath(page) for page in bundle.pages
+    }
+    backlinks = _compute_backlinks(bundle, html_paths)
+
+    files: dict[str, bytes] = {
+        "index.html": _render_index_html(bundle, html_paths).encode("utf-8"),
+        "manifest.json": manifest_bytes,
+        "assets/wiki.css": _STATIC_WIKI_CSS.encode("utf-8"),
+        "assets/wiki.js": _STATIC_WIKI_JS.encode("utf-8"),
+    }
+    for page in bundle.pages:
+        rel = html_paths[(page.space, page.slug)]
+        files[rel] = _render_page_html(
+            bundle,
+            page,
+            current_rel=rel,
+            html_paths=html_paths,
+            backlinks=backlinks.get((page.space, page.slug), []),
+        ).encode("utf-8")
+    return files
