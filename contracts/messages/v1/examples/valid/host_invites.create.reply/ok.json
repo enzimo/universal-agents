@@ -1,0 +1,59 @@
+{
+  "protocol": "1.1",
+  "kind": "host_invites.create.reply",
+  "message_id": "01928f3a-7b2c-7738-8000-000000000738",
+  "idempotency_key": "host_invites.create.reply:WLkf8F5MvKZ_XVBJYwYJJTn7f-xUVh-zmB8GIjYUFeo",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7737-8000-000000000737",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "invite": {
+      "invite_id": "invite_1",
+      "scope": {
+        "teams": [
+          "team_example"
+        ],
+        "roles": [
+          "worker_host"
+        ],
+        "agent_types": [
+          "researcher"
+        ],
+        "session_limit": 8,
+        "connection_class": "intermittent",
+        "tools": [
+          "fn:files",
+          "fn:web_research"
+        ],
+        "deployment": "operator_managed"
+      },
+      "pinned_public_key_sha256": "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA",
+      "state": "active",
+      "created_by": "person_ref_admin_1",
+      "note": "Remote sensor host onboarding",
+      "created_at": "2026-10-22T04:29:00.000Z",
+      "expires_at": "2026-10-22T05:29:00.000Z"
+    },
+    "secret": "invsec_0123456789abcdef0123456789"
+  },
+  "causation_id": "01928f3a-7b2c-7737-8000-000000000737",
+  "body_digest": "le2lniRBx3TZNMujdmiDzzyzaesDamzl7-UmXrmxaNQ",
+  "signature": "kPdZQCK9-D-wfgISQBoG8a3Vf-BLVPAFqwzllh8zH409XDL3JQO2dr7llkEuXR2wBp_gtesLM1nyadiTCZxcDA"
+}

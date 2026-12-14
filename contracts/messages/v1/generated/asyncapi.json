@@ -85,11 +85,32 @@
     "install_svc": {
       "address": "ua.v1._install.{sender}.svc",
       "messages": {
+        "host_invites_create": {
+          "$ref": "#/components/messages/host_invites_create"
+        },
+        "host_invites_list": {
+          "$ref": "#/components/messages/host_invites_list"
+        },
+        "host_invites_revoke": {
+          "$ref": "#/components/messages/host_invites_revoke"
+        },
         "host_join": {
           "$ref": "#/components/messages/host_join"
         },
+        "host_joins_decide": {
+          "$ref": "#/components/messages/host_joins_decide"
+        },
+        "host_joins_list": {
+          "$ref": "#/components/messages/host_joins_list"
+        },
+        "host_joins_recommend": {
+          "$ref": "#/components/messages/host_joins_recommend"
+        },
         "host_renew": {
           "$ref": "#/components/messages/host_renew"
+        },
+        "hosts_retire": {
+          "$ref": "#/components/messages/hosts_retire"
         }
       },
       "parameters": {
@@ -143,11 +164,32 @@
         "heartbeat_items_update_reply": {
           "$ref": "#/components/messages/heartbeat_items_update_reply"
         },
+        "host_invites_create_reply": {
+          "$ref": "#/components/messages/host_invites_create_reply"
+        },
+        "host_invites_list_reply": {
+          "$ref": "#/components/messages/host_invites_list_reply"
+        },
+        "host_invites_revoke_reply": {
+          "$ref": "#/components/messages/host_invites_revoke_reply"
+        },
         "host_join_reply": {
           "$ref": "#/components/messages/host_join_reply"
         },
+        "host_joins_decide_reply": {
+          "$ref": "#/components/messages/host_joins_decide_reply"
+        },
+        "host_joins_list_reply": {
+          "$ref": "#/components/messages/host_joins_list_reply"
+        },
+        "host_joins_recommend_reply": {
+          "$ref": "#/components/messages/host_joins_recommend_reply"
+        },
         "host_renew_reply": {
           "$ref": "#/components/messages/host_renew_reply"
+        },
+        "hosts_retire_reply": {
+          "$ref": "#/components/messages/hosts_retire_reply"
         },
         "intent_set_reply": {
           "$ref": "#/components/messages/intent_set_reply"
@@ -1802,6 +1844,135 @@
           ]
         }
       },
+      "host_invites_create": {
+        "name": "host_invites.create",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.create.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.create"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator creates a short-lived single-use remote host join invite (key-pinned auto-admit or unpinned Inbox confirm)."
+      },
+      "host_invites_create_reply": {
+        "name": "host_invites.create.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.create.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.create.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "host_invites_list": {
+        "name": "host_invites.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.list.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator lists remote host join invites (metadata only, never secrets)."
+      },
+      "host_invites_list_reply": {
+        "name": "host_invites.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "host_invites_revoke": {
+        "name": "host_invites.revoke",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.revoke.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.revoke"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator revokes an unused remote host join invite."
+      },
+      "host_invites_revoke_reply": {
+        "name": "host_invites.revoke.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_invites.revoke.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_invites.revoke.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
       "host_join": {
         "name": "host.join",
         "payload": {
@@ -1845,6 +2016,135 @@
           ]
         }
       },
+      "host_joins_decide": {
+        "name": "host_joins.decide",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.decide.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.decide"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator approves (optionally narrowing scope) or denies a pending remote host join request."
+      },
+      "host_joins_decide_reply": {
+        "name": "host_joins.decide.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.decide.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.decide.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "host_joins_list": {
+        "name": "host_joins.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.list.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "List pending and recent remote host join requests for the administrator Inbox or TeamLead review."
+      },
+      "host_joins_list_reply": {
+        "name": "host_joins.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "host_joins_recommend": {
+        "name": "host_joins.recommend",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.recommend.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.recommend"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "TeamLead attaches a read-only recommendation to a pending remote host join without altering keys or requested scope."
+      },
+      "host_joins_recommend_reply": {
+        "name": "host_joins.recommend.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/host_joins.recommend.reply.schema.json"
+                },
+                "kind": {
+                  "const": "host_joins.recommend.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
       "host_renew": {
         "name": "host.renew",
         "payload": {
@@ -1881,6 +2181,49 @@
                 },
                 "kind": {
                   "const": "host.renew.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "hosts_retire": {
+        "name": "hosts.retire",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/hosts.retire.schema.json"
+                },
+                "kind": {
+                  "const": "hosts.retire"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator permanently retires a host, revoking its certificates and NATS keys so tasks can be reassigned immediately."
+      },
+      "hosts_retire_reply": {
+        "name": "hosts.retire.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/hosts.retire.reply.schema.json"
+                },
+                "kind": {
+                  "const": "hosts.retire.reply"
                 }
               },
               "type": "object"
@@ -6073,7 +6416,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.0"
+    "version": "1.1"
   },
   "operations": {
     "receive_access_decision_agent": {
@@ -6556,6 +6899,69 @@
         ]
       }
     },
+    "receive_host_invites_create_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_create"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_create_reply"
+          }
+        ]
+      }
+    },
+    "receive_host_invites_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_host_invites_revoke_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_revoke_reply"
+          }
+        ]
+      }
+    },
     "receive_host_join_installation_service": {
       "action": "receive",
       "channel": {
@@ -6577,6 +6983,69 @@
         ]
       }
     },
+    "receive_host_joins_decide_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_decide_reply"
+          }
+        ]
+      }
+    },
+    "receive_host_joins_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_host_joins_recommend_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_recommend_reply"
+          }
+        ]
+      }
+    },
     "receive_host_renew_installation_service": {
       "action": "receive",
       "channel": {
@@ -6594,6 +7063,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/host_renew_reply"
+          }
+        ]
+      }
+    },
+    "receive_hosts_retire_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/hosts_retire"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/hosts_retire_reply"
           }
         ]
       }
@@ -9387,6 +9877,69 @@
         ]
       }
     },
+    "send_host_invites_create_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_create"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_create_reply"
+          }
+        ]
+      }
+    },
+    "send_host_invites_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_list_reply"
+          }
+        ]
+      }
+    },
+    "send_host_invites_revoke_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_invites_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_invites_revoke_reply"
+          }
+        ]
+      }
+    },
     "send_host_join_installation_service": {
       "action": "send",
       "channel": {
@@ -9408,6 +9961,69 @@
         ]
       }
     },
+    "send_host_joins_decide_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_decide_reply"
+          }
+        ]
+      }
+    },
+    "send_host_joins_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_list_reply"
+          }
+        ]
+      }
+    },
+    "send_host_joins_recommend_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/host_joins_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/host_joins_recommend_reply"
+          }
+        ]
+      }
+    },
     "send_host_renew_installation_service": {
       "action": "send",
       "channel": {
@@ -9425,6 +10041,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/host_renew_reply"
+          }
+        ]
+      }
+    },
+    "send_hosts_retire_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/hosts_retire"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/hosts_retire_reply"
           }
         ]
       }
