@@ -1,4 +1,4 @@
-"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C22)."""
+"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C27)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from knowledge_base.export_offline import (
     EXPORT_MARKER_FILENAME,
     collect_export_bundle_from_storage,
     collect_offline_export_bundle,
+    export_knowledge_offline,
     write_export_directory,
     write_export_zip_file,
 )
@@ -32,6 +33,7 @@ from knowledge_base.exporter import (
     ExportFormat,
     ExportOptions,
     ExportPage,
+    ExportSizeLimitError,
     ExportSpace,
     KnowledgeExportError,
     build_export_zip_bytes,
@@ -518,6 +520,7 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
                 '[bad data](data:text/html,<script>alert(6)</script>)\n\n'
                 '![bad img](javascript:alert(7))\n\n'
                 '![Architecture diagram](https://tracker.example.com/pixel.png)\n\n'
+                '[![build](https://ci.example.com/badge.svg)](https://ci.example.com/run)\n\n'
                 '[safe link](https://example.com/docs)\n\n'
                 'Wikilink [[roadmap|<script>alert(8)</script>]] and missing [[<script>alert(9)</script>]].'
             ),
@@ -571,9 +574,13 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
             super().__init__()
             self.relpath = relpath
             self.scripts: list[dict[str, str | None]] = []
+            self._link_depth = 0
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             attr_map = dict(attrs)
+            if tag == "a":
+                self._link_depth += 1
+                assert self._link_depth == 1, f"Nested <a> tag in {self.relpath}"
             if tag == "script":
                 self.scripts.append(attr_map)
             if tag == "img":
@@ -587,6 +594,10 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
                     assert not low.startswith(("javascript:", "vbscript:", "data:")), (
                         f"Unsafe URL {val!r} in {self.relpath}"
                     )
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "a" and self._link_depth > 0:
+                self._link_depth -= 1
 
     for relpath, raw_bytes in files.items():
         if not relpath.endswith(".html"):
@@ -634,6 +645,11 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
     assert (
         '<a class="offline-image-link" href="https://tracker.example.com/pixel.png" rel="noopener noreferrer">'
         "Image: Architecture diagram</a>"
+    ) in xss_html
+    # Badge image wrapped in a link keeps the outer link target with no nested anchor (C24).
+    assert (
+        '<a href="https://ci.example.com/run" rel="noopener noreferrer">'
+        '<span class="offline-image-inline">Image: build</span></a>'
     ) in xss_html
     assert "<img" not in xss_html
 
@@ -810,8 +826,11 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     assert user_note.read_text(encoding="utf-8") == "# My local note\n"
     assert (obsidian_dir / "app.json").is_file()
 
-    # 7. Once the user moves their own note out, --overwrite replaces exported files and carries .obsidian across!
+    # 7. OS metadata files (.DS_Store, Thumbs.db, desktop.ini) do not block --overwrite and are not carried over (C26).
     user_note.unlink()
+    (export_dir / ".DS_Store").write_bytes(b"finder")
+    (export_dir / "team" / "Thumbs.db").write_bytes(b"thumbs")
+    (export_dir / "desktop.ini").write_bytes(b"desktop")
     write_export_directory(
         {"README.md": b"v2", "team/kept.md": b"kept-v2"},
         export_dir,
@@ -820,7 +839,15 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     assert (export_dir / "README.md").read_bytes() == b"v2"
     assert (export_dir / "team" / "kept.md").read_bytes() == b"kept-v2"
     assert not (export_dir / "team" / "old-page.md").exists()
+    assert not (export_dir / ".DS_Store").exists()
+    assert not (export_dir / "team" / "Thumbs.db").exists()
+    assert not (export_dir / "desktop.ini").exists()
     assert (export_dir / ".obsidian" / "app.json").read_text(encoding="utf-8") == '{"livePreview": true}\n'
+
+    # Symlink disguised with an OS metadata filename is still refused.
+    (export_dir / ".DS_Store").symlink_to(export_dir / "README.md")
+    with pytest.raises(KnowledgeExportError, match=".DS_Store"):
+        write_export_directory({"README.md": b"v3"}, export_dir, overwrite=True)
 
 
 def test_zip_writer_rejects_bad_slugs_size_cap_and_symlinks(tmp_path: Path) -> None:
@@ -867,7 +894,7 @@ def test_zip_writer_rejects_bad_slugs_size_cap_and_symlinks(tmp_path: Path) -> N
         exported_at_utc="2026-10-10T12:00:00Z",
         pages=(ok_page,),
     )
-    with pytest.raises(KnowledgeExportError, match="maximum uncompressed size limit"):
+    with pytest.raises(ExportSizeLimitError, match="maximum uncompressed size limit"):
         build_export_zip_bytes(ok_bundle, ExportOptions(max_uncompressed_bytes=512))
 
     zip_bytes = build_export_zip_bytes(ok_bundle, ExportOptions())
@@ -917,6 +944,19 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
             "| [[Roadmap]] | ops | 1 |\n"
             "| [[roadmap|Team plan]] | ops | 2 |\n"
             "| [[roadmap\\|Escaped plan]] | ops | 3 |\n"
+            "plain line\n"
+            "| [[roadmap|After plain]] | ops | 4 |\n\n"
+            "| [[roadmap|Header Plan]] | Note |\n"
+            "| --- | --- |\n"
+            "| item | ok |\n\n"
+            "# List with `\n"
+            "- use ` as quote\n"
+            "- see [[Roadmap]]\n"
+            "- another ` here\n\n"
+            "Indented code example:\n\n"
+            "    | a | b |\n"
+            "    | --- | --- |\n"
+            "    | [[roadmap|Code literal]] | z |\n"
         ),
         status=PageStatus.ACTIVE,
         revision=1,
@@ -931,20 +971,30 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
         pages=(roadmap, index_page),
     )
 
-    # Markdown vault escapes alias pipes on table rows so Obsidian keeps every cell intact (C16).
+    # Markdown vault escapes alias pipes on table rows (including after plain lines & headers),
+    # resolves links across stray list backticks, and leaves indented code blocks untouched (C16, C25).
     vault_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN))
     vault_md = vault_files["team/index-table.md"].decode("utf-8")
     assert "| [[team/roadmap\\|Roadmap]] | ops | 1 |" in vault_md
     assert "| [[team/roadmap\\|Team plan]] | ops | 2 |" in vault_md
     assert "| [[team/roadmap\\|Escaped plan]] | ops | 3 |" in vault_md
+    assert "| [[team/roadmap\\|After plain]] | ops | 4 |" in vault_md
+    assert "| [[team/roadmap\\|Header Plan]] | Note |" in vault_md
+    assert "- see [[team/roadmap|Roadmap]]" in vault_md
+    assert "    | [[roadmap|Code literal]] | z |" in vault_md
 
-    # Static HTML keeps exact cell counts, renders links, and uses CSS classes instead of inline styles (C16, C21).
+    # Static HTML keeps exact cell counts, renders links, preserves indented code verbatim,
+    # populates backlinks, and uses CSS classes instead of inline styles (C16, C21, C25).
     html_files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
     page_html = html_files["pages/team/index-table.html"].decode("utf-8")
     assert "style=" not in page_html
     assert 'class="align-left"' in page_html
     assert 'class="align-center"' in page_html
     assert 'class="align-right"' in page_html
+    assert "| [[roadmap|Code literal]] | z |" in page_html
+    assert "[[roadmap\\|Code literal]]" not in page_html
+    roadmap_html = html_files["pages/team/roadmap.html"].decode("utf-8")
+    assert "Index Table" in roadmap_html
 
     class _TableInspector(HTMLParser):
         def __init__(self) -> None:
@@ -969,17 +1019,19 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
 
     inspector = _TableInspector()
     inspector.feed(page_html)
-    assert inspector.rows == [3, 3, 3, 3]
-    assert inspector.wikilink_hrefs == ["roadmap.html", "roadmap.html", "roadmap.html"]
+    assert inspector.rows == [3, 3, 3, 3, 3, 3, 2, 2]
+    assert inspector.wikilink_hrefs == ["roadmap.html"] * 6
 
 
-def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(tmp_path: Path) -> None:
+def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     instance_root = tmp_path / "instance"
     config_path = _write_instance_config(instance_root)
     config = GatewayInstanceConfig.load_for_process(config_path)
     _populate_sample_store(config.manager_storage_settings)
 
-    # 1. Mistyped --person-id exits non-zero, writes no folder, names searched args and '/user list' (C18).
+    # 1. Mistyped --person-id with --space personal exits non-zero, writes no folder, names args and '/user list' (C18).
     missing_out = tmp_path / "should_not_exist"
     proc_empty = subprocess.run(
         [
@@ -1006,7 +1058,77 @@ def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(tmp_path: P
     assert "/user list" in proc_empty.stderr
     assert "Traceback" not in proc_empty.stderr
 
-    # 2. Unwritable parent directory prints one plain error line with zero Python traceback (C18).
+    # 1b. Mistyped --person-id with --space all reports per-space counts and warns on stderr (C23).
+    all_typo_out = tmp_path / "all_typo_out"
+    proc_all_typo = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "assistant_cli.py"),
+            "knowledge",
+            "export",
+            "--config",
+            str(config_path),
+            "--output",
+            str(all_typo_out),
+            "--space",
+            "all",
+            "--person-id",
+            "person_typo_does_not_exist",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_all_typo.returncode == 0
+    assert "Exported 2 team and 0 personal page(s)" in proc_all_typo.stdout
+    assert "person_typo_does_not_exist" in proc_all_typo.stderr
+    assert "/user list" in proc_all_typo.stderr
+
+    all_ok_out = tmp_path / "all_ok_out"
+    proc_all_ok = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "assistant_cli.py"),
+            "knowledge",
+            "export",
+            "--config",
+            str(config_path),
+            "--output",
+            str(all_ok_out),
+            "--space",
+            "all",
+            "--person-id",
+            "person_alice_secret_id",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_all_ok.returncode == 0
+    assert "Exported 2 team and 1 personal page(s)" in proc_all_ok.stdout
+    assert proc_all_ok.stderr == ""
+
+    # 1c. Output folder refusal fails before reading the database (C27).
+    import knowledge_base.export_offline as offline_mod
+
+    busy_dir = tmp_path / "already_occupied"
+    busy_dir.mkdir()
+    (busy_dir / "keep.txt").write_text("data", encoding="utf-8")
+    monkeypatch.setattr(
+        offline_mod,
+        "collect_offline_export_bundle",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should fail before reading DB")),
+    )
+    with pytest.raises(KnowledgeExportError, match="not empty"):
+        export_knowledge_offline(
+            config_path=config_path,
+            output_path=busy_dir,
+            options=ExportOptions(),
+            overwrite=False,
+        )
+    monkeypatch.undo()
+
+    # 2. Unwritable parent directory and unreadable config report accurate plain errors with zero traceback (C18, C27).
     if os.geteuid() != 0:
         locked_parent = tmp_path / "locked_parent"
         locked_parent.mkdir(mode=0o500)
@@ -1031,6 +1153,32 @@ def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(tmp_path: P
             assert "Cannot write export" in proc_perm.stderr
         finally:
             locked_parent.chmod(0o700)
+
+        unreadable_cfg = tmp_path / "unreadable_config.yaml"
+        unreadable_cfg.write_text("schema_version: 2\n", encoding="utf-8")
+        unreadable_cfg.chmod(0o000)
+        try:
+            proc_read = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "assistant_cli.py"),
+                    "knowledge",
+                    "export",
+                    "--config",
+                    str(unreadable_cfg),
+                    "--output",
+                    str(tmp_path / "never_written"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_read.returncode != 0
+            assert "Traceback" not in proc_read.stderr
+            assert "Cannot read" in proc_read.stderr
+            assert "Cannot write" not in proc_read.stderr
+        finally:
+            unreadable_cfg.chmod(0o600)
 
     # 3. --max-size-mb enforces a configurable cap naming the flag, while offline CLI defaults to unlimited (C18).
     repo = create_knowledge_repository(config.manager_storage_settings)

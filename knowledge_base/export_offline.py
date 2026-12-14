@@ -50,6 +50,7 @@ logger = logging.getLogger(__name__)
 
 EXPORT_MARKER_FILENAME = ".ua-knowledge-export-marker.json"
 _OBSIDIAN_DIRNAME = ".obsidian"
+_IGNORED_OS_METADATA_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
 _MAX_MARKER_BYTES = 10 * 1024 * 1024
@@ -63,6 +64,8 @@ class ExportResult:
     page_count: int
     file_count: int
     truncated: bool
+    team_page_count: int = 0
+    personal_page_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -301,6 +304,14 @@ def _expected_parent_dirs(expected_files: set[str]) -> set[str]:
     return expected_dirs
 
 
+def _is_ignored_os_metadata_file(entry: os.DirEntry[str]) -> bool:
+    return (
+        not entry.is_symlink()
+        and not entry.is_dir(follow_symlinks=False)
+        and entry.name.lower() in _IGNORED_OS_METADATA_FILES
+    )
+
+
 def _walk_unexpected_entries(
     current: Path,
     prefix: str,
@@ -311,7 +322,7 @@ def _walk_unexpected_entries(
 ) -> bool:
     has_obsidian = False
     with os.scandir(current) as entries:
-        items = list(entries)
+        items = [entry for entry in entries if not _is_ignored_os_metadata_file(entry)]
     if prefix and not items and prefix not in expected_dirs:
         unexpected.append(f"{prefix}/")
         return False
@@ -439,6 +450,8 @@ def _copy_obsidian_dir_recursive(current_src: Path, staging_root: Path, rel_part
                 raise KnowledgeExportError(
                     f"Refusing to carry over symbolic link inside {_OBSIDIAN_DIRNAME}: {entry.name}"
                 )
+            if _is_ignored_os_metadata_file(entry):
+                continue
             child_parts = (*rel_parts, entry.name)
             if entry.is_dir(follow_symlinks=False):
                 _copy_obsidian_dir_recursive(Path(entry.path), staging_root, child_parts)
@@ -525,6 +538,21 @@ def write_export_directory(
         raise
 
 
+def _check_zip_target(target: Path, *, overwrite: bool) -> None:
+    """Validate a destination ZIP path before staging or collecting."""
+
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode):
+        raise KnowledgeExportError(f"Refusing to write ZIP archive to symbolic link: {target}")
+    if not stat.S_ISREG(info.st_mode):
+        raise KnowledgeExportError(f"Output path exists and is not a regular file: {target}")
+    if not overwrite:
+        raise KnowledgeExportError(f"Output file already exists: {target}. Pass --overwrite to replace it.")
+
+
 def write_export_zip_file(
     zip_bytes: bytes,
     output_path: str | Path,
@@ -535,17 +563,7 @@ def write_export_zip_file(
 
     target = Path(output_path).expanduser()
     parent = _ensure_parent_dir(target)
-    try:
-        info = os.lstat(target)
-    except FileNotFoundError:
-        info = None
-    if info is not None:
-        if stat.S_ISLNK(info.st_mode):
-            raise KnowledgeExportError(f"Refusing to write ZIP archive to symbolic link: {target}")
-        if not stat.S_ISREG(info.st_mode):
-            raise KnowledgeExportError(f"Output path exists and is not a regular file: {target}")
-        if not overwrite:
-            raise KnowledgeExportError(f"Output file already exists: {target}. Pass --overwrite to replace it.")
+    _check_zip_target(target, overwrite=overwrite)
 
     temp_name = parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -602,6 +620,13 @@ def export_knowledge_offline(
 ) -> ExportResult:
     """End-to-end offline export from ``instance_config.yaml`` to directory or ZIP."""
 
+    # Pre-check the destination before reading the database so refused targets fail fast (C27).
+    target = Path(output_path).expanduser()
+    if as_zip:
+        _check_zip_target(target, overwrite=overwrite)
+    else:
+        _check_directory_target(target, overwrite=overwrite)
+
     bundle = collect_offline_export_bundle(
         config_path,
         team_id=team_id,
@@ -622,13 +647,17 @@ def export_knowledge_offline(
         )
     files = render_export_files(bundle, options)
     if as_zip:
-        written = write_export_zip_file(zip_export_files(files), output_path, overwrite=overwrite)
+        written = write_export_zip_file(zip_export_files(files), target, overwrite=overwrite)
     else:
-        written = write_export_directory(files, output_path, overwrite=overwrite)
+        written = write_export_directory(files, target, overwrite=overwrite)
+    team_count = sum(1 for page in bundle.pages if page.space is KnowledgeSpace.TEAM)
+    personal_count = sum(1 for page in bundle.pages if page.space is KnowledgeSpace.PERSONAL)
     return ExportResult(
         output_path=written,
         format=options.format,
         page_count=len(bundle.pages),
         file_count=len(files),
         truncated=bundle.truncated,
+        team_page_count=team_count,
+        personal_page_count=personal_count,
     )

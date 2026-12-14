@@ -341,12 +341,24 @@ def _rewrite_table_alignment_core(state: StateCore) -> None:
             token.attrJoin("class", align_class)
 
 
+def _is_inside_link(tokens: Any, idx: int) -> bool:
+    depth = 0
+    for token in tokens[:idx]:
+        if token.type == "link_open":
+            depth += 1
+        elif token.type == "link_close" and depth > 0:
+            depth -= 1
+    return depth > 0
+
+
 def _make_image_renderer(md: MarkdownIt) -> Any:
     def _render_image(tokens: Any, idx: int, options: Any, env: Any) -> str:
         token = tokens[idx]
         src = str(token.attrGet("src") or "").strip()
         alt = md.renderer.renderInlineAsText(token.children or [], options, env).strip()
         label = f"Image: {alt}" if alt else "Image"
+        if _is_inside_link(tokens, idx):
+            return f'<span class="offline-image-inline">{_esc(label)}</span>'
         if is_safe_export_url(src):
             rel_attr = (
                 ' rel="noopener noreferrer"'

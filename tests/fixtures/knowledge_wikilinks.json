@@ -153,6 +153,40 @@
           "target_slug": "roadmap"
         }
       ]
+    },
+    {
+      "name": "table_row_after_plain_line",
+      "source_space": "team",
+      "text": "| a | b |\n| --- | --- |\n| x | y |\nplain line\n| [[roadmap|Plan]] | z |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "stray_backticks_across_list_items_and_heading",
+      "source_space": "team",
+      "text": "# Title with `\n- use ` as quote\n- see [[Roadmap]]\n- another ` here",
+      "expected_links": [
+        {
+          "raw": "[[Roadmap]]",
+          "raw_target": "Roadmap",
+          "label": "Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "indented_code_block_table_ignored",
+      "source_space": "team",
+      "text": "Intro text.\n\n    | a | b |\n    | --- | --- |\n    | [[roadmap|Plan]] | z |",
+      "expected_links": []
     }
   ]
 }

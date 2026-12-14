@@ -36,6 +36,14 @@ class KnowledgeExportError(Exception):
     """Plain-language error raised when a knowledge export cannot proceed."""
 
 
+class ExportSizeLimitError(KnowledgeExportError):
+    """Raised when rendered export bytes exceed ``ExportOptions.max_uncompressed_bytes``."""
+
+    def __init__(self, limit_bytes: int, message: str) -> None:
+        super().__init__(message)
+        self.limit_bytes = limit_bytes
+
+
 class ExportFormat(StrEnum):
     MARKDOWN = "markdown"
     HTML = "html"
@@ -364,9 +372,10 @@ def _make_size_checker(limit: int | None) -> Callable[[int], None] | None:
         total += byte_count
         if total > limit:
             limit_mb = max(1, (limit + (1024 * 1024) - 1) // (1024 * 1024))
-            raise KnowledgeExportError(
+            raise ExportSizeLimitError(
+                limit,
                 f"Export exceeds maximum uncompressed size limit ({limit} bytes, ~{limit_mb} MiB). "
-                "Raise the limit with --max-size-mb (offline CLI) or omit --include-history."
+                "Raise the limit with --max-size-mb (offline CLI) or omit --include-history.",
             )
 
     return _check

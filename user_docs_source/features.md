@@ -361,17 +361,28 @@ docker exec -it <container> python -m assistant_cli knowledge export \
   --output /data/exports/kb-vault
 ```
 
+Exported folders and files use restricted permissions (`0700` for folders and `0600` for
+files) and are owned by the user the container runs as (usually `root`). On a Linux host,
+pass `--user "$(id -u):$(id -g)"` to `docker exec` (if that user can read `/data`) or
+change the exported folder's owner on the host with `chown` before opening it as your
+normal account.
+
 - **Personal pages**: pass `--space personal --person-id <id>` or `--space all --person-id <id>`.
   Run `/user list` in chat to find a person's ID.
 - **Optional content**: open notes are included unless you pass `--no-notes`. Archived
   pages (`--include-archived`) and full revision history (`--include-history`) are opt-in.
   Merged page names redirect to their kept target page and are not written as separate
   archived files.
+- **Size limit**: offline CLI exports have no size cap by default. Pass `--max-size-mb <MiB>`
+  if you want the command to stop before writing more than that many MiB of uncompressed
+  files.
 - **Replacing a previous export**: `--overwrite` replaces an existing export folder only
   when it carries the exporter's marker file and contains no extra files you added yourself.
-  An existing `.obsidian` folder (workspace and settings) is carried across automatically;
-  if you added your own notes to the folder, the command stops and names them so nothing is
-  lost.
+  Exported pages are written fresh on each run, so any edits made to those exported files
+  in the vault are replaced. An existing `.obsidian` folder (workspace and settings) is
+  carried across automatically, and operating-system metadata files (`.DS_Store`,
+  `Thumbs.db`, `desktop.ini`) are ignored instead of blocking refresh; if you added your
+  own notes to the folder, the command stops and names them so nothing is lost.
 - **Standalone script**: `python3 scripts/export_knowledge.py` accepts the same flags as
   `assistant_cli knowledge export`.
 

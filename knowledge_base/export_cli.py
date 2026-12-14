@@ -6,6 +6,7 @@ Shared by ``assistant_cli knowledge export`` and ``scripts/export_knowledge.py``
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -28,12 +29,49 @@ def _parse_max_size_mb(raw_value: str) -> int:
     return parsed
 
 
-def _format_os_error(exc: OSError, fallback_path: str) -> str:
-    path = exc.filename or fallback_path
+def _path_matches(candidate: str, reference: str) -> bool:
+    if not candidate or not reference:
+        return False
+    if candidate == reference:
+        return True
+    try:
+        return Path(candidate).expanduser() == Path(reference).expanduser()
+    except OSError:
+        return False
+
+
+def _path_under_output(candidate: str, output_path: str) -> bool:
+    if not candidate or not output_path:
+        return False
+    try:
+        cand = Path(candidate).expanduser()
+        out = Path(output_path).expanduser()
+        return (
+            cand == out
+            or cand == out.parent
+            or out in cand.parents
+            or (cand.parent == out.parent and cand.name.startswith(f".{out.name}."))
+        )
+    except OSError:
+        return False
+
+
+def _format_os_error(
+    exc: OSError,
+    fallback_path: str,
+    *,
+    read_paths: tuple[str, ...] = (),
+    write_path: str = "",
+) -> str:
+    path = str(exc.filename or fallback_path)
     reason = exc.strerror or str(exc)
-    if path:
+    if not path:
+        return f"Cannot access export path: {reason}"
+    if any(_path_matches(path, item) for item in read_paths):
+        return f"Cannot read {path}: {reason}"
+    if _path_under_output(path, write_path):
         return f"Cannot write export at {path}: {reason}"
-    return f"Cannot write export: {reason}"
+    return f"Cannot access {path}: {reason}"
 
 
 def add_export_arguments(parser: argparse.ArgumentParser) -> None:
@@ -107,8 +145,9 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         "--overwrite",
         action="store_true",
         help=(
-            "Replace an existing knowledge export folder (keeps .obsidian settings and refuses if other files "
-            "were added) or replace an existing ZIP file"
+            "Replace an existing knowledge export folder (writes exported pages fresh so local edits to them "
+            "are replaced; keeps .obsidian settings, ignores OS metadata files like .DS_Store, and refuses if "
+            "you added other files) or replace an existing ZIP file"
         ),
     )
 
@@ -154,9 +193,23 @@ def run_export_cli_args(args: argparse.Namespace) -> ExportResult:
     except KnowledgeExportError as exc:
         raise SystemExit(str(exc)) from exc
     except OSError as exc:
-        raise SystemExit(_format_os_error(exc, str(args.output))) from exc
+        read_paths = tuple(p for p in (str(args.config or ""), str(getattr(args, "env", "") or "")) if p)
+        raise SystemExit(
+            _format_os_error(exc, str(args.output), read_paths=read_paths, write_path=str(args.output))
+        ) from exc
+    if options.space is ExportSpace.ALL:
+        if result.personal_page_count == 0:
+            person_label = str(args.person_id or "").strip()
+            print(
+                f"Warning: no personal pages matched person_id={person_label!r}. "
+                "Run '/user list' in chat to check the person ID (ignore this if the person has no personal pages).",
+                file=sys.stderr,
+            )
+        count_summary = f"{result.team_page_count} team and {result.personal_page_count} personal page(s)"
+    else:
+        count_summary = f"{result.page_count} {options.space.value} page(s)"
     print(
-        f"Exported {result.page_count} page(s) ({result.file_count} file(s), "
+        f"Exported {count_summary} ({result.file_count} file(s), "
         f"format={result.format.value}) to {result.output_path}"
     )
     return result
@@ -192,7 +245,7 @@ def run_export_cli(argv: list[str] | None = None) -> int:
             try:
                 load_dotenv(args.env, override=False)
             except OSError as exc:
-                print(_format_os_error(exc, str(args.env)), file=sys.stderr)
+                print(_format_os_error(exc, str(args.env), read_paths=(str(args.env),)), file=sys.stderr)
                 return 1
     try:
         run_export_cli_args(args)
