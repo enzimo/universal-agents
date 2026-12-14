@@ -23,7 +23,6 @@ import { isSafeLinkHref } from "./urls.mjs";
 import { hasOddPrecedingBackslashes, matchInlineMathEnd } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
-const TRAILING_SPACES_RE = /[ \t]+$/;
 const ASCII_PUNCT_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
 const HTML_ENTITY_RE = /&(?:#\d{1,7};|#[xX][0-9a-fA-F]{1,6};|[A-Za-z][A-Za-z0-9]{1,31};)/g;
 const AUTOLINK_RE = /<(?:[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*|[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)>/g;
@@ -31,6 +30,78 @@ const WIKILINK_FORBIDDEN_RE = /[\[\]\r\n]/;
 
 const EMPHASIS_MARKS = new Set(["bold", "italic", "strike"]);
 const CANONICAL_MARK_ORDER = Object.freeze({ link: 0, strike: 1, bold: 2, italic: 3 });
+const EMPTY_PARAGRAPH_DROPPING_CONTAINERS = Object.freeze(new Set([
+  "doc",
+  "blockquote",
+  "callout",
+  "listItem",
+  "taskItem",
+  "footnoteDefinition",
+]));
+
+function trimEndChars(text, includeNewline = false) {
+  let end = text.length;
+  while (end > 0) {
+    const ch = text.charCodeAt(end - 1);
+    if (ch === 32 || ch === 9 || (includeNewline && ch === 10)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+function trimStartChars(text, includeNewline = false) {
+  let start = 0;
+  while (start < text.length) {
+    const ch = text.charCodeAt(start);
+    if (ch === 32 || ch === 9 || (includeNewline && ch === 10)) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  return start === 0 ? text : text.slice(start);
+}
+
+function isOnlySpacesOrTabs(text) {
+  if (!text) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch !== 32 && ch !== 9) return false;
+  }
+  return true;
+}
+
+function trimSpacesAroundNewlines(text) {
+  const parts = text.split("\n");
+  for (let i = 0; i < parts.length; i += 1) {
+    if (i > 0) parts[i] = trimStartChars(parts[i], false);
+    if (i + 1 < parts.length) parts[i] = trimEndChars(parts[i], false);
+  }
+  return parts.join("\n");
+}
+
+function escapeTrailingHeadingHashes(rendered) {
+  let hashEnd = rendered.length;
+  while (hashEnd > 0) {
+    const ch = rendered.charCodeAt(hashEnd - 1);
+    if (ch === 32 || ch === 9) hashEnd -= 1;
+    else break;
+  }
+  let hashStart = hashEnd;
+  while (hashStart > 0 && rendered.charCodeAt(hashStart - 1) === 35) {
+    hashStart -= 1;
+  }
+  if (hashStart < hashEnd && hashStart > 0) {
+    const before = rendered.charCodeAt(hashStart - 1);
+    if (before === 32 || before === 9) {
+      return `${rendered.slice(0, hashStart)}\\${rendered.slice(hashStart)}`;
+    }
+  }
+  return rendered;
+}
 
 export const KNOWN_BLOCK_TYPES = Object.freeze(new Set([
   "doc",
@@ -709,8 +780,12 @@ function escapePlainTextChunk(text, { inTable = false, inLink = false } = {}) {
   out = out.replace(/~{2,}/g, run => "\\~".repeat(run.length));
   //    - HTML character entities (`&amp;`, `&#123;`) so markdown-it doesn't decode literal entity text
   out = out.replace(HTML_ENTITY_RE, match => `\\${match}`);
-  //    - CommonMark autolinks (`<https://...>`, `<user@host>`)
-  out = out.replace(AUTOLINK_RE, match => `\\${match}`);
+  //    - HTML-like tags/comments (`<div>`, `</p>`, `<!-- -->`, `<?xml`) and CommonMark autolinks
+  //      so Obsidian/GitHub never interpret typed angle-bracket text as raw HTML (C67).
+  out = out.replace(/<(?=[A-Za-z/!?])/g, "\\<");
+  out = out.replace(AUTOLINK_RE, (match, offset, full) =>
+    offset > 0 && full[offset - 1] === "\\" ? match : `\\${match}`,
+  );
 
   // 3. Escape `[` / `]` when they could start a wikilink, footnote, link, or close a link label (C60, C62).
   out = escapeBracketsInPlainLine(out, { inLink });
@@ -917,6 +992,9 @@ function preprocessInlineNodesForMarkRuns(nodes) {
       const { hasCode, outerMarks } = validateAndFilterMarks(node.marks);
       prepared.push({ type: "text", text: String(node.text ?? ""), hasCode, outerMarks });
     } else {
+      // Validate any marks ProseMirror attached to non-text inline nodes (rejecting unknown marks),
+      // while leaving formatting marks off inline atoms unless bridged between formatted text (C64).
+      validateAndFilterMarks(node.marks);
       prepared.push({ type: node.type, node, hasCode: false, outerMarks: [] });
     }
   }
@@ -938,6 +1016,36 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     }
   }
 
+  // Keep emphasis (bold/italic/strike) open across non-text inline nodes (wikilink, hardBreak,
+  // mathInline, footnoteRef) when non-whitespace text on both sides shares the mark (C64).
+  for (let idx = 0; idx < merged.length; idx += 1) {
+    if (merged[idx].type === "text") continue;
+    let runEnd = idx;
+    while (runEnd + 1 < merged.length && merged[runEnd + 1].type !== "text") {
+      runEnd += 1;
+    }
+    const left = idx > 0 ? merged[idx - 1] : null;
+    const right = runEnd + 1 < merged.length ? merged[runEnd + 1] : null;
+    if (
+      left &&
+      right &&
+      left.type === "text" &&
+      right.type === "text" &&
+      /\S/.test(left.text) &&
+      /\S/.test(right.text)
+    ) {
+      const sharedEmphasis = left.outerMarks.filter(
+        m => EMPHASIS_MARKS.has(m.type) && hasMark(right.outerMarks, m),
+      );
+      if (sharedEmphasis.length > 0) {
+        for (let k = idx; k <= runEnd; k += 1) {
+          merged[k].outerMarks = sharedEmphasis;
+        }
+      }
+    }
+    idx = runEnd;
+  }
+
   // Split leading/trailing spaces out of emphasis marks at open/close boundaries.
   const out = [];
   for (let idx = 0; idx < merged.length; idx += 1) {
@@ -957,7 +1065,7 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     const openingEmphasis = emphasisHere.filter(m => !hasMark(prevMarks, m));
     const closingEmphasis = emphasisHere.filter(m => !hasMark(nextMarks, m));
 
-    if (/^[ \t]+$/.test(item.text)) {
+    if (isOnlySpacesOrTabs(item.text)) {
       // Pure whitespace cannot open or close emphasis in CommonMark; keep only marks shared with both sides.
       const keepMarks = item.outerMarks.filter(
         m => !EMPHASIS_MARKS.has(m.type) || (hasMark(prevMarks, m) && hasMark(nextMarks, m)),
@@ -970,17 +1078,17 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     let leadSpace = "";
     let trailSpace = "";
     if (openingEmphasis.length > 0) {
-      const m = /^([ \t]+)/.exec(body);
-      if (m) {
-        leadSpace = m[1];
-        body = body.slice(leadSpace.length);
+      const trimmedStart = trimStartChars(body, false);
+      if (trimmedStart.length < body.length) {
+        leadSpace = body.slice(0, body.length - trimmedStart.length);
+        body = trimmedStart;
       }
     }
     if (closingEmphasis.length > 0) {
-      const m = /([ \t]+)$/.exec(body);
-      if (m) {
-        trailSpace = m[1];
-        body = body.slice(0, body.length - trailSpace.length);
+      const trimmedEnd = trimEndChars(body, false);
+      if (trimmedEnd.length < body.length) {
+        trailSpace = body.slice(trimmedEnd.length);
+        body = trimmedEnd;
       }
     }
 
@@ -1122,13 +1230,13 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
   const out = [];
   for (const item of prepared) {
     if (item.type === "hardBreak" && singleLine) {
-      out.push({ type: "text", text: " ", hasCode: false, outerMarks: [] });
+      out.push({ type: "text", text: " ", hasCode: false, outerMarks: item.outerMarks || [] });
       continue;
     }
     if (item.type === "text") {
       let text = singleLine ? item.text.replace(/\r?\n/g, " ") : item.text;
       if (!singleLine && isEdgeTrimmableText(item) && text.includes("\n")) {
-        text = text.replace(/[ \t]*\n[ \t]*/g, "\n");
+        text = trimSpacesAroundNewlines(text);
       }
       out.push({ ...item, text });
     } else {
@@ -1137,6 +1245,7 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
   }
 
   // Drop trailing hard breaks and trailing edge whitespace that Markdown strips on parse.
+  // Table cells match markdown-it's String.prototype.trim() character set (including NBSP/U+3000, C67).
   while (out.length > 0) {
     const last = out[out.length - 1];
     if (last.type === "hardBreak") {
@@ -1144,7 +1253,7 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
       continue;
     }
     if (isEdgeTrimmableText(last)) {
-      const trimmed = last.text.replace(/[ \t\n]+$/, "");
+      const trimmed = inTable ? last.text.trimEnd() : trimEndChars(last.text, true);
       if (trimmed.length === 0) {
         out.pop();
         continue;
@@ -1158,7 +1267,7 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
   while (out.length > 0) {
     const first = out[0];
     if (isEdgeTrimmableText(first)) {
-      const trimmed = first.text.replace(/^[ \t\n]+/, "");
+      const trimmed = inTable ? first.text.trimStart() : trimStartChars(first.text, true);
       if (trimmed.length === 0) {
         out.shift();
         continue;
@@ -1168,13 +1277,13 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
     break;
   }
 
-  // Strip spaces immediately after hard breaks or around cross-item soft breaks.
+  // Strip spaces immediately after hard breaks or around cross-item soft breaks (linear scan, C65).
   if (!singleLine) {
     for (let idx = 0; idx < out.length; idx += 1) {
       const curr = out[idx];
       if (curr.type === "hardBreak" || (curr.type === "text" && curr.text.endsWith("\n"))) {
         while (idx + 1 < out.length && isEdgeTrimmableText(out[idx + 1])) {
-          const trimmed = out[idx + 1].text.replace(/^[ \t]+/, "");
+          const trimmed = trimStartChars(out[idx + 1].text, false);
           if (trimmed.length === 0) {
             out.splice(idx + 1, 1);
           } else {
@@ -1184,7 +1293,7 @@ function trimInlineItems(prepared, { inTable = false, inHeading = false } = {}) 
         }
       }
       if (curr.type === "text" && curr.text.startsWith("\n") && idx > 0 && isEdgeTrimmableText(out[idx - 1])) {
-        const trimmed = out[idx - 1].text.replace(/[ \t]+$/, "");
+        const trimmed = trimEndChars(out[idx - 1].text, false);
         if (trimmed.length === 0) {
           out.splice(idx - 1, 1);
           idx -= 1;
@@ -1284,13 +1393,13 @@ function serializeInline(nodes, { inTable = false, inHeading = false, escapeLine
       !item.hasCode &&
       toOpen.some(m => EMPHASIS_MARKS.has(m.type))
     ) {
-      if (/^[ \t]+$/.test(itemText)) {
+      if (isOnlySpacesOrTabs(itemText)) {
         toOpen = toOpen.filter(m => !EMPHASIS_MARKS.has(m.type));
-      } else if (/^[ \t]+\S/.test(itemText)) {
-        const leadMatch = /^([ \t]+)/.exec(itemText);
-        if (leadMatch) {
-          pushPlain(leadMatch[1]);
-          itemText = itemText.slice(leadMatch[1].length);
+      } else {
+        const trimmedStart = trimStartChars(itemText, false);
+        if (trimmedStart.length < itemText.length) {
+          pushPlain(itemText.slice(0, itemText.length - trimmedStart.length));
+          itemText = trimmedStart;
         }
       }
     }
@@ -1337,7 +1446,7 @@ function serializeInline(nodes, { inTable = false, inHeading = false, escapeLine
   let rendered = escapeCrossSegmentTriggers(segments);
   if (inHeading) {
     // CommonMark strips trailing `#` preceded by whitespace in ATX headings (`## Foo ##`).
-    rendered = rendered.replace(/([ \t]+)(#+)([ \t]*)$/, "$1\\$2$3");
+    rendered = escapeTrailingHeadingHashes(rendered);
   }
   return rendered;
 }
@@ -1453,9 +1562,30 @@ function resolveListMarkerChar(node, overrideMarker = null) {
   return m === "*" || m === "+" ? m : "-";
 }
 
+function listHasLooseInternalPair(items) {
+  for (const item of items) {
+    const blocks = (Array.isArray(item?.content) ? item.content : []).filter(
+      b => !isEmptyParagraph(b),
+    );
+    for (let i = 1; i < blocks.length; i += 1) {
+      if (!isTightListContinuationPair(blocks[i - 1], blocks[i])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function effectiveListTight(node) {
+  const items = Array.isArray(node?.content) ? node.content : [];
+  if (listHasLooseInternalPair(items)) return false;
+  if (items.length <= 1) return true;
+  return node?.attrs?.tight !== false;
+}
+
 function serializeList(node, { overrideMarker = null } = {}) {
   const items = Array.isArray(node.content) ? node.content : [];
-  const tight = node.attrs?.tight !== false;
+  const tight = effectiveListTight(node);
   const startNum = Number(node.attrs?.start || 1);
   const markerChar = resolveListMarkerChar(node, overrideMarker);
 
@@ -1472,10 +1602,20 @@ function serializeList(node, { overrideMarker = null } = {}) {
     // NOT the task checkbox width (`- [ ] ` -> 6 spaces) so nested lists under tasks parse back cleanly (C60).
     const indent =
       node.type === "taskList" ? " ".repeat(markerChar.length + 1) : " ".repeat(marker.length);
-    const childBlocks = Array.isArray(item.content) ? item.content : [];
-    const renderedChildren = serializeBlocks(childBlocks, { tightList: tight, dropEmptyParagraphs: false });
+    const childBlocks = (Array.isArray(item.content) ? item.content : []).filter(
+      b => !isEmptyParagraph(b),
+    );
+    if (childBlocks.length === 0) return marker.trimEnd();
+    const renderedChildren = serializeBlocks(childBlocks, { tightList: tight, dropEmptyParagraphs: true });
     if (!renderedChildren) return marker.trimEnd();
     const lines = renderedChildren.split("\n");
+    // Place non-paragraph first blocks (e.g. nested list under an empty item) on the next indented line (C64).
+    if (childBlocks[0].type !== "paragraph") {
+      return [
+        marker.trimEnd(),
+        ...lines.map(line => (line.length > 0 ? `${indent}${line}` : "")),
+      ].join("\n");
+    }
     return [
       `${marker}${lines[0]}`,
       ...lines.slice(1).map(line => (line.length > 0 ? `${indent}${line}` : "")),
@@ -1519,14 +1659,14 @@ function serializeBlock(node, { overrideMarker = null } = {}) {
     case "horizontalRule":
       return "---";
     case "blockquote": {
-      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: false });
+      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: true });
       return inner ? prefixLines(inner, "> ", ">") : ">";
     }
     case "callout": {
       const kind = String(node.attrs?.calloutType || "note").toUpperCase();
       const title = String(node.attrs?.title || "").trim();
       const header = title ? `> [!${kind}] ${title}` : `> [!${kind}]`;
-      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: false });
+      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: true });
       if (!inner) return header;
       return `${header}\n${prefixLines(inner, "> ", ">")}`;
     }
@@ -1755,7 +1895,7 @@ function serializeWithSourceMap(doc, sourceMap) {
   if (sourceMap.trailingSuffix) {
     if (last.id === sourceMap.lastBlockId) {
       parts.push(sourceMap.trailingSuffix);
-    } else if (sourceMap.trailingSuffix.startsWith("\n")) {
+    } else if (sourceMap.trailingSuffix.startsWith("\n") && !last.text.endsWith("\n")) {
       parts.push("\n");
     }
   }
@@ -1791,9 +1931,9 @@ export function normalizeForFidelity(markdown) {
     .map((line, idx) => {
       const isLast = idx === lines.length - 1;
       if (!isLast && line.endsWith("  ") && line.trim().length > 0) {
-        return line.replace(/[ \t]+$/, "  ");
+        return `${trimEndChars(line, false)}  `;
       }
-      return line.replace(TRAILING_SPACES_RE, "");
+      return trimEndChars(line, false);
     })
     .join("\n");
 }
@@ -1812,6 +1952,28 @@ function findReferenceDefinitionLine(sourceLines) {
   for (let idx = 0; idx < sourceLines.length; idx += 1) {
     if (/^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*\S/.test(sourceLines[idx])) {
       return idx + 1;
+    }
+  }
+  return null;
+}
+
+function findFrontMatterEndLine(sourceLines) {
+  if (sourceLines.length < 3 || !/^---[ \t]*$/.test(sourceLines[0])) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9_.-]+[ \t]*:/.test(sourceLines[1])) {
+    return null;
+  }
+  for (let lineIdx = 2; lineIdx < sourceLines.length; lineIdx += 1) {
+    const line = sourceLines[lineIdx];
+    if (/^---[ \t]*$/.test(line)) {
+      return lineIdx + 1;
+    }
+    if (
+      line.trim() !== "" &&
+      !/^(?:[A-Za-z0-9_.-]+[ \t]*:|[ \t]+|-[ \t]|#)/.test(line)
+    ) {
+      return null;
     }
   }
   return null;
@@ -1904,6 +2066,71 @@ export function checkVisualEditorFidelity(markdown) {
   let blockCounter = 0;
 
   let idx = 0;
+
+  // Preserve leading YAML front matter (`---\nkey: value\n---`) as one opaque rawMarkdownBlock
+  // so it is never split into a rule plus editable Setext heading (C67).
+  const frontMatterEndLine = findFrontMatterEndLine(sourceLines);
+  if (frontMatterEndLine !== null) {
+    let fmIdx = 0;
+    let cleanBoundary = false;
+    while (fmIdx < tokens.length) {
+      const probeCtx = {
+        sourceLines,
+        protectedLines,
+        preservedRawBlocks: 0,
+        strippedUnsafeLinks: 0,
+        unmodeledConstructs: new Set(),
+      };
+      const parsed = parseOneBlock(tokens, fmIdx, probeCtx);
+      if (!parsed.node) {
+        fmIdx = parsed.nextIdx;
+        continue;
+      }
+      if (!Array.isArray(parsed.map) || parsed.map.length < 2) break;
+      if (parsed.map[0] >= frontMatterEndLine) {
+        cleanBoundary = true;
+        break;
+      }
+      if (parsed.map[1] > frontMatterEndLine) {
+        cleanBoundary = false;
+        break;
+      }
+      fmIdx = parsed.nextIdx;
+      if (parsed.map[1] === frontMatterEndLine) {
+        cleanBoundary = true;
+        break;
+      }
+    }
+    if (fmIdx >= tokens.length && frontMatterEndLine <= sourceLines.length) {
+      cleanBoundary = true;
+    }
+    if (cleanBoundary) {
+      const originalRaw = sourceLines.slice(0, frontMatterEndLine).join("\n");
+      const id = `b${blockCounter}`;
+      blockCounter += 1;
+      firstBlockId = id;
+      lastBlockId = id;
+      prevId = id;
+      prevEndLine = frontMatterEndLine;
+      totalPreservedRawBlocks += 1;
+      wholePageUnmodeled.add("YAML front matter");
+      if (firstUnmodeledLine === null) firstUnmodeledLine = 1;
+      const fmNode = attachSourceBlockId(
+        { type: "rawMarkdownBlock", attrs: { raw: originalRaw } },
+        id,
+      );
+      docBlocks.push(fmNode);
+      blockSourceEntries.set(id, {
+        raw: originalRaw,
+        snapshot: canonicalNormalizedSnapshot(fmNode),
+        prevId: null,
+        sepFromPrev: "",
+        marker: null,
+      });
+      idx = fmIdx;
+    }
+  }
+
   while (idx < tokens.length) {
     const blockCtx = {
       sourceLines,
@@ -2108,7 +2335,7 @@ function normalizeInlineListForEquivalence(nodes, { inTable = false, inHeading =
         const spaceMarks = allMarks.filter(m => !EMPHASIS_MARKS.has(m.type));
         for (const chunk of item.text.split(/([ \t]+)/)) {
           if (!chunk) continue;
-          const isSpaces = /^[ \t]+$/.test(chunk);
+          const isSpaces = isOnlySpacesOrTabs(chunk);
           pushNormalizedText(out, chunk, isSpaces ? spaceMarks : allMarks);
         }
       } else {
@@ -2191,7 +2418,13 @@ function normalizeNodeForEquivalence(node) {
       if (val === null || val === undefined) continue;
       a[key] = val;
     }
-    if (a.tight === true) delete a.tight;
+    if (isUnorderedListType(node.type) || node.type === "orderedList") {
+      const tight = effectiveListTight(node);
+      if (tight) delete a.tight;
+      else a.tight = false;
+    } else if (a.tight === true) {
+      delete a.tight;
+    }
     delete a.marker;
     delete a.delimiter;
     if (a.title === "") delete a.title;
@@ -2229,9 +2462,22 @@ function normalizeNodeForEquivalence(node) {
   }
   if (node.text !== undefined) out.text = node.text;
   if (Array.isArray(node.marks) && node.marks.length > 0) {
-    out.marks = node.marks
-      .map(m => normalizeNodeForEquivalence(m))
-      .sort((x, y) => String(x.type).localeCompare(String(y.type)));
+    // Always validate mark types so unknown marks are refused, but ignore known marks on
+    // non-text inline atoms (wikilink, hardBreak, mathInline, footnoteRef) since Markdown
+    // parsers never set marks on them (C64).
+    for (const m of node.marks) {
+      if (!m || typeof m.type !== "string" || !KNOWN_MARK_TYPES.has(m.type)) {
+        throw new CodecSerializationError(
+          `Cannot serialize unsupported mark type "${m?.type ?? "unknown"}".`,
+          { code: "UNSUPPORTED_MARK", markType: m?.type ?? null },
+        );
+      }
+    }
+    if (node.type === "text") {
+      out.marks = node.marks
+        .map(m => normalizeNodeForEquivalence(m))
+        .sort((x, y) => String(x.type).localeCompare(String(y.type)));
+    }
   }
   if (Array.isArray(node.content) && node.content.length > 0) {
     let children;
@@ -2239,7 +2485,7 @@ function normalizeNodeForEquivalence(node) {
       children = normalizeInlineListForEquivalence(node.content, { inTable: false, inHeading: false });
     } else if (node.type === "heading") {
       children = normalizeInlineListForEquivalence(node.content, { inTable: false, inHeading: true });
-    } else if (node.type === "doc") {
+    } else if (EMPTY_PARAGRAPH_DROPPING_CONTAINERS.has(node.type)) {
       children = normalizeNodeForEquivalence(node.content);
     } else {
       children = node.content.map(c => normalizeNodeForEquivalence(c));
@@ -2252,36 +2498,37 @@ function normalizeNodeForEquivalence(node) {
 function extractNodePreviewText(node, maxChars = 48) {
   const parts = [];
   let len = 0;
+  const push = str => {
+    if (!str || len >= maxChars) return;
+    parts.push(str);
+    len += str.length;
+  };
   const walk = cur => {
     if (!cur || len >= maxChars) return;
     if (typeof cur.text === "string" && cur.text) {
-      parts.push(cur.text);
-      len += cur.text.length;
+      push(cur.text);
+    } else if (cur.type === "hardBreak") {
+      push(" ");
     } else if (cur.type === "wikilink") {
       const label = cur.attrs?.label || cur.attrs?.target || "";
-      parts.push(`[[${label}]]`);
-      len += label.length + 4;
+      push(`[[${label}]]`);
     } else if (cur.type === "mathInline" || cur.type === "mathBlock") {
-      const tex = String(cur.attrs?.tex || "");
-      parts.push(tex);
-      len += tex.length;
+      push(String(cur.attrs?.tex || ""));
     } else if (cur.type === "mermaidBlock") {
-      const src = String(cur.attrs?.source || "");
-      parts.push(src);
-      len += src.length;
+      push(String(cur.attrs?.source || ""));
     } else if (cur.type === "rawMarkdownBlock") {
-      const raw = String(cur.attrs?.raw || "");
-      parts.push(raw);
-      len += raw.length;
+      push(String(cur.attrs?.raw || ""));
     } else if (Array.isArray(cur.content)) {
-      for (const child of cur.content) {
+      const isInlineContainer = cur.type === "paragraph" || cur.type === "heading";
+      for (let i = 0; i < cur.content.length; i += 1) {
         if (len >= maxChars) break;
-        walk(child);
+        if (!isInlineContainer && i > 0 && parts.length > 0) push(" ");
+        walk(cur.content[i]);
       }
     }
   };
   walk(node);
-  const compact = parts.join(" ").replace(/\s+/g, " ").trim();
+  const compact = parts.join("").replace(/\s+/g, " ").trim();
   if (compact.length <= maxChars) return compact;
   return `${compact.slice(0, maxChars - 1)}…`;
 }
@@ -2326,16 +2573,60 @@ function describeFirstDiffBlock(expectedNorm, actualNorm) {
   return { diffBlockIndex: null, description: "this page" };
 }
 
+function findUnsupportedLinksInDoc(doc) {
+  const dropped = [];
+  const topBlocks = (Array.isArray(doc?.content) ? doc.content : []).filter(
+    b => !isEmptyParagraph(b),
+  );
+  const walk = (node, blockIndex, kind) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "rawMarkdownBlock") return;
+    if (Array.isArray(node.marks)) {
+      for (const mark of node.marks) {
+        if (mark?.type === "link") {
+          const rawHref = String(mark.attrs?.href ?? "").trim();
+          if (rawHref && !isSafeLinkHref(rawHref)) {
+            dropped.push({ blockIndex, kind, href: rawHref });
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) {
+        walk(child, blockIndex, kind);
+      }
+    }
+  };
+  for (let idx = 0; idx < topBlocks.length; idx += 1) {
+    walk(topBlocks[idx], idx + 1, describeBlockKind(topBlocks[idx]));
+  }
+  return dropped;
+}
+
 /**
  * Serializes `doc` and immediately verifies that parsing the resulting Markdown
  * reproduces the same document structure and stays safe for the visual editor
- * (C55, C60 save-time safety check). Never throws; returns
+ * (C55, C60, C64 save-time safety check). Never throws; returns
  * `{ ok, markdown, error, code, diffBlockIndex }`.
  */
 export function serializeDocChecked(doc, sourceMap = null) {
   let markdown = null;
   try {
     markdown = serializeDocToMarkdown(doc, sourceMap);
+
+    // Refuse silently dropping non-empty links whose scheme/address is not allowed (C64).
+    const droppedLinks = findUnsupportedLinksInDoc(doc);
+    if (droppedLinks.length > 0) {
+      const first = droppedLinks[0];
+      return {
+        ok: false,
+        markdown,
+        error: `Cannot save because block ${first.blockIndex} (${first.kind}) has a link with an unsupported address ("${first.href}"). Use http://, https://, mailto:, or a relative path, or switch to Raw Markdown.`,
+        code: "UNSUPPORTED_LINK_ADDRESS",
+        diffBlockIndex: first.blockIndex,
+        droppedLinks,
+      };
+    }
 
     // If the doc contains rawMarkdownBlock nodes, verify via checkVisualEditorFidelity
     // (since plain parseMarkdownToDoc re-parses rawMarkdownBlock content as Markdown).

@@ -493,6 +493,7 @@ test("everyday Markdown constructs open as editable blocks and repo Markdown fil
     // Unmodeled constructs stay isolated as rawMarkdownBlock.
     ["inline image", "# Diagram\n\n![arch](arch.png)", 1, "rawMarkdownBlock"],
     ["indented code", "# Code\n\n    indented()", 1, "rawMarkdownBlock"],
+    ["YAML front matter", "---\ntitle: X\ntags: [a]\n---\n\n# Heading\n\nBody.", 0, "rawMarkdownBlock"],
   ];
 
   for (const [name, body, blockIndex, expectedType] of everydayConstructs) {
@@ -575,7 +576,7 @@ test("source-map structural edits preserve valid block boundaries across inserti
     ["insert paragraph in middle", page, d => d.content.splice(2, 0, p("Inserted.")), "# Title\n\nFirst paragraph.\n\nInserted.\n\n- one\n- two\n\nLast paragraph.\n"],
     ["insert paragraph at end", page, d => d.content.push(p("Appendix.")), "# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n\nAppendix.\n"],
     ["delete first block", page, d => d.content.shift(), "First paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
-    ["delete last block", page, d => d.content.pop(), "# Title\n\nFirst paragraph.\n\n- one\n- two\n\n"],
+    ["delete last block", page, d => d.content.pop(), "# Title\n\nFirst paragraph.\n\n- one\n- two\n"],
     ["move first block to end", page, d => d.content.push(d.content.shift()), "First paragraph.\n\n- one\n- two\n\nLast paragraph.\n\n# Title\n"],
     ["duplicate first block", page, d => d.content.unshift(structuredClone(d.content[0])), "# Title\n\n# Title\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
     ["split first block", page, d => { const h2 = structuredClone(d.content[0]); d.content[0].content = [{ type: "text", text: "Ti" }]; h2.content = [{ type: "text", text: "tle" }]; d.content.splice(1, 0, h2); }, "# Ti\n\n# tle\n\nFirst paragraph.\n\n- one\n- two\n\nLast paragraph.\n"],
@@ -688,20 +689,118 @@ test("save check handles edge spaces, TipTap defaults, tricky escapes, link norm
   assert.equal(unmodified.ok, true, unmodified.error);
   assert.equal(unmodified.markdown, multiLinePage);
 
-  // ROUND_TRIP_MISMATCH names the first differing block and opening words (C60).
+  // ROUND_TRIP_MISMATCH names the first differing block and opening words cleanly without spurious spaces (C60, C67).
   const mismatch = serializeDocChecked(doc(p(t("First ok.")), p(t("e"), t(".g.", "bold"))));
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.code, "ROUND_TRIP_MISMATCH");
   assert.equal(mismatch.diffBlockIndex, 2);
   assert.ok(mismatch.error.includes("block 2"), mismatch.error);
-  assert.ok(mismatch.error.includes("e .g.") || mismatch.error.includes("e.g."), mismatch.error);
+  assert.ok(mismatch.error.includes('"e.g."'), mismatch.error);
 });
 
-test("long bracket and footnote lines serialize and parse in linear time without stalling (C62)", () => {
+test("save check handles formatted inline atoms, empty containers, loose-in-tight lists, unsupported links, and angle brackets (C64, C67)", () => {
+  const p = (...content) => ({ type: "paragraph", content });
+  const t = (text, ...marks) => (
+    marks.length
+      ? { type: "text", text, marks: marks.map(m => (typeof m === "string" ? { type: m } : m)) }
+      : { type: "text", text }
+  );
+  const doc = (...content) => ({ type: "doc", content });
+  const bold = [{ type: "bold" }];
+  const italic = [{ type: "italic" }];
+  const strike = [{ type: "strike" }];
+
+  // C64.A: ProseMirror attaches marks to inline atoms when formatting a selection.
+  const formattedInlineAtomCases = [
+    ["bold over wikilink", doc(p(t("See ", "bold"), { type: "wikilink", attrs: { target: "roadmap", label: "roadmap" }, marks: bold }, t(" first.", "bold"))), "**See [[roadmap]] first.**"],
+    ["italic over wikilink", doc(p(t("See ", "italic"), { type: "wikilink", attrs: { target: "roadmap", label: "roadmap" }, marks: italic }, t(" first.", "italic"))), "*See [[roadmap]] first.*"],
+    ["strike over wikilink", doc(p(t("See ", "strike"), { type: "wikilink", attrs: { target: "roadmap", label: "roadmap" }, marks: strike }, t(" first.", "strike"))), "~~See [[roadmap]] first.~~"],
+    ["bold over hardBreak", doc(p(t("Line one", "bold"), { type: "hardBreak", marks: bold }, t("line two", "bold"))), "**Line one\\\nline two**"],
+    ["bold over mathInline", doc(p(t("Energy ", "bold"), { type: "mathInline", attrs: { tex: "E=mc^2" }, marks: bold }, t(" holds.", "bold"))), "**Energy $E=mc^2$ holds.**"],
+    ["bold over footnoteRef", doc(p(t("Claim", "bold"), { type: "footnoteRef", attrs: { id: "1" }, marks: bold }, t(" stands.", "bold"))), "**Claim[^1] stands.**"],
+    ["bold heading over wikilink", doc({ type: "heading", attrs: { level: 2 }, content: [t("About ", "bold"), { type: "wikilink", attrs: { target: "roadmap", label: "roadmap" }, marks: bold }] }), "## **About** [[roadmap]]"],
+  ];
+  for (const [name, d, expectedMd] of formattedInlineAtomCases) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `Expected "${name}" to save cleanly: ${r.code} ${r.error}`);
+    assert.equal(r.markdown, expectedMd, `Unexpected Markdown for "${name}"`);
+  }
+
+  // Unknown marks on inline atoms are still refused loudly.
+  const badAtomMark = serializeDocChecked(doc(p({ type: "wikilink", attrs: { target: "roadmap", label: "roadmap" }, marks: [{ type: "underline" }] })));
+  assert.equal(badAtomMark.ok, false);
+  assert.equal(badAtomMark.code, "UNSUPPORTED_MARK");
+
+  // C64.B: Empty containers and list tightness transitions save cleanly.
+  const containerCases = [
+    ["empty quote", doc({ type: "blockquote", content: [p()] }), ">"],
+    ["empty callout", doc({ type: "callout", attrs: { calloutType: "note", title: "" }, content: [p()] }), "> [!NOTE]"],
+    ["empty list item with sub-items", doc({ type: "bulletList", attrs: { tight: true }, content: [{ type: "listItem", content: [p(), { type: "bulletList", attrs: { tight: true }, content: [{ type: "listItem", content: [p(t("sub"))] }] }] }] }), "-\n  - sub"],
+    ["empty task item with sub-items", doc({ type: "taskList", attrs: { tight: true }, content: [{ type: "taskItem", attrs: { checked: false }, content: [p(), { type: "bulletList", attrs: { tight: true }, content: [{ type: "listItem", content: [p(t("sub"))] }] }] }] }), "- [ ]\n  - sub"],
+    ["tight list with two-paragraph item", doc({ type: "bulletList", attrs: { tight: true }, content: [{ type: "listItem", content: [p(t("a")), p(t("b"))] }, { type: "listItem", content: [p(t("c"))] }] }), "- a\n\n  b\n\n- c"],
+    ["single-item loose list", doc({ type: "bulletList", attrs: { tight: false }, content: [{ type: "listItem", content: [p(t("only"))] }] }), "- only"],
+  ];
+  for (const [name, d, expectedMd] of containerCases) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `Expected "${name}" to save cleanly: ${r.code} ${r.error}`);
+    assert.equal(r.markdown, expectedMd, `Unexpected Markdown for "${name}"`);
+  }
+
+  // C64.C: Unsupported non-empty link addresses are refused with UNSUPPORTED_LINK_ADDRESS; empty stays quiet.
+  for (const href of [
+    "ftp://example.test/f.zip",
+    "tel:+15550100",
+    "obsidian://open?vault=x",
+    "//example.test/page",
+    "javascript:alert(1)",
+  ]) {
+    const r = serializeDocChecked(doc(p(t("First ok.")), p(t("click", { type: "link", attrs: { href } }))));
+    assert.equal(r.ok, false, `Expected unsupported link "${href}" to be refused`);
+    assert.equal(r.code, "UNSUPPORTED_LINK_ADDRESS");
+    assert.equal(r.diffBlockIndex, 2);
+    assert.ok(r.error.includes(href), r.error);
+    assert.ok(r.error.includes("block 2"), r.error);
+  }
+  const emptyLink = serializeDocChecked(doc(p(t("plain", { type: "link", attrs: { href: "" } }))));
+  assert.equal(emptyLink.ok, true, emptyLink.error);
+  assert.equal(emptyLink.markdown, "plain");
+
+  // C67.1: YAML front matter stays preserved verbatim while content below it is edited.
+  const fmPage = "---\ntitle: X\ntags: [a]\n---\n\n# Heading\n\nOriginal body.\n";
+  const fmCheck = checkVisualEditorFidelity(fmPage);
+  assert.equal(fmCheck.safeForVisual, true);
+  assert.equal(fmCheck.doc.content[0].type, "rawMarkdownBlock");
+  const fmEdited = structuredClone(fmCheck.doc);
+  fmEdited.content[2].content = [t("Updated body.")];
+  const fmSaved = serializeDocChecked(fmEdited, fmCheck.sourceMap);
+  assert.equal(fmSaved.ok, true, fmSaved.error);
+  assert.equal(fmSaved.markdown, "---\ntitle: X\ntags: [a]\n---\n\n# Heading\n\nUpdated body.\n");
+
+  // C67.2: Typed HTML-like angle brackets are backslash-escaped for Obsidian/GitHub portability.
+  const angleSave = serializeDocChecked(doc(p(t("use <div> and <!-- hidden --> and a < b"))));
+  assert.equal(angleSave.ok, true, angleSave.error);
+  assert.equal(angleSave.markdown, "use \\<div> and \\<!-- hidden --> and a < b");
+
+  // C67.5: Table cells with NBSP or ideographic spaces at edges save cleanly.
+  const unicodeTable = serializeDocChecked(doc({
+    type: "table",
+    content: [
+      { type: "tableRow", content: [{ type: "tableHeader", content: [p(t("\u00a0Header\u3000"))] }] },
+      { type: "tableRow", content: [{ type: "tableCell", content: [p(t("\u3000Value\u00a0"))] }] },
+    ],
+  }));
+  assert.equal(unicodeTable.ok, true, unicodeTable.error);
+  assert.equal(unicodeTable.markdown, "| Header |\n| --- |\n| Value |");
+});
+
+test("long bracket, footnote, and whitespace lines serialize and parse in linear time without stalling (C62, C65)", () => {
   const inputs = [
     "[ ".repeat(60000),
     "[a] ".repeat(40000),
     "[^".repeat(40000),
+    `a${" ".repeat(200000)}b`,
+    `a${" ".repeat(200000)}b\nc${" ".repeat(50000)}d`,
+    `**a${" ".repeat(200000)}b**`,
   ];
   for (const text of inputs) {
     const start = performance.now();
