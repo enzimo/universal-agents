@@ -840,12 +840,13 @@ function escapePlainTextChunk(text, { inTable = false, inLink = false } = {}) {
   out = escaped;
 
   // 2. Escape inline formatting triggers without adding noise to harmless prose.
-  //    - `*` not strictly surrounded by spaces on both sides
-  out = out.replace(/\*/g, (match, offset, full) => {
+  //    - `*+` run not strictly surrounded by horizontal whitespace on both sides
+  //      (so `2 * 3 * 4` and `2 ** 3 ** 4` stay clean without unnecessary backslashes, C88)
+  out = out.replace(/\*+/g, (run, offset, full) => {
     const prev = offset > 0 ? full[offset - 1] : "";
-    const next = offset + 1 < full.length ? full[offset + 1] : "";
-    if ((prev === " " || prev === "\t") && (next === " " || next === "\t")) return match;
-    return "\\*";
+    const next = offset + run.length < full.length ? full[offset + run.length] : "";
+    if ((prev === " " || prev === "\t") && (next === " " || next === "\t")) return run;
+    return "\\*".repeat(run.length);
   });
   //    - `_` not strictly between two ASCII alphanumerics (keeps `snake_case` clean, escapes `_private_` and `__init__`)
   out = out.replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\_");
@@ -2829,7 +2830,7 @@ export function serializeDocChecked(doc, sourceMap = null) {
       return {
         ok: false,
         markdown,
-        error: `Cannot save this change because it would alter how ${description} reads back in Markdown. Undo the last change (Ctrl+Z) to keep editing.`,
+        error: `Cannot save this change because it would alter how ${description} reads back in Markdown. Undo your changes to that block (Ctrl+Z) to keep editing.`,
         code: "ROUND_TRIP_MISMATCH",
         diffBlockIndex,
       };

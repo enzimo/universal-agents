@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
  * Real Chromium browser probe for the Knowledge Workspace TipTap visual editor
- * (C78–C86). Runs the built Knowledge app under the gateway's exact strict
- * Content-Security-Policy against a lightweight local stand-in API server.
+ * (C78–C91). Runs the built Knowledge app under a local stand-in API server
+ * mirroring the gateway's Knowledge CSP (`website_support.py:_KNOWLEDGE_CSP`)
+ * until the full A4 preview-server probe (`tests/knowledge_workspace_browser_probe.mjs`)
+ * supersedes it.
  *
  * Usage:
  *   node tests/knowledge_editor_browser_probe.mjs [--bundle-dir /path/to/dist]
@@ -31,13 +33,16 @@ const DEFAULT_BUNDLE_DIR = path.join(
 
 const STRICT_CSP = [
   "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline'",
+  "base-uri 'none'",
+  "connect-src 'self'",
   "font-src 'self'",
+  "form-action 'self'",
+  "frame-src 'none'",
+  "frame-ancestors 'none'",
   "img-src 'self' data: blob:",
   "object-src 'none'",
-  "frame-ancestors 'none'",
-  "base-uri 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
 ].join("; ");
 
 const MIME_BY_EXT = {
@@ -435,10 +440,21 @@ async function main() {
       false,
       "Expected '- Row' enabled while cursor is in table body row",
     );
+    // C91.4: Block insert buttons are disabled while cursor is inside a table cell.
+    assert.equal(
+      await page.locator('[role="toolbar"][aria-label="Markdown formatting"] button', { hasText: "Callout" }).isDisabled(),
+      true,
+      "Expected Callout toolbar button disabled inside a table cell",
+    );
+    assert.equal(
+      await page.locator('[role="toolbar"][aria-label="Markdown formatting"] button', { hasText: "Table" }).isDisabled(),
+      true,
+      "Expected Table toolbar button disabled inside a table cell",
+    );
     await placeCaretInText(page, "Last one.", 1);
     await page.waitForTimeout(80);
     assert.equal(await tableBar.count(), 0, "Table controls should disappear after clicking out of table");
-    checks.push("C82/C86.3: Toolbar tracks selection, table controls toggle, header '- Row' disabled");
+    checks.push("C82/C86.3/C91.4: Toolbar tracks selection, table controls toggle, header '- Row' and table block inserts disabled");
 
     // --- C78: Typing into wrapped paragraph, wrapped list item, and wrapped quote preserves soft line ends ---
     const originalBody = pages["team/home"].body;
@@ -564,10 +580,10 @@ async function main() {
     await page.waitForSelector('[data-testid="codec-error-banner"]', { state: "detached" });
     checks.push("C81: Refused edit keeps Cancel confirmation active and recovers via Undo button");
 
-    // --- C83: Typed [[home]], $x^2$, safe 2 * 3 * 4, and pasted plain-text Markdown ---
+    // --- C83/C88/C89: Typed [[home]], $x^2$, safe prices & stars, pasted Markdown and spreadsheet table ---
     await placeCaretInText(page, "Last one.", "Last one.".length);
     await page.keyboard.press("Enter");
-    await page.keyboard.type("See [[home]] and $x^2$ and 2 * 3 * 4");
+    await page.keyboard.type("See [[home]] and $x^2$ and 2 * 3 * 4 and costs $5-$10 and 2 ** 3 ** 4");
     await page.keyboard.press("Enter");
 
     // Dispatch a real plain-text ClipboardEvent containing Markdown blocks.
@@ -582,20 +598,43 @@ async function main() {
       });
       target.dispatchEvent(evt);
     });
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+
+    // Dispatch a real HTML ClipboardEvent containing a headerless spreadsheet table (C89).
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/html",
+        "<table><tr><td>Name</td><td>Role</td></tr><tr><td>Ann</td><td>Lead</td></tr></table>",
+      );
+      dt.setData("text/plain", "Name\tRole\nAnn\tLead");
+      const evt = new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+      });
+      target.dispatchEvent(evt);
+    });
     await page.waitForTimeout(350);
 
     await page.click('[data-testid="save-page-btn"]');
     await page.waitForSelector('[data-testid="article-reader"]');
     const savedAfterC83 = savedBodies[savedBodies.length - 1];
     assert.ok(
-      savedAfterC83.includes("See [[home]] and $x^2$ and 2 * 3 * 4"),
-      `Expected typed [[home]], $x^2$, and 2 * 3 * 4 intact; got:\n${savedAfterC83}`,
+      savedAfterC83.includes("See [[home]] and $x^2$ and 2 * 3 * 4 and costs $5-$10 and 2 ** 3 ** 4"),
+      `Expected typed [[home]], $x^2$, prices, and stars intact; got:\n${savedAfterC83}`,
     );
     assert.ok(
       savedAfterC83.includes("# Pasted heading\n\n- [[roadmap]]"),
       `Expected pasted Markdown heading and list intact; got:\n${savedAfterC83}`,
     );
-    checks.push("C83: Typed [[home]], $x^2$, 2 * 3 * 4, and pasted Markdown saved cleanly");
+    assert.ok(
+      savedAfterC83.includes("| Name | Role |\n| --- | --- |\n| Ann | Lead |"),
+      `Expected pasted spreadsheet table promoted and saved; got:\n${savedAfterC83}`,
+    );
+    checks.push("C83/C88/C89: Typed [[home]], $x^2$, $5-$10, 2 ** 3 ** 4, pasted Markdown, and spreadsheet table saved cleanly");
 
     // --- C86.2 & C86.5: Slash menu near viewport bottom opens above; dark theme re-renders Mermaid ---
     await page.click('[data-testid="edit-page-btn"]');

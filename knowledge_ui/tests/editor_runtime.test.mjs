@@ -9,9 +9,14 @@ import {
 } from "../src/markdown/codec.mjs";
 import { renderMathToHtml } from "../src/markdown/sanitizer.mjs";
 import {
+  PASTE_PLAIN_TEXT_FALLBACK_NOTICE,
+  SLASH_COMMANDS,
   createKnowledgeExtensions,
+  filterSlashCommands,
+  isBlockInsertCommand,
+  normalizePastedSlice,
   parsePlainTextMarkdownForPaste,
-  stripMergedTableSpansFromSlice,
+  runEditorInsertCommand,
 } from "../src/editor/extensions.mjs";
 
 function withJsdom(fn) {
@@ -48,6 +53,14 @@ function withJsdom(fn) {
     window.requestAnimationFrame = cb => setTimeout(() => cb(Date.now()), 0);
     window.cancelAnimationFrame = id => clearTimeout(id);
   }
+  if (!window.ClipboardEvent) {
+    window.ClipboardEvent = class ClipboardEvent extends window.Event {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.clipboardData = init.clipboardData || null;
+      }
+    };
+  }
 
   const keys = [
     "window",
@@ -65,6 +78,7 @@ function withJsdom(fn) {
     "Event",
     "CustomEvent",
     "KeyboardEvent",
+    "ClipboardEvent",
     "getComputedStyle",
     "requestAnimationFrame",
     "cancelAnimationFrame",
@@ -90,14 +104,19 @@ function withJsdom(fn) {
   }
 }
 
-function createRealEditor(markdown = "", { extensions = null } = {}) {
+function createRealEditor(markdown = "", { extensions = null, onPasteNotice = null } = {}) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const fidelity = checkVisualEditorFidelity(markdown);
   assert.equal(fidelity.safeForVisual, true, `Expected visual-editable fixture: ${fidelity.reason}`);
   const editor = new Editor({
     element: host,
-    extensions: extensions || createKnowledgeExtensions(),
+    extensions:
+      extensions ||
+      createKnowledgeExtensions({
+        onPasteNotice,
+        getSourceMap: () => fidelity.sourceMap,
+      }),
     content: fidelity.doc,
   });
   return { editor, sourceMap: fidelity.sourceMap, host };
@@ -282,105 +301,171 @@ test("wrapped paragraphs, lists, quotes, and callouts keep soft line ends across
   });
 });
 
-test("every toolbar and slash command produces valid canonical Markdown (C85)", () => {
+test("wrapped paragraphs and list items keep newlines when converted to or joined into a code block, and code-to-list removes raw newlines (C87, C91.2)", () => {
   withJsdom(() => {
-    const { editor } = createRealEditor("Start");
-    try {
-      // H1 -> H2 -> H3 -> back to paragraph with marks
-      editor.chain().setTextSelection(1).toggleHeading({ level: 1 }).run();
-      assert.equal(saveChecked(editor), "# Start");
-      editor.chain().setTextSelection(1).toggleHeading({ level: 2 }).run();
-      assert.equal(saveChecked(editor), "## Start");
-      editor.chain().setTextSelection(1).toggleHeading({ level: 3 }).run();
-      assert.equal(saveChecked(editor), "### Start");
-      editor.chain().setTextSelection(1).setParagraph().run();
+    // 1. Toolbar / slash `codeBlock` on a 3-line wrapped paragraph keeps all 3 lines.
+    {
+      const { editor, sourceMap } = createRealEditor("Line one\nmiddle\nline three");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "middle"));
+        assert.equal(runEditorInsertCommand(editor, "codeBlock"), true);
+        assert.equal(saveChecked(editor, sourceMap), "```\nLine one\nmiddle\nline three\n```");
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      editor.chain().selectAll().toggleBold().run();
-      assert.equal(saveChecked(editor), "**Start**");
-      editor.chain().selectAll().toggleItalic().run();
-      assert.equal(saveChecked(editor), "***Start***");
-      editor.chain().selectAll().toggleStrike().run();
-      assert.equal(saveChecked(editor), "~~***Start***~~");
-      editor.chain().selectAll().unsetStrike().unsetItalic().unsetBold().toggleCode().run();
-      assert.equal(saveChecked(editor), "`Start`");
-      editor
-        .chain()
-        .selectAll()
-        .unsetCode()
-        .setLink({ href: "https://example.test/docs" })
-        .run();
-      assert.equal(saveChecked(editor), "[Start](https://example.test/docs)");
+    // 2. Typing three backticks + space at start of a 3-line wrapped paragraph keeps all 3 lines.
+    {
+      const { editor, sourceMap } = createRealEditor("Line one\nmiddle\nline three");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "Line one"));
+        typeText(editor, "``` ");
+        assert.equal(saveChecked(editor, sourceMap), "```\nLine one\nmiddle\nline three\n```");
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      // Lists & blockquote
-      editor.commands.setContent({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "One" }] }] });
-      editor.chain().setTextSelection(1).toggleBulletList().run();
-      assert.equal(saveChecked(editor), "- One");
-      editor.chain().setTextSelection(findTextOffset(editor, "One")).toggleOrderedList().run();
-      assert.equal(saveChecked(editor), "1. One");
-      editor.chain().setTextSelection(findTextOffset(editor, "One")).toggleTaskList().run();
-      assert.equal(saveChecked(editor), "- [ ] One");
-      editor.chain().setTextSelection(findTextOffset(editor, "One")).toggleTaskList().toggleBlockquote().run();
-      assert.equal(saveChecked(editor), "> One");
+    // 3. Wrapped list item turned into a code block keeps its newline.
+    {
+      const { editor, sourceMap } = createRealEditor("- item one\n  item two");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "item one"));
+        assert.equal(runEditorInsertCommand(editor, "codeBlock"), true);
+        const saved = saveChecked(editor, sourceMap);
+        assert.ok(saved.includes("item one\nitem two"), `Expected preserved newline, got:\n${saved}`);
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      // Callout, table (+row/-row/+col/-col/delete), code block, math block, inline math, mermaid, wikilink, hr
-      editor.commands.setContent({
-        type: "doc",
-        content: [
-          {
-            type: "callout",
-            attrs: { calloutType: "warning", title: "Careful" },
-            content: [{ type: "paragraph", content: [{ type: "text", text: "Watch out" }] }],
-          },
-          { type: "codeBlock", attrs: { language: "python" }, content: [{ type: "text", text: "print(1)" }] },
-          { type: "mathBlock", attrs: { tex: "E = mc^2", singleLine: false } },
-          { type: "mermaidBlock", attrs: { source: "graph TD\n  A --> B" } },
-          {
-            type: "paragraph",
-            content: [
-              { type: "text", text: "See " },
-              { type: "wikilink", attrs: { target: "roadmap", label: null, pipeEscaped: false } },
-              { type: "text", text: " and " },
-              { type: "mathInline", attrs: { tex: "x^2" } },
-            ],
-          },
-          { type: "horizontalRule" },
-        ],
-      });
-      const richMd = saveChecked(editor);
-      assert.ok(richMd.includes("> [!WARNING] Careful\n> Watch out"));
-      assert.ok(richMd.includes("```python\nprint(1)\n```"));
-      assert.ok(richMd.includes("$$\nE = mc^2\n$$"));
-      assert.ok(richMd.includes("```mermaid\ngraph TD\n  A --> B\n```"));
-      assert.ok(richMd.includes("See [[roadmap]] and $x^2$"));
-      assert.ok(richMd.includes("---"));
+    // 4. Joining a wrapped paragraph into a preceding code block keeps its remaining newlines.
+    {
+      const { editor, sourceMap } = createRealEditor("```\nalpha one\n```\n\nLine one\nmiddle\nline three");
+      try {
+        const startOfPara = findTextOffset(editor, "Line one");
+        editor.commands.setTextSelection(startOfPara);
+        editor.commands.joinBackward();
+        const saved = saveChecked(editor, sourceMap);
+        assert.equal(saved, "```\nalpha oneLine one\nmiddle\nline three\n```");
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      // Interactive table commands
-      editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
-      editor.commands.insertTable({ rows: 2, cols: 2, withHeaderRow: true });
-      editor.commands.addRowAfter();
-      editor.commands.addColumnAfter();
-      let tableMd = saveChecked(editor);
-      assert.equal(tableMd.split("\n").length, 4); // header + sep + 2 body rows
-      assert.equal(tableMd.split("\n")[0].split("|").length - 2, 3); // 3 columns
-      // Move into a body row and delete it + delete a column + delete table
-      editor.commands.goToNextCell();
-      editor.commands.goToNextCell();
-      editor.commands.goToNextCell();
-      assert.equal(editor.isActive("tableHeader"), false);
-      editor.commands.deleteRow();
-      editor.commands.deleteColumn();
-      tableMd = saveChecked(editor);
-      assert.equal(tableMd.split("\n").length, 3); // header + sep + 1 body row
-      assert.equal(tableMd.split("\n")[0].split("|").length - 2, 2); // 2 columns
-      editor.commands.deleteTable();
-      assert.equal(saveChecked(editor), "");
-    } finally {
-      editor.destroy();
+    // 5. Reverse (C91.2): Turning a multi-line code block into a bullet list leaves zero raw `\n` in text nodes.
+    {
+      const { editor, sourceMap } = createRealEditor("```\nalpha one\nbeta two\n```");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "alpha one"));
+        assert.equal(runEditorInsertCommand(editor, "bulletList"), true);
+        assertNoNewlinesInTextNodes(editor.state.doc);
+        const saved = saveChecked(editor, sourceMap);
+        assert.equal(saved, "- alpha one\\\n  beta two");
+      } finally {
+        editor.destroy();
+      }
     }
   });
 });
 
-test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, and safe star handling (C83, C85)", () => {
+test("every SLASH_COMMANDS entry runs cleanly via runEditorInsertCommand in a paragraph, list item, and table cell (C85, C90.1, C91.4)", () => {
+  withJsdom(() => {
+    // Paragraph context: every slash command succeeds and saves cleanly.
+    for (const cmd of SLASH_COMMANDS) {
+      const { editor } = createRealEditor("Start");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "Start") + "Start".length);
+        assert.equal(runEditorInsertCommand(editor, cmd.id), true, `Expected ${cmd.id} to run in paragraph`);
+        assertNoNewlinesInTextNodes(editor.state.doc);
+        saveChecked(editor);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // List item context: every slash command saves cleanly without leaving the doc refused.
+    for (const cmd of SLASH_COMMANDS) {
+      const { editor } = createRealEditor("- Item text");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "Item text") + "Item text".length);
+        runEditorInsertCommand(editor, cmd.id);
+        assertNoNewlinesInTextNodes(editor.state.doc);
+        saveChecked(editor);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // Table cell context (C91.4): block commands are hidden & refused; inline commands succeed; table never splits.
+    assert.deepEqual(
+      filterSlashCommands("", { inTable: true }).map(c => c.id),
+      ["mathInline", "wikilink"],
+    );
+    for (const cmd of SLASH_COMMANDS) {
+      const { editor } = createRealEditor("| A | B |\n| --- | --- |\n| 1 | 2 |");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "1") + 1);
+        const ran = runEditorInsertCommand(editor, cmd.id);
+        if (isBlockInsertCommand(cmd.id)) {
+          assert.equal(ran, false, `Block command ${cmd.id} must be refused inside a table cell`);
+        } else {
+          assert.equal(ran, true, `Inline command ${cmd.id} must work inside a table cell`);
+        }
+        assertNoNewlinesInTextNodes(editor.state.doc);
+        saveChecked(editor);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // Interactive marks + table row/column/delete controls
+    {
+      const { editor } = createRealEditor("Start");
+      try {
+        editor.chain().selectAll().toggleBold().run();
+        assert.equal(saveChecked(editor), "**Start**");
+        editor.chain().selectAll().toggleItalic().run();
+        assert.equal(saveChecked(editor), "***Start***");
+        editor.chain().selectAll().toggleStrike().run();
+        assert.equal(saveChecked(editor), "~~***Start***~~");
+        editor.chain().selectAll().unsetStrike().unsetItalic().unsetBold().toggleCode().run();
+        assert.equal(saveChecked(editor), "`Start`");
+        editor
+          .chain()
+          .selectAll()
+          .unsetCode()
+          .setLink({ href: "https://example.test/docs" })
+          .run();
+        assert.equal(saveChecked(editor), "[Start](https://example.test/docs)");
+
+        // Interactive table commands
+        editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
+        runEditorInsertCommand(editor, "table");
+        editor.commands.addRowAfter();
+        editor.commands.addColumnAfter();
+        let tableMd = saveChecked(editor);
+        assert.equal(tableMd.split("\n").length, 5); // header + sep + 3 body rows
+        assert.equal(tableMd.split("\n")[0].split("|").length - 2, 4); // 4 columns
+        // Move into a body row and delete it + delete a column + delete table
+        for (let i = 0; i < 4; i += 1) editor.commands.goToNextCell();
+        assert.equal(editor.isActive("tableHeader"), false);
+        editor.commands.deleteRow();
+        editor.commands.deleteColumn();
+        tableMd = saveChecked(editor);
+        assert.equal(tableMd.split("\n").length, 4); // header + sep + 2 body rows
+        assert.equal(tableMd.split("\n")[0].split("|").length - 2, 3); // 3 columns
+        editor.commands.deleteTable();
+        assert.equal(saveChecked(editor), "");
+      } finally {
+        editor.destroy();
+      }
+    }
+  });
+});
+
+test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, price ranges, bold/italic after softBreak, and safe star handling (C83, C85, C88, C91.1)", () => {
   withJsdom(() => {
     const cases = [
       { input: "# Heading", expected: "# Heading" },
@@ -394,6 +479,13 @@ test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, and safe sta
       { input: "See [[home]] here", expected: "See [[home]] here" },
       { input: "See [[roadmap|Roadmap]] here", expected: "See [[roadmap|Roadmap]] here" },
       { input: "Formula $x^2$ here", expected: "Formula $x^2$ here" },
+      { input: "Formula $x^2$.", expected: "Formula $x^2$." },
+      { input: "Formula $2x + 1$ here", expected: "Formula $2x + 1$ here" },
+      // C88: Price ranges and double-star expressions stay plain text and save cleanly.
+      { input: "costs $5-$10 a month", expected: "costs $5-$10 a month" },
+      { input: "costs $5/$10 or $5,$10", expected: "costs $5/$10 or $5,$10" },
+      { input: "US$5 and US$6", expected: "US$5 and US$6" },
+      { input: "2 ** 3 ** 4", expected: "2 ** 3 ** 4" },
       // C83.4: star italic input rule disabled so math expressions never italicize `3`.
       { input: "2 * 3 * 4", expected: "2 * 3 * 4" },
       // Currency with space inside `$` stays plain text (not inline math).
@@ -422,13 +514,39 @@ test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, and safe sta
       }
     }
 
+    // C91.1: Typing `**bold**` and `_it_` directly after a softBreak (wrapped line end)
+    // and directly after a wikilink formats them instead of escaping the delimiters.
+    {
+      const { editor, sourceMap } = createRealEditor("Line one\nmiddle\nline three");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "middle"));
+        typeText(editor, "**bold** ");
+        editor.commands.setTextSelection(findTextOffset(editor, "line three"));
+        typeText(editor, "_it_ ");
+        const saved = saveChecked(editor, sourceMap);
+        assert.equal(saved, "Line one\n**bold** middle\n*it* line three");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        typeText(editor, "[[home]]**bold**");
+        assert.equal(saveChecked(editor), "[[home]]**bold**");
+      } finally {
+        editor.destroy();
+      }
+    }
+
     // Inside a code block, typing [[home]] and $x^2$ must remain literal code text.
     {
       const { editor } = createRealEditor("```txt\n\n```");
       try {
         editor.commands.setTextSelection(1);
-        typeText(editor, "[[home]] $x^2$");
-        assert.equal(saveChecked(editor), "```txt\n[[home]] $x^2$\n```");
+        typeText(editor, "[[home]] $x^2$ ");
+        assert.equal(saveChecked(editor), "```txt\n[[home]] $x^2$ \n```");
       } finally {
         editor.destroy();
       }
@@ -462,50 +580,159 @@ test("Enter does not copy sourceBlockId (C86.4) and list indentation / paragraph
   });
 });
 
-test("plain-text Markdown paste and HTML merged-cell table paste work cleanly (C83.3, C86.3)", () => {
+test("view.pasteText, view.pasteHTML (spreadsheet, row-span, list-in-cell fallback), plain multi-line text, and VS Code Markdown paste save cleanly (C83.3, C86.3, C89, C90.2, C91.5, C91.6)", () => {
   withJsdom(() => {
-    const { editor } = createRealEditor("Last one.");
-    try {
-      // Paste multi-block Markdown after "Last one."
-      const endPos = findTextOffset(editor, "Last one.") + "Last one.".length;
-      editor.commands.setTextSelection(endPos);
-      const pastedMd = "# Pasted heading\n\n- item **bold**\n- [[roadmap]]\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
-      const slice = parsePlainTextMarkdownForPaste(pastedMd, editor.schema, {
-        isInCodeBlock: false,
-        canInsertBlocks: true,
+    // 1. Plain-text Markdown paste via real `view.pasteText`
+    {
+      const { editor } = createRealEditor("Last one.");
+      try {
+        const endPos = findTextOffset(editor, "Last one.") + "Last one.".length;
+        editor.commands.setTextSelection(endPos);
+        const pastedMd = "# Pasted heading\n\n- item **bold**\n- [[roadmap]]\n\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        editor.view.pasteText(pastedMd);
+        assert.equal(saveChecked(editor), `Last one.\n\n${pastedMd}`);
+
+        // Raw HTML stays out of Markdown paste (returns null so it pastes as plain text).
+        assert.equal(parsePlainTextMarkdownForPaste("<div>raw</div>", editor.schema), null);
+        // Inside a code block, Markdown paste returns null so code stays literal.
+        assert.equal(
+          parsePlainTextMarkdownForPaste("# Heading", editor.schema, { isInCodeBlock: true }),
+          null,
+        );
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 2. Plain multi-line text without Markdown markup pastes as separate paragraphs (C91.5).
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteText("Alice\nBob\nCarol");
+        assert.equal(saveChecked(editor), "Alice\n\nBob\n\nCarol");
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 3. Headerless spreadsheet HTML table via real `view.pasteHTML` promotes first row to header (C89).
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><td>Name</td><td>Role</td></tr><tr><td>Ann</td><td>Lead</td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| Name | Role |\n| --- | --- |\n| Ann | Lead |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 4. Row-span & col-span HTML table via real `view.pasteHTML` preserves column alignment (C89).
+    {
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><th>H1</th><th>H2</th></tr><tr><td rowspan='2'>A</td><td>B</td></tr><tr><td>C</td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| H1 | H2 |\n| --- | --- |\n| A | B |\n|  | C |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 5. Colspan header + rowspan body table normalizes cleanly and saves (C86.3, C89).
+    {
+      const { editor } = createRealEditor("");
+      try {
+        const wrapper = document.createElement("div");
+        wrapper.innerHTML =
+          "<table><tr><th colspan='2'>H1</th></tr><tr><td rowspan='2'>A</td><td>B</td></tr></table>";
+        const rawSlice = PMDOMParser.fromSchema(editor.schema).parseSlice(wrapper);
+        const cleanSlice = normalizePastedSlice(rawSlice, editor.schema);
+        editor.view.dispatch(editor.state.tr.replaceSelection(cleanSlice));
+        assert.equal(saveChecked(editor), "| H1 |  |\n| --- | --- |\n| A | B |");
+      } finally {
+        editor.destroy();
+      }
+    }
+
+    // 6. Table with list inside a cell and table pasted inside a table body cell both save cleanly (C89).
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><th>H1</th><th>H2</th></tr><tr><td><ul><li>a</li><li>b</li></ul></td><td>ok</td></tr></table>",
+        );
+        const saved = saveChecked(editor);
+        assert.ok(saved.includes("H1") && saved.includes("a") && saved.includes("b") && saved.includes("ok"));
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const notices = [];
+      const { editor } = createRealEditor("| A | B |\n| --- | --- |\n| 1 | 2 |", {
+        onPasteNotice: msg => notices.push(msg),
       });
-      assert.ok(slice, "Expected Markdown paste slice");
-      editor.view.dispatch(editor.state.tr.replaceSelection(slice));
-      const saved = saveChecked(editor);
-      assert.equal(saved, `Last one.\n\n${pastedMd}`);
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "1") + 1);
+        editor.view.pasteHTML("<table><tr><td>X</td><td>Y</td></tr></table>");
+        const saved = saveChecked(editor);
+        assert.equal(saved, "| A | B |\n| --- | --- |\n| 1X Y | 2 |");
+        assert.deepEqual(notices, [PASTE_PLAIN_TEXT_FALLBACK_NOTICE]);
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      // Plain text with raw HTML that opens as rawMarkdownBlock stays null (default plain paste).
-      const htmlBlockSlice = parsePlainTextMarkdownForPaste("<div>raw</div>", editor.schema);
-      assert.equal(htmlBlockSlice, null);
+    // 7. Unsaveable HTML paste falls back to plain text and emits the notice (C89).
+    {
+      const notices = [];
+      const { editor } = createRealEditor("Last one", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        const endPos = findTextOffset(editor, "Last one") + "Last one".length;
+        editor.commands.setTextSelection(endPos);
+        editor.view.pasteHTML("<strong>.</strong>");
+        assert.equal(saveChecked(editor), "Last one.");
+        assert.deepEqual(notices, [PASTE_PLAIN_TEXT_FALLBACK_NOTICE]);
+      } finally {
+        editor.destroy();
+      }
+    }
 
-      // Inside a code block, Markdown paste returns null so code stays literal.
-      assert.equal(
-        parsePlainTextMarkdownForPaste("# Heading", editor.schema, { isInCodeBlock: true }),
-        null,
-      );
-
-      // Pasted HTML table with merged cells (colspan=2, rowspan=2) is normalized to colspan=1/rowspan=1.
-      const wrapper = document.createElement("div");
-      wrapper.innerHTML =
-        "<table><tr><th colspan='2'>H1</th></tr><tr><td rowspan='2'>A</td><td>B</td></tr></table>";
-      const rawSlice = PMDOMParser.fromSchema(editor.schema).parseSlice(wrapper);
-      const cleanSlice = stripMergedTableSpansFromSlice(rawSlice);
-      editor.commands.setContent({ type: "doc", content: [{ type: "paragraph" }] });
-      editor.view.dispatch(editor.state.tr.replaceSelection(cleanSlice));
-      // Verify no cell has colspan > 1 or rowspan > 1.
-      editor.state.doc.descendants(node => {
-        if (node.type.name === "tableCell" || node.type.name === "tableHeader") {
-          assert.equal(Number(node.attrs.colspan ?? 1), 1);
-          assert.equal(Number(node.attrs.rowspan ?? 1), 1);
-        }
-      });
-    } finally {
-      editor.destroy();
+    // 8. VS Code Markdown clipboard (`vscode-editor-data` with HTML + plain text) pastes as Markdown (C91.6).
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        const fakeData = {
+          "text/html": "<div style='font-family:monospace'># From VS Code</div>",
+          "text/plain": "# From VS Code\n\n- **Bold** item",
+          "vscode-editor-data": JSON.stringify({ mode: "markdown" }),
+        };
+        const evt = new ClipboardEvent("paste", {
+          clipboardData: { getData: type => fakeData[type] || "" },
+        });
+        editor.view.pasteHTML(fakeData["text/html"], evt);
+        assert.equal(saveChecked(editor), "# From VS Code\n\n- **Bold** item");
+      } finally {
+        editor.destroy();
+      }
     }
   });
 });

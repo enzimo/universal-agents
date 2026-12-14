@@ -21,26 +21,43 @@
  *   surrounding inline marks on save so Markdown round-trips stay deterministic.
  */
 
-import { Extension, InputRule, Mark, Node, markInputRule, markPasteRule, mergeAttributes } from "@tiptap/core";
+import { Extension, InputRule, Node, markInputRule, markPasteRule } from "@tiptap/core";
 import { Fragment, Node as PMNode, Slice } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
+import Bold from "@tiptap/extension-bold";
 import Code from "@tiptap/extension-code";
+import Italic from "@tiptap/extension-italic";
 import Link from "@tiptap/extension-link";
 import { BulletList, OrderedList, TaskItem, TaskList } from "@tiptap/extension-list";
 import { Table, TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
 import { createLowlight } from "lowlight";
-import { checkVisualEditorFidelity } from "../markdown/codec.mjs";
+import { checkVisualEditorFidelity, serializeDocChecked } from "../markdown/codec.mjs";
 import { isSafeLinkHref } from "../markdown/urls.mjs";
 import { matchInlineMathEnd } from "../markdown/wikilinks.mjs";
 
 const DEFAULT_EMPTY_LOWLIGHT = createLowlight();
+const MAX_TABLE_SPAN = 100;
 const WIKILINK_INPUT_RE = /(?<!\\)\[\[([^[\]\r\n|]+?)(?:\|([^[\]\r\n]+?))?\]\]$/;
-const MATH_INLINE_INPUT_RE = /(?<!\\)(?<!\$)\$([^\s$](?:[^$\r\n]*?[^\s$\\])?)\$$/;
-const UNDERSCORE_ITALIC_INPUT_RE = /(?:^|\s)(_(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))_)$/;
+// C88: Wait for a trailing space or punctuation mark after the closing `$` so
+// price ranges like `$5-$10` or `US$5 and US$6` (closing `$` followed by a digit)
+// never convert into inline math.
+const MATH_INLINE_INPUT_RE = /(?<!\\)(?<!\$)\$([^\s$](?:[^$\r\n]*?[^\s$\\])?)\$([ \t.,;:!?)\]}>])$/;
+// C88, C91.1: Require no whitespace directly inside delimiters (so `2 ** 3 ** 4`
+// stays plain text) and use lookbehind instead of consuming leading whitespace
+// into match[0] so typing `**bold**` or `_it_` works right after a `softBreak`
+// or inline atom (`%leaf%`, e.g. a wikilink).
+const BOLD_STAR_INPUT_RE = /(?<=^|\s|%leaf%)(\*\*(?!\s)((?:[^*\s]|[^*\s][^*]*[^*\s]))\*\*)$/;
+const BOLD_STAR_PASTE_RE = /(?:^|\s)(\*\*(?!\s)((?:[^*\s]|[^*\s][^*]*[^*\s]))\*\*)/g;
+const BOLD_UNDERSCORE_INPUT_RE = /(?<=^|\s|%leaf%)(__(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))__)$/;
+const BOLD_UNDERSCORE_PASTE_RE = /(?:^|\s)(__(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))__)/g;
+const UNDERSCORE_ITALIC_INPUT_RE = /(?<=^|\s|%leaf%)(_(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))_)$/;
 const UNDERSCORE_ITALIC_PASTE_RE = /(?:^|\s)(_(?!\s)((?:[^_\s]|[^_\s][^_]*[^_\s]))_)/g;
 const WIKILINK_FORBIDDEN_RE = /[\[\]\r\n]/;
+
+export const PASTE_PLAIN_TEXT_FALLBACK_NOTICE =
+  "Pasted as plain text because this formatting cannot be written as Markdown.";
 
 /**
  * Explicit allowlist of TipTap default attributes that the editor schema
@@ -105,23 +122,40 @@ export const CALLOUT_OPTIONS = Object.freeze([
 ]);
 
 export const SLASH_COMMANDS = Object.freeze([
-  { id: "h1", label: "Heading 1", hint: "# Big section heading", keywords: "h1 title heading" },
-  { id: "h2", label: "Heading 2", hint: "## Section heading", keywords: "h2 heading" },
-  { id: "h3", label: "Heading 3", hint: "### Subsection heading", keywords: "h3 heading" },
-  { id: "bulletList", label: "Bullet list", hint: "Unordered list", keywords: "ul bullet list" },
-  { id: "orderedList", label: "Numbered list", hint: "1. Ordered list", keywords: "ol numbered list" },
-  { id: "taskList", label: "Task list", hint: "- [ ] Checklist items", keywords: "todo checklist task" },
-  { id: "calloutNote", label: "Callout (Note)", hint: "Highlighted note block", keywords: "callout note info" },
-  { id: "calloutWarning", label: "Callout (Warning)", hint: "Highlighted warning block", keywords: "callout warn caution" },
-  { id: "blockquote", label: "Quote", hint: "Block quotation", keywords: "quote blockquote" },
-  { id: "table", label: "Table", hint: "Header row + 2 data rows", keywords: "table grid gfm" },
-  { id: "codeBlock", label: "Code block", hint: "Syntax-highlighted code", keywords: "code fence snippet" },
-  { id: "mathBlock", label: "Math block (LaTeX)", hint: "$$ Display equation $$", keywords: "math latex katex equation" },
-  { id: "mathInline", label: "Inline math", hint: "$x^2$ inline formula", keywords: "math inline latex formula" },
-  { id: "mermaidBlock", label: "Mermaid diagram", hint: "Flowchart, sequence, or state diagram", keywords: "mermaid diagram flowchart chart" },
-  { id: "wikilink", label: "Wikilink", hint: "[[page-name]] internal link", keywords: "wikilink link page" },
-  { id: "horizontalRule", label: "Divider", hint: "Horizontal rule", keywords: "hr divider line rule" },
+  { id: "h1", label: "Heading 1", hint: "# Big section heading", keywords: "h1 title heading", block: true },
+  { id: "h2", label: "Heading 2", hint: "## Section heading", keywords: "h2 heading", block: true },
+  { id: "h3", label: "Heading 3", hint: "### Subsection heading", keywords: "h3 heading", block: true },
+  { id: "bulletList", label: "Bullet list", hint: "Unordered list", keywords: "ul bullet list", block: true },
+  { id: "orderedList", label: "Numbered list", hint: "1. Ordered list", keywords: "ol numbered list", block: true },
+  { id: "taskList", label: "Task list", hint: "- [ ] Checklist items", keywords: "todo checklist task", block: true },
+  { id: "calloutNote", label: "Callout (Note)", hint: "Highlighted note block", keywords: "callout note info", block: true },
+  { id: "calloutWarning", label: "Callout (Warning)", hint: "Highlighted warning block", keywords: "callout warn caution", block: true },
+  { id: "blockquote", label: "Quote", hint: "Block quotation", keywords: "quote blockquote", block: true },
+  { id: "table", label: "Table", hint: "Header row + 2 data rows", keywords: "table grid gfm", block: true },
+  { id: "codeBlock", label: "Code block", hint: "Syntax-highlighted code", keywords: "code fence snippet", block: true },
+  { id: "mathBlock", label: "Math block (LaTeX)", hint: "$$ Display equation $$", keywords: "math latex katex equation", block: true },
+  { id: "mathInline", label: "Inline math", hint: "$x^2$ inline formula", keywords: "math inline latex formula", block: false },
+  { id: "mermaidBlock", label: "Mermaid diagram", hint: "Flowchart, sequence, or state diagram", keywords: "mermaid diagram flowchart chart", block: true },
+  { id: "wikilink", label: "Wikilink", hint: "[[page-name]] internal link", keywords: "wikilink link page", block: false },
+  { id: "horizontalRule", label: "Divider", hint: "Horizontal rule", keywords: "hr divider line rule", block: true },
 ]);
+
+export const BLOCK_INSERT_COMMANDS = Object.freeze(
+  new Set(SLASH_COMMANDS.filter(cmd => cmd.block).map(cmd => cmd.id)),
+);
+
+export function isBlockInsertCommand(cmdId) {
+  return BLOCK_INSERT_COMMANDS.has(cmdId);
+}
+
+export function isInsideTableCell($pos) {
+  if (!$pos) return false;
+  for (let depth = $pos.depth; depth >= 0; depth -= 1) {
+    const name = $pos.node(depth).type.name;
+    if (name === "tableCell" || name === "tableHeader") return true;
+  }
+  return false;
+}
 
 /**
  * Inspects the plain text immediately before the editor cursor in the current
@@ -159,17 +193,103 @@ export function detectTriggerContext(textBeforeCursor) {
 }
 
 /**
- * Filters `SLASH_COMMANDS` by a typed query string.
+ * Filters `SLASH_COMMANDS` by a typed query string. When `inTable` is true,
+ * block-level inserts are hidden so users cannot split GFM tables (C91.4).
  */
-export function filterSlashCommands(query) {
+export function filterSlashCommands(query, { inTable = false } = {}) {
   const q = String(query || "").trim().toLowerCase();
-  if (!q) return [...SLASH_COMMANDS];
-  return SLASH_COMMANDS.filter(
+  const base = inTable ? SLASH_COMMANDS.filter(cmd => !cmd.block) : SLASH_COMMANDS;
+  if (!q) return [...base];
+  return base.filter(
     cmd =>
       cmd.label.toLowerCase().includes(q) ||
       cmd.keywords.includes(q) ||
       cmd.id.toLowerCase().includes(q),
   );
+}
+
+/**
+ * Executes a toolbar or `/` slash insert command against a TipTap `editor`
+ * instance (C90.1). Refuses block inserts inside table cells so tables are
+ * never split into headerless fragments (C91.4).
+ */
+export function runEditorInsertCommand(editor, cmdId, rangeToDelete = null) {
+  if (!editor || editor.isDestroyed) return false;
+  if (isBlockInsertCommand(cmdId) && isInsideTableCell(editor.state.selection.$from)) {
+    return false;
+  }
+  let chain = editor.chain().focus();
+  if (rangeToDelete) {
+    chain = chain.deleteRange(rangeToDelete);
+  }
+  switch (cmdId) {
+    case "h1":
+      return chain.toggleHeading({ level: 1 }).run();
+    case "h2":
+      return chain.toggleHeading({ level: 2 }).run();
+    case "h3":
+      return chain.toggleHeading({ level: 3 }).run();
+    case "bulletList":
+      return chain.toggleBulletList().run();
+    case "orderedList":
+      return chain.toggleOrderedList().run();
+    case "taskList":
+      return chain.toggleTaskList().run();
+    case "blockquote":
+      return chain.toggleBlockquote().run();
+    case "calloutNote":
+      return chain
+        .insertContent({
+          type: "callout",
+          attrs: { calloutType: "note", title: "" },
+          content: [{ type: "paragraph" }],
+        })
+        .run();
+    case "calloutWarning":
+      return chain
+        .insertContent({
+          type: "callout",
+          attrs: { calloutType: "warning", title: "" },
+          content: [{ type: "paragraph" }],
+        })
+        .run();
+    case "table":
+      return chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
+    case "codeBlock":
+      return chain.toggleCodeBlock().run();
+    case "mathBlock":
+      return chain
+        .insertContent({
+          type: "mathBlock",
+          attrs: { tex: "E = mc^2", singleLine: false },
+        })
+        .run();
+    case "mathInline":
+      return chain
+        .insertContent({
+          type: "mathInline",
+          attrs: { tex: "x^2" },
+        })
+        .run();
+    case "mermaidBlock":
+      return chain
+        .insertContent({
+          type: "mermaidBlock",
+          attrs: { source: "graph TD\n  A[Start] --> B[End]" },
+        })
+        .run();
+    case "wikilink":
+      return chain
+        .insertContent({
+          type: "wikilink",
+          attrs: { target: "home", label: null, pipeEscaped: false },
+        })
+        .run();
+    case "horizontalRule":
+      return chain.setHorizontalRule().run();
+    default:
+      return false;
+  }
 }
 
 function isInsideCodeContext(state) {
@@ -187,7 +307,10 @@ function docHasMarkdownStructure(doc) {
   if (only.type !== "paragraph") return true;
   const inline = Array.isArray(only.content) ? only.content : [];
   for (const child of inline) {
-    if (child.type !== "text") return true;
+    // C91.5: Ignore `softBreak` so plain multi-line text without Markdown
+    // syntax (e.g. a short list of names or an address) pastes as separate
+    // paragraphs instead of flowing into one paragraph.
+    if (child.type !== "text" && child.type !== "softBreak") return true;
     if (Array.isArray(child.marks) && child.marks.length > 0) return true;
   }
   return false;
@@ -225,23 +348,98 @@ export function parsePlainTextMarkdownForPaste(
   }
 }
 
-function normalizeFragmentTableSpans(fragment) {
+function isInsideTableBodyCell($pos) {
+  if (!$pos) return false;
+  for (let depth = $pos.depth; depth >= 0; depth -= 1) {
+    const name = $pos.node(depth).type.name;
+    if (name === "tableCell") return true;
+    if (name === "tableHeader") return false;
+  }
+  return false;
+}
+
+function normalizeTableNodeForMarkdown(tableNode, schema, { inBodyRow = false } = {}) {
+  const rowNodes = [];
+  tableNode.forEach(child => {
+    if (child.type.name === "tableRow") rowNodes.push(child);
+  });
+  if (rowNodes.length === 0) return tableNode;
+
+  const grid = Array.from({ length: rowNodes.length }, () => []);
+  for (let r = 0; r < rowNodes.length; r += 1) {
+    let col = 0;
+    rowNodes[r].forEach(cell => {
+      while (grid[r][col] !== undefined) col += 1;
+      const colspan = Math.max(1, Math.min(MAX_TABLE_SPAN, Number(cell.attrs?.colspan ?? 1) || 1));
+      const rowspan = Math.max(
+        1,
+        Math.min(rowNodes.length - r, MAX_TABLE_SPAN, Number(cell.attrs?.rowspan ?? 1) || 1),
+      );
+      grid[r][col] = cell;
+      for (let rr = r; rr < r + rowspan; rr += 1) {
+        for (let cc = col; cc < col + colspan; cc += 1) {
+          if (rr === r && cc === col) continue;
+          if (grid[rr][cc] === undefined) {
+            grid[rr][cc] = null;
+          }
+        }
+      }
+      col += colspan;
+    });
+  }
+
+  const maxCols = grid.reduce((acc, row) => Math.max(acc, row.length), 0);
+  if (maxCols === 0) return tableNode;
+
+  const headerType = schema.nodes.tableHeader;
+  const cellType = schema.nodes.tableCell;
+  const rowType = schema.nodes.tableRow;
+  const paraType = schema.nodes.paragraph;
+
+  const nextRows = [];
+  for (let r = 0; r < grid.length; r += 1) {
+    const targetType = !inBodyRow && r === 0 ? headerType : cellType;
+    const cells = [];
+    for (let c = 0; c < maxCols; c += 1) {
+      const sourceCell = grid[r][c];
+      if (sourceCell) {
+        const nextAttrs = { ...sourceCell.attrs, colspan: 1, rowspan: 1 };
+        const content =
+          sourceCell.content && sourceCell.content.childCount > 0
+            ? sourceCell.content
+            : Fragment.from(paraType.create());
+        cells.push(targetType.create(nextAttrs, content, sourceCell.marks));
+      } else {
+        cells.push(targetType.create({ colspan: 1, rowspan: 1 }, paraType.create()));
+      }
+    }
+    nextRows.push(rowType.create(rowNodes[r].attrs, cells));
+  }
+
+  const rebuilt = tableNode.type.create(tableNode.attrs, nextRows, tableNode.marks);
+  return rebuilt.eq(tableNode) ? tableNode : rebuilt;
+}
+
+function normalizeFragmentTables(fragment, schema, options) {
   let changed = false;
   const children = [];
   fragment.forEach(node => {
     let nextNode = node;
-    if (
+    if (node.type.name === "table") {
+      nextNode = normalizeTableNodeForMarkdown(node, schema, options);
+      if (nextNode !== node) changed = true;
+    } else if (
       (node.type.name === "tableCell" || node.type.name === "tableHeader") &&
       (Number(node.attrs?.colspan ?? 1) > 1 || Number(node.attrs?.rowspan ?? 1) > 1)
     ) {
       nextNode = node.type.create(
         { ...node.attrs, colspan: 1, rowspan: 1 },
-        normalizeFragmentTableSpans(node.content),
+        normalizeFragmentTables(node.content, schema, options),
         node.marks,
       );
       changed = true;
     } else if (node.content && node.content.childCount > 0) {
-      const nextContent = normalizeFragmentTableSpans(node.content);
+      const nextContent = normalizeFragmentTables(node.content, schema, options);
       if (nextContent !== node.content) {
         nextNode = node.copy(nextContent);
         changed = true;
@@ -253,63 +451,203 @@ function normalizeFragmentTableSpans(fragment) {
 }
 
 /**
- * Resets merged table cell spans (`colspan`/`rowspan` > 1) back to 1 on pasted
- * HTML tables so Markdown tables never fail the save check after a paste (C86).
+ * Normalizes pasted HTML tables so they stay valid GFM Markdown tables (C86, C89):
+ * - Expands `colspan`/`rowspan` into explicit empty cells so subsequent cells
+ *   keep their original columns.
+ * - Promotes the first row to `tableHeader` cells (spreadsheets often paste
+ *   `<td>` only) and converts any body-row `tableHeader` cells to `tableCell`
+ *   (or all cells to `tableCell` when pasting inside a table body cell).
+ * - Pads every row to a uniform column count.
  */
-export function stripMergedTableSpansFromSlice(slice) {
-  if (!slice || !slice.content) return slice;
-  const nextContent = normalizeFragmentTableSpans(slice.content);
+export function normalizePastedSlice(slice, schema, { inBodyRow = false } = {}) {
+  if (!slice || !slice.content || !schema) return slice;
+  const nextContent = normalizeFragmentTables(slice.content, schema, { inBodyRow });
   if (nextContent === slice.content) return slice;
   return new Slice(nextContent, slice.openStart, slice.openEnd);
+}
+
+function sliceToPlainText(slice) {
+  if (!slice || !slice.content || slice.content.size === 0) return "";
+  return slice.content.textBetween(0, slice.content.size, "\n", leaf =>
+    leaf.type.name === "softBreak" ? " " : "",
+  );
+}
+
+function buildPlainTextPasteTransaction(state, rawText) {
+  const { schema, selection } = state;
+  const $from = selection.$from;
+  const normalized = String(rawText ?? "").replace(/\r\n?/g, "\n");
+  if ($from.parent.type.spec.code) {
+    return state.tr
+      .insertText(normalized)
+      .scrollIntoView()
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+  }
+  if (isInsideTableCell($from)) {
+    const flat = normalized.replace(/\n+/g, " ").trim();
+    return state.tr
+      .insertText(flat)
+      .scrollIntoView()
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+  }
+  const lines = normalized
+    .split(/\n+/)
+    .map(line => line.trimEnd())
+    .filter((line, idx, arr) => line.length > 0 || arr.length === 1);
+  if (lines.length <= 1) {
+    return state.tr
+      .insertText(lines[0] || "")
+      .scrollIntoView()
+      .setMeta("paste", true)
+      .setMeta("uiEvent", "paste");
+  }
+  const paragraphs = lines.map(line =>
+    schema.nodes.paragraph.create(null, line ? schema.text(line) : null),
+  );
+  const plainSlice = new Slice(Fragment.fromArray(paragraphs), 0, 0);
+  return state.tr
+    .replaceSelection(plainSlice)
+    .scrollIntoView()
+    .setMeta("paste", true)
+    .setMeta("uiEvent", "paste");
+}
+
+function buildPasteCandidateTransaction(state, slice) {
+  if (!slice || !slice.content) return state.tr;
+  const singleNode =
+    slice.openStart === 0 && slice.openEnd === 0 && slice.content.childCount === 1
+      ? slice.content.firstChild
+      : null;
+  return singleNode
+    ? state.tr.replaceSelectionWith(singleNode, false)
+    : state.tr.replaceSelection(slice);
+}
+
+/**
+ * Shared paste handler for both the browser editor and jsdom runtime tests
+ * (C89, C90, C91.6):
+ * - Intercepts VS Code Markdown clipboard payloads (`vscode-editor-data`)
+ *   before TipTap's CodeBlock handler can wrap them in a `markdown` fence.
+ * - Verifies every pasted slice against `serializeDocChecked`; if inserting it
+ *   would put a valid document into a refused state (e.g., a list inside a
+ *   table cell splitting a table), falls back to plain text and notifies the UI.
+ */
+export function handleKnowledgePaste(
+  view,
+  event,
+  slice,
+  { onPasteNotice = null, getSourceMap = null } = {},
+) {
+  const { state } = view;
+  const $from = state.selection.$from;
+  const sourceMap = typeof getSourceMap === "function" ? getSourceMap() : null;
+
+  const clipboard = event?.clipboardData || null;
+  if (clipboard) {
+    const vscodeRaw = clipboard.getData("vscode-editor-data") || "";
+    if (vscodeRaw) {
+      let vscodeMode = "";
+      try {
+        vscodeMode = String(JSON.parse(vscodeRaw)?.mode || "").toLowerCase();
+      } catch {
+        vscodeMode = "";
+      }
+      const plain = clipboard.getData("text/plain") || "";
+      if (
+        plain &&
+        (vscodeMode === "markdown" ||
+          vscodeMode === "mdx" ||
+          vscodeMode === "plaintext" ||
+          isInsideTableCell($from))
+      ) {
+        const mdSlice = parsePlainTextMarkdownForPaste(plain, state.schema, {
+          isInCodeBlock: Boolean($from.parent.type.spec.code),
+          canInsertBlocks: !isInsideTableCell($from),
+        });
+        if (mdSlice) {
+          const candidate = buildPasteCandidateTransaction(state, mdSlice);
+          if (serializeDocChecked(candidate.doc.toJSON(), sourceMap).ok) {
+            view.dispatch(
+              candidate.scrollIntoView().setMeta("paste", true).setMeta("uiEvent", "paste"),
+            );
+            return true;
+          }
+        }
+        view.dispatch(buildPlainTextPasteTransaction(state, plain));
+        return true;
+      }
+      // Non-Markdown VS Code language outside table cells: defer to CodeBlock handler.
+      if (plain && vscodeMode) return false;
+    }
+  }
+
+  if (!slice || slice.size === 0) return false;
+  const trialTr = buildPasteCandidateTransaction(state, slice);
+  if (serializeDocChecked(trialTr.doc.toJSON(), sourceMap).ok) {
+    return false;
+  }
+
+  // Only intercept with plain-text fallback when the document was valid prior
+  // to the paste (so pre-existing refusal banners aren't masked).
+  if (!serializeDocChecked(state.doc.toJSON(), sourceMap).ok) {
+    return false;
+  }
+
+  const fallbackText = clipboard?.getData("text/plain") || sliceToPlainText(slice);
+  view.dispatch(buildPlainTextPasteTransaction(state, fallbackText));
+  onPasteNotice?.(PASTE_PLAIN_TEXT_FALLBACK_NOTICE);
+  return true;
 }
 
 /**
  * Builds the exact TipTap extension list shared between the real ProseMirror
  * schema tests and the browser `QuietMarkdownEditor`.
  */
-export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = {}) {
+export function createKnowledgeExtensions({
+  lowlight = null,
+  nodeViews = {},
+  onPasteNotice = null,
+  getSourceMap = null,
+} = {}) {
   const KnowledgeCode = Code.extend({
     // C66.1: allow bold, italic, strike, and link marks alongside inline code.
     excludes: "",
   });
 
-  // C83.4: Keep `_italic_` and Ctrl+I, disable TipTap's `*...*` italic input rule
-  // so typing expressions like `2 * 3 * 4` never silently italicizes `3`.
-  const KnowledgeItalic = Mark.create({
-    name: "italic",
-    addOptions() {
-      return { HTMLAttributes: {} };
-    },
-    parseHTML() {
+  // C88, C91.1: Require no spaces directly inside bold delimiters so expressions
+  // like `2 ** 3 ** 4` stay plain text, and allow typing right after softBreak.
+  const KnowledgeBold = Bold.extend({
+    addInputRules() {
       return [
-        { tag: "em" },
-        {
-          tag: "i",
-          getAttrs: node => node.style.fontStyle !== "normal" && null,
-        },
-        {
-          style: "font-style=normal",
-          clearMark: mark => mark.type.name === this.name,
-        },
-        { style: "font-style=italic" },
+        markInputRule({
+          find: BOLD_STAR_INPUT_RE,
+          type: this.type,
+        }),
+        markInputRule({
+          find: BOLD_UNDERSCORE_INPUT_RE,
+          type: this.type,
+        }),
       ];
     },
-    renderHTML({ HTMLAttributes }) {
-      return ["em", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes), 0];
+    addPasteRules() {
+      return [
+        markPasteRule({
+          find: BOLD_STAR_PASTE_RE,
+          type: this.type,
+        }),
+        markPasteRule({
+          find: BOLD_UNDERSCORE_PASTE_RE,
+          type: this.type,
+        }),
+      ];
     },
-    addCommands() {
-      return {
-        setItalic: () => ({ commands }) => commands.setMark(this.name),
-        toggleItalic: () => ({ commands }) => commands.toggleMark(this.name),
-        unsetItalic: () => ({ commands }) => commands.unsetMark(this.name),
-      };
-    },
-    addKeyboardShortcuts() {
-      return {
-        "Mod-i": () => this.editor.commands.toggleItalic(),
-        "Mod-I": () => this.editor.commands.toggleItalic(),
-      };
-    },
+  });
+
+  // C83.4, C91.1, C91.7: Extend TipTap's Italic to keep `_italic_` and Ctrl+I
+  // while disabling `*...*` so `2 * 3 * 4` never italicizes `3`.
+  const KnowledgeItalic = Italic.extend({
     addInputRules() {
       return [
         markInputRule({
@@ -422,7 +760,12 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
   });
 
   const effectiveLowlight = lowlight || DEFAULT_EMPTY_LOWLIGHT;
-  const baseCodeBlock = CodeBlockLowlight.configure({
+  // C87: Allow `softBreak` inside `codeBlock` content so converting wrapped
+  // paragraphs/list items or joining into a code block keeps line ends until
+  // `appendTransaction` converts every `softBreak` inside a code block to `\n`.
+  const baseCodeBlock = CodeBlockLowlight.extend({
+    content: "(text | softBreak)*",
+  }).configure({
     lowlight: effectiveLowlight,
     defaultLanguage: null,
   });
@@ -659,10 +1002,13 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
           handler: ({ state, range, match }) => {
             if (isInsideCodeContext(state)) return null;
             const full = match[0];
-            if (matchInlineMathEnd(full, 0, full.length) !== full.length - 1) return null;
+            if (matchInlineMathEnd(full, 0, full.length) !== full.length - 2) return null;
             const tex = String(match[1] ?? "").trim();
+            const trailing = match[2] || "";
             if (!tex || /[\r\n]/.test(tex)) return null;
-            state.tr.replaceWith(range.from, range.to, this.type.create({ tex }));
+            const nodes = [this.type.create({ tex })];
+            if (trailing) nodes.push(state.schema.text(trailing));
+            state.tr.replaceWith(range.from, range.to, nodes);
           },
         }),
       ];
@@ -706,6 +1052,50 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
       : {}),
   });
 
+  const pendingMarkdownSlices = new WeakMap();
+
+  const KnowledgePasteExtension = Extension.create({
+    name: "knowledgePaste",
+    // High priority so our paste handler runs before CodeBlock's VS Code handler (C91.6).
+    priority: 1000,
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: new PluginKey("knowledgePaste"),
+          props: {
+            clipboardTextParser(text, $context, _plain, view) {
+              const mdSlice = parsePlainTextMarkdownForPaste(text, view.state.schema, {
+                isInCodeBlock: Boolean($context.parent.type.spec.code),
+                canInsertBlocks: !isInsideTableCell($context),
+              });
+              if (mdSlice) {
+                // Preserve exact closed block boundaries against ProseMirror's
+                // post-parser `Slice.maxOpen(...)` call (restored in transformPasted).
+                pendingMarkdownSlices.set(view, mdSlice);
+              }
+              return mdSlice;
+            },
+            transformPasted(slice, view) {
+              const inBodyRow = isInsideTableBodyCell(view.state.selection.$from);
+              const exactMdSlice = pendingMarkdownSlices.get(view);
+              if (exactMdSlice) {
+                pendingMarkdownSlices.delete(view);
+                return normalizePastedSlice(exactMdSlice, view.state.schema, { inBodyRow });
+              }
+              return normalizePastedSlice(slice, view.state.schema, { inBodyRow });
+            },
+            handlePaste(view, event, slice) {
+              return handleKnowledgePaste(view, event, slice, {
+                onPasteNotice,
+                getSourceMap,
+              });
+            },
+          },
+        }),
+      ];
+    },
+  });
+
   const SourceBlockIdExtension = Extension.create({
     name: "sourceBlockId",
     addGlobalAttributes() {
@@ -723,26 +1113,72 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
       ];
     },
     addProseMirrorPlugins() {
-      const key = new PluginKey("uniqueSourceBlockId");
+      const key = new PluginKey("knowledgeDocInvariants");
       return [
         new Plugin({
           key,
           appendTransaction(transactions, _oldState, newState) {
             if (!transactions.some(tr => tr.docChanged)) return null;
-            // Clear duplicated top-level sourceBlockId values (e.g. from mid-block
-            // Enter splits or block copy/paste, C86.4) so each id stays unique.
+            // 1. Clear duplicated top-level sourceBlockId values (C86.4).
             const seen = new Set();
-            let tr = null;
+            const dupOffsets = [];
             newState.doc.forEach((child, offset) => {
               const id = child.attrs?.sourceBlockId;
               if (!id) return;
               if (seen.has(id)) {
-                if (!tr) tr = newState.tr;
-                tr.setNodeMarkup(offset, undefined, { ...child.attrs, sourceBlockId: null });
+                dupOffsets.push({ offset, attrs: child.attrs });
               } else {
                 seen.add(id);
               }
             });
+
+            // 2. Enforce line-end invariants in every settled state:
+            //    - Inside codeBlock: convert any `softBreak` to `\n` (C87).
+            //    - Outside codeBlock/rawMarkdownBlock: convert any raw `\r?\n`
+            //      in text nodes to `hardBreak` (C91.2).
+            const replacements = [];
+            newState.doc.descendants((node, pos) => {
+              if (node.type.name === "rawMarkdownBlock") return false;
+              if (node.type.name === "codeBlock") {
+                node.forEach((child, childOffset) => {
+                  if (child.type.name === "softBreak") {
+                    const from = pos + 1 + childOffset;
+                    replacements.push({ from, to: from + child.nodeSize, kind: "toNewline" });
+                  }
+                });
+                return false;
+              }
+              if (node.isText && typeof node.text === "string" && /[\r\n]/.test(node.text)) {
+                const re = /\r?\n/g;
+                let m;
+                while ((m = re.exec(node.text)) !== null) {
+                  replacements.push({
+                    from: pos + m.index,
+                    to: pos + m.index + m[0].length,
+                    kind: "toHardBreak",
+                  });
+                }
+              }
+              return true;
+            });
+
+            if (dupOffsets.length === 0 && replacements.length === 0) return null;
+
+            const tr = newState.tr;
+            for (const { offset, attrs } of dupOffsets) {
+              tr.setNodeMarkup(offset, undefined, { ...attrs, sourceBlockId: null });
+            }
+            // Apply structural replacements from highest offset to lowest so
+            // earlier offsets stay valid.
+            replacements.sort((a, b) => b.from - a.from);
+            const hardBreakType = newState.schema.nodes.hardBreak;
+            for (const fix of replacements) {
+              if (fix.kind === "toNewline") {
+                tr.replaceWith(fix.from, fix.to, newState.schema.text("\n"));
+              } else if (hardBreakType) {
+                tr.replaceWith(fix.from, fix.to, hardBreakType.create());
+              }
+            }
             return tr;
           },
         }),
@@ -754,6 +1190,7 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
     StarterKit.configure({
       // Disable built-ins we replace or intentionally exclude from our codec schema.
       underline: false,
+      bold: false,
       italic: false,
       code: false,
       link: false,
@@ -762,7 +1199,9 @@ export function createKnowledgeExtensions({ lowlight = null, nodeViews = {} } = 
       orderedList: false,
     }),
     SourceBlockIdExtension,
+    KnowledgePasteExtension,
     SoftBreakNode,
+    KnowledgeBold,
     KnowledgeItalic,
     KnowledgeCode,
     KnowledgeLink,

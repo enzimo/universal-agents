@@ -11,8 +11,7 @@ import {
   createKnowledgeExtensions,
   detectTriggerContext,
   filterSlashCommands,
-  parsePlainTextMarkdownForPaste,
-  stripMergedTableSpansFromSlice,
+  runEditorInsertCommand,
 } from "./extensions.mjs";
 import {
   CalloutNodeView,
@@ -45,14 +44,6 @@ const EMPTY_TOOLBAR_STATE = Object.freeze({
   canUndo: false,
 });
 
-function isInsideTableCell($pos) {
-  for (let depth = $pos.depth; depth >= 0; depth -= 1) {
-    const name = $pos.node(depth).type.name;
-    if (name === "tableCell" || name === "tableHeader") return true;
-  }
-  return false;
-}
-
 export function QuietMarkdownEditor({
   markdown,
   space = "team",
@@ -71,6 +62,7 @@ export function QuietMarkdownEditor({
   const [fidelityNotice, setFidelityNotice] = useState(
     initialFidelity.safeForVisual ? "" : initialFidelity.reason || "",
   );
+  const [pasteNotice, setPasteNotice] = useState("");
 
   // Trigger menus (`/` slash command and `[[` wikilink autocomplete)
   const [trigger, setTrigger] = useState(null); // { kind, query, from, to, top, left, openAbove }
@@ -95,6 +87,8 @@ export function QuietMarkdownEditor({
     () =>
       createKnowledgeExtensions({
         lowlight: editorLowlight,
+        onPasteNotice: message => setPasteNotice(message || ""),
+        getSourceMap: () => sourceMapRef.current,
         nodeViews: {
           callout: ReactNodeViewRenderer(CalloutNodeView),
           codeBlock: ReactNodeViewRenderer(CodeBlockNodeView),
@@ -249,26 +243,12 @@ export function QuietMarkdownEditor({
         "data-testid": "tiptap-editor-content",
         "aria-label": "Visual Markdown editor",
       },
-      handlePaste(view, event) {
-        const html = event.clipboardData?.getData("text/html") || "";
-        if (html) return false;
-        const text = event.clipboardData?.getData("text/plain") || "";
-        if (!text) return false;
-        const $from = view.state.selection.$from;
-        const slice = parsePlainTextMarkdownForPaste(text, view.state.schema, {
-          isInCodeBlock: Boolean($from.parent.type.spec.code),
-          canInsertBlocks: !isInsideTableCell($from),
-        });
-        if (!slice) return false;
-        view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView());
-        return true;
-      },
-      transformPasted(slice) {
-        return stripMergedTableSpansFromSlice(slice);
-      },
     },
-    onUpdate({ editor: ed }) {
+    onUpdate({ editor: ed, transaction }) {
       syncOverlays(ed);
+      if (!transaction?.getMeta?.("paste")) {
+        setPasteNotice("");
+      }
       // Notify parent immediately before debounced serialization so refused or
       // pending edits still count as unsaved work (C81, C86.1).
       onVisualDirtyChangeRef.current?.(true);
@@ -363,8 +343,11 @@ export function QuietMarkdownEditor({
   }, [trigger?.kind, trigger?.query, apiClient, space]);
 
   const slashItems = useMemo(
-    () => (trigger?.kind === "slash" ? filterSlashCommands(trigger.query) : []),
-    [trigger],
+    () =>
+      trigger?.kind === "slash"
+        ? filterSlashCommands(trigger.query, { inTable: toolbarState.inTable })
+        : [],
+    [trigger, toolbarState.inTable],
   );
 
   const wikiMenuItems = useMemo(() => {
@@ -390,94 +373,7 @@ export function QuietMarkdownEditor({
   const runInsertCommand = useCallback(
     (cmdId, rangeToDelete = null) => {
       if (!editor) return;
-      let chain = editor.chain().focus();
-      if (rangeToDelete) {
-        chain = chain.deleteRange(rangeToDelete);
-      }
-      switch (cmdId) {
-        case "h1":
-          chain.toggleHeading({ level: 1 }).run();
-          break;
-        case "h2":
-          chain.toggleHeading({ level: 2 }).run();
-          break;
-        case "h3":
-          chain.toggleHeading({ level: 3 }).run();
-          break;
-        case "bulletList":
-          chain.toggleBulletList().run();
-          break;
-        case "orderedList":
-          chain.toggleOrderedList().run();
-          break;
-        case "taskList":
-          chain.toggleTaskList().run();
-          break;
-        case "blockquote":
-          chain.toggleBlockquote().run();
-          break;
-        case "calloutNote":
-          chain
-            .insertContent({
-              type: "callout",
-              attrs: { calloutType: "note", title: "" },
-              content: [{ type: "paragraph" }],
-            })
-            .run();
-          break;
-        case "calloutWarning":
-          chain
-            .insertContent({
-              type: "callout",
-              attrs: { calloutType: "warning", title: "" },
-              content: [{ type: "paragraph" }],
-            })
-            .run();
-          break;
-        case "table":
-          chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
-          break;
-        case "codeBlock":
-          chain.toggleCodeBlock().run();
-          break;
-        case "mathBlock":
-          chain
-            .insertContent({
-              type: "mathBlock",
-              attrs: { tex: "E = mc^2", singleLine: false },
-            })
-            .run();
-          break;
-        case "mathInline":
-          chain
-            .insertContent({
-              type: "mathInline",
-              attrs: { tex: "x^2" },
-            })
-            .run();
-          break;
-        case "mermaidBlock":
-          chain
-            .insertContent({
-              type: "mermaidBlock",
-              attrs: { source: "graph TD\n  A[Start] --> B[End]" },
-            })
-            .run();
-          break;
-        case "wikilink":
-          chain
-            .insertContent({
-              type: "wikilink",
-              attrs: { target: "home", label: null, pipeEscaped: false },
-            })
-            .run();
-          break;
-        case "horizontalRule":
-          chain.setHorizontalRule().run();
-          break;
-        default:
-          break;
-      }
+      runEditorInsertCommand(editor, cmdId, rangeToDelete);
       setTrigger(null);
     },
     [editor],
@@ -521,6 +417,7 @@ export function QuietMarkdownEditor({
 
   function toggleMode() {
     clearPendingCheck();
+    setPasteNotice("");
     if (editorMode === "visual") {
       if (!editor) {
         setEditorMode("raw");
@@ -617,24 +514,27 @@ export function QuietMarkdownEditor({
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h1 ? " kb-btn-primary" : ""}`}
+              disabled={inTable}
               onClick={() => runInsertCommand("h1")}
-              title="Heading 1"
+              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 1"}
             >
               H1
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h2 ? " kb-btn-primary" : ""}`}
+              disabled={inTable}
               onClick={() => runInsertCommand("h2")}
-              title="Heading 2"
+              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 2"}
             >
               H2
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h3 ? " kb-btn-primary" : ""}`}
+              disabled={inTable}
               onClick={() => runInsertCommand("h3")}
-              title="Heading 3"
+              title={inTable ? "Headings cannot be placed inside a table cell" : "Heading 3"}
             >
               H3
             </button>
@@ -681,56 +581,63 @@ export function QuietMarkdownEditor({
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.bulletList ? " kb-btn-primary" : ""}`}
+              disabled={inTable}
               onClick={() => runInsertCommand("bulletList")}
-              title="Bullet list"
+              title={inTable ? "Lists cannot be placed inside a table cell" : "Bullet list"}
             >
               List
             </button>
             <button
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.taskList ? " kb-btn-primary" : ""}`}
+              disabled={inTable}
               onClick={() => runInsertCommand("taskList")}
-              title="Task checklist"
+              title={inTable ? "Task lists cannot be placed inside a table cell" : "Task checklist"}
             >
               Tasks
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
+              disabled={inTable}
               onClick={() => runInsertCommand("calloutNote")}
-              title="Insert callout"
+              title={inTable ? "Callouts cannot be placed inside a table cell" : "Insert callout"}
             >
               Callout
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
+              disabled={inTable}
               onClick={() => runInsertCommand("table")}
-              title="Insert table"
+              title={inTable ? "Nested tables are not supported in Markdown" : "Insert table"}
             >
               Table
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
+              disabled={inTable}
               onClick={() => runInsertCommand("codeBlock")}
-              title="Insert code block"
+              title={inTable ? "Code blocks cannot be placed inside a table cell" : "Insert code block"}
             >
               Code
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
+              disabled={inTable}
               onClick={() => runInsertCommand("mathBlock")}
-              title="Insert LaTeX math block"
+              title={inTable ? "Math blocks cannot be placed inside a table cell" : "Insert LaTeX math block"}
             >
               Math
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-sm"
+              disabled={inTable}
               onClick={() => runInsertCommand("mermaidBlock")}
-              title="Insert Mermaid diagram"
+              title={inTable ? "Diagrams cannot be placed inside a table cell" : "Insert Mermaid diagram"}
             >
               Diagram
             </button>
@@ -804,9 +711,9 @@ export function QuietMarkdownEditor({
         </div>
       ) : null}
 
-      {fidelityNotice ? (
+      {fidelityNotice || pasteNotice ? (
         <div className="kb-banner kb-banner-warn" role="status" data-testid="fidelity-notice-banner">
-          <span>{fidelityNotice}</span>
+          <span>{fidelityNotice || pasteNotice}</span>
         </div>
       ) : null}
 
@@ -964,7 +871,7 @@ export function QuietMarkdownEditor({
           </EditorThemeContext.Provider>
 
           <div className="kb-brand-sub" style={{ marginTop: 8, fontSize: "0.78rem" }}>
-            Tip: Type <code>/</code> to insert blocks, <code>[[page]]</code> to link pages, <code>$x^2$</code> for inline math, or switch to Raw Markdown anytime. Formatting marks around inline wikilinks, math, or footnotes are kept plain on save.
+            Tip: Type <code>/</code> to insert blocks, <code>[[page]]</code> to link pages, <code>$x^2$</code> followed by a space for inline math (or <code>/math</code> at the end of a line), <code>Ctrl+B</code>/<code>Ctrl+I</code> for bold and italic, or switch to Raw Markdown anytime. Formatting marks around inline wikilinks, math, or footnotes are kept plain on save.
           </div>
         </div>
       ) : (

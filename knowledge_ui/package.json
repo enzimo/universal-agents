@@ -10,8 +10,10 @@
   },
   "dependencies": {
     "@tiptap/core": "^3.35.2",
+    "@tiptap/extension-bold": "^3.35.2",
     "@tiptap/extension-code": "^3.35.2",
     "@tiptap/extension-code-block-lowlight": "^3.35.2",
+    "@tiptap/extension-italic": "^3.35.2",
     "@tiptap/extension-link": "^3.35.2",
     "@tiptap/extension-list": "^3.35.2",
     "@tiptap/extension-table": "^3.35.2",
