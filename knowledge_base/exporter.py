@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import stat
+import threading
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -22,8 +23,10 @@ from typing import Any
 import yaml
 
 from knowledge_base.export_errors import (
+    ExportCancelledError,
     ExportSizeLimitError,
     KnowledgeExportError,
+    check_export_cancelled,
     wrap_page_render_error,
 )
 from knowledge_base.export_html import render_static_html_files
@@ -44,6 +47,7 @@ __all__ = [
     "EXPORTER_ID",
     "EXPORT_SCHEMA_VERSION",
     "ExportBundle",
+    "ExportCancelledError",
     "ExportFormat",
     "ExportNote",
     "ExportOptions",
@@ -416,15 +420,18 @@ def render_markdown_vault_files(
     *,
     manifest_bytes: bytes,
     on_file_bytes: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, bytes]:
     """Build the Obsidian / Quiet.md Markdown vault file map."""
 
+    check_export_cancelled(cancel_event)
     vault_paths: dict[PageTarget, str] = {
         (page.space, page.slug): _vault_target_stem(page) for page in bundle.pages
     }
     files: dict[str, bytes] = {}
 
     def _add(relpath: str, payload: bytes) -> None:
+        check_export_cancelled(cancel_event)
         if on_file_bytes is not None:
             on_file_bytes(len(payload))
         files[relpath] = payload
@@ -432,6 +439,7 @@ def render_markdown_vault_files(
     _add("README.md", _render_vault_readme(bundle).encode("utf-8"))
     _add("manifest.json", manifest_bytes)
     for page in bundle.pages:
+        check_export_cancelled(cancel_event)
         stem = vault_paths[(page.space, page.slug)]
         _add(
             f"{stem}.md",
@@ -444,6 +452,7 @@ def render_markdown_vault_files(
         )
         if bundle.include_history:
             for rev in page.revisions:
+                check_export_cancelled(cancel_event)
                 hist_path = f"_history/{page.space.value}/{page.slug}/rev-{rev.revision:04d}.md"
                 _add(
                     hist_path,
@@ -467,7 +476,7 @@ def _raise_size_limit_error(limit: int) -> None:
 
 
 def _estimate_raw_bundle_bytes(bundle: ExportBundle) -> int:
-    """Fast lower bound on uncompressed output size so oversized bundles fail before rendering (C45)."""
+    """Fast raw-text size pre-check so clearly oversized bundles fail before rendering (C45, C50)."""
 
     total = 0
     for page in bundle.pages:
@@ -495,9 +504,15 @@ def _make_size_checker(limit: int | None) -> Callable[[int], None] | None:
     return _check
 
 
-def render_export_files(bundle: ExportBundle, options: ExportOptions) -> dict[str, bytes]:
+def render_export_files(
+    bundle: ExportBundle,
+    options: ExportOptions,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, bytes]:
     """Render an ``ExportBundle`` to validated relative POSIX file paths and enforce size limits."""
 
+    check_export_cancelled(cancel_event)
     for page in bundle.pages:
         validate_slug_component(page.slug)
     if (
@@ -514,12 +529,14 @@ def render_export_files(bundle: ExportBundle, options: ExportOptions) -> dict[st
             bundle,
             manifest_bytes=manifest_bytes,
             on_file_bytes=check_size,
+            cancel_event=cancel_event,
         )
     else:
         files = render_static_html_files(
             bundle,
             manifest_bytes=manifest_bytes,
             on_file_bytes=check_size,
+            cancel_event=cancel_event,
         )
 
     for relpath in files:
@@ -527,12 +544,17 @@ def render_export_files(bundle: ExportBundle, options: ExportOptions) -> dict[st
     return files
 
 
-def zip_export_files(files: Mapping[str, bytes]) -> bytes:
+def zip_export_files(
+    files: Mapping[str, bytes],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
     """Pack a validated file map into a deterministic, zip-slip-safe ZIP archive."""
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         for relpath in sorted(files):
+            check_export_cancelled(cancel_event)
             validate_archive_relpath(relpath)
             info = zipfile.ZipInfo(filename=relpath, date_time=_ZIP_FIXED_DATE_TIME)
             info.compress_type = zipfile.ZIP_DEFLATED
@@ -541,7 +563,15 @@ def zip_export_files(files: Mapping[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def build_export_zip_bytes(bundle: ExportBundle, options: ExportOptions) -> bytes:
+def build_export_zip_bytes(
+    bundle: ExportBundle,
+    options: ExportOptions,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
     """Build a deterministic, zip-slip-safe ZIP archive in memory."""
 
-    return zip_export_files(render_export_files(bundle, options))
+    return zip_export_files(
+        render_export_files(bundle, options, cancel_event=cancel_event),
+        cancel_event=cancel_event,
+    )

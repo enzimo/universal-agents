@@ -6867,10 +6867,13 @@ converted by `knowledge_wire.py`), like Settings memories. Two aggregate routes 
 `GET /api/web-chat/knowledge/export` (authenticated Markdown vault or static HTML
 ZIP download) — live in `assistant_gateway/application/knowledge_health.py` and
 fan out bounded `knowledge.list` and `knowledge.read` commands through the same
-`GatewayKnowledgePages` boundary (at most 500 pages for health, 200 pages for
-browser export, 6 concurrent reads, single-flight per-person health scans with
-60-second reuse and a 90-second scan timeout, at most 2 concurrent exports
-gateway-wide, and client-disconnect cancellation). Because `knowledge.read`
+`GatewayKnowledgePages` boundary (at most 500 pages for health, 200 pages and
+100 merged-page redirect lookups for browser export, 6 concurrent reads,
+single-flight per-person health scans with 60-second reuse and a 90-second scan
+timeout, a 50 MiB uncompressed export size limit checked before and while
+rendering, at most 2 concurrent exports gateway-wide, off-loop link scanning
+and archive rendering, and client-disconnect cancellation that stops worker
+threads and keeps each export slot held until its thread exits). Because `knowledge.read`
 returns at most the 5 newest open notes per page (`OPEN_NOTES_READ_LIMIT = 5`),
 Wiki Health labels capped counts as "5 or more" and browser exports note that
 limit in their manifest and README while pointing to `assistant_cli knowledge export`

@@ -13,6 +13,7 @@ import html
 import logging
 import posixpath
 import re
+import threading
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -22,7 +23,11 @@ from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
-from knowledge_base.export_errors import KnowledgeExportError, wrap_page_render_error
+from knowledge_base.export_errors import (
+    KnowledgeExportError,
+    check_export_cancelled,
+    wrap_page_render_error,
+)
 from knowledge_base.export_links import (
     MARKDOWN_MAX_NESTING,
     WIKILINK_RE,
@@ -396,9 +401,12 @@ def _compute_backlinks(
     bundle: ExportBundle,
     html_paths: Mapping[PageTarget, str],
     layouts: Mapping[PageTarget, MarkdownBlockLayout] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> dict[PageTarget, list[ExportPage]]:
     backlinks: dict[PageTarget, list[ExportPage]] = {}
     for page in bundle.pages:
+        check_export_cancelled(cancel_event)
         source_key = (page.space, page.slug)
         seen_targets: set[PageTarget] = set()
         page_layout = layouts.get(source_key) if layouts is not None else None
@@ -844,9 +852,11 @@ def render_static_html_files(
     *,
     manifest_bytes: bytes,
     on_file_bytes: Callable[[int], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, bytes]:
     """Build the complete static HTML wiki file map (relative POSIX path -> UTF-8 bytes)."""
 
+    check_export_cancelled(cancel_event)
     html_paths: dict[PageTarget, str] = {
         (page.space, page.slug): html_page_relpath(page) for page in bundle.pages
     }
@@ -854,6 +864,7 @@ def render_static_html_files(
     # protection share the result without retaining bodies after the export returns (C30, C34).
     block_layouts: dict[PageTarget, MarkdownBlockLayout] = {}
     for page in bundle.pages:
+        check_export_cancelled(cancel_event)
         if "[[" not in page.body:
             continue
         try:
@@ -862,11 +873,12 @@ def render_static_html_files(
             raise
         except Exception as exc:
             raise _wrap_page_render_error(page, exc) from exc
-    backlinks = _compute_backlinks(bundle, html_paths, block_layouts)
+    backlinks = _compute_backlinks(bundle, html_paths, block_layouts, cancel_event=cancel_event)
 
     files: dict[str, bytes] = {}
 
     def _add(relpath: str, payload: bytes) -> None:
+        check_export_cancelled(cancel_event)
         if on_file_bytes is not None:
             on_file_bytes(len(payload))
         files[relpath] = payload
@@ -876,6 +888,7 @@ def render_static_html_files(
     _add("assets/wiki.css", _STATIC_WIKI_CSS.encode("utf-8"))
     _add("assets/wiki.js", _STATIC_WIKI_JS.encode("utf-8"))
     for page in bundle.pages:
+        check_export_cancelled(cancel_event)
         key = (page.space, page.slug)
         rel = html_paths[key]
         try:

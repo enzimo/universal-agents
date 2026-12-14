@@ -15,6 +15,8 @@ import json
 import logging
 import re
 import socket
+import threading
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from assistant_gateway.application import knowledge_health
 from assistant_gateway.application.knowledge_health import (
     EXPORT_BUSY_TEXT,
     GatewayKnowledgeHealthAndExport,
@@ -42,6 +45,7 @@ from assistant_gateway.interactive_apps.website_handlers.knowledge import (
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.control_v1 import KnowledgeCommandAction
 from knowledge_base.export_errors import (
+    ExportCancelledError,
     ExportSizeLimitError,
     KnowledgeExportError,
     wrap_page_render_error,
@@ -51,6 +55,7 @@ from knowledge_base.exporter import (
     ExportFormat,
     ExportOptions,
     ExportSpace,
+    build_export_zip_bytes,
     render_export_files,
 )
 from knowledge_base.records import KnowledgeActor, PageDraft
@@ -661,6 +666,242 @@ async def test_client_disconnect_cancels_health_and_export_and_frees_export_slot
 
 
 @pytest.mark.asyncio
+async def test_client_disconnect_during_export_render_stops_thread_and_holds_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disconnecting after render begins signals cancel_event and holds the export slot until thread exit (C48)."""
+
+    import aiohttp
+
+    pages = [_wire_page(f"page-{i:02d}", body="Some body text.\n" * 20) for i in range(6)]
+    site = _build_site(tmp_path / "disconnect_render", pages=pages)
+    site.app.knowledge.workspace_service = GatewayKnowledgeHealthAndExport(
+        knowledge_provider=lambda: site.gateway.knowledge,
+        max_concurrent_exports=2,
+    )
+
+    render_started: list[threading.Event] = [threading.Event(), threading.Event()]
+    render_allow_exit = threading.Event()
+    observed_cancel_events: list[threading.Event] = []
+    call_lock = threading.Lock()
+
+    def _blocking_zip(bundle, options, *, cancel_event=None):
+        with call_lock:
+            idx = len(observed_cancel_events)
+            assert cancel_event is not None
+            observed_cancel_events.append(cancel_event)
+        if idx < len(render_started):
+            render_started[idx].set()
+            assert cancel_event.wait(timeout=3.0), "cancel_event was not set after client disconnect"
+            render_allow_exit.wait(timeout=3.0)
+            raise ExportCancelledError("Cancelled in test.")
+        return build_export_zip_bytes(bundle, options, cancel_event=cancel_event)
+
+    monkeypatch.setattr(knowledge_health, "build_export_zip_bytes", _blocking_zip)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    running = await start_aiohttp_site(
+        site.app.build_app(), host="127.0.0.1", port=port, access_log=None
+    )
+    try:
+        async with aiohttp.ClientSession() as http:
+            login = await http.post(
+                f"{running.base_url}/api/web-chat/auth",
+                json={"token": "ua_user_token"},
+            )
+            assert login.status == 200
+            cookie_val = login.cookies["ua_web_chat_session"].value
+
+        async def _start_raw_export() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            req = (
+                f"GET /api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=html&space=team HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Cookie: ua_web_chat_session={cookie_val}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req)
+            await writer.drain()
+            return reader, writer
+
+        _, w1 = await _start_raw_export()
+        _, w2 = await _start_raw_export()
+        await asyncio.to_thread(render_started[0].wait, 3.0)
+        await asyncio.to_thread(render_started[1].wait, 3.0)
+        assert render_started[0].is_set() and render_started[1].is_set()
+
+        # Close both client connections while renders are still running in threads.
+        w1.close()
+        w2.close()
+        await w1.wait_closed()
+        await w2.wait_closed()
+
+        # Wait until disconnect detection sets both stop flags.
+        deadline = time.monotonic() + 3.0
+        while not (observed_cancel_events[0].is_set() and observed_cancel_events[1].is_set()):
+            assert time.monotonic() < deadline, "Disconnect did not signal export stop flags"
+            await asyncio.sleep(0.05)
+
+        # While the two abandoned render threads are still running, slots stay held and a 3rd export gets 429.
+        assert site.app.knowledge.workspace_service._active_exports == 2
+        async with aiohttp.ClientSession(cookies={"ua_web_chat_session": cookie_val}) as http:
+            busy = await http.get(
+                f"{running.base_url}/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+            )
+            assert busy.status == 429
+
+        # Once the stopped render threads finish, both slots release and a new export succeeds.
+        render_allow_exit.set()
+        deadline = time.monotonic() + 3.0
+        while site.app.knowledge.workspace_service._active_exports != 0:
+            assert time.monotonic() < deadline, "Export slots did not release after worker threads exited"
+            await asyncio.sleep(0.05)
+
+        async with aiohttp.ClientSession(cookies={"ua_web_chat_session": cookie_val}) as http:
+            ok_export = await http.get(
+                f"{running.base_url}/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+            )
+            assert ok_export.status == 200
+            assert ok_export.headers["X-Knowledge-Export-Page-Count"] == "6"
+    finally:
+        render_allow_exit.set()
+        await running.stop()
+
+    # Verify the real exporter honors cancel_event promptly for both Markdown and HTML.
+    from knowledge_base.exporter import ExportBundle, ExportPage
+    from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
+
+    sample_pages = tuple(
+        ExportPage(
+            space=KnowledgeSpace.TEAM,
+            slug=f"p-{i}",
+            title=f"P {i}",
+            page_type="reference",
+            summary="",
+            tags=(),
+            body="Line with [[other]] link.\n" * 40,
+            status=PageStatus.ACTIVE,
+            revision=1,
+            created_at_utc="2026-10-01T12:00:00Z",
+            updated_at_utc="2026-10-09T12:00:00Z",
+            updated_by="Person",
+        )
+        for i in range(10)
+    )
+    bundle = ExportBundle(
+        team_id="team-test",
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=sample_pages,
+    )
+    preset_stop = threading.Event()
+    preset_stop.set()
+    for fmt in (ExportFormat.MARKDOWN, ExportFormat.HTML):
+        with pytest.raises(ExportCancelledError):
+            build_export_zip_bytes(bundle, ExportOptions(format=fmt), cancel_event=preset_stop)
+
+
+@pytest.mark.asyncio
+async def test_health_and_export_link_scans_run_off_loop_and_cache_unchanged_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wiki Health and export link scanning stay off the event loop and reuse cached Health scans (C47)."""
+
+    long_paragraph = "This is a realistic wiki paragraph with `inline code` and details.\n\n" * 60
+    many_pages = [
+        _wire_page(
+            f"doc-{i:03d}",
+            body=f"# Doc {i}\n\n{long_paragraph}See [[missing-{i:03d}]] and [[merged-alias-{i:03d}]].\n",
+            links=[
+                {
+                    "written": f"[[missing-{i:03d}]]",
+                    "space": "team",
+                    "page": f"missing-{i:03d}",
+                    "exists": False,
+                },
+                {
+                    "written": f"[[merged-alias-{i:03d}]]",
+                    "space": "team",
+                    "page": f"merged-alias-{i:03d}",
+                    "exists": True,
+                },
+            ],
+        )
+        for i in range(200)
+    ]
+    site = _build_site(tmp_path / "off_loop", pages=many_pages)
+    service = GatewayKnowledgeHealthAndExport(
+        knowledge_provider=lambda: site.gateway.knowledge,
+        health_max_pages=200,
+        export_max_pages=200,
+        now_fn=lambda: NOW_UTC,
+    )
+    ctx = GatewayRouteContextV1(
+        session_key=SESSION_KEY,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id="web-chat",
+        canonical_user_id="user_alpha",
+    )
+
+    real_extract = knowledge_health.extract_wikilinks
+    extract_calls = 0
+
+    def _counting_extract(space, body):
+        nonlocal extract_calls
+        extract_calls += 1
+        return real_extract(space, body)
+
+    monkeypatch.setattr(knowledge_health, "extract_wikilinks", _counting_extract)
+
+    async def _measure_max_loop_pause(coro):
+        done = False
+        max_pause = 0.0
+
+        async def _heartbeat() -> None:
+            nonlocal max_pause
+            last = time.perf_counter()
+            while not done:
+                await asyncio.sleep(0.005)
+                now = time.perf_counter()
+                max_pause = max(max_pause, now - last)
+                last = now
+
+        beat = asyncio.create_task(_heartbeat())
+        try:
+            result = await coro
+        finally:
+            done = True
+            await beat
+        return result, max_pause
+
+    # 1. Health scan over 200 ~4KB pages keeps event-loop pauses under 100 ms.
+    health_report, health_pause = await _measure_max_loop_pause(
+        service.health(ctx, space=ExportSpace.TEAM, refresh=True)
+    )
+    assert health_report["scanned_pages"] == 200
+    assert health_report["counts"]["broken_links"] == 200
+    assert health_pause < 0.1, f"Health scan blocked event loop for {health_pause:.3f}s"
+    assert extract_calls == 200
+
+    # 2. Refreshing Health with unchanged revisions reuses per-page link scan cache (0 new parses).
+    refreshed = await service.health(ctx, space=ExportSpace.TEAM, refresh=True)
+    assert refreshed["counts"]["broken_links"] == 200
+    assert extract_calls == 200
+
+    # 3. Export over 200 ~4KB pages with unresolved redirect candidates keeps event-loop pauses under 100 ms.
+    export_result, export_pause = await _measure_max_loop_pause(
+        service.build_export_zip(ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM)
+    )
+    assert export_result.page_count == 200
+    assert export_pause < 0.1, f"Export blocked event loop for {export_pause:.3f}s"
+
+
+@pytest.mark.asyncio
 async def test_wiki_health_fails_fast_on_transport_outage_timeout_and_zero_readable_pages(
     tmp_path: Path,
 ) -> None:
@@ -822,6 +1063,173 @@ async def test_real_team_handlers_concurrent_save_reconciliation_and_incomplete_
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest["incomplete"] is False
         assert manifest["page_count"] == 45
+
+    # C49 (1): Archiving an already-listed page mid-list re-reads cleanly so page-24 is not skipped
+    # and the archived page does not leak into active-only Health or export.
+    def _build_fresh_team(name: str):
+        fresh = Team(tmp_path / name)
+        for idx in range(45):
+            fresh.service.write(
+                alice,
+                f"team/page-{idx:02d}",
+                DraftInput(
+                    title=f"Page {idx:02d}",
+                    page_type="reference",
+                    summary="",
+                    tags=(),
+                    body=f"Initial body for page {idx:02d}.",
+                ),
+                base_revision=0,
+            )
+        return fresh
+
+    arch_team = _build_fresh_team("team_concurrent_archive")
+    arch_real_run = arch_team.pages.run
+    arch_state = {"list_calls": 0, "done": False}
+
+    async def _run_with_mid_list_archive(context, payload):
+        result = await arch_real_run(context, payload)
+        if payload.action is KnowledgeCommandAction.LIST:
+            arch_state["list_calls"] += 1
+            if arch_state["list_calls"] == 1 and not arch_state["done"]:
+                arch_state["done"] = True
+                # page-40 is in the first 20 rows (ordered newest-first).
+                arch_team.service.archive(alice, "team/page-40", base_revision=1, reason="Retired.")
+        return result
+
+    arch_team.pages.run = _run_with_mid_list_archive  # type: ignore[method-assign]
+    arch_service = GatewayKnowledgeHealthAndExport(knowledge=arch_team.pages, now_fn=lambda: NOW_UTC)
+    arch_health = await arch_service.health(ctx, space=ExportSpace.TEAM, refresh=True)
+    assert arch_health["scanned_pages"] == 44
+    assert arch_health["partial"] is False
+    assert arch_health["incomplete_listing"] is False
+    arch_health_slugs = {item["page"] for item in arch_health["orphans"]}
+    assert len(arch_health_slugs) == 44
+    assert "page-24" in arch_health_slugs
+    assert "page-40" not in arch_health_slugs
+
+    # Repeat for active-only export (archiving page-39 mid-list) and include_archived export (page-38).
+    arch_team2 = _build_fresh_team("team_concurrent_archive_export")
+    arch2_real_run = arch_team2.pages.run
+    arch2_state = {"list_calls": 0, "done": False}
+
+    async def _run_with_mid_list_archive_export(context, payload):
+        result = await arch2_real_run(context, payload)
+        if payload.action is KnowledgeCommandAction.LIST and payload.status == "active":
+            arch2_state["list_calls"] += 1
+            if arch2_state["list_calls"] == 1 and not arch2_state["done"]:
+                arch2_state["done"] = True
+                arch_team2.service.archive(alice, "team/page-39", base_revision=1, reason="Retired.")
+        return result
+
+    arch_team2.pages.run = _run_with_mid_list_archive_export  # type: ignore[method-assign]
+    arch2_service = GatewayKnowledgeHealthAndExport(knowledge=arch_team2.pages, now_fn=lambda: NOW_UTC)
+    arch_exp = await arch2_service.build_export_zip(ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM)
+    assert arch_exp.page_count == 44
+    assert arch_exp.incomplete is False
+    with zipfile.ZipFile(io.BytesIO(arch_exp.zip_bytes)) as zf:
+        exp_files = {name for name in zf.namelist() if name.startswith("team/") and name.endswith(".md")}
+    assert len(exp_files) == 44
+    assert "team/page-24.md" in exp_files
+    assert "team/page-39.md" not in exp_files
+
+    # C49 (2): Simultaneous save of an unlisted page and archive of a listed page in the same gap.
+    combo_team = _build_fresh_team("team_concurrent_save_and_archive")
+    combo_real_run = combo_team.pages.run
+    combo_state = {"list_calls": 0, "done": False}
+
+    async def _run_with_save_and_archive(context, payload):
+        result = await combo_real_run(context, payload)
+        if payload.action is KnowledgeCommandAction.LIST and payload.status == "active":
+            combo_state["list_calls"] += 1
+            if combo_state["list_calls"] == 1 and not combo_state["done"]:
+                combo_state["done"] = True
+                combo_team.service.archive(alice, "team/page-40", base_revision=1, reason="Retired.")
+                combo_team.service.write(
+                    alice,
+                    "team/page-05",
+                    DraftInput(
+                        title="Page 05",
+                        page_type="reference",
+                        summary="Saved alongside archive",
+                        tags=(),
+                        body="Saved alongside archive.",
+                    ),
+                    base_revision=1,
+                )
+        return result
+
+    combo_team.pages.run = _run_with_save_and_archive  # type: ignore[method-assign]
+    combo_service = GatewayKnowledgeHealthAndExport(knowledge=combo_team.pages, now_fn=lambda: NOW_UTC)
+    combo_exp = await combo_service.build_export_zip(
+        ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM, include_archived=True
+    )
+    assert combo_exp.page_count == 45
+    assert combo_exp.incomplete is False
+    with zipfile.ZipFile(io.BytesIO(combo_exp.zip_bytes)) as zf:
+        combo_names = set(zf.namelist())
+        assert "team/page-05.md" in combo_names
+        assert "team/page-24.md" in combo_names
+        assert "archived/team/page-40.md" in combo_names
+        assert "team/page-40.md" not in combo_names
+        assert "Saved alongside archive." in zf.read("team/page-05.md").decode("utf-8")
+
+    # C49 (2) active-only Health: simultaneous save + archive recovers both saved page-05 and page-24.
+    combo_health_team = _build_fresh_team("team_concurrent_save_and_archive_health")
+    combo_health_real_run = combo_health_team.pages.run
+    combo_health_state = {"list_calls": 0, "done": False}
+
+    async def _run_health_with_save_and_archive(context, payload):
+        result = await combo_health_real_run(context, payload)
+        if payload.action is KnowledgeCommandAction.LIST:
+            combo_health_state["list_calls"] += 1
+            if combo_health_state["list_calls"] == 1 and not combo_health_state["done"]:
+                combo_health_state["done"] = True
+                combo_health_team.service.archive(alice, "team/page-40", base_revision=1, reason="Retired.")
+                combo_health_team.service.write(
+                    alice,
+                    "team/page-05",
+                    DraftInput(
+                        title="Page 05",
+                        page_type="reference",
+                        summary="Saved alongside archive",
+                        tags=(),
+                        body="Saved alongside archive.",
+                    ),
+                    base_revision=1,
+                )
+        return result
+
+    combo_health_team.pages.run = _run_health_with_save_and_archive  # type: ignore[method-assign]
+    combo_health_svc = GatewayKnowledgeHealthAndExport(
+        knowledge=combo_health_team.pages, now_fn=lambda: NOW_UTC
+    )
+    combo_health = await combo_health_svc.health(ctx, space=ExportSpace.TEAM, refresh=True)
+    assert combo_health["scanned_pages"] == 44
+    assert combo_health["partial"] is False
+    assert combo_health["incomplete_listing"] is False
+    combo_health_slugs = {item["page"] for item in combo_health["orphans"]}
+    assert "page-05" in combo_health_slugs
+    assert "page-24" in combo_health_slugs
+    assert "page-40" not in combo_health_slugs
+
+    # C49 post-read filter: a page archived between listing and reading is dropped from active-only export.
+    post_team = _build_fresh_team("team_post_list_archive")
+    post_real_run = post_team.pages.run
+    post_state = {"archived": False}
+
+    async def _run_with_post_list_archive(context, payload):
+        if payload.action is KnowledgeCommandAction.READ and not post_state["archived"]:
+            post_state["archived"] = True
+            post_team.service.archive(alice, "team/page-44", base_revision=1, reason="Archived before read.")
+        return await post_real_run(context, payload)
+
+    post_team.pages.run = _run_with_post_list_archive  # type: ignore[method-assign]
+    post_service = GatewayKnowledgeHealthAndExport(knowledge=post_team.pages, now_fn=lambda: NOW_UTC)
+    post_exp = await post_service.build_export_zip(ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM)
+    assert post_exp.page_count == 44
+    with zipfile.ZipFile(io.BytesIO(post_exp.zip_bytes)) as zf:
+        assert "team/page-44.md" not in zf.namelist()
 
     # Irreconcilable total mismatch flags incomplete in headers, manifest, README, HTML banner, and Health.
     mismatch_site = _build_site(

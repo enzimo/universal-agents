@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from assistant_gateway.application.knowledge_pages import (
     KNOWLEDGE_OFF_TEXT,
@@ -69,9 +71,10 @@ EXPORT_MAX_PAGES = 200
 READ_CONCURRENCY = 6
 HEALTH_CACHE_TTL_SECONDS = 60.0
 HEALTH_CACHE_MAX_ENTRIES = 256
+HEALTH_LINK_CACHE_MAX_ENTRIES = 2048
 HEALTH_SCAN_TIMEOUT_SECONDS = 90.0
 HEALTH_MAX_CONSECUTIVE_UNAVAILABLE = 3
-LIST_RECONCILE_MAX_ROUNDS = 5
+LIST_MAX_PASSES = 3
 EXPORT_MAX_REDIRECT_PROBES = 100
 MAX_CONCURRENT_EXPORTS = 2
 
@@ -86,6 +89,11 @@ HISTORY_NOT_SUPPORTED_TEXT = (
 
 _FATAL_REFUSAL_CODES = frozenset({"knowledge_off", "authorization_denied"})
 _ReadOutcome = Literal["none", "page", "unavailable"]
+_T = TypeVar("_T")
+
+
+class _ScanCancelledError(Exception):
+    """Internal signal raised in worker threads when an off-loop scan is cancelled."""
 
 
 class KnowledgeExportBusyError(Exception):
@@ -120,6 +128,38 @@ class _ListedPages:
     total_available: int
     truncated: bool
     incomplete: bool = False
+
+
+@dataclass(frozen=True)
+class _ListPassResult:
+    items: list[KnowledgePageSummaryPayload]
+    latest_total: int
+    saw_duplicate: bool
+    total_changed: bool
+
+
+async def _run_off_loop(
+    work: Callable[[], _T],
+    *,
+    stop_event: threading.Event,
+    on_abandoned_done: Callable[[], None] | None = None,
+) -> _T:
+    """Run CPU-bound work in a thread, setting ``stop_event`` if the caller cancels (C47, C48)."""
+
+    thread_task = asyncio.create_task(asyncio.to_thread(work))
+    try:
+        return await asyncio.shield(thread_task)
+    except asyncio.CancelledError:
+        stop_event.set()
+
+        def _finish(done: asyncio.Task[Any]) -> None:
+            if not done.cancelled():
+                done.exception()
+            if on_abandoned_done is not None:
+                on_abandoned_done()
+
+        thread_task.add_done_callback(_finish)
+        raise
 
 
 def _utc_now() -> datetime:
@@ -210,11 +250,15 @@ def _append_broken_links(
     page: KnowledgePageDetailPayload,
     broken_links: list[dict[str, Any]],
     seen_broken: set[tuple[str, str, str, str]],
+    *,
+    resolve_targets: Callable[
+        [KnowledgePageDetailPayload], set[tuple[str, str]] | frozenset[tuple[str, str]]
+    ] = _non_code_wikilink_targets,
 ) -> None:
     missing = [link for link in page.links if not link.exists]
     if not missing:
         return
-    live_targets = _non_code_wikilink_targets(page)
+    live_targets = resolve_targets(page)
     for link in missing:
         if (link.space, link.page) not in live_targets:
             continue
@@ -260,6 +304,10 @@ def _summarize_health(
     truncated: bool,
     failed_reads: int,
     incomplete_listing: bool = False,
+    stop_event: threading.Event | None = None,
+    resolve_targets: Callable[
+        [KnowledgePageDetailPayload], set[tuple[str, str]] | frozenset[tuple[str, str]]
+    ] = _non_code_wikilink_targets,
 ) -> dict[str, Any]:
     stale_cutoff = now - timedelta(days=DEFAULT_STALE_DAYS)
     broken_links: list[dict[str, Any]] = []
@@ -270,7 +318,9 @@ def _summarize_health(
     frozen_pages: list[dict[str, Any]] = []
 
     for page in pages:
-        _append_broken_links(page, broken_links, seen_broken)
+        if stop_event is not None and stop_event.is_set():
+            raise _ScanCancelledError()
+        _append_broken_links(page, broken_links, seen_broken, resolve_targets=resolve_targets)
         if not page.backlinks and page.page != "home":
             orphans.append(
                 {
@@ -380,7 +430,33 @@ class GatewayKnowledgeHealthAndExport:
         self._monotonic = monotonic_fn
         self._health_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._inflight_health: dict[tuple[str, str], _InFlightHealthScan] = {}
+        self._link_scan_lock = threading.Lock()
+        self._link_scan_cache: OrderedDict[
+            tuple[str, str, str, int, str, int], frozenset[tuple[str, str]]
+        ] = OrderedDict()
         self._active_exports = 0
+
+    def _cached_non_code_wikilinks(
+        self,
+        person_id: str,
+        page: KnowledgePageDetailPayload,
+    ) -> frozenset[tuple[str, str]]:
+        """Cache parsed non-code wikilink targets per page revision across Health refreshes (C47)."""
+
+        owner = person_id if page.space == "personal" else ""
+        key = (owner, page.space, page.page, page.revision, page.updated_at_utc, len(page.body))
+        with self._link_scan_lock:
+            cached = self._link_scan_cache.get(key)
+            if cached is not None:
+                self._link_scan_cache.move_to_end(key)
+                return cached
+        targets = frozenset(_non_code_wikilink_targets(page))
+        with self._link_scan_lock:
+            self._link_scan_cache[key] = targets
+            self._link_scan_cache.move_to_end(key)
+            while len(self._link_scan_cache) > HEALTH_LINK_CACHE_MAX_ENTRIES:
+                self._link_scan_cache.popitem(last=False)
+        return targets
 
     @property
     def _knowledge(self) -> Any:
@@ -501,6 +577,28 @@ class GatewayKnowledgeHealthAndExport:
             raise KnowledgeExportBusyError(EXPORT_BUSY_TEXT)
 
         self._active_exports += 1
+        slot_released = False
+        slot_deferred = False
+        cancel_event = threading.Event()
+
+        def _release_slot() -> None:
+            nonlocal slot_released
+            if not slot_released:
+                slot_released = True
+                self._active_exports -= 1
+
+        async def _run_export_thread(work: Callable[[], _T]) -> _T:
+            nonlocal slot_deferred
+            try:
+                return await _run_off_loop(
+                    work,
+                    stop_event=cancel_event,
+                    on_abandoned_done=_release_slot,
+                )
+            except asyncio.CancelledError:
+                slot_deferred = True
+                raise
+
         try:
             statuses: tuple[Literal["active", "archived"], ...] = (
                 ("active", "archived") if include_archived else ("active",)
@@ -517,13 +615,18 @@ class GatewayKnowledgeHealthAndExport:
                 listed.summaries,
                 allow_partial=False,
             )
-            deduped_details = _deduplicate_details(details)
+            allowed_statuses = frozenset(statuses)
+            deduped_details = [
+                page for page in _deduplicate_details(details) if page.status in allowed_statuses
+            ]
             redirects: dict[PageTarget, PageTarget] = {}
             if not listed.truncated:
                 redirects = await self._resolve_export_redirects(
                     context,
                     deduped_details,
                     allowed_spaces=frozenset(allowed_spaces),
+                    run_thread=_run_export_thread,
+                    stop_event=cancel_event,
                 )
             export_pages = tuple(
                 _to_export_page(detail, include_notes=include_notes) for detail in deduped_details
@@ -551,7 +654,13 @@ class GatewayKnowledgeHealthAndExport:
                 include_notes=include_notes,
                 include_history=False,
             )
-            zip_bytes = await asyncio.to_thread(build_export_zip_bytes, bundle, options)
+            zip_bytes = await _run_export_thread(
+                lambda: build_export_zip_bytes(
+                    bundle,
+                    options,
+                    cancel_event=cancel_event,
+                )
+            )
             filename = f"knowledge-{space.value}-{fmt.value}.zip"
             return GatewayExportResult(
                 zip_bytes=zip_bytes,
@@ -566,7 +675,8 @@ class GatewayKnowledgeHealthAndExport:
                 incomplete=listed.incomplete,
             )
         finally:
-            self._active_exports -= 1
+            if not slot_deferred:
+                _release_slot()
 
     async def _scan_health(
         self,
@@ -606,15 +716,25 @@ class GatewayKnowledgeHealthAndExport:
             listed.summaries,
             allow_partial=True,
         )
-        return _summarize_health(
-            _deduplicate_details(details),
-            space=space,
-            now=self._now(),
-            total_pages=listed.total_available,
-            page_limit=self._health_max_pages,
-            truncated=listed.truncated,
-            failed_reads=failed_reads,
-            incomplete_listing=listed.incomplete,
+        active_details = [
+            page for page in _deduplicate_details(details) if page.status == "active"
+        ]
+        person_id = str(context.canonical_user_id or "").strip()
+        stop_event = threading.Event()
+        return await _run_off_loop(
+            lambda: _summarize_health(
+                active_details,
+                space=space,
+                now=self._now(),
+                total_pages=listed.total_available,
+                page_limit=self._health_max_pages,
+                truncated=listed.truncated,
+                failed_reads=failed_reads,
+                incomplete_listing=listed.incomplete,
+                stop_event=stop_event,
+                resolve_targets=lambda page: self._cached_non_code_wikilinks(person_id, page),
+            ),
+            stop_event=stop_event,
         )
 
     async def _list_pages(
@@ -660,6 +780,53 @@ class GatewayKnowledgeHealthAndExport:
             incomplete=incomplete,
         )
 
+    async def _run_single_list_pass(
+        self,
+        context: GatewayRouteContextV1,
+        *,
+        space: Literal["team", "personal"],
+        status: Literal["active", "archived"],
+        remaining: int,
+    ) -> _ListPassResult:
+        items: list[KnowledgePageSummaryPayload] = []
+        seen: set[tuple[str, str]] = set()
+        offset = 0
+        first_total: int | None = None
+        latest_total = 0
+        saw_duplicate = False
+        total_changed = False
+        while len(items) < remaining:
+            batch_limit = min(KNOWLEDGE_PAGE_SIZE, remaining - len(items))
+            result = await self._knowledge.run(
+                context,
+                KnowledgeCommandPayload(
+                    action=KnowledgeCommandAction.LIST,
+                    space=space,
+                    status=status,
+                    offset=offset,
+                    limit=batch_limit,
+                ),
+            )
+            latest_total = int(result.total)
+            if first_total is None:
+                first_total = latest_total
+            elif latest_total != first_total:
+                total_changed = True
+            batch = list(result.pages)
+            if not batch:
+                break
+            _, batch_dup = _append_unique_summaries(items, seen, batch, max_items=remaining)
+            saw_duplicate = saw_duplicate or batch_dup
+            offset += len(batch)
+            if offset >= latest_total or len(batch) < batch_limit:
+                break
+        return _ListPassResult(
+            items=items,
+            latest_total=latest_total,
+            saw_duplicate=saw_duplicate,
+            total_changed=total_changed,
+        )
+
     async def _list_slice(
         self,
         context: GatewayRouteContextV1,
@@ -668,6 +835,8 @@ class GatewayKnowledgeHealthAndExport:
         status: Literal["active", "archived"],
         remaining: int,
     ) -> tuple[list[KnowledgePageSummaryPayload], int, bool, bool]:
+        """List one (space, status) slice, re-reading from offset 0 on mid-list shifts (C42, C49)."""
+
         if remaining <= 0:
             probe = await self._knowledge.run(
                 context,
@@ -681,96 +850,34 @@ class GatewayKnowledgeHealthAndExport:
             )
             return [], int(probe.total), probe.total > 0, False
 
-        items: list[KnowledgePageSummaryPayload] = []
-        seen: set[tuple[str, str]] = set()
-        offset = 0
-        batch_calls = 0
+        union_items: list[KnowledgePageSummaryPayload] = []
+        union_seen: set[tuple[str, str]] = set()
         latest_total = 0
-        saw_duplicate = False
-        while len(items) < remaining:
-            batch_limit = min(KNOWLEDGE_PAGE_SIZE, remaining - len(items))
-            result = await self._knowledge.run(
-                context,
-                KnowledgeCommandPayload(
-                    action=KnowledgeCommandAction.LIST,
-                    space=space,
-                    status=status,
-                    offset=offset,
-                    limit=batch_limit,
-                ),
-            )
-            batch_calls += 1
-            latest_total = int(result.total)
-            batch = list(result.pages)
-            if not batch:
-                break
-            _, batch_dup = _append_unique_summaries(items, seen, batch, max_items=remaining)
-            saw_duplicate = saw_duplicate or batch_dup
-            offset += len(batch)
-            if offset >= latest_total or len(batch) < batch_limit:
-                break
 
-        if (
-            batch_calls > 1
-            and len(items) < remaining
-            and (saw_duplicate or len(items) < min(latest_total, remaining))
-        ):
-            latest_total = await self._reconcile_list_slice(
-                context,
-                space=space,
-                status=status,
-                items=items,
-                seen=seen,
-                remaining=remaining,
-                latest_total=latest_total,
+        for pass_index in range(LIST_MAX_PASSES):
+            result = await self._run_single_list_pass(
+                context, space=space, status=status, remaining=remaining
             )
+            latest_total = result.latest_total
+            truncated = latest_total > remaining
+            expected = remaining if truncated else latest_total
+            pass_clean = (
+                not result.saw_duplicate
+                and not result.total_changed
+                and len(result.items) == expected
+            )
+            if pass_clean:
+                return result.items, latest_total, truncated, False
+
+            added, _ = _append_unique_summaries(
+                union_items, union_seen, result.items, max_items=remaining
+            )
+            if pass_index > 0 and added == 0 and not result.total_changed:
+                settled = len(union_items) == expected
+                return union_items, latest_total, truncated, not settled
 
         truncated = latest_total > remaining
-        expected = remaining if truncated else latest_total
-        incomplete = len(items) != expected
-        return items, latest_total, truncated, incomplete
-
-    async def _reconcile_list_slice(
-        self,
-        context: GatewayRouteContextV1,
-        *,
-        space: Literal["team", "personal"],
-        status: Literal["active", "archived"],
-        items: list[KnowledgePageSummaryPayload],
-        seen: set[tuple[str, str]],
-        remaining: int,
-        latest_total: int,
-    ) -> int:
-        """Sweep from offset 0 to pick up pages that jumped to the front on concurrent saves (C42)."""
-
-        reconcile_offset = 0
-        for _ in range(LIST_RECONCILE_MAX_ROUNDS):
-            if len(items) >= remaining:
-                break
-            result = await self._knowledge.run(
-                context,
-                KnowledgeCommandPayload(
-                    action=KnowledgeCommandAction.LIST,
-                    space=space,
-                    status=status,
-                    offset=reconcile_offset,
-                    limit=KNOWLEDGE_PAGE_SIZE,
-                ),
-            )
-            latest_total = int(result.total)
-            batch = list(result.pages)
-            if not batch:
-                break
-            added, _ = _append_unique_summaries(items, seen, batch, max_items=remaining)
-            if added == 0:
-                break
-            if added == len(batch):
-                reconcile_offset += len(batch)
-            elif len(items) == min(latest_total, remaining):
-                break
-            else:
-                reconcile_offset = 0
-        return latest_total
+        return union_items, latest_total, truncated, True
 
     async def _resolve_export_redirects(
         self,
@@ -778,10 +885,24 @@ class GatewayKnowledgeHealthAndExport:
         details: list[KnowledgePageDetailPayload],
         *,
         allowed_spaces: frozenset[str],
+        run_thread: Callable[..., Any],
+        stop_event: threading.Event,
     ) -> dict[PageTarget, PageTarget]:
-        """Resolve merged-page aliases referenced by exported pages so wikilinks stay valid (C43)."""
+        """Resolve merged-page aliases referenced by exported pages so wikilinks stay valid (C43, C47)."""
 
-        candidates = _collect_redirect_candidates(details, allowed_spaces=allowed_spaces)
+        candidates, capped = await run_thread(
+            lambda: _collect_redirect_candidates(
+                details,
+                allowed_spaces=allowed_spaces,
+                stop_event=stop_event,
+            )
+        )
+        if capped:
+            LOGGER.warning(
+                "Capped merged-page redirect lookups during knowledge export. "
+                "event=web_knowledge_export_redirect_probes_capped limit=%s",
+                EXPORT_MAX_REDIRECT_PROBES,
+            )
         if not candidates:
             return {}
 
@@ -1018,38 +1139,45 @@ def _page_redirect_candidates(
     allowed_spaces: frozenset[str],
     exported_keys: set[PageTarget],
 ) -> list[PageTarget]:
+    unresolved = [
+        (link, (KnowledgeSpace(link.space), link.page))
+        for link in page.links
+        if link.exists
+        and link.space in allowed_spaces
+        and (KnowledgeSpace(link.space), link.page) not in exported_keys
+    ]
+    if not unresolved:
+        return []
     live_targets = _non_code_wikilink_targets(page)
-    found: list[PageTarget] = []
-    for link in page.links:
-        if not link.exists or link.space not in allowed_spaces:
-            continue
-        if (link.space, link.page) not in live_targets:
-            continue
-        candidate: PageTarget = (KnowledgeSpace(link.space), link.page)
-        if candidate not in exported_keys:
-            found.append(candidate)
-    return found
+    return [
+        candidate
+        for link, candidate in unresolved
+        if (link.space, link.page) in live_targets
+    ]
 
 
 def _collect_redirect_candidates(
     details: list[KnowledgePageDetailPayload],
     *,
     allowed_spaces: frozenset[str],
-) -> list[PageTarget]:
+    stop_event: threading.Event | None = None,
+) -> tuple[list[PageTarget], bool]:
     exported_keys = {(KnowledgeSpace(page.space), page.page) for page in details}
     seen: set[PageTarget] = set()
     candidates: list[PageTarget] = []
     for page in details:
+        if stop_event is not None and stop_event.is_set():
+            raise _ScanCancelledError()
         for candidate in _page_redirect_candidates(
             page, allowed_spaces=allowed_spaces, exported_keys=exported_keys
         ):
             if candidate in seen:
                 continue
+            if len(candidates) >= EXPORT_MAX_REDIRECT_PROBES:
+                return candidates, True
             seen.add(candidate)
             candidates.append(candidate)
-            if len(candidates) >= EXPORT_MAX_REDIRECT_PROBES:
-                return candidates
-    return candidates
+    return candidates, False
 
 
 __all__ = [
@@ -1059,12 +1187,13 @@ __all__ = [
     "GatewayExportResult",
     "GatewayKnowledgeHealthAndExport",
     "HEALTH_CACHE_TTL_SECONDS",
+    "HEALTH_LINK_CACHE_MAX_ENTRIES",
     "HEALTH_MAX_CONSECUTIVE_UNAVAILABLE",
     "HEALTH_MAX_PAGES",
     "HEALTH_SCAN_TIMEOUT_SECONDS",
     "HISTORY_NOT_SUPPORTED_TEXT",
     "KnowledgeExportBusyError",
-    "LIST_RECONCILE_MAX_ROUNDS",
+    "LIST_MAX_PASSES",
     "MAX_CONCURRENT_EXPORTS",
     "NO_PAGES_READ_TEXT",
     "READ_CONCURRENCY",

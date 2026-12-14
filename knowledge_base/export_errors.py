@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 
 
 class KnowledgeExportError(Exception):
@@ -19,6 +20,17 @@ class ExportSizeLimitError(KnowledgeExportError):
     def __init__(self, limit_bytes: int, message: str) -> None:
         super().__init__(message)
         self.limit_bytes = limit_bytes
+
+
+class ExportCancelledError(KnowledgeExportError):
+    """Raised when an in-progress knowledge export is cancelled by the caller."""
+
+
+def check_export_cancelled(cancel_event: threading.Event | None) -> None:
+    """Abort an export worker thread promptly once its stop event is set."""
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExportCancelledError("Knowledge export was cancelled.")
 
 
 def wrap_page_render_error(
