@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "name": "simple_inline_math",
+      "text": "Energy is $E=mc^2$ in physics.",
+      "expected_inline_math": ["E=mc^2"]
+    },
+    {
+      "name": "parenthesized_and_suffix_math",
+      "text": "Compute ($a + b$) and the $n$th term.",
+      "expected_inline_math": ["a + b", "n"]
+    },
+    {
+      "name": "price_range_not_math",
+      "text": "Price $5-$10 today.",
+      "expected_inline_math": []
+    },
+    {
+      "name": "two_prices_not_math",
+      "text": "Costs $5 to $10 per month.",
+      "expected_inline_math": []
+    },
+    {
+      "name": "prices_and_math_mixed",
+      "text": "Budget is $5 to $10 and $x^2 + 1$ works.",
+      "expected_inline_math": ["x^2 + 1"]
+    },
+    {
+      "name": "escaped_dollar_and_math",
+      "text": "Literal \\$5 and $y$.",
+      "expected_inline_math": ["y"]
+    }
+  ]
+}

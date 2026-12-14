@@ -7,11 +7,15 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-from knowledge_base.exporter import run_export_cli
+
+def main(argv: list[str] | None = None) -> int:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from knowledge_base.export_cli import run_export_cli
+
+    return run_export_cli(argv)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_export_cli())
+    raise SystemExit(main())

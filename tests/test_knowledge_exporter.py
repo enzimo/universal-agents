@@ -1,4 +1,4 @@
-"""Tests for the open-format Knowledge Base exporter (A1, C06, C08, C09, C10, C11, C14)."""
+"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C22)."""
 
 from __future__ import annotations
 
@@ -11,17 +11,23 @@ import stat
 import subprocess
 import sys
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 import yaml
 
 from assistant_gateway.config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
-from knowledge_base.export_html import is_safe_export_url
+from knowledge_base.export_html import is_safe_export_url, render_markdown_to_static_html
 from knowledge_base.export_links import extract_wikilinks
-from knowledge_base.exporter import (
+from knowledge_base.export_offline import (
     EXPORT_MARKER_FILENAME,
+    collect_export_bundle_from_storage,
+    collect_offline_export_bundle,
+    write_export_directory,
+    write_export_zip_file,
+)
+from knowledge_base.exporter import (
     ExportBundle,
     ExportFormat,
     ExportOptions,
@@ -29,13 +35,8 @@ from knowledge_base.exporter import (
     ExportSpace,
     KnowledgeExportError,
     build_export_zip_bytes,
-    collect_export_bundle_from_storage,
-    collect_offline_export_bundle,
-    export_knowledge_offline,
     format_editor_label,
     render_export_files,
-    write_export_directory,
-    write_export_zip_file,
 )
 from knowledge_base.records import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
@@ -47,6 +48,7 @@ from tests.knowledge_support import NOW, TEAM, agent, person
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WIKILINK_FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "knowledge_wikilinks.json"
+MATH_FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "knowledge_math.json"
 
 
 def _write_instance_config(
@@ -288,7 +290,7 @@ def _split_front_matter(markdown_text: str) -> tuple[dict, str]:
 # -- Shared wikilink fixture tests (C09, C14) ----------------------------------
 
 
-def test_shared_wikilink_fixture_cases() -> None:
+def test_shared_wikilink_and_math_fixture_cases() -> None:
     payload = json.loads(WIKILINK_FIXTURE_PATH.read_text(encoding="utf-8"))
     assert payload["cases"], "Shared wikilink fixture must contain test cases"
     for case in payload["cases"]:
@@ -304,6 +306,44 @@ def test_shared_wikilink_fixture_cases() -> None:
             for item in extract_wikilinks(source_space, case["text"])
         ]
         assert actual == case["expected_links"], f"Mismatch in shared fixture case {case['name']!r}"
+
+    class _MathExtractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._capture = False
+            self._buf: list[str] = []
+            self.items: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if tag == "code" and "offline-inline-math" in (attr_map.get("class") or ""):
+                self._capture = True
+                self._buf = []
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "code" and self._capture:
+                self.items.append("".join(self._buf))
+                self._capture = False
+
+        def handle_data(self, data: str) -> None:
+            if self._capture:
+                self._buf.append(data)
+
+    math_payload = json.loads(MATH_FIXTURE_PATH.read_text(encoding="utf-8"))
+    assert math_payload["cases"]
+    for case in math_payload["cases"]:
+        rendered = render_markdown_to_static_html(
+            case["text"],
+            source_space=KnowledgeSpace.TEAM,
+            current_rel="pages/team/sample.html",
+            html_paths={},
+            redirects={},
+        )
+        extractor = _MathExtractor()
+        extractor.feed(rendered)
+        assert extractor.items == case["expected_inline_math"], (
+            f"Inline math mismatch in case {case['name']!r}: rendered={rendered!r}"
+        )
 
 
 # -- Markdown vault export, wikilinks, redirects, notes, history (A1, C08, C09) -
@@ -422,6 +462,7 @@ def test_markdown_vault_includes_archived_and_respects_no_notes_and_truncation_m
     files = render_export_files(truncated_bundle, ExportOptions(format=ExportFormat.MARKDOWN))
 
     assert "archived/team/retired-guide.md" in files
+    assert "archived/team/legacy-release.md" not in files  # merged source is a redirect, not a standalone archived file
     assert "personal/roadmap.md" not in files
     release_md = files["team/github-release-process.md"].decode("utf-8")
     assert "[[archived/team/retired-guide|retired-guide]]" in release_md
@@ -476,6 +517,7 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
                 '[bad link](javascript:alert(5))\n\n'
                 '[bad data](data:text/html,<script>alert(6)</script>)\n\n'
                 '![bad img](javascript:alert(7))\n\n'
+                '![Architecture diagram](https://tracker.example.com/pixel.png)\n\n'
                 '[safe link](https://example.com/docs)\n\n'
                 'Wikilink [[roadmap|<script>alert(8)</script>]] and missing [[<script>alert(9)</script>]].'
             ),
@@ -510,7 +552,20 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
     assert "xss-probe" not in wiki_js
     assert "alert(" not in wiki_js
 
-    # Every HTML file carries a strict no-inline-script CSP meta tag and passes DOM-level HTMLParser inspection.
+    # No private IDs, pending proposals, Bob's text, or other team's text anywhere in the HTML export (C19).
+    joined_html_all = "\n".join(content.decode("utf-8") for content in files.values())
+    for forbidden in (
+        "person_alice_secret_id",
+        "person_bob_secret_id",
+        "agent_researcher_99",
+        "BOB_PRIVATE_BODY_NEVER_LEAK",
+        "OTHER_TEAM_BODY_NEVER_LEAK",
+        "UNPUBLISHED_CONTRIBUTION_MARKER",
+        "Already resolved note should not appear",
+    ):
+        assert forbidden not in joined_html_all
+
+    # Every HTML file carries a strict no-inline-script, img-src 'none' CSP meta tag and passes HTMLParser inspection.
     class _SafetyInspector(HTMLParser):
         def __init__(self, relpath: str) -> None:
             super().__init__()
@@ -521,8 +576,12 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
             attr_map = dict(attrs)
             if tag == "script":
                 self.scripts.append(attr_map)
+            if tag == "img":
+                src = (attr_map.get("src") or "").strip().lower()
+                assert not src.startswith(("http:", "https:")), f"Remote <img> {src!r} in {self.relpath}"
             for name, val in attrs:
                 assert not name.lower().startswith("on"), f"Event handler {name} in {self.relpath}"
+                assert name.lower() != "style", f"Inline style attribute blocked by CSP in {self.relpath}"
                 if name.lower() in {"href", "src"} and val:
                     low = val.strip().lower()
                     assert not low.startswith(("javascript:", "vbscript:", "data:")), (
@@ -534,6 +593,7 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
             continue
         text = raw_bytes.decode("utf-8")
         assert 'http-equiv="Content-Security-Policy"' in text
+        assert "img-src 'none'" in text
         assert "unsafe-inline" not in text
         assert "<script>alert(" not in text
         inspector = _SafetyInspector(relpath)
@@ -568,9 +628,18 @@ def test_static_html_export_renders_links_blocks_and_escapes_hostile_inputs(tmp_
     assert 'href="../team/roadmap.html"' in personal_html
     assert 'href="../team/github-release-process.html"' in personal_html
 
-    # External safe link gets rel="noopener noreferrer".
+    # External safe link and remote image both render as safe links with rel="noopener noreferrer" (C15).
     xss_html = files["pages/team/xss-probe.html"].decode("utf-8")
     assert 'href="https://example.com/docs" rel="noopener noreferrer"' in xss_html
+    assert (
+        '<a class="offline-image-link" href="https://tracker.example.com/pixel.png" rel="noopener noreferrer">'
+        "Image: Architecture diagram</a>"
+    ) in xss_html
+    assert "<img" not in xss_html
+
+    # Markdown vault leaves remote image syntax unchanged (C15).
+    md_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN, space=ExportSpace.ALL))
+    assert "![Architecture diagram](https://tracker.example.com/pixel.png)" in md_files["team/xss-probe.md"].decode("utf-8")
 
     # URL allowlist unit assertions.
     assert is_safe_export_url("https://example.com/a")
@@ -700,9 +769,9 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     assert stat.S_IMODE((export_dir / "team" / "old-page.md").stat().st_mode) == 0o600
 
     # 4. Failed overwrite midway leaves the previous export completely intact!
-    import knowledge_base.exporter as exporter_mod
+    import knowledge_base.export_offline as offline_mod
 
-    real_write = exporter_mod._write_staged_file
+    real_write = offline_mod._write_staged_file
     calls = 0
 
     def _fail_second_file(root: Path, parts: tuple[str, ...], content: bytes) -> None:
@@ -712,7 +781,7 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
             raise OSError("simulated disk full")
         real_write(root, parts, content)
 
-    monkeypatch.setattr(exporter_mod, "_write_staged_file", _fail_second_file)
+    monkeypatch.setattr(offline_mod, "_write_staged_file", _fail_second_file)
     with pytest.raises(OSError, match="simulated disk full"):
         write_export_directory(
             {"README.md": b"v2", "team/new-page.md": b"new"},
@@ -724,7 +793,25 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     assert (export_dir / "team" / "old-page.md").read_bytes() == b"old"
     assert not (export_dir / "team" / "new-page.md").exists()
 
-    # 5. Successful --overwrite replaces the previous export and removes deleted pages.
+    # 5. Adding .obsidian settings is preserved across --overwrite (C17).
+    obsidian_dir = export_dir / ".obsidian"
+    obsidian_dir.mkdir()
+    (obsidian_dir / "app.json").write_text('{"livePreview": true}\n', encoding="utf-8")
+
+    # 6. Adding a personal note causes --overwrite to refuse and name the added file (C17).
+    user_note = export_dir / "my-own-note.md"
+    user_note.write_text("# My local note\n", encoding="utf-8")
+    with pytest.raises(KnowledgeExportError, match="my-own-note.md"):
+        write_export_directory(
+            {"README.md": b"v2", "team/kept.md": b"kept-v2"},
+            export_dir,
+            overwrite=True,
+        )
+    assert user_note.read_text(encoding="utf-8") == "# My local note\n"
+    assert (obsidian_dir / "app.json").is_file()
+
+    # 7. Once the user moves their own note out, --overwrite replaces exported files and carries .obsidian across!
+    user_note.unlink()
     write_export_directory(
         {"README.md": b"v2", "team/kept.md": b"kept-v2"},
         export_dir,
@@ -733,6 +820,7 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     assert (export_dir / "README.md").read_bytes() == b"v2"
     assert (export_dir / "team" / "kept.md").read_bytes() == b"kept-v2"
     assert not (export_dir / "team" / "old-page.md").exists()
+    assert (export_dir / ".obsidian" / "app.json").read_text(encoding="utf-8") == '{"livePreview": true}\n'
 
 
 def test_zip_writer_rejects_bad_slugs_size_cap_and_symlinks(tmp_path: Path) -> None:
@@ -796,3 +884,219 @@ def test_zip_writer_rejects_bad_slugs_size_cap_and_symlinks(tmp_path: Path) -> N
         write_export_zip_file(zip_bytes, target_zip, overwrite=False)
     write_export_zip_file(zip_bytes, target_zip, overwrite=True)
     assert stat.S_IMODE(target_zip.stat().st_mode) == 0o600
+
+
+# -- Table wikilinks, alignment classes, CLI failure paths, modularity (C16, C18, C21, C22)
+
+
+def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
+    roadmap = ExportPage(
+        space=KnowledgeSpace.TEAM,
+        slug="roadmap",
+        title="Roadmap",
+        page_type="reference",
+        summary="",
+        tags=(),
+        body="Milestones.",
+        status=PageStatus.ACTIVE,
+        revision=1,
+        created_at_utc="2026-10-10T12:00:00Z",
+        updated_at_utc="2026-10-10T12:00:00Z",
+        updated_by="Person",
+    )
+    index_page = ExportPage(
+        space=KnowledgeSpace.TEAM,
+        slug="index-table",
+        title="Index Table",
+        page_type="reference",
+        summary="",
+        tags=(),
+        body=(
+            "| Page | Owner | Priority |\n"
+            "| :--- | :---: | ---: |\n"
+            "| [[Roadmap]] | ops | 1 |\n"
+            "| [[roadmap|Team plan]] | ops | 2 |\n"
+            "| [[roadmap\\|Escaped plan]] | ops | 3 |\n"
+        ),
+        status=PageStatus.ACTIVE,
+        revision=1,
+        created_at_utc="2026-10-10T12:00:00Z",
+        updated_at_utc="2026-10-10T12:00:00Z",
+        updated_by="Person",
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(roadmap, index_page),
+    )
+
+    # Markdown vault escapes alias pipes on table rows so Obsidian keeps every cell intact (C16).
+    vault_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN))
+    vault_md = vault_files["team/index-table.md"].decode("utf-8")
+    assert "| [[team/roadmap\\|Roadmap]] | ops | 1 |" in vault_md
+    assert "| [[team/roadmap\\|Team plan]] | ops | 2 |" in vault_md
+    assert "| [[team/roadmap\\|Escaped plan]] | ops | 3 |" in vault_md
+
+    # Static HTML keeps exact cell counts, renders links, and uses CSS classes instead of inline styles (C16, C21).
+    html_files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+    page_html = html_files["pages/team/index-table.html"].decode("utf-8")
+    assert "style=" not in page_html
+    assert 'class="align-left"' in page_html
+    assert 'class="align-center"' in page_html
+    assert 'class="align-right"' in page_html
+
+    class _TableInspector(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rows: list[int] = []
+            self._current_cells: int | None = None
+            self.wikilink_hrefs: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if tag == "tr":
+                self._current_cells = 0
+            elif tag in {"th", "td"} and self._current_cells is not None:
+                self._current_cells += 1
+            elif tag == "a" and "wikilink" in (attr_map.get("class") or ""):
+                self.wikilink_hrefs.append(attr_map.get("href") or "")
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "tr" and self._current_cells is not None:
+                self.rows.append(self._current_cells)
+                self._current_cells = None
+
+    inspector = _TableInspector()
+    inspector.feed(page_html)
+    assert inspector.rows == [3, 3, 3, 3]
+    assert inspector.wikilink_hrefs == ["roadmap.html", "roadmap.html", "roadmap.html"]
+
+
+def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(tmp_path: Path) -> None:
+    instance_root = tmp_path / "instance"
+    config_path = _write_instance_config(instance_root)
+    config = GatewayInstanceConfig.load_for_process(config_path)
+    _populate_sample_store(config.manager_storage_settings)
+
+    # 1. Mistyped --person-id exits non-zero, writes no folder, names searched args and '/user list' (C18).
+    missing_out = tmp_path / "should_not_exist"
+    proc_empty = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "assistant_cli.py"),
+            "knowledge",
+            "export",
+            "--config",
+            str(config_path),
+            "--output",
+            str(missing_out),
+            "--space",
+            "personal",
+            "--person-id",
+            "person_typo_does_not_exist",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty.returncode != 0
+    assert not missing_out.exists()
+    assert "person_typo_does_not_exist" in proc_empty.stderr
+    assert "/user list" in proc_empty.stderr
+    assert "Traceback" not in proc_empty.stderr
+
+    # 2. Unwritable parent directory prints one plain error line with zero Python traceback (C18).
+    if os.geteuid() != 0:
+        locked_parent = tmp_path / "locked_parent"
+        locked_parent.mkdir(mode=0o500)
+        try:
+            proc_perm = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "assistant_cli.py"),
+                    "knowledge",
+                    "export",
+                    "--config",
+                    str(config_path),
+                    "--output",
+                    str(locked_parent / "vault_out"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_perm.returncode != 0
+            assert "Traceback" not in proc_perm.stderr
+            assert "Cannot write export" in proc_perm.stderr
+        finally:
+            locked_parent.chmod(0o700)
+
+    # 3. --max-size-mb enforces a configurable cap naming the flag, while offline CLI defaults to unlimited (C18).
+    repo = create_knowledge_repository(config.manager_storage_settings)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
+    alice = person("person_alice_secret_id")
+    big_chunk = "B" * 20_000
+    for idx in range(55):
+        svc.write(
+            alice,
+            f"team/large-doc-{idx:02d}",
+            DraftInput(title=f"Large Doc {idx}", page_type="reference", summary="", tags=(), body=big_chunk),
+            base_revision=0,
+        )
+
+    capped_out = tmp_path / "capped_out"
+    proc_cap = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "assistant_cli.py"),
+            "knowledge",
+            "export",
+            "--config",
+            str(config_path),
+            "--output",
+            str(capped_out),
+            "--max-size-mb",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cap.returncode != 0
+    assert "--max-size-mb" in proc_cap.stderr
+    assert "Traceback" not in proc_cap.stderr
+    assert not capped_out.exists()
+
+    unlimited_out = tmp_path / "unlimited_out"
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "assistant_cli.py"),
+            "knowledge",
+            "export",
+            "--config",
+            str(config_path),
+            "--output",
+            str(unlimited_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert (unlimited_out / "team" / "large-doc-00.md").is_file()
+
+
+def test_exporter_core_module_avoids_offline_storage_and_cli_imports() -> None:
+    import ast
+
+    source = (REPO_ROOT / "knowledge_base" / "exporter.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert not (imported & {"sqlite3", "argparse", "storage", "assistant_gateway", "shutil", "tempfile"})

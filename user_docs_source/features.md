@@ -327,6 +327,54 @@ person-request attachments, question-answer attachments, result and notice files
 request or answer text, so long pages,
 revisions, notes, and proposals open and save directly in Web Chat without truncation.
 
+#### Exporting knowledge pages
+
+You can export your knowledge base to open formats that work outside Universal Agents,
+whether the instance is running or stopped. This produces a human-readable copy for
+Obsidian, Quiet.md, or offline browser reading — it is not a team backup that can be
+imported into another instance (use [Moving a team to a fresh instance](team-transfer.md)
+for full team transfers).
+
+Export a team's pages as an Obsidian/Quiet Markdown vault (default):
+
+```bash
+.venv/bin/python -m assistant_cli knowledge export \
+  --config <instance-root>/instance_config.yaml \
+  --output ./kb-vault
+```
+
+Export as a self-contained offline static HTML wiki (or add `--zip` for a single archive):
+
+```bash
+.venv/bin/python -m assistant_cli knowledge export \
+  --config <instance-root>/instance_config.yaml \
+  --output ./kb-html \
+  --format html
+```
+
+Inside a Docker container, run the command against the container's `/data/instance_config.yaml`
+and write to a folder under `/data` (or another mounted host volume):
+
+```bash
+docker exec -it <container> python -m assistant_cli knowledge export \
+  --config /data/instance_config.yaml \
+  --output /data/exports/kb-vault
+```
+
+- **Personal pages**: pass `--space personal --person-id <id>` or `--space all --person-id <id>`.
+  Run `/user list` in chat to find a person's ID.
+- **Optional content**: open notes are included unless you pass `--no-notes`. Archived
+  pages (`--include-archived`) and full revision history (`--include-history`) are opt-in.
+  Merged page names redirect to their kept target page and are not written as separate
+  archived files.
+- **Replacing a previous export**: `--overwrite` replaces an existing export folder only
+  when it carries the exporter's marker file and contains no extra files you added yourself.
+  An existing `.obsidian` folder (workspace and settings) is carried across automatically;
+  if you added your own notes to the folder, the command stops and names them so nothing is
+  lost.
+- **Standalone script**: `python3 scripts/export_knowledge.py` accepts the same flags as
+  `assistant_cli knowledge export`.
+
 ### Conversations
 
 Use the agent from the browser Web Chat, local CLI, Telegram, WhatsApp,

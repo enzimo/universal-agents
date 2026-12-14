@@ -12,7 +12,7 @@ from __future__ import annotations
 import html
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -27,6 +27,7 @@ from knowledge_base.export_links import (
     PageTarget,
     extract_wikilinks,
     parse_wikilink_parts,
+    protect_table_wikilinks,
     resolve_redirect_target,
 )
 from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
@@ -36,15 +37,20 @@ if TYPE_CHECKING:
 
 _INDEX_CSP = (
     "default-src 'none'; style-src 'self'; script-src 'self'; "
-    "img-src 'self' https: http:; base-uri 'none'; form-action 'none'"
+    "img-src 'none'; base-uri 'none'; form-action 'none'"
 )
 _PAGE_CSP = (
     "default-src 'none'; style-src 'self'; script-src 'none'; "
-    "img-src 'self' https: http:; base-uri 'none'; form-action 'none'"
+    "img-src 'none'; base-uri 'none'; form-action 'none'"
 )
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
 _CALLOUT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)", re.IGNORECASE)
 _TASK_RE = re.compile(r"^\[( |x|X)\]\s+")
+_TABLE_ALIGN_CLASSES: dict[str, str] = {
+    "text-align:left": "align-left",
+    "text-align:center": "align-center",
+    "text-align:right": "align-right",
+}
 _CALLOUT_LABELS: dict[str, str] = {
     "note": "Note",
     "tip": "Tip",
@@ -129,7 +135,12 @@ def _find_inline_math_end(src: str, start: int, pos_max: int) -> int:
         if ch == "\n":
             return -1
         if ch == "$" and src[end - 1] != "\\":
-            return -1 if src[end - 1] in (" ", "\t") else end
+            if src[end - 1] in (" ", "\t"):
+                return -1
+            # Standard Pandoc/KaTeX guard so currency amounts like "$5-$10" are not parsed as math.
+            if end + 1 < pos_max and src[end + 1].isdigit():
+                return -1
+            return end
         end += 1
     return -1
 
@@ -310,6 +321,44 @@ def _make_fence_renderer(default_fence: Any) -> Any:
     return _render_fence
 
 
+def _protect_table_wikilinks_core(state: StateCore) -> None:
+    if "[[" in state.src and "|" in state.src:
+        state.src = protect_table_wikilinks(state.src)
+
+
+def _rewrite_table_alignment_core(state: StateCore) -> None:
+    for token in state.tokens:
+        if token.type not in {"th_open", "td_open"}:
+            continue
+        raw_style = str(token.attrGet("style") or "")
+        if not raw_style:
+            continue
+        if token.attrs:
+            token.attrs.pop("style", None)
+        normalized = raw_style.replace(" ", "").lower().rstrip(";")
+        align_class = _TABLE_ALIGN_CLASSES.get(normalized)
+        if align_class:
+            token.attrJoin("class", align_class)
+
+
+def _make_image_renderer(md: MarkdownIt) -> Any:
+    def _render_image(tokens: Any, idx: int, options: Any, env: Any) -> str:
+        token = tokens[idx]
+        src = str(token.attrGet("src") or "").strip()
+        alt = md.renderer.renderInlineAsText(token.children or [], options, env).strip()
+        label = f"Image: {alt}" if alt else "Image"
+        if is_safe_export_url(src):
+            rel_attr = (
+                ' rel="noopener noreferrer"'
+                if urlsplit(src).scheme.lower() in _ALLOWED_URL_SCHEMES
+                else ""
+            )
+            return f'<a class="offline-image-link" href="{_esc(src)}"{rel_attr}>{_esc(label)}</a>'
+        return f'<span class="offline-image-blocked">{_esc(label)}</span>'
+
+    return _render_image
+
+
 def _make_link_open_renderer(md: MarkdownIt) -> Any:
     def _render_link_open(tokens: Any, idx: int, options: Any, env: Any) -> str:
         token = tokens[idx]
@@ -324,13 +373,16 @@ def _make_link_open_renderer(md: MarkdownIt) -> Any:
 def _build_markdown_renderer() -> MarkdownIt:
     md = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough")
     md.validateLink = is_safe_export_url
+    md.core.ruler.before("block", "ua_protect_table_wikilinks", _protect_table_wikilinks_core)
     md.block.ruler.before("fence", "offline_math_block", _math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
     md.inline.ruler.before("link", "wikilink", _wikilink_inline_rule)
     md.inline.ruler.before("link", "offline_math_inline", _inline_math_rule)
     md.core.ruler.after("inline", "ua_callouts", _rewrite_callouts_core)
     md.core.ruler.after("ua_callouts", "ua_tasks", _rewrite_tasks_core)
+    md.core.ruler.after("ua_tasks", "ua_table_align", _rewrite_table_alignment_core)
 
     md.renderer.rules["fence"] = _make_fence_renderer(md.renderer.rules.get("fence"))
+    md.renderer.rules["image"] = _make_image_renderer(md)
     md.renderer.rules["offline_math_block"] = _render_math_block
     md.renderer.rules["offline_math_inline"] = _render_math_inline
     md.renderer.rules["callout_title"] = _render_callout_title
@@ -703,6 +755,9 @@ a:hover { text-decoration: underline; }
   padding: 0.5rem 0.7rem;
   text-align: left;
 }
+.article-body th.align-left, .article-body td.align-left { text-align: left; }
+.article-body th.align-center, .article-body td.align-center { text-align: center; }
+.article-body th.align-right, .article-body td.align-right { text-align: right; }
 .article-body blockquote {
   margin: 1rem 0;
   padding: 0.75rem 1rem;
@@ -782,6 +837,7 @@ def render_static_html_files(
     bundle: ExportBundle,
     *,
     manifest_bytes: bytes,
+    on_file_bytes: Callable[[int], None] | None = None,
 ) -> dict[str, bytes]:
     """Build the complete static HTML wiki file map (relative POSIX path -> UTF-8 bytes)."""
 
@@ -790,19 +846,25 @@ def render_static_html_files(
     }
     backlinks = _compute_backlinks(bundle, html_paths)
 
-    files: dict[str, bytes] = {
-        "index.html": _render_index_html(bundle, html_paths).encode("utf-8"),
-        "manifest.json": manifest_bytes,
-        "assets/wiki.css": _STATIC_WIKI_CSS.encode("utf-8"),
-        "assets/wiki.js": _STATIC_WIKI_JS.encode("utf-8"),
-    }
+    files: dict[str, bytes] = {}
+
+    def _add(relpath: str, payload: bytes) -> None:
+        if on_file_bytes is not None:
+            on_file_bytes(len(payload))
+        files[relpath] = payload
+
+    _add("index.html", _render_index_html(bundle, html_paths).encode("utf-8"))
+    _add("manifest.json", manifest_bytes)
+    _add("assets/wiki.css", _STATIC_WIKI_CSS.encode("utf-8"))
+    _add("assets/wiki.js", _STATIC_WIKI_JS.encode("utf-8"))
     for page in bundle.pages:
         rel = html_paths[(page.space, page.slug)]
-        files[rel] = _render_page_html(
+        page_html = _render_page_html(
             bundle,
             page,
             current_rel=rel,
             html_paths=html_paths,
             backlinks=backlinks.get((page.space, page.slug), []),
-        ).encode("utf-8")
+        )
+        _add(rel, page_html.encode("utf-8"))
     return files

@@ -111,6 +111,48 @@
           "target_slug": "after-page"
         }
       ]
+    },
+    {
+      "name": "table_row_aliased_link",
+      "source_space": "team",
+      "text": "| Page | Owner |\n| --- | --- |\n| [[roadmap|Team plan]] | ops |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Team plan]]",
+          "raw_target": "roadmap",
+          "label": "Team plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "table_row_escaped_pipe_link",
+      "source_space": "team",
+      "text": "| Page | Owner |\n| --- | --- |\n| [[roadmap\\|Team plan]] | ops |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap\\|Team plan]]",
+          "raw_target": "roadmap",
+          "label": "Team plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "stray_backticks_across_paragraphs",
+      "source_space": "team",
+      "text": "First paragraph has a stray ` backtick.\n\nSecond paragraph links to [[Roadmap]].\n\nThird paragraph has another stray ` backtick.",
+      "expected_links": [
+        {
+          "raw": "[[Roadmap]]",
+          "raw_target": "Roadmap",
+          "label": "Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
     }
   ]
 }

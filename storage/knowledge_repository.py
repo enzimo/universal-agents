@@ -2306,21 +2306,33 @@ class _RelationalKnowledgeRepository:
             raise ValueError("owner_person_id is required when exporting personal knowledge pages.")
 
         scope_sql, scope_params = self._export_scope_clause(
-            alias="",
+            alias="p",
             team_id=team_id,
             spaces=unique_spaces,
             owner_person_id=owner_person_id,
         )
         p = self._dialect.bind
-        status_sql = "" if include_archived else f" AND status = {p}"
-        page_params = scope_params if include_archived else (*scope_params, PageStatus.ACTIVE.value)
+        if include_archived:
+            # Match _visible_pages_filter: merged sources are archived records whose
+            # names now redirect to another page rather than standalone pages.
+            status_sql = (
+                " AND NOT EXISTS ("
+                "SELECT 1 FROM knowledge_redirects r "
+                "WHERE r.team_id = p.team_id AND r.space = p.space "
+                "AND r.owner_person_id = p.owner_person_id AND r.from_slug = p.slug"
+                ")"
+            )
+            page_params = scope_params
+        else:
+            status_sql = f" AND p.status = {p}"
+            page_params = (*scope_params, PageStatus.ACTIVE.value)
 
         with self._read_snapshot() as conn:
             page_rows = conn.execute(
                 f"""
-                SELECT * FROM knowledge_pages
+                SELECT p.* FROM knowledge_pages p
                 WHERE {scope_sql}{status_sql}
-                ORDER BY space ASC, status ASC, slug ASC
+                ORDER BY p.space ASC, p.status ASC, p.slug ASC
                 """,
                 page_params,
             ).fetchall()

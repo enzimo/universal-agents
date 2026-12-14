@@ -1713,6 +1713,20 @@ knowledge base), plus task history:
   deleted with the person's reviews on departure. They are runtime control
   state and are not transferred, because pending reviews are not transferred.
   The team transfer `knowledge` section carries redirects from version 2.
+  An open-format exporter (`knowledge_base/exporter.py` for pure bundle models,
+  Markdown vault and static HTML rendering, and deterministic ZIP building;
+  `knowledge_base/export_offline.py` for read-only store collection and safe
+  atomic folder/ZIP writes; `knowledge_base/export_cli.py` for
+  `assistant_cli knowledge export` and `scripts/export_knowledge.py`) runs in
+  two modes over one shared renderer: offline CLI exports call
+  `KnowledgeRepository.export_snapshot` inside a single read-only transaction
+  under `storage.read_only.read_only_repositories()` (never creating or mutating
+  tables), while browser downloads build an `ExportBundle` through the existing
+  `knowledge.*` commands and call `build_export_zip_bytes` without importing
+  store or CLI modules. Static HTML rendering uses `markdown-it-py` (raw HTML
+  disabled, explicit URL allowlist, `img-src 'none'` with remote images rendered
+  as labelled links, no inline scripts or inline styles) so offline exports work
+  from `file://` with zero runtime dependencies.
   People use it from the Web Chat Knowledge page (see "Knowledge page" below).
   Live privacy scenarios (`tests/test_live_knowledge_privacy_scenarios.py`,
   opt-in with `RUN_LIVE_KNOWLEDGE_PRIVACY=1`) run real agents and the curator
