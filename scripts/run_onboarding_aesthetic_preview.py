@@ -37,6 +37,14 @@ from assistant_gateway.application.command_help import (  # noqa: E402
 from assistant_gateway.application.workspace_text_presentation import (  # noqa: E402
     present_workspace_text,
 )
+from access_control import safe_open  # noqa: E402
+from assistant_gateway.interactive_apps.website_support import (  # noqa: E402
+    _KNOWLEDGE_ASSET_MAX_BYTES,
+    _KNOWLEDGE_ASSETS_PREFIX,
+    _KNOWLEDGE_CSP,
+    _KNOWLEDGE_WORKSPACE_ROUTE,
+    parse_knowledge_asset_request,
+)
 from assistant_gateway.onboarding_web import provider_test as provider_test_runtime  # noqa: E402
 from custom_agents.agent_catalog import get_onboarding_agent_catalog  # noqa: E402
 from scripts import preview_knowledge, preview_web_chat_samples  # noqa: E402
@@ -107,10 +115,17 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         *args: object,
         directory: str | None = None,
         export_dir: str | None = None,
+        knowledge_bundle_dir: str | None = None,
         **kwargs: object,
     ) -> None:
         self.export_dir = (
             Path(export_dir).expanduser() if export_dir else Path.home() / "Downloads"
+        )
+        asset_base = Path(directory).resolve() if directory else DEFAULT_ASSET_ROOT
+        self.knowledge_bundle_dir = (
+            Path(knowledge_bundle_dir).expanduser().resolve()
+            if knowledge_bundle_dir
+            else asset_base / "knowledge_app"
         )
         super().__init__(*args, directory=directory, **kwargs)
 
@@ -175,6 +190,15 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 )
                 return
             self._write_preview_workspace_content()
+            return
+        if route in {_KNOWLEDGE_WORKSPACE_ROUTE, _KNOWLEDGE_WORKSPACE_ROUTE + "/"}:
+            self._serve_knowledge_workspace_shell()
+            return
+        if route.startswith(_KNOWLEDGE_ASSETS_PREFIX + "/"):
+            self._serve_knowledge_workspace_asset(route)
+            return
+        if route == preview_knowledge.KNOWLEDGE_PREFIX + "/export":
+            self._write_preview_knowledge_export()
             return
         if route.startswith(preview_knowledge.KNOWLEDGE_PREFIX + "/"):
             self._write_preview_knowledge_read(route)
@@ -967,13 +991,97 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
 
     # The preview signs in as an administrator, who may open the Status page;
     # its report is an all-clear with no findings.
+    def _preview_knowledge_state(self) -> preview_knowledge.PreviewKnowledgeState:
+        state = getattr(self.server, "preview_knowledge_state", None)
+        if state is None:
+            state = preview_knowledge.PreviewKnowledgeState()
+            setattr(self.server, "preview_knowledge_state", state)
+        return state
+
+    def _serve_knowledge_workspace_shell(self) -> None:
+        try:
+            body = safe_open.read_bytes(
+                self.knowledge_bundle_dir,
+                ("index.html",),
+                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+            )
+        except safe_open.UnsafePath:
+            msg = (
+                "The standalone Knowledge workspace is not available because its frontend assets "
+                "are missing. Use /webchat?view=knowledge or build the knowledge_ui bundle."
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", _KNOWLEDGE_CSP)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_knowledge_workspace_asset(self, route: str) -> None:
+        asset_path = route.removeprefix(_KNOWLEDGE_ASSETS_PREFIX + "/")
+        parsed = parse_knowledge_asset_request(self.path, asset_path)
+        if parsed is None:
+            self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
+            return
+        parts, content_type = parsed
+        try:
+            data = safe_open.read_bytes(
+                self.knowledge_bundle_dir,
+                parts,
+                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+            )
+        except safe_open.UnsafePath:
+            self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _write_preview_knowledge_export(self) -> None:
+        """Build and return a preview Knowledge export ZIP archive."""
+
+        if not self._web_chat_session_valid():
+            self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
+            return
+        query = urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query)
+        zip_bytes, headers = preview_knowledge.answer_export(
+            query, state=self._preview_knowledge_state()
+        )
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(zip_bytes)))
+        for key, value in headers.items():
+            if key.lower() != "cache-control":
+                self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(zip_bytes)
+
     def _write_preview_knowledge_read(self, route: str) -> None:
         """The Knowledge page's reads (scripts/preview_knowledge.py)."""
 
         if not self._web_chat_session_valid():
             self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
             return
-        payload = preview_knowledge.answer_get(route, urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query))
+        payload = preview_knowledge.answer_get(
+            route,
+            urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query),
+            state=self._preview_knowledge_state(),
+        )
         if payload is None:
             self._write_json(
                 {"status": "refused", "error": {"code": "not_found", "message": "There is no such page in the preview."}},
@@ -983,7 +1091,7 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         self._write_json(payload)
 
     def _write_preview_knowledge_change(self, route: str) -> None:
-        """The Knowledge page's changes; nothing is stored (scripts/preview_knowledge.py)."""
+        """The Knowledge page's changes; kept in server memory only (scripts/preview_knowledge.py)."""
 
         if not self._web_chat_session_valid():
             self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
@@ -991,7 +1099,9 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         body = self._read_json_payload("knowledge change")
         if body is None:
             return
-        answered = preview_knowledge.answer_post(route, body)
+        answered = preview_knowledge.answer_post(
+            route, body, state=self._preview_knowledge_state()
+        )
         if answered is None:
             self._write_json_error(HTTPStatus.NOT_FOUND, "There is no such change in the preview.")
             return
@@ -1569,7 +1679,9 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
 
 
 def build_handler(
-    asset_root: Path = DEFAULT_ASSET_ROOT, export_dir: Path | None = None
+    asset_root: Path = DEFAULT_ASSET_ROOT,
+    export_dir: Path | None = None,
+    knowledge_bundle_dir: Path | None = None,
 ) -> type[PreviewRequestHandler]:
     """Return a request handler bound to the preview asset directory."""
 
@@ -1577,6 +1689,11 @@ def build_handler(
         PreviewRequestHandler,
         directory=str(asset_root.resolve()),
         export_dir=str(export_dir.expanduser().resolve()) if export_dir else None,
+        knowledge_bundle_dir=(
+            str(knowledge_bundle_dir.expanduser().resolve())
+            if knowledge_bundle_dir
+            else None
+        ),
     )  # type: ignore[return-value]
 
 
@@ -1615,6 +1732,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=str(Path.home() / "Downloads"),
         help="Directory for one-time appearance exports.",
     )
+    parser.add_argument(
+        "--knowledge-bundle-dir",
+        default=None,
+        help="Optional compiled /knowledge bundle directory (defaults to <asset-root>/knowledge_app).",
+    )
     return parser
 
 
@@ -1630,13 +1752,18 @@ def serve(
     port: int,
     asset_root: Path,
     export_dir: Path,
+    knowledge_bundle_dir: Path | None = None,
     open_browser: bool = False,
     broker_pages: tuple[str, ...] = (),
 ) -> int:
     if not asset_root.is_dir():
         raise SystemExit(f"Preview asset directory does not exist: {asset_root}")
 
-    handler = build_handler(asset_root, export_dir=export_dir)
+    handler = build_handler(
+        asset_root,
+        export_dir=export_dir,
+        knowledge_bundle_dir=knowledge_bundle_dir,
+    )
     try:
         httpd = ThreadingHTTPServer((host, port), handler)
     except OSError as exc:
@@ -1652,7 +1779,7 @@ def serve(
         )
     actual_host, actual_port = httpd.server_address[:2]
     url = f"http://{_display_host(str(actual_host))}:{actual_port}/"
-    print(f"Onboarding aesthetic preview listening on {url}")
+    print(f"Onboarding aesthetic preview listening on {url}", flush=True)
     print(
         "This preview serves static assets only; it does not write bootstrap or runtime files."
     )
@@ -1680,6 +1807,11 @@ def main() -> int:
         port=int(args.port),
         asset_root=Path(args.asset_root).expanduser().resolve(),
         export_dir=Path(args.export_dir).expanduser().resolve(),
+        knowledge_bundle_dir=(
+            Path(args.knowledge_bundle_dir).expanduser().resolve()
+            if args.knowledge_bundle_dir
+            else None
+        ),
         open_browser=bool(args.open),
         broker_pages=tuple(str(url).strip() for url in args.broker_page if str(url).strip()),
     )

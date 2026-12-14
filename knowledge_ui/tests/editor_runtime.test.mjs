@@ -10,6 +10,7 @@ import {
 } from "../src/markdown/codec.mjs";
 import { renderMathToHtml } from "../src/markdown/sanitizer.mjs";
 import {
+  KNOWLEDGE_EDITOR_PASTE_RULES,
   PASTE_PLAIN_TEXT_FALLBACK_NOTICE,
   SLASH_COMMANDS,
   createKnowledgeExtensions,
@@ -118,6 +119,7 @@ function createRealEditor(markdown = "", { extensions = null, onPasteNotice = nu
         onPasteNotice,
         getSourceMap: () => fidelity.sourceMap,
       }),
+    enablePasteRules: KNOWLEDGE_EDITOR_PASTE_RULES,
     content: fidelity.doc,
   });
   return { editor, sourceMap: fidelity.sourceMap, host };
@@ -717,6 +719,71 @@ test("Markdown typing shortcuts, [[wikilink]] & $math$ input rules, price ranges
       }
     }
 
+    // C95: Pressing Enter right after a dollar sign never crosses a wikilink,
+    // soft line end, hard break, or footnote mark, never writes U+FFFC, and
+    // leaves `$x$` before a digit in a table cell or footnote definition saveable.
+    {
+      const { editor } = createRealEditor("Seats cost \\$5 each on [[roadmap]], or 50\\$ per team.");
+      try {
+        const afterDollar = findTextOffset(editor, "50$") + "50$".length;
+        editor.commands.setTextSelection(afterDollar);
+        pressEnter(editor);
+        const saved = saveChecked(editor);
+        assert.equal(saved.includes("\ufffc"), false);
+        assert.equal(saved, "Seats cost \\$5 each on [[roadmap]], or 50\\$\n\nper team.");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("Seats cost \\$5 on the basic plan,\nor 50\\$ per team.");
+      try {
+        const afterDollar = findTextOffset(editor, "50$") + "50$".length;
+        editor.commands.setTextSelection(afterDollar);
+        pressEnter(editor);
+        const saved = saveChecked(editor);
+        assert.equal(saved.includes("\ufffc"), false);
+        assert.equal(saved, "Seats cost $5 on the basic plan,\nor 50$\n\nper team.");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("Seats cost \\$5[^1] or 50\\$ per team.\n\n[^1]: Basic tier.");
+      try {
+        const afterDollar = findTextOffset(editor, "50$") + "50$".length;
+        editor.commands.setTextSelection(afterDollar);
+        pressEnter(editor);
+        const saved = saveChecked(editor);
+        assert.equal(saved.includes("\ufffc"), false);
+        assert.equal(saved, "Seats cost \\$5[^1] or 50\\$\n\nper team.\n\n[^1]: Basic tier.");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("| A | B |\n| --- | --- |\n| 2 items | ok |");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "2 items"));
+        typeText(editor, "$x$");
+        pressEnter(editor);
+        assert.equal(saveChecked(editor), "| A | B |\n| --- | --- |\n| $x$2 items | ok |");
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("Ref[^1].\n\n[^1]: 2 items");
+      try {
+        editor.commands.setTextSelection(findTextOffset(editor, "2 items"));
+        typeText(editor, "$x$");
+        pressEnter(editor);
+        assert.equal(saveChecked(editor), "Ref[^1].\n\n[^1]: $x$2 items");
+      } finally {
+        editor.destroy();
+      }
+    }
+
     // Inside a code block, typing [[home]] and $x^2$ must remain literal code text.
     {
       const { editor } = createRealEditor("```txt\n\n```");
@@ -972,7 +1039,120 @@ test("view.pasteText, view.pasteHTML (spreadsheet, row-span, list-in-cell fallba
           saveChecked(editor),
           "| a | b |\n| --- | --- |\n| one | two |\n| three | four |\n| one | two |\n| a | b |",
         );
+
+        // C98.1: Downward CellSelection from the first header cell to the last
+        // cell pasted with 4 rows over a 5-row table tiles row 4 into body row 5
+        // while keeping row 0 as header cells and all later rows as body cells.
+        const allCells = findTableCells(editor);
+        const selAllDown = CellSelection.create(
+          editor.state.doc,
+          allCells[0].pos,
+          allCells[allCells.length - 1].pos,
+        );
+        editor.view.dispatch(editor.state.tr.setSelection(selAllDown));
+        editor.view.pasteHTML(
+          "<table><tr><td>H1</td><td>H2</td></tr><tr><td>R1A</td><td>R1B</td></tr><tr><td>R2A</td><td>R2B</td></tr><tr><td>R3A</td><td>R3B</td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| H1 | H2 |\n| --- | --- |\n| R1A | R1B |\n| R2A | R2B |\n| R3A | R3B |\n| H1 | H2 |",
+        );
         assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      // C98.1: Downward CellSelection over a 4-row table pasted with 4 rows.
+      const notices = [];
+      const { editor } = createRealEditor(
+        "| Name | Role |\n| --- | --- |\n| Ann | Lead |\n| Bob | Ops |\n| Cara | QA |",
+        { onPasteNotice: msg => notices.push(msg) },
+      );
+      try {
+        const allCells = findTableCells(editor);
+        const selAllDown = CellSelection.create(
+          editor.state.doc,
+          allCells[0].pos,
+          allCells[allCells.length - 1].pos,
+        );
+        editor.view.dispatch(editor.state.tr.setSelection(selAllDown));
+        editor.view.pasteHTML(
+          "<table><tr><td>H1</td><td>H2</td></tr><tr><td>R1A</td><td>R1B</td></tr><tr><td>R2A</td><td>R2B</td></tr><tr><td>R3A</td><td>R3B</td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| H1 | H2 |\n| --- | --- |\n| R1A | R1B |\n| R2A | R2B |\n| R3A | R3B |",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      // C98.1: A text selection starting in a paragraph above a table and ending
+      // in a body cell still produces a valid table after pasting cells.
+      const notices = [];
+      const { editor } = createRealEditor("Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |", {
+        onPasteNotice: msg => notices.push(msg),
+      });
+      try {
+        const startPos = findTextOffset(editor, "Intro");
+        const endPos = findTextOffset(editor, "1") + 1;
+        editor.commands.setTextSelection({ from: startPos, to: endPos });
+        editor.view.pasteHTML("<table><tr><td>X</td><td>Y</td></tr></table>");
+        const saved = saveChecked(editor);
+        assert.ok(saved.includes("| X | Y |"), `Expected pasted row in table, got:\n${saved}`);
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      // C97: Pasted HTML inline code and identifiers keep underscores, stars, tildes,
+      // and backticks verbatim (TipTap Markdown paste rules never rewrite pasted HTML).
+      const notices = [];
+      const { editor } = createRealEditor("", { onPasteNotice: msg => notices.push(msg) });
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<p>Python calls <code>__init__</code> when <code>__name__ == '__main__'</code>; shell: <code>echo `date`</code>.</p>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "Python calls `__init__` when `__name__ == '__main__'`; shell: `` echo `date` ``.",
+        );
+        assert.deepEqual(notices, []);
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<p>The file __init__.py and the name my_var_name stay as they are: <code>_private_</code> <code>**kwargs**</code> <code>~~old~~</code>.</p>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "The file \\_\\_init\\_\\_.py and the name my_var_name stay as they are: `_private_` `**kwargs**` `~~old~~`.",
+        );
+      } finally {
+        editor.destroy();
+      }
+    }
+    {
+      const { editor } = createRealEditor("");
+      try {
+        editor.commands.setTextSelection(1);
+        editor.view.pasteHTML(
+          "<table><tr><th>Cmd</th><th>Note</th></tr><tr><td><pre><code>echo `date`</code></pre></td><td>ok</td></tr></table>",
+        );
+        assert.equal(
+          saveChecked(editor),
+          "| Cmd | Note |\n| --- | --- |\n| `` echo `date` `` | ok |",
+        );
       } finally {
         editor.destroy();
       }

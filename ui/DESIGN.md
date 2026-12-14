@@ -1565,6 +1565,62 @@ knowledge pages. It applies the existing rules; it adds none.
   words (the page changed after it was proposed, its name was taken), and the
   list and count re-read.
 
+## Standalone Knowledge Workspace (`/knowledge`)
+
+`/knowledge` is the standalone editorial Knowledge workspace served alongside
+`/webchat?view=knowledge`. Both views share the same authenticated Knowledge API
+and rules, and each links to the other so people can switch freely without
+losing the classic Web Chat view.
+
+- **Intentional editorial palette:** Unlike Web Chat's dark metallic shell,
+  `/knowledge` uses a dedicated long-form reading and writing palette with four
+  themes — **Paper** (light, default), **Ink** (dark), **Warm Sepia**, and
+  **High Contrast** — plus **Sans / Serif** typography and **Normal / Wide**
+  reading width controls stored per browser in `localStorage`. Diagrams in both
+  the reader and editor re-render to match light and dark themes.
+- **Zero external requests:** All JavaScript, CSS, syntax-highlighting grammars,
+  Mermaid rendering (`securityLevel: "strict"`), and KaTeX math fonts are
+  bundled locally under `/knowledge-assets/`. The gateway serves `/knowledge`
+  and its assets with `Cache-Control: no-store` and a strict Content Security
+  Policy (`default-src 'self'`, `script-src 'self'`, `font-src 'self'`,
+  `img-src 'self' data: blob:`, `object-src 'none'`, `frame-ancestors 'none'`,
+  `base-uri 'none'`).
+- **Three-column layout:**
+  - **Left sidebar:** Space navigation (**Team**, **Personal**, **My proposals**
+    with pending count badge, and **Wiki Health**), **New page** button,
+    `Cmd/Ctrl+K` quick switcher trigger, active/archived filter, paginated
+    search directory, **Export ZIP** menu (Obsidian/Quiet Markdown vault or
+    self-contained offline HTML), and links to **Web Chat** (`/webchat`) and
+    **Classic view** (`/webchat?view=knowledge`).
+  - **Center pane:** The editorial article reader, the visual/raw Markdown
+    editor, the **History & Visual Diff** view, **My proposals**, or **Wiki
+    Health**.
+  - **Right rail:** Sticky **On this page** table of contents highlighting the
+    active section alongside article link context.
+- **Wikipedia-style browsing:** Rendered articles support KaTeX inline and block
+  math, sanitized Mermaid diagrams, syntax-highlighted code blocks, callouts,
+  GFM tables, task lists, and footnotes. Hovering an existing `[[wikilink]]`
+  opens a preview card with the linked page's summary. Clicking a red link to a
+  missing page opens the new-page editor pre-filled with that page's name and
+  title. `Cmd/Ctrl+K` opens the command palette for switching pages, changing
+  themes or width, opening Wiki Health, or exporting a ZIP archive.
+- **Visual Markdown editor and Raw Markdown toggle:** Editing opens a TipTap
+  (ProseMirror) live Markdown editor backed by a deterministic round-trip codec
+  with Markdown typing shortcuts, a `/` block-insert menu, `[[` wikilink
+  autocomplete, a floating selection toolbar, and a one-click **Raw Markdown**
+  source toggle. The **Table:** control bar stays mounted in the visual editor
+  with its buttons disabled outside a table so clicking or dragging into a cell
+  never shifts the page underneath the pointer. Pasting HTML preserves literal
+  code identifiers without running Markdown shortcuts over pasted markup. Pages
+  whose Markdown contains unmodeled structures either isolate them as opaque
+  blocks or open directly in **Raw Markdown** with a clear status notice.
+- **Workflow parity:** Create, Edit, Archive, Restore, Revert, two-step
+  confirmations, `409` edit-conflict side-by-side diffs, `422`
+  sensitive-content and `409` review-flag confirmations, open notes, **My
+  proposals** single and bulk publish/withdraw, and **Publishing without
+  asking** follow the same rules and plain-language messages as
+  `/webchat?view=knowledge`.
+
 ## Workspace Files
 
 - `/webchat?view=files` is **Workspace Files**. Every signed-in person can open

@@ -8,6 +8,7 @@ import {
 } from "../markdown/codec.mjs";
 import { isSafeLinkHref } from "../markdown/urls.mjs";
 import {
+  KNOWLEDGE_EDITOR_PASTE_RULES,
   createKnowledgeExtensions,
   detectTriggerContext,
   filterSlashCommands,
@@ -237,6 +238,7 @@ export function QuietMarkdownEditor({
 
   const editor = useEditor({
     extensions,
+    enablePasteRules: KNOWLEDGE_EDITOR_PASTE_RULES,
     content: initialFidelity.doc,
     editorProps: {
       attributes: {
@@ -708,12 +710,19 @@ export function QuietMarkdownEditor({
         </button>
       </div>
 
-      {editorMode === "visual" && inTable && editor ? (
-        <div className="kb-ed-table-bar" role="toolbar" aria-label="Table controls">
+      {editorMode === "visual" && editor ? (
+        <div
+          className="kb-ed-table-bar"
+          role="toolbar"
+          aria-label="Table controls"
+          data-table-active={inTable ? "true" : "false"}
+        >
           <span className="kb-brand-sub">Table:</span>
           <button
             type="button"
             className="kb-btn kb-btn-sm"
+            disabled={!inTable}
+            title={inTable ? "Add a row below" : "Place the cursor in a table"}
             onClick={() => editor.chain().focus().addRowAfter().run()}
           >
             + Row
@@ -721,11 +730,13 @@ export function QuietMarkdownEditor({
           <button
             type="button"
             className="kb-btn kb-btn-sm"
-            disabled={toolbarState.inTableHeader}
+            disabled={!inTable || toolbarState.inTableHeader}
             title={
-              toolbarState.inTableHeader
-                ? "Cannot remove the table header row"
-                : "Remove current table row"
+              !inTable
+                ? "Place the cursor in a table"
+                : toolbarState.inTableHeader
+                  ? "Cannot remove the table header row"
+                  : "Remove current table row"
             }
             onClick={() => editor.chain().focus().deleteRow().run()}
           >
@@ -734,6 +745,8 @@ export function QuietMarkdownEditor({
           <button
             type="button"
             className="kb-btn kb-btn-sm"
+            disabled={!inTable}
+            title={inTable ? "Add a column after" : "Place the cursor in a table"}
             onClick={() => editor.chain().focus().addColumnAfter().run()}
           >
             + Column
@@ -741,6 +754,8 @@ export function QuietMarkdownEditor({
           <button
             type="button"
             className="kb-btn kb-btn-sm"
+            disabled={!inTable}
+            title={inTable ? "Remove current column" : "Place the cursor in a table"}
             onClick={() => editor.chain().focus().deleteColumn().run()}
           >
             - Column
@@ -748,6 +763,8 @@ export function QuietMarkdownEditor({
           <button
             type="button"
             className="kb-btn kb-btn-sm kb-btn-danger"
+            disabled={!inTable}
+            title={inTable ? "Delete this table" : "Place the cursor in a table"}
             onClick={() => editor.chain().focus().deleteTable().run()}
           >
             Delete table

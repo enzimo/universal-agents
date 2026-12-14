@@ -214,6 +214,7 @@ export function createKnowledgeApiClient({
       assertGeneration(activeGen);
 
       if (resp.status === 401) {
+        resp.body?.cancel?.().catch(() => {});
         clearAuthState({ keepBoundPerson: true });
         notifyUnauthorized(401, "session_expired");
         return { ok: false, reason: "session_expired", status: 401, message: EXPIRED_SESSION_MESSAGE };
@@ -343,6 +344,7 @@ export function createKnowledgeApiClient({
     assertGeneration(activeGen);
 
     if (sessionResp.status === 401) {
+      sessionResp.body?.cancel?.().catch(() => {});
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
 
@@ -379,6 +381,7 @@ export function createKnowledgeApiClient({
     });
     assertGeneration(activeGen);
     if (accessResp.status === 401) {
+      accessResp.body?.cancel?.().catch(() => {});
       clearAuthState({ keepBoundPerson: false });
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
