@@ -31,6 +31,12 @@ test("extractToc builds deduplicated slugs and ignores headings inside code fenc
     { level: 2, text: "Overview", slug: "overview-2" },
     { level: 3, text: "Overview", slug: "overview-3" },
   ]);
+
+  // Colliding explicit numbered headings (`A`, `A`, `A 2`) must still get unique anchors (C58).
+  const colliding = extractToc("# A\n\n# A\n\n# A 2\n\n# A");
+  const slugs = colliding.map(entry => entry.slug);
+  assert.equal(new Set(slugs).size, slugs.length, `Duplicate TOC anchors: ${slugs.join(", ")}`);
+  assert.deepEqual(slugs, ["a", "a-2", "a-2-2", "a-3"]);
 });
 
 test("visualLineDiff reuses shared DIFF_LIMIT/lineDiff and computes inline word segments (C02)", () => {

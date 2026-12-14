@@ -1667,3 +1667,38 @@ def test_exporter_core_module_avoids_offline_storage_and_cli_imports() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
     assert not (imported & {"sqlite3", "argparse", "storage", "assistant_gateway", "shutil", "tempfile"})
+
+
+def test_static_html_and_wikilink_extraction_handle_footnotes_consistently() -> None:
+    """Footnotes with URL, wikilink-only, and prose definitions match the browser parser (C57)."""
+
+    from knowledge_base.export_html import render_markdown_to_static_html
+    from knowledge_base.export_links import extract_wikilinks
+
+    body = (
+        "Claim one.[^1] Claim two.[^src] Claim three.[^3]\n\n"
+        "[^1]: https://example.test/source\n"
+        "[^src]: [[roadmap]]\n"
+        "[^3]: See the [[roadmap|Roadmap]] for details.\n"
+    )
+    links = extract_wikilinks(KnowledgeSpace.TEAM, body)
+    assert [(link.target_slug, link.label) for link in links] == [
+        ("roadmap", "roadmap"),
+        ("roadmap", "Roadmap"),
+    ]
+
+    rendered = render_markdown_to_static_html(
+        body,
+        source_space=KnowledgeSpace.TEAM,
+        current_rel="pages/team/overview.html",
+        html_paths={(KnowledgeSpace.TEAM, "roadmap"): "pages/team/roadmap.html"},
+        redirects={},
+    )
+    assert '<sup class="footnote-ref">[1]</sup>' in rendered
+    assert '<sup class="footnote-ref">[src]</sup>' in rendered
+    assert '<sup class="footnote-ref">[3]</sup>' in rendered
+    assert '<section class="offline-footnotes"><ol>' in rendered
+    assert 'data-footnote-def="1">https://example.test/source</li>' in rendered
+    assert 'data-footnote-def="src"><a class="wikilink" href="roadmap.html">roadmap</a></li>' in rendered
+    assert 'data-footnote-def="3">See the <a class="wikilink" href="roadmap.html">Roadmap</a> for details.</li>' in rendered
+    assert "%5B%5Broadmap%5D%5D" not in rendered

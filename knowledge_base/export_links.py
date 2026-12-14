@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 # Accepts both `[[target|label]]` and Obsidian's table-escaped `[[target\|label]]`.
 WIKILINK_RE = re.compile(r"\[\[([^\[\]|\r\n]{1,200}?)(?:\\?\|([^\[\]\r\n]{0,200}))?\]\]")
+FOOTNOTE_DEF_RE = re.compile(r"^\[\^([A-Za-z0-9_-]{1,64})\]:[ \t]*(.*)$")
+FOOTNOTE_REF_RE = re.compile(r"^\[\^([A-Za-z0-9_-]{1,64})\]")
+_FOOTNOTE_CONT_INDENT_RE = re.compile(r"^(?: {1,4}|\t)")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 _LINE_SPLIT_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n|$)")
 _MAX_REDIRECT_HOPS = 5
@@ -75,13 +78,69 @@ def math_block_rule(state: StateBlock, start_line: int, end_line: int, silent: b
     return True
 
 
-def _has_odd_preceding_backslashes(text: str, pos: int) -> bool:
+def footnote_def_rule(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    """Block rule recognizing ``[^id]: ...`` footnote definitions (matches JS parser.mjs, C57)."""
+
+    if state.sCount[start_line] - state.blkIndent >= 4:
+        return False
+    pos = state.bMarks[start_line] + state.tShift[start_line]
+    maximum = state.eMarks[start_line]
+    first_line = state.src[pos:maximum]
+    match = FOOTNOTE_DEF_RE.match(first_line)
+    if match is None:
+        return False
+    if silent:
+        return True
+
+    fn_id = match.group(1)
+    content_lines = [match.group(2)]
+    next_line = start_line + 1
+    while next_line < end_line:
+        line_start = state.bMarks[next_line]
+        line_max = state.eMarks[next_line]
+        trimmed = state.src[line_start + state.tShift[next_line] : line_max]
+        if not trimmed.strip():
+            break
+        if state.sCount[next_line] - state.blkIndent >= 2:
+            if state.blkIndent > 0:
+                content_lines.append(trimmed)
+            else:
+                raw_line = state.src[line_start:line_max]
+                content_lines.append(_FOOTNOTE_CONT_INDENT_RE.sub("", raw_line))
+            next_line += 1
+            continue
+        break
+
+    open_tok = state.push("footnote_def_open", "div", 1)
+    open_tok.block = True
+    open_tok.map = [start_line, next_line]
+    open_tok.meta = {"id": fn_id}
+
+    inline_tok = state.push("inline", "", 0)
+    inline_tok.content = "\n".join(content_lines).strip()
+    inline_tok.map = [start_line, next_line]
+    inline_tok.children = []
+
+    close_tok = state.push("footnote_def_close", "div", -1)
+    close_tok.block = True
+    close_tok.meta = {"id": fn_id}
+
+    state.line = next_line
+    return True
+
+
+def has_odd_preceding_backslashes(text: str, pos: int) -> bool:
+    """Return True when ``text`` has an odd number of immediately preceding backslashes."""
+
     count = 0
     idx = pos - 1
     while idx >= 0 and text[idx] == "\\":
         count += 1
         idx -= 1
     return (count % 2) == 1
+
+
+_has_odd_preceding_backslashes = has_odd_preceding_backslashes
 
 
 def find_inline_math_end(src: str, start: int, pos_max: int) -> int:
@@ -140,6 +199,12 @@ _BLOCK_PARSER.block.ruler.before(
     "fence",
     "offline_math_block",
     math_block_rule,
+    {"alt": ["paragraph", "reference", "blockquote"]},
+)
+_BLOCK_PARSER.block.ruler.before(
+    "reference",
+    "footnote_def",
+    footnote_def_rule,
     {"alt": ["paragraph", "reference", "blockquote"]},
 )
 _BLOCK_PARSER.core.ruler.disable(["inline"])

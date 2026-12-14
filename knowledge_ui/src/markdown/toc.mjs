@@ -33,7 +33,7 @@ export function inlineTokenPlainText(inlineToken) {
  */
 export function extractTocFromTokens(tokens) {
   const entries = [];
-  const seen = new Map();
+  const used = new Set();
   for (let idx = 0; idx < tokens.length; idx += 1) {
     const tok = tokens[idx];
     if (tok.type !== "heading_open") continue;
@@ -41,9 +41,13 @@ export function extractTocFromTokens(tokens) {
     const next = tokens[idx + 1];
     const headingText = next && next.type === "inline" ? inlineTokenPlainText(next) : "";
     const base = slugify(headingText) || `heading-${entries.length + 1}`;
-    const count = (seen.get(base) || 0) + 1;
-    seen.set(base, count);
-    const slug = count === 1 ? base : `${base}-${count}`;
+    let slug = base;
+    if (used.has(slug)) {
+      let suffix = 2;
+      while (used.has(`${base}-${suffix}`)) suffix += 1;
+      slug = `${base}-${suffix}`;
+    }
+    used.add(slug);
     tok.meta = { ...(tok.meta || {}), headingSlug: slug };
     entries.push({ level, text: headingText, slug });
   }

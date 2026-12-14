@@ -8,7 +8,7 @@
  */
 
 import MarkdownIt from "markdown-it";
-import { isSafeLinkHref } from "./urls.mjs";
+import { isSafeImageSrc, isSafeLinkHref } from "./urls.mjs";
 import {
   escapeWikilinkPipesInLine,
   findInlineMathEnd,
@@ -23,7 +23,7 @@ export { findInlineMathEnd, matchInlineMathEnd };
 export const MARKDOWN_MAX_NESTING = 100;
 export const CALLOUT_TYPES = Object.freeze(["note", "tip", "important", "warning", "caution"]);
 const CALLOUT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+([^\r\n]*))?(?:\r?\n|$)/i;
-const TASK_PREFIX_RE = /^\[( |x|X)\][ \t]+/;
+const TASK_PREFIX_RE = /^\[( |x|X)\](?:[ \t]+|$)/;
 const FOOTNOTE_DEF_RE = /^\[\^([A-Za-z0-9_-]{1,64})\]:[ \t]*(.*)$/;
 const FOOTNOTE_REF_RE = /^\[\^([A-Za-z0-9_-]{1,64})\]/;
 const LINE_SPLIT_RE = /[^\r\n]*(?:\r\n|\r|\n|$)/g;
@@ -86,9 +86,14 @@ function footnoteDefRule(state, startLine, endLine, silent) {
     const lineStart = state.bMarks[nextLine];
     const lineMax = state.eMarks[nextLine];
     const rawLine = state.src.slice(lineStart, lineMax);
-    if (!rawLine.trim()) break;
+    const trimmed = state.src.slice(lineStart + state.tShift[nextLine], lineMax);
+    if (!trimmed.trim()) break;
     if (state.sCount[nextLine] - state.blkIndent >= 2) {
-      contentLines.push(rawLine.replace(/^ {1,4}|\t/, ""));
+      const contentStart = state.blkIndent > 0
+        ? lineStart + state.tShift[nextLine]
+        : lineStart;
+      const lineBody = state.src.slice(contentStart, lineMax);
+      contentLines.push(state.blkIndent > 0 ? lineBody : lineBody.replace(/^ {1,4}|\t/, ""));
       nextLine += 1;
       continue;
     }
@@ -296,7 +301,7 @@ export function createMarkdownParser({ blockOnly = false } = {}) {
     maxNesting: MARKDOWN_MAX_NESTING,
   }).enable(["table", "strikethrough"]);
 
-  md.validateLink = isSafeLinkHref;
+  md.validateLink = url => isSafeLinkHref(url) || isSafeImageSrc(url);
   md.block.ruler.before("fence", "math_block", mathBlockRule, {
     alt: ["paragraph", "reference", "blockquote"],
   });

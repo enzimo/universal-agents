@@ -317,6 +317,41 @@
       "source_space": "team",
       "text": "| Col |\n| --- |\n| `x \\\\| [[roadmap]]` |",
       "expected_links": []
+    },
+    {
+      "name": "footnote_one_word_and_wikilink_definitions",
+      "source_space": "team",
+      "text": "Claim one.[^1] Claim two.[^src] Claim three.[^3]\n\n[^1]: https://example.test/source\n[^src]: [[roadmap]]\n[^3]: See the [[roadmap|Team Roadmap]] for details.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[roadmap|Team Roadmap]]",
+          "raw_target": "roadmap",
+          "label": "Team Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "footnote_multiline_continuation_wikilink",
+      "source_space": "team",
+      "text": "Summary[^note].\n\n[^note]: First line\n  continues with [[release-process|Release Guide]].",
+      "expected_links": [
+        {
+          "raw": "[[release-process|Release Guide]]",
+          "raw_target": "release-process",
+          "label": "Release Guide",
+          "target_space": "team",
+          "target_slug": "release-process"
+        }
+      ]
     }
   ],
   "known_limits": [

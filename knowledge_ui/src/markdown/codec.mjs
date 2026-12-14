@@ -1,19 +1,114 @@
 /**
- * Deterministic bidirectional Markdown <-> TipTap/ProseMirror JSON codec and
- * fidelity guard (C01, C02, C03).
+ * Deterministic bidirectional Markdown <-> TipTap/ProseMirror JSON codec,
+ * per-block source preservation, and fidelity guard (C01, C02, C03, C55, C56).
  *
  * Uses the single shared `markdown-it` tokenizer from `parser.mjs` and the
- * shared URL allowlist from `urls.mjs`. Preserves unmodeled block constructs
- * (indented code blocks, raw HTML blocks) in opaque `rawMarkdownBlock` nodes
- * and provides `checkVisualEditorFidelity()` so pages whose text would be
- * altered on round-trip open in Raw Markdown mode instead of silently rewriting.
+ * shared URL allowlist from `urls.mjs`.
+ *
+ * Key guarantees:
+ * - Editor-to-Markdown serialization escapes plain text and block-start
+ *   markers, writes inline marks as coalesced runs (moving leading/trailing
+ *   whitespace outside emphasis delimiters), formats links and table cells
+ *   safely, and throws `CodecSerializationError` instead of silently dropping
+ *   unknown nodes/marks or unrepresentable constructs (C55).
+ * - Visual editor open/save preserves each untouched top-level block's exact
+ *   original lines, inter-block blank lines, and line endings (`\r\n` vs `\n`),
+ *   isolates single non-round-tripping blocks into opaque `rawMarkdownBlock`
+ *   nodes, and falls back to Raw Markdown for cross-block constructs (reference
+ *   definitions, mixed line endings, unsafe links, or 100%-raw pages) (C01, C56).
  */
 
 import { tokenizeMarkdown } from "./parser.mjs";
 import { isSafeLinkHref } from "./urls.mjs";
+import { matchInlineMathEnd } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
 const TRAILING_SPACES_RE = /[ \t]+$/;
+const ASCII_PUNCT_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
+const HTML_ENTITY_RE = /&(?:#\d{1,7};|#[xX][0-9a-fA-F]{1,6};|[A-Za-z][A-Za-z0-9]{1,31};)/g;
+const AUTOLINK_RE = /<(?:[a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*|[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)>/g;
+const WIKILINK_FORBIDDEN_RE = /[\[\]\r\n]/;
+
+const EMPHASIS_MARKS = new Set(["bold", "italic", "strike"]);
+const CANONICAL_MARK_ORDER = Object.freeze({ link: 0, strike: 1, bold: 2, italic: 3 });
+
+export const KNOWN_BLOCK_TYPES = Object.freeze(new Set([
+  "doc",
+  "heading",
+  "paragraph",
+  "horizontalRule",
+  "blockquote",
+  "callout",
+  "bulletList",
+  "orderedList",
+  "taskList",
+  "listItem",
+  "taskItem",
+  "table",
+  "tableRow",
+  "tableHeader",
+  "tableCell",
+  "codeBlock",
+  "mermaidBlock",
+  "mathBlock",
+  "footnoteDefinition",
+  "rawMarkdownBlock",
+]));
+
+export const KNOWN_INLINE_TYPES = Object.freeze(new Set([
+  "text",
+  "hardBreak",
+  "wikilink",
+  "mathInline",
+  "footnoteRef",
+]));
+
+export const KNOWN_MARK_TYPES = Object.freeze(new Set([
+  "bold",
+  "italic",
+  "strike",
+  "code",
+  "link",
+]));
+
+/**
+ * Raised when a TipTap/ProseMirror document contains an unknown node/mark or
+ * an unrepresentable construct that would otherwise be silently dropped or
+ * corrupted on save (C55).
+ */
+export class CodecSerializationError extends Error {
+  constructor(message, { code = "UNSUPPORTED_CONSTRUCT", nodeType = null, markType = null } = {}) {
+    super(message);
+    this.name = "CodecSerializationError";
+    this.code = code;
+    this.nodeType = nodeType;
+    this.markType = markType;
+  }
+}
+
+function detectLineEndings(source) {
+  let hasCRLF = false;
+  let hasLF = false;
+  let hasCR = false;
+  for (let idx = 0; idx < source.length; idx += 1) {
+    const ch = source[idx];
+    if (ch === "\r") {
+      if (source[idx + 1] === "\n") {
+        hasCRLF = true;
+        idx += 1;
+      } else {
+        hasCR = true;
+      }
+    } else if (ch === "\n") {
+      hasLF = true;
+    }
+  }
+  const mixed = hasCR || (hasCRLF && hasLF);
+  return {
+    lineEnding: hasCRLF && !hasLF && !hasCR ? "\r\n" : "\n",
+    mixed,
+  };
+}
 
 function splitSourceLines(source) {
   return String(source ?? "").replace(/\r\n?/g, "\n").split("\n");
@@ -140,6 +235,11 @@ function convertInlineChildren(children, ctx, lineIndex) {
         if (alt) pushTextNode(nodes, alt, activeMarks);
         break;
       }
+      case "html_inline": {
+        ctx.unmodeledConstructs.add("raw HTML");
+        if (child.content) pushTextNode(nodes, child.content, activeMarks);
+        break;
+      }
       default:
         if (child.content) pushTextNode(nodes, child.content, activeMarks);
         break;
@@ -220,151 +320,184 @@ function parseTableTokens(tokens, start, end, ctx) {
   return { type: "table", content: rows };
 }
 
-function parseBlockRange(tokens, start, end, ctx) {
-  const blocks = [];
-  let idx = start;
-  while (idx < end) {
-    const tok = tokens[idx];
-    switch (tok.type) {
-      case "heading_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "heading_open", "heading_close");
-        const level = Number(tok.tag.slice(1)) || 1;
-        const inlineTok = tokens[idx + 1];
-        const lineIndex = tok.map ? tok.map[0] : null;
-        const content = inlineTok && inlineTok.type === "inline"
-          ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
-          : [];
-        blocks.push({ type: "heading", attrs: { level }, content });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "paragraph_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "paragraph_open", "paragraph_close");
-        const inlineTok = tokens[idx + 1];
-        const lineIndex = tok.map ? tok.map[0] : null;
-        const content = inlineTok && inlineTok.type === "inline"
-          ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
-          : [];
-        blocks.push({ type: "paragraph", content });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "blockquote_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "blockquote_open", "blockquote_close");
-        const content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
-        blocks.push({ type: "blockquote", content });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "callout_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "callout_open", "callout_close");
-        const content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
-        blocks.push({
+function parseOneBlock(tokens, idx, ctx) {
+  const tok = tokens[idx];
+  switch (tok.type) {
+    case "heading_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "heading_open", "heading_close");
+      const level = Number(tok.tag.slice(1)) || 1;
+      const inlineTok = tokens[idx + 1];
+      const lineIndex = tok.map ? tok.map[0] : null;
+      const content = inlineTok && inlineTok.type === "inline"
+        ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
+        : [];
+      return {
+        node: { type: "heading", attrs: { level }, content },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "paragraph_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "paragraph_open", "paragraph_close");
+      const inlineTok = tokens[idx + 1];
+      const lineIndex = tok.map ? tok.map[0] : null;
+      const content = inlineTok && inlineTok.type === "inline"
+        ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
+        : [];
+      return {
+        node: { type: "paragraph", content },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "blockquote_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "blockquote_open", "blockquote_close");
+      const content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
+      return {
+        node: { type: "blockquote", content },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "callout_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "callout_open", "callout_close");
+      const content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
+      return {
+        node: {
           type: "callout",
           attrs: {
             calloutType: tok.meta?.calloutType || "note",
             title: tok.meta?.title || "",
           },
           content,
-        });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "bullet_list_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "bullet_list_open", "bullet_list_close");
-        const isTaskList = Boolean(tok.meta?.isTaskList);
-        const tight = isListTight(tokens, idx, closeIdx);
-        const items = parseListItems(tokens, idx + 1, closeIdx, isTaskList, ctx);
-        blocks.push({
+        },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "bullet_list_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "bullet_list_open", "bullet_list_close");
+      const isTaskList = Boolean(tok.meta?.isTaskList);
+      const tight = isListTight(tokens, idx, closeIdx);
+      const marker = tok.markup === "*" || tok.markup === "+" ? tok.markup : "-";
+      const items = parseListItems(tokens, idx + 1, closeIdx, isTaskList, ctx);
+      const attrs = marker === "-" ? { tight } : { tight, marker };
+      return {
+        node: {
           type: isTaskList ? "taskList" : "bulletList",
-          attrs: { tight },
+          attrs,
           content: items,
-        });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "ordered_list_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "ordered_list_open", "ordered_list_close");
-        const startAttr = Number(tok.attrGet("start") || 1);
-        const tight = isListTight(tokens, idx, closeIdx);
-        const items = parseListItems(tokens, idx + 1, closeIdx, false, ctx);
-        blocks.push({
+        },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "ordered_list_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "ordered_list_open", "ordered_list_close");
+      const startAttr = Number(tok.attrGet("start") || 1);
+      const tight = isListTight(tokens, idx, closeIdx);
+      const delimiter = tok.markup === ")" ? ")" : ".";
+      const items = parseListItems(tokens, idx + 1, closeIdx, false, ctx);
+      const attrs = {
+        start: Number.isFinite(startAttr) ? startAttr : 1,
+        tight,
+        ...(delimiter === ")" ? { delimiter } : {}),
+      };
+      return {
+        node: {
           type: "orderedList",
-          attrs: { start: Number.isFinite(startAttr) ? startAttr : 1, tight },
+          attrs,
           content: items,
-        });
-        idx = closeIdx + 1;
-        break;
+        },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "table_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "table_open", "table_close");
+      return {
+        node: parseTableTokens(tokens, idx, closeIdx, ctx),
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
+    }
+    case "fence": {
+      const info = (tok.info || "").trim();
+      const firstWord = info.split(/\s+/)[0] || "";
+      const rawCode = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
+      if (firstWord.toLowerCase() === "mermaid" && firstWord === info) {
+        return {
+          node: { type: "mermaidBlock", attrs: { source: rawCode } },
+          nextIdx: idx + 1,
+          map: tok.map,
+        };
       }
-      case "table_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "table_open", "table_close");
-        blocks.push(parseTableTokens(tokens, idx, closeIdx, ctx));
-        idx = closeIdx + 1;
-        break;
-      }
-      case "fence": {
-        const language = (tok.info || "").trim().split(/\s+/)[0] || "";
-        const rawCode = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
-        if (language.toLowerCase() === "mermaid") {
-          blocks.push({ type: "mermaidBlock", attrs: { source: rawCode } });
-        } else {
-          blocks.push({
-            type: "codeBlock",
-            attrs: { language },
-            content: rawCode ? [{ type: "text", text: rawCode }] : [],
-          });
-        }
-        idx += 1;
-        break;
-      }
-      case "math_block": {
-        blocks.push({
+      return {
+        node: {
+          type: "codeBlock",
+          attrs: { language: info },
+          content: rawCode ? [{ type: "text", text: rawCode }] : [],
+        },
+        nextIdx: idx + 1,
+        map: tok.map,
+      };
+    }
+    case "math_block": {
+      return {
+        node: {
           type: "mathBlock",
           attrs: { tex: tok.content, singleLine: Boolean(tok.meta?.singleLine) },
-        });
-        idx += 1;
-        break;
-      }
-      case "footnote_def_open": {
-        const closeIdx = findCloseIndex(tokens, idx, "footnote_def_open", "footnote_def_close");
-        const inlineTok = tokens[idx + 1];
-        const lineIndex = tok.map ? tok.map[0] : null;
-        const content = inlineTok && inlineTok.type === "inline"
-          ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
-          : [];
-        blocks.push({
+        },
+        nextIdx: idx + 1,
+        map: tok.map,
+      };
+    }
+    case "footnote_def_open": {
+      const closeIdx = findCloseIndex(tokens, idx, "footnote_def_open", "footnote_def_close");
+      const inlineTok = tokens[idx + 1];
+      const lineIndex = tok.map ? tok.map[0] : null;
+      const content = inlineTok && inlineTok.type === "inline"
+        ? convertInlineChildren(inlineTok.children, ctx, lineIndex)
+        : [];
+      return {
+        node: {
           type: "footnoteDefinition",
           attrs: { id: tok.meta?.id || "1" },
           content: [{ type: "paragraph", content }],
-        });
-        idx = closeIdx + 1;
-        break;
-      }
-      case "hr":
-        blocks.push({ type: "horizontalRule" });
-        idx += 1;
-        break;
-      case "code_block":
-      case "html_block": {
-        // Preserve unmodeled blocks (indented code blocks, raw HTML blocks) verbatim (C01).
-        const raw = sliceLines(ctx.sourceLines, tok.map);
-        blocks.push({ type: "rawMarkdownBlock", attrs: { raw } });
-        ctx.preservedRawBlocks += 1;
-        idx += 1;
-        break;
-      }
-      default: {
-        if (tok.map) {
-          const raw = sliceLines(ctx.sourceLines, tok.map);
-          if (raw.trim()) {
-            blocks.push({ type: "rawMarkdownBlock", attrs: { raw } });
-            ctx.preservedRawBlocks += 1;
-          }
-        }
-        idx += 1;
-        break;
-      }
+        },
+        nextIdx: closeIdx + 1,
+        map: tok.map,
+      };
     }
+    case "hr":
+      return { node: { type: "horizontalRule" }, nextIdx: idx + 1, map: tok.map };
+    case "code_block":
+    case "html_block": {
+      // Preserve unmodeled blocks (indented code blocks, raw HTML blocks) verbatim (C01).
+      const raw = sliceLines(ctx.sourceLines, tok.map);
+      ctx.preservedRawBlocks += 1;
+      return { node: { type: "rawMarkdownBlock", attrs: { raw } }, nextIdx: idx + 1, map: tok.map };
+    }
+    default: {
+      if (tok.map) {
+        const raw = sliceLines(ctx.sourceLines, tok.map);
+        if (raw.trim()) {
+          ctx.preservedRawBlocks += 1;
+          return { node: { type: "rawMarkdownBlock", attrs: { raw } }, nextIdx: idx + 1, map: tok.map };
+        }
+      }
+      return { node: null, nextIdx: idx + 1, map: tok.map };
+    }
+  }
+}
+
+function parseBlockRange(tokens, start, end, ctx) {
+  const blocks = [];
+  let idx = start;
+  while (idx < end) {
+    const parsed = parseOneBlock(tokens, idx, ctx);
+    if (parsed.node) blocks.push(parsed.node);
+    idx = parsed.nextIdx;
   }
   return blocks;
 }
@@ -376,7 +509,11 @@ function parseListItems(tokens, start, end, isTaskList, ctx) {
     const tok = tokens[idx];
     if (tok.type === "list_item_open") {
       const closeIdx = findCloseIndex(tokens, idx, "list_item_open", "list_item_close");
-      const content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
+      let content = parseBlockRange(tokens, idx + 1, closeIdx, ctx);
+      // Empty list items (`-` or `- [ ]`) map to one empty paragraph so ProseMirror schemas stay valid (C55).
+      if (content.length === 0) {
+        content = [{ type: "paragraph", content: [] }];
+      }
       if (isTaskList) {
         items.push({
           type: "taskItem",
@@ -394,7 +531,10 @@ function parseListItems(tokens, start, end, isTaskList, ctx) {
   return items;
 }
 
-function parseWithMetadata(markdown) {
+/**
+ * Parses canonical or general UA Markdown into a TipTap/ProseMirror JSON doc.
+ */
+export function parseMarkdownToDoc(markdown) {
   const source = String(markdown ?? "");
   const env = {};
   const { tokens, protectedLines } = tokenizeMarkdown(source, env);
@@ -407,101 +547,603 @@ function parseWithMetadata(markdown) {
     unmodeledConstructs: new Set(),
   };
   const content = parseBlockRange(tokens, 0, tokens.length, ctx);
-  if (env.references && Object.keys(env.references).length > 0) {
-    ctx.unmodeledConstructs.add("reference-style links");
-  }
-  return {
-    doc: { type: "doc", content },
-    meta: ctx,
-  };
+  return { type: "doc", content };
 }
 
-/**
- * Parses canonical or general UA Markdown into a TipTap/ProseMirror JSON doc.
- */
-export function parseMarkdownToDoc(markdown) {
-  return parseWithMetadata(markdown).doc;
-}
+/* -------------------------------------------------------------------------- */
+/*  Editor-to-Markdown serialization (C55)                                    */
+/* -------------------------------------------------------------------------- */
 
 function serializeCodeSpan(text) {
   const runs = text.match(/`+/g) || [];
   let tickCount = 1;
   while (runs.includes("`".repeat(tickCount))) tickCount += 1;
   const delim = "`".repeat(tickCount);
-  const needsSpace = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
+  const needsSpace =
+    text.startsWith("`") ||
+    text.endsWith("`") ||
+    (text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
   return needsSpace ? `${delim} ${text} ${delim}` : `${delim}${text}${delim}`;
 }
 
-function serializeTextWithMarks(node) {
-  const rawText = String(node.text ?? "");
-  const marks = Array.isArray(node.marks) ? node.marks : [];
-  if (marks.length === 0) return rawText;
+function escapeTableCellPipes(text) {
+  return text.replace(/(?<!\\)\|/g, "\\|");
+}
 
-  const hasCode = marks.some(m => m.type === "code");
-  let out = hasCode ? serializeCodeSpan(rawText) : rawText;
+function hasUnbalancedParens(text) {
+  let depth = 0;
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth < 0) return true;
+    }
+  }
+  return depth !== 0;
+}
 
-  // Apply non-code marks in stable inner-to-outer order so output is deterministic.
-  const ordered = [
-    ...marks.filter(m => m.type === "italic"),
-    ...marks.filter(m => m.type === "bold"),
-    ...marks.filter(m => m.type === "strike"),
-    ...marks.filter(m => m.type === "link"),
-  ];
-  for (const mark of ordered) {
-    if (mark.type === "italic") out = `*${out}*`;
-    else if (mark.type === "bold") out = `**${out}**`;
-    else if (mark.type === "strike") out = `~~${out}~~`;
-    else if (mark.type === "link") {
+function formatLinkDestination(href) {
+  const safeHref = String(href ?? "").replace(/ /g, "%20");
+  if (/[\s<>]/.test(safeHref) || hasUnbalancedParens(safeHref)) {
+    const escaped = safeHref.replace(/([<>\\])/g, "\\$1");
+    return `<${escaped}>`;
+  }
+  return safeHref;
+}
+
+function formatLinkTitle(title) {
+  const cleaned = String(title).replace(/\r?\n/g, " ");
+  return `"${cleaned.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function escapePlainTextChunk(text, { inTable = false, inLink = false } = {}) {
+  let out = String(text ?? "");
+  if (!out) return "";
+
+  // 1. Escape backslashes that precede ASCII punctuation, newline, or chunk end
+  //    (so literal `C:\*.txt`, `\[x\]`, or trailing `\` never becomes a Markdown escape or hardBreak).
+  let escaped = "";
+  for (let idx = 0; idx < out.length; idx += 1) {
+    const ch = out[idx];
+    if (ch === "\\") {
+      const next = idx + 1 < out.length ? out[idx + 1] : "";
+      if (!next || next === "\n" || ASCII_PUNCT_RE.test(next)) {
+        escaped += "\\\\";
+      } else {
+        escaped += "\\";
+      }
+    } else {
+      escaped += ch;
+    }
+  }
+  out = escaped;
+
+  // 2. Escape inline formatting triggers without adding noise to harmless prose.
+  //    - `*` not strictly surrounded by spaces on both sides
+  out = out.replace(/\*/g, (match, offset, full) => {
+    const prev = offset > 0 ? full[offset - 1] : "";
+    const next = offset + 1 < full.length ? full[offset + 1] : "";
+    if ((prev === " " || prev === "\t") && (next === " " || next === "\t")) return match;
+    return "\\*";
+  });
+  //    - `_` not strictly between two ASCII alphanumerics (keeps `snake_case` clean, escapes `_private_` and `__init__`)
+  out = out.replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "\\_");
+  //    - backticks
+  out = out.replace(/`/g, "\\`");
+  //    - double-tilde strikethrough runs (`~~`)
+  out = out.replace(/~{2,}/g, run => "\\~".repeat(run.length));
+  //    - HTML character entities (`&amp;`, `&#123;`) so markdown-it doesn't decode literal entity text
+  out = out.replace(HTML_ENTITY_RE, match => `\\${match}`);
+  //    - CommonMark autolinks (`<https://...>`, `<user@host>`)
+  out = out.replace(AUTOLINK_RE, match => `\\${match}`);
+
+  // 3. Escape `[` / `]` when they could start a wikilink, footnote, link, or close a link label.
+  if (inLink) {
+    out = out.replace(/([\[\]])/g, "\\$1");
+  } else {
+    out = out.replace(/\[\[/g, "\\[[");
+    out = out.replace(/\[\^/g, "\\[^");
+    // Escape `[` when followed later by `](` or `][` (inline/reference link syntax).
+    out = out.replace(/\[(?=[^\]\n]*\][(\[])/g, "\\[");
+  }
+
+  if (inTable) {
+    out = escapeTableCellPipes(out);
+  }
+  return out;
+}
+
+function escapeBlockStartOnLine(line, { isFirstLine = true } = {}) {
+  if (!line) return line;
+  // ATX heading: `# `, `##`, etc.
+  if (/^[ \t]*#{1,6}(?:[ \t]|$)/.test(line)) {
+    return line.replace(/^([ \t]*)#/, "$1\\#");
+  }
+  // Blockquote / callout: `>`
+  if (/^[ \t]*>/.test(line)) {
+    return line.replace(/^([ \t]*)>/, "$1\\>");
+  }
+  // Thematic break (`---`, `***`, `___`) or setext underline (`===`, `---` after line 0)
+  if (/^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(line)) {
+    return line.replace(/^([ \t]*)([-*_])/, "$1\\$2");
+  }
+  if (!isFirstLine && /^[ \t]*(=+|-+)[ \t]*$/.test(line)) {
+    return line.replace(/^([ \t]*)([=-])/, "$1\\$2");
+  }
+  // Unordered list marker (`- `, `+ `, `* `, or lone `-`/`+`/`*`)
+  if (/^[ \t]*[-+*](?:[ \t]|$)/.test(line)) {
+    return line.replace(/^([ \t]*)([-+*])/, "$1\\$2");
+  }
+  // Ordered list marker (`1. `, `1) `)
+  if (/^[ \t]*\d{1,9}[.)](?:[ \t]|$)/.test(line)) {
+    return line.replace(/^([ \t]*\d{1,9})([.)])/, "$1\\$2");
+  }
+  // Fenced code block (` ``` ` or `~~~`)
+  if (/^[ \t]*(?:`{3,}|~{3,})/.test(line)) {
+    return line.replace(/^([ \t]*)([`~])/, "$1\\$2");
+  }
+  // Math block (`$$`)
+  if (/^[ \t]*\$\$/.test(line)) {
+    return line.replace(/^([ \t]*)\$/, "$1\\$");
+  }
+  // Link reference definition (`[label]: url`)
+  if (/^[ \t]*\[[^\]\n]+\]:/.test(line)) {
+    return line.replace(/^([ \t]*)\[/, "$1\\[");
+  }
+  return line;
+}
+
+function escapeCrossSegmentTriggers(segments) {
+  const fullText = segments.map(s => s.text).join("");
+  if (!fullText.includes("$") && !fullText.includes("[")) return fullText;
+
+  // Map each character index to whether it belongs to an escapable plain-text segment.
+  const escapable = new Uint8Array(fullText.length);
+  let cursor = 0;
+  for (const seg of segments) {
+    if (seg.isPlainText) {
+      escapable.fill(1, cursor, cursor + seg.text.length);
+    }
+    cursor += seg.text.length;
+  }
+
+  const toEscape = new Set();
+  let lineStart = 0;
+  while (lineStart <= fullText.length) {
+    const nextNl = fullText.indexOf("\n", lineStart);
+    const lineEnd = nextNl === -1 ? fullText.length : nextNl;
+    const line = fullText.slice(lineStart, lineEnd);
+
+    let pos = 0;
+    while (pos < line.length) {
+      const absPos = lineStart + pos;
+      const ch = line[pos];
+      if (ch === "$" && escapable[absPos]) {
+        if (pos + 1 < line.length && line[pos + 1] === "$") {
+          toEscape.add(absPos);
+          if (escapable[absPos + 1]) toEscape.add(absPos + 1);
+          pos += 2;
+          continue;
+        }
+        const mathEnd = matchInlineMathEnd(line, pos, line.length);
+        if (mathEnd !== -1) {
+          toEscape.add(absPos);
+          if (escapable[lineStart + mathEnd]) toEscape.add(lineStart + mathEnd);
+        }
+      } else if (ch === "$" && !escapable[absPos]) {
+        const mathEnd = matchInlineMathEnd(line, pos, line.length);
+        if (mathEnd !== -1) {
+          pos = mathEnd + 1;
+          continue;
+        }
+      } else if (ch === "[" && escapable[absPos]) {
+        // Guard against split-segment `[[`, `[^`, or `[...](...)` / `[...][...]` triggers.
+        const prev = pos > 0 ? line[pos - 1] : "";
+        if (prev !== "\\") {
+          const next = pos + 1 < line.length ? line[pos + 1] : "";
+          if (next === "[" || next === "^" || /\][(\[]/.test(line.slice(pos + 1))) {
+            toEscape.add(absPos);
+          }
+        }
+      }
+      pos += 1;
+    }
+
+    if (nextNl === -1) break;
+    lineStart = nextNl + 1;
+  }
+
+  if (toEscape.size === 0) return fullText;
+  let result = "";
+  for (let idx = 0; idx < fullText.length; idx += 1) {
+    if (toEscape.has(idx)) result += `\\${fullText[idx]}`;
+    else result += fullText[idx];
+  }
+  return result;
+}
+
+function markKey(mark) {
+  if (mark.type === "link") {
+    return `link:${String(mark.attrs?.href ?? "")}\0${mark.attrs?.title ?? ""}`;
+  }
+  return mark.type;
+}
+
+function validateAndFilterMarks(rawMarks) {
+  if (!Array.isArray(rawMarks) || rawMarks.length === 0) {
+    return { hasCode: false, outerMarks: [] };
+  }
+  let hasCode = false;
+  const outerMarks = [];
+  const seen = new Set();
+  for (const mark of rawMarks) {
+    if (!mark || typeof mark.type !== "string" || !KNOWN_MARK_TYPES.has(mark.type)) {
+      throw new CodecSerializationError(
+        `Cannot serialize unsupported mark type "${mark?.type ?? "unknown"}".`,
+        { code: "UNSUPPORTED_MARK", markType: mark?.type ?? null },
+      );
+    }
+    if (mark.type === "code") {
+      hasCode = true;
+      continue;
+    }
+    if (mark.type === "link") {
       const href = String(mark.attrs?.href ?? "");
+      // Unsafe link schemes are stripped per C03 instead of serialized.
       if (!isSafeLinkHref(href)) continue;
-      const title = mark.attrs?.title;
-      out = title ? `[${out}](${href} "${String(title).replace(/"/g, '\\"')}")` : `[${out}](${href})`;
+    }
+    const key = markKey(mark);
+    if (!seen.has(key)) {
+      seen.add(key);
+      outerMarks.push(mark);
+    }
+  }
+  return { hasCode, outerMarks };
+}
+
+/**
+ * Splits leading/trailing horizontal whitespace out of emphasis marks (`bold`,
+ * `italic`, `strike`) when an emphasis run opens or closes at a text boundary,
+ * so CommonMark flanking delimiter rules never turn `**word **next` into raw
+ * asterisks (C55).
+ */
+function preprocessInlineNodesForMarkRuns(nodes) {
+  const prepared = [];
+  for (const node of nodes) {
+    if (!node || typeof node.type !== "string" || !KNOWN_INLINE_TYPES.has(node.type)) {
+      throw new CodecSerializationError(
+        `Cannot serialize unsupported inline node type "${node?.type ?? "unknown"}".`,
+        { code: "UNSUPPORTED_INLINE_NODE", nodeType: node?.type ?? null },
+      );
+    }
+    if (node.type === "text") {
+      const { hasCode, outerMarks } = validateAndFilterMarks(node.marks);
+      prepared.push({ type: "text", text: String(node.text ?? ""), hasCode, outerMarks });
+    } else {
+      prepared.push({ type: node.type, node, hasCode: false, outerMarks: [] });
+    }
+  }
+
+  // Merge adjacent text nodes with identical mark sets before computing run edges.
+  const merged = [];
+  for (const item of prepared) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.type === "text" &&
+      item.type === "text" &&
+      prev.hasCode === item.hasCode &&
+      sameMarkSets(prev.outerMarks, item.outerMarks)
+    ) {
+      prev.text += item.text;
+    } else {
+      merged.push(item);
+    }
+  }
+
+  // Split leading/trailing spaces out of emphasis marks at open/close boundaries.
+  const out = [];
+  for (let idx = 0; idx < merged.length; idx += 1) {
+    const item = merged[idx];
+    if (item.type !== "text" || item.hasCode || item.text.length === 0) {
+      out.push(item);
+      continue;
+    }
+    const prevMarks = idx > 0 ? merged[idx - 1].outerMarks : [];
+    const nextMarks = idx + 1 < merged.length ? merged[idx + 1].outerMarks : [];
+    const emphasisHere = item.outerMarks.filter(m => EMPHASIS_MARKS.has(m.type));
+    if (emphasisHere.length === 0) {
+      out.push(item);
+      continue;
+    }
+
+    const openingEmphasis = emphasisHere.filter(m => !hasMark(prevMarks, m));
+    const closingEmphasis = emphasisHere.filter(m => !hasMark(nextMarks, m));
+
+    if (/^[ \t]+$/.test(item.text)) {
+      // Pure whitespace cannot open or close emphasis in CommonMark; keep only marks shared with both sides.
+      const keepMarks = item.outerMarks.filter(
+        m => !EMPHASIS_MARKS.has(m.type) || (hasMark(prevMarks, m) && hasMark(nextMarks, m)),
+      );
+      out.push({ type: "text", text: item.text, hasCode: false, outerMarks: keepMarks });
+      continue;
+    }
+
+    let body = item.text;
+    let leadSpace = "";
+    let trailSpace = "";
+    if (openingEmphasis.length > 0) {
+      const m = /^([ \t]+)/.exec(body);
+      if (m) {
+        leadSpace = m[1];
+        body = body.slice(leadSpace.length);
+      }
+    }
+    if (closingEmphasis.length > 0) {
+      const m = /([ \t]+)$/.exec(body);
+      if (m) {
+        trailSpace = m[1];
+        body = body.slice(0, body.length - trailSpace.length);
+      }
+    }
+
+    if (leadSpace) {
+      const leadMarks = item.outerMarks.filter(
+        m => !EMPHASIS_MARKS.has(m.type) || hasMark(prevMarks, m),
+      );
+      out.push({ type: "text", text: leadSpace, hasCode: false, outerMarks: leadMarks });
+    }
+    if (body) {
+      out.push({ type: "text", text: body, hasCode: false, outerMarks: item.outerMarks });
+    }
+    if (trailSpace) {
+      const trailMarks = item.outerMarks.filter(
+        m => !EMPHASIS_MARKS.has(m.type) || hasMark(nextMarks, m),
+      );
+      out.push({ type: "text", text: trailSpace, hasCode: false, outerMarks: trailMarks });
     }
   }
   return out;
 }
 
-function serializeInline(nodes, { inTable = false } = {}) {
-  if (!Array.isArray(nodes) || nodes.length === 0) return "";
-  const parts = [];
-  for (const node of nodes) {
-    switch (node.type) {
-      case "text": {
-        const serialized = serializeTextWithMarks(node);
-        parts.push(inTable ? escapeTableCellPipes(serialized) : serialized);
-        break;
-      }
-      case "hardBreak":
-        parts.push("\\\n");
-        break;
-      case "wikilink": {
-        const target = String(node.attrs?.target ?? "").trim();
-        const label = node.attrs?.label;
-        const pipeEscaped = Boolean(node.attrs?.pipeEscaped);
-        if (label !== null && label !== undefined && label !== "" && label !== target) {
-          const sep = pipeEscaped ? "\\|" : "|";
-          const safeLabel = pipeEscaped ? String(label).replace(/(?<!\\)\|/g, "\\|") : String(label);
-          parts.push(`[[${target}${sep}${safeLabel}]]`);
-        } else {
-          parts.push(`[[${target}]]`);
-        }
-        break;
-      }
-      case "mathInline":
-        parts.push(`$${String(node.attrs?.tex ?? "")}$`);
-        break;
-      case "footnoteRef":
-        parts.push(`[^${String(node.attrs?.id ?? "")}]`);
-        break;
-      default:
-        break;
-    }
-  }
-  return parts.join("");
+function hasMark(marks, target) {
+  const key = markKey(target);
+  return marks.some(m => markKey(m) === key);
 }
 
-function escapeTableCellPipes(text) {
-  return text.replace(/(?<!\\)\|/g, "\\|");
+function sameMarkSets(a, b) {
+  if (a.length !== b.length) return false;
+  return a.every(m => hasMark(b, m));
+}
+
+function markOpenToken(mark) {
+  switch (mark.type) {
+    case "bold":
+      return "**";
+    case "italic":
+      return "*";
+    case "strike":
+      return "~~";
+    case "link":
+      return "[";
+    default:
+      throw new CodecSerializationError(`Unsupported mark "${mark.type}".`, {
+        code: "UNSUPPORTED_MARK",
+        markType: mark.type,
+      });
+  }
+}
+
+function markCloseToken(mark) {
+  switch (mark.type) {
+    case "bold":
+      return "**";
+    case "italic":
+      return "*";
+    case "strike":
+      return "~~";
+    case "link": {
+      const dest = formatLinkDestination(mark.attrs?.href ?? "");
+      const title = mark.attrs?.title;
+      return title ? `](${dest} ${formatLinkTitle(title)})` : `](${dest})`;
+    }
+    default:
+      throw new CodecSerializationError(`Unsupported mark "${mark.type}".`, {
+        code: "UNSUPPORTED_MARK",
+        markType: mark.type,
+      });
+  }
+}
+
+function serializeWikilinkNode(node, { inTable = false } = {}) {
+  const target = String(node.attrs?.target ?? "").trim();
+  const label = node.attrs?.label;
+  if (!target || WIKILINK_FORBIDDEN_RE.test(target)) {
+    throw new CodecSerializationError(
+      `Invalid wikilink target "${target}": targets cannot be empty or contain brackets or line breaks.`,
+      { code: "INVALID_WIKILINK", nodeType: "wikilink" },
+    );
+  }
+  if (label !== null && label !== undefined && label !== "" && label !== target) {
+    const labelStr = String(label);
+    if (WIKILINK_FORBIDDEN_RE.test(labelStr)) {
+      throw new CodecSerializationError(
+        `Invalid wikilink label "${labelStr}": labels cannot contain brackets or line breaks.`,
+        { code: "INVALID_WIKILINK", nodeType: "wikilink" },
+      );
+    }
+    const useEscapedPipe = Boolean(inTable || node.attrs?.pipeEscaped);
+    const sep = useEscapedPipe ? "\\|" : "|";
+    const safeLabel = useEscapedPipe ? labelStr.replace(/(?<!\\)\|/g, "\\|") : labelStr;
+    return `[[${target}${sep}${safeLabel}]]`;
+  }
+  return `[[${target}]]`;
+}
+
+function serializeMathInlineNode(node, nextItem) {
+  const rawTex = String(node.attrs?.tex ?? "");
+  if (/[\r\n]/.test(rawTex)) {
+    throw new CodecSerializationError(
+      "Inline math cannot contain line breaks; use a math block instead.",
+      { code: "INVALID_INLINE_MATH", nodeType: "mathInline" },
+    );
+  }
+  const trimmed = rawTex.trim();
+  if (!trimmed) {
+    throw new CodecSerializationError(
+      "Inline math expression cannot be empty.",
+      { code: "INVALID_INLINE_MATH", nodeType: "mathInline" },
+    );
+  }
+  // Escape bare `$` inside LaTeX math (valid LaTeX requires `\$` for literal currency signs).
+  const safeTex = trimmed.replace(/(?<!\\)\$/g, "\\$");
+  if (nextItem && nextItem.type === "text" && nextItem.text.length > 0 && /^[0-9]/.test(nextItem.text)) {
+    throw new CodecSerializationError(
+      "Inline math cannot be placed directly before a digit without a space (for example `$x$ 2` instead of `$x$2`).",
+      { code: "INLINE_MATH_FOLLOWED_BY_DIGIT", nodeType: "mathInline" },
+    );
+  }
+  return `$${safeTex}$`;
+}
+
+function serializeInline(nodes, { inTable = false, inHeading = false, escapeLineStart = true } = {}) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return "";
+  const items = preprocessInlineNodesForMarkRuns(nodes);
+  const segments = [];
+  const active = []; // Stack of open non-code marks: { mark, key }
+  let atLineStart = escapeLineStart && !inTable && !inHeading;
+  let lineIndex = 0;
+
+  const pushSyntax = text => {
+    if (!text) return;
+    segments.push({ text, isPlainText: false });
+    if (text.includes("\n")) {
+      lineIndex += (text.match(/\n/g) || []).length;
+      atLineStart = escapeLineStart && !inTable && !inHeading && text.endsWith("\n");
+    } else {
+      atLineStart = false;
+    }
+  };
+
+  const pushPlain = text => {
+    if (!text) return;
+    const inLink = active.some(entry => entry.mark.type === "link");
+    const raw = inTable ? text.replace(/\r?\n/g, " ") : text;
+    const lines = raw.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      if (i > 0) {
+        segments.push({ text: "\n", isPlainText: false });
+        lineIndex += 1;
+        atLineStart = escapeLineStart && !inTable && !inHeading;
+      }
+      let chunk = escapePlainTextChunk(lines[i], { inTable, inLink });
+      if (atLineStart && chunk) {
+        chunk = escapeBlockStartOnLine(chunk, { isFirstLine: lineIndex === 0 });
+      }
+      if (chunk) {
+        segments.push({ text: chunk, isPlainText: true });
+        atLineStart = false;
+      }
+    }
+  };
+
+  const closeDownTo = targetLen => {
+    while (active.length > targetLen) {
+      const top = active.pop();
+      pushSyntax(markCloseToken(top.mark));
+    }
+  };
+
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    const desiredMarks = item.outerMarks;
+
+    // 1. Find the highest prefix of `active` that remains in `desiredMarks`.
+    let keepCount = 0;
+    while (keepCount < active.length && hasMark(desiredMarks, active[keepCount].mark)) {
+      keepCount += 1;
+    }
+    closeDownTo(keepCount);
+
+    // 2. Open any new marks in `desiredMarks`, longest forward span outermost.
+    const toOpen = desiredMarks.filter(m => !active.some(a => a.key === markKey(m)));
+    if (toOpen.length > 1) {
+      const spanOf = mark => {
+        let end = idx;
+        while (end + 1 < items.length && hasMark(items[end + 1].outerMarks, mark)) {
+          end += 1;
+        }
+        return end - idx;
+      };
+      toOpen.sort((a, b) => {
+        const spanDiff = spanOf(b) - spanOf(a);
+        if (spanDiff !== 0) return spanDiff;
+        return (CANONICAL_MARK_ORDER[a.type] ?? 9) - (CANONICAL_MARK_ORDER[b.type] ?? 9);
+      });
+    }
+
+    // If an emphasis mark had to close and re-open across an outer mark boundary,
+    // push any leading spaces out before re-opening so CommonMark flanking rules hold.
+    let itemText = item.type === "text" ? item.text : "";
+    if (
+      item.type === "text" &&
+      !item.hasCode &&
+      toOpen.some(m => EMPHASIS_MARKS.has(m.type)) &&
+      /^[ \t]+\S/.test(itemText)
+    ) {
+      const leadMatch = /^([ \t]+)/.exec(itemText);
+      if (leadMatch) {
+        pushPlain(leadMatch[1]);
+        itemText = itemText.slice(leadMatch[1].length);
+      }
+    }
+
+    for (const mark of toOpen) {
+      pushSyntax(markOpenToken(mark));
+      active.push({ mark, key: markKey(mark) });
+    }
+
+    // 3. Emit the item itself.
+    if (item.type === "text") {
+      if (item.hasCode) {
+        const codeText = inTable ? itemText.replace(/\r?\n/g, " ") : itemText;
+        const codeSpan = serializeCodeSpan(codeText);
+        pushSyntax(inTable ? escapeTableCellPipes(codeSpan) : codeSpan);
+      } else {
+        pushPlain(itemText);
+      }
+    } else if (item.type === "hardBreak") {
+      if (inTable || inHeading) {
+        pushSyntax(" ");
+      } else {
+        pushSyntax("\\\n");
+      }
+    } else if (item.type === "wikilink") {
+      pushSyntax(serializeWikilinkNode(item.node, { inTable }));
+    } else if (item.type === "mathInline") {
+      const nextItem = idx + 1 < items.length ? items[idx + 1] : null;
+      pushSyntax(serializeMathInlineNode(item.node, nextItem));
+    } else if (item.type === "footnoteRef") {
+      const id = String(item.node.attrs?.id ?? "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+        throw new CodecSerializationError(`Invalid footnote reference id "${id}".`, {
+          code: "INVALID_FOOTNOTE_ID",
+          nodeType: "footnoteRef",
+        });
+      }
+      pushSyntax(`[^${id}]`);
+    }
+  }
+
+  closeDownTo(0);
+
+  let rendered = escapeCrossSegmentTriggers(segments);
+  if (inHeading) {
+    // CommonMark strips trailing `#` preceded by whitespace in ATX headings (`## Foo ##`).
+    rendered = rendered.replace(/([ \t]+)(#+)([ \t]*)$/, "$1\\$2$3");
+  }
+  return rendered;
 }
 
 function chooseFence(content) {
@@ -520,6 +1162,22 @@ function prefixLines(text, prefix, emptyPrefix = prefix.trimEnd()) {
     .join("\n");
 }
 
+function serializeTableCell(cell) {
+  if (!cell || !Array.isArray(cell.content) || cell.content.length === 0) return "";
+  const parts = [];
+  for (const block of cell.content) {
+    if (block.type !== "paragraph") {
+      throw new CodecSerializationError(
+        `GFM table cells can only contain paragraphs, not "${block.type}".`,
+        { code: "UNSUPPORTED_TABLE_CELL_BLOCK", nodeType: block.type },
+      );
+    }
+    const text = serializeInline(block.content, { inTable: true, escapeLineStart: false });
+    if (text) parts.push(text);
+  }
+  return parts.join(" ");
+}
+
 function serializeTable(node) {
   const rows = Array.isArray(node.content) ? node.content : [];
   if (rows.length === 0) return "";
@@ -532,10 +1190,7 @@ function serializeTable(node) {
     const cells = Array.isArray(row.content) ? row.content : [];
     const values = [];
     for (let c = 0; c < colCount; c += 1) {
-      const cell = cells[c];
-      const para = cell && Array.isArray(cell.content) ? cell.content[0] : null;
-      const cellText = para ? serializeInline(para.content, { inTable: true }).replace(/\n/g, " ") : "";
-      values.push(cellText);
+      values.push(serializeTableCell(cells[c]));
     }
     return `| ${values.join(" | ")} |`;
   };
@@ -555,22 +1210,33 @@ function serializeTable(node) {
   return lines.join("\n");
 }
 
-function serializeList(node) {
+function resolveListMarkerChar(node, overrideMarker = null) {
+  if (overrideMarker) return overrideMarker;
+  if (node.type === "orderedList") {
+    return node.attrs?.delimiter === ")" ? ")" : ".";
+  }
+  const m = node.attrs?.marker;
+  return m === "*" || m === "+" ? m : "-";
+}
+
+function serializeList(node, { overrideMarker = null } = {}) {
   const items = Array.isArray(node.content) ? node.content : [];
   const tight = node.attrs?.tight !== false;
   const startNum = Number(node.attrs?.start || 1);
+  const markerChar = resolveListMarkerChar(node, overrideMarker);
+
   const serializedItems = items.map((item, idx) => {
     let marker;
     if (node.type === "orderedList") {
-      marker = `${startNum + idx}. `;
+      marker = `${startNum + idx}${markerChar} `;
     } else if (node.type === "taskList") {
-      marker = item.attrs?.checked ? "- [x] " : "- [ ] ";
+      marker = item.attrs?.checked ? `${markerChar} [x] ` : `${markerChar} [ ] `;
     } else {
-      marker = "- ";
+      marker = `${markerChar} `;
     }
     const indent = " ".repeat(marker.length);
     const childBlocks = Array.isArray(item.content) ? item.content : [];
-    const renderedChildren = serializeBlocks(childBlocks, { tightList: tight });
+    const renderedChildren = serializeBlocks(childBlocks, { tightList: tight, dropEmptyParagraphs: false });
     if (!renderedChildren) return marker.trimEnd();
     const lines = renderedChildren.split("\n");
     return [
@@ -581,36 +1247,50 @@ function serializeList(node) {
   return serializedItems.join(tight ? "\n" : "\n\n");
 }
 
-function serializeBlock(node) {
+function isEmptyParagraph(node) {
+  if (!node || node.type !== "paragraph") return false;
+  if (!Array.isArray(node.content) || node.content.length === 0) return true;
+  return node.content.every(child => child.type === "text" && (!child.text || child.text.length === 0));
+}
+
+function serializeBlock(node, { overrideMarker = null } = {}) {
+  if (!node || typeof node.type !== "string" || !KNOWN_BLOCK_TYPES.has(node.type)) {
+    throw new CodecSerializationError(
+      `Cannot serialize unsupported block node type "${node?.type ?? "unknown"}".`,
+      { code: "UNSUPPORTED_BLOCK_NODE", nodeType: node?.type ?? null },
+    );
+  }
   switch (node.type) {
     case "heading": {
       const level = Math.min(6, Math.max(1, Number(node.attrs?.level || 1)));
-      return `${"#".repeat(level)} ${serializeInline(node.content)}`.trimEnd();
+      const inner = serializeInline(node.content, { inHeading: true, escapeLineStart: false });
+      return inner ? `${"#".repeat(level)} ${inner}` : "#".repeat(level);
     }
     case "paragraph":
-      return serializeInline(node.content);
+      return serializeInline(node.content, { escapeLineStart: true });
     case "horizontalRule":
       return "---";
     case "blockquote": {
-      const inner = serializeBlocks(node.content || []);
+      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: false });
       return inner ? prefixLines(inner, "> ", ">") : ">";
     }
     case "callout": {
       const kind = String(node.attrs?.calloutType || "note").toUpperCase();
       const title = String(node.attrs?.title || "").trim();
       const header = title ? `> [!${kind}] ${title}` : `> [!${kind}]`;
-      const inner = serializeBlocks(node.content || []);
+      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: false });
       if (!inner) return header;
       return `${header}\n${prefixLines(inner, "> ", ">")}`;
     }
     case "bulletList":
     case "orderedList":
     case "taskList":
-      return serializeList(node);
+      return serializeList(node, { overrideMarker });
     case "table":
       return serializeTable(node);
     case "codeBlock": {
-      const lang = String(node.attrs?.language || "").trim();
+      const rawLang = String(node.attrs?.language || "").trim();
+      const lang = rawLang.replace(/[\r\n`]/g, "");
       const code = Array.isArray(node.content)
         ? node.content.map(c => c.text || "").join("")
         : "";
@@ -624,12 +1304,24 @@ function serializeBlock(node) {
     }
     case "mathBlock": {
       const tex = String(node.attrs?.tex ?? "").trim();
-      if (node.attrs?.singleLine) return `$$ ${tex} $$`;
+      if (/^[ \t]*\$\$[ \t]*$/m.test(tex)) {
+        throw new CodecSerializationError(
+          "Math block cannot contain a standalone `$$` delimiter line.",
+          { code: "INVALID_MATH_BLOCK", nodeType: "mathBlock" },
+        );
+      }
+      if (node.attrs?.singleLine && !tex.includes("\n")) return `$$ ${tex} $$`;
       return tex ? `$$\n${tex}\n$$` : "$$\n$$";
     }
     case "footnoteDefinition": {
-      const id = String(node.attrs?.id ?? "1");
-      const inner = serializeBlocks(node.content || []);
+      const id = String(node.attrs?.id ?? "1").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+        throw new CodecSerializationError(`Invalid footnote definition id "${id}".`, {
+          code: "INVALID_FOOTNOTE_ID",
+          nodeType: "footnoteDefinition",
+        });
+      }
+      const inner = serializeBlocks(node.content || [], { dropEmptyParagraphs: false });
       const lines = inner.split("\n");
       return [
         `[^${id}]: ${lines[0] || ""}`.trimEnd(),
@@ -639,37 +1331,212 @@ function serializeBlock(node) {
     case "rawMarkdownBlock":
       return String(node.attrs?.raw ?? "");
     default:
-      return "";
+      throw new CodecSerializationError(
+        `Cannot serialize unsupported block node type "${node.type}".`,
+        { code: "UNSUPPORTED_BLOCK_NODE", nodeType: node.type },
+      );
   }
 }
 
-function serializeBlocks(blocks, { tightList = false } = {}) {
+function isUnorderedListType(type) {
+  return type === "bulletList" || type === "taskList";
+}
+
+function isTightListContinuationPair(prev, curr) {
+  if (prev.type !== "paragraph") return false;
+  return (
+    curr.type === "bulletList" ||
+    curr.type === "orderedList" ||
+    curr.type === "taskList" ||
+    curr.type === "codeBlock" ||
+    curr.type === "mermaidBlock" ||
+    curr.type === "mathBlock" ||
+    curr.type === "blockquote" ||
+    curr.type === "callout"
+  );
+}
+
+function serializeBlocks(blocks, { tightList = false, dropEmptyParagraphs = true } = {}) {
   if (!Array.isArray(blocks) || blocks.length === 0) return "";
+  const effective = dropEmptyParagraphs ? blocks.filter(b => !isEmptyParagraph(b)) : blocks;
+  if (effective.length === 0) return "";
+
   const parts = [];
-  for (let idx = 0; idx < blocks.length; idx += 1) {
-    const rendered = serializeBlock(blocks[idx]);
+  let prevRenderedMarker = null;
+
+  for (let idx = 0; idx < effective.length; idx += 1) {
+    const curr = effective[idx];
+    const prev = idx > 0 ? effective[idx - 1] : null;
+
+    // Prevent CommonMark from merging two consecutive bullet/task lists or two ordered lists (C55).
+    let overrideMarker = null;
+    if (prev && isUnorderedListType(prev.type) && isUnorderedListType(curr.type)) {
+      const currMarker = resolveListMarkerChar(curr);
+      if (currMarker === prevRenderedMarker) {
+        overrideMarker = prevRenderedMarker === "-" ? "*" : "-";
+      }
+    } else if (prev && prev.type === "orderedList" && curr.type === "orderedList") {
+      const currDelim = resolveListMarkerChar(curr);
+      if (currDelim === prevRenderedMarker) {
+        overrideMarker = prevRenderedMarker === "." ? ")" : ".";
+      }
+    }
+
+    const rendered = serializeBlock(curr, { overrideMarker });
+    if (isUnorderedListType(curr.type) || curr.type === "orderedList") {
+      prevRenderedMarker = resolveListMarkerChar(curr, overrideMarker);
+    } else {
+      prevRenderedMarker = null;
+    }
+
     if (idx === 0) {
       parts.push(rendered);
       continue;
     }
-    const prev = blocks[idx - 1];
-    const curr = blocks[idx];
-    const isTightNestedList =
-      tightList &&
-      prev.type === "paragraph" &&
-      (curr.type === "bulletList" || curr.type === "orderedList" || curr.type === "taskList");
+
+    const isTightChild = tightList && isTightListContinuationPair(prev, curr);
     const isAdjacentFootnotes =
       prev.type === "footnoteDefinition" && curr.type === "footnoteDefinition";
-    parts.push((isTightNestedList || isAdjacentFootnotes ? "\n" : "\n\n") + rendered);
+    parts.push((isTightChild || isAdjacentFootnotes ? "\n" : "\n\n") + rendered);
   }
   return parts.join("");
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Per-block source preservation and fidelity guard (C01, C56)               */
+/* -------------------------------------------------------------------------- */
+
+function stripSourceBlockId(node) {
+  if (Array.isArray(node)) return node.map(stripSourceBlockId);
+  if (!node || typeof node !== "object") return node;
+  const out = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "attrs" && value && typeof value === "object") {
+      const rest = { ...value };
+      delete rest.sourceBlockId;
+      if (Object.keys(rest).length > 0) out.attrs = rest;
+    } else {
+      out[key] = stripSourceBlockId(value);
+    }
+  }
+  return out;
+}
+
+function canonicalBlockSnapshot(node) {
+  return JSON.stringify(stripSourceBlockId(node));
+}
+
+function safeTightSeparatorForPair(prevType, currType) {
+  // Two paragraphs or a paragraph before a non-interrupting block would merge across a single `\n`.
+  if (prevType === "paragraph" && currType === "paragraph") return false;
+  if (prevType === "blockquote" && currType === "blockquote") return false;
+  if (isUnorderedListType(prevType) && isUnorderedListType(currType)) return false;
+  if (prevType === "orderedList" && currType === "orderedList") return false;
+  return true;
+}
+
+function serializeWithSourceMap(doc, sourceMap) {
+  const blocks = Array.isArray(doc.content) ? doc.content : [];
+  const effective = blocks.filter(b => !isEmptyParagraph(b));
+
+  if (effective.length === 0) {
+    return "";
+  }
+
+  const usedIds = new Set();
+  const renderedEntries = [];
+  let prevRenderedMarker = null;
+
+  for (let idx = 0; idx < effective.length; idx += 1) {
+    const curr = effective[idx];
+    const prev = idx > 0 ? effective[idx - 1] : null;
+    const rawId = typeof curr.attrs?.sourceBlockId === "string" ? curr.attrs.sourceBlockId : null;
+    const entry = rawId && !usedIds.has(rawId) ? sourceMap.blocks.get(rawId) || null : null;
+    if (rawId && entry) usedIds.add(rawId);
+
+    const untouched = Boolean(entry && canonicalBlockSnapshot(curr) === entry.snapshot);
+
+    let overrideMarker = null;
+    if (!untouched) {
+      if (prev && isUnorderedListType(prev.type) && isUnorderedListType(curr.type)) {
+        const currMarker = resolveListMarkerChar(curr);
+        if (currMarker === prevRenderedMarker) {
+          overrideMarker = prevRenderedMarker === "-" ? "*" : "-";
+        }
+      } else if (prev && prev.type === "orderedList" && curr.type === "orderedList") {
+        const currDelim = resolveListMarkerChar(curr);
+        if (currDelim === prevRenderedMarker) {
+          overrideMarker = prevRenderedMarker === "." ? ")" : ".";
+        }
+      }
+    }
+
+    const text = untouched ? entry.raw : serializeBlock(curr, { overrideMarker });
+    if (isUnorderedListType(curr.type) || curr.type === "orderedList") {
+      prevRenderedMarker = untouched && entry.marker ? entry.marker : resolveListMarkerChar(curr, overrideMarker);
+    } else {
+      prevRenderedMarker = null;
+    }
+
+    renderedEntries.push({
+      id: entry ? rawId : null,
+      type: curr.type,
+      entry,
+      untouched,
+      text,
+    });
+  }
+
+  const parts = [];
+  const first = renderedEntries[0];
+  if (sourceMap.leadingPrefix && first.id === sourceMap.firstBlockId) {
+    parts.push(sourceMap.leadingPrefix);
+  }
+  parts.push(first.text);
+
+  for (let idx = 1; idx < renderedEntries.length; idx += 1) {
+    const prev = renderedEntries[idx - 1];
+    const curr = renderedEntries[idx];
+    let sep;
+    if (
+      curr.entry &&
+      curr.entry.prevId === prev.id &&
+      (curr.entry.sepFromPrev !== "\n" ||
+        (prev.untouched && curr.untouched) ||
+        safeTightSeparatorForPair(prev.type, curr.type))
+    ) {
+      sep = curr.entry.sepFromPrev;
+    } else {
+      const isAdjacentFootnotes =
+        prev.type === "footnoteDefinition" && curr.type === "footnoteDefinition";
+      sep = isAdjacentFootnotes ? "\n" : "\n\n";
+    }
+    parts.push(sep, curr.text);
+  }
+
+  const last = renderedEntries[renderedEntries.length - 1];
+  if (sourceMap.trailingSuffix) {
+    if (last.id === sourceMap.lastBlockId) {
+      parts.push(sourceMap.trailingSuffix);
+    } else if (sourceMap.trailingSuffix.startsWith("\n")) {
+      parts.push("\n");
+    }
+  }
+
+  const joined = parts.join("");
+  return sourceMap.lineEnding === "\r\n" ? joined.replace(/\n/g, "\r\n") : joined;
+}
+
 /**
- * Serializes a TipTap/ProseMirror JSON document back into canonical UA Markdown.
+ * Serializes a TipTap/ProseMirror JSON document back into canonical UA Markdown,
+ * or preserves untouched top-level blocks and line endings verbatim when given
+ * a `sourceMap` returned by `checkVisualEditorFidelity` (C55, C56).
  */
-export function serializeDocToMarkdown(doc) {
+export function serializeDocToMarkdown(doc, sourceMap = null) {
   if (!doc || doc.type !== "doc") return "";
+  if (sourceMap && sourceMap.blocks instanceof Map) {
+    return serializeWithSourceMap(doc, sourceMap);
+  }
   return serializeBlocks(doc.content || []);
 }
 
@@ -694,40 +1561,402 @@ export function normalizeForFidelity(markdown) {
     .join("\n");
 }
 
+function findFirstDiffLine(expected, actual) {
+  const aLines = String(expected ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const bLines = String(actual ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const max = Math.max(aLines.length, bLines.length);
+  for (let idx = 0; idx < max; idx += 1) {
+    if (aLines[idx] !== bLines[idx]) return idx + 1;
+  }
+  return null;
+}
+
+function findReferenceDefinitionLine(sourceLines) {
+  for (let idx = 0; idx < sourceLines.length; idx += 1) {
+    if (/^[ \t]{0,3}\[[^\]\n]+\]:[ \t]*\S/.test(sourceLines[idx])) {
+      return idx + 1;
+    }
+  }
+  return null;
+}
+
+function attachSourceBlockId(node, id) {
+  return {
+    ...node,
+    attrs: { ...(node.attrs || {}), sourceBlockId: id },
+  };
+}
+
 /**
- * Fidelity guard run before opening a page in the visual editor (C01).
+ * Fidelity guard run before opening a page in the visual editor (C01, C56).
  *
- * Returns `safeForVisual: true` ONLY when `serializeDocToMarkdown(parseMarkdownToDoc(body))`
- * matches `body` under `normalizeForFidelity` and no unsafe links were stripped.
- * Otherwise returns `safeForVisual: false` with a plain-language reason so the
- * workspace opens the page in Raw Markdown mode instead of silently rewriting it.
+ * Isolates each top-level block with its original source lines and inter-block
+ * blank lines in `sourceMap`. Any single block that cannot round-trip cleanly
+ * on its own becomes an opaque `rawMarkdownBlock` so the rest of the page stays
+ * visually editable while untouched lines are preserved byte-for-byte. Pages
+ * with cross-block constructs (reference definitions, unsafe links, mixed line
+ * endings, or zero visually editable blocks) open in Raw Markdown with a plain
+ * notice naming the reason and line number.
  */
 export function checkVisualEditorFidelity(markdown) {
   const source = String(markdown ?? "");
-  const { doc, meta } = parseWithMetadata(source);
-  const roundTripped = serializeDocToMarkdown(doc);
-  const matches = normalizeForFidelity(source) === normalizeForFidelity(roundTripped);
-  const safeForVisual = matches && meta.strippedUnsafeLinks === 0 && meta.unmodeledConstructs.size === 0;
+  const { lineEnding, mixed: hasMixedLineEndings } = detectLineEndings(source);
+  const lfSource = source.replace(/\r\n?/g, "\n");
+  const sourceLines = lfSource.split("\n");
+  const env = {};
+  const { tokens, protectedLines } = tokenizeMarkdown(lfSource, env);
 
+  const wholePageUnmodeled = new Set();
+  if (env.references && Object.keys(env.references).length > 0) {
+    wholePageUnmodeled.add("reference-style links");
+  }
+
+  let totalStrippedUnsafeLinks = 0;
+  let totalPreservedRawBlocks = 0;
+  let visualBlockCount = 0;
+  let firstUnmodeledLine = null;
+  let unmappedTopLevel = false;
+
+  const docBlocks = [];
+  const blockSourceEntries = new Map();
+  let prevEndLine = 0;
+  let prevId = null;
+  let leadingPrefix = "";
+  let firstBlockId = null;
+  let lastBlockId = null;
+  let blockCounter = 0;
+
+  let idx = 0;
+  while (idx < tokens.length) {
+    const blockCtx = {
+      sourceLines,
+      protectedLines,
+      preservedRawBlocks: 0,
+      strippedUnsafeLinks: 0,
+      unmodeledConstructs: new Set(),
+    };
+    const parsed = parseOneBlock(tokens, idx, blockCtx);
+    idx = parsed.nextIdx;
+    totalStrippedUnsafeLinks += blockCtx.strippedUnsafeLinks;
+    if (!parsed.node) continue;
+
+    if (
+      !Array.isArray(parsed.map) ||
+      parsed.map.length < 2 ||
+      parsed.map[0] < prevEndLine ||
+      parsed.map[1] > sourceLines.length
+    ) {
+      unmappedTopLevel = true;
+      break;
+    }
+
+    const [startLine, endLine] = parsed.map;
+    const originalRaw = sourceLines.slice(startLine, endLine).join("\n");
+    const id = `b${blockCounter}`;
+    blockCounter += 1;
+
+    let sepFromPrev = "";
+    if (prevId === null) {
+      if (startLine > 0) {
+        leadingPrefix = `${sourceLines.slice(0, startLine).join("\n")}\n`;
+      }
+      firstBlockId = id;
+    } else {
+      const gapLines = sourceLines.slice(prevEndLine, startLine);
+      sepFromPrev = `\n${gapLines.map(line => `${line}\n`).join("")}`;
+    }
+
+    let finalNode = parsed.node;
+    let isRaw = finalNode.type === "rawMarkdownBlock";
+
+    if (!isRaw) {
+      let blockMatches = false;
+      if (blockCtx.unmodeledConstructs.size === 0 && blockCtx.strippedUnsafeLinks === 0) {
+        try {
+          const serialized = serializeBlock(finalNode);
+          blockMatches = normalizeForFidelity(serialized) === normalizeForFidelity(originalRaw);
+        } catch {
+          blockMatches = false;
+        }
+      }
+      if (!blockMatches) {
+        for (const item of blockCtx.unmodeledConstructs) wholePageUnmodeled.add(item);
+        if (firstUnmodeledLine === null) firstUnmodeledLine = startLine + 1;
+        finalNode = { type: "rawMarkdownBlock", attrs: { raw: originalRaw } };
+        isRaw = true;
+      }
+    } else if (firstUnmodeledLine === null) {
+      firstUnmodeledLine = startLine + 1;
+    }
+
+    if (isRaw) {
+      totalPreservedRawBlocks += 1;
+    } else {
+      visualBlockCount += 1;
+    }
+
+    const nodeWithId = attachSourceBlockId(finalNode, id);
+    docBlocks.push(nodeWithId);
+    blockSourceEntries.set(id, {
+      raw: originalRaw,
+      snapshot: canonicalBlockSnapshot(nodeWithId),
+      prevId,
+      sepFromPrev,
+      marker:
+        isUnorderedListType(finalNode.type) || finalNode.type === "orderedList"
+          ? resolveListMarkerChar(finalNode)
+          : null,
+    });
+
+    prevEndLine = endLine;
+    prevId = id;
+    lastBlockId = id;
+  }
+
+  let trailingSuffix = "";
+  if (docBlocks.length > 0 && prevEndLine < sourceLines.length) {
+    trailingSuffix = `\n${sourceLines.slice(prevEndLine).join("\n")}`;
+  }
+
+  const sourceMap = {
+    lineEnding,
+    leadingPrefix,
+    trailingSuffix,
+    firstBlockId,
+    lastBlockId,
+    blocks: blockSourceEntries,
+  };
+
+  const doc = { type: "doc", content: docBlocks };
+  let roundTripped = "";
+  let exactMatch = false;
+  if (!unmappedTopLevel && !hasMixedLineEndings) {
+    try {
+      roundTripped = serializeDocToMarkdown(doc, sourceMap);
+      exactMatch = roundTripped === source;
+    } catch {
+      exactMatch = false;
+    }
+  }
+  // Empty documents (or whitespace-only documents) normalize cleanly when empty.
+  if (docBlocks.length === 0 && source.trim() === "") {
+    exactMatch = source === "" || normalizeForFidelity(source) === "";
+  }
+
+  const hasCrossBlockRefs = Boolean(env.references && Object.keys(env.references).length > 0);
+  const allBlocksRaw = docBlocks.length > 0 && visualBlockCount === 0;
+  const safeForVisual =
+    !hasMixedLineEndings &&
+    !hasCrossBlockRefs &&
+    !unmappedTopLevel &&
+    totalStrippedUnsafeLinks === 0 &&
+    !allBlocksRaw &&
+    exactMatch;
+
+  let firstDiffLine = null;
   let reason = "";
   if (!safeForVisual) {
-    if (meta.strippedUnsafeLinks > 0) {
+    if (totalStrippedUnsafeLinks > 0) {
       reason = "This page contains a link with an unsupported address scheme. Opened in Raw Markdown so nothing is changed silently.";
-    } else if (meta.unmodeledConstructs.size > 0) {
-      const list = [...meta.unmodeledConstructs].join(", ");
-      reason = `This page uses Markdown syntax (${list}) that the visual editor would rewrite. Opened in Raw Markdown to keep every character intact.`;
+    } else if (hasMixedLineEndings) {
+      reason = "This page mixes different line endings. Opened in Raw Markdown to keep every character intact.";
+    } else if (hasCrossBlockRefs) {
+      firstDiffLine = findReferenceDefinitionLine(sourceLines);
+      const lineHint = firstDiffLine ? ` (starting around line ${firstDiffLine})` : "";
+      reason = `This page uses reference-style links${lineHint} that span multiple blocks. Opened in Raw Markdown to keep every character intact.`;
+    } else if (allBlocksRaw) {
+      firstDiffLine = firstUnmodeledLine || 1;
+      const list = wholePageUnmodeled.size > 0 ? ` (${[...wholePageUnmodeled].join(", ")})` : "";
+      reason = `This page uses Markdown formatting${list} starting at line ${firstDiffLine} that the visual editor would reformat on save. Opened in Raw Markdown to keep every character intact.`;
     } else {
-      reason = "This page uses Markdown formatting that the visual editor would reformat on save. Opened in Raw Markdown to keep every character intact.";
+      firstDiffLine = findFirstDiffLine(source, roundTripped);
+      const lineHint = firstDiffLine ? ` (first difference at line ${firstDiffLine})` : "";
+      reason = `This page uses Markdown formatting${lineHint} that the visual editor would reformat on save. Opened in Raw Markdown to keep every character intact.`;
     }
   }
 
   return {
     safeForVisual,
     doc,
+    sourceMap,
     roundTripped,
     reason,
-    preservedRawBlocks: meta.preservedRawBlocks,
-    strippedUnsafeLinks: meta.strippedUnsafeLinks,
-    unmodeledConstructs: [...meta.unmodeledConstructs],
+    firstDiffLine,
+    lineEnding,
+    visualBlocks: visualBlockCount,
+    preservedRawBlocks: totalPreservedRawBlocks,
+    strippedUnsafeLinks: totalStrippedUnsafeLinks,
+    unmodeledConstructs: [...wholePageUnmodeled],
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Save-time round-trip check for the visual editor (C55 item 8)             */
+/* -------------------------------------------------------------------------- */
+
+function normalizeInlineListForEquivalence(nodes, { inTable = false } = {}) {
+  const prepared = preprocessInlineNodesForMarkRuns(nodes);
+  const out = [];
+  for (const item of prepared) {
+    let norm;
+    if (item.type === "text") {
+      const marks = [];
+      for (const m of item.outerMarks) {
+        if (m.type === "link") {
+          const href = String(m.attrs?.href ?? "").replace(/ /g, "%20");
+          const title = m.attrs?.title || null;
+          marks.push(title ? { type: "link", attrs: { href, title } } : { type: "link", attrs: { href } });
+        } else {
+          marks.push({ type: m.type });
+        }
+      }
+      if (item.hasCode) marks.push({ type: "code" });
+      marks.sort((a, b) => a.type.localeCompare(b.type));
+      const text = inTable ? item.text.replace(/\r?\n/g, " ") : item.text;
+      norm = marks.length > 0 ? { type: "text", text, marks } : { type: "text", text };
+    } else if (item.type === "hardBreak" && inTable) {
+      norm = { type: "text", text: " " };
+    } else {
+      norm = normalizeNodeForEquivalence(item.node);
+    }
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.type === "text" &&
+      norm.type === "text" &&
+      JSON.stringify(prev.marks || []) === JSON.stringify(norm.marks || [])
+    ) {
+      prev.text += norm.text;
+    } else {
+      out.push(norm);
+    }
+  }
+  return out;
+}
+
+function normalizeTableCellForEquivalence(cell) {
+  const inline = [];
+  const blocks = Array.isArray(cell.content) ? cell.content : [];
+  let first = true;
+  for (const blk of blocks) {
+    const chunk = normalizeInlineListForEquivalence(blk.content || [], { inTable: true });
+    if (chunk.length === 0) continue;
+    if (!first) inline.push({ type: "text", text: " " });
+    inline.push(...chunk);
+    first = false;
+  }
+  // Merge adjacent plain text spaces created by paragraph joining.
+  const merged = [];
+  for (const item of inline) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.type === "text" &&
+      item.type === "text" &&
+      JSON.stringify(prev.marks || []) === JSON.stringify(item.marks || [])
+    ) {
+      prev.text += item.text;
+    } else {
+      merged.push(item);
+    }
+  }
+  const out = { type: cell.type };
+  if (cell.attrs?.align) out.attrs = { align: cell.attrs.align };
+  out.content = [{ type: "paragraph", ...(merged.length > 0 ? { content: merged } : {}) }];
+  return out;
+}
+
+function normalizeNodeForEquivalence(node) {
+  if (Array.isArray(node)) {
+    const out = [];
+    for (const item of node) {
+      if (isEmptyParagraph(item)) continue;
+      out.push(normalizeNodeForEquivalence(item));
+    }
+    return out;
+  }
+  if (!node || typeof node !== "object") return node;
+  if (node.type === "tableCell" || node.type === "tableHeader") {
+    return normalizeTableCellForEquivalence(node);
+  }
+  const out = { type: node.type };
+  if (node.attrs && typeof node.attrs === "object") {
+    const a = { ...node.attrs };
+    delete a.sourceBlockId;
+    if (a.tight === true) delete a.tight;
+    delete a.marker;
+    delete a.delimiter;
+    if (a.align === null || a.align === undefined) delete a.align;
+    if (a.title === null || a.title === undefined || a.title === "") delete a.title;
+    if (a.pipeEscaped === false || a.pipeEscaped === true) delete a.pipeEscaped;
+    if (a.singleLine === false) delete a.singleLine;
+    if (a.start === 1) delete a.start;
+    if (node.type === "mathInline" && typeof a.tex === "string") {
+      a.tex = a.tex.trim().replace(/(?<!\\)\$/g, "\\$");
+    }
+    if (node.type === "codeBlock" && typeof a.language === "string") {
+      a.language = a.language.trim().replace(/[\r\n`]/g, "");
+    }
+    if (Object.keys(a).length > 0) out.attrs = a;
+  }
+  if (node.text !== undefined) out.text = node.text;
+  if (Array.isArray(node.marks) && node.marks.length > 0) {
+    out.marks = node.marks
+      .map(m => normalizeNodeForEquivalence(m))
+      .sort((x, y) => String(x.type).localeCompare(String(y.type)));
+  }
+  if (Array.isArray(node.content) && node.content.length > 0) {
+    let children;
+    if (node.type === "paragraph" || node.type === "heading") {
+      children = normalizeInlineListForEquivalence(node.content, { inTable: false });
+    } else if (node.type === "doc") {
+      children = normalizeNodeForEquivalence(node.content);
+    } else {
+      children = node.content.map(c => normalizeNodeForEquivalence(c));
+    }
+    if (children.length > 0) out.content = children;
+  }
+  return out;
+}
+
+/**
+ * Serializes `doc` and immediately verifies that parsing the resulting Markdown
+ * reproduces the same document structure and stays safe for the visual editor
+ * (C55 save-time safety check). Returns `{ ok, markdown, error, code }`.
+ */
+export function serializeDocChecked(doc, sourceMap = null) {
+  let markdown;
+  try {
+    markdown = serializeDocToMarkdown(doc, sourceMap);
+  } catch (err) {
+    return {
+      ok: false,
+      markdown: null,
+      error: err?.message || "Could not convert this document to Markdown safely.",
+      code: err?.code || "SERIALIZATION_ERROR",
+    };
+  }
+
+  // If the doc contains rawMarkdownBlock nodes, verify via checkVisualEditorFidelity
+  // (since plain parseMarkdownToDoc re-parses rawMarkdownBlock content as Markdown).
+  const hasRawBlocks = Array.isArray(doc?.content) && doc.content.some(n => n.type === "rawMarkdownBlock");
+  const reparsedCheck = checkVisualEditorFidelity(markdown);
+  const expectedJson = JSON.stringify(normalizeNodeForEquivalence(doc));
+  const actualDoc = hasRawBlocks ? reparsedCheck.doc : parseMarkdownToDoc(markdown);
+  const actualJson = JSON.stringify(normalizeNodeForEquivalence(actualDoc));
+
+  if (expectedJson !== actualJson) {
+    return {
+      ok: false,
+      markdown,
+      error: "Saving this visual edit would change how the Markdown reads back. Switch to Raw Markdown to review and save safely.",
+      code: "ROUND_TRIP_MISMATCH",
+    };
+  }
+  return {
+    ok: true,
+    markdown,
+    error: "",
+    code: null,
   };
 }

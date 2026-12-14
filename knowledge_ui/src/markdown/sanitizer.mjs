@@ -164,23 +164,57 @@ export function sanitizeMarkdownHtml(renderedHtml, dompurify = null) {
   return runHtmlSanitize(renderedHtml, { dompurify, allowReaderDataAttrs: true });
 }
 
+function stripConfigFromFrontMatter(blockBody) {
+  const lines = blockBody.split("\n");
+  const kept = [];
+  let skippingConfig = false;
+  let configIndent = 0;
+
+  for (const line of lines) {
+    if (skippingConfig) {
+      if (!line.trim()) continue;
+      const indent = line.match(/^[ \t]*/)[0].length;
+      if (indent > configIndent) continue;
+      skippingConfig = false;
+    }
+    const configMatch = /^([ \t]*)config[ \t]*:(.*)$/.exec(line);
+    if (configMatch) {
+      skippingConfig = true;
+      configIndent = configMatch[1].length;
+      continue;
+    }
+    kept.push(line);
+  }
+  while (kept.length > 0 && !kept[0].trim()) kept.shift();
+  while (kept.length > 0 && !kept[kept.length - 1].trim()) kept.pop();
+  return kept.join("\n");
+}
+
 /**
- * Prepares a render-only copy of a Mermaid diagram by stripping ONLY leading
- * YAML front-matter config blocks (`---\n...\n---`) and leading `%%{...}%%`
- * init directives (C04). Never modifies node labels or stored Markdown.
+ * Prepares a render-only copy of a Mermaid diagram by stripping only the
+ * `config:` section from a leading YAML front-matter block (keeping `title:`
+ * and other metadata) and stripping leading `%%{...}%%` init directives
+ * (C04, C58). Never modifies node labels or stored Markdown.
  */
 export function prepareMermaidSource(source) {
   let rest = String(source ?? "").replace(/\r\n?/g, "\n");
-  // Repeat while leading blank lines, front-matter, or `%%{...}%%` directives remain.
+  let preservedFrontMatter = "";
+
   for (;;) {
     const trimmedStart = rest.replace(/^[ \t]*\n/, "");
     if (trimmedStart !== rest) {
       rest = trimmedStart;
       continue;
     }
-    if (rest.startsWith("---\n") || rest.startsWith("--- \n")) {
+    if (!preservedFrontMatter && (rest.startsWith("---\n") || rest.startsWith("--- \n"))) {
+      const firstNewline = rest.indexOf("\n");
       const endMatch = /\n---[ \t]*(?:\n|$)/.exec(rest);
       if (endMatch) {
+        const body = rest.slice(firstNewline + 1, endMatch.index);
+        const kept = stripConfigFromFrontMatter(body);
+        if (kept) {
+          preservedFrontMatter = `---\n${kept}\n---\n`;
+        }
         rest = rest.slice(endMatch.index + endMatch[0].length);
         continue;
       }
@@ -192,7 +226,7 @@ export function prepareMermaidSource(source) {
     }
     break;
   }
-  return rest.trim();
+  return `${preservedFrontMatter}${rest.trim()}`.trim();
 }
 
 function sanitizeSvgAttributesHook(node) {

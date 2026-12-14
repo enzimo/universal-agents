@@ -29,12 +29,15 @@ from knowledge_base.export_errors import (
     wrap_page_render_error,
 )
 from knowledge_base.export_links import (
+    FOOTNOTE_REF_RE,
     MARKDOWN_MAX_NESTING,
     WIKILINK_RE,
     MarkdownBlockLayout,
     PageTarget,
     classify_markdown_blocks,
     extract_wikilinks,
+    footnote_def_rule,
+    has_odd_preceding_backslashes,
     match_inline_math_end,
     math_block_rule,
     parse_wikilink_parts,
@@ -59,7 +62,7 @@ _PAGE_CSP = (
 )
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
 _CALLOUT_RE = re.compile(r"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)", re.IGNORECASE)
-_TASK_RE = re.compile(r"^\[( |x|X)\]\s+")
+_TASK_RE = re.compile(r"^\[( |x|X)\](?:[ \t]+|$)")
 _TABLE_ALIGN_CLASSES: dict[str, str] = {
     "text-align:left": "align-left",
     "text-align:center": "align-center",
@@ -343,6 +346,90 @@ def _make_link_open_renderer(md: MarkdownIt) -> Any:
     return _render_link_open
 
 
+def _footnote_ref_inline_rule(state: StateInline, silent: bool) -> bool:
+    pos = state.pos
+    if state.src[pos : pos + 2] != "[^":
+        return False
+    if has_odd_preceding_backslashes(state.src, pos):
+        return False
+    match = FOOTNOTE_REF_RE.match(state.src[pos:])
+    if match is None:
+        return False
+    after = pos + len(match.group(0))
+    if after < state.posMax and state.src[after] == ":":
+        return False
+    if not silent:
+        token = state.push("offline_footnote_ref", "sup", 0)
+        token.content = match.group(1)
+        token.meta = {"id": match.group(1)}
+    state.pos = after
+    return True
+
+
+def _append_footnote_section(
+    kept: list[Token],
+    footnotes: list[tuple[str, Token | None]],
+) -> None:
+    kept.append(Token("offline_footnotes_open", "section", 1))
+    for fn_id, inline_tok in footnotes:
+        item_open = Token("offline_footnote_item_open", "li", 1)
+        item_open.meta = {"id": fn_id}
+        kept.append(item_open)
+        if inline_tok is not None:
+            kept.append(inline_tok)
+        kept.append(Token("offline_footnote_item_close", "li", -1))
+    kept.append(Token("offline_footnotes_close", "section", -1))
+
+
+def _collect_footnotes_core(state: StateCore) -> None:
+    """Move ``[^id]: ...`` definitions into a bottom footnotes section (matches JS reader.mjs, C57)."""
+
+    kept: list[Token] = []
+    footnotes: list[tuple[str, Token | None]] = []
+    tokens = state.tokens
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.type != "footnote_def_open":
+            kept.append(tok)
+            idx += 1
+            continue
+        fn_id = str((tok.meta or {}).get("id") or "1")
+        next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        inline_tok = next_tok if next_tok is not None and next_tok.type == "inline" else None
+        footnotes.append((fn_id, inline_tok))
+        idx += 1
+        while idx < len(tokens) and tokens[idx].type != "footnote_def_close":
+            idx += 1
+        idx += 1
+
+    if footnotes:
+        _append_footnote_section(kept, footnotes)
+        state.tokens = kept
+
+
+def _render_footnote_ref(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    fn_id = str((tokens[idx].meta or {}).get("id") or tokens[idx].content or "")
+    return f'<sup class="footnote-ref">[{_esc(fn_id)}]</sup>'
+
+
+def _render_footnotes_open(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
+    return '<section class="offline-footnotes"><ol>\n'
+
+
+def _render_footnotes_close(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
+    return "</ol></section>\n"
+
+
+def _render_footnote_item_open(tokens: Any, idx: int, _options: Any, _env: Any) -> str:
+    fn_id = str((tokens[idx].meta or {}).get("id") or "1")
+    return f'<li class="footnote-item" data-footnote-def="{_esc(fn_id)}">'
+
+
+def _render_footnote_item_close(_tokens: Any, _idx: int, _options: Any, _env: Any) -> str:
+    return "</li>\n"
+
+
 def _build_markdown_renderer() -> MarkdownIt:
     md = (
         MarkdownIt(
@@ -355,12 +442,15 @@ def _build_markdown_renderer() -> MarkdownIt:
     md.validateLink = is_safe_export_url
     md.core.ruler.before("block", "ua_protect_table_wikilinks", _protect_table_wikilinks_core)
     md.block.ruler.before("fence", "offline_math_block", math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
+    md.block.ruler.before("reference", "footnote_def", footnote_def_rule, {"alt": ["paragraph", "reference", "blockquote"]})
     md.inline.ruler.before("link", "wikilink", _wikilink_inline_rule)
     md.inline.ruler.before("link", "offline_math_inline", _inline_math_rule)
+    md.inline.ruler.before("link", "offline_footnote_ref", _footnote_ref_inline_rule)
     md.core.ruler.after("inline", "ua_callouts", _rewrite_callouts_core)
     md.core.ruler.after("ua_callouts", "ua_tasks", _rewrite_tasks_core)
     md.core.ruler.after("ua_tasks", "ua_table_align", _rewrite_table_alignment_core)
     md.core.ruler.after("ua_table_align", "ua_mark_linked_images", _mark_images_inside_links_core)
+    md.core.ruler.after("ua_mark_linked_images", "ua_footnotes", _collect_footnotes_core)
 
     md.renderer.rules["fence"] = _make_fence_renderer(md.renderer.rules.get("fence"))
     md.renderer.rules["image"] = _make_image_renderer(md)
@@ -370,6 +460,11 @@ def _build_markdown_renderer() -> MarkdownIt:
     md.renderer.rules["offline_task_box"] = _render_task_box
     md.renderer.rules["wikilink"] = _render_wikilink
     md.renderer.rules["link_open"] = _make_link_open_renderer(md)
+    md.renderer.rules["offline_footnote_ref"] = _render_footnote_ref
+    md.renderer.rules["offline_footnotes_open"] = _render_footnotes_open
+    md.renderer.rules["offline_footnotes_close"] = _render_footnotes_close
+    md.renderer.rules["offline_footnote_item_open"] = _render_footnote_item_open
+    md.renderer.rules["offline_footnote_item_close"] = _render_footnote_item_close
     precompile_markdown_parser(md)
     return md
 

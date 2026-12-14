@@ -154,6 +154,7 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
 
   const rawWithDirectives = [
     "---",
+    "title: Release flow",
     "config:",
     "  securityLevel: loose",
     "---",
@@ -165,8 +166,14 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
   const renderCopy = prepareMermaidSource(rawWithDirectives);
   assert.ok(!renderCopy.includes("securityLevel"));
   assert.ok(!renderCopy.includes("%%{init"));
+  // Diagram title in YAML front-matter is preserved while `config:` is removed (C58).
+  assert.ok(renderCopy.includes("title: Release flow"));
   // Legitimate diagram labels containing "Click", "href", and "Init" stay untouched!
   assert.ok(renderCopy.includes('A["Click to inspect href"] --> B["Init step"]'));
+
+  // Title-only front-matter stays completely intact.
+  const titledOnly = "---\ntitle: Architecture\n---\nflowchart TD\n  A --> B";
+  assert.equal(prepareMermaidSource(titledOnly), titledOnly);
 
   const hostileSvg = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" onload="alert(1)">',
@@ -191,4 +198,22 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
   assert.ok(svgDoc.querySelector("rect") !== null);
   assert.ok(svgDoc.querySelector("path") !== null);
   assert.equal(svgDoc.querySelector("text")?.textContent, "Node Label");
+});
+
+test("raster data: images render safely in reader while data: links and SVG data: images stay blocked (C58)", () => {
+  const md = [
+    "![Pixel](data:image/png;base64,iVBORw0KGgo=)",
+    "",
+    "![SvgBlocked](data:image/svg+xml;base64,PHN2Zz4=)",
+    "",
+    "[NotALink](data:image/png;base64,iVBORw0KGgo=)",
+  ].join("\n");
+
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+  const dom = new JSDOM(`<body>${rendered.html}</body>`).window.document;
+  const imgs = Array.from(dom.querySelectorAll("img"));
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].getAttribute("src"), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(imgs[0].getAttribute("alt"), "Pixel");
+  assert.equal(dom.querySelectorAll("a").length, 0);
 });

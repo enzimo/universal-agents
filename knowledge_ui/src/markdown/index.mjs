@@ -52,9 +52,14 @@ export {
 } from "./sanitizer.mjs";
 
 export {
+  CodecSerializationError,
+  KNOWN_BLOCK_TYPES,
+  KNOWN_INLINE_TYPES,
+  KNOWN_MARK_TYPES,
   checkVisualEditorFidelity,
   normalizeForFidelity,
   parseMarkdownToDoc,
+  serializeDocChecked,
   serializeDocToMarkdown,
 } from "./codec.mjs";
 
