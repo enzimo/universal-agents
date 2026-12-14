@@ -359,6 +359,7 @@ def _tool_fields(raw: Mapping[str, Any], operations: Iterable[OperationDefinitio
         "link_owners": tuple(raw.get("link_owners") or ("person", "team")),
         "default_sharing": AccountSharing(raw["default_sharing"]) if raw.get("default_sharing") else None,
         "installed_cli": InstalledCliV1(**raw["installed_cli"]) if raw.get("installed_cli") else None,
+        "fresh_check": _bool_flag(raw, "fresh_check", where=tool_id or "tool"),
     }
 
 

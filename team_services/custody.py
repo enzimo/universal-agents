@@ -675,6 +675,7 @@ class TeamCustodyService:
         stream_withdrawal: Optional[StreamWithdrawalService] = None,
         schedule_store: Any = None,
         edges_fn: Callable[[], tuple[str, ...]] = lambda: (),
+        access_list_builder: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -688,6 +689,7 @@ class TeamCustodyService:
         self._stream_withdrawal = stream_withdrawal
         self._schedule_store = schedule_store
         self._edges_fn = edges_fn
+        self._access_list_builder = access_list_builder
         self._clock = clock
         self._logger = logger
         self._holder_window_checker: Optional[
@@ -1105,6 +1107,15 @@ class TeamCustodyService:
                 "reason": "claimed",
                 "custody_window": window,
             }
+            if self._access_list_builder is not None:
+                access_list = self._access_list_builder.build_for_custody_row(
+                    rec,
+                    sequence=max(1, int(rec.access_list_sequence)),
+                    holder_certificate=certificate,
+                    now=now,
+                )
+                if access_list is not None:
+                    confirm_body["access_list"] = access_list
             return outbox.prepare_entry(
                 kind="custody.confirmed",
                 team=self._team_id,

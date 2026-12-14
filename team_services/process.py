@@ -73,8 +73,10 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
+from team_services.access_lists import TaskAccessListBuilder, TaskAccessListNotifier
 from team_services.access_requests import TeamAccessRequestService
 from team_services.blobs import BlobOperations, BlobService
+from team_services.block_list import TeamBlockListPublisher
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
 from team_services.dead_letters import (
@@ -646,6 +648,94 @@ def team_operations(
             ),
             logger=_LOGGER,
         )
+        access_requests_holder: list[Any] = [None]
+        access_catalog_holder: list[Any] = [None]
+
+        def _get_access_catalog() -> Any:
+            from access_catalog.catalog import CatalogSource
+            from runtime_settings.services import web_service_urls
+
+            if access_catalog_holder[0] is None:
+                service_urls = web_service_urls(config.web_services) if hasattr(config, "web_services") else None
+                access_catalog_holder[0] = CatalogSource(config.instance_root_path, service_urls=service_urls)
+            return access_catalog_holder[0].current()
+
+        def _get_access_requests_service() -> Any:
+            if not getattr(config.authorization, "enabled", False):
+                return None
+            from access_control.cedar import CedarAccessClient
+            from access_control.data_folders import folder_roots_provider
+            from access_control.decisions import AccessService
+            from access_control.entities import agent_role_resolver
+            from access_control.inbox import StoredAccessInbox
+            from access_control.requests import AccessRequests
+
+            current_catalog = _get_access_catalog()
+            if access_requests_holder[0] is None:
+                cedar_path = getattr(config.authorization, "cedar_binary_path", None)
+                service = AccessService(
+                    store=access_repo,
+                    catalog=current_catalog,
+                    cedar=CedarAccessClient(binary=str(cedar_path) if cedar_path else None),
+                    team_id=team_id,
+                    agent_role_of=agent_role_resolver(config.manager.named_agent_type),
+                    lead_agent_type=config.manager.named_agent_type,
+                    folder_roots=folder_roots_provider(config.instance_root_path, access_repo, team_id),
+                    clock=clock,
+                )
+                access_requests_holder[0] = AccessRequests(
+                    service,
+                    StoredAccessInbox(access_repo),
+                    lead_agent_type=config.manager.named_agent_type,
+                )
+            else:
+                # C33: Refresh the catalog on each request just like gateway & agent processes.
+                if access_requests_holder[0].service.catalog is not current_catalog:
+                    access_requests_holder[0].service.catalog = current_catalog
+            return access_requests_holder[0]
+
+        def _get_shared_work_access_service() -> Optional[AccessService]:
+            req_svc = _get_access_requests_service()
+            return req_svc.service if req_svc is not None else None
+
+        access_list_builder = TaskAccessListBuilder(
+            team_id=team_id,
+            access_service_fn=_get_shared_work_access_service,
+            people=people,
+            trust_fn=lambda: host.live.trust if host.live is not None else None,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        access_list_notifier = TaskAccessListNotifier(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            builder=access_list_builder,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        block_list_publisher = TeamBlockListPublisher(
+            team_id=team_id,
+            access_repository=access_repo,
+            people=people,
+            catalog_fn=_get_access_catalog,
+            records_fn=lambda: host.records,
+            agent_types_for_role=lambda role_name: (
+                (config.manager.named_agent_type,) if role_name == "team_lead" else ()
+            ),
+            on_access_version_changed=access_list_notifier.notify_changed_tasks,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(
+            OperationFamily(
+                handlers={},
+                prepare=block_list_publisher.prepare,
+                upkeep=block_list_publisher.maintain,
+            )
+        )
         custody_service = TeamCustodyService(
             team_id=team_id,
             repository=custody_repo,
@@ -657,6 +747,7 @@ def team_operations(
             stream_withdrawal=stream_withdrawal,
             schedule_store=schedule_store,
             edges_fn=_gateway_edges,
+            access_list_builder=access_list_builder,
             clock=clock,
             logger=_LOGGER,
         )
@@ -666,6 +757,7 @@ def team_operations(
             people=people,
             records_fn=lambda: host.records,
             trust_fn=lambda: host.live.trust if host.live is not None else None,
+            access_list_builder=access_list_builder,
             clock=clock,
             logger=_LOGGER,
         )
@@ -734,51 +826,9 @@ def team_operations(
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
             change_reviews=change_reviews,
+            access_list_builder=access_list_builder,
             logger=_LOGGER,
         )
-        access_requests_holder: list[Any] = [None]
-        access_catalog_holder: list[Any] = [None]
-
-        def _get_access_requests_service() -> Any:
-            if not getattr(config.authorization, "enabled", False):
-                return None
-            from access_catalog.catalog import CatalogSource
-            from access_control.cedar import CedarAccessClient
-            from access_control.data_folders import folder_roots_provider
-            from access_control.decisions import AccessService
-            from access_control.entities import agent_role_resolver
-            from access_control.inbox import StoredAccessInbox
-            from access_control.requests import AccessRequests
-            from runtime_settings.services import web_service_urls
-
-            if access_catalog_holder[0] is None:
-                service_urls = web_service_urls(config.web_services) if hasattr(config, "web_services") else None
-                access_catalog_holder[0] = CatalogSource(config.instance_root_path, service_urls=service_urls)
-            catalogs = access_catalog_holder[0]
-            if access_requests_holder[0] is None:
-                cedar_path = getattr(config.authorization, "cedar_binary_path", None)
-                service = AccessService(
-                    store=access_repo,
-                    catalog=catalogs.current(),
-                    cedar=CedarAccessClient(binary=str(cedar_path) if cedar_path else None),
-                    team_id=team_id,
-                    agent_role_of=agent_role_resolver(config.manager.named_agent_type),
-                    lead_agent_type=config.manager.named_agent_type,
-                    folder_roots=folder_roots_provider(config.instance_root_path, access_repo, team_id),
-                    clock=clock,
-                )
-                access_requests_holder[0] = AccessRequests(
-                    service,
-                    StoredAccessInbox(access_repo),
-                    lead_agent_type=config.manager.named_agent_type,
-                )
-            else:
-                # C33: Refresh the catalog on each request just like gateway & agent processes.
-                current_catalog = catalogs.current()
-                if access_requests_holder[0].service.catalog is not current_catalog:
-                    access_requests_holder[0].service.catalog = current_catalog
-            return access_requests_holder[0]
-
         access_requests = TeamAccessRequestService(
             team_id=team_id,
             requests_fn=_get_access_requests_service,
@@ -789,6 +839,7 @@ def team_operations(
             replay_ledger=replay_ledger,
             authorization_enabled_fn=lambda: bool(getattr(config.authorization, "enabled", False)),
             change_reviews=change_reviews,
+            access_list_builder=access_list_builder,
             clock=clock,
             logger=_LOGGER,
         )
@@ -800,10 +851,6 @@ def team_operations(
             logger=_LOGGER,
         )
         coordination_repo = create_coordination_repository(storage)
-
-        def _get_shared_work_access_service() -> Optional[AccessService]:
-            req_svc = _get_access_requests_service()
-            return req_svc.service if req_svc is not None else None
 
         shared_work_operations = SharedWorkOperations(
             coordination_repo,

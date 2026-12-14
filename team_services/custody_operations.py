@@ -168,6 +168,7 @@ class CustodyOperations:
         people: PeopleDirectory,
         records_fn: Callable[[], Optional[StateRecords]],
         trust_fn: Callable[[], Optional[PersistentTrustStore]],
+        access_list_builder: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         watch_retry_seconds: float = _WATCH_RETRY_SECONDS,
         watch_silence_seconds: float = _WATCH_SILENCE_SECONDS,
@@ -179,6 +180,7 @@ class CustodyOperations:
         self._people = people
         self._records_fn = records_fn
         self._trust_fn = trust_fn
+        self._access_list_builder = access_list_builder
         self._clock = clock
         self._watch_retry_seconds = max(0.01, float(watch_retry_seconds))
         self._watch_silence_seconds = max(0.05, float(watch_silence_seconds))
@@ -1022,16 +1024,25 @@ class CustodyOperations:
 
             def _build_confirmed(updated: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
                 assert new_window is not None
+                confirm_body: dict[str, Any] = {
+                    "task_id": updated.task_id,
+                    "custody_token": int(updated.custody_token),
+                    "sequence": int(updated.custody_sequence),
+                    "reason": "reassigned",
+                    "custody_window": new_window,
+                }
+                if self._access_list_builder is not None:
+                    access_list = self._access_list_builder.build_for_custody_row(
+                        updated,
+                        sequence=max(1, int(updated.access_list_sequence)),
+                        now=now,
+                    )
+                    if access_list is not None:
+                        confirm_body["access_list"] = access_list
                 return outbox.prepare_entry(
                     kind="custody.confirmed",
                     team=self._team_id,
-                    body={
-                        "task_id": updated.task_id,
-                        "custody_token": int(updated.custody_token),
-                        "sequence": int(updated.custody_sequence),
-                        "reason": "reassigned",
-                        "custody_window": new_window,
-                    },
+                    body=confirm_body,
                     audience={
                         "installation": installation,
                         "team": self._team_id,

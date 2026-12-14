@@ -47,6 +47,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from functools import partial
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from access_control.requests import refused_when_applied_text
@@ -451,6 +452,29 @@ async def handle_access_decision(
     )
 
     pending_takeover_from_holder_arg = pending_takeover_from_holder
+
+    remote_decider = getattr(agent, "_remote_access_decider", None)
+    if remote_decider is not None:
+        raw_status = decision.get("status") if isinstance(decision, Mapping) else getattr(decision, "status", None)
+        raw_access_list = (
+            raw_status.get("access_list")
+            if isinstance(raw_status, Mapping)
+            else getattr(raw_status, "access_list", None)
+        )
+        if isinstance(raw_access_list, Mapping):
+            decision_task_id = str(
+                decision.get("task_id") if isinstance(decision, Mapping) else getattr(decision, "task_id", "")
+            ).strip()
+            existing_list = remote_decider.current_task_list(decision_task_id) if decision_task_id else None
+            remote_decider.install_task_access_list(
+                raw_access_list,
+                expected_holder=str(getattr(agent, "id", "") or ""),
+                expected_task_id=decision_task_id,
+                expected_root_task_id=existing_list.root_task_id if existing_list is not None else None,
+                expected_person_ref=existing_list.person if existing_list is not None else None,
+                is_system_work=(existing_list is not None and existing_list.person is None),
+                at_prefix="/body/status/access_list",
+            )
 
     manager = agent.task_manager
     run = manager.operations_runtime.run

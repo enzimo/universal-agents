@@ -180,6 +180,7 @@ class TeamAccessRequestService:
         replay_ledger: Protocol1ReplayLedger,
         authorization_enabled_fn: Callable[[], bool] = lambda: True,
         change_reviews: Optional[Any] = None,
+        access_list_builder: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -192,6 +193,7 @@ class TeamAccessRequestService:
         self._replay_ledger = replay_ledger
         self._authorization_enabled_fn = authorization_enabled_fn
         self._change_reviews = change_reviews
+        self._access_list_builder = access_list_builder
         self._clock = clock
         self._logger = logger
 
@@ -313,6 +315,24 @@ class TeamAccessRequestService:
                 )
                 if exp is not None:
                     status_obj["expires_at"] = format_timestamp(exp.astimezone(timezone.utc))
+            if (
+                self._access_list_builder is not None
+                and custody_row is not None
+                and state_name in {"granted", "handed_down"}
+                and self._access_list_builder.host_tools_for_runtime(custody_row.holder_runtime_id) is not None
+            ):
+                next_seq = self._custody_repository.next_access_list_sequence(
+                    self._team_id,
+                    task_id,
+                    now=now,
+                )
+                access_list = self._access_list_builder.build_for_custody_row(
+                    custody_row,
+                    sequence=next_seq,
+                    now=now,
+                )
+                if access_list is not None:
+                    status_obj["access_list"] = access_list
             decision_body: dict[str, Any] = {
                 "request_id": stored_req.request_id,
                 "task_id": task_id,
