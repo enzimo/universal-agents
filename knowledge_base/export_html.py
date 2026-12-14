@@ -22,7 +22,7 @@ from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
-from knowledge_base.export_errors import KnowledgeExportError
+from knowledge_base.export_errors import KnowledgeExportError, wrap_page_render_error
 from knowledge_base.export_links import (
     MARKDOWN_MAX_NESTING,
     WIKILINK_RE,
@@ -816,9 +816,12 @@ _STATIC_WIKI_JS = """\
 
 
 def _wrap_page_render_error(page: ExportPage, exc: Exception) -> KnowledgeExportError:
-    page_ref = f"{page.space.value}/{page.slug}"
-    logger.exception("event=knowledge_export_html_render_failed page=%s", page_ref)
-    return KnowledgeExportError(f"Could not render {page_ref}: {exc}")
+    return wrap_page_render_error(
+        f"{page.space.value}/{page.slug}",
+        exc,
+        logger=logger,
+        event="knowledge_export_html_render_failed",
+    )
 
 
 def render_static_html_files(

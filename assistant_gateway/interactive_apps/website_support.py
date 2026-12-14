@@ -35,6 +35,8 @@ def require_website_runtime(
 _CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 _WEB_CHAT_ROUTE = "/webchat"
+_KNOWLEDGE_WORKSPACE_ROUTE = "/knowledge"
+_KNOWLEDGE_ASSETS_PREFIX = "/knowledge-assets"
 
 _WEB_CHAT_SESSION_COOKIE = "ua_web_chat_session"
 
@@ -58,6 +60,38 @@ _WEB_CHAT_CSP = "; ".join(
         "style-src 'self' 'unsafe-inline'",
     )
 )
+
+_KNOWLEDGE_CSP = "; ".join(
+    (
+        "default-src 'self'",
+        "base-uri 'none'",
+        "connect-src 'self'",
+        "font-src 'self'",
+        "form-action 'self'",
+        "frame-src 'none'",
+        "frame-ancestors 'none'",
+        "img-src 'self' data: blob:",
+        "object-src 'none'",
+        "script-src 'self'",
+        # Narrow inline styles are required by KaTeX glyph layout and Mermaid SVG styling;
+        # scripts remain strictly self-hosted and user Markdown HTML is escaped/sanitized.
+        "style-src 'self' 'unsafe-inline'",
+    )
+)
+
+_KNOWLEDGE_ASSET_MAX_BYTES = 20 * 1024 * 1024
+_KNOWLEDGE_ASSET_CONTENT_TYPES: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+}
+_KNOWLEDGE_RAW_PATH_FORBIDDEN = ("..", "\\", "%2e", "%2f", "%5c", "%00")
 
 
 
@@ -133,6 +167,29 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ONBOARDING_ASSET_ROOT = (
     Path(__file__).resolve().parents[1] / "onboarding_web" / "assets"
 )
+KNOWLEDGE_APP_ASSET_ROOT = ONBOARDING_ASSET_ROOT / "knowledge_app"
+
+
+def parse_knowledge_asset_request(
+    raw_path: str, asset_path: str
+) -> tuple[tuple[str, ...], str] | None:
+    """Validate a ``/knowledge-assets/`` path against traversal and extension allowlist."""
+
+    raw_only = str(raw_path or "").split("?", 1)[0].lower()
+    if any(token in raw_only for token in _KNOWLEDGE_RAW_PATH_FORBIDDEN):
+        return None
+    if not asset_path or asset_path.startswith("/") or asset_path.endswith("/"):
+        return None
+    if "\\" in asset_path or "\x00" in asset_path:
+        return None
+    parts = tuple(asset_path.split("/"))
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    suffix = Path(parts[-1]).suffix.lower()
+    content_type = _KNOWLEDGE_ASSET_CONTENT_TYPES.get(suffix)
+    if content_type is None:
+        return None
+    return parts, content_type
 
 DOCKER_COMPOSE_SETUP_PATH = REPO_ROOT / "docker-compose-setup.html"
 

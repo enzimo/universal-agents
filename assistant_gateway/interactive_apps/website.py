@@ -1,11 +1,13 @@
 """Compose website HTTP owners, routes, and server lifecycle."""
 
 from __future__ import annotations
+import asyncio
 import logging
 from runtime_settings.instance_layout import InstanceLayout
 from pathlib import Path
 from typing import Any
 from aiohttp import ClientSession, ClientTimeout, web
+from access_control import safe_open
 from assistant_gateway.application.gateway_application import (
     GatewayDeliveryEvent,
 )
@@ -25,12 +27,18 @@ from custom_messages.contracts.runtime_v1 import (
 )
 from reply_routing_trace import is_reply_routing_trace_enabled
 from user_docs.service import UserDocsService
+from assistant_gateway.interactive_apps import website_support
 from assistant_gateway.interactive_apps.website_support import (
     DOCKER_COMPOSE_SETUP_PATH,
     LOGGER,
     ONBOARDING_ASSET_ROOT,
     _CONFIG_EDITOR_ASSETS,
+    _KNOWLEDGE_ASSET_MAX_BYTES,
+    _KNOWLEDGE_ASSETS_PREFIX,
+    _KNOWLEDGE_CSP,
+    _KNOWLEDGE_WORKSPACE_ROUTE,
     WEB_CHAT_MODULE_ASSETS,
+    parse_knowledge_asset_request,
     web_chat_csp,
     _WEB_CHAT_ROUTE,
     _render_operator_ui_shell,
@@ -577,6 +585,8 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         self.knowledge.change_page,
                     ),
                     ("GET", "/api/web-chat/knowledge/counts", self.knowledge.counts),
+                    ("GET", "/api/web-chat/knowledge/health", self.knowledge.health),
+                    ("GET", "/api/web-chat/knowledge/export", self.knowledge.export),
                     # The advance-approval switch is an access change (website_handlers.access_map).
                     ("GET", "/api/web-chat/knowledge/advance-approval", self.access_map.knowledge_advance_approval),
                     ("POST", "/api/web-chat/knowledge/advance-approval", self.access_map.set_knowledge_advance_approval),
@@ -661,6 +671,13 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ("GET", "/config-editor/", self._handle_config_editor_shell),
                     ("GET", _WEB_CHAT_ROUTE, self._handle_web_chat_shell),
                     ("GET", _WEB_CHAT_ROUTE + "/", self._handle_web_chat_shell),
+                    ("GET", _KNOWLEDGE_WORKSPACE_ROUTE, self._handle_knowledge_workspace_shell),
+                    ("GET", _KNOWLEDGE_WORKSPACE_ROUTE + "/", self._handle_knowledge_workspace_shell),
+                    (
+                        "GET",
+                        _KNOWLEDGE_ASSETS_PREFIX + "/{asset_path:.+}",
+                        self._handle_knowledge_workspace_asset,
+                    ),
                 ]
             )
         managed_skill_root = (
@@ -791,6 +808,65 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 "Referrer-Policy": "no-referrer",
                 "X-Content-Type-Options": "nosniff",
                 "X-Frame-Options": "DENY",
+            },
+        )
+
+    async def _handle_knowledge_workspace_shell(self, _request: web.Request) -> web.Response:
+        root = website_support.KNOWLEDGE_APP_ASSET_ROOT
+        try:
+            body = await asyncio.to_thread(
+                safe_open.read_bytes,
+                root,
+                ("index.html",),
+                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+            )
+        except safe_open.UnsafePath:
+            return web.Response(
+                status=503,
+                text=(
+                    "The standalone Knowledge workspace is not available because its frontend assets "
+                    "are missing. Use /webchat?view=knowledge or build the knowledge_ui bundle."
+                ),
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            )
+        return web.Response(
+            body=body,
+            content_type="text/html",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": _KNOWLEDGE_CSP,
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+            },
+        )
+
+    async def _handle_knowledge_workspace_asset(self, request: web.Request) -> web.Response:
+        parsed = parse_knowledge_asset_request(
+            request.raw_path, request.match_info.get("asset_path", "")
+        )
+        if parsed is None:
+            raise web.HTTPNotFound(text="Asset not found.")
+        parts, content_type = parsed
+        root = website_support.KNOWLEDGE_APP_ASSET_ROOT
+        try:
+            data = await asyncio.to_thread(
+                safe_open.read_bytes,
+                root,
+                parts,
+                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+            )
+        except safe_open.UnsafePath as exc:
+            raise web.HTTPNotFound(text="Asset not found.") from exc
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": content_type,
+                "Cache-Control": "no-store",
+                "Cross-Origin-Resource-Policy": "same-origin",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 

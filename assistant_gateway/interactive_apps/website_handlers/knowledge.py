@@ -39,9 +39,19 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
+from assistant_gateway.application.knowledge_health import (
+    HISTORY_NOT_SUPPORTED_TEXT,
+    GatewayKnowledgeHealthAndExport,
+    KnowledgeExportBusyError,
+)
 from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
+from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.website_application import WebsiteGatewayApplication
 from assistant_gateway.interactive_apps.website_handlers.operations import WebsiteKnowledgeHandlersOperations
+from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
+    build_content_disposition,
+    download_security_headers,
+)
 from assistant_gateway.interactive_apps.website_support import WebChatSession
 from custom_messages.contracts.control_v1 import (
     KNOWLEDGE_READ_ACTIONS,
@@ -50,6 +60,12 @@ from custom_messages.contracts.control_v1 import (
     KnowledgeCommandResultPayload,
 )
 from custom_messages.wire.refusals import HANDLER_FAILED
+from knowledge_base.exporter import (
+    ExportFormat,
+    ExportSizeLimitError,
+    ExportSpace,
+    KnowledgeExportError,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +79,10 @@ REFUSAL_STATUS = {
     "sensitive_content": 422,
     "not_found": 404,
     "invalid_request": 400,
+    "export_too_large": 413,
+    "export_failed": 422,
+    "export_busy": 429,
+    "unexpected_error": 500,
     "knowledge_off": 503,
     "runtime_error": 503,
 }
@@ -103,16 +123,57 @@ REQUEST_REFUSED_TEXT = (
     "if it keeps happening, an administrator can find the reason in the gateway's log."
 )
 NOT_ALLOWED_TEXT = "You cannot open or change this. Only the person whose pages or proposals these are can."
+EXPORT_UNEXPECTED_TEXT = "The knowledge export could not be built. Try again in a moment."
+HEALTH_UNEXPECTED_TEXT = "Wiki Health could not be computed right now. Try again in a moment."
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool_query(raw: str | None, *, default: bool) -> bool | None:
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in _TRUE_VALUES:
+        return True
+    if lowered in _FALSE_VALUES:
+        return False
+    return None
+
+
+def _parse_space_query(raw: str | None) -> ExportSpace | None:
+    if raw is None or not raw.strip():
+        return ExportSpace.TEAM
+    try:
+        return ExportSpace(raw.strip().lower())
+    except ValueError:
+        return None
+
+
+def _parse_format_query(raw: str | None) -> ExportFormat | None:
+    if raw is None or not raw.strip():
+        return ExportFormat.MARKDOWN
+    try:
+        return ExportFormat(raw.strip().lower())
+    except ValueError:
+        return None
 
 
 class WebsiteKnowledgeHandlers:
     """The Knowledge page's routes (module docstring)."""
 
     def __init__(
-        self, *, application: WebsiteGatewayApplication, operations: WebsiteKnowledgeHandlersOperations
+        self,
+        *,
+        application: WebsiteGatewayApplication,
+        operations: WebsiteKnowledgeHandlersOperations,
+        workspace_service: GatewayKnowledgeHealthAndExport | None = None,
     ) -> None:
         self.application = application
         self.operations = operations
+        self.workspace_service = workspace_service or GatewayKnowledgeHealthAndExport(
+            knowledge_provider=lambda: self.application.knowledge
+        )
 
     async def access(self, request: web.Request) -> web.Response:
         """Whether the knowledge base is on, so the Settings rail shows the Knowledge link only then."""
@@ -188,6 +249,116 @@ class WebsiteKnowledgeHandlers:
         route = {"action": action, "contribution_id": request.match_info.get("contribution_id", "")}
         return await self._change(request, route, allowed=DECISION_FIELDS)
 
+    async def health(self, request: web.Request) -> web.Response:
+        """Compute Wiki Health (broken links, orphans, stale pages, open notes, frozen pages)."""
+
+        web_session = self._signed_in(request)
+        context = await self._require_session_context(
+            request, web_session, str(request.query.get("session_key") or "")
+        )
+        space = _parse_space_query(request.query.get("space"))
+        refresh = _parse_bool_query(request.query.get("refresh"), default=False)
+        if space is None or refresh is None:
+            return self._refused("invalid_request", NOT_VALID_TEXT)
+        try:
+            report = await self.workspace_service.health(context, space=space, refresh=refresh)
+        except GatewayKnowledgeRefused as refused:
+            return self._refused_gateway(refused, context=context, action="health")
+        except PermissionError:
+            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
+        except (TeamCommandRefused, TeamServicesUnavailable) as exc:
+            return self._not_decided(
+                str(context.canonical_user_id or ""),
+                KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST),
+                exc,
+            )
+        except Exception:
+            LOGGER.exception(
+                "Unexpected error computing Wiki Health. event=web_knowledge_health_unexpected_error "
+                "person_id=%s space=%s",
+                context.canonical_user_id,
+                space.value,
+            )
+            return self._refused("unexpected_error", HEALTH_UNEXPECTED_TEXT)
+        return self.operations._permission_json_response(report)
+
+    async def export(self, request: web.Request) -> web.Response:
+        """Build and stream an authenticated Knowledge Base ZIP archive (Markdown vault or static HTML)."""
+
+        web_session = self._signed_in(request)
+        context = await self._require_session_context(
+            request, web_session, str(request.query.get("session_key") or "")
+        )
+        fmt = _parse_format_query(request.query.get("format"))
+        space = _parse_space_query(request.query.get("space"))
+        include_archived = _parse_bool_query(request.query.get("include_archived"), default=False)
+        include_notes = _parse_bool_query(request.query.get("include_notes"), default=True)
+        include_history = _parse_bool_query(request.query.get("include_history"), default=False)
+        if (
+            fmt is None
+            or space is None
+            or include_archived is None
+            or include_notes is None
+            or include_history is None
+        ):
+            return self._refused("invalid_request", NOT_VALID_TEXT)
+        if include_history:
+            return self._refused("invalid_request", HISTORY_NOT_SUPPORTED_TEXT)
+        try:
+            result = await self.workspace_service.build_export_zip(
+                context,
+                fmt=fmt,
+                space=space,
+                include_archived=include_archived,
+                include_notes=include_notes,
+            )
+        except GatewayKnowledgeRefused as refused:
+            return self._refused_gateway(refused, context=context, action="export")
+        except PermissionError:
+            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
+        except (TeamCommandRefused, TeamServicesUnavailable) as exc:
+            return self._not_decided(
+                str(context.canonical_user_id or ""),
+                KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST),
+                exc,
+            )
+        except KnowledgeExportBusyError as exc:
+            response = self._refused("export_busy", str(exc))
+            response.headers["Retry-After"] = "5"
+            return response
+        except ExportSizeLimitError as exc:
+            return self._refused("export_too_large", str(exc))
+        except KnowledgeExportError as exc:
+            return self._refused("export_failed", str(exc))
+        except Exception:
+            LOGGER.exception(
+                "Unexpected error building knowledge export. event=web_knowledge_export_unexpected_error "
+                "person_id=%s format=%s space=%s",
+                context.canonical_user_id,
+                fmt.value,
+                space.value,
+            )
+            return self._refused("unexpected_error", EXPORT_UNEXPECTED_TEXT)
+
+        headers = {
+            **download_security_headers(),
+            "Content-Disposition": build_content_disposition(
+                result.filename, disposition="attachment"
+            ),
+            "X-Knowledge-Export-Scope": result.scope,
+            "X-Knowledge-Export-Format": result.format,
+            "X-Knowledge-Export-Page-Count": str(result.page_count),
+            "X-Knowledge-Export-Truncated": "true" if result.truncated else "false",
+            "X-Knowledge-Export-Page-Limit": str(result.page_limit),
+            "X-Knowledge-Export-Total-Available": str(result.total_available_pages),
+            "X-Knowledge-Export-Failed-Reads": str(result.failed_reads),
+        }
+        return web.Response(
+            body=result.zip_bytes,
+            content_type="application/zip",
+            headers=headers,
+        )
+
     # -- shared --------------------------------------------------------------------
 
     def _signed_in(self, request: web.Request) -> WebChatSession:
@@ -221,18 +392,44 @@ class WebsiteKnowledgeHandlers:
             return result
         return self.operations._permission_json_response({"status": "ok", **result.model_dump(mode="json")})
 
+    async def _require_session_context(
+        self, request: web.Request, web_session: WebChatSession, session_key: str
+    ) -> GatewayRouteContextV1:
+        cleaned = session_key.strip()
+        if not cleaned:
+            raise web.HTTPBadRequest(text="session_key is required.")
+        # Checking that the thread is the person's reads the sessions (website_handlers.off_loop).
+        return await asyncio.to_thread(
+            self.operations._permission_api_context, request, web_session, session_key=cleaned
+        )
+
+    def _refused_gateway(
+        self,
+        refused: GatewayKnowledgeRefused,
+        *,
+        context: GatewayRouteContextV1,
+        action: str,
+    ) -> web.Response:
+        LOGGER.info(
+            "A Knowledge page request was refused. event=web_knowledge_refused person_id=%s action=%s code=%s",
+            context.canonical_user_id,
+            action,
+            refused.code,
+        )
+        return self._refused(
+            refused.code,
+            refused.message,
+            review_flags=[flag.model_dump(mode="json") for flag in refused.review_flags],
+            current_revision=refused.current_revision,
+            merged_into=refused.merged_into,
+        )
+
     async def _answer(
         self, request: web.Request, web_session: WebChatSession, session_key: str, fields: Mapping[str, Any]
     ) -> KnowledgeCommandResultPayload | web.Response:
         """The team services' result for one request, or the refusal to send the browser."""
 
-        session_key = session_key.strip()
-        if not session_key:
-            raise web.HTTPBadRequest(text="session_key is required.")
-        # Checking that the thread is the person's reads the sessions (website_handlers.off_loop).
-        context = await asyncio.to_thread(
-            self.operations._permission_api_context, request, web_session, session_key=session_key
-        )
+        context = await self._require_session_context(request, web_session, session_key)
         try:
             payload = KnowledgeCommandPayload.model_validate(dict(fields))
         except ValidationError as exc:
@@ -245,19 +442,7 @@ class WebsiteKnowledgeHandlers:
         try:
             result = await self.application.knowledge.run(context, payload)
         except GatewayKnowledgeRefused as refused:
-            LOGGER.info(
-                "A Knowledge page request was refused. event=web_knowledge_refused person_id=%s action=%s code=%s",
-                context.canonical_user_id,
-                payload.action.value,
-                refused.code,
-            )
-            return self._refused(
-                refused.code,
-                refused.message,
-                review_flags=[flag.model_dump(mode="json") for flag in refused.review_flags],
-                current_revision=refused.current_revision,
-                merged_into=refused.merged_into,
-            )
+            return self._refused_gateway(refused, context=context, action=payload.action.value)
         except PermissionError:
             return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
         except (TeamCommandRefused, TeamServicesUnavailable) as exc:

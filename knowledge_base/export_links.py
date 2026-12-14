@@ -234,14 +234,28 @@ def _escape_wikilink_pipes_text(plain: str) -> str:
     return WIKILINK_RE.sub(_escape_match, plain)
 
 
-def _next_inline_token_pos(segment: str, start: int) -> int:
-    """Return the earliest index of `` ` ``, ``$``, or ``[[`` at or after ``start``, or ``-1``."""
+def _next_cached_inline_token_pos(
+    segment: str,
+    start: int,
+    next_pos: dict[str, int],
+) -> int:
+    """Return the earliest index of `` ` ``, ``$``, or ``[[`` at/after ``start``, updating ``next_pos`` (C37).
+
+    ``next_pos`` caches the next known index per marker (``-2`` uninitialized,
+    ``-1`` absent for the remainder of ``segment``), so a missing marker is
+    searched only once instead of rescanning to the end of a long paragraph.
+    """
 
     best = -1
     for needle in ("`", "$", "[["):
-        idx = segment.find(needle, start)
-        if idx != -1 and (best == -1 or idx < best):
-            best = idx
+        pos = next_pos[needle]
+        if pos == -1:
+            continue
+        if pos < start:
+            pos = segment.find(needle, start)
+            next_pos[needle] = pos
+        if pos != -1 and (best == -1 or pos < best):
+            best = pos
     return best
 
 
@@ -321,15 +335,16 @@ def _transform_non_fence_segment(
     segment: str,
     replace_plain: Callable[[str], str],
 ) -> str:
-    """Apply ``replace_plain`` outside inline code/math spans and escaped ``\\[[`` (C32, C35, C36)."""
+    """Apply ``replace_plain`` outside inline code/math spans and escaped ``\\[[`` (C32, C35, C36, C37)."""
 
     parts: list[str] = []
     plain_start = 0
     scan = 0
     length = len(segment)
     backtick_runs: dict[int, list[int]] | None = None
+    next_pos: dict[str, int] = {"`": -2, "$": -2, "[[": -2}
     while scan < length:
-        special = _next_inline_token_pos(segment, scan)
+        special = _next_cached_inline_token_pos(segment, scan, next_pos)
         if special == -1:
             break
         if segment[special] == "`" and backtick_runs is None:
@@ -349,7 +364,7 @@ def _transform_non_fence_segment(
 
 
 def _split_table_row_cells(row: str) -> list[str]:
-    """Split a GFM table row on unescaped ``|`` without splitting inside ``[[target|label]]`` (C32)."""
+    """Split a GFM table row on unescaped ``|`` without splitting inside ``[[target|label]]`` (C32, C38)."""
 
     cells: list[str] = []
     start = 0
@@ -363,7 +378,9 @@ def _split_table_row_cells(row: str) -> list[str]:
                 if match is not None:
                     pos = match.end()
                     continue
-        if ch == "|" and not _has_odd_preceding_backslashes(row, pos):
+        # GFM / markdown-it treats '|' in a table row as escaped whenever the immediately
+        # preceding character is '\', regardless of backslash parity (C38).
+        if ch == "|" and (pos == 0 or row[pos - 1] != "\\"):
             cells.append(row[start:pos])
             start = pos + 1
         pos += 1

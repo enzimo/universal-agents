@@ -136,6 +136,7 @@ class GatewayKnowledgePages:
         blobs: BlobStore | None = None,
         max_body_chars: int = 500_000,
         max_note_chars: int = 50_000,
+        team_id: str = "team",
     ) -> None:
         self._team_commands = team_commands
         self._references = references
@@ -144,6 +145,13 @@ class GatewayKnowledgePages:
         self._blobs = blobs
         self._max_body_chars = int(max_body_chars)
         self._max_note_chars = int(max_note_chars)
+        self._team_id = str(team_id or "team")
+
+    @property
+    def team_id(self) -> str:
+        """Team identifier for knowledge metadata such as export manifests."""
+
+        return self._team_id
 
     @property
     def enabled(self) -> bool:

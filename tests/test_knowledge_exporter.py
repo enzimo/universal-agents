@@ -1147,12 +1147,36 @@ def test_trailing_whitespace_fences_and_page_render_error_wrapping(
     assert "team/broken-render-page" in caplog.text
     monkeypatch.undo()
 
-    # ExportSizeLimitError still propagates directly without being re-wrapped as a render error.
+    # ExportSizeLimitError raised inside the wrapped render call propagates directly without re-wrapping (C39).
+    monkeypatch.setattr(
+        html_mod,
+        "_render_page_html",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ExportSizeLimitError(64, "too big")),
+    )
+    with pytest.raises(ExportSizeLimitError, match="too big"):
+        render_export_files(failing_bundle, ExportOptions(format=ExportFormat.HTML))
+    monkeypatch.undo()
+
+    # ExportSizeLimitError in _add also propagates directly.
     with pytest.raises(ExportSizeLimitError):
         render_export_files(
             failing_bundle,
             ExportOptions(format=ExportFormat.HTML, max_uncompressed_bytes=64),
         )
+
+    # Markdown vault per-page render errors also wrap with '<space>/<slug>' (C39).
+    import knowledge_base.exporter as exporter_mod
+
+    monkeypatch.setattr(
+        exporter_mod,
+        "_render_markdown_page",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom in vault")),
+    )
+    with caplog.at_level("ERROR", logger="knowledge_base.exporter"):
+        with pytest.raises(KnowledgeExportError, match=r"Could not render team/broken-render-page: boom in vault"):
+            render_export_files(failing_bundle, ExportOptions(format=ExportFormat.MARKDOWN))
+    assert "knowledge_export_vault_render_failed" in caplog.text
+    monkeypatch.undo()
 
 
 def test_html_export_line_endings_parity_and_stale_layout_guard(caplog: pytest.LogCaptureFixture) -> None:
@@ -1260,12 +1284,32 @@ def test_wikilink_edge_cases_and_indexed_backtick_scanner_parity() -> None:
     escaped_page = _page("escaped-link", "Escaped Link", r"Write \[[roadmap]] to link a page.")
     header_link_page = _page("header-link", "Header Link", "[[roadmap|Plan]]\n| --- | --- |\n| a | b |")
     ticks_page = _page("many-ticks", "Many Ticks", f"{unmatched_ticks} see [[roadmap]].")
+    dollars_page = _page("many-dollars", "Many Dollars", ("$ " * 5000) + "see [[roadmap]].")
+    code_spans_page = _page("many-code-spans", "Many Code Spans", ("`a` " * 5000) + "see [[roadmap]].")
+    escaped_ticks_page = _page("many-escaped-ticks", "Many Escaped Ticks", (r"\` " * 5000) + "see [[roadmap]].")
+    table_even_slashes_page = _page(
+        "table-even-slashes",
+        "Table Even Slashes",
+        "| Col |\n| --- |\n| `x \\\\| [[roadmap]]` |",
+    )
 
     bundle = ExportBundle(
         team_id=TEAM,
         space=ExportSpace.TEAM,
         exported_at_utc="2026-10-10T12:00:00Z",
-        pages=(pricing_us, pricing_ca, roadmap, currency_page, escaped_page, header_link_page, ticks_page),
+        pages=(
+            pricing_us,
+            pricing_ca,
+            roadmap,
+            currency_page,
+            escaped_page,
+            header_link_page,
+            ticks_page,
+            dollars_page,
+            code_spans_page,
+            escaped_ticks_page,
+            table_even_slashes_page,
+        ),
     )
 
     vault_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN))
@@ -1295,10 +1339,22 @@ def test_wikilink_edge_cases_and_indexed_backtick_scanner_parity() -> None:
     assert '<a class="wikilink" href="roadmap.html">Plan</a>' in header_html
     assert "Header Link" in roadmap_html
 
-    # 4. Many distinct unmatched backtick runs still resolve trailing wikilink linearly.
-    assert "[[team/roadmap|roadmap]]" in vault_files["team/many-ticks.md"].decode("utf-8")
-    assert '<a class="wikilink" href="roadmap.html">roadmap</a>' in html_files["pages/team/many-ticks.html"].decode("utf-8")
-    assert "Many Ticks" in roadmap_html
+    # 4. Many distinct backtick runs, repeated '$ ', '`a` ', and escaped backticks resolve trailing wikilink linearly (C36, C37).
+    for slug, title in (
+        ("many-ticks", "Many Ticks"),
+        ("many-dollars", "Many Dollars"),
+        ("many-code-spans", "Many Code Spans"),
+        ("many-escaped-ticks", "Many Escaped Ticks"),
+    ):
+        assert "[[team/roadmap|roadmap]]" in vault_files[f"team/{slug}.md"].decode("utf-8")
+        assert '<a class="wikilink" href="roadmap.html">roadmap</a>' in html_files[f"pages/team/{slug}.html"].decode("utf-8")
+        assert title in roadmap_html
+
+    # 5. Table row code span with two backslashes before pipe stays code with no link (C38).
+    assert "`x \\\\| [[roadmap]]`" in vault_files["team/table-even-slashes.md"].decode("utf-8")
+    table_even_html = html_files["pages/team/table-even-slashes.html"].decode("utf-8")
+    assert 'href="roadmap.html"' not in table_even_html
+    assert "Table Even Slashes" not in roadmap_html
 
 
 def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(

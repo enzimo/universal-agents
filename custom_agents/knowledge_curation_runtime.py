@@ -38,13 +38,18 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import SystemScheduleKind
 from knowledge_base.records import ActivityReport, RecentFreeze
-from knowledge_base.vocabulary import LOWEST_REVISION_MILESTONE, ContributionStatus, KnowledgeSpace
+from knowledge_base.vocabulary import (
+    DEFAULT_STALE_DAYS,
+    LOWEST_REVISION_MILESTONE,
+    ContributionStatus,
+    KnowledgeSpace,
+)
 
 logger = logging.getLogger(__name__)
 
 _COUNT_LIMIT = 100
 _ACTIVITY_HOURS = 24
-_STALE_DAYS = 180
+_STALE_DAYS = DEFAULT_STALE_DAYS
 # Refused knowledge writes by one agent type in a day that administrators hear
 # about. A fixed number, not a setting: a new configuration setting changes the
 # settings section of the team transfer, and nobody has needed to tune this.

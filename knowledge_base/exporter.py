@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import stat
 import zipfile
 from collections.abc import Callable, Mapping
@@ -20,10 +21,16 @@ from typing import Any
 
 import yaml
 
-from knowledge_base.export_errors import ExportSizeLimitError, KnowledgeExportError
+from knowledge_base.export_errors import (
+    ExportSizeLimitError,
+    KnowledgeExportError,
+    wrap_page_render_error,
+)
 from knowledge_base.export_html import render_static_html_files
 from knowledge_base.export_links import PageTarget, rewrite_vault_wikilinks
 from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
+
+LOGGER = logging.getLogger(__name__)
 
 EXPORTER_ID = "universal-agents-knowledge-export"
 EXPORT_SCHEMA_VERSION = 1
@@ -328,6 +335,58 @@ def _render_markdown_revision(
     return f"{front_matter}{body}\n"
 
 
+def _render_vault_page_bytes(
+    page: ExportPage,
+    *,
+    vault_paths: Mapping[PageTarget, str],
+    redirects: Mapping[PageTarget, PageTarget],
+    include_notes: bool,
+) -> bytes:
+    try:
+        rendered = _render_markdown_page(
+            page,
+            vault_paths=vault_paths,
+            redirects=redirects,
+            include_notes=include_notes,
+        )
+    except KnowledgeExportError:
+        raise
+    except Exception as exc:
+        raise wrap_page_render_error(
+            f"{page.space.value}/{page.slug}",
+            exc,
+            logger=LOGGER,
+            event="knowledge_export_vault_render_failed",
+        ) from exc
+    return rendered.encode("utf-8")
+
+
+def _render_vault_revision_bytes(
+    page: ExportPage,
+    rev: ExportRevision,
+    *,
+    vault_paths: Mapping[PageTarget, str],
+    redirects: Mapping[PageTarget, PageTarget],
+) -> bytes:
+    try:
+        rendered = _render_markdown_revision(
+            page,
+            rev,
+            vault_paths=vault_paths,
+            redirects=redirects,
+        )
+    except KnowledgeExportError:
+        raise
+    except Exception as exc:
+        raise wrap_page_render_error(
+            f"{page.space.value}/{page.slug}@rev-{rev.revision}",
+            exc,
+            logger=LOGGER,
+            event="knowledge_export_vault_render_failed",
+        ) from exc
+    return rendered.encode("utf-8")
+
+
 def render_markdown_vault_files(
     bundle: ExportBundle,
     *,
@@ -352,24 +411,24 @@ def render_markdown_vault_files(
         stem = vault_paths[(page.space, page.slug)]
         _add(
             f"{stem}.md",
-            _render_markdown_page(
+            _render_vault_page_bytes(
                 page,
                 vault_paths=vault_paths,
                 redirects=bundle.redirects,
                 include_notes=bundle.include_notes,
-            ).encode("utf-8"),
+            ),
         )
         if bundle.include_history:
             for rev in page.revisions:
                 hist_path = f"_history/{page.space.value}/{page.slug}/rev-{rev.revision:04d}.md"
                 _add(
                     hist_path,
-                    _render_markdown_revision(
+                    _render_vault_revision_bytes(
                         page,
                         rev,
                         vault_paths=vault_paths,
                         redirects=bundle.redirects,
-                    ).encode("utf-8"),
+                    ),
                 )
     return files
 

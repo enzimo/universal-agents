@@ -311,6 +311,38 @@
           "target_slug": "roadmap"
         }
       ]
+    },
+    {
+      "name": "table_row_code_span_even_backslashes_before_pipe",
+      "source_space": "team",
+      "text": "| Col |\n| --- |\n| `x \\\\| [[roadmap]]` |",
+      "expected_links": []
+    }
+  ],
+  "known_limits": [
+    {
+      "name": "wikilink_inside_url",
+      "source_space": "team",
+      "text": "<http://example.com/[[roadmap]]> and [doc](http://example.com/[[roadmap]])",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink and rewrites it inside vault URLs.",
+      "renderer_behavior": "Renders an ordinary HTML link with no wikilink element.",
+      "note": "Documented known limit (C38): scanner does not parse full Markdown link/autolink URL syntax."
+    },
+    {
+      "name": "wikilink_inside_image_alt",
+      "source_space": "team",
+      "text": "![[roadmap]](picture.png) and ![[roadmap]][ref]\n\n[ref]: picture.png",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink.",
+      "renderer_behavior": "Parses Markdown image syntax rather than a wikilink.",
+      "note": "Documented known limit (C38): scanner does not parse Markdown image syntax."
+    },
+    {
+      "name": "wikilink_in_extra_table_column",
+      "source_space": "team",
+      "text": "| A |\n| --- |\n| one | [[roadmap]] |",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink.",
+      "renderer_behavior": "Drops cells beyond the header column count per GFM, so HTML shows nothing.",
+      "note": "Documented known limit (C38): scanner splits table rows without tracking header column counts."
     }
   ]
 }
