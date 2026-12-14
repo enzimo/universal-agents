@@ -535,8 +535,8 @@ async def test_broker_dispatches_exact_hosted_operation_through_final_mcp_pep(
     gate_checks = []
     check_async = gate.check_async
 
-    async def recording_check(caller, resolution, context):
-        result = await check_async(caller, resolution, context)
+    async def recording_check(caller, resolution, context, *, arguments=None):
+        result = await check_async(caller, resolution, context, arguments=arguments)
         gate_checks.append(result)
         return result
 

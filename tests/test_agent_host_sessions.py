@@ -48,7 +48,8 @@ class _Identity:
         self.installation = "install_one"
         self.sessions = dict(sessions or {})
 
-    def with_session(self, agent: str, session: str) -> "_Identity":
+    def with_session(self, agent: str, session: str, *, record: Any = None) -> "_Identity":
+        del record
         return _Identity(self.certificate.agent_types, {**self.sessions, agent: session})
 
     def without_session(self, agent: str) -> "_Identity":
@@ -65,6 +66,10 @@ class _Trust:
     def add(self, data: bytes, *, now: datetime) -> bool:
         self.added.append(data)
         return True
+
+    def agent_session(self, installation: str, team: str, session: str) -> None:
+        del installation, team, session
+        return None
 
 
 class _Subscription:

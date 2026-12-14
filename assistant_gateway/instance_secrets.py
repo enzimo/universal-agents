@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import shlex
 from typing import Iterable, Mapping
+from urllib.parse import urlsplit
 
 from assistant_gateway.config import GatewayInstanceConfig
 from env_secrets import get_env_with_file_fallback, materialize_secret_file_envs
@@ -81,7 +82,12 @@ class SecretRequirement:
 
 
 def uses_local_nats_endpoint(config: GatewayInstanceConfig, env: Mapping[str, str]) -> bool:
-    """Whether ``config`` overlaid with ``NATS_DECISION_ENV_NAMES`` from ``env`` targets a local NATS server."""
+    """Whether ``config`` overlaid with ``NATS_DECISION_ENV_NAMES`` from ``env`` targets a local NATS server.
+
+    Raises ``ValueError`` when a configured NATS endpoint cannot be parsed (without echoing
+    the raw URL, which may carry credentials), so team-transfer validation refuses unreadable
+    destination addresses before writing anything.
+    """
 
     explicit_servers = split_nats_servers(env.get(ENV_NATS_SERVERS))
     explicit_url = split_nats_servers(env.get(ENV_NATS_URL))
@@ -91,6 +97,11 @@ def uses_local_nats_endpoint(config: GatewayInstanceConfig, env: Mapping[str, st
         configured_servers = list(getattr(config.transport, "nats_servers", []) or [])
         configured_url = str(getattr(config.transport, "nats_url", "") or "").strip()
         endpoints = configured_servers or ([configured_url] if configured_url else [])
+    for endpoint in endpoints:
+        candidate = str(endpoint or "").strip()
+        parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+        if not (parsed.hostname or "").strip():
+            raise ValueError("NATS endpoint is missing a readable host.")
     return bool(endpoints) and all(is_local_nats_endpoint(endpoint) for endpoint in endpoints)
 
 

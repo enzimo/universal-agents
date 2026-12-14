@@ -117,6 +117,11 @@ tools:
       - review proposed changes to team knowledge pages
       - merge two duplicate wiki pages
       - find broken links and stale pages in the knowledge base
+  fn:knowledge_publish:
+    queries:
+      - publish team knowledge pages directly without review
+      - let agents publish changes to team knowledge pages without proposing each edit
+      - approve publishing team knowledge pages without waiting for review
   fn:local_context:
     queries:
       - look at the image the person uploaded
