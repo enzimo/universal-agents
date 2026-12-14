@@ -1655,6 +1655,14 @@ class Protocol1CustodyCoordinator:
             decoded.custody_window,
             connection_class=host_connection_class,
         )
+        window_guard = getattr(self, "_custody_window_guard", None)
+        if window_guard is not None:
+            window_guard.on_custody_confirmed(
+                task_id=decoded.task_id,
+                custody_token=decoded.custody_token,
+                sequence=decoded.sequence,
+                custody_window=decoded.custody_window,
+            )
         remote_decider = getattr(self, "_remote_access_decider", None)
         if decoded.access_list is not None and remote_decider is not None:
             auth_token = verified.authority.token if verified.authority is not None else None
@@ -1822,6 +1830,13 @@ class Protocol1CustodyCoordinator:
 
     async def handle_custody_moved(self, decoded: DecodedCustodyMoved) -> str:
         """Apply (or buffer) a verified ``custody.moved`` frame from ``team_services``."""
+
+        window_guard = getattr(self, "_custody_window_guard", None)
+        if window_guard is not None:
+            window_guard.on_custody_moved(
+                task_id=decoded.task_id,
+                sequence=decoded.sequence,
+            )
 
         settled_takeover: Optional[PendingCustodyTakeover] = None
         async with self._task_lock(decoded.task_id):

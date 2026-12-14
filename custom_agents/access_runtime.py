@@ -976,6 +976,37 @@ def _decide_call_outcome(
     resolution = catalog.resolve_function(function, arguments)
     if not access.enabled or decided_elsewhere(catalog, function, resolution):
         return None
+    window_guard = getattr(agent, "_custody_window_guard", None)
+    if window_guard is not None:
+        from custom_tools.runtime_context import active_task_context
+
+        guarded_task_id, _guarded_meta = active_task_context(agent)
+        if guarded_task_id:
+            tool_def = catalog.tools.get(resolution.tool_id)
+            window_check = window_guard.check_action(
+                guarded_task_id,
+                tool_id=resolution.tool_id,
+                fresh_check=bool(tool_def.fresh_check) if tool_def is not None else False,
+            )
+            if not window_check.allowed:
+                return _CallDecisionOutcome(
+                    decision=AccessDecisionV1(
+                        allowed=False,
+                        tool_id=resolution.tool_id,
+                        operation=resolution.operation,
+                        level=resolution.level,
+                        reason=window_check.reason,
+                        next_step=(
+                            "Wait until team services send a renewed custody confirmation."
+                            if window_check.hold_until_renewed
+                            else "Stop work on this task because custody has moved."
+                        ),
+                    ),
+                    task_id=guarded_task_id,
+                    identity_key=None,
+                    operation_id=operation_id,
+                    refusal_reason_code=window_check.code,
+                )
     remote_decider = getattr(agent, "_remote_access_decider", None)
     if remote_decider is not None:
         from access_control.action_binding import compute_action_digest
