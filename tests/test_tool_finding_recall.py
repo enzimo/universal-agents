@@ -25,6 +25,10 @@ TOP = 10
 
 
 def _catalog_and_queries():
+    # Ensure the trusted tool registry has populated ``custom_tools.tool_lookup``
+    # so ranking uses real tool descriptions even when this file runs standalone.
+    import custom_tools.registry  # noqa: F401
+
     catalog = load_catalog()
     tools = yaml.safe_load(QUERIES.read_text(encoding="utf-8"))["tools"]
     candidates = [

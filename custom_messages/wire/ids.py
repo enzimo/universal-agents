@@ -15,13 +15,21 @@ Used by the launcher's id check at the first start of 0.10
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from custom_messages.wire.models import AgentId, AgentType, TeamId
-
 _ALLOWED_CHARACTERS: Final = "letters, digits, '-' and '_', starting with a letter or digit"
+
+
+@lru_cache(maxsize=8)
+def _wire_id_adapter(model_name: str) -> TypeAdapter[str]:
+    """Load the generated wire type lazily so CLI runs reading only ``cap`` do not import ``wire.models``."""
+
+    from custom_messages.wire import models
+
+    return TypeAdapter(getattr(models, model_name))
 
 
 @dataclass(frozen=True)
@@ -30,7 +38,11 @@ class IdRule:
 
     what: str
     cap: int
-    adapter: TypeAdapter[str]
+    model_name: str
+
+    @property
+    def adapter(self) -> TypeAdapter[str]:
+        return _wire_id_adapter(self.model_name)
 
     def fits(self, value: str) -> bool:
         try:
@@ -49,8 +61,8 @@ class IdRule:
         return f"has characters protocol 1 does not allow; it allows {_ALLOWED_CHARACTERS}"
 
 
-TEAM_ID: Final = IdRule("team id", 24, TypeAdapter(TeamId))
-AGENT_TYPE: Final = IdRule("agent type", 25, TypeAdapter(AgentType))
-AGENT_ID: Final = IdRule("agent id", 32, TypeAdapter(AgentId))
+TEAM_ID: Final = IdRule("team id", 24, "TeamId")
+AGENT_TYPE: Final = IdRule("agent type", 25, "AgentType")
+AGENT_ID: Final = IdRule("agent id", 32, "AgentId")
 
 __all__ = ["AGENT_ID", "AGENT_TYPE", "TEAM_ID", "IdRule"]
