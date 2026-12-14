@@ -94,6 +94,33 @@ def _is_missing_sqlite_file_error(exc: Exception) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and "unable to open database file" in str(exc).lower()
 
 
+def _is_readonly_sqlite_error(exc: Exception) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and "readonly database" in str(exc).lower()
+
+
+def _sqlite_open_error_message(storage_settings: StorageSettings) -> str:
+    """Distinguish a missing SQLite file from an existing file the caller cannot read (C31)."""
+
+    sqlite_path = storage_settings.sqlite_path
+    if storage_settings.backend == "sqlite" and sqlite_path:
+        path = Path(sqlite_path).expanduser()
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            return (
+                f"Cannot read the knowledge database at {path}: permission denied. "
+                "Run the command as the user that owns the instance files."
+            )
+        else:
+            return (
+                f"Cannot read the knowledge database at {path}: permission denied. "
+                "Run the command as the user that owns the instance files."
+            )
+    return "The knowledge database file was not found yet. Start the instance once before exporting."
+
+
 def _bundle_from_snapshot(
     snapshot: KnowledgeExportSnapshot,
     *,
@@ -202,8 +229,11 @@ def collect_export_bundle_from_storage(
         raise
     except Exception as exc:
         if _is_missing_sqlite_file_error(exc):
+            raise KnowledgeExportError(_sqlite_open_error_message(storage_settings)) from exc
+        if _is_readonly_sqlite_error(exc):
             raise KnowledgeExportError(
-                "The knowledge database file was not found yet. Start the instance once before exporting."
+                "The database folder must be writable when the instance is stopped; "
+                "run the command as the owner of the instance files or mount the data folder writable."
             ) from exc
         if _is_schema_incompatible_error(exc):
             raise KnowledgeExportError(
@@ -388,7 +418,9 @@ def _check_directory_target(output_dir: Path, *, overwrite: bool) -> _ExistingTa
         raise KnowledgeExportError(f"Refusing to write export to symbolic link: {output_dir}")
     if not stat.S_ISDIR(info.st_mode):
         raise KnowledgeExportError(f"Output path exists and is not a directory: {output_dir}")
-    if not any(output_dir.iterdir()):
+    with os.scandir(output_dir) as entries:
+        has_non_metadata_entries = any(not _is_ignored_os_metadata_file(entry) for entry in entries)
+    if not has_non_metadata_entries:
         return _ExistingTargetPlan(replace_existing=True, preserve_obsidian=False)
     if not overwrite:
         raise KnowledgeExportError(

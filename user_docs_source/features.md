@@ -365,7 +365,8 @@ Exported folders and files use restricted permissions (`0700` for folders and `0
 files) and are owned by the user the container runs as (usually `root`). On a Linux host,
 pass `--user "$(id -u):$(id -g)"` to `docker exec` (if that user can read `/data`) or
 change the exported folder's owner on the host with `chown` before opening it as your
-normal account.
+normal account. When the instance is stopped, the database folder must be writable; run the
+command as the owner of the instance files or mount the data folder writable.
 
 - **Personal pages**: pass `--space personal --person-id <id>` or `--space all --person-id <id>`.
   Run `/user list` in chat to find a person's ID.

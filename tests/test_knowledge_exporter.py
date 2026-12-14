@@ -1,4 +1,4 @@
-"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C27)."""
+"""Tests for the open-format Knowledge Base exporter (A1, C06–C19, C21–C32)."""
 
 from __future__ import annotations
 
@@ -849,6 +849,28 @@ def test_write_export_directory_marker_permissions_and_failure_preservation(
     with pytest.raises(KnowledgeExportError, match=".DS_Store"):
         write_export_directory({"README.md": b"v3"}, export_dir, overwrite=True)
 
+    # 8. Fresh destination folder holding only .DS_Store is treated as empty (C31),
+    # while a folder holding only a symlink named .DS_Store is still refused.
+    finder_only = tmp_path / "finder_only"
+    finder_only.mkdir()
+    (finder_only / ".DS_Store").write_bytes(b"finder")
+    write_export_directory({"README.md": b"first"}, finder_only, overwrite=False)
+    assert (finder_only / "README.md").read_bytes() == b"first"
+    assert not (finder_only / ".DS_Store").exists()
+
+    finder_only_overwrite = tmp_path / "finder_only_overwrite"
+    finder_only_overwrite.mkdir()
+    (finder_only_overwrite / ".DS_Store").write_bytes(b"finder")
+    write_export_directory({"README.md": b"first"}, finder_only_overwrite, overwrite=True)
+    assert (finder_only_overwrite / "README.md").read_bytes() == b"first"
+    assert not (finder_only_overwrite / ".DS_Store").exists()
+
+    symlink_only = tmp_path / "symlink_only"
+    symlink_only.mkdir()
+    (symlink_only / ".DS_Store").symlink_to(finder_only / "README.md")
+    with pytest.raises(KnowledgeExportError, match="not empty"):
+        write_export_directory({"README.md": b"nope"}, symlink_only, overwrite=False)
+
 
 def test_zip_writer_rejects_bad_slugs_size_cap_and_symlinks(tmp_path: Path) -> None:
     bad_page = ExportPage(
@@ -931,6 +953,7 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
         updated_at_utc="2026-10-10T12:00:00Z",
         updated_by="Person",
     )
+    nested_list = "\n".join(f"{'  ' * depth}- Level {depth} [[Roadmap]]" for depth in range(12))
     index_page = ExportPage(
         space=KnowledgeSpace.TEAM,
         slug="index-table",
@@ -945,7 +968,8 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
             "| [[roadmap|Team plan]] | ops | 2 |\n"
             "| [[roadmap\\|Escaped plan]] | ops | 3 |\n"
             "plain line\n"
-            "| [[roadmap|After plain]] | ops | 4 |\n\n"
+            "| [[roadmap|After plain]] | ops | 4 |\n"
+            "| use ` | [[roadmap|Across ticks]] | another ` |\n\n"
             "| [[roadmap|Header Plan]] | Note |\n"
             "| --- | --- |\n"
             "| item | ok |\n\n"
@@ -953,6 +977,9 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
             "- use ` as quote\n"
             "- see [[Roadmap]]\n"
             "- another ` here\n\n"
+            f"{nested_list}\n\n"
+            "Math stays verbatim: $\\mathbb{Z}[[roadmap]]$ and block:\n\n"
+            "$$\n[[Roadmap]]\n$$\n\n"
             "Indented code example:\n\n"
             "    | a | b |\n"
             "    | --- | --- |\n"
@@ -971,20 +998,25 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
         pages=(roadmap, index_page),
     )
 
-    # Markdown vault escapes alias pipes on table rows (including after plain lines & headers),
-    # resolves links across stray list backticks, and leaves indented code blocks untouched (C16, C25).
+    # Markdown vault escapes alias pipes on table rows (including after plain lines, headers,
+    # and stray cell backticks), rewrites all 12 nested list levels, and leaves math & indented code untouched.
     vault_files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN))
     vault_md = vault_files["team/index-table.md"].decode("utf-8")
     assert "| [[team/roadmap\\|Roadmap]] | ops | 1 |" in vault_md
     assert "| [[team/roadmap\\|Team plan]] | ops | 2 |" in vault_md
     assert "| [[team/roadmap\\|Escaped plan]] | ops | 3 |" in vault_md
     assert "| [[team/roadmap\\|After plain]] | ops | 4 |" in vault_md
+    assert "| use ` | [[team/roadmap\\|Across ticks]] | another ` |" in vault_md
     assert "| [[team/roadmap\\|Header Plan]] | Note |" in vault_md
     assert "- see [[team/roadmap|Roadmap]]" in vault_md
+    for depth in range(12):
+        assert f"- Level {depth} [[team/roadmap|Roadmap]]" in vault_md
+    assert "$\\mathbb{Z}[[roadmap]]$" in vault_md
+    assert "$$\n[[Roadmap]]\n$$" in vault_md
     assert "    | [[roadmap|Code literal]] | z |" in vault_md
 
-    # Static HTML keeps exact cell counts, renders links, preserves indented code verbatim,
-    # populates backlinks, and uses CSS classes instead of inline styles (C16, C21, C25).
+    # Static HTML keeps exact cell counts, preserves all 12 nested list levels and math verbatim,
+    # populates backlinks, and uses CSS classes instead of inline styles (C16, C21, C25, C29, C32).
     html_files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
     page_html = html_files["pages/team/index-table.html"].decode("utf-8")
     assert "style=" not in page_html
@@ -993,6 +1025,10 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
     assert 'class="align-right"' in page_html
     assert "| [[roadmap|Code literal]] | z |" in page_html
     assert "[[roadmap\\|Code literal]]" not in page_html
+    for depth in range(12):
+        assert f"Level {depth} " in page_html
+    assert '<code class="offline-inline-math" title="LaTeX math">\\mathbb{Z}[[roadmap]]</code>' in page_html
+    assert '<code class="language-latex">[[Roadmap]]</code>' in page_html
     roadmap_html = html_files["pages/team/roadmap.html"].decode("utf-8")
     assert "Index Table" in roadmap_html
 
@@ -1019,8 +1055,28 @@ def test_table_wikilinks_and_column_alignment_in_vault_and_html() -> None:
 
     inspector = _TableInspector()
     inspector.feed(page_html)
-    assert inspector.rows == [3, 3, 3, 3, 3, 3, 2, 2]
-    assert inspector.wikilink_hrefs == ["roadmap.html"] * 6
+    assert inspector.rows == [3, 3, 3, 3, 3, 3, 3, 2, 2]
+    assert inspector.wikilink_hrefs == ["roadmap.html"] * 19
+
+
+def test_many_linked_images_in_one_paragraph_render_linearly_without_nested_anchors() -> None:
+    """Linear linked-image tagging handles hundreds of images in one paragraph without quadratic cost (C30)."""
+
+    count = 300
+    body = " ".join(
+        f"[![badge {i}](https://ci.example.com/b{i}.svg)](https://ci.example.com/r{i})"
+        for i in range(count)
+    )
+    rendered = render_markdown_to_static_html(
+        body,
+        source_space=KnowledgeSpace.TEAM,
+        current_rel="pages/team/badges.html",
+        html_paths={},
+        redirects={},
+    )
+    assert rendered.count('<span class="offline-image-inline">Image: badge ') == count
+    assert "<img" not in rendered
+    assert 'class="offline-image-link"' not in rendered
 
 
 def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(
@@ -1179,6 +1235,52 @@ def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(
             assert "Cannot write" not in proc_read.stderr
         finally:
             unreadable_cfg.chmod(0o600)
+
+        # 2b. Unreadable database file reports permission denied, not "not found yet" (C31).
+        db_path = Path(config.manager_storage_settings.sqlite_path)
+        db_mode_before = stat.S_IMODE(db_path.stat().st_mode)
+        db_path.chmod(0o000)
+        try:
+            proc_db_perm = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "assistant_cli.py"),
+                    "knowledge",
+                    "export",
+                    "--config",
+                    str(config_path),
+                    "--output",
+                    str(tmp_path / "db_perm_out"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_db_perm.returncode != 0
+            assert "Traceback" not in proc_db_perm.stderr
+            assert "permission denied" in proc_db_perm.stderr.lower()
+            assert "not found yet" not in proc_db_perm.stderr.lower()
+        finally:
+            db_path.chmod(db_mode_before)
+
+        # 2c. Cleanly stopped DB (no -wal/-shm side files) in a read-only folder gives actionable guidance (C31).
+        stopped_dir = tmp_path / "stopped_readonly_dir"
+        stopped_dir.mkdir()
+        stopped_db = stopped_dir / "stopped.db"
+        stopped_storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(stopped_db)}})
+        _populate_sample_store(stopped_storage)
+        with sqlite3.connect(stopped_db) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{stopped_db}{suffix}")
+            if side.exists():
+                side.unlink()
+        stopped_dir.chmod(0o500)
+        try:
+            with pytest.raises(KnowledgeExportError, match="must be writable when the instance is stopped"):
+                collect_export_bundle_from_storage(stopped_storage, team_id=TEAM)
+        finally:
+            stopped_dir.chmod(0o700)
 
     # 3. --max-size-mb enforces a configurable cap naming the flag, while offline CLI defaults to unlimited (C18).
     repo = create_knowledge_repository(config.manager_storage_settings)

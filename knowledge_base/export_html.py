@@ -17,15 +17,19 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
-from markdown_it.rules_block import StateBlock
 from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
 from knowledge_base.export_links import (
+    MARKDOWN_MAX_NESTING,
     WIKILINK_RE,
+    MarkdownBlockLayout,
     PageTarget,
+    classify_markdown_blocks,
     extract_wikilinks,
+    match_inline_math_end,
+    math_block_rule,
     parse_wikilink_parts,
     protect_table_wikilinks,
     resolve_redirect_target,
@@ -88,71 +92,10 @@ def html_page_relpath(page: ExportPage) -> str:
     return f"pages/{page.space.value}/{page.slug}.html"
 
 
-def _math_block_rule(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
-    pos = state.bMarks[start_line] + state.tShift[start_line]
-    maximum = state.eMarks[start_line]
-    first = state.src[pos:maximum].strip()
-    if not first.startswith("$$"):
-        return False
-    if first != "$$" and first.endswith("$$") and len(first) > 4:
-        if silent:
-            return True
-        token = state.push("offline_math_block", "div", 0)
-        token.content = first[2:-2].strip()
-        token.map = [start_line, start_line + 1]
-        state.line = start_line + 1
-        return True
-    if first != "$$":
-        return False
-    next_line = start_line + 1
-    found = False
-    while next_line < end_line:
-        line_pos = state.bMarks[next_line] + state.tShift[next_line]
-        line_max = state.eMarks[next_line]
-        if state.src[line_pos:line_max].strip() == "$$":
-            found = True
-            break
-        next_line += 1
-    if not found:
-        return False
-    if silent:
-        return True
-    lines = [
-        state.src[state.bMarks[idx] : state.eMarks[idx]]
-        for idx in range(start_line + 1, next_line)
-    ]
-    token = state.push("offline_math_block", "div", 0)
-    token.content = "\n".join(lines).strip()
-    token.map = [start_line, next_line + 1]
-    state.line = next_line + 1
-    return True
-
-
-def _find_inline_math_end(src: str, start: int, pos_max: int) -> int:
-    end = start
-    while end < pos_max:
-        ch = src[end]
-        if ch == "\n":
-            return -1
-        if ch == "$" and src[end - 1] != "\\":
-            if src[end - 1] in (" ", "\t"):
-                return -1
-            # Standard Pandoc/KaTeX guard so currency amounts like "$5-$10" are not parsed as math.
-            if end + 1 < pos_max and src[end + 1].isdigit():
-                return -1
-            return end
-        end += 1
-    return -1
-
-
 def _inline_math_rule(state: StateInline, silent: bool) -> bool:
     pos = state.pos
-    if state.src[pos] != "$" or (pos > 0 and state.src[pos - 1] == "\\"):
-        return False
-    if pos + 1 >= state.posMax or state.src[pos + 1] in ("$", " ", "\t", "\n"):
-        return False
-    end = _find_inline_math_end(state.src, pos + 1, state.posMax)
-    if end == -1 or end == pos + 1:
+    end = match_inline_math_end(state.src, pos, state.posMax)
+    if end == -1:
         return False
     if not silent:
         token = state.push("offline_math_inline", "code", 0)
@@ -323,7 +266,8 @@ def _make_fence_renderer(default_fence: Any) -> Any:
 
 def _protect_table_wikilinks_core(state: StateCore) -> None:
     if "[[" in state.src and "|" in state.src:
-        state.src = protect_table_wikilinks(state.src)
+        layout = state.env.get("block_layout") if isinstance(state.env, dict) else None
+        state.src = protect_table_wikilinks(state.src, layout=layout)
 
 
 def _rewrite_table_alignment_core(state: StateCore) -> None:
@@ -341,14 +285,20 @@ def _rewrite_table_alignment_core(state: StateCore) -> None:
             token.attrJoin("class", align_class)
 
 
-def _is_inside_link(tokens: Any, idx: int) -> bool:
-    depth = 0
-    for token in tokens[:idx]:
-        if token.type == "link_open":
-            depth += 1
-        elif token.type == "link_close" and depth > 0:
-            depth -= 1
-    return depth > 0
+def _mark_images_inside_links_core(state: StateCore) -> None:
+    """Flag image tokens nested inside links in a single linear pass per inline token (C30)."""
+
+    for token in state.tokens:
+        if token.type != "inline" or not token.children:
+            continue
+        link_depth = 0
+        for child in token.children:
+            if child.type == "link_open":
+                link_depth += 1
+            elif child.type == "link_close" and link_depth > 0:
+                link_depth -= 1
+            elif child.type == "image" and link_depth > 0:
+                child.meta["inside_link"] = True
 
 
 def _make_image_renderer(md: MarkdownIt) -> Any:
@@ -357,7 +307,7 @@ def _make_image_renderer(md: MarkdownIt) -> Any:
         src = str(token.attrGet("src") or "").strip()
         alt = md.renderer.renderInlineAsText(token.children or [], options, env).strip()
         label = f"Image: {alt}" if alt else "Image"
-        if _is_inside_link(tokens, idx):
+        if (token.meta or {}).get("inside_link"):
             return f'<span class="offline-image-inline">{_esc(label)}</span>'
         if is_safe_export_url(src):
             rel_attr = (
@@ -383,15 +333,23 @@ def _make_link_open_renderer(md: MarkdownIt) -> Any:
 
 
 def _build_markdown_renderer() -> MarkdownIt:
-    md = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough")
+    md = (
+        MarkdownIt(
+            "commonmark",
+            {"html": False, "linkify": False, "maxNesting": MARKDOWN_MAX_NESTING},
+        )
+        .enable("table")
+        .enable("strikethrough")
+    )
     md.validateLink = is_safe_export_url
     md.core.ruler.before("block", "ua_protect_table_wikilinks", _protect_table_wikilinks_core)
-    md.block.ruler.before("fence", "offline_math_block", _math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
+    md.block.ruler.before("fence", "offline_math_block", math_block_rule, {"alt": ["paragraph", "reference", "blockquote"]})
     md.inline.ruler.before("link", "wikilink", _wikilink_inline_rule)
     md.inline.ruler.before("link", "offline_math_inline", _inline_math_rule)
     md.core.ruler.after("inline", "ua_callouts", _rewrite_callouts_core)
     md.core.ruler.after("ua_callouts", "ua_tasks", _rewrite_tasks_core)
     md.core.ruler.after("ua_tasks", "ua_table_align", _rewrite_table_alignment_core)
+    md.core.ruler.after("ua_table_align", "ua_mark_linked_images", _mark_images_inside_links_core)
 
     md.renderer.rules["fence"] = _make_fence_renderer(md.renderer.rules.get("fence"))
     md.renderer.rules["image"] = _make_image_renderer(md)
@@ -414,27 +372,32 @@ def render_markdown_to_static_html(
     current_rel: str,
     html_paths: Mapping[PageTarget, str],
     redirects: Mapping[PageTarget, PageTarget],
+    block_layout: MarkdownBlockLayout | None = None,
 ) -> str:
     """Render one knowledge page's Markdown body into safe offline HTML."""
 
-    env = {
+    env: dict[str, Any] = {
         "source_space": source_space,
         "current_rel": current_rel,
         "html_paths": html_paths,
         "redirects": redirects,
     }
+    if block_layout is not None:
+        env["block_layout"] = block_layout
     return _MD_RENDERER.render(body or "", env)
 
 
 def _compute_backlinks(
     bundle: ExportBundle,
     html_paths: Mapping[PageTarget, str],
+    layouts: Mapping[PageTarget, MarkdownBlockLayout] | None = None,
 ) -> dict[PageTarget, list[ExportPage]]:
     backlinks: dict[PageTarget, list[ExportPage]] = {}
     for page in bundle.pages:
         source_key = (page.space, page.slug)
         seen_targets: set[PageTarget] = set()
-        for link in extract_wikilinks(page.space, page.body):
+        page_layout = layouts.get(source_key) if layouts is not None else None
+        for link in extract_wikilinks(page.space, page.body, layout=page_layout):
             resolved = resolve_redirect_target(
                 page.space,
                 (link.target_space, link.target_slug),
@@ -548,6 +511,7 @@ def _render_page_html(
     current_rel: str,
     html_paths: Mapping[PageTarget, str],
     backlinks: list[ExportPage],
+    block_layout: MarkdownBlockLayout | None = None,
 ) -> str:
     current_dir = posixpath.dirname(current_rel)
     index_href = posixpath.relpath("index.html", current_dir)
@@ -558,6 +522,7 @@ def _render_page_html(
         current_rel=current_rel,
         html_paths=html_paths,
         redirects=bundle.redirects,
+        block_layout=block_layout,
     )
     tags_html = "".join(f'<span class="tag">{_esc(tag)}</span>' for tag in page.tags)
     archived_banner = (
@@ -856,7 +821,14 @@ def render_static_html_files(
     html_paths: dict[PageTarget, str] = {
         (page.space, page.slug): html_page_relpath(page) for page in bundle.pages
     }
-    backlinks = _compute_backlinks(bundle, html_paths)
+    # Classify each page's Markdown blocks once so backlink extraction and table-wikilink
+    # protection share the result without retaining bodies after the export returns (C30).
+    block_layouts: dict[PageTarget, MarkdownBlockLayout] = {
+        (page.space, page.slug): classify_markdown_blocks(page.body)
+        for page in bundle.pages
+        if "[[" in page.body
+    }
+    backlinks = _compute_backlinks(bundle, html_paths, block_layouts)
 
     files: dict[str, bytes] = {}
 
@@ -870,13 +842,15 @@ def render_static_html_files(
     _add("assets/wiki.css", _STATIC_WIKI_CSS.encode("utf-8"))
     _add("assets/wiki.js", _STATIC_WIKI_JS.encode("utf-8"))
     for page in bundle.pages:
-        rel = html_paths[(page.space, page.slug)]
+        key = (page.space, page.slug)
+        rel = html_paths[key]
         page_html = _render_page_html(
             bundle,
             page,
             current_rel=rel,
             html_paths=html_paths,
-            backlinks=backlinks.get((page.space, page.slug), []),
+            backlinks=backlinks.get(key, []),
+            block_layout=block_layouts.get(key),
         )
         _add(rel, page_html.encode("utf-8"))
     return files

@@ -187,6 +187,60 @@
       "source_space": "team",
       "text": "Intro text.\n\n    | a | b |\n    | --- | --- |\n    | [[roadmap|Plan]] | z |",
       "expected_links": []
+    },
+    {
+      "name": "deeply_nested_list_12_levels",
+      "source_space": "team",
+      "text": "- L0 [[roadmap]]\n  - L1 [[roadmap]]\n    - L2 [[roadmap]]\n      - L3 [[roadmap]]\n        - L4 [[roadmap]]\n          - L5 [[roadmap]]\n            - L6 [[roadmap]]\n              - L7 [[roadmap]]\n                - L8 [[roadmap]]\n                  - L9 [[roadmap]]\n                    - L10 [[roadmap]]\n                      - L11 [[roadmap]]",
+      "expected_links": [
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"}
+      ]
+    },
+    {
+      "name": "table_row_stray_backticks_across_cells",
+      "source_space": "team",
+      "text": "| a | b | c |\n| --- | --- | --- |\n| use ` | [[roadmap|Plan]] | another ` |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "math_spans_and_blocks_ignored",
+      "source_space": "team",
+      "text": "Series $\\mathbb{Z}[[x]]$ and block:\n\n$$\n[[Roadmap]]\n$$\n\nOutside [[home]] and price $5-$10 for [[budget]].",
+      "expected_links": [
+        {
+          "raw": "[[home]]",
+          "raw_target": "home",
+          "label": "home",
+          "target_space": "team",
+          "target_slug": "home"
+        },
+        {
+          "raw": "[[budget]]",
+          "raw_target": "budget",
+          "label": "budget",
+          "target_space": "team",
+          "target_slug": "budget"
+        }
+      ]
     }
   ]
 }
