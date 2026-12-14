@@ -2432,3 +2432,62 @@ the broker sends Crawl4AI requests and always verifies TLS certificates, and
 crawling uses the Crawl4AI MCP connection. A saved setting that still holds
 its old default is dropped when the file is read; any other value, and either
 variable, stops the start with a message that names it.
+
+## Remote hosts and host pairing
+
+Worker hosts can run on separate machines — including intermittent hosts such as
+laptops — without giving those machines direct access to the team's databases.
+
+### TLS and local NATS leaf servers
+
+Every connection between machines must use TLS (`tls://` or `nats+tls://`);
+plaintext `nats://` addresses are accepted only on loopback (`127.0.0.1` or
+`::1`). On a remote machine, you can run a local NATS leaf server that connects
+to the hub over TLS while local host processes connect to `127.0.0.1`, keeping
+local messaging working during brief network drops.
+
+### Pairing a remote host
+
+When a new remote host joins an installation for the first time, the
+installation authority holds its request in a **pending** state and prints an
+8-character **review code** (for example `W8XE2H62`) derived from the host's
+identity and public key.
+
+Administrators can review and manage hosts in **Gateway Inbox → Hosts** or with
+`assistant_cli hosts`:
+
+- **Approve or deny a pending host:** Match the 8-character review code shown in
+  Gateway Inbox against the remote host's startup output. Before approving, you
+  can narrow the host's allowed teams, roles, agent types, `tools`, and
+  `session_limit`.
+- **Use one-time invites:** Create an invite (`assistant_cli hosts invite` or
+  Gateway Inbox) to pre-authorize a remote host with a bounded lifetime and
+  scope, or require a final confirmation click before issuing its certificate.
+- **Retire a host:** Retiring a host (`assistant_cli hosts retire <runtime>` or
+  Gateway Inbox) immediately revokes its certificates, increments the
+  revocation epoch, and refuses future join attempts under that host name.
+- **TeamLead recommendations:** TeamLead can inspect a pending host join and
+  post a read-only recommendation (`approve` or `deny` with notes) for
+  administrators to review, but an agent can never approve, deny, create
+  invites, or retire hosts.
+
+### Access enforcement and custody windows on remote hosts
+
+Remote hosts decide tool calls locally against three signed inputs:
+
+1. **Host certificate `tools`:** Tools outside the host's approved certificate
+   list are always refused.
+2. **Task `access_list`:** Each delegated task arrives with a signed list of
+   allowed standing grants and one-time approvals for that task. One-time
+   approvals are recorded in a local durable ledger so they cannot be reused
+   after a restart.
+3. **Team `block_list`:** High-impact operations (such as external sends,
+   publishing, deletions, credential changes, unconfined code execution, and
+   access changes) require a fresh block list verified within the last 15
+   minutes; lower-impact operations remain allowed until the block list's
+   24-hour expiry. If a person is disabled or removed, running tasks on remote
+   hosts stop immediately.
+
+Remote tasks also run inside signed **custody windows** so an intermittent host
+that stays disconnected past its deadline cannot commit stale results after the
+team reassigns the work.

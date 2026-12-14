@@ -112,7 +112,7 @@ def render_remote_leaf_server_config(
     *,
     hub_leaf_url: str,
     ca_file: Path,
-    store_dir: Path,
+    store_dir: Optional[Path] = None,
     listen_host: str = "127.0.0.1",
     listen_port: int = 4222,
     credentials_file: Optional[Path] = None,
@@ -120,6 +120,7 @@ def render_remote_leaf_server_config(
     client_key_file: Optional[Path] = None,
     server_name: str = "ua-remote-leaf",
     jetstream_domain: Optional[str] = None,
+    hub_jetstream_domain: Optional[str] = None,
 ) -> str:
     """Render a complete local NATS leaf-node server config for a remote host machine.
 
@@ -127,6 +128,12 @@ def render_remote_leaf_server_config(
     which still work over ``tls://127.0.0.1:<port>``). Local host processes connect to
     ``127.0.0.1:<listen_port>`` so local traffic continues seamlessly even while the TLS
     WAN link to the hub is disconnected.
+
+    Sets ``max_control_line: 32768`` so operator-mode host NATS user JWTs (up to 16 KiB)
+    are accepted on reconnect. When ``hub_jetstream_domain`` is supplied (matching
+    ``jetstream { domain: ... }`` on the hub) and ``store_dir`` is omitted, the leaf adds
+    subject mappings for ``$JS.API.>`` and ``$KV.>`` to ``$JS.<hub_jetstream_domain>.API.>``
+    so remote hosts reach hub JetStream streams and KV buckets transparently.
     """
 
     require_tls_for_remote_nats_endpoints((hub_leaf_url,), allow_loopback_plaintext=False)
@@ -140,14 +147,30 @@ def render_remote_leaf_server_config(
         remote_lines.append(f"      credentials: {_conf_str(credentials_file)}")
     remote_lines.append("      tls {\n" + "\n".join(remote_tls_lines) + "\n      }")
 
-    js_lines = [f"  store_dir: {_conf_str(store_dir)}"]
-    if jetstream_domain:
-        js_lines.append(f"  domain: {_conf_str(jetstream_domain)}")
+    js_block = ""
+    if store_dir is not None:
+        js_lines = [f"  store_dir: {_conf_str(store_dir)}"]
+        if jetstream_domain:
+            js_lines.append(f"  domain: {_conf_str(jetstream_domain)}")
+        js_block = "jetstream {\n" + "\n".join(js_lines) + "\n}\n\n"
+
+    mappings_block = ""
+    if hub_jetstream_domain and store_dir is None:
+        hub_dom = hub_jetstream_domain.strip()
+        if hub_dom:
+            mappings_block = (
+                "mappings {\n"
+                f'  "$JS.API.>": {_conf_str(f"$JS.{hub_dom}.API.>")}\n'
+                f'  "$KV.>": {_conf_str(f"$JS.{hub_dom}.API.$KV.>")}\n'
+                "}\n\n"
+            )
 
     return (
         f"server_name: {_conf_str(server_name)}\n"
-        f"listen: {_conf_str(f'{listen_host}:{listen_port}')}\n\n"
-        f"jetstream {{\n" + "\n".join(js_lines) + "\n}\n\n"
+        f"listen: {_conf_str(f'{listen_host}:{listen_port}')}\n"
+        "max_control_line: 32768\n\n"
+        f"{js_block}"
+        f"{mappings_block}"
         "leafnodes {\n"
         "  remotes = [\n"
         "    {\n" + "\n".join(remote_lines) + "\n    }\n"

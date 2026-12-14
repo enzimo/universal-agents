@@ -237,7 +237,8 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
     hub_conf.write_text(
         f'server_name: "ua-hub"\n'
         f'listen: "127.0.0.1:{hub_port}"\n'
-        f'jetstream {{ store_dir: "{hub_store}" }}\n'
+        f"max_control_line: 32768\n"
+        f'jetstream {{\n  store_dir: "{hub_store}"\n  domain: "hub"\n}}\n'
         + render_hub_tls_leafnode_block(
             cert_file=cert_path,
             key_file=key_path,
@@ -249,20 +250,18 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
     )
 
     leaf_conf = tmp_path / "leaf.conf"
-    leaf_store = tmp_path / "leaf-store"
-    leaf_store.mkdir()
     leaf_conf.write_text(
         render_remote_leaf_server_config(
             hub_leaf_url=f"tls://127.0.0.1:{hub_leaf_port}",
             ca_file=ca_path,
-            store_dir=leaf_store,
             listen_host="127.0.0.1",
             listen_port=leaf_port,
             server_name="ua-remote-leaf",
-            jetstream_domain="edge1",
+            hub_jetstream_domain="hub",
         ),
         encoding="utf-8",
     )
+    assert "max_control_line: 32768" in leaf_conf.read_text(encoding="utf-8")
 
     tls_ctx = build_nats_tls_context(ca_cert_path=ca_path)
     hub_proc = _start_nats_with_config(hub_conf, hub_port)
@@ -271,7 +270,7 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
         hub_nc = await nats.connect(f"tls://127.0.0.1:{hub_port}", tls=tls_ctx, allow_reconnect=False)
         leaf_nc = await nats.connect(f"nats://127.0.0.1:{leaf_port}", allow_reconnect=False)
         try:
-            # 1) Cross-machine traffic flows over the TLS leaf link.
+            # 1) Cross-machine pub/sub and JetStream KV get/put flow transparently over the TLS leaf link.
             got_on_hub = asyncio.Event()
             hub_payloads: list[bytes] = []
 
@@ -288,6 +287,13 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
                     break
                 await asyncio.sleep(0.1)
             assert got_on_hub.is_set() and hub_payloads[-1] == b"hello-over-tls-leaf"
+
+            hub_kv = await hub_nc.jetstream().create_key_value(bucket="UA1_LEAF_TEST")
+            await hub_kv.put("hub_key", b"from-hub")
+            leaf_kv = await leaf_nc.jetstream().key_value("UA1_LEAF_TEST")
+            assert (await leaf_kv.get("hub_key")).value == b"from-hub"
+            await leaf_kv.put("leaf_key", b"from-leaf")
+            assert (await hub_kv.get("leaf_key")).value == b"from-leaf"
 
             # 2) Sever the hub: local traffic on the remote leaf server continues uninterrupted!
             await hub_nc.close()
