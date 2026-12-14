@@ -6867,10 +6867,12 @@ converted by `knowledge_wire.py`), like Settings memories. Two aggregate routes 
 `GET /api/web-chat/knowledge/export` (authenticated Markdown vault or static HTML
 ZIP download) — live in `assistant_gateway/application/knowledge_health.py` and
 fan out bounded `knowledge.list` and `knowledge.read` commands through the same
-`GatewayKnowledgePages` boundary (at most 500 pages for health, 200 pages and
+`GatewayKnowledgePages` boundary (at most 500 pages and 1,000 returned findings
+per category with exact total counts for health, 200 pages and
 100 merged-page redirect lookups for browser export, 6 concurrent reads,
-single-flight per-person health scans with 60-second reuse and a 90-second scan
-timeout, a 50 MiB uncompressed export size limit checked before and while
+single-flight per-person health scans with 60-second reuse, a 90-second scan
+timeout, and a target-bounded link-scan cache of at most 2,048 page revisions
+and 100,000 targets, a 50 MiB uncompressed export size limit checked before and while
 rendering, at most 2 concurrent exports gateway-wide, off-loop link scanning
 and archive rendering, and client-disconnect cancellation that stops worker
 threads and keeps each export slot held until its thread exits). Because `knowledge.read`

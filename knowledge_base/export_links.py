@@ -116,6 +116,13 @@ def match_inline_math_end(src: str, pos: int, pos_max: int) -> int:
     return end
 
 
+def precompile_markdown_parser(md: MarkdownIt) -> None:
+    """Pre-compile every ruler chain at import so concurrent threads never race in ``Ruler.getRules`` (C53)."""
+
+    for ruler in (md.core.ruler, md.block.ruler, md.inline.ruler, md.inline.ruler2):
+        ruler.getRules("")
+
+
 # Block-only CommonMark + GFM table + math-block parser so table rows, fenced/indented
 # code blocks, math blocks, and inline text boundaries agree with the HTML renderer (C25, C29, C32).
 _BLOCK_PARSER = MarkdownIt(
@@ -129,6 +136,7 @@ _BLOCK_PARSER.block.ruler.before(
     {"alt": ["paragraph", "reference", "blockquote"]},
 )
 _BLOCK_PARSER.core.ruler.disable(["inline"])
+precompile_markdown_parser(_BLOCK_PARSER)
 
 PageTarget = tuple[KnowledgeSpace, str]
 

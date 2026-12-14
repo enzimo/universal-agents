@@ -10,6 +10,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import logging
@@ -871,13 +872,33 @@ async def test_health_and_export_link_scans_run_off_loop_and_cache_unchanged_pag
                 max_pause = max(max_pause, now - last)
                 last = now
 
+        # Pause GC across the measurement window so an unrelated full sweep from earlier
+        # tests in the same process does not mask or distort event-loop blocking (C53).
+        gc_was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
         beat = asyncio.create_task(_heartbeat())
         try:
             result = await coro
         finally:
             done = True
             await beat
+            if gc_was_enabled:
+                gc.enable()
         return result, max_pause
+
+    # Shared module-level Markdown parsers pre-compile their rule tables at import (C53).
+    from knowledge_base.export_html import _MD_RENDERER
+    from knowledge_base.export_links import _BLOCK_PARSER
+
+    for parser in (_BLOCK_PARSER, _MD_RENDERER):
+        for ruler in (
+            parser.core.ruler,
+            parser.block.ruler,
+            parser.inline.ruler,
+            parser.inline.ruler2,
+        ):
+            assert ruler.__cache__ is not None
 
     # 1. Health scan over 200 ~4KB pages keeps event-loop pauses under 100 ms.
     health_report, health_pause = await _measure_max_loop_pause(
@@ -1212,6 +1233,93 @@ async def test_real_team_handlers_concurrent_save_reconciliation_and_incomplete_
     assert "page-05" in combo_health_slugs
     assert "page-24" in combo_health_slugs
     assert "page-40" not in combo_health_slugs
+
+    # C51: archive page-40 after 1st LIST, save page-10 after 3rd LIST, save page-24 after 4th LIST.
+    # The merged list must not count the archived page-40 toward the 44 active total and skip page-24.
+    for run_kind in ("health", "export", "export_incomplete"):
+        c51_team = _build_fresh_team(f"team_c51_{run_kind}")
+        c51_real_run = c51_team.pages.run
+        c51_state = {"list_calls": 0}
+
+        async def _run_c51(
+            context, payload, _team=c51_team, _real=c51_real_run, _st=c51_state, _kind=run_kind
+        ):
+            result = await _real(context, payload)
+            if payload.action is KnowledgeCommandAction.LIST and payload.status == "active":
+                _st["list_calls"] += 1
+                if _st["list_calls"] == 1:
+                    _team.service.archive(alice, "team/page-40", base_revision=1, reason="Retired.")
+                elif _st["list_calls"] == 3:
+                    _team.service.write(
+                        alice,
+                        "team/page-10",
+                        DraftInput(
+                            title="Page 10",
+                            page_type="reference",
+                            summary="Saved after 3rd list",
+                            tags=(),
+                            body="Saved after 3rd list.",
+                        ),
+                        base_revision=1,
+                    )
+                elif _st["list_calls"] == 4:
+                    _team.service.write(
+                        alice,
+                        "team/page-24",
+                        DraftInput(
+                            title="Page 24",
+                            page_type="reference",
+                            summary="Saved mid pass 2",
+                            tags=(),
+                            body="Saved mid pass 2.",
+                        ),
+                        base_revision=1,
+                    )
+                elif _st["list_calls"] == 7 and _kind == "export_incomplete":
+                    # Save an unlisted page below offset 20 during the final pass so no pass is clean.
+                    _team.service.write(
+                        alice,
+                        "team/page-01",
+                        DraftInput(
+                            title="Page 01",
+                            page_type="reference",
+                            summary="Saved mid pass 3",
+                            tags=(),
+                            body="Saved mid pass 3.",
+                        ),
+                        base_revision=1,
+                    )
+            return result
+
+        c51_team.pages.run = _run_c51  # type: ignore[method-assign]
+        c51_svc = GatewayKnowledgeHealthAndExport(knowledge=c51_team.pages, now_fn=lambda: NOW_UTC)
+        if run_kind == "health":
+            c51_health = await c51_svc.health(ctx, space=ExportSpace.TEAM, refresh=True)
+            assert c51_health["scanned_pages"] == 44
+            assert c51_health["total_pages"] == 44
+            assert c51_health["partial"] is False
+            assert c51_health["incomplete_listing"] is False
+            c51_slugs = {item["page"] for item in c51_health["orphans"]}
+            assert "page-24" in c51_slugs
+            assert "page-40" not in c51_slugs
+        elif run_kind == "export":
+            c51_exp = await c51_svc.build_export_zip(
+                ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM
+            )
+            assert c51_exp.page_count == 44
+            assert c51_exp.incomplete is False
+            with zipfile.ZipFile(io.BytesIO(c51_exp.zip_bytes)) as zf:
+                names = {n for n in zf.namelist() if n.startswith("team/") and n.endswith(".md")}
+                assert len(names) == 44
+                assert "team/page-24.md" in names
+                assert "team/page-40.md" not in names
+        else:
+            c51_inc = await c51_svc.build_export_zip(
+                ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM
+            )
+            assert c51_inc.incomplete is True
+            with zipfile.ZipFile(io.BytesIO(c51_inc.zip_bytes)) as zf:
+                assert json.loads(zf.read("manifest.json").decode("utf-8"))["incomplete"] is True
 
     # C49 post-read filter: a page archived between listing and reading is dropped from active-only export.
     post_team = _build_fresh_team("team_post_list_archive")
@@ -1628,3 +1736,70 @@ async def test_gateway_export_zip_parity_truncation_concurrency_and_errors(
         assert body_500["error"]["message"] == EXPORT_UNEXPECTED_TEXT
         assert "INTERNAL_SECRET_TRACEBACK_DETAIL" not in json.dumps(body_500)
         assert "web_knowledge_export_unexpected_error" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_wiki_health_caps_findings_and_bounds_link_cache_targets(tmp_path: Path) -> None:
+    """Wiki Health caps returned findings while preserving full counts and bounds link-cache targets (C52)."""
+
+    dead_count = 2_500
+    body = " ".join(f"[[missing-{idx:04d}]]" for idx in range(dead_count))
+    wire_links = [
+        {
+            "written": f"missing-{idx:04d}",
+            "space": "team",
+            "page": f"missing-{idx:04d}",
+            "exists": False,
+        }
+        for idx in range(dead_count)
+    ]
+    huge_page = _wire_page("link-farm", body=body, links=wire_links)
+    small_pages = [
+        _wire_page(
+            f"small-{p:02d}",
+            body=" ".join(f"[[dead-{p:02d}-{j:02d}]]" for j in range(15)),
+            links=[
+                {
+                    "written": f"dead-{p:02d}-{j:02d}",
+                    "space": "team",
+                    "page": f"dead-{p:02d}-{j:02d}",
+                    "exists": False,
+                }
+                for j in range(15)
+            ],
+        )
+        for p in range(4)
+    ]
+    site = _build_site(tmp_path / "findings_cap", pages=[huge_page, *small_pages])
+    service = GatewayKnowledgeHealthAndExport(
+        knowledge_provider=lambda: site.gateway.knowledge,
+        link_cache_max_targets=40,
+        link_cache_max_targets_per_page=2_000,
+        now_fn=lambda: NOW_UTC,
+    )
+    ctx = GatewayRouteContextV1(
+        session_key=SESSION_KEY,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id="web-chat",
+        canonical_user_id="user_alpha",
+    )
+
+    report = await service.health(ctx, space=ExportSpace.TEAM, refresh=True)
+    expected_total = dead_count + 4 * 15
+    assert report["findings_limit"] == knowledge_health.HEALTH_MAX_FINDINGS_PER_CATEGORY
+    assert report["counts"]["broken_links"] == expected_total
+    assert len(report["broken_links"]) == knowledge_health.HEALTH_MAX_FINDINGS_PER_CATEGORY
+    assert report["findings_truncated"]["broken_links"] is True
+    assert report["findings_truncated"]["orphans"] is False
+    # Findings are sorted deterministically by (source_space, source_page, target_space, target_page).
+    assert report["broken_links"][0]["source_page"] == "link-farm"
+    assert report["broken_links"][0]["target_page"] == "missing-0000"
+    assert report["broken_links"][-1]["target_page"] == "missing-0999"
+
+    # Huge page (> link_cache_max_targets_per_page) is skipped, and smaller pages evict oldest to stay <= 40.
+    cached_slugs = {key[2] for key in service._link_scan_cache}
+    assert "link-farm" not in cached_slugs
+    assert service._link_scan_cached_targets <= 40
+    assert service._link_scan_cached_targets == sum(len(v) for v in service._link_scan_cache.values())
+    assert len(service._link_scan_cache) == 2  # 2 * 15 = 30 <= 40 (3 * 15 = 45 would exceed 40)

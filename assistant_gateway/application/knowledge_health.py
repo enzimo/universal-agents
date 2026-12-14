@@ -72,6 +72,9 @@ READ_CONCURRENCY = 6
 HEALTH_CACHE_TTL_SECONDS = 60.0
 HEALTH_CACHE_MAX_ENTRIES = 256
 HEALTH_LINK_CACHE_MAX_ENTRIES = 2048
+HEALTH_LINK_CACHE_MAX_TARGETS = 100_000
+HEALTH_LINK_CACHE_MAX_TARGETS_PER_PAGE = 2_000
+HEALTH_MAX_FINDINGS_PER_CATEGORY = 1_000
 HEALTH_SCAN_TIMEOUT_SECONDS = 90.0
 HEALTH_MAX_CONSECUTIVE_UNAVAILABLE = 3
 LIST_MAX_PASSES = 3
@@ -133,6 +136,7 @@ class _ListedPages:
 @dataclass(frozen=True)
 class _ListPassResult:
     items: list[KnowledgePageSummaryPayload]
+    first_total: int
     latest_total: int
     saw_duplicate: bool
     total_changed: bool
@@ -249,33 +253,39 @@ def _non_code_wikilink_targets(page: KnowledgePageDetailPayload) -> set[tuple[st
 def _append_broken_links(
     page: KnowledgePageDetailPayload,
     broken_links: list[dict[str, Any]],
-    seen_broken: set[tuple[str, str, str, str]],
+    page_seen_targets: set[tuple[str, str]],
     *,
+    findings_limit: int = HEALTH_MAX_FINDINGS_PER_CATEGORY,
     resolve_targets: Callable[
         [KnowledgePageDetailPayload], set[tuple[str, str]] | frozenset[tuple[str, str]]
     ] = _non_code_wikilink_targets,
-) -> None:
+) -> int:
     missing = [link for link in page.links if not link.exists]
     if not missing:
-        return
+        return 0
     live_targets = resolve_targets(page)
+    if not live_targets:
+        return 0
+    missing.sort(key=lambda link: (link.space, link.page))
+    count = 0
     for link in missing:
-        if (link.space, link.page) not in live_targets:
+        target = (link.space, link.page)
+        if target not in live_targets or target in page_seen_targets:
             continue
-        key = (page.space, page.page, link.space, link.page)
-        if key in seen_broken:
-            continue
-        seen_broken.add(key)
-        broken_links.append(
-            {
-                "source_space": page.space,
-                "source_page": page.page,
-                "source_title": page.title,
-                "written": link.written,
-                "target_space": link.space,
-                "target_page": link.page,
-            }
-        )
+        page_seen_targets.add(target)
+        count += 1
+        if len(broken_links) < findings_limit:
+            broken_links.append(
+                {
+                    "source_space": page.space,
+                    "source_page": page.page,
+                    "source_title": page.title,
+                    "written": link.written,
+                    "target_space": link.space,
+                    "target_page": link.page,
+                }
+            )
+    return count
 
 
 def _open_notes_entry(page: KnowledgePageDetailPayload) -> dict[str, Any]:
@@ -294,6 +304,50 @@ def _open_notes_entry(page: KnowledgePageDetailPayload) -> dict[str, Any]:
     }
 
 
+def _append_page_status_findings(
+    page: KnowledgePageDetailPayload,
+    *,
+    now: datetime,
+    stale_cutoff: datetime,
+    orphans: list[dict[str, Any]],
+    stale_pages: list[dict[str, Any]],
+    open_notes: list[dict[str, Any]],
+    frozen_pages: list[dict[str, Any]],
+) -> None:
+    if not page.backlinks and page.page != "home":
+        orphans.append(
+            {
+                "space": page.space,
+                "page": page.page,
+                "title": page.title,
+                "updated_at_utc": page.updated_at_utc,
+            }
+        )
+    updated_dt = _parse_utc(page.updated_at_utc)
+    if updated_dt is not None and updated_dt < stale_cutoff:
+        stale_pages.append(
+            {
+                "space": page.space,
+                "page": page.page,
+                "title": page.title,
+                "updated_at_utc": page.updated_at_utc,
+                "age_days": max(0, (now - updated_dt).days),
+            }
+        )
+    if page.open_notes:
+        open_notes.append(_open_notes_entry(page))
+    frozen_dt = _parse_utc(page.frozen_until_utc)
+    if frozen_dt is not None and frozen_dt > now:
+        frozen_pages.append(
+            {
+                "space": page.space,
+                "page": page.page,
+                "title": page.title,
+                "frozen_until_utc": page.frozen_until_utc,
+            }
+        )
+
+
 def _summarize_health(
     pages: list[KnowledgePageDetailPayload],
     *,
@@ -304,55 +358,47 @@ def _summarize_health(
     truncated: bool,
     failed_reads: int,
     incomplete_listing: bool = False,
+    findings_limit: int = HEALTH_MAX_FINDINGS_PER_CATEGORY,
     stop_event: threading.Event | None = None,
     resolve_targets: Callable[
         [KnowledgePageDetailPayload], set[tuple[str, str]] | frozenset[tuple[str, str]]
     ] = _non_code_wikilink_targets,
 ) -> dict[str, Any]:
     stale_cutoff = now - timedelta(days=DEFAULT_STALE_DAYS)
+    max_findings = max(1, int(findings_limit))
     broken_links: list[dict[str, Any]] = []
-    seen_broken: set[tuple[str, str, str, str]] = set()
+    broken_links_count = 0
+    prev_page_key: tuple[str, str] | None = None
+    page_seen_targets: set[tuple[str, str]] = set()
     orphans: list[dict[str, Any]] = []
     stale_pages: list[dict[str, Any]] = []
     open_notes: list[dict[str, Any]] = []
     frozen_pages: list[dict[str, Any]] = []
 
-    for page in pages:
+    ordered_pages = sorted(pages, key=lambda item: (item.space, item.page))
+    for page in ordered_pages:
         if stop_event is not None and stop_event.is_set():
             raise _ScanCancelledError()
-        _append_broken_links(page, broken_links, seen_broken, resolve_targets=resolve_targets)
-        if not page.backlinks and page.page != "home":
-            orphans.append(
-                {
-                    "space": page.space,
-                    "page": page.page,
-                    "title": page.title,
-                    "updated_at_utc": page.updated_at_utc,
-                }
-            )
-        updated_dt = _parse_utc(page.updated_at_utc)
-        if updated_dt is not None and updated_dt < stale_cutoff:
-            stale_pages.append(
-                {
-                    "space": page.space,
-                    "page": page.page,
-                    "title": page.title,
-                    "updated_at_utc": page.updated_at_utc,
-                    "age_days": max(0, (now - updated_dt).days),
-                }
-            )
-        if page.open_notes:
-            open_notes.append(_open_notes_entry(page))
-        frozen_dt = _parse_utc(page.frozen_until_utc)
-        if frozen_dt is not None and frozen_dt > now:
-            frozen_pages.append(
-                {
-                    "space": page.space,
-                    "page": page.page,
-                    "title": page.title,
-                    "frozen_until_utc": page.frozen_until_utc,
-                }
-            )
+        page_key = (page.space, page.page)
+        if page_key != prev_page_key:
+            page_seen_targets.clear()
+            prev_page_key = page_key
+        broken_links_count += _append_broken_links(
+            page,
+            broken_links,
+            page_seen_targets,
+            findings_limit=max_findings,
+            resolve_targets=resolve_targets,
+        )
+        _append_page_status_findings(
+            page,
+            now=now,
+            stale_cutoff=stale_cutoff,
+            orphans=orphans,
+            stale_pages=stale_pages,
+            open_notes=open_notes,
+            frozen_pages=frozen_pages,
+        )
 
     broken_links.sort(
         key=lambda item: (
@@ -366,6 +412,15 @@ def _summarize_health(
     stale_pages.sort(key=lambda item: (item["updated_at_utc"], item["space"], item["page"]))
     open_notes.sort(key=lambda item: (-item["open_note_count"], item["space"], item["page"]))
     frozen_pages.sort(key=lambda item: (item["frozen_until_utc"], item["space"], item["page"]))
+
+    orphans_count = len(orphans)
+    stale_pages_count = len(stale_pages)
+    open_notes_count = len(open_notes)
+    frozen_pages_count = len(frozen_pages)
+    orphans = orphans[:max_findings]
+    stale_pages = stale_pages[:max_findings]
+    open_notes = open_notes[:max_findings]
+    frozen_pages = frozen_pages[:max_findings]
 
     return {
         "status": "ok",
@@ -381,12 +436,20 @@ def _summarize_health(
         "partial": failed_reads > 0 or incomplete_listing,
         "incomplete_listing": incomplete_listing,
         "failed_reads": failed_reads,
+        "findings_limit": max_findings,
+        "findings_truncated": {
+            "broken_links": broken_links_count > len(broken_links),
+            "orphans": orphans_count > len(orphans),
+            "stale_pages": stale_pages_count > len(stale_pages),
+            "open_notes": open_notes_count > len(open_notes),
+            "frozen_pages": frozen_pages_count > len(frozen_pages),
+        },
         "counts": {
-            "broken_links": len(broken_links),
-            "orphans": len(orphans),
-            "stale_pages": len(stale_pages),
-            "open_notes": len(open_notes),
-            "frozen_pages": len(frozen_pages),
+            "broken_links": broken_links_count,
+            "orphans": orphans_count,
+            "stale_pages": stale_pages_count,
+            "open_notes": open_notes_count,
+            "frozen_pages": frozen_pages_count,
         },
         "broken_links": broken_links,
         "orphans": orphans,
@@ -410,6 +473,9 @@ class GatewayKnowledgeHealthAndExport:
         health_cache_ttl_seconds: float = HEALTH_CACHE_TTL_SECONDS,
         health_timeout_seconds: float = HEALTH_SCAN_TIMEOUT_SECONDS,
         health_max_consecutive_unavailable: int = HEALTH_MAX_CONSECUTIVE_UNAVAILABLE,
+        health_max_findings: int = HEALTH_MAX_FINDINGS_PER_CATEGORY,
+        link_cache_max_targets: int = HEALTH_LINK_CACHE_MAX_TARGETS,
+        link_cache_max_targets_per_page: int = HEALTH_LINK_CACHE_MAX_TARGETS_PER_PAGE,
         max_concurrent_exports: int = MAX_CONCURRENT_EXPORTS,
         now_fn: Callable[[], datetime] = _utc_now,
         monotonic_fn: Callable[[], float] = time.monotonic,
@@ -425,6 +491,12 @@ class GatewayKnowledgeHealthAndExport:
         self._health_cache_ttl = max(0.0, float(health_cache_ttl_seconds))
         self._health_timeout_seconds = max(0.01, float(health_timeout_seconds))
         self._health_max_consecutive_unavailable = max(1, int(health_max_consecutive_unavailable))
+        self._health_max_findings = max(1, int(health_max_findings))
+        self._link_cache_max_targets = max(0, int(link_cache_max_targets))
+        self._link_cache_max_targets_per_page = min(
+            max(0, int(link_cache_max_targets_per_page)),
+            self._link_cache_max_targets,
+        )
         self._max_concurrent_exports = max(1, int(max_concurrent_exports))
         self._now = now_fn
         self._monotonic = monotonic_fn
@@ -434,6 +506,7 @@ class GatewayKnowledgeHealthAndExport:
         self._link_scan_cache: OrderedDict[
             tuple[str, str, str, int, str, int], frozenset[tuple[str, str]]
         ] = OrderedDict()
+        self._link_scan_cached_targets = 0
         self._active_exports = 0
 
     def _cached_non_code_wikilinks(
@@ -441,7 +514,7 @@ class GatewayKnowledgeHealthAndExport:
         person_id: str,
         page: KnowledgePageDetailPayload,
     ) -> frozenset[tuple[str, str]]:
-        """Cache parsed non-code wikilink targets per page revision across Health refreshes (C47)."""
+        """Cache parsed non-code wikilink targets per page revision within entry and target bounds (C47, C52)."""
 
         owner = person_id if page.space == "personal" else ""
         key = (owner, page.space, page.page, page.revision, page.updated_at_utc, len(page.body))
@@ -451,11 +524,21 @@ class GatewayKnowledgeHealthAndExport:
                 self._link_scan_cache.move_to_end(key)
                 return cached
         targets = frozenset(_non_code_wikilink_targets(page))
+        if len(targets) > self._link_cache_max_targets_per_page:
+            return targets
         with self._link_scan_lock:
+            existing = self._link_scan_cache.get(key)
+            if existing is not None:
+                self._link_scan_cached_targets -= len(existing)
             self._link_scan_cache[key] = targets
+            self._link_scan_cached_targets += len(targets)
             self._link_scan_cache.move_to_end(key)
-            while len(self._link_scan_cache) > HEALTH_LINK_CACHE_MAX_ENTRIES:
-                self._link_scan_cache.popitem(last=False)
+            while (
+                len(self._link_scan_cache) > HEALTH_LINK_CACHE_MAX_ENTRIES
+                or self._link_scan_cached_targets > self._link_cache_max_targets
+            ):
+                _, evicted = self._link_scan_cache.popitem(last=False)
+                self._link_scan_cached_targets -= len(evicted)
         return targets
 
     @property
@@ -731,6 +814,7 @@ class GatewayKnowledgeHealthAndExport:
                 truncated=listed.truncated,
                 failed_reads=failed_reads,
                 incomplete_listing=listed.incomplete,
+                findings_limit=self._health_max_findings,
                 stop_event=stop_event,
                 resolve_targets=lambda page: self._cached_non_code_wikilinks(person_id, page),
             ),
@@ -822,6 +906,7 @@ class GatewayKnowledgeHealthAndExport:
                 break
         return _ListPassResult(
             items=items,
+            first_total=latest_total if first_total is None else first_total,
             latest_total=latest_total,
             saw_duplicate=saw_duplicate,
             total_changed=total_changed,
@@ -835,7 +920,7 @@ class GatewayKnowledgeHealthAndExport:
         status: Literal["active", "archived"],
         remaining: int,
     ) -> tuple[list[KnowledgePageSummaryPayload], int, bool, bool]:
-        """List one (space, status) slice, re-reading from offset 0 on mid-list shifts (C42, C49)."""
+        """List one (space, status) slice, re-reading from offset 0 on mid-list shifts (C42, C49, C51)."""
 
         if remaining <= 0:
             probe = await self._knowledge.run(
@@ -853,12 +938,22 @@ class GatewayKnowledgeHealthAndExport:
         union_items: list[KnowledgePageSummaryPayload] = []
         union_seen: set[tuple[str, str]] = set()
         latest_total = 0
+        slice_first_total: int | None = None
+        any_total_changed = False
 
         for pass_index in range(LIST_MAX_PASSES):
             result = await self._run_single_list_pass(
                 context, space=space, status=status, remaining=remaining
             )
             latest_total = result.latest_total
+            if slice_first_total is None:
+                slice_first_total = result.first_total
+            if (
+                result.total_changed
+                or result.first_total != slice_first_total
+                or latest_total != slice_first_total
+            ):
+                any_total_changed = True
             truncated = latest_total > remaining
             expected = remaining if truncated else latest_total
             pass_clean = (
@@ -872,7 +967,7 @@ class GatewayKnowledgeHealthAndExport:
             added, _ = _append_unique_summaries(
                 union_items, union_seen, result.items, max_items=remaining
             )
-            if pass_index > 0 and added == 0 and not result.total_changed:
+            if pass_index > 0 and added == 0 and not any_total_changed:
                 settled = len(union_items) == expected
                 return union_items, latest_total, truncated, not settled
 

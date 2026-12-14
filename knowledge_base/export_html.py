@@ -38,6 +38,7 @@ from knowledge_base.export_links import (
     match_inline_math_end,
     math_block_rule,
     parse_wikilink_parts,
+    precompile_markdown_parser,
     protect_table_wikilinks,
     resolve_redirect_target,
 )
@@ -369,6 +370,7 @@ def _build_markdown_renderer() -> MarkdownIt:
     md.renderer.rules["offline_task_box"] = _render_task_box
     md.renderer.rules["wikilink"] = _render_wikilink
     md.renderer.rules["link_open"] = _make_link_open_renderer(md)
+    precompile_markdown_parser(md)
     return md
 
 
