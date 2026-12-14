@@ -976,6 +976,64 @@ def _decide_call_outcome(
     resolution = catalog.resolve_function(function, arguments)
     if not access.enabled or decided_elsewhere(catalog, function, resolution):
         return None
+    remote_decider = getattr(agent, "_remote_access_decider", None)
+    if remote_decider is not None:
+        from access_control.action_binding import compute_action_digest
+        from custom_tools.runtime_context import active_task_context
+
+        task_id, _task_meta = active_task_context(agent)
+        task_list = remote_decider.current_task_list(task_id) if task_id else None
+        root_task_id = task_list.root_task_id if task_list is not None else (task_id or "")
+        person_ref = task_list.person if task_list is not None else None
+        agent_id = str(getattr(agent, "id", "") or "")
+        agent_type = str(getattr(agent, "agent_type", "") or getattr(agent, "name", "") or "")
+        action_digest = compute_action_digest(
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level.value,
+            arguments=arguments,
+        )
+        should_consume = (function not in DEFERRED_CONSUME_FUNCTIONS) if consume is None else consume
+        remote_result = remote_decider.decide(
+            task_id=task_id or "",
+            root_task_id=root_task_id,
+            agent_id=agent_id,
+            agent_type=agent_type,
+            person_ref=person_ref,
+            schedule_id=None,
+            tool_id=resolution.tool_id,
+            operation=resolution.operation,
+            level=resolution.level,
+            action_digest=action_digest,
+            call_operation_id=operation_id or "",
+            consume_one_time=should_consume,
+        )
+        next_step = (
+            "Wait until the host reconnects and receives a fresh block list."
+            if remote_result.wait_for_fresh_block_list
+            else (
+                "Stop this task because the person's standing no longer allows work."
+                if remote_result.stop_task_person_standing
+                else "Ask for access with request_access if this task requires it."
+            )
+        )
+        return _CallDecisionOutcome(
+            decision=AccessDecisionV1(
+                allowed=remote_result.allowed,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level,
+                reason=remote_result.reason,
+                next_step=next_step,
+            ),
+            task_id=task_id,
+            identity_key=None,
+            operation_id=operation_id,
+            consumed_grant_ids=(
+                (remote_result.consumed_approval_id,) if remote_result.consumed_approval_id else ()
+            ),
+            refusal_reason_code=None if remote_result.allowed else remote_result.code,
+        )
     assert access.service is not None
     identity = _task_access_or_denied(agent, access, resolution)
     if isinstance(identity, AccessDecisionV1):

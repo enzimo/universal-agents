@@ -307,7 +307,9 @@ _SELECT_COLUMNS = """
     request_pause_reason,
     decisions_ahead_json,
     decision_ahead_forwarded_at,
-    from_checkpoint_json
+    from_checkpoint_json,
+    access_list_sequence,
+    last_access_list_digest
 """
 
 
@@ -388,6 +390,8 @@ class TeamTaskCustodyRecord:
     decisions_ahead_json: Optional[str] = None
     decision_ahead_forwarded_at: Optional[datetime] = None
     from_checkpoint_json: Optional[str] = None
+    access_list_sequence: int = 0
+    last_access_list_digest: Optional[str] = None
 
     @property
     def from_checkpoint(self) -> Optional[dict[str, Any]]:
@@ -623,6 +627,10 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         from_checkpoint_json=(
             None if row["from_checkpoint_json"] is None else str(row["from_checkpoint_json"])
         ),
+        access_list_sequence=int(row["access_list_sequence"] or 0),
+        last_access_list_digest=(
+            None if row["last_access_list_digest"] is None else str(row["last_access_list_digest"])
+        ),
     )
 
 
@@ -819,6 +827,8 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             decisions_ahead_json TEXT,
             decision_ahead_forwarded_at TEXT,
             from_checkpoint_json TEXT,
+            access_list_sequence INTEGER NOT NULL DEFAULT 0,
+            last_access_list_digest TEXT,
             PRIMARY KEY (team_id, task_id)
         )"""
     )
@@ -832,6 +842,8 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     ensure_column(conn, TEAM_CUSTODY_TABLE, "decisions_ahead_json", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "decision_ahead_forwarded_at", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "from_checkpoint_json", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "access_list_sequence", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "last_access_list_digest", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -2128,6 +2140,7 @@ class TeamCustodyRepository:
                     conn.execute(
                         f"""UPDATE {TEAM_CUSTODY_TABLE}
                             SET custody_sequence = {p},
+                                access_list_sequence = access_list_sequence + 1,
                                 updated_at = {p}
                             WHERE team_id = {p} AND task_id = {p}""",
                         (new_seq, now_text, team_id, task_id),
@@ -2361,6 +2374,7 @@ class TeamCustodyRepository:
                             holder_session_id = {p},
                             custody_token = {p},
                             custody_sequence = {p},
+                            access_list_sequence = access_list_sequence + 1,
                             custody_window_json = {p},
                             claimed_at = {p},
                             updated_at = {p},
@@ -2439,6 +2453,7 @@ class TeamCustodyRepository:
                                 holder_agent_type = {p},
                                 holder_session_id = {p},
                                 custody_sequence = {p},
+                                access_list_sequence = access_list_sequence + 1,
                                 custody_window_json = {p},
                                 team_view_sequence = team_view_sequence + 1,
                                 team_view_dirty = 1,
@@ -2459,6 +2474,7 @@ class TeamCustodyRepository:
                     conn.execute(
                         f"""UPDATE {TEAM_CUSTODY_TABLE}
                             SET custody_sequence = {p},
+                                access_list_sequence = access_list_sequence + 1,
                                 updated_at = {p}
                             WHERE team_id = {p} AND task_id = {p}""",
                         (new_seq, now_text, team_id, task_id),
@@ -4478,6 +4494,7 @@ class TeamCustodyRepository:
                             holder_session_id = {p},
                             custody_token = {p},
                             custody_sequence = {p},
+                            access_list_sequence = access_list_sequence + 1,
                             custody_window_json = {p},
                             from_checkpoint_json = {p},
                             claimed_at = {p},
@@ -6137,6 +6154,122 @@ class TeamCustodyRepository:
                 raise
             conn.commit()
         return late_pruned, former_pruned
+
+    def next_access_list_sequence(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        digest: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """Atomically allocate the next strictly rising ``task_access_list`` sequence for ``task_id``."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now or datetime.now(timezone.utc))
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                row = self._select_one(conn, team_id, task_id, for_update=True)
+                if row is None:
+                    conn.rollback()
+                    return 1
+                next_seq = int(row.access_list_sequence) + 1
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET access_list_sequence = {p},
+                            last_access_list_digest = COALESCE({p}, last_access_list_digest),
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (next_seq, digest, now_text, team_id, task_id),
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return next_seq
+
+    def commit_custody_confirmation_update(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        expected_holder_agent_id: str,
+        expected_custody_token: int,
+        new_custody_window: Optional[Mapping[str, Any]] = None,
+        bump_access_list_sequence: bool = False,
+        access_list_digest: Optional[str] = None,
+        now: datetime,
+        build_confirmed_outbox: Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry],
+    ) -> Optional[tuple[TeamTaskCustodyRecord, DurableOutboxEntry]]:
+        """Atomically bump custody (and optionally access-list) sequence and enqueue ``custody.confirmed``.
+
+        Used by 11A.13 ``access_changed`` notifications and 11A.14 ``renewed`` custody-window
+        confirmations so sequence monotonicity and outbox persistence commit together while
+        verifying the task is still claimed by ``expected_holder_agent_id`` under
+        ``expected_custody_token``.
+        """
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                row = self._select_one(conn, team_id, task_id, for_update=True)
+                if (
+                    row is None
+                    or row.state != STATE_CLAIMED
+                    or row.holder_agent_id != expected_holder_agent_id
+                    or int(row.custody_token) != int(expected_custody_token)
+                ):
+                    conn.rollback()
+                    return None
+                next_custody_seq = int(row.custody_sequence) + 1
+                next_access_seq = (
+                    int(row.access_list_sequence) + 1
+                    if bump_access_list_sequence
+                    else int(row.access_list_sequence)
+                )
+                window_json = (
+                    _json_dumps(new_custody_window)
+                    if new_custody_window is not None
+                    else row.custody_window_json
+                )
+                digest_value = (
+                    access_list_digest
+                    if access_list_digest is not None
+                    else row.last_access_list_digest
+                )
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET custody_sequence = {p},
+                            custody_window_json = {p},
+                            access_list_sequence = {p},
+                            last_access_list_digest = {p},
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        next_custody_seq,
+                        window_json,
+                        next_access_seq,
+                        digest_value,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                assert updated is not None
+                entry = insert_outbox_entry_in_tx(
+                    conn,
+                    self.dialect,
+                    build_confirmed_outbox(updated),
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return updated, entry
 
 
 __all__ = [

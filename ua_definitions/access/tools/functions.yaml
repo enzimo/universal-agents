@@ -180,6 +180,7 @@ tools:
     provider: publishing
     display_name: Published pages
     description: Publish a single-page website (with embedded chat, except for a coder-critic work report).
+    fresh_check: true
     tool_sets: [standard]
     functions:
       publish_single_page_site: {level: write, key_inputs: [site_kind, site_spec_json, site_spec_path]}
@@ -397,6 +398,7 @@ tools:
   - tool_id: fn:knowledge_publish
     display_name: Publish team knowledge pages without review
     description: Let agents working for you change team knowledge pages directly instead of proposing each change. Changes with private details such as contact details still wait for your review.
+    fresh_check: true
     tool_sets: [knowledge_publishing]
     operations:
       publish: write

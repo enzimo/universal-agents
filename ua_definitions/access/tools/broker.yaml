@@ -21,6 +21,7 @@ tools:
     display_name: GitHub (gh)
     description: Repositories, issues, pull requests, and workflows through the gh CLI.
     account: personal_login
+    fresh_check: true
     tool_sets: [github]
     command_table: gh
     actions:
@@ -48,6 +49,7 @@ tools:
     display_name: Google Workspace (gog)
     description: Gmail, Calendar, Drive, Docs, Sheets and more through the gog CLI.
     account: personal_login
+    fresh_check: true
     tool_sets: [google_workspace]
     command_table: gog
     actions:
@@ -70,6 +72,7 @@ tools:
     # Posts as the account: the team's X account serves people without their
     # own sign-in only after an administrator shares it (/accounts share cli:x).
     default_sharing: private
+    fresh_check: true
     actions:
       auth.status: read
       post.create: write
@@ -79,6 +82,7 @@ tools:
     display_name: Hugging Face (hf)
     description: Download and upload models and datasets on Hugging Face through the hf CLI.
     account: linked_credential
+    fresh_check: true
     actions:
       auth.status: read
       file.download: read
@@ -123,6 +127,7 @@ tools:
     broker_provider: credential_catalog
     display_name: Saved credentials
     description: Collect credentials through the secure form, capture temporary credentials from task files, and use the accounts linked to tools in web requests and OpenShell code.
+    fresh_check: true
     actions:
       credential.collect: write
       credential.capture_file: write
@@ -161,6 +166,7 @@ tools:
     account: linked_credential
     # Like the gh CLI, GitHub acts only as each person's own account.
     link_owners: [person]
+    fresh_check: true
     tool_sets: [github]
     hosts: [api.github.com, github.com]
     # Where the linked account's token goes; the account link form shows it.
