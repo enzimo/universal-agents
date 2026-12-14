@@ -1,0 +1,37 @@
+{
+  "protocol": "1.1",
+  "kind": "hosts.retire.reply",
+  "message_id": "01928f3a-7b2c-7753-8000-000000000753",
+  "idempotency_key": "hosts.retire.reply:7QgguRGVH5wiLKLAVnevz-c0e7O8_nWPR1ZPxK5ncFk",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7752-8000-000000000752",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "runtime": "worker-host-1",
+    "retired_at": "2026-10-22T04:30:00.000Z",
+    "revoked_certificate_ids": [
+      "cert_worker_host_1"
+    ],
+    "revocation_epoch": 2
+  },
+  "causation_id": "01928f3a-7b2c-7752-8000-000000000752",
+  "body_digest": "KYIxUxtUYrVgwYLo3xHisLADwGufjprX_uO2yaIxos4",
+  "signature": "EQV0PQ0nKUsg-uck1wZ3N7y9uqdyGWNRTZp8K1E9kmN_M3izt154C6fD9322Phgq5SwyqKMRMgokSPd0LBFTCw"
+}

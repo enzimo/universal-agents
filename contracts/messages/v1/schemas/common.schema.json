@@ -2498,6 +2498,303 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 127
+    },
+    "host_invite_secret": {
+      "description": "High-entropy one-time secret for a single-use administrator host-join invite; never logged or returned after creation.",
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "host_invite_token": {
+      "description": "Single-use administrator invite presented in host.join.",
+      "type": "object",
+      "properties": {
+        "invite_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "secret": {
+          "$ref": "#/$defs/host_invite_secret"
+        }
+      },
+      "required": [
+        "invite_id",
+        "secret"
+      ],
+      "additionalProperties": false
+    },
+    "host_deployment": {
+      "type": "string",
+      "enum": [
+        "local",
+        "operator_managed",
+        "third_party"
+      ]
+    },
+    "host_join_scope": {
+      "description": "Approved or pre-filled scope for a remote host join or invite.",
+      "type": "object",
+      "properties": {
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/team_id"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/host_role"
+          },
+          "minItems": 1,
+          "maxItems": 7
+        },
+        "agent_types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/agent_type"
+          },
+          "maxItems": 256
+        },
+        "session_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "connection_class": {
+          "$ref": "#/$defs/connection_class"
+        },
+        "tools": {
+          "$ref": "#/$defs/tool_list"
+        },
+        "deployment": {
+          "$ref": "#/$defs/host_deployment"
+        }
+      },
+      "required": [
+        "teams",
+        "roles",
+        "agent_types",
+        "session_limit",
+        "connection_class"
+      ],
+      "additionalProperties": false
+    },
+    "host_join_recommendation": {
+      "description": "Read-only recommendation attached by TeamLead to a pending host join; cannot alter keys, endpoints, or requested scope.",
+      "type": "object",
+      "properties": {
+        "suggested_decision": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "narrow",
+            "deny"
+          ]
+        },
+        "summary": {
+          "$ref": "#/$defs/short_text"
+        },
+        "notes": {
+          "$ref": "#/$defs/note_text"
+        },
+        "recommended_by_runtime": {
+          "$ref": "#/$defs/runtime_id"
+        },
+        "recommended_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "suggested_decision",
+        "summary",
+        "recommended_by_runtime",
+        "recommended_at"
+      ],
+      "additionalProperties": false
+    },
+    "host_join_record": {
+      "description": "Pending or decided remote host join request recorded by the installation authority.",
+      "type": "object",
+      "properties": {
+        "join_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "runtime": {
+          "$ref": "#/$defs/runtime_id"
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/team_id"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/host_role"
+          },
+          "minItems": 1,
+          "maxItems": 7
+        },
+        "agent_types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/agent_type"
+          },
+          "maxItems": 256
+        },
+        "session_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "connection_class": {
+          "$ref": "#/$defs/connection_class"
+        },
+        "tools": {
+          "$ref": "#/$defs/tool_list"
+        },
+        "deployment": {
+          "$ref": "#/$defs/host_deployment"
+        },
+        "application_key": {
+          "$ref": "#/$defs/application_key"
+        },
+        "nats_public_key": {
+          "$ref": "#/$defs/nats_user_key"
+        },
+        "protocol": {
+          "$ref": "#/$defs/protocol_label"
+        },
+        "contract_sha256": {
+          "$ref": "#/$defs/contract_sha256"
+        },
+        "profile_sha256": {
+          "$ref": "#/$defs/sha256_digest"
+        },
+        "review_code": {
+          "type": "string",
+          "pattern": "^[A-Z2-9]{8}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "approved",
+            "denied",
+            "expired"
+          ]
+        },
+        "invite_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decided_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "decision_note": {
+          "$ref": "#/$defs/note_text"
+        },
+        "approved_scope": {
+          "$ref": "#/$defs/host_join_scope"
+        },
+        "recommendation": {
+          "$ref": "#/$defs/host_join_recommendation"
+        },
+        "software": {
+          "$ref": "#/$defs/software"
+        }
+      },
+      "required": [
+        "join_id",
+        "runtime",
+        "teams",
+        "roles",
+        "agent_types",
+        "session_limit",
+        "connection_class",
+        "deployment",
+        "application_key",
+        "nats_public_key",
+        "protocol",
+        "contract_sha256",
+        "profile_sha256",
+        "review_code",
+        "state",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "host_invite_record": {
+      "description": "Metadata for a single-use administrator host-join invite (never carries the secret).",
+      "type": "object",
+      "properties": {
+        "invite_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "scope": {
+          "$ref": "#/$defs/host_join_scope"
+        },
+        "pinned_public_key_sha256": {
+          "$ref": "#/$defs/sha256_digest"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "active",
+            "pending_confirm",
+            "used",
+            "revoked",
+            "expired"
+          ]
+        },
+        "created_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "note": {
+          "$ref": "#/$defs/note_text"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "bound_runtime": {
+          "$ref": "#/$defs/runtime_id"
+        },
+        "bound_join_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "used_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "revoked_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "invite_id",
+        "scope",
+        "state",
+        "created_at",
+        "expires_at"
+      ],
+      "additionalProperties": false
     }
   }
 }

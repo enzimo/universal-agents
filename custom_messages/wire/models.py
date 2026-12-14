@@ -819,6 +819,88 @@ class BusyClaim(WireModel):
 Partition = Annotated[int, Field(ge=0, le=127)]
 
 
+HostInviteSecret = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9_-]+$', min_length=16, max_length=256)]
+
+
+class HostInviteToken(WireModel):
+    "Single-use administrator invite presented in host.join."
+
+    invite_id: RecordId
+    secret: HostInviteSecret
+
+
+HostDeployment = Literal['local', 'operator_managed', 'third_party']
+
+
+class HostJoinScope(WireModel):
+    "Approved or pre-filled scope for a remote host join or invite."
+
+    teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
+    roles: Annotated[list[HostRole], Field(min_length=1, max_length=7)]
+    agent_types: Annotated[list[AgentType], Field(max_length=256)]
+    session_limit: Annotated[int, Field(ge=0, le=100000)]
+    connection_class: ConnectionClass
+    tools: Union[ToolList, MISSING] = Field(default=MISSING)
+    deployment: Union[HostDeployment, MISSING] = Field(default=MISSING)
+
+
+class HostJoinRecommendation(WireModel):
+    "Read-only recommendation attached by TeamLead to a pending host join; cannot alter keys, endpoints, or requested scope."
+
+    suggested_decision: Literal['approve', 'narrow', 'deny']
+    summary: ShortText
+    notes: Union[NoteText, MISSING] = Field(default=MISSING)
+    recommended_by_runtime: RuntimeId
+    recommended_at: Timestamp
+
+
+class HostJoinRecord(WireModel):
+    "Pending or decided remote host join request recorded by the installation authority."
+
+    join_id: RecordId
+    runtime: RuntimeId
+    teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
+    roles: Annotated[list[HostRole], Field(min_length=1, max_length=7)]
+    agent_types: Annotated[list[AgentType], Field(max_length=256)]
+    session_limit: Annotated[int, Field(ge=0, le=100000)]
+    connection_class: ConnectionClass
+    tools: Union[ToolList, MISSING] = Field(default=MISSING)
+    deployment: HostDeployment
+    application_key: ApplicationKey
+    nats_public_key: NatsUserKey
+    protocol: ProtocolLabel
+    contract_sha256: ContractSha256
+    profile_sha256: Sha256Digest
+    review_code: Annotated[str, StringConstraints(pattern='^[A-Z2-9]{8}$')]
+    state: Literal['pending', 'approved', 'denied', 'expired']
+    invite_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    created_at: Timestamp
+    updated_at: Timestamp
+    expires_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    decided_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    decision_note: Union[NoteText, MISSING] = Field(default=MISSING)
+    approved_scope: Union[HostJoinScope, MISSING] = Field(default=MISSING)
+    recommendation: Union[HostJoinRecommendation, MISSING] = Field(default=MISSING)
+    software: Union[Software, MISSING] = Field(default=MISSING)
+
+
+class HostInviteRecord(WireModel):
+    "Metadata for a single-use administrator host-join invite (never carries the secret)."
+
+    invite_id: RecordId
+    scope: HostJoinScope
+    pinned_public_key_sha256: Union[Sha256Digest, MISSING] = Field(default=MISSING)
+    state: Literal['active', 'pending_confirm', 'used', 'revoked', 'expired']
+    created_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+    created_at: Timestamp
+    expires_at: Timestamp
+    bound_runtime: Union[RuntimeId, MISSING] = Field(default=MISSING)
+    bound_join_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    used_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+    revoked_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+
+
 class Frame(WireModel):
     "Every message between processes is one frame. The signature covers the RFC 8785 canonical JSON of the frame without its signature, after the domain prefix universal-agents/message-frame/v1 and a newline. The issuer's host certificate and agent session are looked up in the receiver's trust store. The body is checked against the schema its kind names in the registry."
 
@@ -2182,6 +2264,7 @@ class HostJoinBody(WireModel):
     deployment: Literal['local', 'operator_managed', 'third_party']
     profile_sha256: Sha256Digest
     software: Union[Software, MISSING] = Field(default=MISSING)
+    invite: Union[HostInviteToken, MISSING] = Field(default=MISSING)
 
 
 class CertificateDocumentWriter(WireModel):
@@ -2219,12 +2302,13 @@ class HostJoinReplyPending(WireModel):
     join_id: RecordId
     review_code: Annotated[str, StringConstraints(pattern='^[A-Z2-9]{8}$')]
     retry_after_seconds: Annotated[int, Field(ge=1, le=3600)]
+    invite_id: Union[RecordId, MISSING] = Field(default=MISSING)
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostJoinReplyDenied(WireModel):
     outcome: Literal['denied']
-    reason: Literal['not_approved', 'key_mismatch', 'team_not_allowed', 'role_not_allowed', 'over_limit', 'credential_too_large']
+    reason: Literal['not_approved', 'key_mismatch', 'team_not_allowed', 'role_not_allowed', 'over_limit', 'credential_too_large', 'invite_invalid', 'invite_expired', 'invite_used', 'host_retired']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -2290,6 +2374,229 @@ class HostRenewReplyProtocolMismatch(WireModel):
 
 class HostRenewReplyNotAllowed(WireModel):
     outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesCreateBody(WireModel):
+    "Administrator creates a short-lived single-use remote host join invite."
+
+    request_id: RecordId
+    scope: HostJoinScope
+    ttl_seconds: Annotated[int, Field(ge=60, le=604800)]
+    actor_person_id: PersonRef
+    pinned_public_key_sha256: Union[Sha256Digest, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesCreateReplyOk(WireModel):
+    outcome: Literal['ok']
+    invite: HostInviteRecord
+    secret: HostInviteSecret
+
+
+class HostInvitesCreateReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesCreateReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesCreateReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesListBody(WireModel):
+    "Administrator lists remote host join invites (metadata only)."
+
+    states: Union[Annotated[list[Literal['active', 'pending_confirm', 'used', 'revoked', 'expired']], Field(min_length=1, max_length=5)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=200)], MISSING] = Field(default=MISSING)
+
+
+class HostInvitesListReplyOk(WireModel):
+    outcome: Literal['ok']
+    invites: Annotated[list[HostInviteRecord], Field(max_length=200)]
+
+
+class HostInvitesListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesRevokeBody(WireModel):
+    "Administrator revokes an unused remote host join invite."
+
+    request_id: RecordId
+    invite_id: RecordId
+    actor_person_id: PersonRef
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesRevokeReplyOk(WireModel):
+    outcome: Literal['ok']
+    invite: HostInviteRecord
+
+
+class HostInvitesRevokeReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesRevokeReplyAlreadyUsed(WireModel):
+    outcome: Literal['already_used']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesRevokeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostInvitesRevokeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideBody(WireModel):
+    "Administrator approves (optionally narrowing scope) or denies a pending remote host join."
+
+    request_id: RecordId
+    join_id: RecordId
+    decision: Literal['approve', 'deny']
+    actor_person_id: PersonRef
+    approved_scope: Union[HostJoinScope, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideReplyOk(WireModel):
+    outcome: Literal['ok']
+    join: HostJoinRecord
+
+
+class HostJoinsDecideReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsDecideReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsListBody(WireModel):
+    "List pending and recent remote host join requests."
+
+    states: Union[Annotated[list[Literal['pending', 'approved', 'denied', 'expired']], Field(min_length=1, max_length=4)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=200)], MISSING] = Field(default=MISSING)
+
+
+class HostJoinsListReplyOk(WireModel):
+    outcome: Literal['ok']
+    joins: Annotated[list[HostJoinRecord], Field(max_length=200)]
+
+
+class HostJoinsListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsRecommendBody(WireModel):
+    "TeamLead attaches a read-only recommendation to a pending remote host join."
+
+    request_id: RecordId
+    join_id: RecordId
+    suggested_decision: Literal['approve', 'narrow', 'deny']
+    summary: ShortText
+    notes: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsRecommendReplyOk(WireModel):
+    outcome: Literal['ok']
+    join: HostJoinRecord
+
+
+class HostJoinsRecommendReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsRecommendReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsRecommendReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostJoinsRecommendReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostsRetireBody(WireModel):
+    "Administrator permanently retires a host and revokes its certificates and NATS keys."
+
+    request_id: RecordId
+    runtime: RuntimeId
+    actor_person_id: PersonRef
+    reason: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class HostsRetireReplyOk(WireModel):
+    outcome: Literal['ok']
+    runtime: RuntimeId
+    retired_at: Timestamp
+    revoked_certificate_ids: Annotated[list[RecordId], Field(max_length=64)]
+    revocation_epoch: Epoch
+
+
+class HostsRetireReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostsRetireReplyAlreadyRetired(WireModel):
+    outcome: Literal['already_retired']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostsRetireReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class HostsRetireReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -9148,6 +9455,20 @@ HostJoinBodyAdapter = TypeAdapter(HostJoinBody)
 HostJoinReplyAdapter = TypeAdapter(Annotated[Union[HostJoinReplyOk, HostJoinReplyPending, HostJoinReplyDenied, HostJoinReplyProtocolMismatch, HostJoinReplyNotAllowed], Field(discriminator='outcome')])
 HostRenewBodyAdapter = TypeAdapter(HostRenewBody)
 HostRenewReplyAdapter = TypeAdapter(Annotated[Union[HostRenewReplyOk, HostRenewReplyRevoked, HostRenewReplyNeedsApproval, HostRenewReplyProtocolMismatch, HostRenewReplyNotAllowed], Field(discriminator='outcome')])
+HostInvitesCreateBodyAdapter = TypeAdapter(HostInvitesCreateBody)
+HostInvitesCreateReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesCreateReplyOk, HostInvitesCreateReplyInvalidScope, HostInvitesCreateReplyNotAllowed, HostInvitesCreateReplyRuntimeError], Field(discriminator='outcome')])
+HostInvitesListBodyAdapter = TypeAdapter(HostInvitesListBody)
+HostInvitesListReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesListReplyOk, HostInvitesListReplyNotAllowed, HostInvitesListReplyRuntimeError], Field(discriminator='outcome')])
+HostInvitesRevokeBodyAdapter = TypeAdapter(HostInvitesRevokeBody)
+HostInvitesRevokeReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesRevokeReplyOk, HostInvitesRevokeReplyNotFound, HostInvitesRevokeReplyAlreadyUsed, HostInvitesRevokeReplyNotAllowed, HostInvitesRevokeReplyRuntimeError], Field(discriminator='outcome')])
+HostJoinsDecideBodyAdapter = TypeAdapter(HostJoinsDecideBody)
+HostJoinsDecideReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsDecideReplyOk, HostJoinsDecideReplyNotFound, HostJoinsDecideReplyAlreadyDecided, HostJoinsDecideReplyInvalidScope, HostJoinsDecideReplyNotAllowed, HostJoinsDecideReplyRuntimeError], Field(discriminator='outcome')])
+HostJoinsListBodyAdapter = TypeAdapter(HostJoinsListBody)
+HostJoinsListReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsListReplyOk, HostJoinsListReplyNotAllowed, HostJoinsListReplyRuntimeError], Field(discriminator='outcome')])
+HostJoinsRecommendBodyAdapter = TypeAdapter(HostJoinsRecommendBody)
+HostJoinsRecommendReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsRecommendReplyOk, HostJoinsRecommendReplyNotFound, HostJoinsRecommendReplyAlreadyDecided, HostJoinsRecommendReplyNotAllowed, HostJoinsRecommendReplyRuntimeError], Field(discriminator='outcome')])
+HostsRetireBodyAdapter = TypeAdapter(HostsRetireBody)
+HostsRetireReplyAdapter = TypeAdapter(Annotated[Union[HostsRetireReplyOk, HostsRetireReplyNotFound, HostsRetireReplyAlreadyRetired, HostsRetireReplyNotAllowed, HostsRetireReplyRuntimeError], Field(discriminator='outcome')])
 IntentSetBodyAdapter = TypeAdapter(IntentSetBody)
 IntentSetReplyAdapter = TypeAdapter(Annotated[Union[IntentSetReplyOk, IntentSetReplyChangedSinceRead, IntentSetReplyNotFound, IntentSetReplyRequestClosed, IntentSetReplyNotOwnRequest], Field(discriminator='outcome')])
 KnowledgeAddNoteBodyAdapter = TypeAdapter(KnowledgeAddNoteBody)

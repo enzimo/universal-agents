@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.0"
+protocol: "1.1"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -3162,6 +3162,150 @@ kinds:
     expiry_seconds: 30
     authority: none
     idempotency: [/issuer/runtime, /body/renew_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_joins.list:
+    description: List pending and recent remote host join requests for the administrator Inbox or TeamLead review.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_joins.list.schema.json
+    reply:
+      body: bodies/host_joins.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway, lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_joins.decide:
+    description: Administrator approves (optionally narrowing scope) or denies a pending remote host join request.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_joins.decide.schema.json
+    body_rules:
+      - {unique: /body/approved_scope/tools}
+    reply:
+      body: bodies/host_joins.decide.reply.schema.json
+      errors: [not_found, already_decided, invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_joins.recommend:
+    description: TeamLead attaches a read-only recommendation to a pending remote host join without altering keys or requested scope.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_joins.recommend.schema.json
+    reply:
+      body: bodies/host_joins.recommend.reply.schema.json
+      errors: [not_found, already_decided, not_allowed, runtime_error]
+    senders: [lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_invites.create:
+    description: Administrator creates a short-lived single-use remote host join invite (key-pinned auto-admit or unpinned Inbox confirm).
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_invites.create.schema.json
+    body_rules:
+      - {unique: /body/scope/tools}
+    reply:
+      body: bodies/host_invites.create.reply.schema.json
+      errors: [invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_invites.list:
+    description: Administrator lists remote host join invites (metadata only, never secrets).
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_invites.list.schema.json
+    reply:
+      body: bodies/host_invites.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  host_invites.revoke:
+    description: Administrator revokes an unused remote host join invite.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/host_invites.revoke.schema.json
+    reply:
+      body: bodies/host_invites.revoke.reply.schema.json
+      errors: [not_found, already_used, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  hosts.retire:
+    description: Administrator permanently retires a host, revoking its certificates and NATS keys so tasks can be reassigned immediately.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/hosts.retire.schema.json
+    reply:
+      body: bodies/hosts.retire.reply.schema.json
+      errors: [not_found, already_retired, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
     admission: {execution_slot: false, accepted_while_paused: true, priority: high}
     routing: named
     topology_edge: none

@@ -1527,12 +1527,13 @@ async def test_blob_writers_put_readers_read_and_only_the_team_services_delete(i
         stored = (await admin.nc.jetstream().stream_info(BLOB_STREAM)).state.messages
         assert stored == -(-len(large) // BLOBS["chunk_bytes"]) + 1 + 2
 
-        # nats-py's own get first asks the server which stream holds the chunks, which readers may not.
+        # nats-py's own get tries to create a consumer (or list streams) on OBJ_UA1_BLOBS, which readers may not.
         bare = await edge.nc.jetstream(timeout=1).object_store("UA1_BLOBS")
         with pytest.raises(nats.errors.TimeoutError):
             await bare.get(large_name)
-        await edge.refused("$JS.API.STREAM.NAMES")
-        # S2: blob readers cannot create consumers on OBJ_UA1_BLOBS.
+        await edge.refused(f"$JS.API.CONSUMER.CREATE.{BLOB_STREAM}")
+        # S2: blob readers cannot list streams or create consumers on OBJ_UA1_BLOBS.
+        await edge.publish_refused("$JS.API.STREAM.NAMES")
         await edge.publish_refused(f"$JS.API.CONSUMER.CREATE.{BLOB_STREAM}")
         await worker.publish_refused(f"$JS.API.CONSUMER.CREATE.{BLOB_STREAM}")
         # A reader cannot write; a writer cannot purge, nor erase other objects with a rollup.

@@ -76,6 +76,10 @@
     },
     "software": {
       "$ref": "../common.schema.json#/$defs/software"
+    },
+    "invite": {
+      "description": "Optional single-use administrator invite presented when joining. A key-pinned invite admits automatically on proof of possession; an unpinned invite binds the presented key and opens a pre-filled confirmation card in the administrator Inbox.",
+      "$ref": "../common.schema.json#/$defs/host_invite_token"
     }
   },
   "required": [

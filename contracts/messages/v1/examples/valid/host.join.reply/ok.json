@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0",
+  "protocol": "1.1",
   "kind": "host.join.reply",
   "message_id": "01928f3a-7b2c-7702-8000-000000000702",
   "idempotency_key": "host.join.reply:BY8cG8hVYmaZQH9Ij28B17jA44N6_5FnXKYg_WLfqJY",
@@ -26,7 +26,7 @@
     "outcome": "ok",
     "certificate": {
       "record": "certificate",
-      "protocol": "1.0",
+      "protocol": "1.1",
       "key": "host.install_example.new-host-1.1",
       "writer": {
         "type": "authority",
@@ -63,7 +63,7 @@
           "fn:web_research",
           "cli:soil-sensor"
         ],
-        "protocol": "1.0",
+        "protocol": "1.1",
         "deployment": "local",
         "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
         "software": {
@@ -74,8 +74,8 @@
         "expires_at": "2026-11-21T04:30:00.000Z"
       },
       "algorithm": "ed25519",
-      "body_digest": "0Qe27DP_4RRjB0kJqFpPy5maP5-YBTojumQB4jcUWPI",
-      "signature": "ID4Ka_vdWktW9pX0paVb7FemHDVOP5Kf8kqAVQy_n9-IeexHdrvZ-pZBoVZRKFO0xTudnmh046B5ZU9qIoOMAg"
+      "body_digest": "qvUyMeGhHe_r40WpJnsr3s21PiQZaGBxo_cUJKtKE8A",
+      "signature": "dyR-LmxZ3FaPfmdF1HSrUQ69B53HfnYkQEoonNWCfRXn5TcbLEDVBtV_NZAfNaTwm1k2Ob_akuRWWIx846MJBw"
     },
     "connection": {
       "type": "nats_user_jwt",
@@ -84,6 +84,6 @@
     }
   },
   "causation_id": "01928f3a-7b2c-7701-8000-000000000701",
-  "body_digest": "U_SCCFz0uxsrafMY68_3nOq5yQabmTZVIo2ZgJ2IK-0",
-  "signature": "Lv-FRyNJlVAcvxKv8rKb9eurws-ALdMFqZwesGuWa0pwe2U-YgW5Zzj-V-wugdJ9ZxWkmD3pFybrKQjagcipAQ"
+  "body_digest": "tgP8h5BwMD2d_K1A6RrgHIGzdYeb4IqL54jLmpsYMow",
+  "signature": "PoQ9db4-RQZcdg-HqIcQwX-JeZc6xuFWbwZ85P56mFgdqs9xIn_yfcPSpe0RChRB6HpPczjMPt0wwEBlVBJoBg"
 }
