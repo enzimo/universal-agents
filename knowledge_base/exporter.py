@@ -127,6 +127,8 @@ class ExportBundle:
     include_notes: bool = True
     include_history: bool = False
     truncated: bool = False
+    incomplete: bool = False
+    notes_per_page_limit: int | None = None
     page_limit: int | None = None
     total_available_pages: int | None = None
 
@@ -198,10 +200,12 @@ def build_export_manifest(bundle: ExportBundle, fmt: ExportFormat) -> dict[str, 
         "exported_at_utc": bundle.exported_at_utc,
         "page_count": len(bundle.pages),
         "truncated": bundle.truncated,
+        "incomplete": bundle.incomplete,
         "page_limit": bundle.page_limit,
         "total_available_pages": bundle.total_available_pages,
         "include_archived": bundle.include_archived,
         "include_notes": bundle.include_notes,
+        "notes_per_page_limit": bundle.notes_per_page_limit,
         "include_history": bundle.include_history,
     }
 
@@ -219,6 +223,15 @@ def _render_front_matter(fields: Mapping[str, Any]) -> str:
 
 
 def _render_vault_readme(bundle: ExportBundle) -> str:
+    if not bundle.include_notes:
+        notes_line = "no"
+    elif bundle.notes_per_page_limit is not None:
+        notes_line = (
+            f"up to the {bundle.notes_per_page_limit} newest open notes per page "
+            "(the offline CLI export includes all)"
+        )
+    else:
+        notes_line = "yes"
     lines = [
         "# Knowledge Base Export",
         "",
@@ -227,10 +240,12 @@ def _render_vault_readme(bundle: ExportBundle) -> str:
         f"- **Exported at (UTC):** `{bundle.exported_at_utc}`",
         f"- **Pages included:** {len(bundle.pages)}",
         f"- **Archived pages included:** {'yes' if bundle.include_archived else 'no'}",
-        f"- **Open notes included:** {'yes' if bundle.include_notes else 'no'}",
+        f"- **Open notes included:** {notes_line}",
         f"- **Revision history included:** {'yes' if bundle.include_history else 'no'}",
         f"- **Truncated:** {'yes' if bundle.truncated else 'no'}",
     ]
+    if bundle.incomplete:
+        lines.append("- **Incomplete listing:** yes")
     if bundle.truncated:
         limit_display = bundle.page_limit if bundle.page_limit is not None else len(bundle.pages)
         total_hint = (
@@ -244,6 +259,15 @@ def _render_vault_readme(bundle: ExportBundle) -> str:
                 f"> **Warning:** This export was cut short at the {limit_display}-page limit"
                 f"{total_hint}. Use `assistant_cli knowledge export --config <instance_config.yaml>` "
                 "for a complete export with full revision history.",
+            ]
+        )
+    if bundle.incomplete:
+        lines.extend(
+            [
+                "",
+                "> **Warning:** The page list changed while this export was collected, so some pages "
+                "may be missing or out of date. Run the export again or use "
+                "`assistant_cli knowledge export --config <instance_config.yaml>` for a consistent snapshot.",
             ]
         )
     lines.extend(
@@ -433,6 +457,30 @@ def render_markdown_vault_files(
     return files
 
 
+def _raise_size_limit_error(limit: int) -> None:
+    limit_mb = max(1, (limit + (1024 * 1024) - 1) // (1024 * 1024))
+    raise ExportSizeLimitError(
+        limit,
+        f"Export exceeds maximum uncompressed size limit ({limit} bytes, ~{limit_mb} MiB). "
+        "Raise the limit with --max-size-mb (offline CLI) or omit --include-history.",
+    )
+
+
+def _estimate_raw_bundle_bytes(bundle: ExportBundle) -> int:
+    """Fast lower bound on uncompressed output size so oversized bundles fail before rendering (C45)."""
+
+    total = 0
+    for page in bundle.pages:
+        total += len(page.body.encode("utf-8"))
+        if bundle.include_notes:
+            for note in page.notes:
+                total += len(note.body.encode("utf-8"))
+        if bundle.include_history:
+            for rev in page.revisions:
+                total += len(rev.body.encode("utf-8"))
+    return total
+
+
 def _make_size_checker(limit: int | None) -> Callable[[int], None] | None:
     if limit is None:
         return None
@@ -442,12 +490,7 @@ def _make_size_checker(limit: int | None) -> Callable[[int], None] | None:
         nonlocal total
         total += byte_count
         if total > limit:
-            limit_mb = max(1, (limit + (1024 * 1024) - 1) // (1024 * 1024))
-            raise ExportSizeLimitError(
-                limit,
-                f"Export exceeds maximum uncompressed size limit ({limit} bytes, ~{limit_mb} MiB). "
-                "Raise the limit with --max-size-mb (offline CLI) or omit --include-history.",
-            )
+            _raise_size_limit_error(limit)
 
     return _check
 
@@ -457,6 +500,11 @@ def render_export_files(bundle: ExportBundle, options: ExportOptions) -> dict[st
 
     for page in bundle.pages:
         validate_slug_component(page.slug)
+    if (
+        options.max_uncompressed_bytes is not None
+        and _estimate_raw_bundle_bytes(bundle) > options.max_uncompressed_bytes
+    ):
+        _raise_size_limit_error(options.max_uncompressed_bytes)
     manifest_bytes = (
         json.dumps(build_export_manifest(bundle, options.format), indent=2, sort_keys=False) + "\n"
     ).encode("utf-8")

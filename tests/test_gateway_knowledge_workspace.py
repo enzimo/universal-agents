@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import re
+import socket
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,11 +30,22 @@ from assistant_gateway.application.knowledge_health import (
 )
 from assistant_gateway.application.knowledge_pages import GatewayKnowledgePages
 from assistant_gateway.application.route_context import GatewayRouteContextV1
-from assistant_gateway.application.team_commands import GatewayTeamCommandService
+from assistant_gateway.application.team_commands import (
+    GatewayTeamCommandService,
+    TeamServicesNoAnswer,
+)
 from assistant_gateway.interactive_apps import website_support
-from assistant_gateway.interactive_apps.website_handlers.knowledge import EXPORT_UNEXPECTED_TEXT
+from assistant_gateway.interactive_apps.website_handlers.knowledge import (
+    EXPORT_RENDER_FAILED_TEXT,
+    EXPORT_UNEXPECTED_TEXT,
+)
 from assistant_gateway.store import GatewayStateStore
-from knowledge_base.export_errors import ExportSizeLimitError, KnowledgeExportError
+from custom_messages.contracts.control_v1 import KnowledgeCommandAction
+from knowledge_base.export_errors import (
+    ExportSizeLimitError,
+    KnowledgeExportError,
+    wrap_page_render_error,
+)
 from knowledge_base.export_offline import collect_export_bundle_from_storage
 from knowledge_base.exporter import (
     ExportFormat,
@@ -41,11 +54,13 @@ from knowledge_base.exporter import (
     render_export_files,
 )
 from knowledge_base.records import KnowledgeActor, PageDraft
-from knowledge_base.service import KnowledgeService
-from knowledge_base.vocabulary import DEFAULT_STALE_DAYS, ActorKind
+from knowledge_base.service import DraftInput, KnowledgeService
+from knowledge_base.vocabulary import DEFAULT_STALE_DAYS, OPEN_NOTES_READ_LIMIT, ActorKind
+from runtime_hosting.aiohttp import start_aiohttp_site
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
+from tests.knowledge_support import TEAM
 from tests.test_gateway_knowledge_pages import (
     OTHER_SESSION_KEY,
     REFERENCES,
@@ -59,6 +74,7 @@ from tests.test_gateway_website_app import (
     _config,
     _UserTokenStatefulFakeGateway,
 )
+from tests.test_team_knowledge import Team
 
 NOW_UTC = datetime(2026, 10, 10, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -129,6 +145,9 @@ class _CountingKnowledgeTeamServices:
         self.read_started: asyncio.Event | None = None
         self.read_gate: asyncio.Event | None = None
         self.read_delay_seconds: float = 0.0
+        self.unavailable_after_reads: int | None = None
+        self.read_attempts: int = 0
+        self.list_total_override: int | None = None
 
     async def command(
         self,
@@ -150,18 +169,29 @@ class _CountingKnowledgeTeamServices:
                 for p in self.pages
                 if p["space"] == space and p["status"] == status
             ]
+            reported_total = (
+                self.list_total_override
+                if self.list_total_override is not None
+                else len(matching)
+            )
             return {
                 "outcome": "ok",
                 "pages": matching[offset : offset + limit],
-                "total": len(matching),
+                "total": reported_total,
             }
         if kind == "knowledge.read":
+            self.read_attempts += 1
             if self.read_started is not None:
                 self.read_started.set()
             if self.read_gate is not None:
                 await self.read_gate.wait()
             if self.read_delay_seconds > 0:
                 await asyncio.sleep(self.read_delay_seconds)
+            if (
+                self.unavailable_after_reads is not None
+                and self.read_attempts > self.unavailable_after_reads
+            ):
+                raise TeamServicesNoAnswer("The team services did not answer in time.")
             slug = str(body.get("page") or "")
             space = str(body.get("space") or "team")
             if slug in self.fail_reads:
@@ -259,17 +289,25 @@ async def test_knowledge_shell_and_assets_csp_headers_and_traversal_safety(
             assert shell.headers["X-Content-Type-Options"] == "nosniff"
             assert shell.headers["X-Frame-Options"] == "DENY"
             csp = shell.headers["Content-Security-Policy"]
-            for directive in (
-                "default-src 'self'",
-                "script-src 'self'",
-                "font-src 'self'",
-                "img-src 'self' data: blob:",
-                "object-src 'none'",
-                "frame-ancestors 'none'",
-                "base-uri 'none'",
-                "frame-src 'none'",
-            ):
-                assert directive in csp
+            assert csp == website_support._KNOWLEDGE_CSP
+            parsed_csp = {
+                part.split(" ", 1)[0]: part.split(" ", 1)[1]
+                for part in (segment.strip() for segment in csp.split(";"))
+                if " " in part
+            }
+            assert parsed_csp == {
+                "default-src": "'self'",
+                "base-uri": "'none'",
+                "connect-src": "'self'",
+                "font-src": "'self'",
+                "form-action": "'self'",
+                "frame-src": "'none'",
+                "frame-ancestors": "'none'",
+                "img-src": "'self' data: blob:",
+                "object-src": "'none'",
+                "script-src": "'self'",
+                "style-src": "'self' 'unsafe-inline'",
+            }
 
         # Every /knowledge-assets/ URL referenced by index.html and emitted CSS loads cleanly (C14).
         shell_text = await (await client.get("/knowledge")).text()
@@ -289,7 +327,20 @@ async def test_knowledge_shell_and_assets_csp_headers_and_traversal_safety(
                     assert font_resp.status == 200
                     assert font_resp.content_type == "font/woff2"
 
-        # Allowed static types succeed; disallowed extensions, traversal, encoded traversal, and symlinks return 404.
+        # Allowed static types succeed; text assets support gzip compression (C46).
+        js_gzip = await client.get(
+            "/knowledge-assets/app.js", headers={"Accept-Encoding": "gzip"}
+        )
+        assert js_gzip.status == 200
+        assert js_gzip.headers.get("Content-Encoding") == "gzip"
+        assert (await js_gzip.text()) == "console.log('knowledge');"
+        font_gzip = await client.get(
+            "/knowledge-assets/fonts/katex.woff2", headers={"Accept-Encoding": "gzip"}
+        )
+        assert font_gzip.status == 200
+        assert font_gzip.headers.get("Content-Encoding") is None
+
+        # Disallowed extensions, traversal, encoded traversal, and symlinks return 404.
         assert (await client.get("/knowledge-assets/mark.svg")).content_type == "image/svg+xml"
         assert (await client.get("/knowledge-assets/THIRD_PARTY_LICENSES.txt")).status == 200
 
@@ -394,6 +445,7 @@ async def test_wiki_health_findings_single_flight_cache_partial_and_cancellation
     home_page = _wire_page(
         "home",
         title="Home",
+        body="See [[deploy-guide]] and [[missing-runbook]].",
         updated_at=fresh_ts,
         links=[
             {"written": "[[deploy-guide]]", "space": "team", "page": "deploy-guide", "exists": True},
@@ -470,6 +522,9 @@ async def test_wiki_health_findings_single_flight_cache_partial_and_cancellation
         assert [item["page"] for item in first_payload["orphans"]] == ["isolated-notes"]
         assert [item["page"] for item in first_payload["stale_pages"]] == ["deploy-guide"]
         assert [item["page"] for item in first_payload["open_notes"]] == ["deploy-guide"]
+        assert first_payload["open_notes"][0]["open_note_count_capped"] is False
+        assert first_payload["open_notes"][0]["open_note_count_label"] == "1"
+        assert first_payload["open_notes_per_page_limit"] == OPEN_NOTES_READ_LIMIT
         assert [item["page"] for item in first_payload["frozen_pages"]] == ["deploy-guide"]
 
         # 60-second TTL cache serves next request with zero team-services commands.
@@ -523,26 +578,409 @@ async def test_wiki_health_findings_single_flight_cache_partial_and_cancellation
         assert trunc_payload["total_pages"] == 3
         assert trunc_payload["page_limit"] == 2
 
-    # Disconnect cancellation stops remaining READ commands when the only waiter cancels (C07).
-    many_pages = [_wire_page(f"page-{i}") for i in range(12)]
-    cancel_site = _build_site(tmp_path / "cancel", pages=many_pages)
-    cancel_site.team.read_started = asyncio.Event()
-    cancel_site.team.read_gate = asyncio.Event()
-    service = GatewayKnowledgeHealthAndExport(
-        knowledge_provider=lambda: cancel_site.gateway.knowledge,
+
+@pytest.mark.asyncio
+async def test_client_disconnect_cancels_health_and_export_and_frees_export_slot(
+    tmp_path: Path,
+) -> None:
+    """Closing a real HTTP connection on start_aiohttp_site stops reads and frees the export slot (C40)."""
+
+    many_pages = [_wire_page(f"page-{i:02d}") for i in range(40)]
+    site = _build_site(tmp_path / "disconnect", pages=many_pages)
+    site.team.read_delay_seconds = 0.06
+    site.app.knowledge.workspace_service = GatewayKnowledgeHealthAndExport(
+        knowledge_provider=lambda: site.gateway.knowledge,
         read_concurrency=2,
+        max_concurrent_exports=1,
     )
-    ctx = GatewayRouteContextV1(session_key=SESSION_KEY, canonical_user_id="user_alpha")
-    scan_task = asyncio.create_task(service.health(ctx, space=ExportSpace.TEAM))
-    await cancel_site.team.read_started.wait()
-    await asyncio.sleep(0.01)
-    scan_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await scan_task
-    cancel_site.team.read_gate.set()
-    await asyncio.sleep(0.02)
-    read_calls = [call for call in cancel_site.team.calls if call[0] == "knowledge.read"]
-    assert len(read_calls) <= 2
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    running = await start_aiohttp_site(
+        site.app.build_app(), host="127.0.0.1", port=port, access_log=None
+    )
+    try:
+        # Obtain a real signed-in session cookie over HTTP.
+        import aiohttp
+
+        async with aiohttp.ClientSession() as http:
+            login = await http.post(
+                f"{running.base_url}/api/web-chat/auth",
+                json={"token": "ua_user_token"},
+            )
+            assert login.status == 200
+            cookie_val = login.cookies["ua_web_chat_session"].value
+
+        async def _open_and_abandon(path: str) -> None:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            request_bytes = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Cookie: ua_web_chat_session={cookie_val}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(request_bytes)
+            await writer.drain()
+            await asyncio.sleep(0.18)
+            writer.close()
+            await writer.wait_closed()
+            _ = reader
+
+        # 1. Abandon Wiki Health mid-scan: remaining reads stop well short of 40 and no scan lingers.
+        await _open_and_abandon(f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}")
+        await asyncio.sleep(0.6)
+        health_reads = [call for call in site.team.calls if call[0] == "knowledge.read"]
+        assert 2 <= len(health_reads) < 20
+        assert site.app.knowledge.workspace_service._inflight_health == {}
+
+        # 2. Abandon browser export mid-scan: remaining reads stop well short of 40 and export slot frees.
+        site.team.calls.clear()
+        await _open_and_abandon(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+        )
+        await asyncio.sleep(0.6)
+        export_reads = [call for call in site.team.calls if call[0] == "knowledge.read"]
+        assert 2 <= len(export_reads) < 20
+        assert site.app.knowledge.workspace_service._active_exports == 0
+
+        # 3. With max_concurrent_exports=1, a subsequent export succeeds immediately (slot was released).
+        site.team.read_delay_seconds = 0.0
+        async with aiohttp.ClientSession(
+            cookies={"ua_web_chat_session": cookie_val}
+        ) as http:
+            ok_export = await http.get(
+                f"{running.base_url}/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+            )
+            assert ok_export.status == 200
+            assert ok_export.headers["X-Knowledge-Export-Page-Count"] == "40"
+    finally:
+        await running.stop()
+
+
+@pytest.mark.asyncio
+async def test_wiki_health_fails_fast_on_transport_outage_timeout_and_zero_readable_pages(
+    tmp_path: Path,
+) -> None:
+    """Wiki Health stops quickly on team-service outages, honors scan timeout, and refuses 0-page failures (C41)."""
+
+    pages = [_wire_page(f"page-{i:02d}") for i in range(60)]
+    site = _build_site(tmp_path / "outage", pages=pages)
+    site.team.unavailable_after_reads = 10
+    site.app.knowledge.workspace_service = GatewayKnowledgeHealthAndExport(
+        knowledge_provider=lambda: site.gateway.knowledge,
+        read_concurrency=6,
+        health_max_consecutive_unavailable=3,
+    )
+
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        await _signed_in(client)
+
+        # 1. Services stop answering after 10 reads -> stops quickly and returns 503 (not 200 ok).
+        outage_resp = await client.get(f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}")
+        assert outage_resp.status == 503
+        outage_payload = await outage_resp.json()
+        assert outage_payload["status"] == "refused"
+        assert "did not answer" in outage_payload["error"]["message"]
+        read_calls = [call for call in site.team.calls if call[0] == "knowledge.read"]
+        attempted_pages = {call[1]["page"] for call in read_calls}
+        assert len(attempted_pages) <= 22
+        assert site.app.knowledge.workspace_service._inflight_health == {}
+
+        # 2. Once services recover, the next scan succeeds cleanly.
+        site.team.unavailable_after_reads = None
+        site.team.read_attempts = 0
+        recovered = await client.get(f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}")
+        assert recovered.status == 200
+        assert (await recovered.json())["scanned_pages"] == 60
+
+        # 3. Overall scan timeout cancels remaining reads and returns 503.
+        site.team.calls.clear()
+        site.team.read_delay_seconds = 0.05
+        site.app.knowledge.workspace_service = GatewayKnowledgeHealthAndExport(
+            knowledge_provider=lambda: site.gateway.knowledge,
+            read_concurrency=2,
+            health_timeout_seconds=0.08,
+        )
+        timeout_resp = await client.get(
+            f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}&refresh=1"
+        )
+        assert timeout_resp.status == 503
+        assert "did not answer" in (await timeout_resp.json())["error"]["message"]
+        timed_reads = [call for call in site.team.calls if call[0] == "knowledge.read"]
+        assert len(timed_reads) < 20
+        site.team.read_delay_seconds = 0.0
+
+    # 4. When every listed page fails with a page-level refusal (0 scanned), answer 503, not ok.
+    all_fail_pages = [_wire_page(f"bad-{i}") for i in range(3)]
+    fail_site = _build_site(tmp_path / "all_fail", pages=all_fail_pages)
+    for idx in range(3):
+        fail_site.team.fail_reads[f"bad-{idx}"] = {
+            "outcome": "runtime_error",
+            "message": "temporary error",
+        }
+    async with TestClient(TestServer(fail_site.app.build_app())) as client:
+        await _signed_in(client)
+        all_fail_resp = await client.get(f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}")
+        assert all_fail_resp.status == 503
+        assert (await all_fail_resp.json())["status"] == "refused"
+
+    # 5. A legitimately empty wiki (0 pages listed) still returns 200 ok.
+    empty_site = _build_site(tmp_path / "empty", pages=[])
+    async with TestClient(TestServer(empty_site.app.build_app())) as client:
+        await _signed_in(client)
+        empty_resp = await client.get(f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}")
+        assert empty_resp.status == 200
+        empty_payload = await empty_resp.json()
+        assert empty_payload["scanned_pages"] == 0
+        assert empty_payload["partial"] is False
+
+
+@pytest.mark.asyncio
+async def test_real_team_handlers_concurrent_save_reconciliation_and_incomplete_signal(
+    tmp_path: Path,
+) -> None:
+    """A page saved mid-pagination is recovered via front-sweep; irreconcilable shifts flag incomplete (C42)."""
+
+    team = Team(tmp_path / "team_concurrent")
+    alice = KnowledgeActor(
+        team_id=TEAM, kind=ActorKind.PERSON, actor_id="alice", work_person_id="alice"
+    )
+    for idx in range(45):
+        team.service.write(
+            alice,
+            f"team/page-{idx:02d}",
+            DraftInput(
+                title=f"Page {idx:02d}",
+                page_type="reference",
+                summary="",
+                tags=(),
+                body=f"Initial body for page {idx:02d}.",
+            ),
+            base_revision=0,
+        )
+
+    # Intercept team.pages.run to save page-05 right after the 1st LIST batch (jumping it to offset 0).
+    real_run = team.pages.run
+    save_state = {"list_calls": 0, "rev": 1}
+
+    async def _run_with_mid_list_save(context, payload):
+        result = await real_run(context, payload)
+        if payload.action is KnowledgeCommandAction.LIST:
+            save_state["list_calls"] += 1
+            if save_state["list_calls"] == 1:
+                save_state["rev"] += 1
+                team.service.write(
+                    alice,
+                    "team/page-05",
+                    DraftInput(
+                        title="Page 05",
+                        page_type="reference",
+                        summary="Updated mid-scan",
+                        tags=(),
+                        body=f"Updated mid-scan rev {save_state['rev']}.",
+                    ),
+                    base_revision=save_state["rev"] - 1,
+                )
+        return result
+
+    team.pages.run = _run_with_mid_list_save  # type: ignore[method-assign]
+    ctx = GatewayRouteContextV1(
+        session_key="website:alice",
+        channel_name="website",
+        user_id="alice",
+        chat_id="web-chat",
+        canonical_user_id="alice",
+    )
+    service = GatewayKnowledgeHealthAndExport(knowledge=team.pages, now_fn=lambda: NOW_UTC)
+
+    # Health scan recovers page-05 with zero duplicates.
+    health = await service.health(ctx, space=ExportSpace.TEAM)
+    assert health["scanned_pages"] == 45
+    assert health["total_pages"] == 45
+    assert health["truncated"] is False
+    assert health["partial"] is False
+    assert health["incomplete_listing"] is False
+    orphan_slugs = [item["page"] for item in health["orphans"]]
+    assert len(orphan_slugs) == 45
+    assert len(set(orphan_slugs)) == 45
+    assert "page-05" in orphan_slugs
+
+    # Browser export also recovers page-05 with 45 distinct files and matching page_count.
+    save_state["list_calls"] = 0
+    exported = await service.build_export_zip(ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM)
+    assert exported.page_count == 45
+    assert exported.truncated is False
+    assert exported.incomplete is False
+    with zipfile.ZipFile(io.BytesIO(exported.zip_bytes)) as zf:
+        page_files = [name for name in zf.namelist() if name.startswith("team/") and name.endswith(".md")]
+        assert len(page_files) == 45
+        assert "team/page-05.md" in page_files
+        assert f"Updated mid-scan rev {save_state['rev']}." in zf.read("team/page-05.md").decode("utf-8")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["incomplete"] is False
+        assert manifest["page_count"] == 45
+
+    # Irreconcilable total mismatch flags incomplete in headers, manifest, README, HTML banner, and Health.
+    mismatch_site = _build_site(
+        tmp_path / "mismatch",
+        pages=[_wire_page(f"doc-{i:02d}") for i in range(25)],
+    )
+    mismatch_site.team.list_total_override = 27  # Server claims 27 exist, only 25 distinct pages returned.
+    async with TestClient(TestServer(mismatch_site.app.build_app())) as client:
+        await _signed_in(client)
+        exp_md = await client.get(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+        )
+        assert exp_md.status == 200
+        assert exp_md.headers["X-Knowledge-Export-Incomplete"] == "true"
+        assert exp_md.headers["X-Knowledge-Export-Page-Count"] == "25"
+        with zipfile.ZipFile(io.BytesIO(await exp_md.read())) as zf:
+            m = json.loads(zf.read("manifest.json").decode("utf-8"))
+            readme = zf.read("README.md").decode("utf-8")
+        assert m["incomplete"] is True
+        assert m["page_count"] == 25
+        assert "page list changed" in readme
+
+        exp_html = await client.get(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=html&space=team"
+        )
+        assert exp_html.status == 200
+        with zipfile.ZipFile(io.BytesIO(await exp_html.read())) as zf:
+            assert "page list changed" in zf.read("index.html").decode("utf-8")
+
+        health_mismatch = await client.get(
+            f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}"
+        )
+        health_body = await health_mismatch.json()
+        assert health_mismatch.status == 200
+        assert health_body["partial"] is True
+        assert health_body["incomplete_listing"] is True
+
+
+@pytest.mark.asyncio
+async def test_real_team_handlers_merged_redirects_notes_cap_and_code_wikilinks(
+    tmp_path: Path,
+) -> None:
+    """Verify merged-page redirect parity, >5 open notes disclosure, and non-code Health link filtering (C43, C44)."""
+
+    db_path = tmp_path / "real_team.db"
+    storage_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    team = Team(tmp_path / "real_team", storage=storage_settings)
+    alice = KnowledgeActor(
+        team_id=TEAM, kind=ActorKind.PERSON, actor_id="alice", work_person_id="alice"
+    )
+    curator = KnowledgeActor(
+        team_id=TEAM, kind=ActorKind.SYSTEM, actor_id="curator", agent_type="KnowledgeCurator"
+    )
+
+    ci = team.service.write(
+        alice,
+        "team/ci-pipeline",
+        DraftInput(title="CI Pipeline", page_type="reference", summary="", tags=(), body="Build and test."),
+        base_revision=0,
+    )
+    old_ci = team.service.write(
+        alice,
+        "team/old-ci-notes",
+        DraftInput(title="Old CI Notes", page_type="reference", summary="", tags=(), body="Legacy steps."),
+        base_revision=0,
+    )
+    team.service.merge(
+        curator,
+        "team/old-ci-notes",
+        "team/ci-pipeline",
+        DraftInput(
+            title="CI Pipeline",
+            page_type="reference",
+            summary="",
+            tags=(),
+            body="Build and test.\n\nLegacy steps merged in.",
+        ),
+        base_revision=ci.page.revision,
+        source_revision=old_ci.page.revision,
+    )
+    team.service.write(
+        alice,
+        "team/handbook",
+        DraftInput(
+            title="Handbook",
+            page_type="reference",
+            summary="",
+            tags=(),
+            body=(
+                "Follow [[Old CI notes|the old notes]] for builds.\n\n"
+                "Example syntax: `[[in-inline-code]]`.\n\n"
+                "```bash\n"
+                "if [[ -f x ]]; then echo [[in-fence]]; fi\n"
+                "```\n\n"
+                "Still missing: [[real-missing-page]].\n"
+            ),
+        ),
+        base_revision=0,
+    )
+    team.service.write(
+        alice,
+        "team/noisy-page",
+        DraftInput(title="Noisy Page", page_type="reference", summary="", tags=(), body="Many notes."),
+        base_revision=0,
+    )
+    for idx in range(8):
+        team.service.add_note(alice, "team/noisy-page", f"Open note #{idx + 1}")
+
+    ctx = GatewayRouteContextV1(
+        session_key="website:alice",
+        channel_name="website",
+        user_id="alice",
+        chat_id="web-chat",
+        canonical_user_id="alice",
+    )
+    service = GatewayKnowledgeHealthAndExport(knowledge=team.pages, now_fn=lambda: NOW_UTC)
+
+    # 1. Offline vs browser Markdown & HTML export: merged-page redirect works identically in both.
+    offline_bundle = collect_export_bundle_from_storage(
+        storage_settings,
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        include_notes=True,
+        exported_at_utc="2026-10-10T12:00:00Z",
+    )
+    offline_md = render_export_files(offline_bundle, ExportOptions(format=ExportFormat.MARKDOWN))
+    offline_html = render_export_files(offline_bundle, ExportOptions(format=ExportFormat.HTML))
+
+    browser_md = await service.build_export_zip(ctx, fmt=ExportFormat.MARKDOWN, space=ExportSpace.TEAM)
+    browser_html = await service.build_export_zip(ctx, fmt=ExportFormat.HTML, space=ExportSpace.TEAM)
+
+    with zipfile.ZipFile(io.BytesIO(browser_md.zip_bytes)) as zf:
+        gw_handbook_md = zf.read("team/handbook.md").decode("utf-8")
+        gw_noisy_md = zf.read("team/noisy-page.md").decode("utf-8")
+        gw_manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        gw_readme = zf.read("README.md").decode("utf-8")
+    assert "[[team/ci-pipeline|the old notes]]" in gw_handbook_md
+    assert "[[team/ci-pipeline|the old notes]]" in offline_md["team/handbook.md"].decode("utf-8")
+    # Offline has all 8 open notes; browser has 5 and honestly discloses the 5-note ceiling.
+    assert offline_md["team/noisy-page.md"].decode("utf-8").count("Open note #") == 8
+    assert gw_noisy_md.count("Open note #") == OPEN_NOTES_READ_LIMIT
+    assert gw_manifest["notes_per_page_limit"] == OPEN_NOTES_READ_LIMIT
+    assert f"up to the {OPEN_NOTES_READ_LIMIT} newest open notes per page" in gw_readme
+
+    with zipfile.ZipFile(io.BytesIO(browser_html.zip_bytes)) as zf:
+        gw_handbook_html = zf.read("pages/team/handbook.html").decode("utf-8")
+        gw_index_html = zf.read("index.html").decode("utf-8")
+    assert 'href="ci-pipeline.html">the old notes</a>' in gw_handbook_html
+    assert 'href="ci-pipeline.html">the old notes</a>' in offline_html["pages/team/handbook.html"].decode("utf-8")
+    assert f"up to the {OPEN_NOTES_READ_LIMIT} newest open notes per page" in gw_index_html
+
+    # 2. Wiki Health ignores wikilinks in inline code and fenced blocks (C44) and marks 5+ open notes (C43).
+    health = await service.health(ctx, space=ExportSpace.TEAM)
+    assert [item["target_page"] for item in health["broken_links"]] == ["real-missing-page"]
+    assert health["open_notes_per_page_limit"] == OPEN_NOTES_READ_LIMIT
+    noisy_entry = next(item for item in health["open_notes"] if item["page"] == "noisy-page")
+    assert noisy_entry["open_note_count"] == OPEN_NOTES_READ_LIMIT
+    assert noisy_entry["open_note_count_capped"] is True
+    assert noisy_entry["open_note_count_label"] == f"{OPEN_NOTES_READ_LIMIT} or more"
 
 
 @pytest.mark.asyncio
@@ -729,25 +1167,50 @@ async def test_gateway_export_zip_parity_truncation_concurrency_and_errors(
         site.team.read_started = None
         site.team.read_gate = None
 
-        # Error handling: ExportSizeLimitError (413), KnowledgeExportError (422), unknown Exception (500, no leak) (C39).
+        # Error handling: browser-friendly 413, safe 422 without raw error text, and generic 500 (C39, C45).
         async def _raise_size(*_a, **_kw):
-            raise ExportSizeLimitError(1024, "Export exceeds maximum uncompressed size limit.")
+            raise ExportSizeLimitError(
+                50 * 1024 * 1024,
+                "Export exceeds maximum uncompressed size limit (52428800 bytes, ~50 MiB). "
+                "Raise the limit with --max-size-mb (offline CLI) or omit --include-history.",
+            )
 
-        async def _raise_export(*_a, **_kw):
-            raise KnowledgeExportError("Could not render team/roadmap: bad syntax")
+        async def _raise_page_render(*_a, **_kw):
+            raise wrap_page_render_error(
+                "team/roadmap",
+                ValueError("RAW_INTERNAL_RENDER_FAILURE_SECRET"),
+                logger=logging.getLogger("test.export"),
+                event="test_render_failed",
+            )
+
+        async def _raise_generic_export(*_a, **_kw):
+            raise KnowledgeExportError("RAW_INTERNAL_EXPORTER_DETAIL")
 
         async def _raise_unknown(*_a, **_kw):
             raise RuntimeError("INTERNAL_SECRET_TRACEBACK_DETAIL /var/private/db")
 
         monkeypatch.setattr(site.app.knowledge.workspace_service, "build_export_zip", _raise_size)
         resp_413 = await client.get(f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}")
+        msg_413 = (await resp_413.json())["error"]["message"]
         assert resp_413.status == 413
-        assert "maximum uncompressed size limit" in (await resp_413.json())["error"]["message"]
+        assert "50 MiB" in msg_413
+        assert "Export one space" in msg_413
+        assert "--max-size-mb" not in msg_413
+        assert "--include-history" not in msg_413
 
-        monkeypatch.setattr(site.app.knowledge.workspace_service, "build_export_zip", _raise_export)
-        resp_422 = await client.get(f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}")
-        assert resp_422.status == 422
-        assert (await resp_422.json())["error"]["message"] == "Could not render team/roadmap: bad syntax"
+        monkeypatch.setattr(site.app.knowledge.workspace_service, "build_export_zip", _raise_page_render)
+        resp_422_page = await client.get(f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}")
+        msg_422_page = (await resp_422_page.json())["error"]["message"]
+        assert resp_422_page.status == 422
+        assert "team/roadmap" in msg_422_page
+        assert "RAW_INTERNAL_RENDER_FAILURE_SECRET" not in msg_422_page
+
+        monkeypatch.setattr(site.app.knowledge.workspace_service, "build_export_zip", _raise_generic_export)
+        resp_422_generic = await client.get(f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}")
+        msg_422_generic = (await resp_422_generic.json())["error"]["message"]
+        assert resp_422_generic.status == 422
+        assert msg_422_generic == EXPORT_RENDER_FAILED_TEXT
+        assert "RAW_INTERNAL_EXPORTER_DETAIL" not in msg_422_generic
 
         monkeypatch.setattr(site.app.knowledge.workspace_service, "build_export_zip", _raise_unknown)
         with caplog.at_level("ERROR", logger="assistant_gateway.interactive_apps.website_handlers.knowledge"):

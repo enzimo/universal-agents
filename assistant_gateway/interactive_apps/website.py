@@ -859,7 +859,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
             )
         except safe_open.UnsafePath as exc:
             raise web.HTTPNotFound(text="Asset not found.") from exc
-        return web.Response(
+        response = web.Response(
             body=data,
             headers={
                 "Content-Type": content_type,
@@ -869,6 +869,9 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 "X-Content-Type-Options": "nosniff",
             },
         )
+        if content_type.startswith(("application/javascript", "text/", "image/svg+xml")):
+            response.enable_compression()
+        return response
 
     async def _handle_config_editor_shell(self, _request: web.Request) -> web.Response:
         return web.Response(

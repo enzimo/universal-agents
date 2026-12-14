@@ -1616,6 +1616,45 @@ def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(
     assert (unlimited_out / "team" / "large-doc-00.md").is_file()
 
 
+def test_exporter_prechecks_raw_size_before_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Oversized bundles fail with ExportSizeLimitError before invoking Markdown or HTML renderers (C45)."""
+
+    import knowledge_base.exporter as exporter_mod
+
+    def _forbid_render(*_args, **_kwargs):
+        raise AssertionError("Renderer must not run when raw page bytes already exceed the size limit.")
+
+    monkeypatch.setattr(exporter_mod, "render_markdown_vault_files", _forbid_render)
+    monkeypatch.setattr(exporter_mod, "render_static_html_files", _forbid_render)
+
+    big_page = ExportPage(
+        space=KnowledgeSpace.TEAM,
+        slug="huge",
+        title="Huge",
+        page_type="reference",
+        summary="",
+        tags=(),
+        body="X" * 4096,
+        status=PageStatus.ACTIVE,
+        revision=1,
+        created_at_utc="2026-10-10T12:00:00Z",
+        updated_at_utc="2026-10-10T12:00:00Z",
+        updated_by="Person",
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(big_page,),
+    )
+    for fmt in (ExportFormat.MARKDOWN, ExportFormat.HTML):
+        with pytest.raises(ExportSizeLimitError):
+            render_export_files(
+                bundle,
+                ExportOptions(format=fmt, max_uncompressed_bytes=1024),
+            )
+
+
 def test_exporter_core_module_avoids_offline_storage_and_cli_imports() -> None:
     import ast
 

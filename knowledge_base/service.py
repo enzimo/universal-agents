@@ -81,6 +81,7 @@ from knowledge_base.vocabulary import (
     CONTRIBUTION_ID_PREFIX,
     DEFAULT_PAGE_TYPE,
     DEFAULT_STALE_DAYS,
+    OPEN_NOTES_READ_LIMIT,
     ChangeKind,
     ContributionKind,
     ContributionStatus,
@@ -116,7 +117,7 @@ PUBLISHED_WITH_ADVANCE_APPROVAL: dict[ChangeKind, str] = {
 # The longest freeze a curator or person may set (a week).
 MAX_FREEZE_MINUTES = 7 * 24 * 60
 _PERSONAL_PAGES_COMPARED = 100
-_NOTES_SHOWN = 5
+_NOTES_SHOWN = OPEN_NOTES_READ_LIMIT
 _BACKLINKS_SHOWN = 20
 _CONTRIBUTIONS_SHOWN = 20
 # One page of the Web Chat Knowledge list (``browse``).

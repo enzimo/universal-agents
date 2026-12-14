@@ -117,6 +117,8 @@ KNOWLEDGE_REVISION_MILESTONES: tuple[int, ...] = (20, 50, 100)
 LOWEST_REVISION_MILESTONE: int = KNOWLEDGE_REVISION_MILESTONES[0]
 # Days without an update before an active page is flagged as stale across service, curator, and gateway health.
 DEFAULT_STALE_DAYS: int = 180
+# Maximum open notes returned by a single ``knowledge.read`` response (shared by service, health, and browser export).
+OPEN_NOTES_READ_LIMIT: int = 5
 
 
 class WriteOutcome(StrEnum):

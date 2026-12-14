@@ -439,6 +439,21 @@ def _render_manifest_banner(bundle: ExportBundle) -> str:
             "Use the offline CLI exporter (<code>assistant_cli knowledge export</code>) for a complete archive."
             "</div>"
         )
+    if bundle.incomplete:
+        banner += (
+            '<div class="truncation-notice" role="status">'
+            "The page list changed while this export was collected, so some pages may be missing or out of date. "
+            "Run the export again or use the offline CLI exporter (<code>assistant_cli knowledge export</code>) "
+            "for a consistent snapshot."
+            "</div>"
+        )
+    if bundle.include_notes and bundle.notes_per_page_limit is not None:
+        banner += (
+            '<p class="export-meta">'
+            f"Includes up to the {bundle.notes_per_page_limit} newest open notes per page "
+            "(the offline CLI export includes all)."
+            "</p>"
+        )
     return banner
 
 

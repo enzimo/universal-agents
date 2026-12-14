@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Mapping
+from collections.abc import Coroutine
+from typing import Any, Mapping, TypeVar
 
 from aiohttp import web
 from pydantic import ValidationError
@@ -124,10 +125,59 @@ REQUEST_REFUSED_TEXT = (
 )
 NOT_ALLOWED_TEXT = "You cannot open or change this. Only the person whose pages or proposals these are can."
 EXPORT_UNEXPECTED_TEXT = "The knowledge export could not be built. Try again in a moment."
+EXPORT_RENDER_FAILED_TEXT = (
+    "This knowledge export could not be rendered. An administrator can check the gateway log for details."
+)
 HEALTH_UNEXPECTED_TEXT = "Wiki Health could not be computed right now. Try again in a moment."
+
+_DISCONNECT_POLL_SECONDS = 0.25
+_T = TypeVar("_T")
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _client_disconnected(request: web.Request) -> bool:
+    transport = request.transport
+    if transport is None:
+        return True
+    is_closing = getattr(transport, "is_closing", None)
+    return callable(is_closing) and is_closing() is True
+
+
+async def _run_with_disconnect_cancel(
+    request: web.Request,
+    coro: Coroutine[Any, Any, _T],
+    *,
+    poll_interval: float = _DISCONNECT_POLL_SECONDS,
+) -> _T:
+    """Cancel a long-running handler coroutine when the HTTP client closes its connection (C40)."""
+
+    if _client_disconnected(request):
+        coro.close()
+        raise asyncio.CancelledError()
+    task = asyncio.create_task(coro)
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=poll_interval)
+            if done:
+                break
+            if _client_disconnected(request):
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                raise asyncio.CancelledError()
+        return task.result()
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        raise
 
 
 def _parse_bool_query(raw: str | None, *, default: bool) -> bool | None:
@@ -261,7 +311,10 @@ class WebsiteKnowledgeHandlers:
         if space is None or refresh is None:
             return self._refused("invalid_request", NOT_VALID_TEXT)
         try:
-            report = await self.workspace_service.health(context, space=space, refresh=refresh)
+            report = await _run_with_disconnect_cancel(
+                request,
+                self.workspace_service.health(context, space=space, refresh=refresh),
+            )
         except GatewayKnowledgeRefused as refused:
             return self._refused_gateway(refused, context=context, action="health")
         except PermissionError:
@@ -305,40 +358,18 @@ class WebsiteKnowledgeHandlers:
         if include_history:
             return self._refused("invalid_request", HISTORY_NOT_SUPPORTED_TEXT)
         try:
-            result = await self.workspace_service.build_export_zip(
-                context,
-                fmt=fmt,
-                space=space,
-                include_archived=include_archived,
-                include_notes=include_notes,
+            result = await _run_with_disconnect_cancel(
+                request,
+                self.workspace_service.build_export_zip(
+                    context,
+                    fmt=fmt,
+                    space=space,
+                    include_archived=include_archived,
+                    include_notes=include_notes,
+                ),
             )
-        except GatewayKnowledgeRefused as refused:
-            return self._refused_gateway(refused, context=context, action="export")
-        except PermissionError:
-            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
-        except (TeamCommandRefused, TeamServicesUnavailable) as exc:
-            return self._not_decided(
-                str(context.canonical_user_id or ""),
-                KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST),
-                exc,
-            )
-        except KnowledgeExportBusyError as exc:
-            response = self._refused("export_busy", str(exc))
-            response.headers["Retry-After"] = "5"
-            return response
-        except ExportSizeLimitError as exc:
-            return self._refused("export_too_large", str(exc))
-        except KnowledgeExportError as exc:
-            return self._refused("export_failed", str(exc))
-        except Exception:
-            LOGGER.exception(
-                "Unexpected error building knowledge export. event=web_knowledge_export_unexpected_error "
-                "person_id=%s format=%s space=%s",
-                context.canonical_user_id,
-                fmt.value,
-                space.value,
-            )
-            return self._refused("unexpected_error", EXPORT_UNEXPECTED_TEXT)
+        except Exception as exc:
+            return self._export_error_response(exc, context=context, fmt=fmt, space=space)
 
         headers = {
             **download_security_headers(),
@@ -349,6 +380,7 @@ class WebsiteKnowledgeHandlers:
             "X-Knowledge-Export-Format": result.format,
             "X-Knowledge-Export-Page-Count": str(result.page_count),
             "X-Knowledge-Export-Truncated": "true" if result.truncated else "false",
+            "X-Knowledge-Export-Incomplete": "true" if result.incomplete else "false",
             "X-Knowledge-Export-Page-Limit": str(result.page_limit),
             "X-Knowledge-Export-Total-Available": str(result.total_available_pages),
             "X-Knowledge-Export-Failed-Reads": str(result.failed_reads),
@@ -358,6 +390,60 @@ class WebsiteKnowledgeHandlers:
             content_type="application/zip",
             headers=headers,
         )
+
+    def _export_error_response(
+        self,
+        exc: Exception,
+        *,
+        context: GatewayRouteContextV1,
+        fmt: ExportFormat,
+        space: ExportSpace,
+    ) -> web.Response:
+        if isinstance(exc, GatewayKnowledgeRefused):
+            return self._refused_gateway(exc, context=context, action="export")
+        if isinstance(exc, PermissionError):
+            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
+        if isinstance(exc, (TeamCommandRefused, TeamServicesUnavailable)):
+            return self._not_decided(
+                str(context.canonical_user_id or ""),
+                KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST),
+                exc,
+            )
+        if isinstance(exc, KnowledgeExportBusyError):
+            response = self._refused("export_busy", str(exc))
+            response.headers["Retry-After"] = "5"
+            return response
+        if isinstance(exc, ExportSizeLimitError):
+            limit_mb = max(1, (exc.limit_bytes + (1024 * 1024) - 1) // (1024 * 1024))
+            return self._refused(
+                "export_too_large",
+                f"This export is larger than {limit_mb} MiB. Export one space, leave out archived pages, "
+                "or ask an administrator for an offline export.",
+            )
+        if isinstance(exc, KnowledgeExportError):
+            if exc.page_ref:
+                return self._refused(
+                    "export_failed",
+                    f"Could not render {exc.page_ref} for export. "
+                    "An administrator can check the gateway log for details.",
+                )
+            LOGGER.warning(
+                "Knowledge export refused by exporter. event=web_knowledge_export_failed "
+                "person_id=%s format=%s space=%s reason=%s",
+                context.canonical_user_id,
+                fmt.value,
+                space.value,
+                exc,
+            )
+            return self._refused("export_failed", EXPORT_RENDER_FAILED_TEXT)
+        LOGGER.exception(
+            "Unexpected error building knowledge export. event=web_knowledge_export_unexpected_error "
+            "person_id=%s format=%s space=%s",
+            context.canonical_user_id,
+            fmt.value,
+            space.value,
+        )
+        return self._refused("unexpected_error", EXPORT_UNEXPECTED_TEXT)
 
     # -- shared --------------------------------------------------------------------
 
