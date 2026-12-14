@@ -85,11 +85,7 @@ function plainErrorPayload(response, rawText) {
 }
 
 async function readResponsePayload(response) {
-  if (
-    typeof Response === "function" &&
-    response instanceof Response &&
-    !Object.prototype.hasOwnProperty.call(response, "json")
-  ) {
+  if (typeof response?.text === "function") {
     try {
       const rawText = await response.text();
       const trimmed = String(rawText || "").trim();
@@ -103,31 +99,9 @@ async function readResponsePayload(response) {
       return {};
     }
   }
-  const textResponse = typeof response.clone === "function" ? response.clone() : response;
-  if (typeof response.json === "function") {
+  if (typeof response?.json === "function") {
     try {
       return await response.json();
-    } catch {
-      if (typeof textResponse.text === "function") {
-        try {
-          return plainErrorPayload(response, await textResponse.text());
-        } catch {
-          return {};
-        }
-      }
-      return {};
-    }
-  }
-  if (typeof response.text === "function") {
-    try {
-      const rawText = await response.text();
-      const trimmed = String(rawText || "").trim();
-      if (!trimmed) return {};
-      try {
-        return JSON.parse(trimmed);
-      } catch {
-        return plainErrorPayload(response, trimmed);
-      }
     } catch {
       return {};
     }

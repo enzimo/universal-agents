@@ -8,11 +8,12 @@ import {
   renderMermaidBlocks,
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
+import { formatRefusalMessage } from "../workspace/proposals.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
-import { formatFailureMessage } from "../api/session.mjs";
 
 export function ArticleReader({
   page,
+  theme = "paper",
   apiClient,
   previewCacheRef,
   onOpenPage,
@@ -71,9 +72,10 @@ export function ArticleReader({
     renderMermaidBlocks(el, rendered.mermaidBlocks, {
       dompurify: DOMPurify,
       signal: ac.signal,
+      theme,
     }).catch(() => {});
     return () => ac.abort();
-  }, [rendered]);
+  }, [rendered, theme]);
 
   useEffect(() => {
     return () => {
@@ -209,7 +211,7 @@ export function ArticleReader({
     } catch (err) {
       const code = err?.code || "";
       const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
-      setNoteError(formatFailureMessage(err, "The note was not added."));
+      setNoteError(formatRefusalMessage(err, "The note was not added."));
       setNoteFlags(Array.isArray(flags) ? flags : []);
       setNoteNeedsConfirm(code === "review_required");
     } finally {

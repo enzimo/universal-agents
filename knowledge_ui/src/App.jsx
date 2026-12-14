@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  NOT_REGISTERED_MESSAGE,
+  PERSON_CHANGED_MESSAGE,
   SIGN_IN_REDIRECT_URL,
   createKnowledgeApiClient,
   formatFailureMessage,
@@ -16,6 +18,7 @@ import {
   savePreferences,
   titleFromSlug,
 } from "./workspace/preferences.mjs";
+import { formatRefusalMessage } from "./workspace/proposals.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { TocRail } from "./components/TocRail.jsx";
 import { ArticleReader } from "./components/ArticleReader.jsx";
@@ -24,8 +27,9 @@ import { WikiHealthView } from "./components/WikiHealthView.jsx";
 import { ProposalsView } from "./components/ProposalsView.jsx";
 import { CommandPalette } from "./components/CommandPalette.jsx";
 import { PageEditorShell } from "./components/PageEditorShell.jsx";
+import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
-export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
+export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {}) {
   const [prefs, setPrefs] = useState(() => applyPreferencesToDocument(loadPreferences()));
   const [bootState, setBootState] = useState({ status: "loading", session: null, error: "" });
   const [sessionBanner, setSessionBanner] = useState(null);
@@ -65,20 +69,38 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
   const [activeHeadingSlug, setActiveHeadingSlug] = useState("");
 
   const previewCacheRef = useRef(new Map());
+  const editorDirtyRef = useRef(false);
+  const currentUrlRef = useRef(formatLocationUrl(initialLoc));
+
+  const handleEditorDirtyChange = useCallback(dirty => {
+    editorDirtyRef.current = Boolean(dirty);
+  }, []);
+
+  const confirmDiscardDraft = useCallback(() => {
+    if (!editorDirtyRef.current) return true;
+    if (typeof window.confirm !== "function") return true;
+    const ok = window.confirm("You have unsaved changes. Discard your draft?");
+    if (ok) editorDirtyRef.current = false;
+    return ok;
+  }, []);
 
   const handleUnauthorized = useCallback(info => {
     if (info?.reason === "person_changed") {
-      // Wipe the earlier person's pages and unsaved drafts from view immediately (C69).
+      // Unmount the entire workspace immediately so no views, topbar name,
+      // proposal lists, or background timers survive an account switch (C69, C72).
       previewCacheRef.current.clear();
+      editorDirtyRef.current = false;
+      setSessionBanner(null);
       setPage(null);
       setDirPages([]);
       setDirTotal(0);
       setPendingProposals(0);
       setSubMode("read");
       setCreateSeed(null);
-      setSessionBanner({
-        kind: "person_changed",
-        message: "A different person is now signed in in another tab. Reload to switch accounts.",
+      setBootState({
+        status: "person_changed",
+        session: null,
+        error: PERSON_CHANGED_MESSAGE,
       });
       return;
     }
@@ -89,9 +111,17 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
     });
   }, []);
 
+  const handleSessionRestored = useCallback(() => {
+    setSessionBanner(prev => (prev?.kind === "expired" ? null : prev));
+  }, []);
+
   const apiClient = useMemo(
-    () => createKnowledgeApiClient({ onUnauthorized: handleUnauthorized }),
-    [handleUnauthorized],
+    () =>
+      createKnowledgeApiClient({
+        onUnauthorized: handleUnauthorized,
+        onSessionRestored: handleSessionRestored,
+      }),
+    [handleUnauthorized, handleSessionRestored],
   );
 
   // Sync preferences to DOM + localStorage
@@ -136,10 +166,27 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Warn before closing or refreshing the tab while a draft has unsaved changes (C77.2).
+  useEffect(() => {
+    function onBeforeUnload(e) {
+      if (!editorDirtyRef.current) return undefined;
+      e.preventDefault();
+      e.returnValue = "";
+      return "";
+    }
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
   // Browser Back/Forward support
   useEffect(() => {
     function onPopState() {
+      if (!confirmDiscardDraft()) {
+        window.history.pushState(null, "", currentUrlRef.current);
+        return;
+      }
       const next = parseLocationState(window.location.search);
+      currentUrlRef.current = formatLocationUrl(next);
       setView(next.view);
       setSpace(next.space);
       setSelectedSlug(next.page);
@@ -148,10 +195,11 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
     }
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [confirmDiscardDraft]);
 
   const pushUrl = useCallback((next, { replace = false } = {}) => {
     const url = formatLocationUrl(next);
+    currentUrlRef.current = url;
     if (window.location.pathname + window.location.search === url) return;
     if (replace) window.history.replaceState(null, "", url);
     else window.history.pushState(null, "", url);
@@ -271,6 +319,7 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
 
   const openPage = useCallback(
     (targetSpace, targetSlug, revision = null) => {
+      if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const nextSlug = String(targetSlug || "home").trim() || "home";
       setView("article");
@@ -281,11 +330,12 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
       setStatusNotice("");
       pushUrl({ view: "article", space: nextSpace, page: nextSlug, revision });
     },
-    [pushUrl],
+    [pushUrl, confirmDiscardDraft],
   );
 
   const openCreateMissingPage = useCallback(
     (targetSpace, targetSlug) => {
+      if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const cleanSlug = String(targetSlug || "").trim();
       setView("article");
@@ -298,27 +348,29 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
       setSubMode("create");
       setStatusNotice("");
     },
-    [],
+    [confirmDiscardDraft],
   );
 
   const handleSelectSpace = useCallback(
     nextSpace => {
+      if (!confirmDiscardDraft()) return;
       setDirOffset(0);
       setDirQuery("");
       setDirStatus("active");
       openPage(nextSpace, "home", null);
     },
-    [openPage],
+    [openPage, confirmDiscardDraft],
   );
 
   const handleSelectView = useCallback(
     nextView => {
+      if (!confirmDiscardDraft()) return;
       setView(nextView);
       setSubMode("read");
       setStatusNotice("");
       pushUrl({ view: nextView, space, page: selectedSlug, revision: null });
     },
-    [pushUrl, space, selectedSlug],
+    [pushUrl, space, selectedSlug, confirmDiscardDraft],
   );
 
   const handleArchive = useCallback(async () => {
@@ -333,7 +385,7 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
       setListTick(t => t + 1);
       setStatusNotice(`Archived "${page.title}".`);
     } catch (err) {
-      setPageError(formatFailureMessage(err, "The page was not archived."));
+      setPageError(formatRefusalMessage(err, "The page was not archived."));
     } finally {
       setActionBusy(false);
     }
@@ -356,7 +408,7 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
       setListTick(t => t + 1);
       setStatusNotice(`Restored "${page.title}".`);
     } catch (err) {
-      setPageError(formatFailureMessage(err, "The page was not restored."));
+      setPageError(formatRefusalMessage(err, "The page was not restored."));
     } finally {
       setActionBusy(false);
     }
@@ -380,7 +432,7 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
         pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
         setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
       } catch (err) {
-        setPageError(formatFailureMessage(err, "The page was not reverted."));
+        setPageError(formatRefusalMessage(err, "The page was not reverted."));
       } finally {
         setActionBusy(false);
       }
@@ -443,16 +495,28 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
       loading: "Loading Knowledge Workspace…",
       unauthenticated: "Sign in through Web Chat to open the Knowledge Workspace.",
       enrollment_required: "Finish setting up your permanent sign-in token in Web Chat first.",
-      not_registered: "Sign in with a registered account to use the Knowledge Base.",
+      not_registered: NOT_REGISTERED_MESSAGE,
+      person_changed: PERSON_CHANGED_MESSAGE,
       knowledge_disabled: "The Knowledge Base is currently turned off for this assistant.",
       error: bootState.error || "Could not open the Knowledge Workspace.",
     };
     return (
       <main style={{ maxWidth: 560, margin: "12vh auto", padding: 24 }}>
-        <div className="kb-card" data-testid="boot-gate">
+        <div className="kb-card" data-testid="boot-gate" data-boot-status={bootState.status}>
           <h1 style={{ marginTop: 0, fontSize: "1.4rem" }}>Knowledge Workspace</h1>
           <p>{messages[bootState.status] || "Loading…"}</p>
-          {bootState.status !== "loading" ? (
+          {bootState.status === "person_changed" ? (
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                type="button"
+                className="kb-btn kb-btn-primary"
+                onClick={() => window.location.reload()}
+                data-testid="reload-account-btn"
+              >
+                Reload
+              </button>
+            </div>
+          ) : bootState.status !== "loading" ? (
             <div style={{ display: "flex", gap: 10 }}>
               <a href={SIGN_IN_REDIRECT_URL} className="kb-btn kb-btn-primary">
                 Open Web Chat
@@ -601,9 +665,11 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
             <PageEditorShell
               mode={subMode}
               space={space}
+              theme={prefs.theme}
               initialPage={subMode === "create" ? createSeed : page}
               apiClient={apiClient}
               VisualEditorComponent={VisualEditorComponent}
+              onDirtyChange={handleEditorDirtyChange}
               onSaved={savedPage => {
                 setSessionBanner(null);
                 setPage(savedPage);
@@ -665,6 +731,7 @@ export function KnowledgeApp({ VisualEditorComponent = null } = {}) {
           ) : (
             <ArticleReader
               page={page}
+              theme={prefs.theme}
               apiClient={apiClient}
               previewCacheRef={previewCacheRef}
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}

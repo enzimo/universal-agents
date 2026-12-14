@@ -70,7 +70,15 @@ export const MERMAID_CONFIG = Object.freeze({
   flowchart: Object.freeze({ htmlLabels: false }),
   suppressErrorRendering: true,
   maxTextSize: 50000,
-  secure: Object.freeze(["secure", "securityLevel", "startOnLoad", "maxTextSize", "htmlLabels"]),
+  secure: Object.freeze([
+    "secure",
+    "securityLevel",
+    "startOnLoad",
+    "maxTextSize",
+    "htmlLabels",
+    "theme",
+    "themeVariables",
+  ]),
 });
 
 const CALLOUT_VALUE_SET = Object.freeze(new Set(["note", "tip", "important", "warning", "caution"]));

@@ -6,6 +6,8 @@
  * person identifiers or authentication tokens.
  */
 
+import { localTimeFormatter } from "../../../assistant_gateway/onboarding_web/assets/settings_support.mjs";
+
 export const PREFERENCES_STORAGE_KEY = "ua.knowledge.workspace.prefs.v1";
 
 export const THEMES = Object.freeze([
@@ -120,22 +122,10 @@ export function titleFromSlug(slug) {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+const defaultTimeFormatter = localTimeFormatter();
+
 export function formatLocalTime(isoUtc) {
-  const raw = String(isoUtc || "").trim();
-  if (!raw) return "Unknown";
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return "Unknown";
-  try {
-    return new Intl.DateTimeFormat(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    }).format(date);
-  } catch {
-    return date.toISOString();
-  }
+  return defaultTimeFormatter(isoUtc);
 }
 
 export function formatEditorName(editor) {

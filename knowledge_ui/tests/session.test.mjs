@@ -493,3 +493,122 @@ test("session client supports AbortSignal, falls back cleanly on 502 HTML errors
     err => err.status === 503 && err.message.includes("Technical: code=runtime_error"),
   );
 });
+
+test("person_changed stays sticky across subsequent saves, reads, and exports with zero gateway calls (C72)", async () => {
+  let activePerson = "person-alice";
+  let activeCsrf = "csrf-a";
+  let activeThread = "web:alice";
+  let gatewayHits = 0;
+
+  const client = createKnowledgeApiClient({
+    fetchImpl: async (url, opts = {}) => {
+      gatewayHits += 1;
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          display_name: activePerson,
+          canonical_user_id: activePerson,
+          user_bound: true,
+          permission_csrf_token: activeCsrf,
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: activeThread }] });
+      }
+      if (url.startsWith("/api/web-chat/knowledge/pages/team/ops/save")) {
+        if (opts.headers?.[CSRF_HEADER] !== activeCsrf) {
+          return new Response("Invalid CSRF.", { status: 403, headers: { "Content-Type": "text/plain" } });
+        }
+        return jsonResponse({ status: "ok", page: { space: "team", page: "ops", revision: 2 } });
+      }
+      return new Response("Thread not found.", { status: 404, headers: { "Content-Type": "text/plain" } });
+    },
+  });
+
+  const boot = await client.bootstrap();
+  assert.equal(boot.status, "ready");
+
+  // Bob signs in in another tab.
+  activePerson = "person-bob";
+  activeCsrf = "csrf-b";
+  activeThread = "web:bob";
+
+  // First save detects person_changed.
+  await assert.rejects(
+    () => client.savePage("team", "ops", { title: "Ops", body: "alice draft", base_revision: 1 }),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+
+  // Subsequent save, read, counts, and export MUST all refuse locally with ZERO gateway requests.
+  const hitsBefore = gatewayHits;
+  await assert.rejects(
+    () => client.savePage("team", "ops", { title: "Ops", body: "alice draft again", base_revision: 1 }),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  await assert.rejects(
+    () => client.readPage("personal", "home"),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  await assert.rejects(
+    () => client.counts(),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  await assert.rejects(
+    () => client.downloadExport({ format: "markdown", space: "personal" }),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  assert.equal(gatewayHits, hitsBefore, "No request should reach the gateway after person_changed");
+});
+
+test("onSessionRestored fires when a read or refresh succeeds after 401 and re-arms future expiry notifications (C77.1)", async () => {
+  let signedIn = true;
+  let unauthorizedCount = 0;
+  let restoredCount = 0;
+
+  const client = createKnowledgeApiClient({
+    onUnauthorized: () => {
+      unauthorizedCount += 1;
+    },
+    onSessionRestored: () => {
+      restoredCount += 1;
+    },
+    fetchImpl: async url => {
+      if (url === "/api/web-chat/session") {
+        if (!signedIn) return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+        return jsonResponse({
+          canonical_user_id: "person-alice",
+          display_name: "Alice",
+          user_bound: true,
+          permission_csrf_token: "csrf-1",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        if (!signedIn) return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+        return jsonResponse({ sessions: [{ session_key: "web:alice" }] });
+      }
+      if (!signedIn) return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+      return jsonResponse({ status: "ok", pending_proposals: 0 });
+    },
+  });
+
+  await client.bootstrap();
+  signedIn = false;
+  await assert.rejects(() => client.counts(), err => err.status === 401);
+  assert.equal(unauthorizedCount, 1);
+  assert.equal(restoredCount, 0);
+
+  // Person signs back in and retries a plain read (not only editor save).
+  signedIn = true;
+  await client.counts();
+  assert.equal(restoredCount, 1);
+
+  // A second expiry later notifies onUnauthorized again.
+  signedIn = false;
+  await assert.rejects(() => client.counts(), err => err.status === 401);
+  assert.equal(unauthorizedCount, 2);
+});

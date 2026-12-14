@@ -989,3 +989,14 @@ test("lists without attrs, empty sub-items under text, Unicode spaces at emphasi
   assert.ok(longRes.error.length < 300, `Expected shortened message, got length ${longRes.error.length}`);
   assert.ok(longRes.error.includes("…"));
 });
+
+test("images with disallowed protocols like ftp:// open as opaque rawMarkdownBlock and survive edits without backslash corruption (C77.3)", () => {
+  const md = "See ![diagram](ftp://example.test/a.png) and [docs](https://example.test/docs).";
+  const fidelity = checkVisualEditorFidelity(md);
+  assert.equal(fidelity.doc.content.length, 1);
+  assert.equal(fidelity.doc.content[0].type, "rawMarkdownBlock");
+  assert.equal(fidelity.doc.content[0].attrs.raw, md);
+  const checked = serializeDocChecked(fidelity.doc, fidelity.sourceMap);
+  assert.equal(checked.ok, true, checked.error);
+  assert.equal(checked.markdown, md);
+});

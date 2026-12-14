@@ -896,7 +896,7 @@ test("an old Knowledge 401 cannot sign out a later authenticated session", async
     let resolveBody;
     if (pending === "json") {
       const response = refusal(401, "expired_session", "Old session expired");
-      response.json = () => new Promise(resolve => { resolveBody = resolve; });
+      response.text = () => new Promise(resolve => { resolveBody = value => resolve(JSON.stringify(value)); });
       oldRequest.respond(response);
       await settle();
     }
@@ -1196,7 +1196,7 @@ test("a decision parsed after sign-out cannot refresh or change the next person'
   click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Confirm withdraw"));
   let finishBody;
   const response = jsonResponse({ status: "ok" });
-  response.json = () => new Promise(resolve => { finishBody = resolve; });
+  response.text = () => new Promise(resolve => { finishBody = value => resolve(JSON.stringify(value)); });
   await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_contrib_1/withdraw`, response);
   assert.equal(typeof finishBody, "function");
   f.page.clear();

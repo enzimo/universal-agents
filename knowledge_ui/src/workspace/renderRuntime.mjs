@@ -14,8 +14,137 @@ import {
 } from "../markdown/sanitizer.mjs";
 
 const lowlight = createLowlight(common);
-let mermaidInitialized = false;
+let lastMermaidTheme = null;
 let mermaidCounter = 0;
+
+/**
+ * Returns theme-matched Mermaid configuration so arrows, edge labels,
+ * lifelines, and text stay high-contrast on dark themes (Ink, High Contrast)
+ * as well as light themes (Paper, Warm Sepia) (C04, C74).
+ */
+export function getMermaidThemeConfig(theme = "paper") {
+  const normalized = String(theme || "paper").trim().toLowerCase();
+  if (normalized === "contrast") {
+    return {
+      theme: "dark",
+      themeVariables: {
+        darkMode: true,
+        background: "#000000",
+        primaryColor: "#141414",
+        primaryTextColor: "#ffffff",
+        primaryBorderColor: "#ffffff",
+        secondaryColor: "#1c1c1c",
+        tertiaryColor: "#0e0e0e",
+        lineColor: "#ffffff",
+        textColor: "#ffffff",
+        mainBkg: "#141414",
+        nodeBorder: "#ffffff",
+        clusterBkg: "#0a0a0a",
+        clusterBorder: "#ffffff",
+        edgeLabelBackground: "#000000",
+        actorBkg: "#141414",
+        actorBorder: "#ffffff",
+        actorTextColor: "#ffffff",
+        actorLineColor: "#ffffff",
+        signalColor: "#ffffff",
+        signalTextColor: "#ffffff",
+      },
+    };
+  }
+  if (normalized === "ink") {
+    return {
+      theme: "dark",
+      themeVariables: {
+        darkMode: true,
+        background: "#1b1d22",
+        primaryColor: "#262b35",
+        primaryTextColor: "#eceff5",
+        primaryBorderColor: "#7892c2",
+        secondaryColor: "#21252e",
+        tertiaryColor: "#1d2128",
+        lineColor: "#d6dce6",
+        textColor: "#eceff5",
+        mainBkg: "#262b35",
+        nodeBorder: "#7892c2",
+        clusterBkg: "#20242c",
+        clusterBorder: "#5b6982",
+        edgeLabelBackground: "#1b1d22",
+        actorBkg: "#262b35",
+        actorBorder: "#7892c2",
+        actorTextColor: "#eceff5",
+        actorLineColor: "#c5cddb",
+        signalColor: "#d6dce6",
+        signalTextColor: "#eceff5",
+      },
+    };
+  }
+  if (normalized === "sepia") {
+    return {
+      theme: "default",
+      themeVariables: {
+        darkMode: false,
+        background: "#f4ecd8",
+        primaryColor: "#ebe0c5",
+        primaryTextColor: "#31281d",
+        primaryBorderColor: "#8b6f47",
+        lineColor: "#3d3020",
+        textColor: "#31281d",
+        edgeLabelBackground: "#f4ecd8",
+      },
+    };
+  }
+  return {
+    theme: "default",
+    themeVariables: {
+      darkMode: false,
+      background: "#ffffff",
+      primaryColor: "#f1f4f9",
+      primaryTextColor: "#1a1d24",
+      primaryBorderColor: "#506a94",
+      lineColor: "#2a3342",
+      textColor: "#1a1d24",
+      edgeLabelBackground: "#ffffff",
+    },
+  };
+}
+
+function ensureMermaidInitialized(mermaid, theme) {
+  const normalized = String(theme || "paper").trim().toLowerCase();
+  if (typeof mermaid.initialize === "function" && lastMermaidTheme !== normalized) {
+    mermaid.initialize({
+      ...MERMAID_CONFIG,
+      ...getMermaidThemeConfig(normalized),
+    });
+    lastMermaidTheme = normalized;
+  }
+}
+
+/**
+ * Renders a single Mermaid source string through strict Mermaid + `sanitizeSvg`
+ * using the active workspace theme. Shared by `ArticleReader` and the editor's
+ * Mermaid diagram preview node view.
+ */
+export async function renderSingleMermaidDiagram(
+  source,
+  { mermaidLib, dompurify, theme = "paper" } = {},
+) {
+  const cleaned = prepareMermaidSource(source || "");
+  if (!cleaned) {
+    return { ok: false, empty: true, cleaned: "", svg: "" };
+  }
+  let mermaid = mermaidLib;
+  if (!mermaid) {
+    const mod = await import("mermaid");
+    mermaid = mod.default || mod;
+  }
+  ensureMermaidInitialized(mermaid, theme);
+  mermaidCounter += 1;
+  const renderId = `ua-kb-mmd-${mermaidCounter}`;
+  const result = await mermaid.render(renderId, cleaned);
+  const svgText = typeof result === "string" ? result : String(result?.svg || "");
+  const safeSvg = sanitizeSvg(svgText, dompurify);
+  return { ok: true, empty: false, cleaned, svg: safeSvg };
+}
 
 function appendHastNode(parent, node, doc) {
   if (!node) return;
@@ -107,7 +236,7 @@ export function enhanceWikilinkSpans(container) {
 export async function renderMermaidBlocks(
   container,
   mermaidBlocks = [],
-  { mermaidLib, dompurify, signal } = {},
+  { mermaidLib, dompurify, signal, theme = "paper" } = {},
 ) {
   if (!container) return 0;
   const nodes = Array.from(container.querySelectorAll("div[data-mermaid-source]"));
@@ -120,10 +249,7 @@ export async function renderMermaidBlocks(
   }
   if (signal?.aborted) return 0;
 
-  if (!mermaidInitialized && typeof mermaid.initialize === "function") {
-    mermaid.initialize({ ...MERMAID_CONFIG });
-    mermaidInitialized = true;
-  }
+  ensureMermaidInitialized(mermaid, theme);
 
   let rendered = 0;
   for (const node of nodes) {
@@ -148,6 +274,7 @@ export async function renderMermaidBlocks(
       const safeSvg = sanitizeSvg(svgText, dompurify);
       node.innerHTML = safeSvg;
       node.setAttribute("data-mermaid-state", "rendered");
+      node.setAttribute("data-mermaid-theme", String(theme || "paper"));
       rendered += 1;
     } catch {
       if (signal?.aborted) break;

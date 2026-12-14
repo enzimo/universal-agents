@@ -1,29 +1,40 @@
-import React, { useEffect, useState } from "react";
-import { formatFailureMessage } from "../api/session.mjs";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { titleFromSlug } from "../workspace/preferences.mjs";
+import { TEXT, formatRefusalMessage } from "../workspace/proposals.mjs";
 import { DiffBlock, ReviewFlagList } from "./DiffBlock.jsx";
 
 export function PageEditorShell({
   mode, // "edit" | "create"
   space,
+  theme = "paper",
   initialPage, // existing page object (edit) or { slug, title } (create)
   apiClient,
   VisualEditorComponent = null,
+  onDirtyChange = null,
   onSaved,
   onCancel,
 }) {
   const isCreate = mode === "create";
   const isHomeCreate = isCreate && initialPage?.slug === "home";
 
-  const [title, setTitle] = useState(
-    isCreate ? initialPage?.title || titleFromSlug(initialPage?.slug || "") : initialPage?.title || "",
+  const initialSnapshot = useMemo(
+    () => ({
+      title: isCreate
+        ? initialPage?.title || titleFromSlug(initialPage?.slug || "")
+        : initialPage?.title || "",
+      slug: isCreate ? initialPage?.slug || "" : initialPage?.page || "",
+      summary: isCreate ? "" : initialPage?.summary || "",
+      tagsText: !isCreate && Array.isArray(initialPage?.tags) ? initialPage.tags.join(", ") : "",
+      body: initialPage?.body || "",
+    }),
+    [isCreate, initialPage],
   );
-  const [slug, setSlug] = useState(isCreate ? initialPage?.slug || "" : initialPage?.page || "");
-  const [summary, setSummary] = useState(isCreate ? "" : initialPage?.summary || "");
-  const [tagsText, setTagsText] = useState(
-    !isCreate && Array.isArray(initialPage?.tags) ? initialPage.tags.join(", ") : "",
-  );
-  const [body, setBody] = useState(isCreate ? initialPage?.body || "" : initialPage?.body || "");
+
+  const [title, setTitle] = useState(initialSnapshot.title);
+  const [slug, setSlug] = useState(initialSnapshot.slug);
+  const [summary, setSummary] = useState(initialSnapshot.summary);
+  const [tagsText, setTagsText] = useState(initialSnapshot.tagsText);
+  const [body, setBody] = useState(initialSnapshot.body);
   const [baseRevision, setBaseRevision] = useState(isCreate ? 0 : Number(initialPage?.revision || 0));
 
   const [busy, setBusy] = useState(false);
@@ -32,6 +43,20 @@ export function PageEditorShell({
   const [flags, setFlags] = useState([]);
   const [latestPage, setLatestPage] = useState(null);
   const [loadingLatest, setLoadingLatest] = useState(false);
+
+  const editorFlushRef = useRef(null);
+
+  const isDirty =
+    title !== initialSnapshot.title ||
+    slug !== initialSnapshot.slug ||
+    summary !== initialSnapshot.summary ||
+    tagsText !== initialSnapshot.tagsText ||
+    body !== initialSnapshot.body;
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
 
   useEffect(() => {
     setErrorMessage("");
@@ -49,7 +74,7 @@ export function PageEditorShell({
         setLatestPage(res.page);
       }
     } catch (err) {
-      setErrorMessage(formatFailureMessage(err, "Could not load the latest version."));
+      setErrorMessage(formatRefusalMessage(err, "Could not load the latest version."));
     } finally {
       setLoadingLatest(false);
     }
@@ -63,7 +88,17 @@ export function PageEditorShell({
       return;
     }
 
-    const finalBody = overrideBody !== null ? overrideBody : body;
+    let finalBody = overrideBody !== null ? overrideBody : body;
+    if (overrideBody === null && typeof editorFlushRef.current === "function") {
+      const flushed = editorFlushRef.current();
+      if (!flushed?.ok) {
+        setErrorMessage(flushed?.error || "Could not convert the editor contents to Markdown.");
+        setErrorCode("serialization_error");
+        return;
+      }
+      finalBody = flushed.markdown;
+    }
+
     const tags = tagsText
       .split(",")
       .map(s => s.trim())
@@ -97,17 +132,28 @@ export function PageEditorShell({
         });
       }
       if (res?.page) {
+        onDirtyChange?.(false);
         onSaved?.(res.page);
       }
     } catch (err) {
       const code = String(err?.code || "");
       const payloadFlags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
       setErrorCode(code);
-      setErrorMessage(formatFailureMessage(err, "The page was not saved."));
+      setErrorMessage(formatRefusalMessage(err, "The page was not saved."));
       setFlags(Array.isArray(payloadFlags) ? payloadFlags : []);
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleCancelClick() {
+    if (isDirty && typeof window.confirm === "function") {
+      if (!window.confirm("You have unsaved changes. Discard your draft?")) {
+        return;
+      }
+    }
+    onDirtyChange?.(false);
+    onCancel?.();
   }
 
   return (
@@ -126,7 +172,12 @@ export function PageEditorShell({
           >
             {busy ? "Saving…" : isCreate ? "Create page" : "Save"}
           </button>
-          <button type="button" className="kb-btn kb-btn-sm" disabled={busy} onClick={onCancel}>
+          <button
+            type="button"
+            className="kb-btn kb-btn-sm"
+            disabled={busy}
+            onClick={handleCancelClick}
+          >
             Cancel
           </button>
         </div>
@@ -157,7 +208,7 @@ export function PageEditorShell({
               onClick={loadLatestForConflict}
               data-testid="show-latest-btn"
             >
-              {loadingLatest ? "Loading latest…" : "Show latest version"}
+              {loadingLatest ? "Loading latest…" : "Show the latest version"}
             </button>
           ) : null}
         </div>
@@ -182,6 +233,9 @@ export function PageEditorShell({
               Save my draft over r{latestPage.revision}
             </button>
           </div>
+          <p className="kb-brand-sub" style={{ margin: "0 0 8px" }}>
+            {TEXT.LATEST_SHOWN}
+          </p>
           <DiffBlock
             before={latestPage.body || ""}
             after={body}
@@ -248,8 +302,10 @@ export function PageEditorShell({
         <VisualEditorComponent
           markdown={body}
           space={space}
+          theme={theme}
           apiClient={apiClient}
           onChangeMarkdown={setBody}
+          flushRef={editorFlushRef}
         />
       ) : (
         <div className="kb-card">

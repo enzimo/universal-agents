@@ -92,6 +92,7 @@ function buildSessionInfo(payload) {
 export function createKnowledgeApiClient({
   fetchImpl = globalThis.fetch?.bind(globalThis),
   onUnauthorized = null,
+  onSessionRestored = null,
   restoreTimeoutMs = SESSION_RESTORE_TIMEOUT_MS,
 } = {}) {
   if (typeof fetchImpl !== "function") {
@@ -103,6 +104,7 @@ export function createKnowledgeApiClient({
   let sessionKey = "";
   let sessionInfo = null;
   let boundPersonId = "";
+  let personChangedLocked = false;
   let lastUnauthorizedReason = "";
   let sessionKeyLookup = null;
   let sessionRefresh = null;
@@ -113,16 +115,34 @@ export function createKnowledgeApiClient({
     }
   }
 
-  function clearAuthState({ keepBoundPerson = false } = {}) {
+  function assertNotPersonChanged() {
+    if (personChangedLocked) {
+      throw buildSessionError(PERSON_CHANGED_MESSAGE, 403, "person_changed");
+    }
+  }
+
+  function clearAuthState({ keepBoundPerson = false, lockPersonChanged = false } = {}) {
     generation += 1;
     csrfToken = "";
     sessionKey = "";
     sessionInfo = null;
     sessionKeyLookup = null;
     sessionRefresh = null;
-    if (!keepBoundPerson) {
+    if (lockPersonChanged) {
+      personChangedLocked = true;
+    } else if (!keepBoundPerson) {
       boundPersonId = "";
+      personChangedLocked = false;
       lastUnauthorizedReason = "";
+    }
+  }
+
+  function notifySessionRestored() {
+    if (lastUnauthorizedReason && lastUnauthorizedReason !== "person_changed") {
+      lastUnauthorizedReason = "";
+      if (typeof onSessionRestored === "function") {
+        onSessionRestored();
+      }
     }
   }
 
@@ -172,6 +192,14 @@ export function createKnowledgeApiClient({
   }
 
   async function refreshSession() {
+    if (personChangedLocked) {
+      return {
+        ok: false,
+        reason: "person_changed",
+        status: 403,
+        message: PERSON_CHANGED_MESSAGE,
+      };
+    }
     const activeGen = generation;
     if (sessionRefresh && sessionRefresh.generation === activeGen) {
       return sessionRefresh.promise;
@@ -218,7 +246,7 @@ export function createKnowledgeApiClient({
 
       const nextInfo = buildSessionInfo(payload);
       if (boundPersonId && nextInfo.personId !== boundPersonId) {
-        clearAuthState({ keepBoundPerson: false });
+        clearAuthState({ keepBoundPerson: true, lockPersonChanged: true });
         notifyUnauthorized(403, "person_changed");
         return {
           ok: false,
@@ -238,7 +266,7 @@ export function createKnowledgeApiClient({
       csrfToken = nextCsrf;
       sessionInfo = nextInfo;
       if (nextInfo.personId) boundPersonId = nextInfo.personId;
-      lastUnauthorizedReason = "";
+      notifySessionRestored();
       return { ok: true, csrfToken, session: nextInfo };
     })().finally(() => {
       if (sessionRefresh === entry) {
@@ -251,6 +279,7 @@ export function createKnowledgeApiClient({
   }
 
   async function ensureSessionKey(expectedGen = generation) {
+    assertNotPersonChanged();
     assertGeneration(expectedGen);
     if (sessionKey) return sessionKey;
     if (sessionKeyLookup && sessionKeyLookup.generation === expectedGen) {
@@ -385,7 +414,9 @@ export function createKnowledgeApiClient({
   }
 
   async function getJson(path, params = {}, fallbackMessage = "Request failed.", { signal } = {}) {
+    assertNotPersonChanged();
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertNotPersonChanged();
       const activeGen = generation;
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
@@ -400,7 +431,9 @@ export function createKnowledgeApiClient({
       const response = await fetchImpl(`${path}?${qs.toString()}`, fetchOpts);
       assertGeneration(activeGen);
       try {
-        return await parseGatewayResponse(response, fallbackMessage, activeGen);
+        const data = await parseGatewayResponse(response, fallbackMessage, activeGen);
+        notifySessionRestored();
+        return data;
       } catch (err) {
         // Plain-text 404 ("Thread not found.") can mean another person signed in or the thread was dropped (C69).
         if (attempt === 0 && err?.status === 404 && !err.code) {
@@ -419,6 +452,7 @@ export function createKnowledgeApiClient({
   }
 
   async function postJson(path, body = {}, fallbackMessage = "Save failed.", { signal } = {}) {
+    assertNotPersonChanged();
     if (!csrfToken) {
       const refreshed = await refreshSession();
       if (!refreshed.ok) {
@@ -427,6 +461,7 @@ export function createKnowledgeApiClient({
     }
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertNotPersonChanged();
       const activeGen = generation;
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
@@ -443,7 +478,9 @@ export function createKnowledgeApiClient({
       const response = await fetchImpl(path, fetchOpts);
       assertGeneration(activeGen);
       try {
-        return await parseGatewayResponse(response, fallbackMessage, activeGen);
+        const data = await parseGatewayResponse(response, fallbackMessage, activeGen);
+        notifySessionRestored();
+        return data;
       } catch (err) {
         // Plain-text 403 (no JSON error.code) indicates a stale CSRF token from a cross-tab re-sign-in (C69).
         if (attempt === 0 && err?.status === 403 && !err.code) {
@@ -466,7 +503,9 @@ export function createKnowledgeApiClient({
     includeNotes = true,
     signal,
   } = {}) {
+    assertNotPersonChanged();
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertNotPersonChanged();
       const activeGen = generation;
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
@@ -499,6 +538,7 @@ export function createKnowledgeApiClient({
       }
       const blob = await response.blob();
       assertGeneration(activeGen);
+      notifySessionRestored();
       const hdr = name => response.headers?.get?.(name) ?? "";
       return {
         blob,

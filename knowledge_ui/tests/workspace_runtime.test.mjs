@@ -153,3 +153,52 @@ test("resolveArticleHashTarget resolves footnote references before matching head
   assert.equal(headingTarget?.kind, "heading");
   assert.equal(headingTarget?.element?.getAttribute("data-heading-slug"), "fn-src");
 });
+
+test("renderMermaidBlocks re-initializes Mermaid with high-contrast dark colors on Ink and High Contrast themes (C04, C74)", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const purifier = createDOMPurify(dom.window);
+  const root = dom.window.document.getElementById("root");
+
+  const rendered = renderMarkdownToSafeHtml("```mermaid\ngraph LR\n  A --> B\n```", {
+    dompurify: purifier,
+  });
+  root.innerHTML = rendered.html;
+
+  const initCalls = [];
+  const fakeMermaid = {
+    initialize(cfg) {
+      initCalls.push(cfg);
+    },
+    async render(_id, _src) {
+      return { svg: "<svg><line stroke='#ffffff'/><text>A</text></svg>" };
+    },
+  };
+
+  await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+    theme: "paper",
+  });
+  await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+    theme: "ink",
+  });
+  await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+    theme: "contrast",
+  });
+
+  assert.ok(initCalls.length >= 2);
+  const inkCfg = initCalls.find(c => c.theme === "dark" && c.themeVariables?.background === "#1b1d22");
+  const contrastCfg = initCalls.find(
+    c => c.theme === "dark" && c.themeVariables?.background === "#000000",
+  );
+  assert.ok(inkCfg, "Ink theme should initialize Mermaid with dark theme variables");
+  assert.equal(inkCfg.securityLevel, "strict");
+  assert.ok(inkCfg.secure.includes("theme"));
+  assert.ok(contrastCfg, "High Contrast theme should initialize Mermaid with pure white lines on black");
+  assert.equal(contrastCfg.themeVariables.lineColor, "#ffffff");
+  assert.equal(contrastCfg.themeVariables.primaryTextColor, "#ffffff");
+});

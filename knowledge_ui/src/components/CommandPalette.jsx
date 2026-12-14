@@ -15,12 +15,15 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
+  const [searching, setSearching] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef(null);
 
   useEffect(() => {
     if (!open) return undefined;
     setQuery("");
+    setResults([]);
+    setSearching(true);
     setActiveIndex(0);
     setTimeout(() => inputRef.current?.focus(), 0);
     return undefined;
@@ -29,15 +32,43 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return undefined;
     const ac = new AbortController();
+    // Clear stale results immediately when query changes so pressing Enter
+    // before the new search resolves never opens the previous query's page (C77.5).
+    setResults([]);
+    setSearching(true);
+    const spacesToSearch = space === "personal" ? ["personal", "team"] : ["team", "personal"];
+    const trimmed = query.trim();
     const timer = setTimeout(() => {
-      apiClient
-        .listPages({ space, status: "active", query: query.trim(), offset: 0, signal: ac.signal })
-        .then(res => {
-          if (!ac.signal.aborted) {
-            setResults(Array.isArray(res?.pages) ? res.pages : []);
+      Promise.allSettled(
+        spacesToSearch.map(targetSpace =>
+          apiClient.listPages({
+            space: targetSpace,
+            status: "active",
+            query: trimmed,
+            offset: 0,
+            signal: ac.signal,
+          }),
+        ),
+      )
+        .then(settled => {
+          if (ac.signal.aborted) return;
+          const combined = [];
+          const seen = new Set();
+          for (const outcome of settled) {
+            if (outcome.status !== "fulfilled") continue;
+            const list = Array.isArray(outcome.value?.pages) ? outcome.value.pages : [];
+            for (const p of list) {
+              const key = `${p.space}/${p.page}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              combined.push(p);
+            }
           }
+          setResults(combined);
         })
-        .catch(() => {});
+        .finally(() => {
+          if (!ac.signal.aborted) setSearching(false);
+        });
     }, 100);
     return () => {
       clearTimeout(timer);
@@ -135,17 +166,24 @@ export function CommandPalette({
           ref={inputRef}
           type="text"
           className="kb-palette-input"
-          placeholder="Jump to a page or run an action…"
+          placeholder="Search Team & Personal pages or run an action…"
           aria-label="Quick switcher search"
           value={query}
           onChange={e => {
             setQuery(e.target.value);
+            setResults([]);
+            setSearching(true);
             setActiveIndex(0);
           }}
           data-testid="palette-input"
         />
         <div className="kb-palette-list" role="listbox">
-          {entries.length === 0 ? (
+          {searching && results.length === 0 ? (
+            <div className="kb-brand-sub" style={{ padding: "8px 14px" }}>
+              Searching Team & Personal pages…
+            </div>
+          ) : null}
+          {entries.length === 0 && !searching ? (
             <div className="kb-brand-sub" style={{ padding: "12px 14px" }}>
               No matching pages or actions.
             </div>

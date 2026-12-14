@@ -1,6 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { formatLocalTime } from "../workspace/preferences.mjs";
-import { formatFailureMessage } from "../api/session.mjs";
+import {
+  TEXT,
+  bulkConfirmLabel,
+  computeProposalFieldChanges,
+  executeBulkProposalDecision,
+  formatRefusalMessage,
+  isProposalStale,
+} from "../workspace/proposals.mjs";
 import { DiffBlock, ReviewFlagList } from "./DiffBlock.jsx";
 
 const PAGE_SIZE = 20;
@@ -17,6 +24,8 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
+  const [bulkReport, setBulkReport] = useState(null);
+  const [bulkProgress, setBulkProgress] = useState("");
 
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [bulkConfirm, setBulkConfirm] = useState(null);
@@ -52,12 +61,13 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         if (ac.signal.aborted) return;
         const list = Array.isArray(res?.contributions) ? res.contributions : [];
         setRows(list);
-        setTotal(Number(res?.total ?? list.length));
-        onCountsChanged?.(Number(res?.total ?? list.length));
+        const nextTotal = Number(res?.total ?? list.length);
+        setTotal(nextTotal);
+        onCountsChanged?.(nextTotal);
       })
       .catch(err => {
         if (!ac.signal.aborted) {
-          setError(formatFailureMessage(err, "Could not load waiting proposals."));
+          setError(formatRefusalMessage(err, "Could not load waiting proposals."));
         }
       })
       .finally(() => {
@@ -84,7 +94,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
       })
       .catch(err => {
         if (!ac.signal.aborted) {
-          setError(formatFailureMessage(err, "Could not load this proposal."));
+          setError(formatRefusalMessage(err, "Could not load this proposal."));
         }
       })
       .finally(() => {
@@ -100,19 +110,22 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
     try {
       const res = await apiClient.setAdvanceApproval(nextOn);
       if (res?.advance_approval) setApproval(res.advance_approval);
-      setApprovalMessage(res?.message || (nextOn ? "Publishing without asking is on." : "Agents propose again."));
+      setApprovalMessage(
+        res?.message || (nextOn ? "Publishing without asking is on." : "Agents propose again."),
+      );
     } catch (err) {
-      setApprovalError(formatFailureMessage(err, "The setting was not changed."));
+      setApprovalError(formatRefusalMessage(err, TEXT.APPROVAL_NOT_SAVED));
     } finally {
       setApprovalBusy(false);
     }
   }
 
-  function refreshList() {
+  function refreshList({ clearBulkReport = false } = {}) {
     setSelectedIds(new Set());
     setBulkConfirm(null);
     setActiveId("");
     setDetail(null);
+    if (clearBulkReport) setBulkReport(null);
     setReloadTick(t => t + 1);
   }
 
@@ -120,6 +133,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
     if (!detail) return;
     setDetailBusy(true);
     setError("");
+    setBulkReport(null);
     try {
       const hasFlags = Array.isArray(detail.review_flags) && detail.review_flags.length > 0;
       if (kind === "publish") {
@@ -129,15 +143,17 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         };
         if (edited) {
           payload.edited = true;
-          payload.title = editDraft.title.trim();
-          payload.summary = editDraft.summary.trim();
           payload.body = editDraft.body;
-          payload.tags = editDraft.tags
-            .split(",")
-            .map(s => s.trim())
-            .filter(Boolean);
-          if (detail.kind === "create" && editDraft.page.trim()) {
-            payload.page = editDraft.page.trim();
+          if (detail.kind !== "note") {
+            payload.title = editDraft.title.trim();
+            payload.summary = editDraft.summary.trim();
+            payload.tags = editDraft.tags
+              .split(",")
+              .map(s => s.trim())
+              .filter(Boolean);
+            if (detail.kind === "create" && editDraft.page.trim()) {
+              payload.page = editDraft.page.trim();
+            }
           }
         }
         await apiClient.publishContribution(detail.contribution_id, payload);
@@ -146,9 +162,9 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         await apiClient.withdrawContribution(detail.contribution_id, {});
         setStatusMessage(`Withdrew proposal for ${detail.title || detail.page}.`);
       }
-      refreshList();
+      refreshList({ clearBulkReport: true });
     } catch (err) {
-      setError(formatFailureMessage(err, "Could not complete this decision."));
+      setError(formatRefusalMessage(err, "Could not complete this decision."));
     } finally {
       setDetailBusy(false);
     }
@@ -157,9 +173,13 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
   async function runBulk(action) {
     setBulkBusy(true);
     setError("");
+    setStatusMessage("");
+    setBulkReport(null);
+    setBulkProgress("");
     try {
       let targetItems = [];
       if (action === "publish_all") {
+        setBulkProgress("Reading the waiting proposals…");
         let cursor = 0;
         while (cursor < total || cursor === 0) {
           const res = await apiClient.listContributions({ offset: cursor });
@@ -172,37 +192,47 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         targetItems = rows.filter(r => selectedIds.has(r.contribution_id));
       }
 
-      let done = 0;
-      for (const item of targetItems) {
-        if (action === "withdraw_selected") {
-          await apiClient.withdrawContribution(item.contribution_id, {});
-        } else {
-          const hasFlags = Array.isArray(item.review_flags) && item.review_flags.length > 0;
-          await apiClient.publishContribution(item.contribution_id, {
-            base_revision: item.base_revision ?? 0,
-            confirm_review: hasFlags,
-          });
-        }
-        done += 1;
+      if (targetItems.length === 0) {
+        return;
       }
-      setStatusMessage(
-        action === "withdraw_selected"
-          ? `Withdrew ${done} proposal${done === 1 ? "" : "s"}.`
-          : `Published ${done} proposal${done === 1 ? "" : "s"}.`,
-      );
-      refreshList();
+
+      const decision = action === "withdraw_selected" ? "withdraw" : "publish";
+      const verb = decision === "publish" ? "Publishing" : "Withdrawing";
+      const outcome = await executeBulkProposalDecision({
+        decision,
+        items: targetItems,
+        apiClient,
+        onProgress: (index, count) => setBulkProgress(`${verb} ${index} of ${count}…`),
+      });
+
+      setBulkReport({ heading: outcome.heading, failures: outcome.failures });
+      if (outcome.stoppedEarlyError) {
+        setError(formatRefusalMessage(outcome.stoppedEarlyError, "Bulk proposal action stopped."));
+      }
+      refreshList({ clearBulkReport: false });
     } catch (err) {
-      setError(formatFailureMessage(err, "Bulk proposal action did not finish."));
+      setError(
+        formatRefusalMessage(
+          err,
+          action === "publish_all" ? TEXT.BULK_UNREAD : "Bulk proposal action did not finish.",
+        ),
+      );
+      refreshList({ clearBulkReport: false });
     } finally {
+      setBulkProgress("");
       setBulkBusy(false);
     }
   }
 
+  const selectedRows = rows.filter(r => selectedIds.has(r.contribution_id));
   const allOnPageSelected =
     rows.length > 0 && rows.every(r => selectedIds.has(r.contribution_id));
-  const selectedFlaggedCount = rows.filter(
-    r => selectedIds.has(r.contribution_id) && Array.isArray(r.review_flags) && r.review_flags.length > 0,
-  ).length;
+
+  const detailStale = isProposalStale(detail);
+  const detailFieldChanges =
+    detail && detail.kind !== "note" && detail.kind !== "archive" && detail.current
+      ? computeProposalFieldChanges(detail.current, detail)
+      : [];
 
   return (
     <section data-testid="proposals-view">
@@ -214,7 +244,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
         <div className="kb-card" data-testid="advance-approval-box">
           <div className="kb-switch-row">
             <div>
-              <strong>Publishing without asking</strong>
+              <strong>{TEXT.APPROVAL_TITLE}</strong>
               <div className="kb-brand-sub">{approval.description || approval.notice}</div>
             </div>
             {approval.available ? (
@@ -225,7 +255,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                   disabled={approvalBusy}
                   onChange={e => toggleAdvanceApproval(e.target.checked)}
                 />
-                <span>Let agents publish team pages without asking</span>
+                <span>{TEXT.APPROVAL_LABEL}</span>
               </label>
             ) : null}
           </div>
@@ -247,6 +277,33 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
           <span>{statusMessage}</span>
         </div>
       ) : null}
+
+      {bulkReport ? (
+        <div
+          className={`kb-banner ${bulkReport.failures.length > 0 ? "kb-banner-warn" : "kb-banner-ok"}`}
+          role="status"
+          data-testid="bulk-result-banner"
+        >
+          <div style={{ flex: "1 1 auto" }}>
+            <strong>{bulkReport.heading}</strong>
+            {bulkReport.failures.length > 0 ? (
+              <div style={{ marginTop: 6 }}>
+                <div>
+                  {bulkReport.failures.length === 1
+                    ? "This one still waits for you:"
+                    : `These ${bulkReport.failures.length} still wait for you:`}
+                </div>
+                <ul style={{ margin: "6px 0 0", paddingLeft: 20 }}>
+                  {bulkReport.failures.map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {error ? (
         <div className="kb-banner kb-banner-error" role="alert">
           <span>{error}</span>
@@ -270,14 +327,14 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                   setBulkConfirm(null);
                 }}
               />
-              <span>Select all on this page</span>
+              <span>{TEXT.SELECT_PAGE_LABEL}</span>
             </label>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
             <button
               type="button"
               className="kb-btn kb-btn-primary kb-btn-sm"
-              disabled={selectedIds.size === 0 || bulkBusy}
+              disabled={selectedRows.length === 0 || bulkBusy}
               onClick={() => {
                 if (bulkConfirm !== "publish_selected") {
                   setBulkConfirm("publish_selected");
@@ -287,13 +344,13 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
               }}
             >
               {bulkConfirm === "publish_selected"
-                ? `Confirm publish ${selectedIds.size}${selectedFlaggedCount ? ` (${selectedFlaggedCount} flagged)` : ""}`
-                : `Publish selected (${selectedIds.size})`}
+                ? bulkConfirmLabel("publish", selectedRows)
+                : `${TEXT.PUBLISH_SELECTED} (${selectedRows.length})`}
             </button>
             <button
               type="button"
               className="kb-btn kb-btn-danger kb-btn-sm"
-              disabled={selectedIds.size === 0 || bulkBusy}
+              disabled={selectedRows.length === 0 || bulkBusy}
               onClick={() => {
                 if (bulkConfirm !== "withdraw_selected") {
                   setBulkConfirm("withdraw_selected");
@@ -303,8 +360,8 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
               }}
             >
               {bulkConfirm === "withdraw_selected"
-                ? `Confirm withdraw ${selectedIds.size}`
-                : `Withdraw selected (${selectedIds.size})`}
+                ? bulkConfirmLabel("withdraw", selectedRows)
+                : `${TEXT.WITHDRAW_SELECTED} (${selectedRows.length})`}
             </button>
             <button
               type="button"
@@ -319,9 +376,10 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
               }}
             >
               {bulkConfirm === "publish_all"
-                ? `Confirm publish all (${total})`
-                : `Publish all (${total})`}
+                ? `Confirm: publish all ${total}`
+                : `${TEXT.PUBLISH_ALL} (${total})`}
             </button>
+            {bulkProgress ? <span className="kb-brand-sub">{bulkProgress}</span> : null}
           </div>
         </div>
       ) : null}
@@ -329,7 +387,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
       {loading ? (
         <p className="kb-brand-sub">Loading waiting proposals…</p>
       ) : rows.length === 0 ? (
-        <p className="kb-brand-sub">No proposals are waiting for your review.</p>
+        <p className="kb-brand-sub">{TEXT.EMPTY_PROPOSALS}</p>
       ) : (
         <div className="kb-card">
           {rows.map(row => {
@@ -435,10 +493,16 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
             </p>
           ) : null}
 
+          {detailStale ? (
+            <div className="kb-banner kb-banner-warn" role="status" data-testid="stale-proposal-banner">
+              <span>{detail.kind === "archive" ? TEXT.STALE_ARCHIVE : TEXT.STALE_PROPOSAL}</span>
+            </div>
+          ) : null}
+
           {Array.isArray(detail.review_flags) && detail.review_flags.length > 0 ? (
             <div className="kb-banner kb-banner-warn" role="alert">
               <div>
-                <strong>Flagged details requiring confirmation:</strong>
+                <strong>{TEXT.PUBLISH_FLAGGED}</strong>
                 <ReviewFlagList flags={detail.review_flags} />
               </div>
             </div>
@@ -446,42 +510,48 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
 
           {editMode ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
-              {detail.kind === "create" ? (
-                <label>
-                  <span className="kb-brand-sub">Page name</span>
-                  <input
-                    className="kb-input"
-                    value={editDraft.page}
-                    onChange={e => setEditDraft(d => ({ ...d, page: e.target.value }))}
-                  />
-                </label>
+              {detail.kind !== "note" ? (
+                <>
+                  {detail.kind === "create" ? (
+                    <label>
+                      <span className="kb-brand-sub">Page name</span>
+                      <input
+                        className="kb-input"
+                        value={editDraft.page}
+                        onChange={e => setEditDraft(d => ({ ...d, page: e.target.value }))}
+                      />
+                    </label>
+                  ) : null}
+                  <label>
+                    <span className="kb-brand-sub">Title</span>
+                    <input
+                      className="kb-input"
+                      value={editDraft.title}
+                      onChange={e => setEditDraft(d => ({ ...d, title: e.target.value }))}
+                    />
+                  </label>
+                  <label>
+                    <span className="kb-brand-sub">Summary</span>
+                    <input
+                      className="kb-input"
+                      value={editDraft.summary}
+                      onChange={e => setEditDraft(d => ({ ...d, summary: e.target.value }))}
+                    />
+                  </label>
+                  <label>
+                    <span className="kb-brand-sub">Tags (comma-separated)</span>
+                    <input
+                      className="kb-input"
+                      value={editDraft.tags}
+                      onChange={e => setEditDraft(d => ({ ...d, tags: e.target.value }))}
+                    />
+                  </label>
+                </>
               ) : null}
               <label>
-                <span className="kb-brand-sub">Title</span>
-                <input
-                  className="kb-input"
-                  value={editDraft.title}
-                  onChange={e => setEditDraft(d => ({ ...d, title: e.target.value }))}
-                />
-              </label>
-              <label>
-                <span className="kb-brand-sub">Summary</span>
-                <input
-                  className="kb-input"
-                  value={editDraft.summary}
-                  onChange={e => setEditDraft(d => ({ ...d, summary: e.target.value }))}
-                />
-              </label>
-              <label>
-                <span className="kb-brand-sub">Tags (comma-separated)</span>
-                <input
-                  className="kb-input"
-                  value={editDraft.tags}
-                  onChange={e => setEditDraft(d => ({ ...d, tags: e.target.value }))}
-                />
-              </label>
-              <label>
-                <span className="kb-brand-sub">Markdown</span>
+                <span className="kb-brand-sub">
+                  {detail.kind === "note" ? `Note to add to team/${detail.page}` : "Markdown"}
+                </span>
                 <textarea
                   className="kb-textarea"
                   value={editDraft.body}
@@ -504,15 +574,52 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
             </div>
           ) : (
             <>
-              <DiffBlock
-                before={detail.current?.body || ""}
-                after={detail.kind === "archive" ? detail.current?.body || "" : detail.body || ""}
-                emptyLabel={
-                  detail.kind === "archive"
-                    ? "Archive proposal keeps the current page text."
-                    : "No body differences."
-                }
-              />
+              {detail.kind === "note" ? (
+                <div style={{ marginTop: 10 }} data-testid="proposal-note-preview">
+                  <h3 style={{ fontSize: "1rem", margin: "0 0 8px" }}>
+                    Note to add to team/{detail.page}
+                  </h3>
+                  <div className="kb-card" style={{ whiteSpace: "pre-wrap", margin: 0 }}>
+                    {detail.body || ""}
+                  </div>
+                </div>
+              ) : detail.kind === "archive" ? (
+                <div style={{ marginTop: 10 }}>
+                  <h3 style={{ fontSize: "1rem", margin: "0 0 8px" }}>Archive team/{detail.page}</h3>
+                  <p className="kb-brand-sub">{TEXT.ARCHIVE_PROPOSAL}</p>
+                  {detail.current?.body ? (
+                    <div className="kb-card" style={{ whiteSpace: "pre-wrap", margin: 0 }}>
+                      {detail.current.body}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  {detailFieldChanges.length > 0 ? (
+                    <div style={{ marginTop: 10 }} data-testid="proposal-field-changes">
+                      <h3 style={{ fontSize: "1rem", margin: "0 0 8px" }}>Details that change</h3>
+                      <dl style={{ margin: "0 0 12px" }}>
+                        {detailFieldChanges.map(fc => (
+                          <div key={fc.label} style={{ marginBottom: 6 }}>
+                            <dt style={{ fontWeight: 600, fontSize: "0.88rem" }}>{fc.label}</dt>
+                            <dd style={{ margin: "2px 0 0 12px", fontSize: "0.9rem" }}>
+                              {(fc.before || "(none)") + " → " + (fc.after || "(none)")}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  ) : null}
+                  <h3 style={{ fontSize: "1rem", margin: "10px 0 8px" }}>
+                    {detail.current ? "Text changes" : "The new page"}
+                  </h3>
+                  <DiffBlock
+                    before={detail.current?.body || ""}
+                    after={detail.body || ""}
+                    emptyLabel="No body differences."
+                  />
+                </>
+              )}
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
                 <button
                   type="button"

@@ -33,6 +33,17 @@ export function WikiHealthView({
   }, [apiClient, scope, refreshTick]);
 
   const counts = report?.counts || {};
+  const truncated = report?.findings_truncated || {};
+
+  function renderTruncatedHint(key, shownCount) {
+    if (!truncated[key]) return null;
+    const totalCount = Number(counts[key] ?? shownCount);
+    return (
+      <p className="kb-brand-sub" style={{ margin: "8px 0 0" }} data-testid={`truncated-${key}`}>
+        Showing the first {shownCount} of {totalCount}.
+      </p>
+    );
+  }
 
   return (
     <section data-testid="wiki-health-view">
@@ -113,41 +124,44 @@ export function WikiHealthView({
           <div className="kb-card">
             <h2 style={{ fontSize: "1.02rem", margin: "0 0 10px" }}>Broken links</h2>
             {Array.isArray(report.broken_links) && report.broken_links.length > 0 ? (
-              report.broken_links.map((item, idx) => (
-                <div
-                  key={`${item.source_space}/${item.source_page}->${item.target_space}/${item.target_page}-${idx}`}
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                    padding: "8px 0",
-                    borderBottom: "1px solid var(--kb-border)",
-                  }}
-                >
-                  <div>
-                    <span className="kb-wikilink-missing">[[{item.written || item.target_page}]]</span>{" "}
-                    <span className="kb-brand-sub">
-                      referenced in{" "}
-                      <button
-                        type="button"
-                        className="kb-btn kb-btn-sm"
-                        onClick={() => onOpenPage(item.source_space, item.source_page)}
-                      >
-                        {item.source_title || item.source_page}
-                      </button>
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="kb-btn kb-btn-primary kb-btn-sm"
-                    onClick={() => onCreateMissingPage(item.target_space, item.target_page)}
+              <>
+                {report.broken_links.map((item, idx) => (
+                  <div
+                    key={`${item.source_space}/${item.source_page}->${item.target_space}/${item.target_page}-${idx}`}
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 0",
+                      borderBottom: "1px solid var(--kb-border)",
+                    }}
                   >
-                    Create page
-                  </button>
-                </div>
-              ))
+                    <div>
+                      <span className="kb-wikilink-missing">[[{item.written || item.target_page}]]</span>{" "}
+                      <span className="kb-brand-sub">
+                        referenced in{" "}
+                        <button
+                          type="button"
+                          className="kb-btn kb-btn-sm"
+                          onClick={() => onOpenPage(item.source_space, item.source_page)}
+                        >
+                          {item.source_title || item.source_page}
+                        </button>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="kb-btn kb-btn-primary kb-btn-sm"
+                      onClick={() => onCreateMissingPage(item.target_space, item.target_page)}
+                    >
+                      Create page
+                    </button>
+                  </div>
+                ))}
+                {renderTruncatedHint("broken_links", report.broken_links.length)}
+              </>
             ) : (
               <p className="kb-brand-sub">No broken wikilinks found.</p>
             )}
@@ -156,18 +170,21 @@ export function WikiHealthView({
           <div className="kb-card">
             <h2 style={{ fontSize: "1.02rem", margin: "0 0 10px" }}>Orphan pages</h2>
             {Array.isArray(report.orphans) && report.orphans.length > 0 ? (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {report.orphans.map(item => (
-                  <button
-                    key={`${item.space}/${item.page}`}
-                    type="button"
-                    className="kb-btn kb-btn-sm"
-                    onClick={() => onOpenPage(item.space, item.page)}
-                  >
-                    {item.title || item.page}
-                  </button>
-                ))}
-              </div>
+              <>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  {report.orphans.map(item => (
+                    <button
+                      key={`${item.space}/${item.page}`}
+                      type="button"
+                      className="kb-btn kb-btn-sm"
+                      onClick={() => onOpenPage(item.space, item.page)}
+                    >
+                      {item.title || item.page}
+                    </button>
+                  ))}
+                </div>
+                {renderTruncatedHint("orphans", report.orphans.length)}
+              </>
             ) : (
               <p className="kb-brand-sub">Every active page has at least one incoming link.</p>
             )}
@@ -176,23 +193,26 @@ export function WikiHealthView({
           <div className="kb-card">
             <h2 style={{ fontSize: "1.02rem", margin: "0 0 10px" }}>Stale pages</h2>
             {Array.isArray(report.stale_pages) && report.stale_pages.length > 0 ? (
-              report.stale_pages.map(item => (
-                <div
-                  key={`${item.space}/${item.page}`}
-                  style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
-                >
-                  <button
-                    type="button"
-                    className="kb-btn kb-btn-sm"
-                    onClick={() => onOpenPage(item.space, item.page)}
+              <>
+                {report.stale_pages.map(item => (
+                  <div
+                    key={`${item.space}/${item.page}`}
+                    style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
                   >
-                    {item.title || item.page}
-                  </button>
-                  <span className="kb-brand-sub">
-                    {item.age_days} days old · {formatLocalTime(item.updated_at_utc)}
-                  </span>
-                </div>
-              ))
+                    <button
+                      type="button"
+                      className="kb-btn kb-btn-sm"
+                      onClick={() => onOpenPage(item.space, item.page)}
+                    >
+                      {item.title || item.page}
+                    </button>
+                    <span className="kb-brand-sub">
+                      {item.age_days} days old · {formatLocalTime(item.updated_at_utc)}
+                    </span>
+                  </div>
+                ))}
+                {renderTruncatedHint("stale_pages", report.stale_pages.length)}
+              </>
             ) : (
               <p className="kb-brand-sub">No stale pages found.</p>
             )}
@@ -201,21 +221,24 @@ export function WikiHealthView({
           <div className="kb-card">
             <h2 style={{ fontSize: "1.02rem", margin: "0 0 10px" }}>Open notes & Frozen pages</h2>
             {Array.isArray(report.open_notes) && report.open_notes.length > 0 ? (
-              report.open_notes.map(item => (
-                <div
-                  key={`note-${item.space}/${item.page}`}
-                  style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
-                >
-                  <button
-                    type="button"
-                    className="kb-btn kb-btn-sm"
-                    onClick={() => onOpenPage(item.space, item.page)}
+              <>
+                {report.open_notes.map(item => (
+                  <div
+                    key={`note-${item.space}/${item.page}`}
+                    style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
                   >
-                    {item.title || item.page}
-                  </button>
-                  <span className="kb-brand-sub">{item.open_note_count} open note(s)</span>
-                </div>
-              ))
+                    <button
+                      type="button"
+                      className="kb-btn kb-btn-sm"
+                      onClick={() => onOpenPage(item.space, item.page)}
+                    >
+                      {item.title || item.page}
+                    </button>
+                    <span className="kb-brand-sub">{item.open_note_count} open note(s)</span>
+                  </div>
+                ))}
+                {renderTruncatedHint("open_notes", report.open_notes.length)}
+              </>
             ) : (
               <p className="kb-brand-sub">No open notes.</p>
             )}
@@ -239,6 +262,7 @@ export function WikiHealthView({
                     </span>
                   </div>
                 ))}
+                {renderTruncatedHint("frozen_pages", report.frozen_pages.length)}
               </div>
             ) : null}
           </div>

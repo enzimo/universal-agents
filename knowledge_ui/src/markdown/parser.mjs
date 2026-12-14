@@ -328,9 +328,10 @@ const blockOnlyParser = createMarkdownParser({ blockOnly: true });
 const permissiveLinkParser = createMarkdownParser({ permissiveLinks: true });
 
 /**
- * Returns true when `blockRaw` contains a CommonMark link or autolink whose
- * address `isSafeLinkHref` rejects (e.g. `tel:`, `ftp:`, `obsidian:`, `file:`)
- * so the visual editor preserves the block verbatim instead of escaping it (C71).
+ * Returns true when `blockRaw` contains a CommonMark link, autolink, or image
+ * whose address `isSafeLinkHref` / `isSafeImageSrc` rejects (e.g. `tel:`, `ftp:`,
+ * `obsidian:`, `file:`) so the visual editor preserves the block verbatim
+ * instead of escaping or corrupting it (C71, C77.3).
  */
 export function blockContainsDisallowedLink(blockRaw) {
   const raw = String(blockRaw ?? "");
@@ -342,6 +343,11 @@ export function blockContainsDisallowedLink(blockRaw) {
       if (child.type === "link_open") {
         const href = String(child.attrGet("href") ?? "").trim();
         if (href && !isSafeLinkHref(href)) {
+          return true;
+        }
+      } else if (child.type === "image") {
+        const src = String(child.attrGet("src") ?? "").trim();
+        if (src && !isSafeImageSrc(src)) {
           return true;
         }
       }
