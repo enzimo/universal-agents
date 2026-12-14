@@ -1,0 +1,164 @@
+"""TLS policy between machines and NATS leaf-server configuration helpers (Phase 5).
+
+Enforces the Phase 5 transport rules:
+
+- Any NATS endpoint outside loopback (``127.0.0.1``, ``localhost``, ``::1``) MUST use
+  ``tls://``; plaintext ``nats://`` across machines is refused.
+- Loopback endpoints remain allowed on ``nats://`` for single-machine local deployments
+  and for remote-host processes connecting to a local NATS leaf server.
+- Provides TLS 1.2+ ``ssl.SSLContext`` construction and ``nats-server.conf`` generators
+  for hub TLS + leaf-node listeners and remote-machine local leaf servers.
+"""
+
+from __future__ import annotations
+
+import ssl
+from pathlib import Path
+from typing import Iterable, Optional
+from urllib.parse import urlsplit
+
+from runtime_settings.transport import is_local_nats_endpoint, nats_endpoint_host
+
+
+def require_tls_for_remote_nats_endpoints(
+    endpoints: Iterable[str],
+    *,
+    allow_loopback_plaintext: bool = True,
+) -> tuple[str, ...]:
+    """Validate that every non-loopback NATS endpoint uses ``tls://``; return normalized tuple."""
+
+    normalized: list[str] = []
+    for raw in endpoints:
+        endpoint = str(raw or "").strip()
+        if not endpoint:
+            continue
+        parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
+        scheme = (parsed.scheme or "nats").lower()
+        local = is_local_nats_endpoint(endpoint)
+        if scheme == "tls":
+            normalized.append(endpoint)
+            continue
+        if scheme == "nats" and local and allow_loopback_plaintext:
+            normalized.append(endpoint)
+            continue
+        host = nats_endpoint_host(endpoint)
+        raise ValueError(
+            f"Plaintext NATS endpoint {endpoint!r} (host {host!r}) is refused for remote connections: "
+            "use tls:// with a verified CA certificate when connecting across machines."
+        )
+    return tuple(normalized)
+
+
+def build_nats_tls_context(
+    *,
+    ca_cert_path: Path,
+    client_cert_path: Optional[Path] = None,
+    client_key_path: Optional[Path] = None,
+    check_hostname: bool = True,
+) -> ssl.SSLContext:
+    """Build a verified TLS 1.2+ SSLContext for connecting to a remote NATS hub or leaf port."""
+
+    ca_path = Path(ca_cert_path)
+    if not ca_path.is_file():
+        raise FileNotFoundError(f"NATS TLS CA certificate not found: {ca_path}")
+    ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH, cafile=str(ca_path))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = bool(check_hostname)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    if client_cert_path is not None or client_key_path is not None:
+        if client_cert_path is None or client_key_path is None:
+            raise ValueError("Both client_cert_path and client_key_path are required for mTLS.")
+        ctx.load_cert_chain(certfile=str(client_cert_path), keyfile=str(client_key_path))
+    return ctx
+
+
+def _conf_str(value: str | Path) -> str:
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def render_hub_tls_leafnode_block(
+    *,
+    cert_file: Path,
+    key_file: Path,
+    ca_file: Optional[Path] = None,
+    leaf_listen_host: str = "0.0.0.0",
+    leaf_listen_port: int = 7422,
+    verify_client_cert: bool = False,
+) -> str:
+    """Render ``tls { ... }`` and ``leafnodes { ... }`` config blocks for a hub NATS server."""
+
+    tls_lines = [
+        f"  cert_file: {_conf_str(cert_file)}",
+        f"  key_file: {_conf_str(key_file)}",
+    ]
+    if ca_file is not None:
+        tls_lines.append(f"  ca_file: {_conf_str(ca_file)}")
+    if verify_client_cert:
+        tls_lines.append("  verify: true")
+
+    leaf_tls = "\n".join(f"  {line}" for line in tls_lines)
+    client_tls = "\n".join(tls_lines)
+    return (
+        f"tls {{\n{client_tls}\n}}\n\n"
+        f"leafnodes {{\n"
+        f"  listen: {_conf_str(f'{leaf_listen_host}:{leaf_listen_port}')}\n"
+        f"  tls {{\n{leaf_tls}\n  }}\n"
+        f"}}\n"
+    )
+
+
+def render_remote_leaf_server_config(
+    *,
+    hub_leaf_url: str,
+    ca_file: Path,
+    store_dir: Path,
+    listen_host: str = "127.0.0.1",
+    listen_port: int = 4222,
+    credentials_file: Optional[Path] = None,
+    client_cert_file: Optional[Path] = None,
+    client_key_file: Optional[Path] = None,
+    server_name: str = "ua-remote-leaf",
+    jetstream_domain: Optional[str] = None,
+) -> str:
+    """Render a complete local NATS leaf-node server config for a remote host machine.
+
+    Refuses any non-TLS hub URL (unless explicitly loopback for local integration tests,
+    which still work over ``tls://127.0.0.1:<port>``). Local host processes connect to
+    ``127.0.0.1:<listen_port>`` so local traffic continues seamlessly even while the TLS
+    WAN link to the hub is disconnected.
+    """
+
+    require_tls_for_remote_nats_endpoints((hub_leaf_url,), allow_loopback_plaintext=False)
+    remote_tls_lines = [f"        ca_file: {_conf_str(ca_file)}"]
+    if client_cert_file is not None and client_key_file is not None:
+        remote_tls_lines.append(f"        cert_file: {_conf_str(client_cert_file)}")
+        remote_tls_lines.append(f"        key_file: {_conf_str(client_key_file)}")
+
+    remote_lines = [f"      url: {_conf_str(hub_leaf_url)}"]
+    if credentials_file is not None:
+        remote_lines.append(f"      credentials: {_conf_str(credentials_file)}")
+    remote_lines.append("      tls {\n" + "\n".join(remote_tls_lines) + "\n      }")
+
+    js_lines = [f"  store_dir: {_conf_str(store_dir)}"]
+    if jetstream_domain:
+        js_lines.append(f"  domain: {_conf_str(jetstream_domain)}")
+
+    return (
+        f"server_name: {_conf_str(server_name)}\n"
+        f"listen: {_conf_str(f'{listen_host}:{listen_port}')}\n\n"
+        f"jetstream {{\n" + "\n".join(js_lines) + "\n}\n\n"
+        "leafnodes {\n"
+        "  remotes = [\n"
+        "    {\n" + "\n".join(remote_lines) + "\n    }\n"
+        "  ]\n"
+        "}\n"
+    )
+
+
+__all__ = [
+    "build_nats_tls_context",
+    "render_hub_tls_leafnode_block",
+    "render_remote_leaf_server_config",
+    "require_tls_for_remote_nats_endpoints",
+]

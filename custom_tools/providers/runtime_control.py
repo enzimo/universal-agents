@@ -62,10 +62,63 @@ def get_runtime_restart_status(change_id: str) -> str:
         return json.dumps({"error": str(exc)}, default=str)
 
 
+@tool
+def recommend_host_join(
+    join_id: str,
+    suggested_decision: str,
+    summary: str,
+    notes: str = "",
+) -> str:
+    """Attach a read-only recommendation to a pending remote host join request in the Inbox.
+
+    Only administrators can approve, narrow, or deny host joins; this tool adds plain-language
+    context (suggested_decision: 'approve', 'narrow', or 'deny') for the administrator without
+    altering the host's keys, endpoints, or scope.
+    """
+
+    import asyncio
+
+    from assistant_gateway.host_joins_client import HostJoinsAuthorityClient
+
+    agent = get_agent_ref()
+    if agent is None:
+        return json.dumps({"error": "Agent reference not set"})
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    live = getattr(bridge, "live_host", None) if bridge is not None else None
+    if live is None:
+        live = getattr(agent, "_protocol1_live_host", None)
+    if live is None:
+        return json.dumps({"error": "Protocol 1 host connection is unavailable for host_joins.recommend."})
+    cleaned_join = str(join_id or "").strip()
+    cleaned_decision = str(suggested_decision or "").strip()
+    cleaned_summary = str(summary or "").strip()
+    if not cleaned_join or not cleaned_summary or cleaned_decision not in {"approve", "narrow", "deny"}:
+        return json.dumps({"error": "join_id, summary, and suggested_decision ('approve'|'narrow'|'deny') are required."})
+    client = HostJoinsAuthorityClient(live)
+    try:
+        coro = client.recommend_join(
+            join_id=cleaned_join,
+            suggested_decision=cleaned_decision,
+            summary=cleaned_summary,
+            notes=str(notes or "").strip() or None,
+        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            result = asyncio.run(coro)
+        else:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            result = future.result(timeout=20.0)
+        return json.dumps(result, default=str)
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, default=str)
+
+
 PROVIDER = ToolProvider(
     name="runtime_control",
     tools=(
         plan_runtime_restart,
         get_runtime_restart_status,
+        recommend_host_join,
     ),
 )

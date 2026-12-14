@@ -806,6 +806,7 @@ tools:
     functions:
       plan_runtime_restart: write
       get_runtime_restart_status: read
+      recommend_host_join: write
     changes:
       runtime_restart: full
 
