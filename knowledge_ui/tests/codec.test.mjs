@@ -812,3 +812,180 @@ test("long bracket, footnote, and whitespace lines serialize and parse in linear
     assert.ok(elapsedMs < 3000, `Expected linear runtime (<3s), took ${elapsedMs.toFixed(0)}ms`);
   }
 });
+
+test("lists without attrs, empty sub-items under text, Unicode spaces at emphasis edges, and C71 edge cases save cleanly (C68, C71)", () => {
+  const t = (text, ...marks) => (marks.length ? { type: "text", text, marks } : { type: "text", text });
+  const p = (...content) => ({ type: "paragraph", content });
+  const doc = (...content) => ({ type: "doc", content });
+
+  // C68.A: Lists without an `attrs` object still compute effectiveListTight on both sides.
+  const noAttrsCases = [
+    [
+      "bulletList without attrs",
+      doc({
+        type: "bulletList",
+        content: [
+          { type: "listItem", content: [p(t("a")), p(t("b"))] },
+          { type: "listItem", content: [p(t("c"))] },
+        ],
+      }),
+      "- a\n\n  b\n\n- c",
+    ],
+    [
+      "orderedList without attrs",
+      doc({
+        type: "orderedList",
+        content: [
+          { type: "listItem", content: [p(t("a")), p(t("b"))] },
+          { type: "listItem", content: [p(t("c"))] },
+        ],
+      }),
+      "1. a\n\n   b\n\n2. c",
+    ],
+    [
+      "taskList without attrs",
+      doc({
+        type: "taskList",
+        content: [
+          { type: "taskItem", attrs: { checked: false }, content: [p(t("a")), p(t("b"))] },
+          { type: "taskItem", attrs: { checked: true }, content: [p(t("c"))] },
+        ],
+      }),
+      "- [ ] a\n\n  b\n\n- [x] c",
+    ],
+  ];
+  for (const [name, d, expected] of noAttrsCases) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `${name} failed: ${r.code} ${r.error}`);
+    assert.equal(r.markdown, expected);
+  }
+
+  // C68.B: Empty sub-item directly under a text item emits a blank line instead of a Setext underline.
+  const emptySubCases = [
+    [
+      "bullet empty sub-item",
+      doc({
+        type: "bulletList",
+        content: [
+          {
+            type: "listItem",
+            content: [p(t("a")), { type: "bulletList", content: [{ type: "listItem", content: [p()] }] }],
+          },
+        ],
+      }),
+      "- a\n\n  -",
+    ],
+    [
+      "bullet empty sub-item followed by filled",
+      doc({
+        type: "bulletList",
+        content: [
+          {
+            type: "listItem",
+            content: [
+              p(t("a")),
+              {
+                type: "bulletList",
+                content: [
+                  { type: "listItem", content: [p()] },
+                  { type: "listItem", content: [p(t("b"))] },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+      "- a\n\n  -\n  - b",
+    ],
+    [
+      "ordered empty sub-item",
+      doc({
+        type: "orderedList",
+        content: [
+          {
+            type: "listItem",
+            content: [p(t("a")), { type: "orderedList", content: [{ type: "listItem", content: [p()] }] }],
+          },
+        ],
+      }),
+      "1. a\n\n   1.",
+    ],
+  ];
+  for (const [name, d, expected] of emptySubCases) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `${name} failed: ${r.code} ${r.error}`);
+    assert.equal(r.markdown, expected);
+  }
+
+  // C68.C: NBSP and other Unicode whitespace at emphasis edges split outside delimiters.
+  const nbspCases = [
+    [
+      "trailing NBSP in bold",
+      doc(p(t("See\u00a0", { type: "bold" }))),
+      "**See**\u00a0",
+    ],
+    [
+      "leading NBSP in italic before plain text",
+      doc(p(t("\u00a0note", { type: "italic" }), t(" here"))),
+      "\u00a0*note* here",
+    ],
+    [
+      "NBSP in the middle stays bold",
+      doc(p(t("5\u00a0km", { type: "bold" }))),
+      "**5\u00a0km**",
+    ],
+    [
+      "ideographic space at strike edge",
+      doc(p(t("old\u3000", { type: "strike" }), t("new"))),
+      "~~old~~\u3000new",
+    ],
+  ];
+  for (const [name, d, expected] of nbspCases) {
+    const r = serializeDocChecked(d);
+    assert.equal(r.ok, true, `${name} failed: ${r.code} ${r.error}`);
+    assert.equal(r.markdown, expected);
+  }
+
+  // C71.1: Front matter with spaced keys, accented keys, quoted keys, and leading comments.
+  for (const fm of [
+    "---\ndate created: 2026-01-01\n---\n\nBody.\n",
+    "---\ntítulo: Guía\n---\n\nBody.\n",
+    "---\n\"custom key\": 42\n---\n\nBody.\n",
+    "---\n# metadata\ntitle: Note\n---\n\nBody.\n",
+  ]) {
+    const check = checkVisualEditorFidelity(fm);
+    assert.equal(check.safeForVisual, true, `Front matter should open cleanly: ${fm}`);
+    assert.equal(check.doc.content[0].type, "rawMarkdownBlock");
+    assert.equal(serializeDocToMarkdown(check.doc, check.sourceMap), fm);
+  }
+
+  // C71.2: Existing non-HTTP scheme links/autolinks open as opaque rawMarkdownBlock so edits don't break them.
+  for (const line of [
+    "Call [the desk](tel:+15550100) anytime.",
+    "Open [vault](obsidian://open?vault=team) or <ftp://files.example.test/a.zip>.",
+  ]) {
+    const page = `${line}\n\nEditable paragraph.\n`;
+    const check = checkVisualEditorFidelity(page);
+    assert.equal(check.safeForVisual, true);
+    assert.equal(check.doc.content[0].type, "rawMarkdownBlock");
+    assert.equal(check.doc.content[1].type, "paragraph");
+    const edited = structuredClone(check.doc);
+    edited.content[1].content = [t("Updated paragraph.")];
+    const saved = serializeDocChecked(edited, check.sourceMap);
+    assert.equal(saved.ok, true, saved.error);
+    assert.equal(saved.markdown, `${line}\n\nUpdated paragraph.\n`);
+  }
+
+  // C71.4: Typed backslash directly before a digit-leading email autolink saves cleanly.
+  const bsEmail = serializeDocChecked(doc(p(t("\\<1a@example.test>"))));
+  assert.equal(bsEmail.ok, true, bsEmail.error);
+  assert.equal(bsEmail.markdown, "\\\\\\<1a@example.test>");
+
+  // C71.5: Very long unsupported link address is truncated in the UNSUPPORTED_LINK_ADDRESS message.
+  const longHref = `ftp://example.test/${"a".repeat(5000)}`;
+  const longRes = serializeDocChecked(doc(p(t("click", { type: "link", attrs: { href: longHref } }))));
+  assert.equal(longRes.ok, false);
+  assert.equal(longRes.code, "UNSUPPORTED_LINK_ADDRESS");
+  assert.ok(longRes.error.length < 300, `Expected shortened message, got length ${longRes.error.length}`);
+  assert.ok(longRes.error.includes("…"));
+});

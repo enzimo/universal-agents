@@ -1,56 +1,52 @@
 /**
- * Standalone `/knowledge` browser session and gateway API client (C05).
+ * Standalone `/knowledge` browser session and gateway API client (C05, C69, C70).
+ *
+ * Reuses `CSRF_HEADER`, `EXPIRED_SESSION_MESSAGE`, `NETWORK_FAILURE_MESSAGE`,
+ * `parseResponse`, and `failureMessage` from `settings_support.mjs`.
  *
  * Startup sequence:
  * 1. `GET /api/web-chat/session` (`cache: "no-store"`, `credentials: "same-origin"`)
- *    - 401 -> `unauthenticated` (caller redirects to `/webchat?view=knowledge`)
- *    - `permanent_token_required: true` -> `enrollment_required` (redirect to `/webchat?view=knowledge`)
- *    - otherwise stores `permission_csrf_token` in closure memory only (never in storage).
+ *    - 401 -> `unauthenticated`
+ *    - `permanent_token_required: true` -> `enrollment_required`
+ *    - `user_bound: false` -> `not_registered`
+ *    - otherwise stores `permission_csrf_token` in closure memory only and binds `personId`.
  * 2. `GET /api/web-chat/knowledge/access` -> confirms Knowledge Base is enabled.
  * 3. `ensureSessionKey()` -> single-flight, generation-guarded `GET /api/web-chat/sessions`
- *    (or `POST /api/web-chat/sessions` if empty), matching `ensureRuntimeControlsSession`.
+ *    (or `POST /api/web-chat/sessions` if empty).
  *
- * Any subsequent HTTP 401 clears in-memory auth state and notifies `onUnauthorized`
- * without forcing navigation so the UI preserves unsaved editor drafts.
+ * Cross-tab session change recovery (C69):
+ * - Single-flight `refreshSession()` re-reads `/api/web-chat/session` when a write
+ *   lacks a CSRF token or receives a plain-text 403, or when a read receives a
+ *   plain-text 404 ("Thread not found.").
+ * - Same `personId`: refreshes the in-memory CSRF token (and thread key if needed)
+ *   and retries once so unsaved drafts save without reloading the page.
+ * - Different `personId`: clears auth state, never retries, and calls `onUnauthorized`
+ *   with `reason: "person_changed"` so the UI removes the earlier person's draft.
+ * - Deduplicates `onUnauthorized` to once per ended session.
  */
 
-export const CSRF_HEADER = "X-UA-Permission-CSRF";
+import {
+  CSRF_HEADER,
+  EXPIRED_SESSION_MESSAGE,
+  NETWORK_FAILURE_MESSAGE,
+  failureMessage,
+  parseResponse,
+} from "../../../assistant_gateway/onboarding_web/assets/settings_support.mjs";
+
+export {
+  CSRF_HEADER,
+  EXPIRED_SESSION_MESSAGE,
+  NETWORK_FAILURE_MESSAGE,
+  failureMessage as formatFailureMessage,
+};
+
 export const KNOWLEDGE_API_BASE = "/api/web-chat/knowledge";
 export const SIGN_IN_REDIRECT_URL = "/webchat?view=knowledge";
 export const SESSION_RESTORE_TIMEOUT_MS = 5000;
-export const EXPIRED_SESSION_MESSAGE = "Your sign-in session expired. Sign in again, then retry.";
-export const NETWORK_FAILURE_MESSAGE =
-  "The request did not reach the gateway. Check your connection and try again.";
-
-function buildGatewayError(payload, status, fallbackMessage) {
-  const body = payload && typeof payload === "object" ? payload : {};
-  const errObj = body.error;
-  let message = fallbackMessage;
-  if (errObj && typeof errObj === "object") {
-    const joined = [errObj.message, errObj.recovery].filter(Boolean).join(" ").trim();
-    if (joined) message = joined;
-  } else if (typeof body.message === "string" && body.message.trim()) {
-    message = body.message.trim();
-  } else if (typeof errObj === "string" && errObj.trim()) {
-    message = errObj.trim();
-  }
-  const error = new Error(message || fallbackMessage);
-  error.status = status;
-  error.code = errObj && typeof errObj === "object" ? String(errObj.code || "") : "";
-  error.payload = body;
-  return error;
-}
-
-export function formatFailureMessage(error, fallbackMessage) {
-  const msg = String(error?.message ?? "").trim();
-  if (
-    error instanceof TypeError ||
-    /failed to fetch|networkerror|network request failed/i.test(msg)
-  ) {
-    return NETWORK_FAILURE_MESSAGE;
-  }
-  return msg || fallbackMessage;
-}
+export const PERSON_CHANGED_MESSAGE =
+  "A different person is now signed in in another tab. Reload to switch accounts.";
+export const NOT_REGISTERED_MESSAGE =
+  "Sign in with a registered account to use the Knowledge Base.";
 
 export function parseContentDispositionFilename(headerValue, fallback = "knowledge-export.zip") {
   const raw = String(headerValue || "");
@@ -63,7 +59,8 @@ export function parseContentDispositionFilename(headerValue, fallback = "knowled
       // Fall through to quoted filename parameter.
     }
   }
-  const plainMatch = /filename\s*=\s*"([^"\r\n]+)"/i.exec(raw) || /filename\s*=\s*([^;\r\n]+)/i.exec(raw);
+  const plainMatch =
+    /filename\s*=\s*"([^"\r\n]+)"/i.exec(raw) || /filename\s*=\s*([^;\r\n]+)/i.exec(raw);
   if (plainMatch && plainMatch[1].trim()) {
     return plainMatch[1].trim();
   }
@@ -72,6 +69,24 @@ export function parseContentDispositionFilename(headerValue, fallback = "knowled
 
 function encodePagePath(space, slug, suffix = "") {
   return `${KNOWLEDGE_API_BASE}/pages/${encodeURIComponent(String(space))}/${encodeURIComponent(String(slug))}${suffix}`;
+}
+
+function buildSessionError(message, status, code) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  err.payload = {};
+  return err;
+}
+
+function buildSessionInfo(payload) {
+  const personId = String(payload?.canonical_user_id || "").trim();
+  return {
+    assistantName: String(payload?.assistant_name || "Universal Agents"),
+    displayName: String(payload?.display_name || personId || ""),
+    personId,
+    principalKind: String(payload?.principal_kind || ""),
+  };
 }
 
 export function createKnowledgeApiClient({
@@ -87,7 +102,10 @@ export function createKnowledgeApiClient({
   let csrfToken = "";
   let sessionKey = "";
   let sessionInfo = null;
+  let boundPersonId = "";
+  let lastUnauthorizedReason = "";
   let sessionKeyLookup = null;
+  let sessionRefresh = null;
 
   function assertGeneration(expectedGen) {
     if (expectedGen !== generation) {
@@ -95,57 +113,50 @@ export function createKnowledgeApiClient({
     }
   }
 
-  function clearAuthState() {
+  function clearAuthState({ keepBoundPerson = false } = {}) {
     generation += 1;
     csrfToken = "";
     sessionKey = "";
     sessionInfo = null;
     sessionKeyLookup = null;
+    sessionRefresh = null;
+    if (!keepBoundPerson) {
+      boundPersonId = "";
+      lastUnauthorizedReason = "";
+    }
   }
 
-  function handleUnauthorized(requestedGen, response) {
-    if (requestedGen !== generation) return;
-    clearAuthState();
+  function notifyUnauthorized(status, reason) {
+    if (lastUnauthorizedReason === reason) return;
+    if (lastUnauthorizedReason === "person_changed" && reason !== "person_changed") return;
+    lastUnauthorizedReason = reason;
     if (typeof onUnauthorized === "function") {
       onUnauthorized({
-        status: response?.status ?? 401,
+        status,
+        reason,
         redirectUrl: SIGN_IN_REDIRECT_URL,
       });
     }
   }
 
-  async function parseJsonResponse(response, fallbackMessage, requestedGen) {
-    let payload = {};
-    if (typeof response.text === "function") {
-      try {
-        const rawText = await response.text();
-        const trimmed = String(rawText || "").trim();
-        if (trimmed) {
-          try {
-            payload = JSON.parse(trimmed);
-          } catch {
-            payload = { message: trimmed };
-          }
-        }
-      } catch {
-        payload = {};
+  function handleUnauthorizedResponse(requestedGen, response) {
+    if (requestedGen !== generation) return;
+    clearAuthState({ keepBoundPerson: true });
+    notifyUnauthorized(response?.status ?? 401, "session_expired");
+  }
+
+  async function parseGatewayResponse(response, fallbackMessage, requestedGen) {
+    try {
+      const payload = await parseResponse(response, fallbackMessage);
+      assertGeneration(requestedGen);
+      return payload;
+    } catch (err) {
+      assertGeneration(requestedGen);
+      if (err?.status === 401) {
+        handleUnauthorizedResponse(requestedGen, response);
       }
-    } else if (typeof response.json === "function") {
-      try {
-        payload = await response.json();
-      } catch {
-        payload = {};
-      }
+      throw err;
     }
-    assertGeneration(requestedGen);
-    if (response.ok) return payload;
-    if (response.status === 401) {
-      handleUnauthorized(requestedGen, response);
-    }
-    const err = buildGatewayError(payload, response.status, fallbackMessage);
-    const retryAfter = response.headers?.get?.("Retry-After");
-    if (retryAfter) err.retryAfter = retryAfter;
-    throw err;
   }
 
   async function fetchWithTimeout(url, options, timeoutMs) {
@@ -158,6 +169,85 @@ export function createKnowledgeApiClient({
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async function refreshSession() {
+    const activeGen = generation;
+    if (sessionRefresh && sessionRefresh.generation === activeGen) {
+      return sessionRefresh.promise;
+    }
+
+    const entry = { generation: activeGen, promise: null };
+    entry.promise = (async () => {
+      const resp = await fetchImpl("/api/web-chat/session", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      assertGeneration(activeGen);
+
+      if (resp.status === 401) {
+        clearAuthState({ keepBoundPerson: true });
+        notifyUnauthorized(401, "session_expired");
+        return { ok: false, reason: "session_expired", status: 401, message: EXPIRED_SESSION_MESSAGE };
+      }
+
+      const payload = await parseResponse(resp, "Unable to restore your sign-in session.");
+      assertGeneration(activeGen);
+
+      if (payload.permanent_token_required) {
+        clearAuthState({ keepBoundPerson: false });
+        notifyUnauthorized(401, "enrollment_required");
+        return {
+          ok: false,
+          reason: "enrollment_required",
+          status: 401,
+          message: EXPIRED_SESSION_MESSAGE,
+        };
+      }
+
+      if (payload.user_bound === false) {
+        clearAuthState({ keepBoundPerson: false });
+        notifyUnauthorized(403, "not_registered");
+        return {
+          ok: false,
+          reason: "not_registered",
+          status: 403,
+          message: NOT_REGISTERED_MESSAGE,
+        };
+      }
+
+      const nextInfo = buildSessionInfo(payload);
+      if (boundPersonId && nextInfo.personId !== boundPersonId) {
+        clearAuthState({ keepBoundPerson: false });
+        notifyUnauthorized(403, "person_changed");
+        return {
+          ok: false,
+          reason: "person_changed",
+          status: 403,
+          message: PERSON_CHANGED_MESSAGE,
+        };
+      }
+
+      const nextCsrf = String(payload.permission_csrf_token || "");
+      if (!nextCsrf) {
+        clearAuthState({ keepBoundPerson: true });
+        notifyUnauthorized(401, "session_expired");
+        return { ok: false, reason: "session_expired", status: 401, message: EXPIRED_SESSION_MESSAGE };
+      }
+
+      csrfToken = nextCsrf;
+      sessionInfo = nextInfo;
+      if (nextInfo.personId) boundPersonId = nextInfo.personId;
+      lastUnauthorizedReason = "";
+      return { ok: true, csrfToken, session: nextInfo };
+    })().finally(() => {
+      if (sessionRefresh === entry) {
+        sessionRefresh = null;
+      }
+    });
+
+    sessionRefresh = entry;
+    return entry.promise;
   }
 
   async function ensureSessionKey(expectedGen = generation) {
@@ -174,7 +264,7 @@ export function createKnowledgeApiClient({
         credentials: "same-origin",
       });
       assertGeneration(expectedGen);
-      const listPayload = await parseJsonResponse(
+      const listPayload = await parseGatewayResponse(
         listResp,
         "Unable to load Web Chat sessions.",
         expectedGen,
@@ -191,7 +281,7 @@ export function createKnowledgeApiClient({
         credentials: "same-origin",
       });
       assertGeneration(expectedGen);
-      const createdPayload = await parseJsonResponse(
+      const createdPayload = await parseGatewayResponse(
         createResp,
         "Unable to create a Web Chat session.",
         expectedGen,
@@ -213,7 +303,7 @@ export function createKnowledgeApiClient({
   }
 
   async function bootstrap() {
-    clearAuthState();
+    clearAuthState({ keepBoundPerson: false });
     const activeGen = generation;
 
     const sessionResp = await fetchWithTimeout(
@@ -227,7 +317,7 @@ export function createKnowledgeApiClient({
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
 
-    const payload = await parseJsonResponse(
+    const payload = await parseGatewayResponse(
       sessionResp,
       "Unable to restore your sign-in session.",
       activeGen,
@@ -240,12 +330,19 @@ export function createKnowledgeApiClient({
       };
     }
 
+    const info = buildSessionInfo(payload);
+    if (payload.user_bound === false) {
+      return {
+        status: "not_registered",
+        redirectUrl: SIGN_IN_REDIRECT_URL,
+        session: info,
+      };
+    }
+
     csrfToken = String(payload.permission_csrf_token || "");
-    sessionInfo = {
-      assistantName: String(payload.assistant_name || "Universal Agents"),
-      displayName: String(payload.display_name || payload.canonical_user_id || ""),
-      principalKind: String(payload.principal_kind || ""),
-    };
+    sessionInfo = info;
+    boundPersonId = info.personId;
+    lastUnauthorizedReason = "";
 
     const accessResp = await fetchImpl(`${KNOWLEDGE_API_BASE}/access`, {
       cache: "no-store",
@@ -253,10 +350,10 @@ export function createKnowledgeApiClient({
     });
     assertGeneration(activeGen);
     if (accessResp.status === 401) {
-      clearAuthState();
+      clearAuthState({ keepBoundPerson: false });
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
-    const accessPayload = await parseJsonResponse(
+    const accessPayload = await parseGatewayResponse(
       accessResp,
       "Could not check whether the Knowledge Base is enabled.",
       activeGen,
@@ -265,49 +362,101 @@ export function createKnowledgeApiClient({
       return { status: "knowledge_disabled", session: sessionInfo };
     }
 
-    const resolvedKey = await ensureSessionKey(activeGen);
-    return { status: "ready", session: sessionInfo, sessionKey: resolvedKey };
-  }
-
-  async function getJson(path, params = {}, fallbackMessage = "Request failed.") {
-    const activeGen = generation;
-    const key = await ensureSessionKey(activeGen);
-    assertGeneration(activeGen);
-    const qs = new URLSearchParams({ session_key: key });
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== "") {
-        qs.set(k, String(v));
+    let resolvedKey;
+    try {
+      resolvedKey = await ensureSessionKey(activeGen);
+    } catch (err) {
+      if (err?.status === 403 && !info.personId) {
+        clearAuthState({ keepBoundPerson: false });
+        return {
+          status: "not_registered",
+          redirectUrl: SIGN_IN_REDIRECT_URL,
+          session: info,
+        };
       }
-    }
-    const response = await fetchImpl(`${path}?${qs.toString()}`, {
-      cache: "no-store",
-      credentials: "same-origin",
-    });
-    assertGeneration(activeGen);
-    return parseJsonResponse(response, fallbackMessage, activeGen);
-  }
-
-  async function postJson(path, body = {}, fallbackMessage = "Save failed.") {
-    const activeGen = generation;
-    if (!csrfToken) {
-      const err = new Error(EXPIRED_SESSION_MESSAGE);
-      err.status = 401;
-      err.code = "session_expired";
       throw err;
     }
-    const key = await ensureSessionKey(activeGen);
-    assertGeneration(activeGen);
-    const response = await fetchImpl(path, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        [CSRF_HEADER]: csrfToken,
-      },
-      body: JSON.stringify({ ...body, session_key: key }),
-    });
-    assertGeneration(activeGen);
-    return parseJsonResponse(response, fallbackMessage, activeGen);
+    return {
+      status: "ready",
+      session: sessionInfo,
+      personId: sessionInfo.personId,
+      sessionKey: resolvedKey,
+    };
+  }
+
+  async function getJson(path, params = {}, fallbackMessage = "Request failed.", { signal } = {}) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const activeGen = generation;
+      const key = await ensureSessionKey(activeGen);
+      assertGeneration(activeGen);
+      const qs = new URLSearchParams({ session_key: key });
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== "") {
+          qs.set(k, String(v));
+        }
+      }
+      const fetchOpts = { cache: "no-store", credentials: "same-origin" };
+      if (signal) fetchOpts.signal = signal;
+      const response = await fetchImpl(`${path}?${qs.toString()}`, fetchOpts);
+      assertGeneration(activeGen);
+      try {
+        return await parseGatewayResponse(response, fallbackMessage, activeGen);
+      } catch (err) {
+        // Plain-text 404 ("Thread not found.") can mean another person signed in or the thread was dropped (C69).
+        if (attempt === 0 && err?.status === 404 && !err.code) {
+          const refreshed = await refreshSession();
+          if (!refreshed.ok) {
+            throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+          }
+          sessionKey = "";
+          sessionKeyLookup = null;
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(fallbackMessage);
+  }
+
+  async function postJson(path, body = {}, fallbackMessage = "Save failed.", { signal } = {}) {
+    if (!csrfToken) {
+      const refreshed = await refreshSession();
+      if (!refreshed.ok) {
+        throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+      }
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const activeGen = generation;
+      const key = await ensureSessionKey(activeGen);
+      assertGeneration(activeGen);
+      const fetchOpts = {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          [CSRF_HEADER]: csrfToken,
+        },
+        body: JSON.stringify({ ...body, session_key: key }),
+      };
+      if (signal) fetchOpts.signal = signal;
+      const response = await fetchImpl(path, fetchOpts);
+      assertGeneration(activeGen);
+      try {
+        return await parseGatewayResponse(response, fallbackMessage, activeGen);
+      } catch (err) {
+        // Plain-text 403 (no JSON error.code) indicates a stale CSRF token from a cross-tab re-sign-in (C69).
+        if (attempt === 0 && err?.status === 403 && !err.code) {
+          const refreshed = await refreshSession();
+          if (!refreshed.ok) {
+            throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(fallbackMessage);
   }
 
   async function downloadExport({
@@ -315,133 +464,170 @@ export function createKnowledgeApiClient({
     space = "team",
     includeArchived = false,
     includeNotes = true,
+    signal,
   } = {}) {
-    const activeGen = generation;
-    const key = await ensureSessionKey(activeGen);
-    assertGeneration(activeGen);
-    const qs = new URLSearchParams({
-      session_key: key,
-      format: String(format),
-      space: String(space),
-      include_archived: includeArchived ? "true" : "false",
-      include_notes: includeNotes ? "true" : "false",
-    });
-    const response = await fetchImpl(`${KNOWLEDGE_API_BASE}/export?${qs.toString()}`, {
-      cache: "no-store",
-      credentials: "same-origin",
-    });
-    assertGeneration(activeGen);
-    if (!response.ok) {
-      await parseJsonResponse(response, "Could not build the Knowledge Base export.", activeGen);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const activeGen = generation;
+      const key = await ensureSessionKey(activeGen);
+      assertGeneration(activeGen);
+      const qs = new URLSearchParams({
+        session_key: key,
+        format: String(format),
+        space: String(space),
+        include_archived: includeArchived ? "true" : "false",
+        include_notes: includeNotes ? "true" : "false",
+      });
+      const fetchOpts = { cache: "no-store", credentials: "same-origin" };
+      if (signal) fetchOpts.signal = signal;
+      const response = await fetchImpl(`${KNOWLEDGE_API_BASE}/export?${qs.toString()}`, fetchOpts);
+      assertGeneration(activeGen);
+      if (!response.ok) {
+        try {
+          await parseGatewayResponse(response, "Could not build the Knowledge Base export.", activeGen);
+        } catch (err) {
+          if (attempt === 0 && err?.status === 404 && !err.code) {
+            const refreshed = await refreshSession();
+            if (!refreshed.ok) {
+              throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+            }
+            sessionKey = "";
+            sessionKeyLookup = null;
+            continue;
+          }
+          throw err;
+        }
+      }
+      const blob = await response.blob();
+      assertGeneration(activeGen);
+      const hdr = name => response.headers?.get?.(name) ?? "";
+      return {
+        blob,
+        filename: parseContentDispositionFilename(hdr("Content-Disposition")),
+        scope: hdr("X-Knowledge-Export-Scope") || String(space),
+        format: hdr("X-Knowledge-Export-Format") || String(format),
+        pageCount: Number.parseInt(hdr("X-Knowledge-Export-Page-Count") || "0", 10) || 0,
+        truncated: hdr("X-Knowledge-Export-Truncated").toLowerCase() === "true",
+        incomplete: hdr("X-Knowledge-Export-Incomplete").toLowerCase() === "true",
+        pageLimit: Number.parseInt(hdr("X-Knowledge-Export-Page-Limit") || "0", 10) || 0,
+        totalAvailable: Number.parseInt(hdr("X-Knowledge-Export-Total-Available") || "0", 10) || 0,
+        failedReads: Number.parseInt(hdr("X-Knowledge-Export-Failed-Reads") || "0", 10) || 0,
+      };
     }
-    const blob = await response.blob();
-    assertGeneration(activeGen);
-    const hdr = name => response.headers?.get?.(name) ?? "";
-    return {
-      blob,
-      filename: parseContentDispositionFilename(hdr("Content-Disposition")),
-      scope: hdr("X-Knowledge-Export-Scope") || String(space),
-      format: hdr("X-Knowledge-Export-Format") || String(format),
-      pageCount: Number.parseInt(hdr("X-Knowledge-Export-Page-Count") || "0", 10) || 0,
-      truncated: hdr("X-Knowledge-Export-Truncated").toLowerCase() === "true",
-      incomplete: hdr("X-Knowledge-Export-Incomplete").toLowerCase() === "true",
-      pageLimit: Number.parseInt(hdr("X-Knowledge-Export-Page-Limit") || "0", 10) || 0,
-      totalAvailable: Number.parseInt(hdr("X-Knowledge-Export-Total-Available") || "0", 10) || 0,
-      failedReads: Number.parseInt(hdr("X-Knowledge-Export-Failed-Reads") || "0", 10) || 0,
-    };
+    throw new Error("Could not build the Knowledge Base export.");
   }
 
   return {
     bootstrap,
     ensureSessionKey,
-    reset: clearAuthState,
+    refreshSession,
+    reset: () => clearAuthState({ keepBoundPerson: false }),
     getSessionInfo: () => sessionInfo,
     getSessionKey: () => sessionKey,
     hasCsrfToken: () => Boolean(csrfToken),
 
-    listPages: ({ space = "team", status = "active", query = "", offset = 0 } = {}) =>
+    listPages: ({ space = "team", status = "active", query = "", offset = 0, signal } = {}) =>
       getJson(
         `${KNOWLEDGE_API_BASE}/pages`,
         { space, status, query, offset },
         "Could not load the page list.",
+        { signal },
       ),
-    readPage: (space, slug, { revision } = {}) =>
+    readPage: (space, slug, { revision, signal } = {}) =>
       getJson(
         encodePagePath(space, slug),
         revision ? { revision } : {},
         "Could not load this page.",
+        { signal },
       ),
-    pageHistory: (space, slug) =>
-      getJson(encodePagePath(space, slug, "/history"), {}, "Could not load page history."),
-    createPage: (space, payload) =>
+    pageHistory: (space, slug, { signal } = {}) =>
+      getJson(
+        encodePagePath(space, slug, "/history"),
+        {},
+        "Could not load page history.",
+        { signal },
+      ),
+    createPage: (space, payload, { signal } = {}) =>
       postJson(
         `${KNOWLEDGE_API_BASE}/pages/${encodeURIComponent(String(space))}`,
         payload,
         "The page was not created.",
+        { signal },
       ),
-    savePage: (space, slug, payload) =>
-      postJson(encodePagePath(space, slug, "/save"), payload, "The page was not saved."),
-    addNote: (space, slug, { note, confirm_review = false }) =>
+    savePage: (space, slug, payload, { signal } = {}) =>
+      postJson(encodePagePath(space, slug, "/save"), payload, "The page was not saved.", { signal }),
+    addNote: (space, slug, { note, confirm_review = false }, { signal } = {}) =>
       postJson(
         encodePagePath(space, slug, "/notes"),
         { note, confirm_review },
         "The note was not added.",
+        { signal },
       ),
-    archivePage: (space, slug, { base_revision }) =>
+    archivePage: (space, slug, { base_revision }, { signal } = {}) =>
       postJson(
         encodePagePath(space, slug, "/archive"),
         { base_revision },
         "The page was not archived.",
+        { signal },
       ),
-    revertPage: (space, slug, { revision, base_revision }) =>
+    revertPage: (space, slug, { revision, base_revision }, { signal } = {}) =>
       postJson(
         encodePagePath(space, slug, "/revert"),
         { revision, base_revision },
         "The page was not reverted.",
+        { signal },
       ),
-    counts: () =>
-      getJson(`${KNOWLEDGE_API_BASE}/counts`, {}, "Could not read waiting proposal counts."),
-    getAdvanceApproval: () =>
+    counts: ({ signal } = {}) =>
+      getJson(`${KNOWLEDGE_API_BASE}/counts`, {}, "Could not read waiting proposal counts.", {
+        signal,
+      }),
+    getAdvanceApproval: ({ signal } = {}) =>
       getJson(
         `${KNOWLEDGE_API_BASE}/advance-approval`,
         {},
         "Could not read the Publishing without asking setting.",
+        { signal },
       ),
-    setAdvanceApproval: on =>
+    setAdvanceApproval: (on, { signal } = {}) =>
       postJson(
         `${KNOWLEDGE_API_BASE}/advance-approval`,
         { on: Boolean(on) },
         "The setting was not changed.",
+        { signal },
       ),
-    listContributions: ({ offset = 0 } = {}) =>
+    listContributions: ({ offset = 0, signal } = {}) =>
       getJson(
         `${KNOWLEDGE_API_BASE}/contributions`,
         { offset },
         "Could not load waiting proposals.",
+        { signal },
       ),
-    readContribution: id =>
+    readContribution: (id, { signal } = {}) =>
       getJson(
         `${KNOWLEDGE_API_BASE}/contributions/${encodeURIComponent(String(id))}`,
         {},
         "Could not load this proposal.",
+        { signal },
       ),
-    publishContribution: (id, payload = {}) =>
+    publishContribution: (id, payload = {}, { signal } = {}) =>
       postJson(
         `${KNOWLEDGE_API_BASE}/contributions/${encodeURIComponent(String(id))}/publish`,
         payload,
         "The proposal was not published.",
+        { signal },
       ),
-    withdrawContribution: (id, payload = {}) =>
+    withdrawContribution: (id, payload = {}, { signal } = {}) =>
       postJson(
         `${KNOWLEDGE_API_BASE}/contributions/${encodeURIComponent(String(id))}/withdraw`,
         payload,
         "The proposal was not withdrawn.",
+        { signal },
       ),
-    health: ({ space = "team", refresh = false } = {}) =>
+    health: ({ space = "team", refresh = false, signal } = {}) =>
       getJson(
         `${KNOWLEDGE_API_BASE}/health`,
         { space, refresh: refresh ? "true" : "false" },
         "Could not load Wiki Health.",
+        { signal },
       ),
     downloadExport,
   };

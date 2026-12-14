@@ -70,17 +70,79 @@ function errorText(error, response, fallbackMessage) {
   return [error.message, error.recovery].filter(Boolean).join(" ") + technicalText || fallbackMessage;
 }
 
+const MAX_PLAIN_ERROR_LENGTH = 240;
+
+function plainErrorPayload(response, rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed || trimmed.length > MAX_PLAIN_ERROR_LENGTH || trimmed.startsWith("<")) {
+    return {};
+  }
+  const contentType = String(response?.headers?.get?.("content-type") || "").toLowerCase();
+  if (contentType && !contentType.includes("text/plain")) {
+    return {};
+  }
+  return { message: trimmed };
+}
+
+async function readResponsePayload(response) {
+  if (
+    typeof Response === "function" &&
+    response instanceof Response &&
+    !Object.prototype.hasOwnProperty.call(response, "json")
+  ) {
+    try {
+      const rawText = await response.text();
+      const trimmed = String(rawText || "").trim();
+      if (!trimmed) return {};
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return plainErrorPayload(response, trimmed);
+      }
+    } catch {
+      return {};
+    }
+  }
+  const textResponse = typeof response.clone === "function" ? response.clone() : response;
+  if (typeof response.json === "function") {
+    try {
+      return await response.json();
+    } catch {
+      if (typeof textResponse.text === "function") {
+        try {
+          return plainErrorPayload(response, await textResponse.text());
+        } catch {
+          return {};
+        }
+      }
+      return {};
+    }
+  }
+  if (typeof response.text === "function") {
+    try {
+      const rawText = await response.text();
+      const trimmed = String(rawText || "").trim();
+      if (!trimmed) return {};
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return plainErrorPayload(response, trimmed);
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
 /**
- * Reads a gateway response. Resolves with the JSON body; rejects with an
- * Error carrying the gateway's plain explanation, `status` and `code`.
- * `onUnauthorized(response)` runs for every failed response so the page can
- * sign out on 401.
+ * Reads a gateway response once. Resolves with the JSON body; rejects with an
+ * Error carrying the gateway's plain explanation, `status`, `code`, `payload`,
+ * and optional `retryAfter`. `onUnauthorized(response)` runs for every failed
+ * response so the page can sign out on 401.
  */
 export function parseResponse(response, fallbackMessage, onUnauthorized) {
-  const textResponse = response.clone();
-  return response.json().catch(() => textResponse.text()
-    .then(message => ({ message: String(message || "").trim() }))
-    .catch(() => ({}))).then(payload => {
+  return readResponsePayload(response).then(payload => {
     if (response.ok) return payload;
     if (typeof onUnauthorized === "function") onUnauthorized(response);
     const body = payload && typeof payload === "object" ? payload : {};
@@ -92,6 +154,8 @@ export function parseResponse(response, fallbackMessage, onUnauthorized) {
     failure.code = error && typeof error === "object" ? String(error.code || "") : "";
     // The whole answer, for views that show more than the message (the Knowledge page's review flags).
     failure.payload = body;
+    const retryAfter = response?.headers?.get?.("Retry-After");
+    if (retryAfter) failure.retryAfter = retryAfter;
     throw failure;
   });
 }

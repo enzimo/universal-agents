@@ -203,13 +203,7 @@ test("401 clears auth state and notifies onUnauthorized, structured 409/422 erro
   client.reset();
   await assert.rejects(() => inFlight, err => err.name === "AbortError");
 
-  // Writes without a CSRF token fail locally with EXPIRED_SESSION_MESSAGE.
-  await assert.rejects(
-    () => client.savePage("team", "ops", { title: "Ops", body: "x", base_revision: 1 }),
-    err => err.status === 401 && err.message === EXPIRED_SESSION_MESSAGE,
-  );
-
-  // HTTP 401 notifies onUnauthorized and clears CSRF token so UI keeps unsaved drafts safely.
+  // HTTP 401 notifies onUnauthorized once per ended session and clears CSRF token so UI keeps drafts safely.
   mode = "ok";
   await client.bootstrap();
   mode = "unauthorized";
@@ -218,6 +212,7 @@ test("401 clears auth state and notifies onUnauthorized, structured 409/422 erro
     err => err.status === 401,
   );
   assert.equal(unauthorizedEvents.length, 1);
+  assert.equal(unauthorizedEvents[0].reason, "session_expired");
   assert.equal(unauthorizedEvents[0].redirectUrl, SIGN_IN_REDIRECT_URL);
   assert.equal(client.hasCsrfToken(), false);
 });
@@ -311,5 +306,190 @@ test("parseJsonResponse handles real Fetch Response plain-text errors and Retry-
       err.status === 429 &&
       err.retryAfter === "5" &&
       err.message === "Another export is already running.",
+  );
+});
+
+test("cross-tab session changes recover same-person saves (stale CSRF and post-401) and block different-person saves (C69)", async () => {
+  let activePerson = "person-alice";
+  let activeCsrf = "csrf-1";
+  let activeThread = "web:alice-1";
+  let signedIn = true;
+  let savedPayloads = [];
+  const unauthorized = [];
+
+  const client = createKnowledgeApiClient({
+    onUnauthorized: info => unauthorized.push(info),
+    fetchImpl: async (url, opts = {}) => {
+      if (url === "/api/web-chat/session") {
+        if (!signedIn) {
+          return new Response("Your sign-in session expired.", {
+            status: 401,
+            headers: { "Content-Type": "text/plain" },
+          });
+        }
+        return jsonResponse({
+          display_name: activePerson === "person-alice" ? "Alice" : "Bob",
+          canonical_user_id: activePerson,
+          user_bound: true,
+          permission_csrf_token: activeCsrf,
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        if (!signedIn) return new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } });
+        return jsonResponse({ sessions: [{ session_key: activeThread }] });
+      }
+      if (url.startsWith("/api/web-chat/knowledge/pages/team/ops/save")) {
+        if (!signedIn) return new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } });
+        const sentCsrf = opts.headers?.[CSRF_HEADER];
+        if (sentCsrf !== activeCsrf) {
+          return new Response("Your sign-in session expired. Sign in again and retry.", {
+            status: 403,
+            headers: { "Content-Type": "text/plain" },
+          });
+        }
+        const body = JSON.parse(opts.body);
+        savedPayloads.push({ person: activePerson, body });
+        return jsonResponse({ status: "ok", page: { space: "team", page: "ops", revision: 2 } });
+      }
+      if (url.startsWith("/api/web-chat/knowledge/counts")) {
+        if (!signedIn) return new Response("Unauthorized", { status: 401, headers: { "Content-Type": "text/plain" } });
+        if (!url.includes(encodeURIComponent(activeThread))) {
+          return new Response("Thread not found.", { status: 404, headers: { "Content-Type": "text/plain" } });
+        }
+        return jsonResponse({ status: "ok", pending_proposals: 1 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+
+  const boot = await client.bootstrap();
+  assert.equal(boot.status, "ready");
+  assert.equal(boot.personId, "person-alice");
+  assert.equal(client.getSessionInfo().personId, "person-alice");
+
+  // Case 1: Same person re-signs in in another tab (new CSRF token). Save refreshes token and succeeds without reload.
+  activeCsrf = "csrf-2";
+  const res1 = await client.savePage("team", "ops", { title: "Ops", body: "draft 1", base_revision: 1 });
+  assert.equal(res1.status, "ok");
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].person, "person-alice");
+  assert.equal(unauthorized.length, 0);
+
+  // Case 2: Real 401 occurs; repeated 401 reads fire onUnauthorized only once; then Alice signs back in and Save succeeds.
+  signedIn = false;
+  await assert.rejects(() => client.counts(), err => err.status === 401);
+  await assert.rejects(() => client.counts(), err => err.status === 401);
+  assert.equal(unauthorized.length, 1);
+  assert.equal(unauthorized[0].reason, "session_expired");
+
+  signedIn = true;
+  activeCsrf = "csrf-3";
+  const res2 = await client.savePage("team", "ops", { title: "Ops", body: "draft 2", base_revision: 2 });
+  assert.equal(res2.status, "ok");
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1].person, "person-alice");
+
+  // Case 3a: Different person (Bob) signs in in another tab -> save is refused and NEVER sent under Bob's account.
+  activePerson = "person-bob";
+  activeCsrf = "csrf-bob";
+  activeThread = "web:bob-1";
+  await assert.rejects(
+    () => client.savePage("team", "ops", { title: "Ops", body: "alice secret draft", base_revision: 2 }),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(unauthorized.length, 2);
+  assert.equal(unauthorized[1].reason, "person_changed");
+
+  // Case 3b: Different person detected on a read returning plain-text 404 ("Thread not found.").
+  activePerson = "person-alice";
+  activeCsrf = "csrf-alice-2";
+  activeThread = "web:alice-2";
+  await client.bootstrap();
+  activePerson = "person-bob";
+  activeCsrf = "csrf-bob-2";
+  activeThread = "web:bob-2";
+  await assert.rejects(
+    () => client.counts(),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  assert.equal(unauthorized[unauthorized.length - 1].reason, "person_changed");
+});
+
+test("session client supports AbortSignal, falls back cleanly on 502 HTML errors, reports not_registered, and keeps technical error details (C70)", async () => {
+  // 1. not_registered status when session is not bound to a registered person.
+  const unregistered = createKnowledgeApiClient({
+    fetchImpl: async url => {
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          display_name: "Guest",
+          canonical_user_id: null,
+          user_bound: false,
+          permission_csrf_token: "csrf-guest",
+        });
+      }
+      throw new Error(`Unexpected: ${url}`);
+    },
+  });
+  const bootUnreg = await unregistered.bootstrap();
+  assert.equal(bootUnreg.status, "not_registered");
+  assert.equal(bootUnreg.redirectUrl, SIGN_IN_REDIRECT_URL);
+
+  // 2. AbortSignal, HTML 502 fallback, and technical presentation details via settings_support.mjs.
+  let seenSignal = null;
+  let errorMode = "html502";
+  const client = createKnowledgeApiClient({
+    fetchImpl: async (url, opts = {}) => {
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({ canonical_user_id: "person-1", user_bound: true, permission_csrf_token: "csrf-1" });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:s1" }] });
+      }
+      seenSignal = opts.signal || null;
+      if (opts.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (errorMode === "html502") {
+        return new Response("<html><head><title>502 Bad Gateway</title></head><body><h1>502</h1></body></html>", {
+          status: 502,
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      return jsonResponse(
+        {
+          error: {
+            code: "runtime_error",
+            message: "Knowledge service failed.",
+            technical: { status_code: 503, operation: "read", failure_type: "timeout" },
+          },
+        },
+        503,
+      );
+    },
+  });
+  await client.bootstrap();
+
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(() => client.listPages({ space: "team", signal: ac.signal }), err => err.name === "AbortError");
+  assert.equal(seenSignal, ac.signal);
+
+  errorMode = "html502";
+  await assert.rejects(
+    () => client.readPage("team", "home"),
+    err => err.status === 502 && err.message === "Could not load this page.",
+  );
+
+  errorMode = "technical";
+  await assert.rejects(
+    () => client.readPage("team", "home"),
+    err => err.status === 503 && err.message.includes("Technical: code=runtime_error"),
   );
 });

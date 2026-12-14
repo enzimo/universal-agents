@@ -294,7 +294,7 @@ function taskListCoreRule(state) {
   }
 }
 
-export function createMarkdownParser({ blockOnly = false } = {}) {
+export function createMarkdownParser({ blockOnly = false, permissiveLinks = false } = {}) {
   const md = new MarkdownIt("commonmark", {
     html: false,
     linkify: false,
@@ -302,7 +302,7 @@ export function createMarkdownParser({ blockOnly = false } = {}) {
     maxNesting: MARKDOWN_MAX_NESTING,
   }).enable(["table", "strikethrough"]);
 
-  md.validateLink = url => isSafeLinkHref(url) || isSafeImageSrc(url);
+  md.validateLink = permissiveLinks ? () => true : url => isSafeLinkHref(url) || isSafeImageSrc(url);
   md.block.ruler.before("fence", "math_block", mathBlockRule, {
     alt: ["paragraph", "reference", "blockquote"],
   });
@@ -325,6 +325,30 @@ export function createMarkdownParser({ blockOnly = false } = {}) {
 
 export const markdownParser = createMarkdownParser();
 const blockOnlyParser = createMarkdownParser({ blockOnly: true });
+const permissiveLinkParser = createMarkdownParser({ permissiveLinks: true });
+
+/**
+ * Returns true when `blockRaw` contains a CommonMark link or autolink whose
+ * address `isSafeLinkHref` rejects (e.g. `tel:`, `ftp:`, `obsidian:`, `file:`)
+ * so the visual editor preserves the block verbatim instead of escaping it (C71).
+ */
+export function blockContainsDisallowedLink(blockRaw) {
+  const raw = String(blockRaw ?? "");
+  if (!raw.includes("](") && !raw.includes("<")) return false;
+  const tokens = permissiveLinkParser.parse(raw, {});
+  for (const tok of tokens) {
+    if (tok.type !== "inline" || !Array.isArray(tok.children)) continue;
+    for (const child of tok.children) {
+      if (child.type === "link_open") {
+        const href = String(child.attrGet("href") ?? "").trim();
+        if (href && !isSafeLinkHref(href)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 function splitMarkdownLines(source) {
   const matches = source.match(LINE_SPLIT_RE) || [];

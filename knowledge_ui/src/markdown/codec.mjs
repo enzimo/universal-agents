@@ -18,7 +18,12 @@
  *   definitions, mixed line endings, unsafe links, or 100%-raw pages) (C01, C56).
  */
 
-import { MARKDOWN_MAX_NESTING, markdownParser, tokenizeMarkdown } from "./parser.mjs";
+import {
+  MARKDOWN_MAX_NESTING,
+  blockContainsDisallowedLink,
+  markdownParser,
+  tokenizeMarkdown,
+} from "./parser.mjs";
 import { isSafeLinkHref } from "./urls.mjs";
 import { hasOddPrecedingBackslashes, matchInlineMathEnd } from "./wikilinks.mjs";
 
@@ -72,6 +77,49 @@ function isOnlySpacesOrTabs(text) {
     if (ch !== 32 && ch !== 9) return false;
   }
   return true;
+}
+
+function isUnicodeWsCode(code) {
+  return markdownParser.utils.isWhiteSpace(code);
+}
+
+function isOnlyUnicodeWs(text) {
+  if (!text) return false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (!isUnicodeWsCode(text.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function trimStartUnicodeWs(text) {
+  let start = 0;
+  while (start < text.length && isUnicodeWsCode(text.charCodeAt(start))) {
+    start += 1;
+  }
+  return start === 0 ? text : text.slice(start);
+}
+
+function trimEndUnicodeWs(text) {
+  let end = text.length;
+  while (end > 0 && isUnicodeWsCode(text.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+function splitByUnicodeWs(text) {
+  const chunks = [];
+  let start = 0;
+  while (start < text.length) {
+    const isWs = isUnicodeWsCode(text.charCodeAt(start));
+    let end = start + 1;
+    while (end < text.length && isUnicodeWsCode(text.charCodeAt(end)) === isWs) {
+      end += 1;
+    }
+    chunks.push({ text: text.slice(start, end), isWs });
+    start = end;
+  }
+  return chunks;
 }
 
 function trimSpacesAroundNewlines(text) {
@@ -784,7 +832,7 @@ function escapePlainTextChunk(text, { inTable = false, inLink = false } = {}) {
   //      so Obsidian/GitHub never interpret typed angle-bracket text as raw HTML (C67).
   out = out.replace(/<(?=[A-Za-z/!?])/g, "\\<");
   out = out.replace(AUTOLINK_RE, (match, offset, full) =>
-    offset > 0 && full[offset - 1] === "\\" ? match : `\\${match}`,
+    hasOddPrecedingBackslashes(full, offset) ? match : `\\${match}`,
   );
 
   // 3. Escape `[` / `]` when they could start a wikilink, footnote, link, or close a link label (C60, C62).
@@ -1065,8 +1113,8 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     const openingEmphasis = emphasisHere.filter(m => !hasMark(prevMarks, m));
     const closingEmphasis = emphasisHere.filter(m => !hasMark(nextMarks, m));
 
-    if (isOnlySpacesOrTabs(item.text)) {
-      // Pure whitespace cannot open or close emphasis in CommonMark; keep only marks shared with both sides.
+    if (isOnlyUnicodeWs(item.text)) {
+      // Pure Unicode whitespace cannot open or close emphasis in CommonMark; keep only marks shared with both sides (C68).
       const keepMarks = item.outerMarks.filter(
         m => !EMPHASIS_MARKS.has(m.type) || (hasMark(prevMarks, m) && hasMark(nextMarks, m)),
       );
@@ -1078,14 +1126,14 @@ function preprocessInlineNodesForMarkRuns(nodes) {
     let leadSpace = "";
     let trailSpace = "";
     if (openingEmphasis.length > 0) {
-      const trimmedStart = trimStartChars(body, false);
+      const trimmedStart = trimStartUnicodeWs(body);
       if (trimmedStart.length < body.length) {
         leadSpace = body.slice(0, body.length - trimmedStart.length);
         body = trimmedStart;
       }
     }
     if (closingEmphasis.length > 0) {
-      const trimmedEnd = trimEndChars(body, false);
+      const trimmedEnd = trimEndUnicodeWs(body);
       if (trimmedEnd.length < body.length) {
         trailSpace = body.slice(trimmedEnd.length);
         body = trimmedEnd;
@@ -1742,8 +1790,27 @@ function isUnorderedListType(type) {
   return type === "bulletList" || type === "taskList";
 }
 
+function listStartsWithEmptyMarkerLine(listNode) {
+  if (!listNode || (listNode.type !== "bulletList" && listNode.type !== "orderedList")) {
+    return false;
+  }
+  const items = Array.isArray(listNode.content) ? listNode.content : [];
+  if (items.length === 0) return false;
+  const firstBlocks = (Array.isArray(items[0]?.content) ? items[0].content : []).filter(
+    b => !isEmptyParagraph(b),
+  );
+  return firstBlocks.length === 0 || firstBlocks[0].type !== "paragraph";
+}
+
 function isTightListContinuationPair(prev, curr) {
   if (prev.type !== "paragraph") return false;
+  // CommonMark forbids an empty list item from interrupting a paragraph (and `-` after text is a Setext underline) (C68).
+  if (
+    (curr.type === "bulletList" || curr.type === "orderedList") &&
+    listStartsWithEmptyMarkerLine(curr)
+  ) {
+    return false;
+  }
   return (
     curr.type === "bulletList" ||
     curr.type === "orderedList" ||
@@ -1961,7 +2028,12 @@ function findFrontMatterEndLine(sourceLines) {
   if (sourceLines.length < 3 || !/^---[ \t]*$/.test(sourceLines[0])) {
     return null;
   }
-  if (!/^[A-Za-z0-9_.-]+[ \t]*:/.test(sourceLines[1])) {
+  const second = sourceLines[1];
+  if (
+    second.trim() === "" ||
+    /^---[ \t]*$/.test(second) ||
+    (!second.includes(":") && !second.startsWith("#"))
+  ) {
     return null;
   }
   for (let lineIdx = 2; lineIdx < sourceLines.length; lineIdx += 1) {
@@ -1971,7 +2043,8 @@ function findFrontMatterEndLine(sourceLines) {
     }
     if (
       line.trim() !== "" &&
-      !/^(?:[A-Za-z0-9_.-]+[ \t]*:|[ \t]+|-[ \t]|#)/.test(line)
+      !line.includes(":") &&
+      !/^(?:[ \t]+|-[ \t]?|#)/.test(line)
     ) {
       return null;
     }
@@ -2174,6 +2247,9 @@ export function checkVisualEditorFidelity(markdown) {
     let isRaw = finalNode.type === "rawMarkdownBlock";
 
     if (!isRaw) {
+      if (blockContainsDisallowedLink(originalRaw)) {
+        blockCtx.unmodeledConstructs.add("link with an address the editor cannot keep");
+      }
       const hasNestedRaw = blockCtx.preservedRawBlocks > 0;
       const canEditVisually =
         !hasNestedRaw &&
@@ -2330,13 +2406,11 @@ function normalizeInlineListForEquivalence(nodes, { inTable = false, inHeading =
 
       const hasEmphasis = !item.hasCode && allMarks.some(m => EMPHASIS_MARKS.has(m.type));
       if (hasEmphasis) {
-        // Ignore bold/italic/strike marks on horizontal whitespace chunks (C60),
+        // Ignore bold/italic/strike marks on Unicode whitespace chunks (C60, C68),
         // while keeping code and link marks on spaces exact.
         const spaceMarks = allMarks.filter(m => !EMPHASIS_MARKS.has(m.type));
-        for (const chunk of item.text.split(/([ \t]+)/)) {
-          if (!chunk) continue;
-          const isSpaces = isOnlySpacesOrTabs(chunk);
-          pushNormalizedText(out, chunk, isSpaces ? spaceMarks : allMarks);
+        for (const chunk of splitByUnicodeWs(item.text)) {
+          pushNormalizedText(out, chunk.text, chunk.isWs ? spaceMarks : allMarks);
         }
       } else {
         pushNormalizedText(out, item.text, allMarks);
@@ -2410,15 +2484,17 @@ function normalizeNodeForEquivalence(node) {
   }
 
   const out = { type: node.type };
-  if (node.attrs && typeof node.attrs === "object") {
+  const isListNode = isUnorderedListType(node.type) || node.type === "orderedList";
+  if ((node.attrs && typeof node.attrs === "object") || isListNode) {
+    const rawAttrs = node.attrs && typeof node.attrs === "object" ? node.attrs : {};
     const allowedKeys = KNOWN_NODE_ATTRS[node.type] || KNOWN_MARK_ATTRS[node.type] || [];
     const a = {};
     for (const key of allowedKeys) {
-      const val = node.attrs[key];
+      const val = rawAttrs[key];
       if (val === null || val === undefined) continue;
       a[key] = val;
     }
-    if (isUnorderedListType(node.type) || node.type === "orderedList") {
+    if (isListNode) {
       const tight = effectiveListTight(node);
       if (tight) delete a.tight;
       else a.tight = false;
@@ -2618,10 +2694,11 @@ export function serializeDocChecked(doc, sourceMap = null) {
     const droppedLinks = findUnsupportedLinksInDoc(doc);
     if (droppedLinks.length > 0) {
       const first = droppedLinks[0];
+      const shownHref = first.href.length > 80 ? `${first.href.slice(0, 79)}…` : first.href;
       return {
         ok: false,
         markdown,
-        error: `Cannot save because block ${first.blockIndex} (${first.kind}) has a link with an unsupported address ("${first.href}"). Use http://, https://, mailto:, or a relative path, or switch to Raw Markdown.`,
+        error: `Cannot save because block ${first.blockIndex} (${first.kind}) has a link with an unsupported address ("${shownHref}"). Use http://, https://, mailto:, or a relative path, or switch to Raw Markdown.`,
         code: "UNSUPPORTED_LINK_ADDRESS",
         diffBlockIndex: first.blockIndex,
         droppedLinks,
