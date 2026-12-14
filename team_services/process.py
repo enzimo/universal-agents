@@ -79,6 +79,7 @@ from team_services.blobs import BlobOperations, BlobService
 from team_services.block_list import TeamBlockListPublisher
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
+from team_services.custody_renewal import CustodyWindowRenewalService
 from team_services.dead_letters import (
     DeadLetterService,
     Protocol1AdminNoticeSender,
@@ -751,6 +752,17 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        custody_renewal = CustodyWindowRenewalService(
+            team_id=team_id,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            trust_fn=lambda: host.live.trust if host.live is not None else None,
+            records_fn=lambda: host.records,
+            access_list_builder=access_list_builder,
+            clock=clock,
+            logger=_LOGGER,
+        )
         custody_operations = CustodyOperations(
             team_id=team_id,
             custody_service=custody_service,
@@ -758,6 +770,7 @@ def team_operations(
             records_fn=lambda: host.records,
             trust_fn=lambda: host.live.trust if host.live is not None else None,
             access_list_builder=access_list_builder,
+            renewal_service=custody_renewal,
             clock=clock,
             logger=_LOGGER,
         )

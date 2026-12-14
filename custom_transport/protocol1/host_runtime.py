@@ -768,6 +768,9 @@ class MessageHost:
         await self.records.put("host", runtime, document)
         self._reported_state = state
         self.last_host_record_at = now
+        ack_cb = getattr(self, "_on_host_record_acked", None)
+        if callable(ack_cb):
+            ack_cb(now)
 
     async def renew_if_due(self) -> None:
         """Renew the certificate once two thirds of its life are gone; on another contract, only once drained."""
