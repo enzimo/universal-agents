@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "objectives.work_profiles.apply.reply",
   "message_id": "cbdb0973-d654-7d14-8d31-b70f864adfa1",
   "idempotency_key": "objectives.work_profiles.apply.reply:9Bo5eezAK2thBR63Sqzu-n5SW4Lblj65F6rApyngIME",
@@ -118,5 +118,5 @@
   },
   "causation_id": "2f54b9fc-6c96-79bc-ac1a-16695249ebbe",
   "body_digest": "K6uCzfzco5WpcqNZvIsoWR9EJj7f9zxbi0qrxmhbeHw",
-  "signature": "RU_Z5EjDeoytgzCvUNAoCLqIe8X8cfc_q07A8QPe5LVWsANfwSqifs1J9-A7XwC6V8zak2ytQC2nLEczbKWFAw"
+  "signature": "3Oax3tra6tQy5q8jDZLZL0WEWAf3MobFDKdV-0oQ6cc76sbsV3pP-9b7vkOEOiUG3lncr8fOAHotDeaxA0hgAg"
 }

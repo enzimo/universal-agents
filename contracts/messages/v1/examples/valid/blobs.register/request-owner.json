@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "blobs.register",
   "message_id": "01928f3a-7b2c-7e01-8000-000000000e01",
   "issuer": {
@@ -32,5 +32,5 @@
   },
   "idempotency_key": "blobs.register:La2Tl3IO5HZJCI4J4y4HT4XkdaMkxY98m6ZATFSz_So",
   "body_digest": "kPaTGhnNOaaNARfL6kekW1orGZ5HJXz6bZcybrOycg0",
-  "signature": "-E02-wU5rf1sQhsLwWHncw5a2G_tr4rCq57nNVpj0uApEFIfDSaIWb50R1I5DPgDxn3C_6sejBtfeXPuBWsfDQ"
+  "signature": "f9NqQHZ4i1Pthhb6hyqogTA7GyDHduwZbF-FenSL0VCRAR5JoDDmjQB1sTnjyM1SLe9LMJo2I7_5hypb2XphAw"
 }

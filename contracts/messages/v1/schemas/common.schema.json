@@ -2036,6 +2036,14 @@
         "outside_party": {
           "description": "Verified outside party named by an external edge adapter (such as A2A 1.0); never copied from untrusted payload fields.",
           "$ref": "#/$defs/outside_party_ref"
+        },
+        "delegation_limits": {
+          "description": "Bounds set by the lead (or narrowed by a delegating worker) for nested delegation.",
+          "$ref": "#/$defs/delegation_limits"
+        },
+        "nested_chain": {
+          "description": "Ordered ancestor delegation chain from the top team lead to the immediate delegator.",
+          "$ref": "#/$defs/nested_chain"
         }
       },
       "required": [
@@ -3194,6 +3202,110 @@
         "state",
         "created_at",
         "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "delegation_limits": {
+      "description": "Bounds set by the team lead (or narrowed by a delegating worker) for nested delegation.",
+      "type": "object",
+      "properties": {
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "max_children": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "allowed_agent_types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/agent_type"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "max_depth",
+        "max_children"
+      ],
+      "additionalProperties": false
+    },
+    "nested_chain_entry": {
+      "description": "One ancestor in a nested delegation chain, ordered from top lead down to the current delegator.",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "agent_id": {
+          "$ref": "#/$defs/agent_id"
+        },
+        "agent_type": {
+          "$ref": "#/$defs/agent_type"
+        },
+        "agent_role": {
+          "type": "string",
+          "enum": [
+            "lead",
+            "worker"
+          ]
+        }
+      },
+      "required": [
+        "task_id",
+        "agent_id",
+        "agent_type",
+        "agent_role"
+      ],
+      "additionalProperties": false
+    },
+    "nested_chain": {
+      "description": "Ordered ancestor delegation chain from the top team lead to the immediate delegator.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nested_chain_entry"
+      },
+      "minItems": 1,
+      "maxItems": 8
+    },
+    "peer_edge": {
+      "description": "Metadata for a direct sideways colleague exchange under same_type_peers or all_peers.",
+      "type": "object",
+      "properties": {
+        "root_task_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "topology": {
+          "type": "string",
+          "enum": [
+            "same_type_peers",
+            "all_peers"
+          ]
+        },
+        "sender_agent_type": {
+          "$ref": "#/$defs/agent_type"
+        },
+        "target_agent_type": {
+          "$ref": "#/$defs/agent_type"
+        },
+        "finding_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/blob_ref"
+          },
+          "minItems": 1,
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "root_task_id",
+        "topology",
+        "sender_agent_type",
+        "target_agent_type"
       ],
       "additionalProperties": false
     }

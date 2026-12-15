@@ -55,7 +55,8 @@
           "type": "string",
           "enum": [
             "person",
-            "lead"
+            "lead",
+            "peer"
           ]
         },
         "original_message_id": {
@@ -67,6 +68,10 @@
         "original_message_id"
       ],
       "additionalProperties": false
+    },
+    "peer_edge": {
+      "description": "Present when answering a direct sideways colleague question under same_type_peers or all_peers.",
+      "$ref": "../common.schema.json#/$defs/peer_edge"
     }
   },
   "required": [

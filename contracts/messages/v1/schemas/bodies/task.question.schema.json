@@ -29,8 +29,13 @@
       "type": "string",
       "enum": [
         "lead",
-        "person"
+        "person",
+        "peer"
       ]
+    },
+    "peer_edge": {
+      "description": "Required when can_answer is peer; identifies the sideways colleague exchange and optional shared finding references.",
+      "$ref": "../common.schema.json#/$defs/peer_edge"
     },
     "relays_question_id": {
       "$ref": "../common.schema.json#/$defs/record_id"

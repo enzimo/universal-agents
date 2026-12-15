@@ -765,6 +765,147 @@ def _verify_time(frame: Frame, spec: Optional[KindSpec], now: datetime, issued_a
         raise FrameRefused("not_yet_valid", at="/not_before")
 
 
+_PEER_QUESTION_PURPOSES = frozenset({"input", "coordination"})
+
+
+def _verify_peer_edge_body(peer_edge: Mapping[str, Any]) -> None:
+    """Validate Protocol 1.3 ``peer_edge`` invariants on ``task.question`` and ``task.answer``."""
+
+    if (
+        peer_edge.get("topology") == "same_type_peers"
+        and peer_edge.get("sender_agent_type") != peer_edge.get("target_agent_type")
+    ):
+        raise FrameRefused(
+            "invalid_body",
+            "same_type_peers requires sender_agent_type to match target_agent_type",
+            at="/body/peer_edge/target_agent_type",
+        )
+    refs = peer_edge.get("finding_refs")
+    if isinstance(refs, list):
+        seen: set[str] = set()
+        for ref in refs:
+            digest = ref.get("sha256") if isinstance(ref, Mapping) else None
+            if isinstance(digest, str):
+                if digest in seen:
+                    raise FrameRefused(
+                        "invalid_body",
+                        "peer_edge.finding_refs must name each blob sha256 once",
+                        at="/body/peer_edge/finding_refs",
+                    )
+                seen.add(digest)
+
+
+def _verify_topology_body_rules(kind: str, body: Mapping[str, Any]) -> None:
+    """Validate Protocol 1.3 optional ``delegation_limits``, ``nested_chain``, and ``peer_edge`` rules."""
+
+    if kind == "task.request":
+        work = body.get("work")
+        if not isinstance(work, Mapping):
+            return
+        topology = work.get("topology")
+        limits = work.get("delegation_limits")
+        chain = work.get("nested_chain")
+        if isinstance(limits, Mapping):
+            if topology != "nested":
+                raise FrameRefused(
+                    "invalid_body",
+                    "delegation_limits is allowed only when work.topology is nested",
+                    at="/body/work/delegation_limits",
+                )
+            allowed_types = limits.get("allowed_agent_types")
+            if isinstance(allowed_types, list) and len(set(allowed_types)) != len(allowed_types):
+                raise FrameRefused(
+                    "invalid_body",
+                    "delegation_limits.allowed_agent_types must not contain duplicates",
+                    at="/body/work/delegation_limits/allowed_agent_types",
+                )
+        if isinstance(chain, list):
+            if topology != "nested":
+                raise FrameRefused(
+                    "invalid_body",
+                    "nested_chain is allowed only when work.topology is nested",
+                    at="/body/work/nested_chain",
+                )
+            if chain and isinstance(chain[0], Mapping) and chain[0].get("agent_role") != "lead":
+                raise FrameRefused(
+                    "invalid_body",
+                    "nested_chain must start at the team lead",
+                    at="/body/work/nested_chain/0/agent_role",
+                )
+            task_id = body.get("task_id")
+            target = body.get("target")
+            target_agent = (
+                target.get("id")
+                if isinstance(target, Mapping) and target.get("kind") == "agent"
+                else None
+            )
+            seen_tasks: set[str] = set()
+            seen_agents: set[str] = set()
+            for idx, entry in enumerate(chain):
+                if not isinstance(entry, Mapping):
+                    continue
+                etid = entry.get("task_id")
+                if isinstance(etid, str):
+                    if etid == task_id or etid in seen_tasks:
+                        raise FrameRefused(
+                            "invalid_body",
+                            "nested_chain task_ids must be distinct and exclude the child task_id",
+                            at=f"/body/work/nested_chain/{idx}/task_id",
+                        )
+                    seen_tasks.add(etid)
+                eaid = entry.get("agent_id")
+                if isinstance(eaid, str):
+                    if (target_agent is not None and eaid == target_agent) or eaid in seen_agents:
+                        raise FrameRefused(
+                            "invalid_body",
+                            "nested_chain agent_ids must be distinct and exclude the target agent",
+                            at=f"/body/work/nested_chain/{idx}/agent_id",
+                        )
+                    seen_agents.add(eaid)
+            if isinstance(limits, Mapping):
+                max_depth = limits.get("max_depth")
+                if isinstance(max_depth, int) and len(chain) > max_depth:
+                    raise FrameRefused(
+                        "invalid_body",
+                        "nested_chain depth exceeds delegation_limits.max_depth",
+                        at="/body/work/nested_chain",
+                    )
+        return
+
+    if kind == "task.question":
+        peer_edge = body.get("peer_edge")
+        can_answer = body.get("can_answer")
+        has_peer_edge = isinstance(peer_edge, Mapping)
+        if has_peer_edge and can_answer != "peer":
+            raise FrameRefused(
+                "invalid_body",
+                "task.question with peer_edge must set can_answer to peer",
+                at="/body/can_answer",
+            )
+        if can_answer == "peer" and not has_peer_edge:
+            raise FrameRefused(
+                "invalid_body",
+                "task.question with can_answer peer requires peer_edge",
+                at="/body/peer_edge",
+            )
+        if has_peer_edge:
+            purpose = body.get("purpose")
+            purpose_type = purpose.get("type") if isinstance(purpose, Mapping) else None
+            if purpose_type not in _PEER_QUESTION_PURPOSES:
+                raise FrameRefused(
+                    "invalid_body",
+                    "sideways peer questions only allow input or coordination purposes",
+                    at="/body/purpose/type",
+                )
+            _verify_peer_edge_body(peer_edge)
+        return
+
+    if kind == "task.answer":
+        peer_edge = body.get("peer_edge")
+        if isinstance(peer_edge, Mapping):
+            _verify_peer_edge_body(peer_edge)
+
+
 def _verify_renew_key_proof(raw: Mapping[str, Any], certificate: Optional[HostCertificate], trust: TrustStore) -> None:
     """A renewal that rotates keys names a new key id and proves possession of that key over the whole renewal.
 
@@ -1284,6 +1425,7 @@ def verify_frame(
         raise refused_by("invalid_body", error, shape, prefix="/body") from error
     if not is_reply:
         _check_body_rules(raw, spec)
+        _verify_topology_body_rules(frame.kind, known)
     if frame.idempotency_key != expected_idempotency_key(raw, spec, is_reply, answering):
         raise FrameRefused("invalid_body", "the idempotency key is not the one the kind's key parts give",
                            at="/idempotency_key")

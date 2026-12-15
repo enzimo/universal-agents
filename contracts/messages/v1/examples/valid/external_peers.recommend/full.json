@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "external_peers.recommend",
   "message_id": "01928f3a-7b2c-7876-8000-000000000876",
   "idempotency_key": "external_peers.recommend:T1cSbsIZH0KxlKZBL5Pzw9rcILvQaJCix8DYMj2z7KQ",
@@ -28,5 +28,5 @@
     "summary": "Verified A2A partner research team"
   },
   "body_digest": "RapUtE-9YcRoC0X8141Fz1qT2YELx-lStjZDkOh5Ozo",
-  "signature": "EVyCngX0Hiv4y7aqzszTJngghD7B_E3vOQwnTlR27FHfBuoN7SJSDkx5SZKDaNUnw75kwJHYBhBuPcQq1hm2Dw"
+  "signature": "ajQpRGmy70S0ggk88KSI1vaAEEUWJeLQutURDmjtICx0uxcQmHS9yeSNm9cU21Q_rkuSP7Bip62Jt3p5Y08WBQ"
 }

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-7203-8000-000000000203",
   "idempotency_key": "task.request:7XSoEd9eTHqFQxzwUnyWV4P-xbwOz0pocpOSIKOU1FY",
@@ -62,5 +62,5 @@
     "instructions": "Plan a team lunch for Friday."
   },
   "body_digest": "QhNzhbMxX4PsqY0RcvNkp1fqIdNgESmOP1_yiJ3nDBw",
-  "signature": "ec10mwmNIm2PhLrY6L8_Y-y_JjEbt4TUyX_-JI7mb4iJJ4ERT-NJBchVWM86q3OKvYLeC30-mAoytEfFGwbOBw"
+  "signature": "XT1Oun2670s0ccqaplf_Rh089dd4OJE643elUkA6KrJ-cOZtk_7myNj34Ar7Ds7oB-xobA60t8mNCGFdj5pdBw"
 }

@@ -230,7 +230,7 @@ def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
         digest.update(path.relative_to(CONTRACT).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode() + b"\0" + data)
     record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
     assert record["contract_sha256"] == digest.hexdigest()
-    assert record["protocol"] == "1.2"
+    assert record["protocol"] == "1.3"
     assert record["accepts"]["label"] is None
     assert "informational" in record["accepts"]["contract_sha256"]
     assert "-pre" in record["accepts"]["contract_sha256"]
@@ -276,8 +276,8 @@ def test_released_digest_ledger_guards_released_labels(tmp_path: Path) -> None:
     # Pre-release labels are exempt; unrecorded released labels fail --check until recorded.
     EXPORT.check_released_digest("1.0-pre", mutated_wire, path=ledger)
     with pytest.raises(EXPORT.ContractError, match="not recorded"):
-        EXPORT.check_released_digest("1.2", mutated_wire, path=ledger)
-    EXPORT.check_released_digest("1.2", mutated_wire, path=ledger, allow_unrecorded=True)
+        EXPORT.check_released_digest("1.3", mutated_wire, path=ledger)
+    EXPORT.check_released_digest("1.3", mutated_wire, path=ledger, allow_unrecorded=True)
 
 
 def test_export_refuses_a_retry_key_based_on_an_optional_field() -> None:
@@ -2676,7 +2676,7 @@ def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(
 def test_a_released_label_reads_every_host_record_strictly() -> None:
     """A released label (1.0) compares only the label and its minor, so the digest no longer decides how a record is read."""
 
-    assert wire_trust.PROTOCOL == "1.2"
+    assert wire_trust.PROTOCOL == "1.3"
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(host_record_of_another_contract()))
     assert refused.value.code == "invalid_body"
@@ -2685,7 +2685,7 @@ def test_a_released_label_reads_every_host_record_strictly() -> None:
 def test_a_released_label_accepts_valid_host_record_with_another_contract_digest() -> None:
     """Under Protocol 1.0, a valid host record carrying another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.2"
+    assert wire_trust.PROTOCOL == "1.3"
     document = state_example("host/lead-host.json")
     document["body"]["contract_sha256"] = OTHER_CONTRACT
     record = fixtures.verify_state(signed_state(document))
@@ -2743,7 +2743,7 @@ def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str, pr
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
 def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> None:
-    assert wire_trust.PROTOCOL == "1.2"
+    assert wire_trust.PROTOCOL == "1.3"
     frame = join_or_renewal_of_another_contract(kind)
     assert refusal(fixtures.resign(frame), frame).code == "wrong_issuer"
 
@@ -2752,7 +2752,7 @@ def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> No
 def test_a_released_label_accepts_valid_join_and_renewal_with_another_contract_digest(kind: str) -> None:
     """Under Protocol 1.0, a valid join or renewal with another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.2"
+    assert wire_trust.PROTOCOL == "1.3"
     frame = fixtures.example_frame(kind, "full")
     frame["body"]["contract_sha256"] = OTHER_CONTRACT
     verified = fixtures.verify(fixtures.resign(frame), frame)
@@ -2895,7 +2895,7 @@ def test_a_newer_minors_record_loses_unknown_optional_fields_and_the_same_minors
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(document))
     assert refused.value.code == "malformed"
-    document["protocol"] = "1.3"
+    document["protocol"] = "1.4"
     verified = fixtures.verify_state(signed_state(document))
     assert not hasattr(verified.body, "future_detail") and verified.body.agent == "lead"
     del document["future_note"]
@@ -2945,7 +2945,7 @@ def test_a_notice_names_a_refusal_up_to_the_last_field_the_schema_knows() -> Non
     assert (refused.code, refused.known_at) == ("malformed", "")
     # A newer minor's reply whose certificate, labelled with this minor, holds a field it does not know.
     reply = fixtures.example_frame("host.join.reply", "ok")
-    reply["protocol"] = "1.3"
+    reply["protocol"] = "1.4"
     reply["body"]["certificate"][name] = 1
     refused = refusal(fixtures.resign(reply), reply)
     assert (refused.code, refused.at, refused.known_at) == ("invalid_body", f"/body/certificate/{name}", "/body/certificate")
@@ -3093,7 +3093,7 @@ def test_renewal_rotation_signing_vector() -> None:
 
 def test_rotation_proof_covers_a_newer_minors_unknown_fields() -> None:
     document = fixtures.example_frame("host.renew", "rotate")
-    document["protocol"] = "1.3"
+    document["protocol"] = "1.4"
     document["body"]["application_key_rotation"]["future_option"] = "original"
     document = sign_frame(wire_frame.sign_renew_key_proof(document, fixtures.private_key("test-lead-key-2")),
                           fixtures.private_key("test-lead-key-1"))
@@ -3512,7 +3512,11 @@ def test_neighbouring_checks_each_have_a_two_defect_example() -> None:
 # writer and what it places; README, "Agent sessions").
 RECEIVER_CHECKED = re.compile(r"/body/certificate/(signature|expires_at|body/[a-z_]+)|/body/connection/expires_at"
                               r"|/body/application_key_rotation/(key/key_id|key/public_key|proof)"
-                              r"|/body/session/(signature|writer(/runtime)?|body/[a-z_]+)")
+                              r"|/body/session/(signature|writer(/runtime)?|body/[a-z_]+)"
+                              r"|/body/work/delegation_limits(/allowed_agent_types)?"
+                              r"|/body/work/nested_chain(/\d+/(agent_role|task_id|agent_id))?"
+                              r"|/body/peer_edge(/(target_agent_type|finding_refs))?"
+                              r"|/body/can_answer|/body/purpose/type")
 ROTATION_PROOF_AT = "/body/application_key_rotation/proof"
 
 

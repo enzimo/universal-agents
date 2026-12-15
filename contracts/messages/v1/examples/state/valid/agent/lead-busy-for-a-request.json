@@ -1,6 +1,6 @@
 {
   "record": "agent",
-  "protocol": "1.2",
+  "protocol": "1.3",
   "key": "team_example.55.lead",
   "writer": {
     "type": "host",
@@ -27,5 +27,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "Pc35ORbZLh3JBXdPc47swhv2qvqapImwzjH-YewQm0o",
-  "signature": "yEO8F7qGP7MGjYmDh7CrS_FUoqFH4wy2mgM9aeM0gSdXE-rP6iZk-kTt-9BIiWvk_2K6ALIImNvJ4jYBLoSLCg"
+  "signature": "bHZHo1axX17XPXv_CcRZ_-a1sAevoUjx5C0pzdea072QGV2rasr2bbKEgE6EMzvLo86G42Ciur5d_ry3r-1JBA"
 }

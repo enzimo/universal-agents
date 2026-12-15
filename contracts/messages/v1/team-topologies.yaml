@@ -49,7 +49,7 @@ topologies:
       worker: Send everything you need, and every result, to your lead.
   same_type_peers:
     description: As hub_and_spoke, and workers of one type may also ask each other.
-    status: later
+    status: active
     allowed_edges:
       lead: [down, person, out]
       worker: [up, sideways]
@@ -58,7 +58,7 @@ topologies:
       worker: Send results to your lead. You may ask workers of your own type for help.
   all_peers:
     description: Any agent of the team may ask any other; only the lead talks to people and other teams.
-    status: later
+    status: active
     allowed_edges:
       lead: [down, person, out, sideways]
       worker: [up, sideways]
@@ -67,7 +67,7 @@ topologies:
       worker: Send results to your lead. You may ask anyone in your team for help.
   nested:
     description: A worker may lead a sub-team of its own, which follows hub_and_spoke inside.
-    status: later
+    status: active
     allowed_edges:
       lead: [down, person, out]
       worker: [up, down]

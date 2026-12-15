@@ -394,7 +394,7 @@ async def test_live_dual_installation_tls_leaf_cutoff_revocation_quotas_and_team
         )
         with pytest.raises(FrameRefused) as worker_err:
             verify_frame(pw, trust=trust_a, receiver=lead_a_receiver, arrived_on=fw["subject"], now=now, replay=lambda _k: None, headers=hw)
-        assert (worker_err.value.code, worker_err.value.at) == ("wrong_sender", "/kind")
+        assert (worker_err.value.code, worker_err.value.at) == ("wrong_sender", "/issuer")
 
         # Spoofed peer_person.installation is caught cleanly!
         assert validate_peer_person_ref({"installation": "inst_spoof", "person_ref": "p-1"}, expected_installation=inst_b) is not None

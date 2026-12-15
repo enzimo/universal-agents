@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "ledger.fact",
   "message_id": "01928f3a-7b2c-7311-8000-000000000311",
   "idempotency_key": "ledger.fact:soUt_nerkdr-_d7TGb02fExZYUj-dSUapkTlhawRBzo",
@@ -31,5 +31,5 @@
     }
   },
   "body_digest": "N2HYXNrEA0Bsgw04LmpLiyR3rvrUTVxCvRuxhuiFaMs",
-  "signature": "08PzC476j7QZtcnV8dYDB3onv515jK2B0X0K40ebM_e7viQhHiK_hXMHvlmqPiZ_U4rwtLfuW_ZMNNc_nZEHDg"
+  "signature": "w2jRZNcGGgtBsyowqYJI5et3baxgATQwhnFuxy2ZaQ8rr0Oiecn6B5yaTRhegeXzDZYruXs1aUiV_nK4EHN3AQ"
 }
