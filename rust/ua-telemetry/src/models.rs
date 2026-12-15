@@ -17,9 +17,14 @@ use uuid::Uuid;
 pub const MAX_METADATA_JSON_BYTES: usize = 4 * 1024;
 /// Maximum character length for a stored OTLP span name (C24).
 pub const MAX_SPAN_NAME_CHARS: usize = 256;
+/// Maximum character length for identifier columns (C37).
+pub const MAX_ID_CHARS: usize = 256;
+/// Maximum character length for redacted label columns (C37).
+pub const MAX_LABEL_CHARS: usize = 256;
 /// Maximum allowed forward clock skew before clamping `created_at` to collector UTC time (C33).
 const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 300;
 const MAX_METADATA_ARRAY_LEN: usize = 64;
+const MAX_METADATA_SKIPPED_KEYS: usize = 16;
 
 /// Type-level proof that a telemetry record passed `normalize_and_validate` (C24).
 ///
@@ -56,13 +61,40 @@ fn normalize_rfc3339_utc(field: &str, raw: &str) -> Result<(String, bool), Valid
     Ok((utc.to_rfc3339_opts(SecondsFormat::Micros, false), false))
 }
 
-fn redact_json_value(value: Value, max_string_bytes: usize) -> (Value, bool, bool) {
+fn sanitize_id(raw: &str) -> String {
+    truncate_chars(raw.trim(), MAX_ID_CHARS)
+}
+
+fn sanitize_opt_id(opt: &mut Option<String>) {
+    if let Some(raw) = opt.take() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            *opt = Some(truncate_chars(trimmed, MAX_ID_CHARS));
+        }
+    }
+}
+
+fn sanitize_opt_label(opt: &mut Option<String>) -> bool {
+    if let Some(raw) = opt.take() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let (clean, changed) = sanitize_preview(trimmed, MAX_LABEL_CHARS);
+            *opt = Some(clean);
+            return changed;
+        }
+    }
+    false
+}
+
+fn redact_json_value(value: Value, budget: &mut usize) -> (Value, bool, bool) {
     match value {
         Value::String(s) => {
-            if s.len() > max_string_bytes {
-                // Avoid burning CPU redacting a multi-megabyte string that cannot fit (C33).
+            if s.len() > *budget {
+                // Avoid burning CPU redacting a multi-megabyte string or nested tree past budget (C33, C37).
+                *budget = 0;
                 return (Value::String("[truncated]".to_string()), false, true);
             }
+            *budget = budget.saturating_sub(s.len());
             let (clean, changed) = redact_sensitive_text(&s);
             (Value::String(clean), changed, false)
         }
@@ -71,7 +103,11 @@ fn redact_json_value(value: Value, max_string_bytes: usize) -> (Value, bool, boo
             let mut any_truncated = items.len() > MAX_METADATA_ARRAY_LEN;
             let mut out = Vec::with_capacity(items.len().min(MAX_METADATA_ARRAY_LEN));
             for item in items.into_iter().take(MAX_METADATA_ARRAY_LEN) {
-                let (v, changed, trunc) = redact_json_value(item, max_string_bytes);
+                if *budget == 0 {
+                    any_truncated = true;
+                    break;
+                }
+                let (v, changed, trunc) = redact_json_value(item, budget);
                 any_changed |= changed;
                 any_truncated |= trunc;
                 out.push(v);
@@ -83,7 +119,12 @@ fn redact_json_value(value: Value, max_string_bytes: usize) -> (Value, bool, boo
             let mut any_truncated = false;
             let mut out = Map::new();
             for (k, v) in map {
-                let (rv, changed, trunc) = redact_json_value(v, max_string_bytes);
+                if *budget == 0 {
+                    any_truncated = true;
+                    break;
+                }
+                *budget = budget.saturating_sub(k.len());
+                let (rv, changed, trunc) = redact_json_value(v, budget);
                 any_changed |= changed;
                 any_truncated |= trunc;
                 out.insert(k, rv);
@@ -95,8 +136,9 @@ fn redact_json_value(value: Value, max_string_bytes: usize) -> (Value, bool, boo
 }
 
 /// Redact every string inside `metadata` and cap its serialized JSON byte size in O(n) using a
-/// running byte budget, setting `"_truncated": true` whenever a non-object is replaced, a list
-/// is shortened, or entries are dropped for size (C24, C33).
+/// running byte budget, stripping sender-supplied `_`-prefixed keys, reserving room for both
+/// `_truncated` and `_clock_skew_clamped`, and skipping oversized individual keys without dropping
+/// later small keys (C24, C33, C37).
 fn sanitize_metadata(value: Value) -> (Value, bool) {
     let mut map = match value {
         Value::Object(m) => m,
@@ -108,37 +150,51 @@ fn sanitize_metadata(value: Value) -> (Value, bool) {
         }
     };
 
-    // Reserve space for `{}` and optional `,"_truncated":true` marker (20 bytes).
-    const MARKER_RESERVE: usize = 24;
+    // Reserve space for `,"_truncated":true` (18 bytes) + `,"_clock_skew_clamped":true` (27 bytes).
+    const MARKER_RESERVE: usize = 64;
     let budget = MAX_METADATA_JSON_BYTES.saturating_sub(MARKER_RESERVE);
 
-    let mut keys: Vec<String> = map.keys().cloned().collect();
+    let mut keys: Vec<String> = map
+        .keys()
+        .filter(|k| !k.starts_with('_'))
+        .cloned()
+        .collect();
     keys.sort();
 
     let mut kept = Map::new();
     let mut running_bytes: usize = 2; // "{}"
     let mut any_redacted = false;
     let mut any_truncated = false;
+    let mut skipped_keys: usize = 0;
 
     for key in keys {
         let Some(raw_val) = map.remove(&key) else {
             continue;
         };
         let key_bytes = serde_json::to_string(&key).map_or(usize::MAX, |s| s.len());
-        if running_bytes.saturating_add(key_bytes).saturating_add(4) > budget {
+        let sep = if kept.is_empty() { 0 } else { 1 };
+        let overhead = sep + key_bytes + 1;
+        if running_bytes.saturating_add(overhead).saturating_add(2) > budget {
             any_truncated = true;
-            break;
+            skipped_keys += 1;
+            if skipped_keys >= MAX_METADATA_SKIPPED_KEYS {
+                break;
+            }
+            continue;
         }
-        let remaining_for_val = budget.saturating_sub(running_bytes + key_bytes + 2);
-        let (clean_val, redacted, truncated) = redact_json_value(raw_val, remaining_for_val);
+        let mut remaining_for_val = budget.saturating_sub(running_bytes + overhead);
+        let (clean_val, redacted, truncated) = redact_json_value(raw_val, &mut remaining_for_val);
         any_redacted |= redacted;
         any_truncated |= truncated;
         let val_bytes = serde_json::to_string(&clean_val).map_or(usize::MAX, |s| s.len());
-        let sep = if kept.is_empty() { 0 } else { 1 };
-        let entry_bytes = sep + key_bytes + 1 + val_bytes;
+        let entry_bytes = overhead + val_bytes;
         if running_bytes.saturating_add(entry_bytes) > budget {
             any_truncated = true;
-            break;
+            skipped_keys += 1;
+            if skipped_keys >= MAX_METADATA_SKIPPED_KEYS {
+                break;
+            }
+            continue;
         }
         running_bytes += entry_bytes;
         kept.insert(key, clean_val);
@@ -642,7 +698,7 @@ impl TelemetryTurnRecord {
         if self.turn_id.trim().is_empty() {
             return Err(ValidationError("turn_id must not be empty".into()));
         }
-        self.turn_id = self.turn_id.trim().to_string();
+        self.turn_id = sanitize_id(&self.turn_id);
         self.ingest_seq = None;
         let (normalized_ts, clamped) = normalize_rfc3339_utc("created_at", &self.created_at)?;
         self.created_at = normalized_ts;
@@ -658,17 +714,36 @@ impl TelemetryTurnRecord {
         check_non_negative("cycle_count", self.cycle_count)?;
         check_non_negative("tool_call_count", self.tool_call_count)?;
 
-        let (scope, owner) =
+        let (scope, mut owner) =
             normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
+
+        // C37: Bound identifier columns and sanitize/redact label columns.
+        sanitize_opt_id(&mut self.team_id);
+        sanitize_opt_id(&mut self.conversation_id);
+        sanitize_opt_id(&mut self.top_level_task_id);
+        sanitize_opt_id(&mut self.task_id);
+        sanitize_opt_id(&mut self.parent_task_id);
+        sanitize_opt_id(&mut self.objective_id);
+        sanitize_opt_id(&mut self.schedule_id);
+        sanitize_opt_id(&mut self.agent_id);
+        sanitize_opt_id(&mut self.trace_id);
+        sanitize_opt_id(&mut self.span_id);
+
+        sanitize_opt_label(&mut self.agent_name);
+        sanitize_opt_label(&mut self.named_agent_type);
+        sanitize_opt_label(&mut self.provider);
+        sanitize_opt_label(&mut self.model_id);
+        sanitize_opt_label(&mut self.failover_from_model);
+        sanitize_opt_label(&mut self.failover_to_model);
+        sanitize_opt_label(&mut self.outcome);
+        sanitize_opt_label(&mut self.error_kind);
 
         if let Some(reason) = self.failover_reason.as_deref() {
             let (clean, _) = sanitize_preview(reason, preview_max_chars);
             self.failover_reason = Some(clean);
-        }
-        if let Some(err_kind) = self.error_kind.as_deref() {
-            self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
         }
         let raw_meta = std::mem::replace(&mut self.metadata, Value::Object(Map::new()));
         let (mut clean_meta, _) = sanitize_metadata(raw_meta);
@@ -780,8 +855,9 @@ impl TelemetryActionEvent {
         if self.tool_name.trim().is_empty() {
             return Err(ValidationError("tool_name must not be empty".into()));
         }
-        self.action_id = self.action_id.trim().to_string();
-        self.tool_name = self.tool_name.trim().to_string();
+        self.action_id = sanitize_id(&self.action_id);
+        let (clean_tool, tool_redacted) = sanitize_preview(self.tool_name.trim(), MAX_LABEL_CHARS);
+        self.tool_name = clean_tool;
         self.ingest_seq = None;
         let (normalized_ts, clamped) = normalize_rfc3339_utc("created_at", &self.created_at)?;
         self.created_at = normalized_ts;
@@ -794,12 +870,33 @@ impl TelemetryActionEvent {
         self.action_event_id =
             deterministic_action_event_id(&self.action_id, self.phase, self.attempt_number);
 
-        let (scope, owner) =
+        let (scope, mut owner) =
             normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
-        let mut any_redacted = self.redaction_applied;
+        // C37: Bound identifier columns and sanitize/redact label columns.
+        sanitize_opt_id(&mut self.raw_tool_use_id);
+        sanitize_opt_id(&mut self.input_fingerprint);
+        sanitize_opt_id(&mut self.team_id);
+        sanitize_opt_id(&mut self.conversation_id);
+        sanitize_opt_id(&mut self.top_level_task_id);
+        sanitize_opt_id(&mut self.task_id);
+        sanitize_opt_id(&mut self.parent_task_id);
+        sanitize_opt_id(&mut self.objective_id);
+        sanitize_opt_id(&mut self.agent_id);
+        sanitize_opt_id(&mut self.trace_id);
+        sanitize_opt_id(&mut self.span_id);
+
+        let mut any_redacted = self.redaction_applied | tool_redacted;
+        any_redacted |= sanitize_opt_label(&mut self.agent_name);
+        any_redacted |= sanitize_opt_label(&mut self.named_agent_type);
+        any_redacted |= sanitize_opt_label(&mut self.catalog_tool_id);
+        any_redacted |= sanitize_opt_label(&mut self.operation_name);
+        any_redacted |= sanitize_opt_label(&mut self.status);
+        any_redacted |= sanitize_opt_label(&mut self.error_kind);
+
         if let Some(text) = self.redacted_input_preview.take() {
             let (clean, changed) = sanitize_preview(&text, preview_max_chars);
             any_redacted |= changed;
@@ -829,9 +926,6 @@ impl TelemetryActionEvent {
         } else {
             self.debug_input_preview = None;
             self.debug_output_preview = None;
-        }
-        if let Some(err_kind) = self.error_kind.as_deref() {
-            self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
         }
         let raw_meta = std::mem::replace(&mut self.metadata, Value::Object(Map::new()));
         let (mut clean_meta, meta_redacted) = sanitize_metadata(raw_meta);
@@ -917,8 +1011,8 @@ impl TelemetrySpan {
         if self.name.trim().is_empty() {
             return Err(ValidationError("span name must not be empty".into()));
         }
-        self.trace_id = self.trace_id.trim().to_string();
-        self.span_id = self.span_id.trim().to_string();
+        self.trace_id = sanitize_id(&self.trace_id);
+        self.span_id = sanitize_id(&self.span_id);
         self.span_row_id = format!("{}:{}", self.trace_id, self.span_id);
         self.ingest_seq = None;
         let (normalized_ts, _) = normalize_rfc3339_utc("created_at", &self.created_at)?;
@@ -930,10 +1024,20 @@ impl TelemetrySpan {
             self.status_message = Some(clean_msg);
         }
         self.duration_ms = self.duration_ms.max(0);
-        let (scope, owner) =
+        let (scope, mut owner) =
             normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
+
+        // C37: Bound identifier columns and sanitize/redact service_name and scope_name.
+        sanitize_opt_id(&mut self.parent_span_id);
+        sanitize_opt_id(&mut self.team_id);
+        sanitize_opt_id(&mut self.top_level_task_id);
+        sanitize_opt_id(&mut self.task_id);
+        sanitize_opt_id(&mut self.agent_id);
+        sanitize_opt_label(&mut self.service_name);
+        sanitize_opt_label(&mut self.scope_name);
 
         // C30: Enforce strict allowlists and byte caps on attributes, events, and resource
         // directly inside Checked<TelemetrySpan> so no ingest caller can bypass C01/C15.
@@ -1144,15 +1248,66 @@ mod tests {
         );
         assert_eq!(checked_list.inner().metadata["_truncated"], json!(true));
 
-        // Span attributes, events, resource, status_message, and name are filtered + capped (C24, C30).
+        // C37: Skipping one oversized nested key still preserves later small keys, sender-supplied
+        // `_` markers are stripped, and full metadata + clock-skew clamp stays <= MAX_METADATA_JSON_BYTES.
+        let nested_big: Vec<Value> = (0..500).map(|_| json!("x".repeat(200))).collect();
+        let skipped_turn: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-skip",
+            "created_at": "2026-04-22T12:00:00Z",
+            "metadata": {
+                "a": nested_big,
+                "b": "small",
+                "c": 1,
+                "_clock_skew_clamped": true,
+                "_truncated": true
+            }
+        }))
+        .unwrap();
+        let checked_skip = skipped_turn.into_checked(512).unwrap();
+        assert_eq!(checked_skip.inner().metadata["b"], json!("small"));
+        assert_eq!(checked_skip.inner().metadata["c"], json!(1));
+        assert_eq!(checked_skip.inner().metadata["_truncated"], json!(true));
+        assert!(
+            checked_skip
+                .inner()
+                .metadata
+                .get("_clock_skew_clamped")
+                .is_none()
+        );
+
+        // Full metadata + far-future timestamp stays strictly within MAX_METADATA_JSON_BYTES (C37).
+        let mut full_meta = Map::new();
+        for i in 0..80 {
+            full_meta.insert(format!("f_{i:02}"), Value::String("v".repeat(120)));
+        }
+        let full_skew: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-full-skew",
+            "created_at": "9999-12-31T23:59:59Z",
+            "metadata": Value::Object(full_meta)
+        }))
+        .unwrap();
+        let checked_full = full_skew.into_checked(512).unwrap();
+        assert_eq!(checked_full.inner().metadata["_truncated"], json!(true));
+        assert_eq!(
+            checked_full.inner().metadata["_clock_skew_clamped"],
+            json!(true)
+        );
+        assert!(
+            serde_json::to_string(&checked_full.inner().metadata)
+                .unwrap()
+                .len()
+                <= MAX_METADATA_JSON_BYTES
+        );
+
+        // Span attributes, events, resource, ids, labels, status_message, and name are filtered + capped (C24, C30, C35, C37).
         let span = TelemetrySpan {
             span_row_id: String::new(),
             ingest_seq: None,
             trace_id: "tr-1".into(),
             span_id: "sp-1".into(),
-            parent_span_id: None,
-            service_name: None,
-            scope_name: None,
+            parent_span_id: Some("p".repeat(500)),
+            service_name: Some(format!("svc password=hunter2 {}", "s".repeat(500))),
+            scope_name: Some("scope password=hunter2".into()),
             name: format!("tool {}", "a".repeat(400)),
             kind: 1,
             start_time_unix_nano: 0,
@@ -1174,7 +1329,7 @@ mod tests {
             }),
             events: vec![
                 json!({"name": "gen_ai.user.message", "attributes": {"content": "PRIVATE MESSAGE"}}),
-                json!({"name": "exception", "attributes": {"exception.type": "ValueError"}}),
+                json!({"name": "exception", "time_unix_nano": "PRIVATE MESSAGE password=hunter2", "attributes": {"exception.type": "ValueError"}}),
             ],
             resource: json!({
                 "process.command_line": "ua --secret=foo",
@@ -1183,6 +1338,27 @@ mod tests {
         };
         let checked_span = span.into_checked().unwrap();
         assert!(checked_span.inner().name.chars().count() <= MAX_SPAN_NAME_CHARS);
+        assert_eq!(
+            checked_span
+                .inner()
+                .parent_span_id
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ID_CHARS
+        );
+        let svc = checked_span.inner().service_name.as_deref().unwrap();
+        assert!(svc.chars().count() <= MAX_LABEL_CHARS);
+        assert!(!svc.contains("hunter2"));
+        assert!(
+            !checked_span
+                .inner()
+                .scope_name
+                .as_deref()
+                .unwrap()
+                .contains("hunter2")
+        );
         let msg = checked_span.inner().status_message.as_deref().unwrap();
         assert!(msg.chars().count() <= MAX_SPAN_STATUS_MESSAGE_CHARS);
         assert!(!msg.contains("hunter2"));
@@ -1196,6 +1372,11 @@ mod tests {
         );
         assert_eq!(checked_span.inner().events.len(), 1);
         assert_eq!(checked_span.inner().events[0]["name"], json!("exception"));
+        assert!(
+            checked_span.inner().events[0]
+                .get("time_unix_nano")
+                .is_none()
+        );
         assert!(
             checked_span
                 .inner()

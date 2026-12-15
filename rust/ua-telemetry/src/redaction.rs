@@ -19,6 +19,8 @@ pub const REDACTED_MARKER: &str = "[REDACTED]";
 pub const MAX_SPAN_ATTRIBUTES_JSON_BYTES: usize = 8 * 1024;
 pub const MAX_SPAN_EVENTS_JSON_BYTES: usize = 8 * 1024;
 pub const MAX_SPAN_RESOURCE_JSON_BYTES: usize = 4 * 1024;
+pub const MAX_SPAN_EVENTS: usize = 128;
+const MAX_OTLP_EVENT_SIZE_SKIPS: usize = 8;
 pub const MAX_SPAN_STATUS_MESSAGE_CHARS: usize = 256;
 
 static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -486,11 +488,34 @@ pub fn is_allowed_otlp_event_name(event_name: &str) -> bool {
     matches!(lower.as_str(), "exception" | "ua.failover" | "ua.retry")
 }
 
-/// Filter OTLP span events to safe metadata-only records capped to `MAX_SPAN_EVENTS_JSON_BYTES`,
-/// skipping any single event that overflows the remaining byte budget rather than aborting.
+/// Validate OTLP event `time_unix_nano`: keep only non-negative integers or ASCII-digit strings
+/// (OTLP JSON encoding), normalized as a JSON number; drop anything else (C35).
+fn sanitize_otlp_event_time(val: &Value) -> Option<Value> {
+    match val {
+        Value::Number(n) => n.as_u64().map(|u| Value::Number(u.into())),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed.parse::<u64>().ok().map(|u| Value::Number(u.into()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Filter OTLP span events to safe metadata-only records in O(kept) using a running byte count,
+/// capped to `MAX_SPAN_EVENTS` and `MAX_SPAN_EVENTS_JSON_BYTES` (C01, C35, C37).
 pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
     let mut kept: Vec<Value> = Vec::new();
+    let mut running_bytes: usize = 2; // "[]"
+    let mut skipped_for_size: usize = 0;
+
     for event in raw_events {
+        if kept.len() >= MAX_SPAN_EVENTS || skipped_for_size >= MAX_OTLP_EVENT_SIZE_SKIPS {
+            break;
+        }
         let Some(obj) = event.as_object() else {
             continue;
         };
@@ -500,8 +525,8 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
         }
         let mut clean_event = Map::new();
         clean_event.insert("name".to_string(), Value::String(truncate_chars(name, 128)));
-        if let Some(ts) = obj.get("time_unix_nano") {
-            clean_event.insert("time_unix_nano".to_string(), ts.clone());
+        if let Some(ts) = obj.get("time_unix_nano").and_then(sanitize_otlp_event_time) {
+            clean_event.insert("time_unix_nano".to_string(), ts);
         }
         if let Some(attrs) = obj.get("attributes").and_then(Value::as_object) {
             let mut safe_attrs = Map::new();
@@ -520,12 +545,19 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
                 clean_event.insert("attributes".to_string(), Value::Object(safe_attrs));
             }
         }
-        kept.push(Value::Object(clean_event));
-        if serde_json::to_string(&kept).map_or(usize::MAX, |s| s.len()) > MAX_SPAN_EVENTS_JSON_BYTES
+        let clean_val = Value::Object(clean_event);
+        let event_bytes = serde_json::to_string(&clean_val).map_or(usize::MAX, |s| s.len());
+        let sep = if kept.is_empty() { 0 } else { 1 };
+        if running_bytes
+            .saturating_add(sep)
+            .saturating_add(event_bytes)
+            > MAX_SPAN_EVENTS_JSON_BYTES
         {
-            kept.pop();
+            skipped_for_size += 1;
             continue;
         }
+        running_bytes += sep + event_bytes;
+        kept.push(clean_val);
     }
     kept
 }
@@ -640,15 +672,29 @@ mod tests {
             json!({"name": "gen_ai.user.message", "attributes": {"content": "private prompt"}}),
             json!({"name": "gen_ai.choice", "attributes": {"message": "private reasoning"}}),
             json!({"name": "gen_ai.tool.message", "attributes": {"content": "tool output"}}),
-            json!({"name": "exception", "time_unix_nano": 1234, "attributes": {"exception.type": "TimeoutError", "exception.message": "leaked user input"}}),
+            json!({"name": "exception", "time_unix_nano": "1700000000000000000", "attributes": {"exception.type": "TimeoutError", "exception.message": "leaked user input"}}),
+            // C35: Non-numeric time_unix_nano payloads must be stripped.
+            json!({"name": "exception", "time_unix_nano": "PRIVATE MESSAGE password=hunter2", "attributes": {"exception.type": "BadTsString"}}),
+            json!({"name": "exception", "time_unix_nano": {"content": "PRIVATE TOOL RESULT"}, "attributes": {"exception.type": "BadTsObj"}}),
         ];
         let kept = filter_otlp_events(&events);
-        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.len(), 3);
         assert_eq!(kept[0]["name"], json!("exception"));
+        assert_eq!(kept[0]["time_unix_nano"], json!(1700000000000000000u64));
         assert_eq!(
             kept[0]["attributes"]["exception.type"],
             json!("TimeoutError")
         );
         assert!(kept[0]["attributes"].get("exception.message").is_none());
+        assert!(kept[1].get("time_unix_nano").is_none());
+        assert!(kept[2].get("time_unix_nano").is_none());
+
+        // C37: Capped at MAX_SPAN_EVENTS in O(kept).
+        let many: Vec<Value> = (0..300)
+            .map(|i| json!({"name": "exception", "time_unix_nano": i}))
+            .collect();
+        let capped = filter_otlp_events(&many);
+        assert_eq!(capped.len(), MAX_SPAN_EVENTS);
+        assert!(serde_json::to_string(&capped).unwrap().len() <= MAX_SPAN_EVENTS_JSON_BYTES);
     }
 }
