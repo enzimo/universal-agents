@@ -19,9 +19,15 @@ from scripts.upgrade_schema_fixture import is_vector_table
 from storage.config import resolve_storage_settings
 from storage.sqlite_vec_support import load_sqlite_vec, serialize_float32
 from tests import upgrade_schemas
-from tests.upgrade_schemas import _Schemas, previous_minor_fixture, read_schema_statements
+from tests.upgrade_schemas import (
+    _Schemas,
+    previous_minor_fixture,
+    previous_minor_postgres_fixture,
+    read_schema_statements,
+)
 
 FIXTURE = previous_minor_fixture()
+POSTGRES_FIXTURE = previous_minor_postgres_fixture()
 
 
 def test_the_previous_minor_versions_tables_load_into_an_empty_database():
@@ -317,3 +323,115 @@ def test_spawn_only_store_uses_previous_tables_and_is_captured(tmp_path):
     with upgrade_schemas._original_connect(str(path)) as conn:
         assert {"scheduled_messages", "pinned_memory_facts_active", "knowledge_pages"} <= _tables(conn)
     assert any("CREATE TABLE IF NOT EXISTS knowledge_pages" in statement for statement in read_schema_statements(capture))
+
+
+def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complete():
+    """Phase 0.5 / C10: 0.9-postgres.sql captures all 0.9 PostgreSQL tables, indexes, and triggers."""
+    assert POSTGRES_FIXTURE.is_file(), f"Missing PostgreSQL upgrade fixture: {POSTGRES_FIXTURE}"
+    text = POSTGRES_FIXTURE.read_text(encoding="utf-8")
+    assert "v0.9.4" in text and "v0.9.15" in text
+    statements = read_schema_statements(POSTGRES_FIXTURE)
+    assert len(statements) >= 300
+
+    table_defs: dict[str, str] = {}
+    for stmt in statements:
+        m = re.match(
+            r"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
+            stmt,
+            re.IGNORECASE,
+        )
+        if m:
+            table_defs[m.group(1).lower()] = stmt
+
+    assert {
+        "scheduled_messages",
+        "change_ledger",
+        "knowledge_pages",
+        "knowledge_page_search",
+        "pinned_memory_facts_active",
+        "tool_setup_runs",
+        "retired_task_runtime",
+        "durable_owner_scope_reconciliation_archive",
+        "gateway_adapter_registrations",
+        "memory_entities",
+        "conversation_task_links",
+    } <= set(table_defs)
+    # 0.9 change_ledger did not have changed_fields; 0.10 adds it when ChangeLedger opens.
+    assert "changed_fields" not in table_defs["change_ledger"]
+    # Every 0.9 release added these columns when its stores opened.
+    assert any(
+        "embedding_profile_id" in stmt
+        for stmt in statements
+        if "memory_entities" in stmt
+    )
+    assert any(
+        "memory_review_status" in stmt
+        for stmt in statements
+        if "conversation_task_links" in stmt
+    )
+    assert any("CREATE OR REPLACE FUNCTION knowledge_page_search_sync" in stmt for stmt in statements)
+    assert any("CREATE OR REPLACE TRIGGER knowledge_page_search_sync" in stmt for stmt in statements)
+
+    # Phase 0.5 CI alignment: tests.yml and start_service.py match Dockerfile.bundle PostgreSQL 18,
+    # and security-quality.yml covers custom_transport/, installation_authority/, and team_services/.
+    repo_root = POSTGRES_FIXTURE.parents[3]
+    dockerfile = (repo_root / "Dockerfile.bundle").read_text(encoding="utf-8")
+    assert "ARG POSTGRES_MAJOR=18" in dockerfile
+    tests_yml = (repo_root / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    start_svc = (repo_root / ".github" / "runner" / "start_service.py").read_text(encoding="utf-8")
+    assert "postgres:18-alpine" in tests_yml and "postgres:16-alpine" not in tests_yml
+    assert "postgres:18-alpine" in start_svc and "postgres:16-alpine" not in start_svc
+    sec_yml = (repo_root / ".github" / "workflows" / "security-quality.yml").read_text(encoding="utf-8")
+    for pkg in ("custom_transport/", "installation_authority/", "team_services/"):
+        assert sec_yml.count(pkg) >= 2, f"{pkg} should be checked by both Ruff and Vulture in security-quality.yml"
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+def test_live_postgres_upgrade_from_previous_minor_fixture():
+    """Phase 0.5 / C10: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL
+    and verify current 0.10 stores upgrade it cleanly in place."""
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN or POSTGRES_DSN is required for live PostgreSQL upgrade tests")
+    import secrets
+    import urllib.parse
+    import psycopg
+    from storage.change_ledger import ChangeLedger
+    from storage.heartbeat_repository import create_heartbeat_repository
+    from storage.knowledge_repository import PostgresKnowledgeRepository
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    schema = f"ua_upg09_{secrets.token_hex(6)}"
+    parsed = urllib.parse.urlsplit(dsn)
+    q = urllib.parse.parse_qs(parsed.query)
+    q["options"] = [f"-csearch_path={schema}"]
+    scoped_dsn = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q, doseq=True), parsed.fragment)
+    )
+    statements = read_schema_statements(POSTGRES_FIXTURE)
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f"CREATE SCHEMA {schema}")
+    try:
+        with psycopg.connect(scoped_dsn) as conn:
+            for stmt in statements:
+                conn.execute(stmt)
+            conn.commit()
+        settings = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": scoped_dsn}})
+        ChangeLedger(settings)
+        create_heartbeat_repository(settings, logger=logging.getLogger("test.pg_upgrade"))
+        create_runtime_state_repository(settings, logger=logging.getLogger("test.pg_upgrade"))
+        PostgresKnowledgeRepository(scoped_dsn)
+        with psycopg.connect(scoped_dsn) as conn:
+            cols = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = 'change_ledger'",
+                    (schema,),
+                ).fetchall()
+            }
+            assert "changed_fields" in cols
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

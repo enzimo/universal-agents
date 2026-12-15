@@ -125,6 +125,16 @@ def previous_minor_fixture() -> Path:
     return _REPO / match.group(1)
 
 
+def previous_minor_postgres_fixture() -> Path:
+    """The PostgreSQL fixture the upgrade run starts from: ``UPGRADE_FROM_POSTGRES`` in scripts/run_tests.sh."""
+
+    script = (_REPO / "scripts" / "run_tests.sh").read_text(encoding="utf-8")
+    match = re.search(r'^UPGRADE_FROM_POSTGRES="([^"]+)"$', script, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("scripts/run_tests.sh no longer sets UPGRADE_FROM_POSTGRES")
+    return _REPO / match.group(1)
+
+
 def pytest_unconfigure(config: pytest.Config) -> None:
     schemas = config.stash.get(_SCHEMAS, None)
     if schemas is None:

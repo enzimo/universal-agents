@@ -272,7 +272,7 @@ jobs:
         run: |
           touch "$UA_CI_CACHE/docker-used"
           for attempt in 1 2 3; do
-            if docker pull postgres:16-alpine; then
+            if docker pull postgres:18-alpine; then
               break
             fi
             if [ "${attempt}" -eq 3 ]; then
