@@ -290,6 +290,7 @@ class TeamAccessDecisionService:
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
         change_reviews: Optional[Any] = None,
+        access_list_builder: Optional[Any] = None,
         clock: Optional[Callable[[], datetime]] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -301,6 +302,7 @@ class TeamAccessDecisionService:
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
         self._change_reviews = change_reviews
+        self._access_list_builder = access_list_builder
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
         self._logger = logger
 
@@ -869,6 +871,31 @@ class TeamAccessDecisionService:
             raise DeferDelivery(delay_seconds=1.0, reason="team_services_outbox_unavailable")
 
         custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id)
+        if (
+            self._access_list_builder is not None
+            and custody_row is not None
+            and isinstance(decision_body.get("status"), dict)
+            and decision_body["status"].get("state") in {"granted", "handed_down"}
+            and self._access_list_builder.host_tools_for_runtime(custody_row.holder_runtime_id) is not None
+        ):
+            now = self._clock()
+            next_seq = await asyncio.to_thread(
+                self._custody_repository.next_access_list_sequence,
+                self._team_id,
+                task_id,
+                now=now,
+            )
+            access_list = await asyncio.to_thread(
+                self._access_list_builder.build_for_custody_row,
+                custody_row,
+                sequence=next_seq,
+                now=now,
+            )
+            if access_list is not None:
+                decision_body = dict(decision_body)
+                status_copy = dict(decision_body["status"])
+                status_copy["access_list"] = access_list
+                decision_body["status"] = status_copy
         delegator_agent_id: Optional[str] = None
         if (
             custody_row is not None

@@ -168,6 +168,8 @@ class CustodyOperations:
         people: PeopleDirectory,
         records_fn: Callable[[], Optional[StateRecords]],
         trust_fn: Callable[[], Optional[PersistentTrustStore]],
+        access_list_builder: Optional[Any] = None,
+        renewal_service: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         watch_retry_seconds: float = _WATCH_RETRY_SECONDS,
         watch_silence_seconds: float = _WATCH_SILENCE_SECONDS,
@@ -179,6 +181,8 @@ class CustodyOperations:
         self._people = people
         self._records_fn = records_fn
         self._trust_fn = trust_fn
+        self._access_list_builder = access_list_builder
+        self._renewal_service = renewal_service
         self._clock = clock
         self._watch_retry_seconds = max(0.01, float(watch_retry_seconds))
         self._watch_silence_seconds = max(0.05, float(watch_silence_seconds))
@@ -190,13 +194,18 @@ class CustodyOperations:
         # runtime_id -> newest verified UA1_HOSTS issued_at observed by prepare(), watch, or decide (C14).
         self._last_host_issued_at: dict[str, datetime] = {}
 
+    async def _maintain(self) -> None:
+        await self.purge_outcomes()
+        if self._renewal_service is not None:
+            await self._renewal_service.maintain()
+
     def family(self) -> OperationFamily:
         return OperationFamily(
             handlers={CUSTODY_DECIDE_KIND: self.handle},
             side_by_side=frozenset({CUSTODY_DECIDE_KIND}),
             prepare=self.prepare,
             run=self.run,
-            upkeep=self.purge_outcomes,
+            upkeep=self._maintain,
         )
 
     def _raise_started_at_bound(self) -> datetime:
@@ -271,7 +280,16 @@ class CustodyOperations:
             except Exception:
                 continue
             if stored is not None:
-                self.observe_host_issued_at(key, parse_timestamp(stored.record.document.issued_at))
+                issued_at = parse_timestamp(stored.record.document.issued_at)
+                expires_at = parse_timestamp(stored.record.document.expires_at)
+                self.observe_host_issued_at(key, issued_at)
+                if self._renewal_service is not None:
+                    await self._renewal_service.on_startup_live_host(
+                        key,
+                        issued_at=issued_at,
+                        expires_at=expires_at,
+                        now=now,
+                    )
 
     async def _observe_raw_host_record(
         self,
@@ -313,7 +331,16 @@ class CustodyOperations:
                 return
             verified = stored.record if stored is not None else None
         if verified is not None:
-            self.observe_host_issued_at(key, parse_timestamp(verified.document.issued_at))
+            issued_at = parse_timestamp(verified.document.issued_at)
+            expires_at = parse_timestamp(verified.document.expires_at)
+            self.observe_host_issued_at(key, issued_at)
+            if self._renewal_service is not None:
+                await self._renewal_service.on_host_record_observed(
+                    key,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                    now=now,
+                )
 
     async def _watch_hosts_once(
         self,
@@ -1022,16 +1049,25 @@ class CustodyOperations:
 
             def _build_confirmed(updated: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
                 assert new_window is not None
+                confirm_body: dict[str, Any] = {
+                    "task_id": updated.task_id,
+                    "custody_token": int(updated.custody_token),
+                    "sequence": int(updated.custody_sequence),
+                    "reason": "reassigned",
+                    "custody_window": new_window,
+                }
+                if self._access_list_builder is not None:
+                    access_list = self._access_list_builder.build_for_custody_row(
+                        updated,
+                        sequence=max(1, int(updated.access_list_sequence)),
+                        now=now,
+                    )
+                    if access_list is not None:
+                        confirm_body["access_list"] = access_list
                 return outbox.prepare_entry(
                     kind="custody.confirmed",
                     team=self._team_id,
-                    body={
-                        "task_id": updated.task_id,
-                        "custody_token": int(updated.custody_token),
-                        "sequence": int(updated.custody_sequence),
-                        "reason": "reassigned",
-                        "custody_window": new_window,
-                    },
+                    body=confirm_body,
                     audience={
                         "installation": installation,
                         "team": self._team_id,

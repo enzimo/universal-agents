@@ -1,0 +1,27 @@
+{
+  "description": "Only lead_host may attach a TeamLead recommendation via host_joins.recommend.",
+  "refusal": "wrong_sender",
+  "at": "/kind",
+  "base": "host_joins.recommend/full.json",
+  "changes": [
+    {
+      "set": "/issuer/runtime",
+      "to": "gateway-1"
+    },
+    {
+      "set": "/issuer/membership_epoch",
+      "to": 1
+    },
+    {
+      "set": "/issuer/key_id",
+      "to": "test-gateway-key-1"
+    },
+    {
+      "set": "/subject",
+      "to": "ua.v1._install.gateway-1.svc"
+    }
+  ],
+  "signing": "after",
+  "frame_text": "{\"protocol\": \"1.1\", \"kind\": \"host_joins.recommend\", \"message_id\": \"01928f3a-7b2c-7731-8000-000000000731\", \"idempotency_key\": \"host_joins.recommend:HTyTc3QSB8E4jYeKiW5z9O8fcX2qa9gC9zBrT5E18d0\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"_install\", \"runtime\": \"gateway-1\", \"membership_epoch\": 1, \"revocation_epoch\": 1, \"key_id\": \"test-gateway-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"_install\", \"target\": \"installation_service\", \"id\": \"authority\"}, \"subject\": \"ua.v1._install.gateway-1.svc\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"request_id\": \"req_join_rec_1\", \"join_id\": \"join_1\", \"suggested_decision\": \"narrow\", \"summary\": \"Recommend removing fn:web_research for this edge sensor host\", \"notes\": \"Sensor host only needs local file tools.\"}, \"body_digest\": \"GcJv34y-J3DVHCqggCfQ04mr7gptCMGStpO3k-mrHoU\", \"signature\": \"wXOrBq_wfSw-km5baUi16SzJiNzKdBMYMdk4oQ4b6Jd8lEpQn4p9b2UVWteZEhf05qJN0OfB1pS8pnBlNcczCw\"}",
+  "context": {}
+}

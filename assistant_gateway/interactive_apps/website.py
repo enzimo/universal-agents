@@ -48,6 +48,7 @@ from assistant_gateway.interactive_apps.website_support import (
 from assistant_gateway.interactive_apps.website_handlers.off_loop import check_signed_in_person
 from assistant_gateway.interactive_apps.website_handlers import operations
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import WebsiteAccessInboxHandlers
+from assistant_gateway.interactive_apps.website_handlers.host_joins import WebsiteHostJoinsHandlers
 from assistant_gateway.interactive_apps.website_handlers.access_map import WebsiteAccessMapHandlers
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
 from assistant_gateway.interactive_apps.website_handlers.access import (
@@ -169,6 +170,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
         )
         self.workflows = WebsiteWorkflowHandlers(application=application, operations=signed_in)
         self.access_inbox = WebsiteAccessInboxHandlers(application=application, operations=signed_in)
+        self.host_joins = WebsiteHostJoinsHandlers(application=application, operations=signed_in)
         self.access_map = WebsiteAccessMapHandlers(application=application, operations=signed_in)
         self.status = WebsiteStatusHandlers(application=application, operations=signed_in)
         self.accounts = WebsiteAccountsHandlers(application=application, operations=signed_in)
@@ -572,6 +574,24 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         "POST",
                         "/api/web-chat/access-inbox/grants/{grant_id}/revoke",
                         self.access_inbox.revoke_grant,
+                    ),
+                    ("GET", "/api/web-chat/host-joins", self.host_joins.list_joins),
+                    (
+                        "POST",
+                        "/api/web-chat/host-joins/{join_id}/decision",
+                        self.host_joins.decide_join,
+                    ),
+                    ("GET", "/api/web-chat/host-invites", self.host_joins.list_invites),
+                    ("POST", "/api/web-chat/host-invites", self.host_joins.create_invite),
+                    (
+                        "POST",
+                        "/api/web-chat/host-invites/{invite_id}/revoke",
+                        self.host_joins.revoke_invite,
+                    ),
+                    (
+                        "POST",
+                        "/api/web-chat/hosts/{runtime}/retire",
+                        self.host_joins.retire_host,
                     ),
                     ("GET", "/api/web-chat/status", self.status.report),
                     # The Knowledge page (website_handlers.knowledge).

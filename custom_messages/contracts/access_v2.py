@@ -387,6 +387,10 @@ class ToolDefinitionV1(AccessContractModel):
     default_sharing: AccountSharing | None = None
     # A CLI the team installed through a proposal (custom_messages.contracts.cli_tool_v1).
     installed_cli: InstalledCliV1 | None = None
+    # Remote hosts run fresh_check tools only with a block list at most 15 minutes old
+    # (contract "Access on remote hosts"); defaults to True for tools that spend money or
+    # publish as the person.
+    fresh_check: bool = False
 
     @property
     def sharing_choice(self) -> bool:

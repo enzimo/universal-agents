@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/host_joins.decide.schema.json",
+  "title": "host_joins.decide request",
+  "description": "Administrator approves (optionally narrowing scope) or denies a pending remote host join.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "join_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "deny"
+      ]
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "approved_scope": {
+      "$ref": "../common.schema.json#/$defs/host_join_scope"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "join_id",
+    "decision",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

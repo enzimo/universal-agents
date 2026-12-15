@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/host_invites.create.schema.json",
+  "title": "host_invites.create request",
+  "description": "Administrator creates a short-lived single-use remote host join invite.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "scope": {
+      "$ref": "../common.schema.json#/$defs/host_join_scope"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 604800
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "pinned_public_key_sha256": {
+      "$ref": "../common.schema.json#/$defs/sha256_digest"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "scope",
+    "ttl_seconds",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

@@ -1655,6 +1655,34 @@ class Protocol1CustodyCoordinator:
             decoded.custody_window,
             connection_class=host_connection_class,
         )
+        window_guard = getattr(self, "_custody_window_guard", None)
+        if window_guard is not None:
+            window_guard.on_custody_confirmed(
+                task_id=decoded.task_id,
+                custody_token=decoded.custody_token,
+                sequence=decoded.sequence,
+                custody_window=decoded.custody_window,
+            )
+        remote_decider = getattr(self, "_remote_access_decider", None)
+        if decoded.access_list is not None and remote_decider is not None:
+            auth_token = verified.authority.token if verified.authority is not None else None
+            expected_root = (
+                str(auth_token.bound_to.id)
+                if auth_token is not None and getattr(auth_token.bound_to, "type", None) == "root_task"
+                else None
+            )
+            raw_person = getattr(auth_token, "person", None) if auth_token is not None else None
+            expected_person = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+            is_system = auth_token is not None and expected_person is None and bool(getattr(auth_token, "schedule_id", None))
+            remote_decider.install_task_access_list(
+                decoded.access_list,
+                expected_holder=self._agent_id,
+                expected_task_id=decoded.task_id,
+                expected_root_task_id=expected_root,
+                expected_person_ref=expected_person,
+                is_system_work=is_system,
+                at_prefix="/body/access_list",
+            )
         owner_person_id: Optional[str] = None
         authority_bound_type: Optional[str] = None
         authority_root_task_id: Optional[str] = None
@@ -1802,6 +1830,13 @@ class Protocol1CustodyCoordinator:
 
     async def handle_custody_moved(self, decoded: DecodedCustodyMoved) -> str:
         """Apply (or buffer) a verified ``custody.moved`` frame from ``team_services``."""
+
+        window_guard = getattr(self, "_custody_window_guard", None)
+        if window_guard is not None:
+            window_guard.on_custody_moved(
+                task_id=decoded.task_id,
+                sequence=decoded.sequence,
+            )
 
         settled_takeover: Optional[PendingCustodyTakeover] = None
         async with self._task_lock(decoded.task_id):

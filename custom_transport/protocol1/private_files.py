@@ -24,11 +24,14 @@ this one.
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import fcntl
 import os
 import secrets
 import stat
 from pathlib import Path
+from typing import Iterator
 
 TEMPORARY_PREFIX = ".trust-write-"
 _FOLDER_MODE = 0o700
@@ -124,5 +127,34 @@ def read_private_file(path: Path) -> bytes:
         while chunk := os.read(descriptor, 1 << 16):
             chunks.append(chunk)
         return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def exclusive_file_lock(path: Path, *, purpose: str = "") -> Iterator[None]:
+    """Acquire an exclusive advisory lock on ``<path>.lock`` (mode 0600, no symlinks)."""
+    del purpose
+
+    ensure_private_folder(path.parent)
+    lock_path = path.with_name(f"{path.name}.lock")
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        descriptor = os.open(lock_path, flags, _FILE_MODE)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK):
+            raise NotAPrivateFile(f"{lock_path} is a link") from error
+        raise
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(mode):
+            raise NotAPrivateFile(f"{lock_path} is not a regular file")
+        if mode & 0o077:
+            os.fchmod(descriptor, _FILE_MODE)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)

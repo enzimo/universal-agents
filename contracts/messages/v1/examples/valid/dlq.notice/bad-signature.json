@@ -1,5 +1,5 @@
 {
-  "protocol": "1.0",
+  "protocol": "1.1",
   "kind": "dlq.notice",
   "message_id": "01928f3a-7b2c-7707-8000-000000000707",
   "idempotency_key": "dlq.notice:BPTZmfB7d_HUt6wEirkoFjjXQDTprqXkn6Edrt7VYE8",
@@ -36,7 +36,7 @@
       "message_id": "01928f3a-7b2c-7bbb-8000-00000000bbbb",
       "issuer_team": "team_example",
       "issuer_runtime": "lead-host-1",
-      "protocol": "1.0"
+      "protocol": "1.1"
     },
     "raw": {
       "stored": true,
@@ -45,6 +45,6 @@
     },
     "release": "0.9.8"
   },
-  "body_digest": "o94WhCE4r5t2Joaf1rCZwxGONzEmh-Bzj6S5YjxogLU",
-  "signature": "qvVe28tPDRPvA8L6WpEecJMvo0YR5R2UG39lQqnn5YFitXlzufUrRAF7qsltvHUluL1hDao3sR91bRRT7rC5Dg"
+  "body_digest": "m2yQwAIUU5Ww4S--5EHq44VFk87l1xNkTacXNcsoMkE",
+  "signature": "qBUuHTGvbNrdZihTUC-z2yaIU6GwgVaezEGre0hxFk0UEJsvJuGX9emJ17rrh9keDPaJZKHgS7m86cENo516AA"
 }

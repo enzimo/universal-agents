@@ -1709,6 +1709,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Replace existing bundled operator or external account signing keys.",
     )
 
+    hosts_parser = subparsers.add_parser(
+        "hosts",
+        help="Administrator commands for remote host joins, single-use invites, and retirement.",
+    )
+    hosts_sub = hosts_parser.add_subparsers(dest="hosts_command", required=True)
+    for sub_name, help_text in (
+        ("list-joins", "List pending or decided remote host join requests."),
+        ("approve", "Approve a pending remote host join request."),
+        ("deny", "Deny a pending remote host join request."),
+        ("create-invite", "Create a single-use administrator invite for a remote host."),
+        ("list-invites", "List single-use host invites."),
+        ("revoke-invite", "Revoke an unused host invite."),
+        ("retire", "Retire a host runtime so it can no longer join or renew."),
+    ):
+        p = hosts_sub.add_parser(sub_name, help=help_text)
+        p.add_argument("--config", required=True, help="Path to gateway/instance YAML config.")
+        p.add_argument("--actor", default="cli_admin", help="Administrator person identifier for audit.")
+        if sub_name in {"list-joins", "list-invites"}:
+            p.add_argument("--status", default=None, help="Optional status filter.")
+        if sub_name in {"approve", "deny"}:
+            p.add_argument("join_id", help="Join request identifier.")
+            p.add_argument("--note", default=None, help="Optional decision note.")
+        if sub_name == "create-invite":
+            p.add_argument("--team", required=True, help="Team ID the invited host may serve.")
+            p.add_argument("--role", default="worker_host", help="Role to grant (default: worker_host).")
+            p.add_argument("--agent-types", default="", help="Comma-separated agent types.")
+            p.add_argument("--tools", default="", help="Comma-separated tool IDs for remote access list.")
+            p.add_argument("--session-limit", type=int, default=4, help="Maximum concurrent sessions.")
+            p.add_argument("--connection-class", default="intermittent", choices=("connected", "intermittent"))
+            p.add_argument("--deployment", default="operator_managed", choices=("operator_managed", "self_hosted"))
+            p.add_argument("--ttl-seconds", type=int, default=3600, help="Invite lifetime in seconds.")
+            p.add_argument("--pinned-fingerprint", default=None, help="Optional base64url SHA-256 of host public key.")
+            p.add_argument("--note", default=None, help="Optional operator note.")
+        if sub_name == "revoke-invite":
+            p.add_argument("invite_id", help="Invite identifier to revoke.")
+        if sub_name == "retire":
+            p.add_argument("runtime", help="Host runtime identifier to retire.")
+            p.add_argument("--reason", default="decommissioned", choices=("compromised", "decommissioned", "quarantined"))
+
     return parser
 
 
@@ -5974,6 +6013,79 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     return InstanceLayout.at(instance_root), partitions
 
 
+def _hosts_command(args: argparse.Namespace) -> None:
+    import json as _json
+    from datetime import datetime, timezone
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_transport.protocol1.host_keys import load_authority_keys
+    from installation_authority.joins import HostJoinStore, validate_scope_bounds
+
+    cfg = GatewayInstanceConfig.from_yaml(args.config)
+    authority = load_authority_keys(cfg.layout.trust_authority_dir)
+    store = HostJoinStore.open(cfg.layout.trust_authority_dir, authority.installation)
+    now = datetime.now(timezone.utc)
+    known_teams = frozenset({cfg.manager.team_id})
+    sub = args.hosts_command
+    if sub == "list-joins":
+        states = [args.status] if args.status else None
+        print(_json.dumps(store.list_joins(states=states, now=now), indent=2))
+        return
+    if sub in {"approve", "deny"}:
+        outcome, record, msg = store.decide_join(
+            args.join_id,
+            decision=sub,
+            actor_person_id=args.actor,
+            known_teams=known_teams,
+            now=now,
+            note=args.note,
+        )
+        print(_json.dumps({"outcome": outcome, "join": record, "message": msg}, indent=2))
+        if outcome != "ok":
+            raise SystemExit(1)
+        return
+    if sub == "create-invite":
+        scope: dict[str, Any] = {
+            "teams": [args.team],
+            "roles": [args.role],
+            "agent_types": [item.strip() for item in args.agent_types.split(",") if item.strip()],
+            "session_limit": int(args.session_limit),
+            "connection_class": args.connection_class,
+            "deployment": args.deployment,
+        }
+        tools_list = [item.strip() for item in args.tools.split(",") if item.strip()]
+        if tools_list:
+            scope["tools"] = tools_list
+        err = validate_scope_bounds(scope, known_teams=known_teams)
+        if err is not None:
+            print(_json.dumps({"outcome": "invalid_scope", "message": err}, indent=2))
+            raise SystemExit(1)
+        invite, secret = store.create_invite(
+            scope=scope,
+            ttl_seconds=int(args.ttl_seconds),
+            actor_person_id=args.actor,
+            now=now,
+            pinned_public_key_sha256=args.pinned_fingerprint,
+            note=args.note,
+        )
+        print(_json.dumps({"outcome": "ok", "invite": invite, "secret": secret}, indent=2))
+        return
+    if sub == "list-invites":
+        states = [args.status] if args.status else None
+        print(_json.dumps(store.list_invites(states=states, now=now), indent=2))
+        return
+    if sub == "revoke-invite":
+        outcome, invite = store.revoke_invite(args.invite_id, actor_person_id=args.actor, now=now)
+        print(_json.dumps({"outcome": outcome, "invite": invite}, indent=2))
+        if outcome != "ok":
+            raise SystemExit(1)
+        return
+    if sub == "retire":
+        changed = store.mark_host_retired(args.runtime, actor_person_id=args.actor, reason=args.reason, now=now)
+        print(_json.dumps({"outcome": "ok" if changed else "already_retired", "runtime": args.runtime}, indent=2))
+        return
+
+
 def _nats_external_account_setup(args: argparse.Namespace) -> None:
     from custom_transport.protocol1.nats_operator import (
         account_signing_keys_path,
@@ -6045,6 +6157,9 @@ def main() -> None:
     if args.command == "nats":
         if args.nats_command == "external-account-setup":
             _nats_external_account_setup(args)
+        return
+    if args.command == "hosts":
+        _hosts_command(args)
         return
     if args.command == "access":
         _access_command(args)

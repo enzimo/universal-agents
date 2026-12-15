@@ -6,7 +6,7 @@
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "8d565e0c39797ef42d29bc28d116961138e8b4b1af72c8dc6d1ea53d35d62fb1",
+  "contract_sha256": "8f3c16f9d5346448035da6083534a0b413a845bb695151e29dea84debfd6c57d",
   "kinds": [
     "access.decision",
     "access.request",
@@ -35,6 +35,13 @@
     "heartbeat_items.update",
     "host.join",
     "host.renew",
+    "host_invites.create",
+    "host_invites.list",
+    "host_invites.revoke",
+    "host_joins.decide",
+    "host_joins.list",
+    "host_joins.recommend",
+    "hosts.retire",
     "intent.set",
     "knowledge.add_note",
     "knowledge.archive",
@@ -142,7 +149,7 @@
     "topics.tag_thread",
     "wait.ended"
   ],
-  "protocol": "1.0",
+  "protocol": "1.1",
   "signing_domain": "universal-agents/message-frame/v1",
   "state_records": [
     "agent",

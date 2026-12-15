@@ -1,0 +1,27 @@
+{
+  "description": "Worker host cannot mint host join invites.",
+  "refusal": "wrong_sender",
+  "at": "/kind",
+  "base": "host_invites.create/full.json",
+  "changes": [
+    {
+      "set": "/issuer/runtime",
+      "to": "worker-host-1"
+    },
+    {
+      "set": "/issuer/membership_epoch",
+      "to": 3
+    },
+    {
+      "set": "/issuer/key_id",
+      "to": "test-worker-key-1"
+    },
+    {
+      "set": "/subject",
+      "to": "ua.v1._install.worker-host-1.svc"
+    }
+  ],
+  "signing": "after",
+  "frame_text": "{\"protocol\": \"1.1\", \"kind\": \"host_invites.create\", \"message_id\": \"01928f3a-7b2c-7737-8000-000000000737\", \"idempotency_key\": \"host_invites.create:UbIX-1digtP5iU9eXrVHYsrv6DuvGftmfuFVirykTmI\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"_install\", \"runtime\": \"worker-host-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-worker-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"_install\", \"target\": \"installation_service\", \"id\": \"authority\"}, \"subject\": \"ua.v1._install.worker-host-1.svc\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"request_id\": \"req_invite_create_1\", \"scope\": {\"teams\": [\"team_example\"], \"roles\": [\"worker_host\"], \"agent_types\": [\"researcher\"], \"session_limit\": 8, \"connection_class\": \"intermittent\", \"tools\": [\"fn:files\", \"fn:web_research\"], \"deployment\": \"operator_managed\"}, \"ttl_seconds\": 3600, \"actor_person_id\": \"person_ref_admin_1\", \"pinned_public_key_sha256\": \"EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBA\", \"note\": \"Remote sensor host onboarding\"}, \"body_digest\": \"TrIHGLv0T6cfFxhw7ujc6fMynzLrI4_l_SLxCl2DfwA\", \"signature\": \"Wc6ii2Qg1LYXWVE33eBAfae-db0p_LAr6wQg-HvkxLCc3BC5Evto-ETIrtjkUTTo2NvNlMH2nIDfa0b0k8GQDQ\"}",
+  "context": {}
+}

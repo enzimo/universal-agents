@@ -1,0 +1,84 @@
+{
+  "protocol": "1.1",
+  "kind": "host_joins.decide.reply",
+  "message_id": "01928f3a-7b2c-7725-8000-000000000725",
+  "idempotency_key": "host_joins.decide.reply:uYo-ncElEM1we9MMywWh1wBEMhO2DvJ6g0L1dTBvVEo",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7724-8000-000000000724",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "join": {
+      "join_id": "join_1",
+      "runtime": "new-host-1",
+      "teams": [
+        "team_example"
+      ],
+      "roles": [
+        "worker_host"
+      ],
+      "agent_types": [
+        "researcher"
+      ],
+      "session_limit": 8,
+      "connection_class": "intermittent",
+      "tools": [
+        "fn:files",
+        "fn:web_research"
+      ],
+      "deployment": "operator_managed",
+      "application_key": {
+        "key_id": "new-host-key-1",
+        "public_key": "7VSln7GsOlEjk1E2KUG4aOhaYOPXskhdgogh3Hppwnk"
+      },
+      "nats_public_key": "UBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "protocol": "1.1",
+      "contract_sha256": "c734d95cdcb5b0081997c039906cf13cf3eeef0e0ef105160fb1138c5f6a2f60",
+      "profile_sha256": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0",
+      "review_code": "K7QX2MPA",
+      "state": "approved",
+      "created_at": "2026-10-22T04:29:00.000Z",
+      "updated_at": "2026-10-22T04:29:00.000Z",
+      "expires_at": "2026-10-23T04:29:00.000Z",
+      "decided_by": "person_ref_admin_1",
+      "decision_note": "Verified review code out of band",
+      "approved_scope": {
+        "teams": [
+          "team_example"
+        ],
+        "roles": [
+          "worker_host"
+        ],
+        "agent_types": [
+          "researcher"
+        ],
+        "session_limit": 8,
+        "connection_class": "intermittent",
+        "tools": [
+          "fn:files",
+          "fn:web_research"
+        ],
+        "deployment": "operator_managed"
+      }
+    }
+  },
+  "causation_id": "01928f3a-7b2c-7724-8000-000000000724",
+  "body_digest": "cdyuEE2sLdZhmVsqNSvgskNgULGrYdvsXYVECuTCePc",
+  "signature": "yx8OZrff3-3G0G-DAHFf1jSIuhhuisj9bYPd2gmP2HXeF2CEy7ZOZiZYBCwtLg1UADRY9h00lIoWub2gd-JfAw"
+}

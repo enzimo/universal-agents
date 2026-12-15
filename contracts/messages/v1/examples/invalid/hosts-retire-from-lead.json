@@ -1,0 +1,27 @@
+{
+  "description": "TeamLead cannot retire hosts; only gateway administrator commands may send hosts.retire.",
+  "refusal": "wrong_sender",
+  "at": "/kind",
+  "base": "hosts.retire/full.json",
+  "changes": [
+    {
+      "set": "/issuer/runtime",
+      "to": "lead-host-1"
+    },
+    {
+      "set": "/issuer/membership_epoch",
+      "to": 3
+    },
+    {
+      "set": "/issuer/key_id",
+      "to": "test-lead-key-1"
+    },
+    {
+      "set": "/subject",
+      "to": "ua.v1._install.lead-host-1.svc"
+    }
+  ],
+  "signing": "after",
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.1\", \"kind\": \"hosts.retire\", \"message_id\": \"01928f3a-7b2c-7752-8000-000000000752\", \"idempotency_key\": \"hosts.retire:GJdTHjvke99fziTHxeB56bbrIUkDLU8tJu_XCyBb3Vo\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"_install\", \"runtime\": \"lead-host-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-lead-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"_install\", \"target\": \"installation_service\", \"id\": \"authority\"}, \"subject\": \"ua.v1._install.lead-host-1.svc\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"request_id\": \"req_host_retire_1\", \"runtime\": \"worker-host-1\", \"actor_person_id\": \"person_ref_admin_1\", \"reason\": \"Decommissioned edge hardware\"}, \"body_digest\": \"tWRqXqyt2x0eocNQqGwqiLszU2vF5yV39RFZG-9EXmM\", \"signature\": \"v5J5_RJlJGoh1oV1DPS3j-3PAJtRMTEURjrzVFYnpCgRTQyf1_YR5YE4M92vUmzSxYbB8sJ5klLU9x3aHa4TCw\"}"
+}

@@ -10142,3 +10142,74 @@ frames, and adds zero-turn fixed-message reminders:
   `tests/chat_thread_list.test.mjs`, `tests/web_chat_thread_sync.test.cjs`,
   `tests/test_web_chat_transcript_window_browser.py`, and
   `tests/test_web_chat_live_progress_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+---
+
+## Remote Hosts, Protocol 1.1 Pairing, Remote Access, and Custody Windows
+
+Protocol `1.1` extends Protocol `1.0` additively so worker hosts can run on
+remote machines (including laptops and intermittent hosts) without opening
+direct database connections or widening trust boundaries:
+
+- **Protocol `1.1` contract (`contracts/messages/v1/`, `custom_messages/wire/`):**
+  Adds optional `invite` on `host.join`, `invite_id` / `invite_*` /
+  `host_retired` outcomes on `host.join.reply`, and seven `_install.{sender}.svc`
+  authority operations: `host_joins.list`, `host_joins.decide`,
+  `host_joins.recommend`, `host_invites.create`, `host_invites.list`,
+  `host_invites.revoke`, and `hosts.retire`.
+- **TLS between machines and local NATS leaf servers (`custom_transport/tls_policy.py`):**
+  `require_tls_for_remote_nats_endpoints` rejects plaintext `nats://` addresses
+  for any non-loopback host (`tls://` or `nats+tls://` required; loopback
+  remains permitted for local processes talking to a local NATS server or local
+  leaf node). `render_hub_tls_leafnode_block` and
+  `render_remote_leaf_server_config` configure TLS hub-to-leaf links, set
+  `max_control_line: 32768` so operator-mode host NATS user JWTs connect
+  cleanly, and map `$JS.API.>` and `$KV.>` to the hub's JetStream domain
+  (`hub_jetstream_domain`) so remote hosts reach hub state buckets (`UA1_CERTS`,
+  `UA1_HOSTS`, `UA1_REVOCATIONS`, `UA1_T_<team>_STATE`) transparently while
+  keeping local leaf traffic working during WAN disconnects.
+- **Remote access enforcement (`access_control/remote_access.py`, `team_services/block_list.py`, `team_services/access_lists.py`, `ua_definitions/access/`):**
+  Every operation in the access catalog declares `fresh_check: true|false` (true
+  for high-impact actions such as external sends, publishing, deletions,
+  credential/broker mutations, unconfined code execution, and access changes).
+  Remote hosts enforce all three signed access lists locally:
+  1. The host's signed certificate `tools` list (issued by the installation
+     authority).
+  2. The task's signed `access_list` (`team_services/access_lists.py`,
+     pre-evaluated by `team_services` and carrying standing grants and one-time
+     approvals).
+  3. The team's signed `block_list` (`team_services/block_list.py`, published in
+     `UA1_T_<team>_STATE` with blocked tools, blocked people/standing changes,
+     and `fresh_until` / `expires_at`).
+  `fresh_check: true` calls fail closed if the block list is older than 15
+  minutes; `fresh_check: false` calls continue until `expires_at` (24 hours).
+  A standing `disabled` or `removed` entry immediately triggers task stop.
+  One-time approvals are consumed atomically in a durable local SQLite WAL
+  ledger (`synchronous=FULL`) so crashes never replay a one-time grant.
+- **Custody windows and remote coordination (`team_services/custody_renewal.py`, `custom_agents/custody_window_guard.py`, `team_services/shared_work.py`):**
+  `team_services/custody_renewal.py` manages signed custody windows (permanent
+  hosts: continuous liveness without gaps; intermittent hosts: explicit
+  `reconnection` `ends_at` deadline with `renewed` higher-sequence renewals and
+  `custody.moved` fencing). `HostCustodyWindowGuard` enforces those windows on
+  the worker host so disconnected or fenced workers stop admitting work and
+  never commit stale results. Remote workers coordinate on shared team resources
+  through signed `shared_work.claim` and `shared_work.release` requests on
+  `svc.team`.
+- **Host pairing, invites, retirement, and Gateway Inbox (`installation_authority/joins.py`, `installation_authority/service.py`, `assistant_gateway/host_joins_client.py`, `assistant_gateway/interactive_apps/website_handlers/host_joins.py`, `assistant_cli/_hosts.py`, `custom_agents/runtime_control_tools.py`):**
+  Unlisted remote hosts that connect with `host.join` enter a `pending` queue on
+  the installation authority with a deterministic 8-character Crockford Base32
+  `review_code` (`derive_review_code`) derived from installation, runtime,
+  key ID, and public key. Administrators review pending joins in Gateway Inbox
+  (or `assistant_cli hosts`), compare the `review_code`, optionally narrow
+  `teams`, `roles`, `agent_types`, `tools`, or `session_limit`, and approve or
+  deny. Administrators can also create one-time invites (`host_invites.create`,
+  optionally pre-pinned to a runtime/scope or requiring confirmation) and retire
+  hosts (`hosts.retire`), which immediately revokes all active certificates for
+  that runtime, increments `revocation_epoch`, and rejects future joins from
+  that runtime with `host_retired`. TeamLead has only the read-only advisory
+  tool `recommend_host_join` (`fn:runtime_control`, `host_joins.recommend`) and
+  can never approve, deny, create invites, or retire hosts.
+- **Verification:** `tests/test_phase5_remote_access.py`,
+  `tests/test_phase5_custody_and_coordination.py`,
+  `tests/test_phase5_tls_leaf_and_host_joins.py`, and
+  `tests/host_joins_ui.test.mjs`.

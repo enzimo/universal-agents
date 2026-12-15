@@ -158,6 +158,14 @@ real access-request or child-task wait stays intact. Resolve the recorded depend
 through its normal workflow or report the paused task to the owner. Do not resend
 the original request, create a duplicate schedule occurrence, or clear database
 rows to make work run. This guard runs independently of the model's tool budget.
+
+For remote host pairing requests, TeamLead may call `recommend_host_join`
+(`fn:runtime_control`) to post an advisory recommendation (`approve` or `deny`,
+with a brief summary and optional notes) on a pending host join. This tool is
+strictly advisory: it never approves or denies a host, creates invites, or
+retires hosts. Always direct administrators to verify the 8-character
+`review_code` and make the binding decision in **Gateway Inbox → Hosts** or via
+`assistant_cli hosts`.
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"
 (`event=execution_slot_orphaned`), so queued messages can run. If the person

@@ -357,13 +357,13 @@ def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(sto
     ran: list[str] = []
 
     @tool(context=True)
-    def apply_change(tool_context: ToolContext) -> str:
-        """Apply a staged change once a person approves it."""
+    def set_up_tools(tool_context: ToolContext) -> str:
+        """Set up a tool once a person approves it."""
         cid = tool_context.tool_use["toolUseId"]
-        ran.append(f"apply_change:{cid}:start")
-        answer = tool_context.interrupt("wait-direct-apply", reason={"why": "approval"})
-        ran.append(f"apply_change:{cid}:{answer}")
-        return "applied"
+        ran.append(f"set_up_tools:{cid}:start")
+        answer = tool_context.interrupt("wait-direct-setup", reason={"why": "approval"})
+        ran.append(f"set_up_tools:{cid}:{answer}")
+        return "configured"
 
     service = AccessService(
         store=AccessRepository(storage),
@@ -379,7 +379,7 @@ def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(sto
                 grant_id="new",
                 team_id=TEAM,
                 subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:changes"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:tool_setup"),
                 level=AccessLevel.WRITE,
                 lifetime=GrantLifetime.ONE_TIME,
                 task_id=ua.work_id,
@@ -392,14 +392,14 @@ def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(sto
     finally:
         service.cedar.close()
 
-    patched_tools = {**tool_lookup.trusted_tools(), "apply_change": apply_change}
+    patched_tools = {**tool_lookup.trusted_tools(), "set_up_tools": set_up_tools}
     monkeypatch.setattr(tool_lookup, "trusted_tools", lambda: patched_tools)
     parts = SimpleNamespace(loaded=LoadedTools(), sync=None)
     inner = Agent(
         model=ScriptedStepsModel(
             [
-                [("d-apply-1", "apply_change", {})],
-                [("d-apply-2", "apply_change", {})],
+                [("d-setup-1", "set_up_tools", {})],
+                [("d-setup-2", "set_up_tools", {})],
             ]
         ),
         tools=[],
@@ -414,18 +414,18 @@ def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(sto
     ua._strands_parts = parts
     ua._strands_agent = inner
 
-    paused = asyncio.run(inner.invoke_async("apply"))
+    paused = asyncio.run(inner.invoke_async("configure"))
     assert paused.stop_reason == "interrupt"
     assert AccessRepository(storage).get(grant.grant_id).uses_remaining == 0
 
     [interrupt] = paused.interrupts
     asyncio.run(inner.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]))
 
-    assert ran == ["apply_change:d-apply-1:start", "apply_change:d-apply-1:start", "apply_change:d-apply-1:approved"]
+    assert ran == ["set_up_tools:d-setup-1:start", "set_up_tools:d-setup-1:start", "set_up_tools:d-setup-1:approved"]
     step1, step2 = _tool_results_by_step(inner)
-    assert step1["d-apply-1"]["status"] == "success"
-    assert step2["d-apply-2"]["status"] == "error"
-    assert json.loads(_result_text(step2["d-apply-2"]))["status"] == "access_denied"
+    assert step1["d-setup-1"]["status"] == "success"
+    assert step2["d-setup-2"]["status"] == "error"
+    assert json.loads(_result_text(step2["d-setup-2"]))["status"] == "access_denied"
     assert parts.loaded.loaded() == frozenset()
 
 

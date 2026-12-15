@@ -1316,6 +1316,265 @@
       "topology_edge": "none",
       "wakes_model": "never"
     },
+    "host_invites.create": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/host_invites.create.schema.json",
+      "body_rules": [
+        {
+          "unique": "/body/scope/tools"
+        }
+      ],
+      "class": "request_reply",
+      "description": "Administrator creates a short-lived single-use remote host join invite (key-pinned auto-admit or unpinned Inbox confirm).",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_invites.create.reply.schema.json",
+        "errors": [
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "host_invites.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/host_invites.list.schema.json",
+      "class": "request_reply",
+      "description": "Administrator lists remote host join invites (metadata only, never secrets).",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_invites.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "host_invites.revoke": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/host_invites.revoke.schema.json",
+      "class": "request_reply",
+      "description": "Administrator revokes an unused remote host join invite.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_invites.revoke.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_used",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "host_joins.decide": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/host_joins.decide.schema.json",
+      "body_rules": [
+        {
+          "unique": "/body/approved_scope/tools"
+        }
+      ],
+      "class": "request_reply",
+      "description": "Administrator approves (optionally narrowing scope) or denies a pending remote host join request.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_joins.decide.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "host_joins.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/host_joins.list.schema.json",
+      "class": "request_reply",
+      "description": "List pending and recent remote host join requests for the administrator Inbox or TeamLead review.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_joins.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway",
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "host_joins.recommend": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/host_joins.recommend.schema.json",
+      "class": "request_reply",
+      "description": "TeamLead attaches a read-only recommendation to a pending remote host join without altering keys or requested scope.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/host_joins.recommend.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "hosts.retire": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/hosts.retire.schema.json",
+      "class": "request_reply",
+      "description": "Administrator permanently retires a host, revoking its certificates and NATS keys so tasks can be reassigned immediately.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/hosts.retire.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_retired",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
     "intent.set": {
       "address": "svc.team",
       "admission": {
@@ -6422,7 +6681,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.0",
+  "protocol": "1.1",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",

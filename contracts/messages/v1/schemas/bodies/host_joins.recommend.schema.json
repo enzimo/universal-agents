@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/host_joins.recommend.schema.json",
+  "title": "host_joins.recommend request",
+  "description": "TeamLead attaches a read-only recommendation to a pending remote host join.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "join_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "suggested_decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "narrow",
+        "deny"
+      ]
+    },
+    "summary": {
+      "$ref": "../common.schema.json#/$defs/short_text"
+    },
+    "notes": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "join_id",
+    "suggested_decision",
+    "summary"
+  ],
+  "additionalProperties": false
+}

@@ -42,6 +42,10 @@
           "minimum": 1,
           "maximum": 3600
         },
+        "invite_id": {
+          "description": "Set when an unpinned single-use invite was redeemed and awaits administrator confirmation.",
+          "$ref": "../common.schema.json#/$defs/record_id"
+        },
         "message": {
           "$ref": "../common.schema.json#/$defs/short_text"
         }
@@ -68,7 +72,11 @@
             "team_not_allowed",
             "role_not_allowed",
             "over_limit",
-            "credential_too_large"
+            "credential_too_large",
+            "invite_invalid",
+            "invite_expired",
+            "invite_used",
+            "host_retired"
           ]
         },
         "message": {
