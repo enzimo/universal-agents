@@ -159,9 +159,13 @@ def test_protocol_feature_flags_default_to_inactive() -> None:
 async def test_authority_refuses_remote_joins_renewals_and_approvals_while_keeping_local_hosts_working(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C04 + A4: Remote joins, invites, approvals, and stale approved remote renewals are refused;
+    """C04 + C32 + A4: Remote joins, invites, approvals, and stale approved remote renewals are refused
+    with REMOTE_HOSTS_INACTIVE_MESSAGE; turning REMOTE_HOSTS_ACTIVE on lets the exact same renewal succeed;
     local expected hosts still join and renew normally."""
+    from runtime_settings import protocol_features
+
     authority, layout, _auth_keys, local_keys = _make_authority(tmp_path)
     remote_keys, _ = host_keys.ensure_host_keys(layout, "remote-laptop-1")
 
@@ -238,7 +242,8 @@ async def test_authority_refuses_remote_joins_renewals_and_approvals_while_keepi
     assert "not yet active" in rep_spoof["message"].lower()
     assert "event=remote_host_admission_inactive" in caplog.text
 
-    # 3. Previously approved remote host renewal is refused (_approved_remote_expected returns None)
+    # 3. Previously approved remote host renewal is refused with REMOTE_HOSTS_INACTIVE_MESSAGE when off,
+    #    and succeeds with the exact same well-formed body when REMOTE_HOSTS_ACTIVE is turned on (C32)
     caplog.clear()
     remote_cert_doc = authority.certificate_record(
         CertificateRequest(
@@ -260,22 +265,42 @@ async def test_authority_refuses_remote_joins_renewals_and_approvals_while_keepi
     assert authority._trust is not None
     authority._trust.add(json.dumps(remote_cert_doc).encode("utf-8"), now=NOW)
     remote_cert = authority._trust.store.certificates_of_runtime("inst_d1", "remote-laptop-1")[-1]
+    remote_renew_body = {
+        "certificate_id": remote_cert.certificate_id,
+        "protocol": PROTOCOL,
+        "contract_sha256": authority.contract_sha256,
+        "profile_sha256": remote_cert_doc["body"]["profile_sha256"],
+    }
     rep_renew = await authority.answer_renew(
         _verified_frame(
             "host.renew",
-            {
-                "certificate_id": remote_cert.certificate_id,
-                "protocol": PROTOCOL,
-                "contract_sha256": authority.contract_sha256,
-            },
+            remote_renew_body,
             roles=frozenset({"worker_host"}),
             runtime="remote-laptop-1",
-            idempotency_key="renew-remote-1",
+            idempotency_key="renew-remote-off-1",
             certificate=remote_cert,
         ),
     )
-    assert rep_renew["outcome"] != "ok"
+    assert rep_renew == {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
     assert "event=remote_host_admission_inactive" in caplog.text
+
+    # Same well-formed renewal body succeeds when REMOTE_HOSTS_ACTIVE is turned on
+    monkeypatch.setattr(protocol_features, "REMOTE_HOSTS_ACTIVE", True)
+    try:
+        rep_renew_on = await authority.answer_renew(
+            _verified_frame(
+                "host.renew",
+                remote_renew_body,
+                roles=frozenset({"worker_host"}),
+                runtime="remote-laptop-1",
+                idempotency_key="renew-remote-on-1",
+                certificate=remote_cert,
+            ),
+        )
+        assert rep_renew_on["outcome"] == "ok", rep_renew_on
+        assert "certificate" in rep_renew_on
+    finally:
+        monkeypatch.setattr(protocol_features, "REMOTE_HOSTS_ACTIVE", False)
 
     # 4. Admin host_joins.decide(approve), host_invites.create, and host_joins.recommend are refused
     dec_approve = await authority.answer_host_joins_decide(
@@ -621,9 +646,30 @@ def test_real_cli_commands_refuse_inactive_admission_before_config_load_and_supp
     cfg_path = cfg.save()
     host_keys.ensure_authority_keys(cfg.layout, "inst_cli_d1")
 
+    # C30: Direct-file CLI write commands (retire, deny, revoke, team-links set/revoke) refuse cleanly
+    # instead of editing authority files behind the running authority's back and printing 'ok'.
+    for argv in (
+        ["hosts", "retire", "--config", str(cfg_path), "worker-1"],
+        ["hosts", "deny", "--config", str(cfg_path), "join_1"],
+        ["team-links", "set", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
+        ["team-links", "revoke", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
+        ["federation", "revoke", "--config", str(cfg_path), "inst_peer"],
+        ["external-peers", "revoke", "--config", str(cfg_path), "ext_1"],
+    ):
+        capsys.readouterr()
+        monkeypatch.setattr("sys.argv", ["assistant_cli.py", *argv])
+        with pytest.raises(SystemExit) as exited:
+            assistant_cli.main()
+        assert exited.value.code == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["outcome"] == "not_allowed"
+        assert "running installation authority" in out["message"].lower()
+
     for argv in (
         ["hosts", "list-joins", "--config", str(cfg_path)],
+        ["hosts", "list-invites", "--config", str(cfg_path)],
         ["federation", "list", "--config", str(cfg_path)],
+        ["federation", "list-invites", "--config", str(cfg_path)],
         ["team-links", "list", "--config", str(cfg_path)],
         ["external-peers", "list", "--config", str(cfg_path)],
     ):
@@ -642,19 +688,56 @@ def test_advisory_tools_refuse_cleanly_while_inactive() -> None:
 
 
 def test_docs_and_skill_template_truthfully_document_inactive_status() -> None:
-    """A4 + C05: AGENTS.md, README_ARCHITECTURE.md, permissions.md, and runtime-operations-workflows SKILL.md
-    reflect the inactive status and omit obsolete active-enforcement claims."""
+    """A4 + C05 + C30 + C31 + C33: AGENTS.md, README_ARCHITECTURE.md, permissions.md, SKILL.md,
+    and the .mjs UI modules reflect the exact inactive status, name only the four unenforced
+    runtime components (never calling the three running team_services modules unwired), keep
+    active team_link rules, and stay in sync with runtime_settings.protocol_features."""
     agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     arch_md = (REPO_ROOT / "README_ARCHITECTURE.md").read_text(encoding="utf-8")
     perms_md = (REPO_ROOT / "user_docs_source" / "permissions.md").read_text(encoding="utf-8")
     skill_md = (
         REPO_ROOT / "custom_agents" / "skill_templates" / "runtime-operations-workflows" / "SKILL.md"
     ).read_text(encoding="utf-8")
+    host_joins_mjs = (
+        REPO_ROOT / "assistant_gateway" / "onboarding_web" / "assets" / "host_joins.mjs"
+    ).read_text(encoding="utf-8")
+    federation_links_mjs = (
+        REPO_ROOT / "assistant_gateway" / "onboarding_web" / "assets" / "federation_links.mjs"
+    ).read_text(encoding="utf-8")
 
+    # C31: Exact 4 unenforced components named; running team_services services NOT called unwired
     assert "not yet active" in agents_md.lower()
     assert "remote_hosts_active()" in agents_md and "federation_active()" in agents_md
+    for enforcer in (
+        "RemoteAccessDecider",
+        "HostCustodyWindowGuard",
+        "FederationQuotaTracker",
+        "A2AEdgeAdapter",
+    ):
+        assert enforcer in agents_md
+        assert enforcer in arch_md
+    assert "TeamBlockListPublisher" in agents_md and "TaskAccessListBuilder" in agents_md
+    assert "CustodyWindowRenewalService" in agents_md
+    assert "remain unwired" not in agents_md.lower()
+    assert "remain unwired" not in arch_md.lower()
+    assert "inactive by default" not in arch_md.lower()
+    assert "/audience/team" in agents_md
+    assert "never approve, deny, create invites, or retire hosts" in agents_md
+
+    # C30 + C33: Plain language (no 'unwired' jargon) and accurate routes
     assert "not yet active" in perms_md.lower()
-    assert "not yet active" in skill_md.lower()
-    assert "disabled at admission" in arch_md.lower()
+    assert "unwired" not in REMOTE_HOSTS_INACTIVE_MESSAGE.lower()
+    assert "unwired" not in FEDERATION_INACTIVE_MESSAGE.lower()
+    assert "unwired" not in skill_md.lower()
+    assert "via **Gateway Inbox**" not in skill_md
+    assert "disabled in this release; no setting turns it on" in arch_md.lower()
     assert "assistant_cli/_hosts.py" not in arch_md
     assert "custom_agents/runtime_control_tools.py" not in arch_md
+
+    # C33: Keep JS module flags and notice text strictly synchronized with protocol_features.py
+    expected_remote_js = "true" if remote_hosts_active() else "false"
+    expected_fed_js = "true" if federation_active() else "false"
+    assert f"export const REMOTE_HOSTS_ACTIVE = {expected_remote_js};" in host_joins_mjs
+    assert f'"{REMOTE_HOSTS_INACTIVE_MESSAGE}"' in host_joins_mjs
+    assert f"export const FEDERATION_ACTIVE = {expected_fed_js};" in federation_links_mjs
+    assert f'"{FEDERATION_INACTIVE_MESSAGE}"' in federation_links_mjs

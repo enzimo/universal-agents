@@ -6088,6 +6088,13 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     return InstanceLayout.at(instance_root), partitions
 
 
+_CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE = (
+    "This CLI command cannot safely modify installation authority state directly on disk "
+    "because the running installation authority must sign and publish updates (and revoke certificates). "
+    "Use the running authority's signed API to apply this change; read-only list commands remain available here."
+)
+
+
 def _hosts_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
@@ -6101,72 +6108,25 @@ def _hosts_command(args: argparse.Namespace) -> None:
     if sub in {"approve", "create-invite"} and not remote_hosts_active():
         print(_json.dumps({"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}, indent=2))
         raise SystemExit(1)
+    if sub in {"approve", "deny", "create-invite", "revoke-invite", "retire"}:
+        print(_json.dumps({"outcome": "not_allowed", "message": _CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE}, indent=2))
+        raise SystemExit(1)
 
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
-    from installation_authority.joins import HostJoinStore, validate_scope_bounds
+    from installation_authority.joins import HostJoinStore
 
     cfg = GatewayInstanceConfig.load_saved(args.config)
     authority = load_authority_keys(cfg.layout)
     store = HostJoinStore.open(cfg.layout.trust_authority_dir, authority.installation)
     now = datetime.now(timezone.utc)
-    known_teams = frozenset({cfg.manager.team_id})
     if sub == "list-joins":
         states = [args.status] if args.status else None
         print(_json.dumps(store.list_joins(states=states, now=now), indent=2))
         return
-    if sub in {"approve", "deny"}:
-        outcome, record, msg = store.decide_join(
-            args.join_id,
-            decision=sub,
-            actor_person_id=args.actor,
-            known_teams=known_teams,
-            now=now,
-            note=args.note,
-        )
-        print(_json.dumps({"outcome": outcome, "join": record, "message": msg}, indent=2))
-        if outcome != "ok":
-            raise SystemExit(1)
-        return
-    if sub == "create-invite":
-        scope: dict[str, Any] = {
-            "teams": [args.team],
-            "roles": [args.role],
-            "agent_types": [item.strip() for item in args.agent_types.split(",") if item.strip()],
-            "session_limit": int(args.session_limit),
-            "connection_class": args.connection_class,
-            "deployment": args.deployment,
-        }
-        tools_list = [item.strip() for item in args.tools.split(",") if item.strip()]
-        if tools_list:
-            scope["tools"] = tools_list
-        err = validate_scope_bounds(scope, known_teams=known_teams)
-        if err is not None:
-            print(_json.dumps({"outcome": "invalid_scope", "message": err}, indent=2))
-            raise SystemExit(1)
-        invite, secret = store.create_invite(
-            scope=scope,
-            ttl_seconds=int(args.ttl_seconds),
-            actor_person_id=args.actor,
-            now=now,
-            pinned_public_key_sha256=args.pinned_fingerprint,
-            note=args.note,
-        )
-        print(_json.dumps({"outcome": "ok", "invite": invite, "secret": secret}, indent=2))
-        return
     if sub == "list-invites":
         states = [args.status] if args.status else None
         print(_json.dumps(store.list_invites(states=states, now=now), indent=2))
-        return
-    if sub == "revoke-invite":
-        outcome, invite = store.revoke_invite(args.invite_id, actor_person_id=args.actor, now=now)
-        print(_json.dumps({"outcome": outcome, "invite": invite}, indent=2))
-        if outcome != "ok":
-            raise SystemExit(1)
-        return
-    if sub == "retire":
-        changed = store.mark_host_retired(args.runtime, actor_person_id=args.actor, reason=args.reason, now=now)
-        print(_json.dumps({"outcome": "ok" if changed else "already_retired", "runtime": args.runtime}, indent=2))
         return
 
 
@@ -6180,15 +6140,23 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
     )
 
     if (
-        (args.command == "federation" and args.federation_command in {"approve", "create-invite", "propose"})
-        or (args.command == "external-peers" and args.external_peers_command in {"approve", "propose"})
+        (args.command == "federation" and args.federation_command in {"approve", "create-invite"})
+        or (args.command == "external-peers" and args.external_peers_command == "approve")
     ) and not federation_active():
         print(_json.dumps({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}, indent=2))
         raise SystemExit(1)
 
+    if (
+        (args.command == "federation" and args.federation_command in {"approve", "deny", "revoke", "create-invite", "revoke-invite"})
+        or (args.command == "team-links" and args.team_links_command in {"set", "revoke"})
+        or (args.command == "external-peers" and args.external_peers_command in {"approve", "deny", "revoke"})
+    ):
+        print(_json.dumps({"outcome": "not_allowed", "message": _CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE}, indent=2))
+        raise SystemExit(1)
+
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
-    from installation_authority.federation import FederationStore, validate_federation_scope
+    from installation_authority.federation import FederationStore
 
     cfg = GatewayInstanceConfig.load_saved(args.config)
     authority = load_authority_keys(cfg.layout)
@@ -6198,7 +6166,6 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
         local_authority_public_key=authority.public_key_text,
     )
     now = datetime.now(timezone.utc)
-    known_teams = frozenset({cfg.manager.team_id})
 
     if args.command == "federation":
         sub = args.federation_command
@@ -6206,68 +6173,9 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
             states = [args.status] if args.status else None
             print(_json.dumps(store.list_pairings(states=states), indent=2))
             return
-        if sub in {"approve", "deny"}:
-            outcome, rec, msg = store.decide_pairing(
-                args.pairing_id,
-                decision=sub,
-                actor_person_id=args.actor,
-                now=now,
-                known_teams=known_teams,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "pairing": rec, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
-            return
-        if sub == "revoke":
-            outcome, rec, msg = store.revoke_peer(
-                args.peer,
-                actor_person_id=args.actor,
-                now=now,
-                reason=args.reason,
-            )
-            print(_json.dumps({"outcome": outcome, "peer": args.peer, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
-            return
-        if sub == "create-invite":
-            scope: dict[str, Any] = {
-                "teams": [t.strip() for t in args.teams.split(",") if t.strip()],
-                "kinds": [k.strip() for k in args.kinds.split(",") if k.strip()],
-                "quotas": {
-                    "messages_per_hour": int(args.messages_per_hour),
-                    "max_queued_bytes": int(args.max_queued_bytes),
-                    "max_dead_letter_copies": int(args.max_dlq_copies),
-                },
-            }
-            err = validate_federation_scope(scope, known_teams=known_teams)
-            if err is not None:
-                print(_json.dumps({"outcome": "invalid_scope", "message": err}, indent=2))
-                raise SystemExit(1)
-            inv, secret = store.create_invite(
-                scope=scope,
-                ttl_seconds=int(args.ttl_seconds),
-                actor_person_id=args.actor,
-                now=now,
-                pinned_public_key_sha256=args.pinned_fingerprint,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": "ok", "invite": inv, "secret": secret}, indent=2))
-            return
         if sub == "list-invites":
             states = [args.status] if args.status else None
             print(_json.dumps(store.list_invites(states=states, now=now), indent=2))
-            return
-        if sub == "revoke-invite":
-            outcome, inv, msg = store.revoke_invite(
-                args.invite_id,
-                actor_person_id=args.actor,
-                now=now,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "invite": inv, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
             return
 
     if args.command == "team-links":
@@ -6275,62 +6183,12 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
         if sub == "list":
             print(_json.dumps(store.list_team_links(now=now), indent=2))
             return
-        if sub == "set":
-            kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
-            outcome, link, msg = store.set_team_link(
-                from_team=args.from_team,
-                to_team=args.to_team,
-                kinds=kinds,
-                ttl_seconds=int(args.ttl_seconds),
-                actor_person_id=args.actor,
-                now=now,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "link": link, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
-            return
-        if sub == "revoke":
-            outcome, link, msg = store.revoke_team_link(
-                from_team=args.from_team,
-                to_team=args.to_team,
-                actor_person_id=args.actor,
-                now=now,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "link": link, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
-            return
 
     if args.command == "external-peers":
         sub = args.external_peers_command
         if sub == "list":
             states = [args.status] if args.status else None
             print(_json.dumps(store.list_external_peers(states=states), indent=2))
-            return
-        if sub in {"approve", "deny"}:
-            outcome, rec, msg = store.decide_external_peer(
-                args.peer_id,
-                decision=sub,
-                actor_person_id=args.actor,
-                now=now,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "peer": rec, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
-            return
-        if sub == "revoke":
-            outcome, rec, msg = store.revoke_external_peer(
-                args.peer_id,
-                actor_person_id=args.actor,
-                now=now,
-                note=args.note,
-            )
-            print(_json.dumps({"outcome": outcome, "peer": rec, "message": msg}, indent=2))
-            if outcome != "ok":
-                raise SystemExit(1)
             return
 
 

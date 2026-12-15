@@ -16,12 +16,15 @@ REMOTE_HOSTS_ACTIVE: bool = False
 FEDERATION_ACTIVE: bool = False
 
 REMOTE_HOSTS_INACTIVE_MESSAGE: Final[str] = (
-    "Remote host pairing and joins (Protocol 1.1) are not yet active in this release "
-    "while remote access and custody guards remain unwired."
+    "Remote hosts (Protocol 1.1) are not yet active in this release because workers do not "
+    "enforce remote access or custody checks yet. Run workers on the same machine as the team; "
+    "you can still list earlier requests."
 )
 FEDERATION_INACTIVE_MESSAGE: Final[str] = (
     "Cross-installation federation and external peer pairing (Protocol 1.2) are not yet active "
-    "in this release while runtime quota and external-adapter guards remain unwired."
+    "in this release because runtime quota checks and external adapters are not enabled yet. "
+    "Keep work within this installation (same-installation team links remain available); "
+    "you can still list earlier requests."
 )
 
 

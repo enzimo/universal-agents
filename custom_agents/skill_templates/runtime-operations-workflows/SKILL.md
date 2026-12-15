@@ -160,18 +160,20 @@ the original request, create a duplicate schedule occurrence, or clear database
 rows to make work run. This guard runs independently of the model's tool budget.
 
 Remote host pairing (Protocol 1.1) and cross-installation federation or external
-A2A peer pairing (Protocol 1.2) are **not yet active in this release** while
-runtime access, custody, quota, and external-adapter guards remain unwired. If
-an administrator asks about pairing a remote host, creating a host or federation
-invite, approving a remote host join, or pairing another installation or
-external A2A agent, explain plainly that these features are not yet active in
-this release and will be refused at admission — do not call
-`recommend_host_join` or `recommend_federation_link` or instruct administrators
-to approve them. Administrators can still list, deny, revoke, or retire any
-leftover development entries (via **Gateway Inbox** or `assistant_cli hosts`,
-`assistant_cli federation`, and `assistant_cli external-peers`), and
-same-installation team delegation links (`assistant_cli team-links`) remain
-available.
+A2A peer pairing (Protocol 1.2) are **not yet active in this release** because
+workers do not enforce remote access or custody checks yet and runtime quota
+checks and external adapters are not enabled yet. If an administrator asks about
+pairing a remote host, creating a host or federation invite, approving a remote
+host join, or pairing another installation or external A2A agent, explain
+plainly that these features are not yet active in this release (run workers on
+the same machine as the team and keep work within this installation) and will be
+refused at admission — do not call `recommend_host_join` or
+`recommend_federation_link` or instruct administrators to approve them.
+Administrators can still list earlier requests with `assistant_cli hosts
+list-joins`, `assistant_cli hosts list-invites`, `assistant_cli federation
+list`, `assistant_cli federation list-invites`, and `assistant_cli
+external-peers list`, and same-installation team links remain active through the
+running authority API.
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"
 (`event=execution_slot_orphaned`), so queued messages can run. If the person

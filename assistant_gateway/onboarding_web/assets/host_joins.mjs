@@ -12,7 +12,7 @@ export const HOST_JOINS_API = "/api/web-chat/host-joins";
 export const HOST_INVITES_API = "/api/web-chat/host-invites";
 export const REMOTE_HOSTS_ACTIVE = false;
 export const REMOTE_HOSTS_INACTIVE_NOTICE =
-  "Remote host pairing and joins (Protocol 1.1) are not yet active in this release while remote access and custody guards remain unwired.";
+  "Remote hosts (Protocol 1.1) are not yet active in this release because workers do not enforce remote access or custody checks yet. Run workers on the same machine as the team; you can still list earlier requests.";
 
 function el(doc, tag, className, text) {
   const node = doc.createElement(tag);

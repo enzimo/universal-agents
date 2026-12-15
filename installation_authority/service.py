@@ -3364,7 +3364,20 @@ class InstallationAuthority:
         async with self._issue_lock:
             all_expected = read_expected_hosts(self.layout.trust_expected_hosts_path)
             self._sync_expected_bootstrap_keys(all_expected, now)
-            expected = all_expected.get(certificate.runtime) or self._approved_remote_expected(certificate.runtime)
+            expected = all_expected.get(certificate.runtime)
+            if (
+                expected is None
+                and not remote_hosts_active()
+                and self._joins.approved_host(certificate.runtime) is not None
+            ):
+                self.logger.warning(
+                    "Refusing renewal for previously approved remote host while Protocol 1.1 remote hosts are inactive. "
+                    "event=remote_host_admission_inactive runtime=%s",
+                    certificate.runtime,
+                )
+                return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
+            if expected is None:
+                expected = self._approved_remote_expected(certificate.runtime)
 
             retry_key, body_sha256 = verified.frame.idempotency_key, _body_sha256(body)
             stored = self._ledger.renewal(retry_key, now)

@@ -13,7 +13,7 @@ export const TEAM_LINKS_API = "/api/web-chat/team-links";
 export const EXTERNAL_PEERS_API = "/api/web-chat/external-peers";
 export const FEDERATION_ACTIVE = false;
 export const FEDERATION_INACTIVE_NOTICE =
-  "Cross-installation federation and external peer pairing (Protocol 1.2) are not yet active in this release while runtime quota and external-adapter guards remain unwired.";
+  "Cross-installation federation and external peer pairing (Protocol 1.2) are not yet active in this release because runtime quota checks and external adapters are not enabled yet. Keep work within this installation (same-installation team links remain available); you can still list earlier requests.";
 
 export function formatMatchingCode(code) {
   const clean = String(code || "").trim().toUpperCase();
