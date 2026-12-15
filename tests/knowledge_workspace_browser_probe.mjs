@@ -648,9 +648,28 @@ async function main() {
     await page.locator('[data-testid="revision-diff-view"] button', { hasText: "Back to article" }).click();
     await page.locator('[data-testid="edit-page-btn"]').waitFor();
 
-    // F4: Switching directly from Edit mode on Release process to New page mounts a clean empty editor.
+    // F6 / C111: Entering Edit on Release process must not re-fetch the page (subMode excluded from readPage effect).
+    let releaseReadOnEdit = 0;
+    const onReleaseRead = req => {
+      if (
+        req.method() === "GET" &&
+        req.url().includes("/api/web-chat/knowledge/pages/team/release-process?")
+      ) {
+        releaseReadOnEdit += 1;
+      }
+    };
+    page.on("request", onReleaseRead);
     await page.click('[data-testid="edit-page-btn"]');
     await page.waitForSelector('[data-testid="editor-title-input"]');
+    await page.waitForTimeout(150);
+    page.off("request", onReleaseRead);
+    assert.equal(
+      releaseReadOnEdit,
+      0,
+      `F6 regression: opening Edit triggered ${releaseReadOnEdit} extra readPage request(s)`,
+    );
+
+    // F4: Switching directly from Edit mode on Release process to New page mounts a clean empty editor.
     assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "Release process");
     await page.click('[data-testid="new-page-btn"]');
     await page.waitForSelector('[data-testid="editor-slug-input"]');
@@ -662,6 +681,87 @@ async function main() {
     );
     await page.locator('[data-testid="page-editor"] button', { hasText: "Cancel" }).click();
     await page.waitForSelector('[data-testid="article-reader"]');
+
+    // F6 / C111: Delayed editor save and archive completions stay guarded when navigating away,
+    // while re-clicking the same active page during archive still applies the archived result.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Rollback plan" }).waitFor();
+
+    // (a) Delayed save while navigating away to Home must not yank the user back to Rollback plan.
+    const rollbackSaveUrl = "**/api/web-chat/knowledge/pages/team/rollback-plan/save";
+    await page.route(rollbackSaveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="tiptap-editor-content"]');
+    await page.locator('[data-testid="tiptap-editor-content"]').click();
+    await page.keyboard.type(" Verify checkpoints.");
+    const delayedSaveResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/save"));
+    await page.click('[data-testid="save-page-btn"]');
+    page.once("dialog", async dialog => {
+      await dialog.accept();
+    });
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    await delayedSaveResp;
+    await page.waitForTimeout(150);
+    await page.unroute(rollbackSaveUrl);
+    assert.equal(
+      await page.locator('[data-testid="article-title"]').innerText(),
+      "Home",
+      "C111 regression: late editor save yanked reader away from Home",
+    );
+    assert.ok(page.url().includes("page=home"), `Expected URL to remain on Home, got ${page.url()}`);
+
+    // (b) Delayed archive while navigating away to Home must leave Home untouched.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Rollback plan" }).waitFor();
+    const rollbackArchiveUrl = "**/api/web-chat/knowledge/pages/team/rollback-plan/archive";
+    await page.route(rollbackArchiveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="archive-page-btn"]');
+    const delayedArchiveAwayResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/archive"));
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    await delayedArchiveAwayResp;
+    await page.waitForTimeout(150);
+    await page.unroute(rollbackArchiveUrl);
+    assert.equal(
+      await page.locator('[data-testid="article-title"]').innerText(),
+      "Home",
+      "F6 regression: late archive overwrote Home",
+    );
+    assert.ok(page.url().includes("page=home"), `Expected URL to remain on Home after late archive, got ${page.url()}`);
+    assert.equal(
+      await page.locator('[data-testid="article-reader"]').innerText().then(t => t.includes("This page is archived.")),
+      false,
+      "F6 regression: Home rendered archived banner from Rollback plan",
+    );
+
+    // Restore Rollback plan so Wiki Health sees [[rollback-plan]] resolved, and verify C111(2):
+    // clicking the same open page in the sidebar during a delayed archive still shows the archived result.
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=rollback-plan`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    await page.click('[data-testid="restore-page-btn"]');
+    await page.waitForSelector('[data-testid="edit-page-btn"]');
+
+    await page.route(rollbackArchiveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="archive-page-btn"]');
+    const delayedArchiveSameResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/archive"));
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await delayedArchiveSameResp;
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    await page.unroute(rollbackArchiveUrl);
+    await page.click('[data-testid="restore-page-btn"]');
+    await page.waitForSelector('[data-testid="edit-page-btn"]');
 
     // F2: Archived page shows Restore on current revision, and hides Restore on historical revision r1.
     await page.goto(`${preview.baseUrl}/knowledge?space=team&page=retired-runbook`, { waitUntil: "load" });
@@ -675,7 +775,7 @@ async function main() {
     );
     assert.equal(await page.locator('[data-testid="restore-page-btn"]').count(), 0, "F2 regression: Restore button must be hidden on historical view of archived page");
 
-    checks.push("A4.5/F2/F4/F5: Ctrl+K switcher, visual revision diff (including from historical view), clean Edit->Create reset, and archived historical Restore guard");
+    checks.push("A4.5/F2/F4/F5/F6: Ctrl+K switcher, visual revision diff, clean Edit->Create reset, Edit/save/archive race guards, and archived historical Restore guard");
 
     // --- 6. Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid, Font, Width) (C99.5) ---
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
@@ -730,21 +830,84 @@ async function main() {
     assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
     checks.push("A4.7: Wiki Health dashboard verified before and after broken-link fix with sample findings");
 
-    // --- 7b. Create a page with a spaced page name ('Release Notes') and verify slugification + clean open (C101) ---
+    // --- 7b. Create a page with a spaced page name ('Release Notes'), multi-line Mermaid @{...}, and blocked img spellings (C101, C109) ---
+    const mermaidImageRequests = [];
+    const onMermaidImgReq = req => {
+      if (req.url().includes("probe-mermaid-img-")) {
+        mermaidImageRequests.push(req.url());
+      }
+    };
+    page.on("request", onMermaidImgReq);
     await page.click('[data-testid="new-page-btn"]');
     await page.waitForSelector('[data-testid="page-editor"]');
     await page.fill('[data-testid="editor-title-input"]', "Release Notes");
     await page.fill('[data-testid="editor-slug-input"]', "Release Notes");
-    await page.locator('[data-testid="tiptap-editor-content"]').click();
-    await page.keyboard.type("Summary of shipped changes.");
+    await page.click('[data-testid="toggle-raw-markdown"]');
+    await page.waitForSelector('[data-testid="raw-markdown-textarea"]');
+    const releaseNotesMd = [
+      "Summary of shipped changes.",
+      "",
+      "```mermaid",
+      '%%%%{x}%%{init: {"look": "handDrawn"}}%%',
+      "flowchart TD",
+      "  A@{",
+      "    shape: rect",
+      '    label: "Multi line node"',
+      "  }",
+      '  B@{ "\\x69mg": "/knowledge-assets/probe-mermaid-img-1.png" }',
+      '  C@{ ? img : "/knowledge-assets/probe-mermaid-img-2.png" }',
+      "  D@{",
+      "    img:",
+      '      "/knowledge-assets/probe-mermaid-img-3.png"',
+      "  }",
+      "  A --> B --> C --> D",
+      "```",
+    ].join("\n");
+    await page.fill('[data-testid="raw-markdown-textarea"]', releaseNotesMd);
     await page.click('[data-testid="save-page-btn"]');
+    // Preview's simple "@" heuristic flags `A@{` as a review_required email check; confirm once.
+    const errorsBeforeReviewConfirm = consoleErrors.length;
+    await page.waitForSelector('[data-testid="save-anyway-btn"]');
+    await page.click('[data-testid="save-anyway-btn"]');
     await page.waitForSelector('[data-testid="article-reader"]');
+    if (
+      consoleErrors.length === errorsBeforeReviewConfirm + 1 &&
+      consoleErrors[errorsBeforeReviewConfirm].includes("409")
+    ) {
+      consoleErrors.pop();
+    }
     assert.equal(await page.locator('[data-testid="article-title"]').innerText(), "Release Notes");
     const createdBody = await page.locator('[data-testid="article-body"]').innerText();
     assert.ok(
       createdBody.includes("Summary of shipped changes.") && !createdBody.includes("does not exist yet"),
       `C101 regression: newly created spaced page name did not open cleanly: ${createdBody}`,
     );
+    await page.waitForSelector('[data-testid="article-body"] svg');
+    await page.waitForTimeout(150);
+    page.off("request", onMermaidImgReq);
+    const multiLineMermaidResult = await page.evaluate(() => {
+      const svg = document.querySelector('[data-testid="article-body"] svg');
+      const bodyText = document.querySelector('[data-testid="article-body"]')?.textContent || "";
+      return {
+        hasSvg: Boolean(svg),
+        svgText: svg ? svg.textContent || "" : "",
+        imageTagCount: svg ? svg.querySelectorAll("image, feImage").length : -1,
+        hasErrorFallback: bodyText.includes("Could not render Mermaid diagram"),
+      };
+    });
+    assert.equal(multiLineMermaidResult.hasSvg, true, "C109 regression: multi-line @{...} Mermaid diagram did not render SVG");
+    assert.equal(multiLineMermaidResult.hasErrorFallback, false, "C109 regression: multi-line @{...} Mermaid fell back to error state");
+    assert.ok(
+      multiLineMermaidResult.svgText.includes("Multi line node"),
+      `C109 regression: multi-line node label missing from rendered SVG: ${multiLineMermaidResult.svgText}`,
+    );
+    assert.equal(multiLineMermaidResult.imageTagCount, 0, "C109 regression: rendered SVG contained image/feImage");
+    assert.deepEqual(
+      mermaidImageRequests,
+      [],
+      `C109 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
+    );
+    checks.push("C109/F7: Real Chromium Mermaid renders multi-line @{...} node metadata cleanly with zero image requests for escaped/explicit/multiline img");
 
     // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
     await page.click('[data-testid="export-menu-btn"]');

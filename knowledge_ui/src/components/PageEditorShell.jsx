@@ -46,6 +46,14 @@ export function PageEditorShell({
   const [loadingLatest, setLoadingLatest] = useState(false);
 
   const editorFlushRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isDirty =
     title !== initialSnapshot.title ||
@@ -73,13 +81,15 @@ export function PageEditorShell({
     setLoadingLatest(true);
     try {
       const res = await apiClient.readPage(space, initialPage.page);
+      if (!mountedRef.current) return;
       if (res?.page) {
         setLatestPage(res.page);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMessage(formatRefusalMessage(err, "Could not load the latest version."));
     } finally {
-      setLoadingLatest(false);
+      if (mountedRef.current) setLoadingLatest(false);
     }
   }
 
@@ -141,18 +151,23 @@ export function PageEditorShell({
         });
       }
       if (res?.page) {
+        if (!mountedRef.current) {
+          onSaved?.(res.page, { detached: true });
+          return;
+        }
         setEditorVisualDirty(false);
         onDirtyChange?.(false);
-        onSaved?.(res.page);
+        onSaved?.(res.page, { detached: false });
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       const code = String(err?.code || "");
       const payloadFlags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
       setErrorCode(code);
       setErrorMessage(formatRefusalMessage(err, "The page was not saved."));
       setFlags(Array.isArray(payloadFlags) ? payloadFlags : []);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }
 

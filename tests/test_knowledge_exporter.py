@@ -1814,3 +1814,5 @@ def test_overwrite_retains_backup_on_concurrent_user_note_and_carries_latest_obs
     assert (backups[0] / "my-unsaved-note.md").read_text(encoding="utf-8") == "Important user draft"
     assert "knowledge_export_backup_retained" in caplog.text
     assert "my-unsaved-note.md" in caplog.text
+    assert "Move any files you want to keep into" in caplog.text
+    assert f"then delete {backups[0]}" in caplog.text

@@ -221,17 +221,55 @@ test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, pr
   const midDirectiveAndImg = [
     "flowchart LR",
     '  %%{init: {"themeCSS": "body { display: none; }", "fontFamily": "Evil"}}%%',
+    '  %%%%{x}%%{init: {"look": "handDrawn"}}%%',
     '  A@{ img: "https://evil.example/beacon.png", label: "Service A" } --> B@{ img: \'https://evil.example/b.png\' }',
     '  C@{ shape: rect, label: "Safe C" } --> D["Literal img: ok"]',
+    '  E@{ "\\x69mg": "https://evil.example/escaped.png" } --> F@{ ? img : "https://evil.example/explicit.png" }',
+    "  G@{",
+    "    img:",
+    '      "https://evil.example/multiline-img.png"',
+    "  } --> H@{ label: it's, img: \"https://evil.example/apostrophe.png\" }",
+    '  I@{ shape: rect, label: "a; img: none" } --> J@@{ img: "x" }{ img: "https://evil.example/nested.png" }',
   ].join("\n");
 
   const cleaned = prepareMermaidSource(midDirectiveAndImg);
   assert.ok(!cleaned.includes("themeCSS"), `Mid-diagram directive leaked: ${cleaned}`);
+  assert.ok(!cleaned.includes("handDrawn"), `Assembled directive leaked: ${cleaned}`);
   assert.ok(!cleaned.includes("%%{"), `Directive marker leaked: ${cleaned}`);
   assert.ok(!cleaned.includes("evil.example"), `Mermaid @{ img } URL leaked: ${cleaned}`);
-  assert.ok(cleaned.includes('label: "Service A"'), `Expected non-img metadata preserved: ${cleaned}`);
-  assert.ok(cleaned.includes('C@{ shape: rect, label: "Safe C" }'), `Expected safe shape metadata preserved: ${cleaned}`);
+  assert.ok(cleaned.includes("A --> B"), `Expected image-bearing @{...} blocks dropped cleanly: ${cleaned}`);
+  assert.ok(cleaned.includes('C@{ shape: rect, label: "Safe C" }'), `Expected safe shape metadata preserved verbatim: ${cleaned}`);
   assert.ok(cleaned.includes('D["Literal img: ok"]'), `Expected plain label untouched: ${cleaned}`);
+  assert.ok(cleaned.includes("E --> F"), `Expected escaped/explicit img @{...} blocks dropped: ${cleaned}`);
+  assert.ok(cleaned.includes("G --> H"), `Expected multiline/apostrophe img @{...} blocks dropped: ${cleaned}`);
+  assert.ok(cleaned.includes("I --> J"), `Expected quoted-img and nested @{...} blocks dropped cleanly: ${cleaned}`);
+
+  // C109: Multi-line @{...} metadata without img stays byte-for-byte identical so YAML indentation stays valid.
+  const multiLineSafe = [
+    "flowchart TD",
+    "  A@{",
+    "    shape: rect",
+    '    label: "Multi line node"',
+    "  }",
+    "  A --> B",
+  ].join("\n");
+  assert.equal(prepareMermaidSource(multiLineSafe), multiLineSafe);
+
+  // Assembled directive ahead of YAML front matter cannot hide a `config:` block.
+  const assembledBeforeFrontMatter = [
+    '%%%%{x}%%{init: {"look": "handDrawn"}}%%',
+    "---",
+    "title: Kept Title",
+    "config:",
+    "  securityLevel: loose",
+    "---",
+    "flowchart TD",
+    "  A --> B",
+  ].join("\n");
+  const cleanedFront = prepareMermaidSource(assembledBeforeFrontMatter);
+  assert.ok(!cleanedFront.includes("handDrawn") && !cleanedFront.includes("securityLevel"));
+  assert.ok(cleanedFront.includes("title: Kept Title"));
+  assert.ok(cleanedFront.includes("flowchart TD\n  A --> B"));
 
   const svgWithImagesAndLinks = [
     '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">',

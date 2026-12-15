@@ -81,23 +81,21 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     revision: initialLoc.revision,
   });
   activeNavRef.current = { view, space, slug: selectedSlug, revision: selectedRevision };
-  const navTokenRef = useRef(0);
   const latestActionRef = useRef(0);
 
   const markNavigation = useCallback(nextNav => {
-    navTokenRef.current += 1;
     latestActionRef.current += 1;
     activeNavRef.current = nextNav;
     setActionBusy(false);
   }, []);
 
-  const isSameActiveArticle = useCallback((navToken, targetSpace, targetSlug) => {
-    return (
-      navTokenRef.current === navToken &&
-      activeNavRef.current.view === "article" &&
-      activeNavRef.current.space === targetSpace &&
-      activeNavRef.current.slug === targetSlug
-    );
+  const isSameActiveArticle = useCallback((targetSpace, targetSlug, expectedRevision = null) => {
+    if (activeNavRef.current.view !== "article") return false;
+    if (activeNavRef.current.space !== targetSpace) return false;
+    if (activeNavRef.current.slug !== targetSlug) return false;
+    if (subModeRef.current === "create" || subModeRef.current === "edit") return false;
+    const currentRev = activeNavRef.current.revision ?? null;
+    return currentRev === null || (expectedRevision !== null && currentRev === expectedRevision);
   }, []);
 
   const handleEditorDirtyChange = useCallback(dirty => {
@@ -116,8 +114,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     if (info?.reason === "person_changed") {
       // Unmount the entire workspace immediately so no views, topbar name,
       // proposal lists, or background timers survive an account switch (C69, C72).
-      navTokenRef.current += 1;
       latestActionRef.current += 1;
+      activeNavRef.current = { view: "none", space: "", slug: "", revision: null };
+      subModeRef.current = "read";
       previewCacheRef.current.clear();
       editorDirtyRef.current = false;
       setActionBusy(false);
@@ -426,7 +425,6 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   const handleArchive = useCallback(async () => {
     if (!page) return;
-    const navToken = navTokenRef.current;
     const targetSpace = page.space;
     const targetSlug = page.page;
     const targetTitle = page.title;
@@ -438,11 +436,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
+      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
       if (res?.page) setPage(res.page);
       setStatusNotice(`Archived "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+      if (isSameActiveArticle(targetSpace, targetSlug)) {
         setPageError(formatRefusalMessage(err, "The page was not archived."));
       }
     } finally {
@@ -455,7 +453,6 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     const isHistorical =
       Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
     if (isHistorical) return;
-    const navToken = navTokenRef.current;
     const targetSpace = page.space;
     const targetSlug = page.page;
     const targetTitle = page.title;
@@ -471,12 +468,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         base_revision: page.revision,
       });
       setListTick(t => t + 1);
-      if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
+      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
       if (res?.page) setPage(res.page);
       setDirStatus("active");
       setStatusNotice(`Restored "${targetTitle}".`);
     } catch (err) {
-      if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+      if (isSameActiveArticle(targetSpace, targetSlug)) {
         setPageError(formatRefusalMessage(err, "The page was not restored."));
       }
     } finally {
@@ -487,9 +484,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const handleRevert = useCallback(
     async targetRevision => {
       if (!page) return;
-      const navToken = navTokenRef.current;
       const targetSpace = page.space;
       const targetSlug = page.page;
+      const startedRevision = activeNavRef.current.revision ?? null;
       const actionId = ++latestActionRef.current;
       setActionBusy(true);
       setPageError("");
@@ -499,15 +496,16 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           base_revision: page.revision,
         });
         setListTick(t => t + 1);
-        if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
+        if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
         const nextPage = res?.page || page;
         setPage(nextPage);
         setSelectedRevision(null);
+        subModeRef.current = "read";
         setSubMode("read");
         pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
         setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
       } catch (err) {
-        if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+        if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
           setPageError(formatRefusalMessage(err, "The page was not reverted."));
         }
       } finally {
@@ -756,8 +754,16 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               apiClient={apiClient}
               VisualEditorComponent={VisualEditorComponent}
               onDirtyChange={handleEditorDirtyChange}
-              onSaved={savedPage => {
+              onSaved={(savedPage, { detached = false } = {}) => {
+                setListTick(t => t + 1);
                 const nextSpace = savedPage.space || space;
+                if (detached || (subModeRef.current !== "edit" && subModeRef.current !== "create")) {
+                  if (isSameActiveArticle(nextSpace, savedPage.page)) {
+                    setPage(savedPage);
+                  }
+                  return;
+                }
+                const wasEdit = subModeRef.current === "edit";
                 subModeRef.current = "read";
                 markNavigation({
                   view: "article",
@@ -771,11 +777,10 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
                 setSelectedSlug(savedPage.page);
                 setSelectedRevision(null);
                 setSubMode("read");
-                setListTick(t => t + 1);
                 setStatusNotice(`Saved "${savedPage.title}".`);
                 pushUrl(
                   { view: "article", space: nextSpace, page: savedPage.page, revision: null },
-                  { replace: subMode === "edit" },
+                  { replace: wasEdit },
                 );
               }}
               onCancel={() => {
@@ -790,7 +795,10 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             <RevisionDiffView
               page={page}
               apiClient={apiClient}
-              onClose={() => setSubMode("read")}
+              onClose={() => {
+                subModeRef.current = "read";
+                setSubMode("read");
+              }}
               onOpenRevision={rev => openPage(page.space, page.page, rev)}
               onRevert={handleRevert}
               actionBusy={actionBusy}
@@ -833,7 +841,10 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               previewCacheRef={previewCacheRef}
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
               onCreateMissingPage={openCreateMissingPage}
-              onEdit={() => setSubMode("edit")}
+              onEdit={() => {
+                subModeRef.current = "edit";
+                setSubMode("edit");
+              }}
               onOpenHistory={() => {
                 if (selectedRevision !== null) {
                   setSelectedRevision(null);
@@ -842,6 +853,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
                     { replace: true },
                   );
                 }
+                subModeRef.current = "history";
                 setSubMode("history");
               }}
               onArchive={handleArchive}

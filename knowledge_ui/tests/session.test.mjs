@@ -694,3 +694,150 @@ test("cross-tab account switch after 401 expiry blocks counts, reads, exports, a
     assert.equal(unauthorized[1].reason, "person_changed");
   }
 });
+
+test("cross-tab switch via enrollment or unbound session keeps bound person and locks with person_changed (F1, C108)", async () => {
+  // Sequence A: Bob starts invitation enrollment (answer names Bob's canonical_user_id) while Alice's tab polls.
+  // Sequence B: An enrollment answer without canonical_user_id arrives in between, then Bob finishes enrollment.
+  // Sequence C: An unbound session (user_bound: false) arrives in between, then Bob signs in.
+  const sequences = [
+    {
+      name: "enrollment_naming_bob",
+      intermediateSession: {
+        permanent_token_required: true,
+        canonical_user_id: "person-bob",
+        display_name: "Bob",
+        user_bound: true,
+        permission_csrf_token: "csrf-bob-enroll",
+      },
+      locksImmediately: true,
+    },
+    {
+      name: "enrollment_without_person_id",
+      intermediateSession: {
+        permanent_token_required: true,
+        canonical_user_id: "",
+        display_name: "",
+        user_bound: false,
+        permission_csrf_token: "",
+      },
+      intermediateReason: "enrollment_required",
+      intermediateStatus: 401,
+      locksImmediately: false,
+    },
+    {
+      name: "unbound_session_in_between",
+      intermediateSession: {
+        permanent_token_required: false,
+        canonical_user_id: null,
+        display_name: "Guest",
+        user_bound: false,
+        permission_csrf_token: "csrf-guest",
+      },
+      intermediateReason: "not_registered",
+      intermediateStatus: 403,
+      locksImmediately: false,
+    },
+  ];
+
+  for (const seq of sequences) {
+    let phase = "alice";
+    const unauthorized = [];
+    let restoredCount = 0;
+    const postSwitchUrls = [];
+
+    const client = createKnowledgeApiClient({
+      onUnauthorized: info => unauthorized.push(info),
+      onSessionRestored: () => {
+        restoredCount += 1;
+      },
+      fetchImpl: async url => {
+        if (phase === "intermediate" || phase === "bob") {
+          postSwitchUrls.push(url);
+        }
+        if (url === "/api/web-chat/session") {
+          if (phase === "expired") {
+            return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+          }
+          if (phase === "alice") {
+            return jsonResponse({
+              canonical_user_id: "person-alice",
+              display_name: "Alice",
+              user_bound: true,
+              permission_csrf_token: "csrf-alice",
+            });
+          }
+          if (phase === "intermediate") {
+            return jsonResponse(seq.intermediateSession);
+          }
+          return jsonResponse({
+            canonical_user_id: "person-bob",
+            display_name: "Bob",
+            user_bound: true,
+            permission_csrf_token: "csrf-bob",
+          });
+        }
+        if (url === "/api/web-chat/knowledge/access") {
+          return jsonResponse({ status: "ok", enabled: true });
+        }
+        if (url === "/api/web-chat/sessions") {
+          if (phase === "expired") return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+          return jsonResponse({ sessions: [{ session_key: phase === "alice" ? "web:alice" : "web:bob" }] });
+        }
+        if (phase === "expired") {
+          return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+        }
+        return jsonResponse({ status: "ok", pending_proposals: 99, page: { space: "personal", page: "notes", body: "bob private" } });
+      },
+    });
+
+    const boot = await client.bootstrap();
+    assert.equal(boot.status, "ready");
+
+    // 1. Alice's session expires on a counts poll.
+    phase = "expired";
+    await assert.rejects(() => client.counts(), err => err.status === 401);
+    assert.equal(unauthorized.length, 1);
+    assert.equal(unauthorized[0].reason, "session_expired");
+
+    // 2. Intermediate step occurs in another tab while Alice's tab polls counts().
+    phase = "intermediate";
+    if (seq.locksImmediately) {
+      await assert.rejects(
+        () => client.counts(),
+        err => err.status === 403 && err.code === "person_changed",
+        `Expected immediate person_changed for ${seq.name}`,
+      );
+    } else {
+      await assert.rejects(
+        () => client.counts(),
+        err => err.status === seq.intermediateStatus && err.code === seq.intermediateReason,
+        `Expected ${seq.intermediateReason} for ${seq.name}`,
+      );
+    }
+
+    // 3. Bob completes sign-in; counts, readPage, and savePage MUST all refuse with person_changed.
+    phase = "bob";
+    await assert.rejects(
+      () => client.counts(),
+      err => err.status === 403 && err.code === "person_changed",
+      `Expected person_changed on counts for ${seq.name}`,
+    );
+    await assert.rejects(
+      () => client.readPage("personal", "notes"),
+      err => err.status === 403 && err.code === "person_changed",
+      `Expected person_changed on readPage for ${seq.name}`,
+    );
+    await assert.rejects(
+      () => client.savePage("team", "ops", { title: "Ops", body: "alice draft", base_revision: 1 }),
+      err => err.status === 403 && err.code === "person_changed",
+      `Expected person_changed on savePage for ${seq.name}`,
+    );
+
+    assert.ok(
+      postSwitchUrls.length > 0 && postSwitchUrls.every(u => u === "/api/web-chat/session"),
+      `Expected only /api/web-chat/session after switch for ${seq.name}, saw: ${postSwitchUrls.join(", ")}`,
+    );
+    assert.equal(restoredCount, 0, `Expected onSessionRestored never to fire for ${seq.name}`);
+    assert.equal(unauthorized[unauthorized.length - 1].reason, "person_changed");
+  }
+});

@@ -220,24 +220,26 @@ function stripConfigFromFrontMatter(blockBody) {
   return kept.join("\n");
 }
 
-const MERMAID_IMG_ENTRY_RE =
-  /(?:^|([,\n;]))[ \t]*(?:img|"img"|'img')[ \t]*:[ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\n;}]+)[ \t]*(?=,|\n|;|$)/gi;
+// Any `@{...}` block containing `img` (any case), a backslash escape (e.g. `"\x69mg"`),
+// or a YAML explicit-key `?` marker is dropped as a whole rather than edited, while
+// safe single-line and multi-line `@{...}` blocks are preserved byte for byte (F7, C109).
+const MERMAID_UNSAFE_NODE_META_RE = /img|\\|(?:^|[\n,{;])[ \t]*\?(?:\s|$)/i;
 
 function findMatchingBraceEnd(source, openBraceIdx) {
   let depth = 0;
-  let quote = "";
+  let inDoubleQuote = false;
   for (let i = openBraceIdx; i < source.length; i += 1) {
     const ch = source[i];
-    if (quote) {
+    if (inDoubleQuote) {
       if (ch === "\\" && i + 1 < source.length) {
         i += 1;
         continue;
       }
-      if (ch === quote) quote = "";
+      if (ch === '"') inDoubleQuote = false;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
+    if (ch === '"') {
+      inDoubleQuote = true;
       continue;
     }
     if (ch === "{") {
@@ -251,45 +253,71 @@ function findMatchingBraceEnd(source, openBraceIdx) {
 }
 
 function stripMermaidNodeImages(source) {
-  if (!source.includes("@{")) return source;
-  let out = "";
-  let cursor = 0;
-  while (cursor < source.length) {
-    const start = source.indexOf("@{", cursor);
-    if (start === -1) {
-      out += source.slice(cursor);
-      break;
+  let current = source;
+  for (;;) {
+    if (!current.includes("@{")) return current;
+    let out = "";
+    let cursor = 0;
+    let changed = false;
+    while (cursor < current.length) {
+      const start = current.indexOf("@{", cursor);
+      if (start === -1) {
+        out += current.slice(cursor);
+        break;
+      }
+      let end = findMatchingBraceEnd(current, start + 1);
+      if (end === -1) {
+        const fallbackEnd = current.indexOf("}", start + 2);
+        if (
+          fallbackEnd !== -1 &&
+          MERMAID_UNSAFE_NODE_META_RE.test(current.slice(start + 2, fallbackEnd))
+        ) {
+          out += current.slice(cursor, start);
+          cursor = fallbackEnd + 1;
+          changed = true;
+          continue;
+        }
+        out += current.slice(cursor);
+        break;
+      }
+      out += current.slice(cursor, start);
+      const inner = current.slice(start + 2, end);
+      if (MERMAID_UNSAFE_NODE_META_RE.test(inner)) {
+        changed = true;
+      } else {
+        // Keep safe `@{...}` metadata byte for byte (preserving multi-line YAML indentation).
+        out += current.slice(start, end + 1);
+      }
+      cursor = end + 1;
     }
-    const end = findMatchingBraceEnd(source, start + 1);
-    if (end === -1) {
-      out += source.slice(cursor);
-      break;
-    }
-    out += source.slice(cursor, start);
-    const inner = source.slice(start + 2, end);
-    const cleaned = inner
-      .replace(MERMAID_IMG_ENTRY_RE, "")
-      .replace(/^[ \t]*[,;]+[ \t]*/gm, "")
-      .replace(/,[ \t]*(?=,|$)/g, "")
-      .trim();
-    if (cleaned) {
-      out += `@{ ${cleaned} }`;
-    }
-    cursor = end + 1;
+    if (!changed || out === current) return out;
+    current = out;
   }
-  return out;
+}
+
+function stripMermaidDirectives(source) {
+  let current = source;
+  for (;;) {
+    const next = current
+      .replace(/^[ \t]*%%\{[\s\S]*?\}%%[ \t]*(?:\n|$)/gm, "")
+      .replace(/%%\{[\s\S]*?\}%%/g, "");
+    if (next === current) return current;
+    current = next;
+  }
 }
 
 /**
- * Prepares a render-only copy of a Mermaid diagram by stripping the `config:`
- * section (unquoted, quoted, or flow-style) from a leading YAML front-matter
- * block (keeping `title:` and other metadata), stripping `%%{...}%%` directives
- * anywhere in the diagram, and stripping `img:` properties from Mermaid v11
- * `@{...}` node metadata so Mermaid cannot initiate pre-sanitization Image loads
- * (C04, C58, C63, F7). Never modifies stored Markdown.
+ * Prepares a render-only copy of a Mermaid diagram by stripping `%%{...}%%`
+ * directives anywhere in the diagram (iterated to fixed point so nested markers
+ * cannot reassemble a directive), stripping the `config:` section (unquoted,
+ * quoted, or flow-style) from a leading YAML front-matter block (keeping
+ * `title:` and other metadata), and dropping Mermaid v11 `@{...}` node metadata
+ * blocks that may carry `img` while leaving safe single-line and multi-line
+ * `@{...}` blocks untouched byte for byte (C04, C58, C63, F7, C109).
+ * Never modifies stored Markdown.
  */
 export function prepareMermaidSource(source) {
-  let rest = String(source ?? "").replace(/\r\n?/g, "\n");
+  let rest = stripMermaidDirectives(String(source ?? "").replace(/\r\n?/g, "\n"));
   let preservedFrontMatter = "";
 
   for (;;) {
@@ -298,7 +326,7 @@ export function prepareMermaidSource(source) {
       rest = trimmedStart;
       continue;
     }
-    if (!preservedFrontMatter && (rest.startsWith("---\n") || rest.startsWith("--- \n"))) {
+    if (!preservedFrontMatter && /^---[ \t]*\n/.test(rest)) {
       const firstNewline = rest.indexOf("\n");
       const endMatch = /\n---[ \t]*(?:\n|$)/.exec(rest);
       if (endMatch) {
@@ -311,17 +339,8 @@ export function prepareMermaidSource(source) {
         continue;
       }
     }
-    const directiveMatch = /^[ \t]*%%\{[\s\S]*?\}%%[ \t]*(?:\n|$)/.exec(rest);
-    if (directiveMatch) {
-      rest = rest.slice(directiveMatch[0].length);
-      continue;
-    }
     break;
   }
-  // Strip any mid-diagram %%{...}%% directives and @{ img: ... } node metadata (F7).
-  rest = rest
-    .replace(/^[ \t]*%%\{[\s\S]*?\}%%[ \t]*(?:\n|$)/gm, "")
-    .replace(/%%\{[\s\S]*?\}%%/g, "");
   rest = stripMermaidNodeImages(rest);
   return `${preservedFrontMatter}${rest.trim()}`.trim();
 }

@@ -329,7 +329,7 @@ revisions, notes, and proposals open and save directly in Web Chat without trunc
 
 #### The Knowledge workspace
 
-Open `/knowledge` (or select **Open workspace** from **Settings → Knowledge**) for a standalone,
+Open `/knowledge` (or select **Open Knowledge workspace** on the **Knowledge** page of Web Chat) for a standalone,
 distraction-free reading and writing view alongside `/webchat?view=knowledge`. It uses your
 existing Web Chat sign-in session, renders everything locally with no external network requests,
 and supports every page, history, note, and proposal workflow from the classic view.
@@ -357,13 +357,14 @@ and supports every page, history, note, and proposal workflow from the classic v
 - **Wiki Health**: open **Wiki Health** from the sidebar or `Cmd/Ctrl+K` to scan **Team**,
   **Personal**, or **All spaces** for broken `[[wikilinks]]` (with one-click **Create page**),
   orphan pages, stale pages (180 or more days without updates), open notes, and frozen pages.
-  Scans check up to 500 pages and keep a cached snapshot for up to 60 seconds; saving, creating,
-  archiving, reverting, or adding a note clears the cache automatically, and **Refresh** runs a
-  fresh scan at any time.
+  Scans check up to 500 pages and keep a cached snapshot for up to 60 seconds. Changes made in the
+  browser (saving, creating, archiving, reverting, or adding a note) clear the snapshot
+  automatically; changes made by agents appear after at most 60 seconds, or right away when you
+  select **Refresh**.
 - **Browser ZIP export and limits**: select **Export** in the sidebar (or from `Cmd/Ctrl+K`) to
   download a ZIP archive of your current space as an **Obsidian / Quiet Markdown vault** or an
   **Offline static HTML wiki**. Browser exports are capped at **200 pages**, **50 MiB**
-  uncompressed, and up to the **20 newest open notes** per page, and omit full revision history.
+  uncompressed, and up to the **5 newest open notes** per page, and omit full revision history.
   If your knowledge base is larger, if you need every open note, or if you want full revision
   history (`--include-history`), use the offline command-line exporter below.
 
@@ -423,7 +424,10 @@ command as the owner of the instance files or mount the data folder writable.
   in the vault are replaced. An existing `.obsidian` folder (workspace and settings) is
   carried across automatically, and operating-system metadata files (`.DS_Store`,
   `Thumbs.db`, `desktop.ini`) are ignored instead of blocking refresh; if you added your
-  own notes to the folder, the command stops and names them so nothing is lost.
+  own notes to the folder, the command stops and names them so nothing is lost. If a file is
+  added to the folder while the export is running, it is not deleted: the earlier folder stays
+  next to the new one under a hidden name (`.<name>.ua-export-old-<id>`), and the command
+  prints a warning with its path.
 - **Standalone script**: `python3 scripts/export_knowledge.py` accepts the same flags as
   `assistant_cli knowledge export`.
 

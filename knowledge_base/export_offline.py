@@ -595,9 +595,12 @@ def write_export_directory(
             )
             logger.warning(
                 "Kept previous export backup at %s because files changed during staging%s. "
+                "Move any files you want to keep into %s, then delete %s. "
                 "event=knowledge_export_backup_retained backup=%s unexpected_count=%d",
                 backup,
                 f" ({sample}{extra})" if sample else "",
+                target,
+                backup,
                 backup,
                 len(unexpected),
             )

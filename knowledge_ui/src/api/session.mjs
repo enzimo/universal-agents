@@ -223,8 +223,20 @@ export function createKnowledgeApiClient({
       const payload = await parseResponse(resp, "Unable to restore your sign-in session.");
       assertGeneration(activeGen);
 
+      const nextInfo = buildSessionInfo(payload);
+      if (boundPersonId && nextInfo.personId && nextInfo.personId !== boundPersonId) {
+        clearAuthState({ keepBoundPerson: true, lockPersonChanged: true });
+        notifyUnauthorized(403, "person_changed");
+        return {
+          ok: false,
+          reason: "person_changed",
+          status: 403,
+          message: PERSON_CHANGED_MESSAGE,
+        };
+      }
+
       if (payload.permanent_token_required) {
-        clearAuthState({ keepBoundPerson: false });
+        clearAuthState({ keepBoundPerson: true });
         notifyUnauthorized(401, "enrollment_required");
         return {
           ok: false,
@@ -235,7 +247,7 @@ export function createKnowledgeApiClient({
       }
 
       if (payload.user_bound === false) {
-        clearAuthState({ keepBoundPerson: false });
+        clearAuthState({ keepBoundPerson: true });
         notifyUnauthorized(403, "not_registered");
         return {
           ok: false,
@@ -245,7 +257,6 @@ export function createKnowledgeApiClient({
         };
       }
 
-      const nextInfo = buildSessionInfo(payload);
       if (boundPersonId && nextInfo.personId !== boundPersonId) {
         clearAuthState({ keepBoundPerson: true, lockPersonChanged: true });
         notifyUnauthorized(403, "person_changed");
