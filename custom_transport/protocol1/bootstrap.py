@@ -44,7 +44,7 @@ _LOGGER = logging.getLogger(__name__)
 _BUNDLE_VERSION = 1
 # The order the trust store takes records in: a certificate before the revocations
 # that may name it, and before the sessions it signs.
-_RECORD_ORDER = ("agreement", "certificate", "revocations", "agent_session")
+_RECORD_ORDER = ("agreement", "team_link", "certificate", "revocations", "agent_session")
 
 
 class BootstrapError(RuntimeError):

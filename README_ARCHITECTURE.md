@@ -10178,3 +10178,56 @@ direct database connections or widening trust boundaries:
   `tests/test_phase5_custody_and_coordination.py`,
   `tests/test_phase5_tls_leaf_and_host_joins.py`, and
   `tests/host_joins_ui.test.mjs`.
+
+### Protocol 1.2 Outside Participants: Federation, Team Links, and External Adapters
+
+- **Additive Protocol `1.2` message contract (`contracts/messages/v1/`):**
+  Extends `state/agreement.schema.json` with optional `contract_sha256`,
+  `quotas` (`messages_per_hour`, `max_queued_bytes`, `max_dead_letter_copies`),
+  `peer_teams`, and `peer_endpoint`; adds signed `state/team_link.schema.json`
+  (`team_link.<from_team>.<to_team>` in `UA1_CERTS`); adds optional
+  `peer_person` and `outside_party` metadata to `work_context`; and defines 16
+  installation-scoped operations (`federation.{list,propose,decide,recommend,revoke}`,
+  `federation_invites.{create,list,revoke}`, `team_links.{set,list,revoke}`, and
+  `external_peers.{list,propose,decide,recommend,revoke}`).
+- **Wire trust & sender boundary (`custom_messages/wire/{trust,frame}.py`):**
+  `TrustStore` validates and retains `TeamLink` and `FederationQuotas` alongside
+  `Agreement` (forbidding self-links and installation-local `access.*` kinds).
+  `_verify_sender` allows same-installation cross-team durable work only when an
+  active signed `team_link.<from>.<to>` covers the frame's issue time and the
+  sender is the team lead or `team_services`; unlinked cross-team frames remain
+  refused at `/audience/team`. Cross-installation frames additionally enforce
+  `agreement.peer_teams` at `/issuer/team`.
+- **Installation Authority pairing, invites & team links (`installation_authority/federation.py`, `installation_authority/service.py`):**
+  Persists pairings, single-use invites (SHA-256 secret hashes checked in
+  constant time; key-pinned invites can auto-admit while unpinned invites hold
+  for Inbox confirmation), team links, and external peer pins under `0600`
+  `trust/authority/federation.json`, deriving symmetric 8-character
+  `derive_federation_code` and `derive_external_peer_code` values for out-of-band
+  verification and publishing/revoking signed `agreement.<peer>` and
+  `team_link.<from>.<to>` records in `UA1_CERTS`.
+- **TLS leaf isolation & per-peer quotas (`custom_transport/tls_policy.py`, `team_services/federation_quotas.py`):**
+  `render_federation_leaf_remote_block` connects paired installations over TLS
+  only and blocks `$JS.API.>`, `$KV.>`, `$OBJ.>`, and `$SYS.>` so neither
+  installation can touch the other's JetStream streams, KV buckets, or system
+  subjects. `FederationQuotaTracker` enforces sliding-window `messages_per_hour`,
+  `max_queued_bytes`, and `max_dead_letter_copies`, and `validate_peer_person_ref`
+  binds `work_context.peer_person.installation` to the verified issuer.
+- **Pluggable external adapters & bidirectional A2A 1.0 (`external_adapters/{base,a2a}.py`):**
+  `ExternalTeamAdapter` and `AdapterRegistry` ship `"a2a"` (bidirectional A2A
+  1.0 JSON-RPC 2.0 client/server with HTTPS Agent Card SHA-256 pinning and full
+  8-state lifecycle mapping) while reserving `"acp"` for a future coding-agent
+  adapter. Inbound requests are built strictly from the verified agreement
+  (`origin="outside_agent"`, `outside_party`, no person authority token) and
+  reach only TeamLead (`_verify_outside_boundary`).
+- **Gateway Inbox, CLI & advisory TeamLead tool (`assistant_gateway/federation_client.py`, `assistant_gateway/interactive_apps/website_handlers/federation.py`, `assistant_gateway/onboarding_web/assets/federation_links.mjs`, `assistant_cli.py`, `custom_tools/providers/runtime_control.py`):**
+  Administrators manage pairings, invites, team links, and external peers in
+  **Gateway Inbox → Links** or via `assistant_cli federation`,
+  `assistant_cli team-links`, and `assistant_cli external-peers`. TeamLead has
+  only the read-only advisory tool `recommend_federation_link`
+  (`fn:runtime_control`).
+- **Verification:** `tests/test_phase6_protocol12_contract.py`,
+  `tests/test_phase6_federation_and_team_links.py`,
+  `tests/test_phase6_a2a_external_adapters.py`,
+  `tests/test_phase6_cross_installation_cutoff.py`, and
+  `tests/federation_links_ui.test.mjs`.
