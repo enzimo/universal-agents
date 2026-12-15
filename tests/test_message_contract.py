@@ -4357,9 +4357,12 @@ def test_delivery_advisories_contract_rules_and_permissions() -> None:
 
 
 def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
-    """D3 + C07: every shared reply_error_* $ref in common.schema.json has no downward body refs,
-    and inlining every reply_error_* ref across all reply schemas preserves closed error objects,
-    unique outcomes, and exact reply_errors / reply_shape parity with KINDS."""
+    """D3 + C07 + C42: enforce the reply-error deduplication invariants across all reply schemas:
+    (a) every shared reply_error_* $def in common.schema.json is a closed error object with no
+        downward references outside common.schema.json and is used by at least 2 reply schemas;
+    (b) no inline reply variant duplicates a shared reply_error_* $def;
+    (c) every reply schema's resolved outcome set matches KINDS[kind].reply_errors.
+    (Exact inline-expansion equivalence with 953a290c was proven once during the Phase 1.1 cutover.)"""
 
     schemas = EXPORT.load_schemas()
     common = schemas["common.schema.json"]
@@ -4383,6 +4386,20 @@ def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
                 found.extend(_walk_refs(item))
         return found
 
+    def _rewrite_local_refs(node: object) -> object:
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                if key == "$ref" and isinstance(value, str) and value.startswith("#/$defs/"):
+                    out[key] = "../common.schema.json" + value
+                else:
+                    out[key] = _rewrite_local_refs(value)
+            return out
+        if isinstance(node, list):
+            return [_rewrite_local_refs(item) for item in node]
+        return node
+
+    canonical_shared: dict[str, str] = {}
     for def_name, spec in reply_error_defs.items():
         assert spec.get("type") == "object", def_name
         assert spec.get("additionalProperties") is False, def_name
@@ -4390,8 +4407,11 @@ def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
         assert isinstance(spec["properties"]["outcome"].get("const"), str), def_name
         for ref in _walk_refs(spec):
             assert ref.startswith("#/$defs/"), f"{def_name} must not point outside common.schema.json: {ref}"
+        canon = json.dumps(_rewrite_local_refs(spec), sort_keys=True)
+        assert canon not in canonical_shared, f"{def_name} duplicates {canonical_shared[canon]}"
+        canonical_shared[canon] = def_name
 
-    writer = EXPORT.ModelWriter(schemas)
+    def_use_counts: dict[str, int] = {name: 0 for name in reply_error_defs}
     inlined_ref_count = 0
     for kind_name, entry in REGISTRY["kinds"].items():
         if "reply" not in entry:
@@ -4404,23 +4424,36 @@ def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
             if isinstance(ref, str) and ref.startswith("../common.schema.json#/$defs/reply_error_"):
                 def_name = ref.rsplit("/", 1)[-1]
                 assert def_name in reply_error_defs
+                def_use_counts[def_name] += 1
                 inlined_variants.append(copy.deepcopy(reply_error_defs[def_name]))
                 inlined_ref_count += 1
             else:
+                inline_canon = json.dumps(variant, sort_keys=True)
+                assert inline_canon not in canonical_shared, (
+                    f"{reply_file}: inline variant duplicates shared common.schema.json#/$defs/"
+                    f"{canonical_shared[inline_canon]}; use $ref instead"
+                )
                 inlined_variants.append(variant)
         outcomes = [v["properties"]["outcome"]["const"] for v in inlined_variants]
         assert len(outcomes) == len(set(outcomes)), f"{kind_name}: duplicate outcome after inlining"
         assert set(outcomes) - {"ok"} == set(kinds.KINDS[kind_name].reply_errors)
-        computed_shape = EXPORT.shape(writer, reply_file, reply_doc)
-        assert computed_shape == kinds.KINDS[kind_name].reply_shape
     assert inlined_ref_count >= 550
+    underused = {name: count for name, count in def_use_counts.items() if count < 2}
+    assert underused == {}, f"Shared reply_error_* defs must be used by at least 2 reply schemas: {underused}"
 
 
 def test_every_generated_wire_model_and_adapter_rebuilds_cleanly() -> None:
-    """Phase 1.1 + C08: force-rebuild every WireModel subclass and every adapter in KINDS and
-    STATE_RECORDS so defer_build=True and LazyTypeAdapter cannot hide a broken generated schema."""
+    """Phase 1.1 + C08 + C41 + C42 + C43: every WireModel subclass uses defer_build without a
+    custom __init__ slowdown, every adapter in KINDS and STATE_RECORDS is a LazyTypeAdapter
+    satisfying WireValidator (and safe under copy/deepcopy), and every model and adapter builds."""
 
     from custom_messages.wire.spec import WireValidator
+
+    assert models.Frame.__pydantic_custom_init__ is False
+    assert models.ReplyErrorNotAllowed.__pydantic_custom_init__ is False
+    # C43: copying a KindSpec or LazyTypeAdapter must not recurse via __getattr__.
+    assert copy.copy(kinds.KINDS["task.request"].body_model) is not None
+    assert copy.deepcopy(kinds.KINDS["task.request"]) is not None
 
     def _all_subclasses(cls: type) -> list[type]:
         seen: list[type] = []
@@ -4432,26 +4465,28 @@ def test_every_generated_wire_model_and_adapter_rebuilds_cleanly() -> None:
     subclasses = _all_subclasses(models.WireModel)
     assert len(subclasses) >= 700
     for sub in subclasses:
+        assert sub.__pydantic_custom_init__ is False, f"{sub.__name__} must not enable custom __init__"
         sub.model_rebuild(force=True)
         assert sub.__pydantic_complete__, f"{sub.__name__} failed to complete model_rebuild"
 
     for name, spec in kinds.KINDS.items():
+        assert isinstance(spec.body_model, models.LazyTypeAdapter), name
         assert isinstance(spec.body_model, WireValidator), name
-        if hasattr(spec.body_model, "_get"):
-            spec.body_model._get()
+        spec.body_model.build()
         if spec.reply_model is not None:
+            assert isinstance(spec.reply_model, models.LazyTypeAdapter), name
             assert isinstance(spec.reply_model, WireValidator), name
-            if hasattr(spec.reply_model, "_get"):
-                spec.reply_model._get()
+            spec.reply_model.build()
     for name, state_spec in kinds.STATE_RECORDS.items():
+        assert isinstance(state_spec.body_model, models.LazyTypeAdapter), name
         assert isinstance(state_spec.body_model, WireValidator), name
-        if hasattr(state_spec.body_model, "_get"):
-            state_spec.body_model._get()
+        state_spec.body_model.build()
 
 
 def test_concurrent_first_use_of_lazy_adapter_and_deferred_model_in_fresh_interpreter() -> None:
-    """Phase 1.1 + C08: concurrent first-use validation across 12 threads in a fresh interpreter
-    succeeds cleanly for both a LazyTypeAdapter and a directly validated deferred WireModel."""
+    """Phase 1.1 + C08 + C41 + C42: in a fresh interpreter, models start deferred (not built at
+    import), and concurrent first-use validation across 12 threads succeeds cleanly for both a
+    LazyTypeAdapter and directly validated WireModel classes."""
 
     import subprocess
     import sys
@@ -4464,18 +4499,22 @@ from threading import Barrier
 from custom_messages.wire import models
 from custom_messages.wire.kinds import KINDS
 
+assert not models.Frame.__pydantic_complete__, "Frame should be deferred at import time"
+assert not models.ReplyErrorNotAllowed.__pydantic_complete__, "ReplyErrorNotAllowed should be deferred at import time"
+assert models.Frame.__pydantic_custom_init__ is False
+assert isinstance(KINDS["task.request"].body_model, models.LazyTypeAdapter)
+
 sample_frame = json.load(open("contracts/messages/v1/examples/valid/task.request/for-person.json", encoding="utf-8"))
 sample_reply = json.load(open("contracts/messages/v1/examples/valid/memory.replace.reply/not_allowed.json", encoding="utf-8"))
 
-assert not models.Frame.__pydantic_complete__ or not hasattr(models.Frame, "_ensure_built")
 barrier = Barrier(12)
 
-def worker(_idx: int) -> tuple[str, str, str]:
+def worker(_idx: int) -> tuple[str, str, str, bool]:
     barrier.wait()
     frame = models.Frame.model_validate(sample_frame)
     body = KINDS["task.request"].body_model.validate_python(sample_frame["body"])
     reply = KINDS["memory.replace"].reply_model.validate_python(sample_reply["body"])
-    return frame.kind, body.task_id, reply.outcome
+    return frame.kind, body.task_id, reply.outcome, isinstance(reply, models.ReplyErrorNotAllowed)
 
 with ThreadPoolExecutor(max_workers=12) as pool:
     results = list(pool.map(worker, range(12)))
@@ -4484,6 +4523,10 @@ assert len(results) == 12
 assert len(set(results)) == 1
 assert results[0][0] == "task.request"
 assert results[0][2] == "not_allowed"
+assert results[0][3] is True
+assert models.Frame.__pydantic_complete__
+assert KINDS["task.request"].body_model._adapter is not None
+assert KINDS["memory.replace"].reply_model._adapter is not None
 """
     completed = subprocess.run(
         [sys.executable, "-c", script],

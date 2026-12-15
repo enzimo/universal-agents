@@ -12,6 +12,8 @@ class WireValidator(Protocol):
 
     def validate_python(self, instance: Any, /, **kwargs: Any) -> Any: ...
 
+    def dump_python(self, instance: Any, /, **kwargs: Any) -> Any: ...
+
 
 def prune(value: Any, shape: Any) -> Any:
     """Keep only what ``shape`` names. Used for frames from a newer minor version, whose
