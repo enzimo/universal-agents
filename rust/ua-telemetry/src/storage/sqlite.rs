@@ -28,7 +28,7 @@ use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RootDelegationSummary,
     SqlDialect, SqliteDiagnostics, StorageError, TraceStamp, TraceStampLookup,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp,
+    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, plan_retroactive_update,
     reconstruct_activity_event,
 };
 use rusqlite::backup::Backup;
@@ -1327,12 +1327,7 @@ impl SqliteStore {
                     let mut backfill_team = decision.backfill_team_id;
 
                     if decision.propagate_retroactively {
-                        // C39a: When a team-less wrapper retroactively stamps waiting children,
-                        // adopt the team of the earliest waiting child (lowest ingest_seq) so
-                        // children-first matches wrapper-first and never merges two teams.
-                        let effective_team = if span.team_id.is_some() {
-                            span.team_id.clone()
-                        } else {
+                        let earliest_waiting = if span.team_id.is_none() {
                             tx.query_row(
                                 "SELECT team_id FROM telemetry_spans
                                  WHERE trace_id = ?1
@@ -1345,7 +1340,10 @@ impl SqliteStore {
                             )
                             .optional()
                             .map_err(map_sql_err)?
+                        } else {
+                            None
                         };
+                        let plan = plan_retroactive_update(&span, earliest_waiting);
                         tx.execute(
                             "UPDATE telemetry_spans
                              SET visibility_scope = ?1,
@@ -1357,19 +1355,16 @@ impl SqliteStore {
                             rusqlite::params![
                                 span.visibility_scope.as_str(),
                                 span.owner_canonical_user_id,
-                                effective_team,
+                                plan.effective_team,
                                 span.trace_id,
                             ],
                         )
                         .map_err(map_sql_err)?;
-                        if span.team_id.is_none() && effective_team.is_some() {
-                            // C39b: Backfill team_id onto the team-less wrapper itself and update cache.
-                            backfill_team = effective_team.clone();
-                            final_cache_state = TraceStampLookup::Unanimous(TraceStamp {
-                                visibility: span.visibility_scope,
-                                owner: span.owner_canonical_user_id.clone(),
-                                team_id: effective_team,
-                            });
+                        if let Some(team) = plan.backfill_wrapper_team {
+                            backfill_team = Some(team);
+                        }
+                        if let Some(next_state) = plan.next_cache_state {
+                            final_cache_state = next_state;
                         }
                     }
 
@@ -1393,6 +1388,74 @@ impl SqliteStore {
             Ok((inserted, db_lookups))
         })
         .await
+    }
+
+    pub async fn list_spans_for_trace(
+        &self,
+        trace_id: String,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        let tid = trace_id.trim().to_string();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.readers
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
+                                service_name, scope_name, name, kind, start_time_unix_nano,
+                                end_time_unix_nano, duration_ms, status_code, status_message,
+                                created_at, team_id, owner_canonical_user_id, visibility_scope,
+                                top_level_task_id, task_id, agent_id, attributes_json, events_json,
+                                resource_json
+                         FROM telemetry_spans
+                         WHERE trace_id = ?1
+                         ORDER BY start_time_unix_nano ASC, span_id ASC",
+                    )
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([tid], |row| {
+                        let vis_raw: String = row.get(17)?;
+                        let attrs_raw: String = row.get(21)?;
+                        let events_raw: String = row.get(22)?;
+                        let res_raw: String = row.get(23)?;
+                        Ok(TelemetrySpan {
+                            span_row_id: row.get(0)?,
+                            ingest_seq: Some(row.get(1)?),
+                            trace_id: row.get(2)?,
+                            span_id: row.get(3)?,
+                            parent_span_id: row.get(4)?,
+                            service_name: row.get(5)?,
+                            scope_name: row.get(6)?,
+                            name: row.get(7)?,
+                            kind: row.get(8)?,
+                            start_time_unix_nano: row.get(9)?,
+                            end_time_unix_nano: row.get(10)?,
+                            duration_ms: row.get(11)?,
+                            status_code: row.get(12)?,
+                            status_message: row.get(13)?,
+                            created_at: row.get(14)?,
+                            team_id: row.get(15)?,
+                            owner_canonical_user_id: row.get(16)?,
+                            visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                            top_level_task_id: row.get(18)?,
+                            task_id: row.get(19)?,
+                            agent_id: row.get(20)?,
+                            attributes: serde_json::from_str(&attrs_raw)
+                                .unwrap_or_else(|_| Value::Object(Map::new())),
+                            events: serde_json::from_str(&events_raw).unwrap_or_default(),
+                            resource: serde_json::from_str(&res_raw)
+                                .unwrap_or_else(|_| Value::Object(Map::new())),
+                        })
+                    })
+                    .map_err(map_sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
     }
 
     pub async fn current_max_seq(&self) -> Result<i64, StorageError> {

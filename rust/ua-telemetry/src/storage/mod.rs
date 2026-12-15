@@ -26,6 +26,7 @@ pub enum SqlDialect {
 pub enum StorageError {
     Io(String),
     Database(String),
+    Unavailable(String),
     SchemaTooOld(String),
     InvalidArgument(String),
     UnsupportedBackend(String),
@@ -37,6 +38,7 @@ impl fmt::Display for StorageError {
         match self {
             Self::Io(msg) => write!(f, "Storage I/O error: {msg}"),
             Self::Database(msg) => write!(f, "Storage database error: {msg}"),
+            Self::Unavailable(msg) => write!(f, "Storage temporarily unavailable: {msg}"),
             Self::SchemaTooOld(msg) => write!(f, "Telemetry database schema needs upgrade: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "Invalid storage request: {msg}"),
             Self::UnsupportedBackend(msg) => write!(f, "Unsupported storage operation: {msg}"),
@@ -651,6 +653,17 @@ impl TelemetryStore {
         }
     }
 
+    /// List every stored span belonging to `trace_id`, ordered by `start_time_unix_nano ASC, span_id ASC`.
+    pub async fn list_spans_for_trace(
+        &self,
+        trace_id: String,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_spans_for_trace(trace_id).await,
+            Self::Postgres(store) => store.list_spans_for_trace(trace_id).await,
+        }
+    }
+
     pub async fn current_max_seq(&self) -> Result<i64, StorageError> {
         match self {
             Self::Sqlite(store) => store.current_max_seq().await,
@@ -862,6 +875,43 @@ pub(crate) fn decide_span_stamp(
                     "Trace carries conflicting visibility/team stamps; refusing retroactive re-stamp",
                 ),
             },
+        }
+    }
+}
+
+/// Pure SQL-free retroactive stamping plan returned by `plan_retroactive_update` (C39, C47).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RetroactivePlan {
+    /// Team id to apply and match in the retroactive UPDATE (`None` = match only `team_id IS NULL`).
+    pub effective_team: Option<String>,
+    /// Optional team id to backfill onto earlier/just-inserted stamped rows with `team_id IS NULL`.
+    pub backfill_wrapper_team: Option<String>,
+    /// Optional updated cache state if the wrapper itself learned a team id from waiting children.
+    pub next_cache_state: Option<TraceStampLookup>,
+}
+
+/// Pure decision for retroactive trace stamping once the backend has read `earliest_waiting_team`
+/// (only queried when `span.team_id.is_none()`), shared identically by SQLite and PostgreSQL (C47).
+pub(crate) fn plan_retroactive_update(
+    span: &TelemetrySpan,
+    earliest_waiting_team: Option<String>,
+) -> RetroactivePlan {
+    let effective_team = span.team_id.clone().or(earliest_waiting_team);
+    if span.team_id.is_none() && effective_team.is_some() {
+        RetroactivePlan {
+            effective_team: effective_team.clone(),
+            backfill_wrapper_team: effective_team.clone(),
+            next_cache_state: Some(TraceStampLookup::Unanimous(TraceStamp {
+                visibility: span.visibility_scope,
+                owner: span.owner_canonical_user_id.clone(),
+                team_id: effective_team,
+            })),
+        }
+    } else {
+        RetroactivePlan {
+            effective_team,
+            backfill_wrapper_team: None,
+            next_cache_state: None,
         }
     }
 }
@@ -1118,20 +1168,260 @@ pub(crate) mod tests {
         assert_eq!(store.upsert_actions(vec![action.clone()]).await.unwrap(), 1);
         assert_eq!(store.upsert_actions(vec![action]).await.unwrap(), 0);
 
-        let trace_id = format!("tr_{suffix}");
-        let w = bare_span(&trace_id, "w", None, VisibilityScope::Person, Some("alice"))
+        // Backend-neutral span-stamping verification (C34, C39, C40, C47):
+        // Verify batch-boundary invariance, reversed arrival order, two-team children-first vs
+        // wrapper-first, and conflicting stamps via TelemetryStore::list_spans_for_trace.
+        let summarize_trace = |spans: Vec<TelemetrySpan>| -> Vec<(
+            String,
+            VisibilityScope,
+            Option<String>,
+            Option<String>,
+        )> {
+            let mut rows: Vec<_> = spans
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.span_id,
+                        s.visibility_scope,
+                        s.owner_canonical_user_id,
+                        s.team_id,
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+
+        let team_a = format!("team_a_{}", &suffix[..6]);
+        let team_b = format!("team_b_{}", &suffix[..6]);
+
+        // 1. Single-team sequences: single-batch vs per-span vs reversed arrival order produce identical rows.
+        for (label, build_seq) in [
+            ("person_teamless_w", 0usize),
+            ("system_teamless_w", 1usize),
+            ("children_before_w", 2usize),
+            ("agreeing_two_stamped", 3usize),
+        ] {
+            let mk_seq = |trace_id: &str| -> Vec<Checked<TelemetrySpan>> {
+                match build_seq {
+                    0 => vec![
+                        bare_span(trace_id, "w", None, VisibilityScope::Person, Some("alice")),
+                        bare_span(
+                            trace_id,
+                            "c1",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(
+                            trace_id,
+                            "c2",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(trace_id, "c3", None, VisibilityScope::PrivateUnowned, None),
+                    ],
+                    1 => vec![
+                        bare_span(trace_id, "w", None, VisibilityScope::System, None),
+                        bare_span(
+                            trace_id,
+                            "c1",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(
+                            trace_id,
+                            "c2",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(trace_id, "c3", None, VisibilityScope::PrivateUnowned, None),
+                    ],
+                    2 => vec![
+                        bare_span(
+                            trace_id,
+                            "c1",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(trace_id, "w", None, VisibilityScope::Person, Some("alice")),
+                        bare_span(
+                            trace_id,
+                            "c2",
+                            Some(&team_a),
+                            VisibilityScope::PrivateUnowned,
+                            None,
+                        ),
+                        bare_span(trace_id, "c3", None, VisibilityScope::PrivateUnowned, None),
+                    ],
+                    _ => vec![
+                        bare_span(trace_id, "s1", None, VisibilityScope::Person, Some("alice")),
+                        bare_span(
+                            trace_id,
+                            "s2",
+                            Some(&team_a),
+                            VisibilityScope::Person,
+                            Some("alice"),
+                        ),
+                        bare_span(trace_id, "c1", None, VisibilityScope::PrivateUnowned, None),
+                    ],
+                }
+                .into_iter()
+                .map(|s| s.into_checked().unwrap())
+                .collect()
+            };
+
+            let t_one = format!("tr_{label}_one_{suffix}");
+            let t_each = format!("tr_{label}_each_{suffix}");
+            let t_rev = format!("tr_{label}_rev_{suffix}");
+
+            store.upsert_spans(mk_seq(&t_one)).await.unwrap();
+            for s in mk_seq(&t_each) {
+                store.upsert_spans(vec![s]).await.unwrap();
+            }
+            let mut rev = mk_seq(&t_rev);
+            rev.reverse();
+            for s in rev {
+                store.upsert_spans(vec![s]).await.unwrap();
+            }
+
+            let rows_one = summarize_trace(store.list_spans_for_trace(t_one).await.unwrap());
+            let rows_each = summarize_trace(store.list_spans_for_trace(t_each).await.unwrap());
+            let rows_rev = summarize_trace(store.list_spans_for_trace(t_rev).await.unwrap());
+            assert_eq!(rows_one, rows_each, "batching mismatch for {label}");
+            assert_eq!(rows_one, rows_rev, "reversed-order mismatch for {label}");
+            assert!(
+                rows_one
+                    .iter()
+                    .all(|(_, vis, _, tm)| *vis != VisibilityScope::PrivateUnowned
+                        && tm.as_deref() == Some(team_a.as_str())),
+                "expected all spans visible with team_a for {label}: {rows_one:?}"
+            );
+        }
+
+        // 2. Two-team children under team-less wrapper: wrapper-first == children-first (C39a).
+        let t_wf = format!("tr_2team_wf_{suffix}");
+        let t_cf = format!("tr_2team_cf_{suffix}");
+        let wf_spans = vec![
+            bare_span(&t_wf, "w", None, VisibilityScope::Person, Some("alice"))
+                .into_checked()
+                .unwrap(),
+            bare_span(
+                &t_wf,
+                "c1",
+                Some(&team_a),
+                VisibilityScope::PrivateUnowned,
+                None,
+            )
             .into_checked()
+            .unwrap(),
+            bare_span(
+                &t_wf,
+                "c2",
+                Some(&team_b),
+                VisibilityScope::PrivateUnowned,
+                None,
+            )
+            .into_checked()
+            .unwrap(),
+            bare_span(&t_wf, "c3", None, VisibilityScope::PrivateUnowned, None)
+                .into_checked()
+                .unwrap(),
+        ];
+        let cf_spans = vec![
+            bare_span(
+                &t_cf,
+                "c1",
+                Some(&team_a),
+                VisibilityScope::PrivateUnowned,
+                None,
+            )
+            .into_checked()
+            .unwrap(),
+            bare_span(
+                &t_cf,
+                "c2",
+                Some(&team_b),
+                VisibilityScope::PrivateUnowned,
+                None,
+            )
+            .into_checked()
+            .unwrap(),
+            bare_span(&t_cf, "w", None, VisibilityScope::Person, Some("alice"))
+                .into_checked()
+                .unwrap(),
+            bare_span(&t_cf, "c3", None, VisibilityScope::PrivateUnowned, None)
+                .into_checked()
+                .unwrap(),
+        ];
+        for s in wf_spans {
+            store.upsert_spans(vec![s]).await.unwrap();
+        }
+        for s in cf_spans {
+            store.upsert_spans(vec![s]).await.unwrap();
+        }
+        let rows_wf = summarize_trace(store.list_spans_for_trace(t_wf).await.unwrap());
+        let rows_cf = summarize_trace(store.list_spans_for_trace(t_cf).await.unwrap());
+        assert_eq!(rows_wf, rows_cf);
+        assert_eq!(
+            rows_wf,
+            vec![
+                (
+                    "c1".into(),
+                    VisibilityScope::Person,
+                    Some("alice".into()),
+                    Some(team_a.clone())
+                ),
+                (
+                    "c2".into(),
+                    VisibilityScope::PrivateUnowned,
+                    None,
+                    Some(team_b.clone())
+                ),
+                (
+                    "c3".into(),
+                    VisibilityScope::Person,
+                    Some("alice".into()),
+                    Some(team_a.clone())
+                ),
+                (
+                    "w".into(),
+                    VisibilityScope::Person,
+                    Some("alice".into()),
+                    Some(team_a.clone())
+                ),
+            ]
+        );
+
+        // 3. Conflicting explicit team stamps keep unstamped span private_unowned (C27, C31).
+        let t_conf = format!("tr_conflict_{suffix}");
+        store
+            .upsert_spans(vec![
+                bare_span(&t_conf, "s1", Some(&team_a), VisibilityScope::Team, None)
+                    .into_checked()
+                    .unwrap(),
+                bare_span(&t_conf, "s2", Some(&team_b), VisibilityScope::Team, None)
+                    .into_checked()
+                    .unwrap(),
+                bare_span(&t_conf, "s3", None, VisibilityScope::PrivateUnowned, None)
+                    .into_checked()
+                    .unwrap(),
+            ])
+            .await
             .unwrap();
-        let c = bare_span(
-            &trace_id,
-            "c1",
-            Some(&team),
-            VisibilityScope::PrivateUnowned,
-            None,
-        )
-        .into_checked()
-        .unwrap();
-        assert_eq!(store.upsert_spans(vec![w, c]).await.unwrap(), 2);
+        let rows_conf = summarize_trace(store.list_spans_for_trace(t_conf).await.unwrap());
+        assert_eq!(
+            rows_conf,
+            vec![
+                ("s1".into(), VisibilityScope::Team, None, Some(team_a)),
+                ("s2".into(), VisibilityScope::Team, None, Some(team_b)),
+                ("s3".into(), VisibilityScope::PrivateUnowned, None, None),
+            ]
+        );
 
         let max_seq = store.current_max_seq().await.unwrap();
         assert!(max_seq >= 5);

@@ -6,14 +6,20 @@
 //!   setting allowlisting; unknown settings are refused naming ONLY the key name (never values or
 //!   passwords, C02/C08).
 //! - All 6 libpq `sslmode` values (`disable`, `allow`, `prefer`, `require`, `verify-ca`,
-//!   `verify-full`), `sslrootcert`, and `options` (`-c search_path=...`) are supported.
+//!   `verify-full`), `sslrootcert` (including libpq 16+ `sslrootcert=system` enforcement, C44),
+//!   and `options` (`-c search_path=...`, default `statement_timeout=30000`, C46) are supported.
+//! - Pool wait/create/recycle timeouts, TCP keepalives, and default `connect_timeout` ensure an
+//!   unresponsive database fails cleanly with `StorageError::Unavailable` and
+//!   `event=storage_unavailable` instead of hanging (C46).
 //! - Schema setup and additive 0.9/0.10 upgrades serialize under
-//!   `pg_advisory_xact_lock(hashtextextended('schema_setup:ua_telemetry', 0))`, matching Python's
-//!   `storage/schema_setup.py`, and inspect `pg_attribute` via `to_regclass` so non-`public`
-//!   `search_path` schemas work seamlessly (`storage/table_columns.py`).
-//! - `upsert_spans` shares the pure `decide_span_stamp` decision engine with SQLite (C40) and
-//!   acquires per-`trace_id` `pg_advisory_xact_lock`s in sorted order to prevent concurrent-writer
-//!   races and deadlocks.
+//!   `pg_advisory_xact_lock(hashtextextended('schema_setup:ua_telemetry', 0))`, add missing
+//!   `activity_events` columns *before* creating `idx_activity_events_ingest_seq` (C42), and
+//!   inspect `pg_attribute` via `to_regclass` so non-`public` `search_path` schemas work.
+//! - Every write transaction runs explicitly at `READ COMMITTED` (C48), uses `prepare_cached`,
+//!   batches duplicate checks via `= ANY($1)`, and allocates `telemetry_seq` in a single atomic
+//!   `UPDATE` right before inserts to minimize lock hold time (C45).
+//! - `upsert_spans` shares `decide_span_stamp` and `plan_retroactive_update` with SQLite (C40/C47)
+//!   and acquires per-`trace_id` `pg_advisory_xact_lock`s in sorted order.
 
 use crate::models::{
     Checked, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
@@ -23,9 +29,11 @@ use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RootDelegationSummary,
     SqlDialect, StorageError, TraceStamp, TraceStampLookup, aggregate_root_delegations,
-    canonical_schema_sql, decide_span_stamp, reconstruct_activity_event,
+    canonical_schema_sql, decide_span_stamp, plan_retroactive_update, reconstruct_activity_event,
 };
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{
+    Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
+};
 use percent_encoding::percent_decode_str;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -42,10 +50,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres::config::{ChannelBinding, SslMode as PgSslMode, TargetSessionAttrs};
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Config as PgConfig, NoTls, Row, Transaction};
+use tokio_postgres::{Config as PgConfig, IsolationLevel, NoTls, Row, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const POSTGRES_MAX_POOL_SIZE: usize = 16;
+const POSTGRES_DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+const POSTGRES_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const POSTGRES_POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(15);
+const POSTGRES_POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(10);
+const POSTGRES_KEEPALIVES_IDLE: Duration = Duration::from_secs(30);
+const POSTGRES_DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 30_000;
 const SCHEMA_SETUP_LOCK_KEY: &str = "schema_setup:ua_telemetry";
 
 const SELECT_EVENT_COLUMNS: &str = "activity_event_id, created_at, sequence, team_id, \
@@ -53,6 +67,86 @@ const SELECT_EVENT_COLUMNS: &str = "activity_event_id, created_at, sequence, tea
     objective_id, objective_title, correlation_id, conversation_id, session_key, \
     agent_id, agent_name, named_agent_type, activity_type, stage, summary, detail, \
     user_visible, trace_id, span_id, details_json, full_event_json";
+
+const SQL_RESERVE_SEQ_BATCH: &str =
+    "UPDATE telemetry_seq SET current_seq = current_seq + $1 WHERE id = 1 RETURNING current_seq";
+const SQL_EXISTS_EVENTS: &str =
+    "SELECT activity_event_id FROM activity_events WHERE activity_event_id = ANY($1)";
+const SQL_EXISTS_TURNS: &str = "SELECT turn_id FROM telemetry_turns WHERE turn_id = ANY($1)";
+const SQL_EXISTS_ACTIONS: &str =
+    "SELECT action_event_id FROM telemetry_actions WHERE action_event_id = ANY($1)";
+const SQL_EXISTS_SPANS: &str =
+    "SELECT span_row_id FROM telemetry_spans WHERE span_row_id = ANY($1)";
+const SQL_TRACE_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+const SQL_TRACE_STAMP_SCOPES: &str = "SELECT DISTINCT visibility_scope, owner_canonical_user_id \
+    FROM telemetry_spans WHERE trace_id = $1 AND visibility_scope != 'private_unowned' LIMIT 2";
+const SQL_TRACE_STAMP_TEAMS: &str = "SELECT DISTINCT team_id \
+    FROM telemetry_spans WHERE trace_id = $1 AND visibility_scope != 'private_unowned' \
+    AND team_id IS NOT NULL LIMIT 2";
+const SQL_TRACE_EARLIEST_WAITING_TEAM: &str = "SELECT team_id FROM telemetry_spans \
+    WHERE trace_id = $1 AND visibility_scope = 'private_unowned' AND team_id IS NOT NULL \
+    ORDER BY ingest_seq ASC, span_id ASC LIMIT 1";
+const SQL_TRACE_RETRO_UPDATE: &str = "UPDATE telemetry_spans \
+    SET visibility_scope = $1, owner_canonical_user_id = $2, team_id = COALESCE(team_id, $3) \
+    WHERE trace_id = $4 AND visibility_scope = 'private_unowned' \
+      AND ($3::TEXT IS NULL OR team_id IS NULL OR team_id = $3)";
+const SQL_TRACE_BACKFILL_TEAM: &str = "UPDATE telemetry_spans SET team_id = $1 \
+    WHERE trace_id = $2 AND visibility_scope != 'private_unowned' AND team_id IS NULL";
+
+const SQL_INSERT_EVENT: &str = "INSERT INTO activity_events (
+    activity_event_id, created_at, sequence, team_id, manager_agent_id,
+    manager_name, top_level_task_id, task_id, parent_task_id, objective_id,
+    objective_title, correlation_id, conversation_id, session_key, agent_id,
+    agent_name, named_agent_type, activity_type, stage, summary, detail,
+    user_visible, trace_id, span_id, details_json, full_event_json, ingest_seq
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+    $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+) ON CONFLICT (activity_event_id) DO NOTHING";
+
+const SQL_INSERT_TURN: &str = "INSERT INTO telemetry_turns (
+    turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
+    visibility_scope, conversation_id, top_level_task_id, task_id,
+    parent_task_id, objective_id, schedule_id, agent_id, agent_name,
+    named_agent_type, provider, model_id, usage_status, input_tokens,
+    output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+    reasoning_tokens, latency_ms, first_token_ms, cycle_count,
+    tool_call_count, failover_occurred, failover_from_model,
+    failover_to_model, failover_reason, outcome, error_kind, trace_id,
+    span_id, metadata_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+    $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
+    $29, $30, $31, $32, $33, $34, $35, $36, $37
+) ON CONFLICT (turn_id) DO NOTHING";
+
+const SQL_INSERT_ACTION: &str = "INSERT INTO telemetry_actions (
+    action_event_id, action_id, raw_tool_use_id, input_fingerprint,
+    ingest_seq, created_at, team_id, owner_canonical_user_id,
+    visibility_scope, conversation_id, top_level_task_id, task_id,
+    parent_task_id, objective_id, agent_id, agent_name, named_agent_type,
+    tool_name, catalog_tool_id, operation_name, phase, status, duration_ms,
+    error_kind, denial_reason, attempt_number, redacted_input_preview,
+    redacted_output_preview, debug_input_preview, debug_output_preview,
+    input_bytes, output_bytes, redaction_applied, trace_id, span_id,
+    metadata_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+    $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
+    $29, $30, $31, $32, $33, $34, $35, $36
+) ON CONFLICT (action_event_id) DO NOTHING";
+
+const SQL_INSERT_SPAN: &str = "INSERT INTO telemetry_spans (
+    span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
+    service_name, scope_name, name, kind, start_time_unix_nano,
+    end_time_unix_nano, duration_ms, status_code, status_message,
+    created_at, team_id, owner_canonical_user_id, visibility_scope,
+    top_level_task_id, task_id, agent_id, attributes_json, events_json,
+    resource_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+    $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
+) ON CONFLICT (span_row_id) DO NOTHING";
 
 /// Libpq SSL mode parsed from the PostgreSQL DSN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +196,7 @@ pub struct ParsedPostgresDsn {
     pub ssl_mode: PostgresSslMode,
     pub ssl_root_cert: Option<String>,
     pub options: Option<String>,
+    pub connect_timeout_secs: u64,
 }
 
 impl ParsedPostgresDsn {
@@ -119,8 +214,10 @@ impl ParsedPostgresDsn {
 
 /// Parse a PostgreSQL libpq URL (`postgres://...`, `postgresql://...`) or keyword/value DSN.
 ///
-/// Refuses unknown settings with an error naming ONLY the setting key (never the value or
-/// password).
+/// Refuses unknown settings with an error naming ONLY the setting key (never values or passwords).
+/// Enforces libpq 16+ `sslrootcert=system` semantics (defaults `sslmode` to `verify-full` and
+/// refuses weaker modes, C44), applies default `connect_timeout` / keepalives / `statement_timeout`
+/// (C46).
 pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageError> {
     let trimmed = raw_dsn.trim();
     if trimmed.is_empty() {
@@ -145,11 +242,12 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
     let mut port: u16 = 5432;
     let mut dbname_display = String::new();
     let mut ssl_mode = PostgresSslMode::Prefer;
+    let mut ssl_mode_explicit = false;
     let mut ssl_root_cert: Option<String> = None;
     let mut options: Option<String> = None;
+    let mut connect_timeout_secs: u64 = POSTGRES_DEFAULT_CONNECT_TIMEOUT_SECS;
     let mut app_name_set = false;
 
-    // Sort keys so validation errors are deterministic.
     let mut keys: Vec<String> = params.keys().cloned().collect();
     keys.sort();
 
@@ -205,6 +303,7 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
             }
             "sslmode" => {
                 ssl_mode = PostgresSslMode::parse(&value)?;
+                ssl_mode_explicit = true;
             }
             "sslrootcert" => {
                 let cert = value.trim().to_string();
@@ -214,7 +313,6 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
             }
             "options" => {
                 if !value.is_empty() {
-                    cfg.options(&value);
                     options = Some(value);
                 }
             }
@@ -226,7 +324,7 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
                     )
                 })?;
                 if secs > 0 {
-                    cfg.connect_timeout(Duration::from_secs(secs));
+                    connect_timeout_secs = secs;
                 }
             }
             "application_name" => {
@@ -278,6 +376,25 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
         }
     }
 
+    // C44: Follow libpq 16+ rules for sslrootcert=system: default sslmode to verify-full and
+    // refuse weaker modes (disable, allow, prefer, require) instead of leaving certs unchecked.
+    if ssl_root_cert
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("system"))
+    {
+        if !ssl_mode_explicit {
+            ssl_mode = PostgresSslMode::VerifyFull;
+        } else if !matches!(
+            ssl_mode,
+            PostgresSslMode::VerifyFull | PostgresSslMode::VerifyCa
+        ) {
+            return Err(StorageError::InvalidArgument(format!(
+                "PostgreSQL sslrootcert=system requires sslmode=verify-full or verify-ca (got sslmode={}).",
+                ssl_mode.as_str()
+            )));
+        }
+    }
+
     if !has_host {
         cfg.host("localhost");
     }
@@ -285,10 +402,20 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
         cfg.application_name("ua-telemetry");
     }
 
-    // Map libpq sslmode to tokio-postgres SslMode.
-    // Note: tokio-postgres negotiates TLS with Prefer (for allow/prefer) or Require (for
-    // require/verify-ca/verify-full); certificate verification strength is enforced by our
-    // rustls ClientConfig below.
+    // C46: Always bound TCP connect, keepalive detection, and server-side statement timeout.
+    cfg.connect_timeout(Duration::from_secs(connect_timeout_secs));
+    cfg.keepalives(true);
+    cfg.keepalives_idle(POSTGRES_KEEPALIVES_IDLE);
+
+    let effective_options = match options {
+        Some(existing) if existing.to_ascii_lowercase().contains("statement_timeout") => existing,
+        Some(existing) => {
+            format!("{existing} -c statement_timeout={POSTGRES_DEFAULT_STATEMENT_TIMEOUT_MS}")
+        }
+        None => format!("-c statement_timeout={POSTGRES_DEFAULT_STATEMENT_TIMEOUT_MS}"),
+    };
+    cfg.options(&effective_options);
+
     cfg.ssl_mode(match ssl_mode {
         PostgresSslMode::Disable => PgSslMode::Disable,
         PostgresSslMode::Allow | PostgresSslMode::Prefer => PgSslMode::Prefer,
@@ -304,7 +431,8 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
         dbname_display,
         ssl_mode,
         ssl_root_cert,
-        options,
+        options: Some(effective_options),
+        connect_timeout_secs,
     })
 }
 
@@ -738,8 +866,16 @@ fn map_pg_err(err: tokio_postgres::Error) -> StorageError {
     }
 }
 
-fn map_pool_err(err: deadpool_postgres::PoolError) -> StorageError {
-    StorageError::Database(format!("PostgreSQL pool error: {err}"))
+fn map_pool_err(target: &str, err: PoolError) -> StorageError {
+    tracing::warn!(
+        event = "storage_unavailable",
+        target = %target,
+        error = %err,
+        "PostgreSQL connection pool unavailable or timed out"
+    );
+    StorageError::Unavailable(format!(
+        "PostgreSQL target '{target}' is unavailable: {err}"
+    ))
 }
 
 fn to_pg_i32(field: &str, value: i64) -> Result<i32, StorageError> {
@@ -748,6 +884,20 @@ fn to_pg_i32(field: &str, value: i64) -> Result<i32, StorageError> {
             "{field} value {value} exceeds PostgreSQL INTEGER range."
         ))
     })
+}
+
+/// Start a write transaction explicitly at `READ COMMITTED` (C48).
+/// Both the per-trace advisory locks (C40) and `UPDATE telemetry_seq` watermark ordering (C07)
+/// depend on `READ COMMITTED` snapshot visibility even when a role/database sets `REPEATABLE READ`.
+async fn begin_write_tx<'a>(
+    client: &'a mut deadpool_postgres::Object,
+) -> Result<Transaction<'a>, StorageError> {
+    client
+        .build_transaction()
+        .isolation_level(IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .map_err(map_pg_err)
 }
 
 fn raw_row_from_pg(row: &Row) -> Result<RawActivityRow, StorageError> {
@@ -808,11 +958,23 @@ impl PostgresStore {
         };
         Pool::builder(manager)
             .max_size(POSTGRES_MAX_POOL_SIZE)
+            .timeouts(Timeouts {
+                wait: Some(POSTGRES_POOL_WAIT_TIMEOUT),
+                create: Some(POSTGRES_POOL_CREATE_TIMEOUT),
+                recycle: Some(POSTGRES_POOL_RECYCLE_TIMEOUT),
+            })
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|err| {
                 StorageError::Database(format!("Failed to build PostgreSQL pool: {err}"))
             })
+    }
+
+    async fn get_client(&self) -> Result<deadpool_postgres::Object, StorageError> {
+        self.pool
+            .get()
+            .await
+            .map_err(|err| map_pool_err(&self.redacted_target, err))
     }
 
     /// Open PostgreSQL read-write, run serialized schema setup/0.9-0.10 column upgrades under
@@ -821,7 +983,10 @@ impl PostgresStore {
         let parsed = parse_postgres_dsn(dsn)?;
         let redacted_target = parsed.redacted_target();
         let pool = Self::build_pool(&parsed)?;
-        let mut client = pool.get().await.map_err(map_pool_err)?;
+        let mut client = pool
+            .get()
+            .await
+            .map_err(|err| map_pool_err(&redacted_target, err))?;
         init_postgres_schema(&mut client).await?;
         tracing::info!(
             event = "postgres_telemetry_store_initialized",
@@ -840,7 +1005,10 @@ impl PostgresStore {
         let parsed = parse_postgres_dsn(dsn)?;
         let redacted_target = parsed.redacted_target();
         let pool = Self::build_pool(&parsed)?;
-        let client = pool.get().await.map_err(map_pool_err)?;
+        let client = pool
+            .get()
+            .await
+            .map_err(|err| map_pool_err(&redacted_target, err))?;
         verify_readonly_schema(&client).await?;
         Ok(Self {
             pool,
@@ -862,8 +1030,8 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// Persist curated activity events (leaving `full_event_json` empty for new rows while
-    /// assigning monotonic `ingest_seq` only for newly inserted rows).
+    /// Persist curated activity events using `prepare_cached`, a single batch `ANY($1)` duplicate
+    /// check, and a single `telemetry_seq` batch increment right before inserts (C45, C48).
     pub async fn upsert_activity_events(
         &self,
         events: Vec<TaskActivityEvent>,
@@ -872,42 +1040,55 @@ impl PostgresStore {
         if events.is_empty() {
             return Ok(0);
         }
-        let mut client = self.pool.get().await.map_err(map_pool_err)?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        let mut inserted = 0usize;
+        let mut seen = HashSet::with_capacity(events.len());
+        let unique_events: Vec<TaskActivityEvent> = events
+            .into_iter()
+            .filter(|e| seen.insert(e.activity_event_id.clone()))
+            .collect();
+        let candidate_ids: Vec<String> = unique_events
+            .iter()
+            .map(|e| e.activity_event_id.clone())
+            .collect();
 
-        for event in events {
-            let exists = tx
-                .query_opt(
-                    "SELECT 1 FROM activity_events WHERE activity_event_id = $1 LIMIT 1",
-                    &[&event.activity_event_id],
-                )
-                .await
-                .map_err(map_pg_err)?
-                .is_some();
-            if exists {
-                continue;
-            }
-            let seq = next_ingest_seq_pg(&tx).await?;
+        let mut client = self.get_client().await?;
+        let exists_stmt = client
+            .prepare_cached(SQL_EXISTS_EVENTS)
+            .await
+            .map_err(map_pg_err)?;
+        let seq_stmt = client
+            .prepare_cached(SQL_RESERVE_SEQ_BATCH)
+            .await
+            .map_err(map_pg_err)?;
+        let insert_stmt = client
+            .prepare_cached(SQL_INSERT_EVENT)
+            .await
+            .map_err(map_pg_err)?;
+
+        let tx = begin_write_tx(&mut client).await?;
+        let existing_ids = fetch_existing_ids_pg(&tx, &exists_stmt, &candidate_ids).await?;
+        let new_events: Vec<TaskActivityEvent> = unique_events
+            .into_iter()
+            .filter(|e| !existing_ids.contains(&e.activity_event_id))
+            .collect();
+        if new_events.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(0);
+        }
+
+        let start_seq = reserve_ingest_seq_batch_pg(&tx, &seq_stmt, new_events.len()).await?;
+        let mut inserted = 0usize;
+        let empty_full = "";
+        for (idx, event) in new_events.into_iter().enumerate() {
+            let seq = start_seq + idx as i64;
             let sequence_i32 = to_pg_i32("activity_events.sequence", event.sequence)?;
             let user_visible_i32: i32 = if event.user_visible { 1 } else { 0 };
             let details_json = serde_json::to_string(&event.details)
                 .map_err(|err| StorageError::Serialization(err.to_string()))?;
             let activity_type = event.activity_type.as_str();
             let stage = event.stage.as_str();
-            let empty_full = "";
             let changed = tx
                 .execute(
-                    "INSERT INTO activity_events (
-                        activity_event_id, created_at, sequence, team_id, manager_agent_id,
-                        manager_name, top_level_task_id, task_id, parent_task_id, objective_id,
-                        objective_title, correlation_id, conversation_id, session_key, agent_id,
-                        agent_name, named_agent_type, activity_type, stage, summary, detail,
-                        user_visible, trace_id, span_id, details_json, full_event_json, ingest_seq
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
-                    ) ON CONFLICT (activity_event_id) DO NOTHING",
+                    &insert_stmt,
                     &[
                         &event.activity_event_id,
                         &event.created_at,
@@ -952,7 +1133,7 @@ impl PostgresStore {
         &self,
         filter: RecentEventsFilter,
     ) -> Result<Vec<TaskActivityEvent>, StorageError> {
-        let client = self.pool.get().await.map_err(map_pool_err)?;
+        let client = self.get_client().await?;
         let limit = filter.limit.clamp(1, 500) as i64;
         let mut sql = format!("SELECT {SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1");
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
@@ -1036,7 +1217,7 @@ impl PostgresStore {
         if root_id.is_empty() || step_types.is_empty() {
             return Ok(Vec::new());
         }
-        let client = self.pool.get().await.map_err(map_pool_err)?;
+        let client = self.get_client().await?;
         let limit = query.limit.clamp(1, 200) as i64;
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(root_id)];
         let mut idx = 2usize;
@@ -1096,7 +1277,7 @@ impl PostgresStore {
                 delegated_responded: 0,
             });
         }
-        let client = self.pool.get().await.map_err(map_pool_err)?;
+        let client = self.get_client().await?;
         let mut where_sql = String::from("top_level_task_id = $1");
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(root_id.clone())];
         let mut idx = 2usize;
@@ -1170,7 +1351,7 @@ impl PostgresStore {
         if conv_id.is_empty() {
             return Ok(None);
         }
-        let client = self.pool.get().await.map_err(map_pool_err)?;
+        let client = self.get_client().await?;
         let mut sql = String::from(
             "SELECT top_level_task_id FROM activity_events \
              WHERE conversation_id = $1 AND top_level_task_id IS NOT NULL AND top_level_task_id <> ''",
@@ -1203,15 +1384,15 @@ impl PostgresStore {
     }
 
     pub async fn get_health(&self) -> Result<ActivityCollectorHealth, StorageError> {
-        let client = self.pool.get().await.map_err(map_pool_err)?;
-        let row = client
-            .query_one(
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
                 "SELECT COUNT(*)::BIGINT, COUNT(DISTINCT team_id)::BIGINT, MAX(created_at) \
                  FROM activity_events",
-                &[],
             )
             .await
             .map_err(map_pg_err)?;
+        let row = client.query_one(&stmt, &[]).await.map_err(map_pg_err)?;
         Ok(ActivityCollectorHealth {
             total_events: row.try_get(0).map_err(map_pg_err)?,
             distinct_teams: row.try_get(1).map_err(map_pg_err)?,
@@ -1227,24 +1408,43 @@ impl PostgresStore {
         if turns.is_empty() {
             return Ok(0);
         }
-        let mut client = self.pool.get().await.map_err(map_pool_err)?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        let mut inserted = 0usize;
+        let mut seen = HashSet::with_capacity(turns.len());
+        let unique_turns: Vec<TelemetryTurnRecord> = turns
+            .into_iter()
+            .map(Checked::into_inner)
+            .filter(|t| seen.insert(t.turn_id.clone()))
+            .collect();
+        let candidate_ids: Vec<String> = unique_turns.iter().map(|t| t.turn_id.clone()).collect();
 
-        for checked in turns {
-            let turn = checked.into_inner();
-            let exists = tx
-                .query_opt(
-                    "SELECT 1 FROM telemetry_turns WHERE turn_id = $1 LIMIT 1",
-                    &[&turn.turn_id],
-                )
-                .await
-                .map_err(map_pg_err)?
-                .is_some();
-            if exists {
-                continue;
-            }
-            let seq = next_ingest_seq_pg(&tx).await?;
+        let mut client = self.get_client().await?;
+        let exists_stmt = client
+            .prepare_cached(SQL_EXISTS_TURNS)
+            .await
+            .map_err(map_pg_err)?;
+        let seq_stmt = client
+            .prepare_cached(SQL_RESERVE_SEQ_BATCH)
+            .await
+            .map_err(map_pg_err)?;
+        let insert_stmt = client
+            .prepare_cached(SQL_INSERT_TURN)
+            .await
+            .map_err(map_pg_err)?;
+
+        let tx = begin_write_tx(&mut client).await?;
+        let existing_ids = fetch_existing_ids_pg(&tx, &exists_stmt, &candidate_ids).await?;
+        let new_turns: Vec<TelemetryTurnRecord> = unique_turns
+            .into_iter()
+            .filter(|t| !existing_ids.contains(&t.turn_id))
+            .collect();
+        if new_turns.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(0);
+        }
+
+        let start_seq = reserve_ingest_seq_batch_pg(&tx, &seq_stmt, new_turns.len()).await?;
+        let mut inserted = 0usize;
+        for (idx, turn) in new_turns.into_iter().enumerate() {
+            let seq = start_seq + idx as i64;
             let metadata_json = serde_json::to_string(&turn.metadata)
                 .map_err(|err| StorageError::Serialization(err.to_string()))?;
             let visibility = turn.visibility_scope.as_str();
@@ -1252,21 +1452,7 @@ impl PostgresStore {
             let failover_i32: i32 = if turn.failover_occurred { 1 } else { 0 };
             let changed = tx
                 .execute(
-                    "INSERT INTO telemetry_turns (
-                        turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
-                        visibility_scope, conversation_id, top_level_task_id, task_id,
-                        parent_task_id, objective_id, schedule_id, agent_id, agent_name,
-                        named_agent_type, provider, model_id, usage_status, input_tokens,
-                        output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                        reasoning_tokens, latency_ms, first_token_ms, cycle_count,
-                        tool_call_count, failover_occurred, failover_from_model,
-                        failover_to_model, failover_reason, outcome, error_kind, trace_id,
-                        span_id, metadata_json
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-                        $29, $30, $31, $32, $33, $34, $35, $36, $37
-                    ) ON CONFLICT (turn_id) DO NOTHING",
+                    &insert_stmt,
                     &[
                         &turn.turn_id,
                         &seq,
@@ -1325,24 +1511,46 @@ impl PostgresStore {
         if actions.is_empty() {
             return Ok(0);
         }
-        let mut client = self.pool.get().await.map_err(map_pool_err)?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-        let mut inserted = 0usize;
+        let mut seen = HashSet::with_capacity(actions.len());
+        let unique_actions: Vec<TelemetryActionEvent> = actions
+            .into_iter()
+            .map(Checked::into_inner)
+            .filter(|a| seen.insert(a.action_event_id.clone()))
+            .collect();
+        let candidate_ids: Vec<String> = unique_actions
+            .iter()
+            .map(|a| a.action_event_id.clone())
+            .collect();
 
-        for checked in actions {
-            let action = checked.into_inner();
-            let exists = tx
-                .query_opt(
-                    "SELECT 1 FROM telemetry_actions WHERE action_event_id = $1 LIMIT 1",
-                    &[&action.action_event_id],
-                )
-                .await
-                .map_err(map_pg_err)?
-                .is_some();
-            if exists {
-                continue;
-            }
-            let seq = next_ingest_seq_pg(&tx).await?;
+        let mut client = self.get_client().await?;
+        let exists_stmt = client
+            .prepare_cached(SQL_EXISTS_ACTIONS)
+            .await
+            .map_err(map_pg_err)?;
+        let seq_stmt = client
+            .prepare_cached(SQL_RESERVE_SEQ_BATCH)
+            .await
+            .map_err(map_pg_err)?;
+        let insert_stmt = client
+            .prepare_cached(SQL_INSERT_ACTION)
+            .await
+            .map_err(map_pg_err)?;
+
+        let tx = begin_write_tx(&mut client).await?;
+        let existing_ids = fetch_existing_ids_pg(&tx, &exists_stmt, &candidate_ids).await?;
+        let new_actions: Vec<TelemetryActionEvent> = unique_actions
+            .into_iter()
+            .filter(|a| !existing_ids.contains(&a.action_event_id))
+            .collect();
+        if new_actions.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(0);
+        }
+
+        let start_seq = reserve_ingest_seq_batch_pg(&tx, &seq_stmt, new_actions.len()).await?;
+        let mut inserted = 0usize;
+        for (idx, action) in new_actions.into_iter().enumerate() {
+            let seq = start_seq + idx as i64;
             let metadata_json = serde_json::to_string(&action.metadata)
                 .map_err(|err| StorageError::Serialization(err.to_string()))?;
             let visibility = action.visibility_scope.as_str();
@@ -1354,21 +1562,7 @@ impl PostgresStore {
             let redaction_i32: i32 = if action.redaction_applied { 1 } else { 0 };
             let changed = tx
                 .execute(
-                    "INSERT INTO telemetry_actions (
-                        action_event_id, action_id, raw_tool_use_id, input_fingerprint,
-                        ingest_seq, created_at, team_id, owner_canonical_user_id,
-                        visibility_scope, conversation_id, top_level_task_id, task_id,
-                        parent_task_id, objective_id, agent_id, agent_name, named_agent_type,
-                        tool_name, catalog_tool_id, operation_name, phase, status, duration_ms,
-                        error_kind, denial_reason, attempt_number, redacted_input_preview,
-                        redacted_output_preview, debug_input_preview, debug_output_preview,
-                        input_bytes, output_bytes, redaction_applied, trace_id, span_id,
-                        metadata_json
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                        $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28,
-                        $29, $30, $31, $32, $33, $34, $35, $36
-                    ) ON CONFLICT (action_event_id) DO NOTHING",
+                    &insert_stmt,
                     &[
                         &action.action_event_id,
                         &action.action_id,
@@ -1418,9 +1612,10 @@ impl PostgresStore {
         Ok(inserted)
     }
 
-    /// Persist metadata-only OTLP spans using the shared `decide_span_stamp` state machine (C40)
-    /// and sorted per-`trace_id` transaction-level advisory locks so concurrent writers never race
-    /// or deadlock.
+    /// Persist metadata-only OTLP spans using the shared `decide_span_stamp` and
+    /// `plan_retroactive_update` state machine (C40/C47), sorted per-`trace_id` advisory locks
+    /// under `READ COMMITTED` (C48), cached statements, batch `ANY($1)` duplicate filtering, and a
+    /// single `telemetry_seq` reservation right before inserts (C45).
     pub async fn upsert_spans(
         &self,
         spans: Vec<Checked<TelemetrySpan>>,
@@ -1429,48 +1624,96 @@ impl PostgresStore {
         if spans.is_empty() {
             return Ok(0);
         }
-        let mut client = self.pool.get().await.map_err(map_pool_err)?;
-        let tx = client.transaction().await.map_err(map_pg_err)?;
-
-        // C40: Acquire transaction-level advisory locks per trace_id in sorted order to avoid
-        // deadlocks and serialize concurrent writers operating on the same trace.
+        let mut seen = HashSet::with_capacity(spans.len());
+        let unique_spans: Vec<TelemetrySpan> = spans
+            .into_iter()
+            .map(Checked::into_inner)
+            .filter(|s| seen.insert(s.span_row_id.clone()))
+            .collect();
+        let candidate_ids: Vec<String> =
+            unique_spans.iter().map(|s| s.span_row_id.clone()).collect();
         let sorted_traces: BTreeSet<String> =
-            spans.iter().map(|s| s.inner().trace_id.clone()).collect();
-        for trace_id in &sorted_traces {
-            let lock_key = format!("ua_telemetry:trace_stamp:{trace_id}");
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                &[&lock_key],
-            )
+            unique_spans.iter().map(|s| s.trace_id.clone()).collect();
+
+        let mut client = self.get_client().await?;
+        let lock_stmt = client
+            .prepare_cached(SQL_TRACE_LOCK)
             .await
             .map_err(map_pg_err)?;
+        let exists_stmt = client
+            .prepare_cached(SQL_EXISTS_SPANS)
+            .await
+            .map_err(map_pg_err)?;
+        let scopes_stmt = client
+            .prepare_cached(SQL_TRACE_STAMP_SCOPES)
+            .await
+            .map_err(map_pg_err)?;
+        let teams_stmt = client
+            .prepare_cached(SQL_TRACE_STAMP_TEAMS)
+            .await
+            .map_err(map_pg_err)?;
+        let earliest_waiting_stmt = client
+            .prepare_cached(SQL_TRACE_EARLIEST_WAITING_TEAM)
+            .await
+            .map_err(map_pg_err)?;
+        let retro_stmt = client
+            .prepare_cached(SQL_TRACE_RETRO_UPDATE)
+            .await
+            .map_err(map_pg_err)?;
+        let backfill_stmt = client
+            .prepare_cached(SQL_TRACE_BACKFILL_TEAM)
+            .await
+            .map_err(map_pg_err)?;
+        let seq_stmt = client
+            .prepare_cached(SQL_RESERVE_SEQ_BATCH)
+            .await
+            .map_err(map_pg_err)?;
+        let insert_stmt = client
+            .prepare_cached(SQL_INSERT_SPAN)
+            .await
+            .map_err(map_pg_err)?;
+
+        let tx = begin_write_tx(&mut client).await?;
+
+        // 1. Acquire sorted per-trace advisory locks before any read (C40/C48).
+        for trace_id in &sorted_traces {
+            let lock_key = format!("ua_telemetry:trace_stamp:{trace_id}");
+            tx.execute(&lock_stmt, &[&lock_key])
+                .await
+                .map_err(map_pg_err)?;
         }
 
-        let mut inserted = 0usize;
+        // 2. Filter already-stored span_row_ids in one round trip (C45).
+        let existing_ids = fetch_existing_ids_pg(&tx, &exists_stmt, &candidate_ids).await?;
+        let new_spans: Vec<TelemetrySpan> = unique_spans
+            .into_iter()
+            .filter(|s| !existing_ids.contains(&s.span_row_id))
+            .collect();
+        if new_spans.is_empty() {
+            tx.commit().await.map_err(map_pg_err)?;
+            return Ok(0);
+        }
+
+        // 3. Pre-load trace stamp state for every distinct trace BEFORE locking telemetry_seq (C45).
         let mut trace_cache: HashMap<String, TraceStampLookup> = HashMap::new();
-
-        for checked in spans {
-            let mut span = checked.into_inner();
-            let exists = tx
-                .query_opt(
-                    "SELECT 1 FROM telemetry_spans WHERE span_row_id = $1 LIMIT 1",
-                    &[&span.span_row_id],
-                )
-                .await
-                .map_err(map_pg_err)?
-                .is_some();
-            if exists {
-                continue;
+        for span in &new_spans {
+            if !trace_cache.contains_key(&span.trace_id) {
+                let looked_up =
+                    lookup_trace_stamp_pg(&tx, &scopes_stmt, &teams_stmt, &span.trace_id).await?;
+                trace_cache.insert(span.trace_id.clone(), looked_up);
             }
+        }
 
-            let existing_stamp = if let Some(cached) = trace_cache.get(&span.trace_id) {
-                cached.clone()
-            } else {
-                let looked_up = lookup_trace_stamp_pg(&tx, &span.trace_id).await?;
-                trace_cache.insert(span.trace_id.clone(), looked_up.clone());
-                looked_up
-            };
+        // 4. Reserve all ingest_seq values in one statement right before inserts (C45).
+        let start_seq = reserve_ingest_seq_batch_pg(&tx, &seq_stmt, new_spans.len()).await?;
 
+        let mut inserted = 0usize;
+        for (idx, mut span) in new_spans.into_iter().enumerate() {
+            let seq = start_seq + idx as i64;
+            let existing_stamp = trace_cache
+                .get(&span.trace_id)
+                .cloned()
+                .unwrap_or(TraceStampLookup::None);
             let decision = decide_span_stamp(&existing_stamp, &mut span);
             if let Some(reason) = decision.conflict_reason {
                 tracing::warn!(
@@ -1480,7 +1723,6 @@ impl PostgresStore {
                 );
             }
 
-            let seq = next_ingest_seq_pg(&tx).await?;
             let attrs_json = serde_json::to_string(&span.attributes)
                 .map_err(|err| StorageError::Serialization(err.to_string()))?;
             let events_json = serde_json::to_string(&span.events)
@@ -1491,17 +1733,7 @@ impl PostgresStore {
 
             let changed = tx
                 .execute(
-                    "INSERT INTO telemetry_spans (
-                        span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
-                        service_name, scope_name, name, kind, start_time_unix_nano,
-                        end_time_unix_nano, duration_ms, status_code, status_message,
-                        created_at, team_id, owner_canonical_user_id, visibility_scope,
-                        top_level_task_id, task_id, agent_id, attributes_json, events_json,
-                        resource_json
-                    ) VALUES (
-                        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                        $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
-                    ) ON CONFLICT (span_row_id) DO NOTHING",
+                    &insert_stmt,
                     &[
                         &span.span_row_id,
                         &seq,
@@ -1538,60 +1770,38 @@ impl PostgresStore {
                 let mut backfill_team = decision.backfill_team_id;
 
                 if decision.propagate_retroactively {
-                    let effective_team = if span.team_id.is_some() {
-                        span.team_id.clone()
+                    let earliest_waiting = if span.team_id.is_none() {
+                        tx.query_opt(&earliest_waiting_stmt, &[&span.trace_id])
+                            .await
+                            .map_err(map_pg_err)?
+                            .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
                     } else {
-                        tx.query_opt(
-                            "SELECT team_id FROM telemetry_spans
-                             WHERE trace_id = $1
-                               AND visibility_scope = 'private_unowned'
-                               AND team_id IS NOT NULL
-                             ORDER BY ingest_seq ASC, span_id ASC
-                             LIMIT 1",
-                            &[&span.trace_id],
-                        )
-                        .await
-                        .map_err(map_pg_err)?
-                        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+                        None
                     };
+                    let plan = plan_retroactive_update(&span, earliest_waiting);
                     tx.execute(
-                        "UPDATE telemetry_spans
-                         SET visibility_scope = $1,
-                             owner_canonical_user_id = $2,
-                             team_id = COALESCE(team_id, $3)
-                         WHERE trace_id = $4
-                           AND visibility_scope = 'private_unowned'
-                           AND ($3::TEXT IS NULL OR team_id IS NULL OR team_id = $3)",
+                        &retro_stmt,
                         &[
                             &visibility,
                             &span.owner_canonical_user_id,
-                            &effective_team,
+                            &plan.effective_team,
                             &span.trace_id,
                         ],
                     )
                     .await
                     .map_err(map_pg_err)?;
-                    if span.team_id.is_none() && effective_team.is_some() {
-                        backfill_team = effective_team.clone();
-                        final_cache_state = TraceStampLookup::Unanimous(TraceStamp {
-                            visibility: span.visibility_scope,
-                            owner: span.owner_canonical_user_id.clone(),
-                            team_id: effective_team,
-                        });
+                    if let Some(team) = plan.backfill_wrapper_team {
+                        backfill_team = Some(team);
+                    }
+                    if let Some(next_state) = plan.next_cache_state {
+                        final_cache_state = next_state;
                     }
                 }
 
                 if let Some(team) = backfill_team {
-                    tx.execute(
-                        "UPDATE telemetry_spans
-                         SET team_id = $1
-                         WHERE trace_id = $2
-                           AND visibility_scope != 'private_unowned'
-                           AND team_id IS NULL",
-                        &[&team, &span.trace_id],
-                    )
-                    .await
-                    .map_err(map_pg_err)?;
+                    tx.execute(&backfill_stmt, &[&team, &span.trace_id])
+                        .await
+                        .map_err(map_pg_err)?;
                 }
 
                 trace_cache.insert(span.trace_id.clone(), final_cache_state);
@@ -1601,15 +1811,75 @@ impl PostgresStore {
         Ok(inserted)
     }
 
-    pub async fn current_max_seq(&self) -> Result<i64, StorageError> {
-        let client = self.pool.get().await.map_err(map_pool_err)?;
-        let row = client
-            .query_one(
-                "SELECT COALESCE(MAX(current_seq), 0)::BIGINT FROM telemetry_seq",
-                &[],
+    pub async fn list_spans_for_trace(
+        &self,
+        trace_id: String,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        let tid = trace_id.trim().to_string();
+        if tid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
+                        service_name, scope_name, name, kind, start_time_unix_nano,
+                        end_time_unix_nano, duration_ms, status_code, status_message,
+                        created_at, team_id, owner_canonical_user_id, visibility_scope,
+                        top_level_task_id, task_id, agent_id, attributes_json, events_json,
+                        resource_json
+                 FROM telemetry_spans
+                 WHERE trace_id = $1
+                 ORDER BY start_time_unix_nano ASC, span_id ASC",
             )
             .await
             .map_err(map_pg_err)?;
+        let rows = client.query(&stmt, &[&tid]).await.map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let vis_raw: String = row.try_get(17).map_err(map_pg_err)?;
+            let attrs_raw: String = row.try_get(21).map_err(map_pg_err)?;
+            let events_raw: String = row.try_get(22).map_err(map_pg_err)?;
+            let res_raw: String = row.try_get(23).map_err(map_pg_err)?;
+            out.push(TelemetrySpan {
+                span_row_id: row.try_get(0).map_err(map_pg_err)?,
+                ingest_seq: Some(row.try_get(1).map_err(map_pg_err)?),
+                trace_id: row.try_get(2).map_err(map_pg_err)?,
+                span_id: row.try_get(3).map_err(map_pg_err)?,
+                parent_span_id: row.try_get(4).map_err(map_pg_err)?,
+                service_name: row.try_get(5).map_err(map_pg_err)?,
+                scope_name: row.try_get(6).map_err(map_pg_err)?,
+                name: row.try_get(7).map_err(map_pg_err)?,
+                kind: row.try_get(8).map_err(map_pg_err)?,
+                start_time_unix_nano: row.try_get(9).map_err(map_pg_err)?,
+                end_time_unix_nano: row.try_get(10).map_err(map_pg_err)?,
+                duration_ms: row.try_get(11).map_err(map_pg_err)?,
+                status_code: row.try_get(12).map_err(map_pg_err)?,
+                status_message: row.try_get(13).map_err(map_pg_err)?,
+                created_at: row.try_get(14).map_err(map_pg_err)?,
+                team_id: row.try_get(15).map_err(map_pg_err)?,
+                owner_canonical_user_id: row.try_get(16).map_err(map_pg_err)?,
+                visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                top_level_task_id: row.try_get(18).map_err(map_pg_err)?,
+                task_id: row.try_get(19).map_err(map_pg_err)?,
+                agent_id: row.try_get(20).map_err(map_pg_err)?,
+                attributes: serde_json::from_str(&attrs_raw)
+                    .unwrap_or_else(|_| Value::Object(Map::new())),
+                events: serde_json::from_str(&events_raw).unwrap_or_default(),
+                resource: serde_json::from_str(&res_raw)
+                    .unwrap_or_else(|_| Value::Object(Map::new())),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn current_max_seq(&self) -> Result<i64, StorageError> {
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached("SELECT COALESCE(MAX(current_seq), 0)::BIGINT FROM telemetry_seq")
+            .await
+            .map_err(map_pg_err)?;
+        let row = client.query_one(&stmt, &[]).await.map_err(map_pg_err)?;
         row.try_get(0).map_err(map_pg_err)
     }
 
@@ -1623,15 +1893,21 @@ impl PostgresStore {
                 "scope_id and name must not be empty.".into(),
             ));
         }
-        let client = self.pool.get().await.map_err(map_pool_err)?;
-        let filters_json = serde_json::to_string(&scope.filters)
-            .map_err(|err| StorageError::Serialization(err.to_string()))?;
-        client
-            .execute(
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
                 "INSERT INTO telemetry_scopes (
                     scope_id, name, description, created_at, created_by, team_id,
                     through_sequence, filters_json
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let filters_json = serde_json::to_string(&scope.filters)
+            .map_err(|err| StorageError::Serialization(err.to_string()))?;
+        client
+            .execute(
+                &stmt,
                 &[
                     &scope.scope_id,
                     &scope.name,
@@ -1652,29 +1928,33 @@ impl PostgresStore {
         &self,
         team_id: Option<String>,
     ) -> Result<Vec<TelemetryScope>, StorageError> {
-        let client = self.pool.get().await.map_err(map_pool_err)?;
+        let client = self.get_client().await?;
         let rows = match team_id {
-            Some(team) => client
-                .query(
-                    "SELECT scope_id, name, description, created_at, created_by, team_id,
+            Some(team) => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT scope_id, name, description, created_at, created_by, team_id,
                                 through_sequence, filters_json
                          FROM telemetry_scopes
                          WHERE team_id = $1
                          ORDER BY created_at DESC",
-                    &[&team],
-                )
-                .await
-                .map_err(map_pg_err)?,
-            None => client
-                .query(
-                    "SELECT scope_id, name, description, created_at, created_by, team_id,
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+                client.query(&stmt, &[&team]).await.map_err(map_pg_err)?
+            }
+            None => {
+                let stmt = client
+                    .prepare_cached(
+                        "SELECT scope_id, name, description, created_at, created_by, team_id,
                                 through_sequence, filters_json
                          FROM telemetry_scopes
                          ORDER BY created_at DESC",
-                    &[],
-                )
-                .await
-                .map_err(map_pg_err)?,
+                    )
+                    .await
+                    .map_err(map_pg_err)?;
+                client.query(&stmt, &[]).await.map_err(map_pg_err)?
+            }
         };
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -1699,15 +1979,18 @@ impl PostgresStore {
         &self,
         scope_id: String,
     ) -> Result<Option<TelemetryScope>, StorageError> {
-        let client = self.pool.get().await.map_err(map_pool_err)?;
-        let row = client
-            .query_opt(
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(
                 "SELECT scope_id, name, description, created_at, created_by, team_id,
                         through_sequence, filters_json
                  FROM telemetry_scopes
                  WHERE scope_id = $1",
-                &[&scope_id],
             )
+            .await
+            .map_err(map_pg_err)?;
+        let row = client
+            .query_opt(&stmt, &[&scope_id])
             .await
             .map_err(map_pg_err)?;
         match row {
@@ -1738,29 +2021,45 @@ impl PostgresStore {
     }
 }
 
-async fn next_ingest_seq_pg(tx: &Transaction<'_>) -> Result<i64, StorageError> {
-    let row = tx
-        .query_one(
-            "UPDATE telemetry_seq SET current_seq = current_seq + 1 WHERE id = 1 RETURNING current_seq",
-            &[],
-        )
+async fn fetch_existing_ids_pg(
+    tx: &Transaction<'_>,
+    stmt: &Statement,
+    candidate_ids: &[String],
+) -> Result<HashSet<String>, StorageError> {
+    let rows = tx
+        .query(stmt, &[&candidate_ids])
         .await
         .map_err(map_pg_err)?;
-    row.try_get(0).map_err(map_pg_err)
+    let mut existing = HashSet::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.try_get(0).map_err(map_pg_err)?;
+        existing.insert(id);
+    }
+    Ok(existing)
+}
+
+async fn reserve_ingest_seq_batch_pg(
+    tx: &Transaction<'_>,
+    stmt: &Statement,
+    count: usize,
+) -> Result<i64, StorageError> {
+    let count_i64 = count as i64;
+    let row = tx
+        .query_one(stmt, &[&count_i64])
+        .await
+        .map_err(map_pg_err)?;
+    let end_seq: i64 = row.try_get(0).map_err(map_pg_err)?;
+    Ok(end_seq - count_i64 + 1)
 }
 
 async fn lookup_trace_stamp_pg(
     tx: &Transaction<'_>,
+    scopes_stmt: &Statement,
+    teams_stmt: &Statement,
     trace_id: &str,
 ) -> Result<TraceStampLookup, StorageError> {
     let scope_rows = tx
-        .query(
-            "SELECT DISTINCT visibility_scope, owner_canonical_user_id
-             FROM telemetry_spans
-             WHERE trace_id = $1 AND visibility_scope != 'private_unowned'
-             LIMIT 2",
-            &[&trace_id],
-        )
+        .query(scopes_stmt, &[&trace_id])
         .await
         .map_err(map_pg_err)?;
     let (visibility, owner) = match scope_rows.len() {
@@ -1774,13 +2073,7 @@ async fn lookup_trace_stamp_pg(
     };
 
     let team_rows = tx
-        .query(
-            "SELECT DISTINCT team_id
-             FROM telemetry_spans
-             WHERE trace_id = $1 AND visibility_scope != 'private_unowned' AND team_id IS NOT NULL
-             LIMIT 2",
-            &[&trace_id],
-        )
+        .query(teams_stmt, &[&trace_id])
         .await
         .map_err(map_pg_err)?;
     match team_rows.len() {
@@ -1821,20 +2114,8 @@ async fn postgres_column_names(
     Ok(cols)
 }
 
-async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<(), StorageError> {
-    let tx = client.transaction().await.map_err(map_pg_err)?;
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&SCHEMA_SETUP_LOCK_KEY],
-    )
-    .await
-    .map_err(map_pg_err)?;
-
-    tx.batch_execute(&canonical_schema_sql(SqlDialect::Postgres))
-        .await
-        .map_err(map_pg_err)?;
-
-    let existing_cols = postgres_column_names(&tx, "activity_events").await?;
+async fn ensure_activity_event_columns_pg(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    let existing_cols = postgres_column_names(tx, "activity_events").await?;
     for (col_name, col_type) in ACTIVITY_EVENT_COLUMNS {
         if !existing_cols.contains(*col_name) {
             tx.execute(
@@ -1854,6 +2135,36 @@ async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<
             );
         }
     }
+    Ok(())
+}
+
+async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<(), StorageError> {
+    let tx = begin_write_tx(client).await?;
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&SCHEMA_SETUP_LOCK_KEY],
+    )
+    .await
+    .map_err(map_pg_err)?;
+
+    // C42: On an existing 0.9/0.10 PostgreSQL database, activity_events already exists WITHOUT
+    // `ingest_seq`. Add missing columns BEFORE running the canonical DDL batch so
+    // `CREATE INDEX IF NOT EXISTS idx_activity_events_ingest_seq` never fails with 42703.
+    let activity_table_exists: bool = tx
+        .query_one("SELECT to_regclass('activity_events') IS NOT NULL", &[])
+        .await
+        .map_err(map_pg_err)?
+        .try_get(0)
+        .map_err(map_pg_err)?;
+    if activity_table_exists {
+        ensure_activity_event_columns_pg(&tx).await?;
+    }
+
+    tx.batch_execute(&canonical_schema_sql(SqlDialect::Postgres))
+        .await
+        .map_err(map_pg_err)?;
+
+    ensure_activity_event_columns_pg(&tx).await?;
 
     tx.execute(
         "INSERT INTO telemetry_seq (id, current_seq) VALUES (1, 0) ON CONFLICT (id) DO NOTHING",
@@ -1924,6 +2235,7 @@ async fn verify_readonly_schema(client: &deadpool_postgres::Object) -> Result<()
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::Instant;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -1935,7 +2247,12 @@ mod tests {
         assert_eq!(parsed.dbname_display, "ua_telemetry");
         assert_eq!(parsed.ssl_mode, PostgresSslMode::VerifyFull);
         assert_eq!(parsed.ssl_root_cert.as_deref(), Some("/etc/ssl/ca.pem"));
-        assert_eq!(parsed.options.as_deref(), Some("-c search_path=ua_team_a"));
+        assert_eq!(parsed.connect_timeout_secs, 10);
+        // C46: Default statement_timeout is appended when DSN options do not set one.
+        assert_eq!(
+            parsed.options.as_deref(),
+            Some("-c search_path=ua_team_a -c statement_timeout=30000")
+        );
         let target = parsed.redacted_target();
         assert_eq!(
             target,
@@ -1943,6 +2260,14 @@ mod tests {
         );
         assert!(!target.contains("ua_user"));
         assert!(!target.contains("s@cr:t"));
+
+        // Custom statement_timeout in DSN options is preserved without duplication (C46).
+        let custom_timeout = "postgres://localhost/ua?options=-c%20statement_timeout%3D5000";
+        let parsed_custom = parse_postgres_dsn(custom_timeout).unwrap();
+        assert_eq!(
+            parsed_custom.options.as_deref(),
+            Some("-c statement_timeout=5000")
+        );
 
         // Keyword/value form with escaped single quotes in password and spaces in options.
         let kw = "host=127.0.0.1 port=5432 user=ua password='my\\'secret' dbname=ua_db sslmode=verify-ca options='-c search_path=custom_schema'";
@@ -1953,7 +2278,7 @@ mod tests {
         assert_eq!(parsed_kw.ssl_mode, PostgresSslMode::VerifyCa);
         assert_eq!(
             parsed_kw.options.as_deref(),
-            Some("-c search_path=custom_schema")
+            Some("-c search_path=custom_schema -c statement_timeout=30000")
         );
 
         // IPv6 URI form.
@@ -1962,6 +2287,31 @@ mod tests {
         assert_eq!(parsed_v6.host_display, "::1");
         assert_eq!(parsed_v6.port, 5434);
         assert_eq!(parsed_v6.ssl_mode, PostgresSslMode::Disable);
+    }
+
+    #[test]
+    fn sslrootcert_system_defaults_to_verify_full_and_refuses_weaker_modes() {
+        // C44: libpq 16+ rules: sslrootcert=system implies verify-full when sslmode is omitted.
+        let parsed =
+            parse_postgres_dsn("postgresql://ua@db.example/ua?sslrootcert=system").unwrap();
+        assert_eq!(parsed.ssl_mode, PostgresSslMode::VerifyFull);
+
+        let parsed_ca = parse_postgres_dsn(
+            "postgresql://ua@db.example/ua?sslrootcert=SYSTEM&sslmode=verify-ca",
+        )
+        .unwrap();
+        assert_eq!(parsed_ca.ssl_mode, PostgresSslMode::VerifyCa);
+
+        for weak in ["disable", "allow", "prefer", "require"] {
+            let err = parse_postgres_dsn(&format!(
+                "postgresql://ua@db.example/ua?sslrootcert=system&sslmode={weak}"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, StorageError::InvalidArgument(_)),
+                "expected refusal for sslrootcert=system with sslmode={weak}, got {err}"
+            );
+        }
     }
 
     #[test]
@@ -2020,7 +2370,6 @@ AJ78YGlyaqLKyBBvkcRV6ZQMY2YiP9kL2INM7oidnuqfAiEAiacGYSB+TSPapcTQ
             );
         }
 
-        // Valid custom PEM root certificate succeeds for require, verify-ca, and verify-full.
         let mut valid_pem = NamedTempFile::new().unwrap();
         write!(valid_pem, "{TEST_CA_PEM}").unwrap();
         let pem_path = valid_pem.path().to_str().unwrap();
@@ -2037,7 +2386,6 @@ AJ78YGlyaqLKyBBvkcRV6ZQMY2YiP9kL2INM7oidnuqfAiEAiacGYSB+TSPapcTQ
             );
         }
 
-        // Missing or empty sslrootcert must fail closed cleanly.
         assert!(matches!(
             build_rustls_client_config(
                 PostgresSslMode::VerifyFull,
@@ -2065,21 +2413,273 @@ AJ78YGlyaqLKyBBvkcRV6ZQMY2YiP9kL2INM7oidnuqfAiEAiacGYSB+TSPapcTQ
         ));
     }
 
-    /// Optional live PostgreSQL integration test: runs when `UA_TEST_POSTGRES_DSN` is exported
-    /// (for example in CI Postgres jobs or local operator Postgres validation).
+    fn require_live_postgres_dsn() -> String {
+        let dsn = std::env::var("UA_TEST_POSTGRES_DSN").unwrap_or_default();
+        assert!(
+            !dsn.trim().is_empty(),
+            "UA_TEST_POSTGRES_DSN must be exported when running ignored live PostgreSQL tests"
+        );
+        dsn
+    }
+
+    fn dsn_with_query_params(base_dsn: &str, extra: &str) -> String {
+        if base_dsn.contains('?') {
+            format!("{base_dsn}&{extra}")
+        } else {
+            format!("{base_dsn}?{extra}")
+        }
+    }
+
     #[tokio::test]
-    async fn live_postgres_roundtrip_and_trace_stamping_when_configured() {
-        let Ok(dsn) = std::env::var("UA_TEST_POSTGRES_DSN") else {
-            return;
-        };
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_contract_suite_and_span_stamping() {
+        let dsn = require_live_postgres_dsn();
         let store =
             crate::storage::TelemetryStore::Postgres(PostgresStore::open_rw(&dsn).await.unwrap());
         crate::storage::tests::run_shared_store_contract_suite(&store).await;
+
         let ro = PostgresStore::open_readonly(&dsn).await.unwrap();
         assert!(ro.get_health().await.is_ok());
+        assert!(matches!(
+            ro.upsert_turns(vec![]).await,
+            Err(StorageError::InvalidArgument(_))
+        ));
         assert!(matches!(
             ro.online_backup(Path::new("/tmp/nope.db")).await,
             Err(StorageError::UnsupportedBackend(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_upgrades_0_10_schema_and_handles_concurrent_opens() {
+        // C42: Create an isolated schema containing the exact 0.10 Python PostgreSQL
+        // activity_events table + 5 indexes (WITHOUT ingest_seq) and a legacy row, then verify
+        // concurrent PostgresStore::open_rw upgrades cleanly and reads the legacy row back.
+        let base_dsn = require_live_postgres_dsn();
+        let schema = format!(
+            "ua_pg_upg_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let parsed_base = parse_postgres_dsn(&base_dsn).unwrap();
+        let setup_pool = PostgresStore::build_pool(&parsed_base).unwrap();
+        {
+            let client = setup_pool.get().await.unwrap();
+            client
+                .batch_execute(&format!("CREATE SCHEMA {schema};"))
+                .await
+                .unwrap();
+        }
+
+        let py_legacy_json = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/telemetry_legacy_activity_event.json"),
+        )
+        .expect("python legacy fixture");
+
+        let schema_dsn = dsn_with_query_params(
+            base_dsn.split('?').next().unwrap_or(&base_dsn),
+            &format!("options=-c%20search_path%3D{schema}"),
+        );
+        let parsed_schema = parse_postgres_dsn(&schema_dsn).unwrap();
+        let schema_pool = PostgresStore::build_pool(&parsed_schema).unwrap();
+        {
+            let client = schema_pool.get().await.unwrap();
+            client
+                .batch_execute(
+                    "CREATE TABLE activity_events (
+                        activity_event_id TEXT PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        team_id TEXT,
+                        manager_agent_id TEXT,
+                        manager_name TEXT,
+                        top_level_task_id TEXT,
+                        task_id TEXT,
+                        parent_task_id TEXT,
+                        objective_id TEXT,
+                        objective_title TEXT,
+                        correlation_id TEXT,
+                        conversation_id TEXT,
+                        session_key TEXT,
+                        agent_id TEXT,
+                        agent_name TEXT,
+                        named_agent_type TEXT,
+                        activity_type TEXT NOT NULL,
+                        stage TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        detail TEXT,
+                        user_visible INTEGER NOT NULL,
+                        trace_id TEXT,
+                        span_id TEXT,
+                        details_json TEXT NOT NULL,
+                        full_event_json TEXT NOT NULL
+                    );
+                    CREATE INDEX idx_activity_events_created_at ON activity_events(created_at DESC);
+                    CREATE INDEX idx_activity_events_team_id ON activity_events(team_id);
+                    CREATE INDEX idx_activity_events_top_level_task_id ON activity_events(top_level_task_id);
+                    CREATE INDEX idx_activity_events_objective_id ON activity_events(objective_id);
+                    CREATE INDEX idx_activity_events_agent_id ON activity_events(agent_id);",
+                )
+                .await
+                .unwrap();
+            client
+                .execute(
+                    "INSERT INTO activity_events (
+                        activity_event_id, created_at, sequence, team_id, activity_type, stage,
+                        summary, user_visible, details_json, full_event_json
+                    ) VALUES (
+                        'evt-pg-legacy', '2026-04-01T10:00:00+00:00', 1, 'team_test',
+                        'tool_phase', 'running', 'stale column', 1, '{}', $1
+                    )",
+                    &[&py_legacy_json.trim()],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Read-only open before upgrade refuses cleanly with SchemaTooOld.
+        assert!(matches!(
+            PostgresStore::open_readonly(&schema_dsn).await,
+            Err(StorageError::SchemaTooOld(_))
+        ));
+
+        // 4 concurrent open_rw calls all succeed via pg_advisory_xact_lock + pre-batch column upgrade.
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let d = schema_dsn.clone();
+            tasks.push(tokio::spawn(
+                async move { PostgresStore::open_rw(&d).await },
+            ));
+        }
+        let mut store = None;
+        for t in tasks {
+            let opened = t.await.unwrap().expect("concurrent PG upgrade open failed");
+            store = Some(opened);
+        }
+        let store = store.unwrap();
+        let events = store
+            .list_recent_events(RecentEventsFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].activity_event_id, "evt-pg-legacy");
+        assert_eq!(
+            events[0].summary,
+            "Legacy event written by Python model_dump_json"
+        );
+
+        let cleanup_client = setup_pool.get().await.unwrap();
+        let _ = cleanup_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_tls_require_and_verify_modes() {
+        let base_dsn = require_live_postgres_dsn();
+        let req_dsn = dsn_with_query_params(&base_dsn, "sslmode=require");
+        let store = PostgresStore::open_rw(&req_dsn).await.unwrap();
+        assert!(store.get_health().await.is_ok());
+
+        if let Ok(root_cert) = std::env::var("UA_TEST_POSTGRES_ROOT_CERT")
+            && !root_cert.trim().is_empty()
+        {
+            let ca_dsn = dsn_with_query_params(
+                &base_dsn,
+                &format!("sslmode=verify-ca&sslrootcert={root_cert}"),
+            );
+            let full_dsn = dsn_with_query_params(
+                &base_dsn,
+                &format!("sslmode=verify-full&sslrootcert={root_cert}"),
+            );
+            assert!(PostgresStore::open_rw(&ca_dsn).await.is_ok());
+            assert!(PostgresStore::open_rw(&full_dsn).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_500_span_batch_performance() {
+        // C45: Verify batched ANY($1) + prepare_cached + single telemetry_seq reservation keeps a
+        // 500-span batch fast.
+        let dsn = require_live_postgres_dsn();
+        let store = PostgresStore::open_rw(&dsn).await.unwrap();
+        let trace_id = format!("tr_perf_{}", uuid::Uuid::new_v4().simple());
+        let mut batch = Vec::with_capacity(500);
+        batch.push(
+            TelemetrySpan {
+                span_row_id: String::new(),
+                ingest_seq: None,
+                trace_id: trace_id.clone(),
+                span_id: "root".into(),
+                parent_span_id: None,
+                service_name: Some("ua".into()),
+                scope_name: None,
+                name: "root".into(),
+                kind: 1,
+                start_time_unix_nano: 100,
+                end_time_unix_nano: 200,
+                duration_ms: 1,
+                status_code: 0,
+                status_message: None,
+                created_at: "2026-04-22T12:00:00Z".into(),
+                team_id: Some("team_perf".into()),
+                owner_canonical_user_id: Some("alice".into()),
+                visibility_scope: VisibilityScope::Person,
+                top_level_task_id: None,
+                task_id: None,
+                agent_id: None,
+                attributes: serde_json::json!({}),
+                events: vec![],
+                resource: serde_json::json!({}),
+            }
+            .into_checked()
+            .unwrap(),
+        );
+        for i in 1..500 {
+            batch.push(
+                TelemetrySpan {
+                    span_row_id: String::new(),
+                    ingest_seq: None,
+                    trace_id: trace_id.clone(),
+                    span_id: format!("sp_{i}"),
+                    parent_span_id: Some("root".into()),
+                    service_name: Some("ua".into()),
+                    scope_name: None,
+                    name: "child".into(),
+                    kind: 1,
+                    start_time_unix_nano: 100 + i,
+                    end_time_unix_nano: 150 + i,
+                    duration_ms: 1,
+                    status_code: 0,
+                    status_message: None,
+                    created_at: "2026-04-22T12:00:00Z".into(),
+                    team_id: None,
+                    owner_canonical_user_id: None,
+                    visibility_scope: VisibilityScope::PrivateUnowned,
+                    top_level_task_id: None,
+                    task_id: None,
+                    agent_id: None,
+                    attributes: serde_json::json!({}),
+                    events: vec![],
+                    resource: serde_json::json!({}),
+                }
+                .into_checked()
+                .unwrap(),
+            );
+        }
+        let started = Instant::now();
+        let inserted = store.upsert_spans(batch).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(inserted, 500);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "500-span PostgreSQL batch took {elapsed:?}, expected < 5s"
+        );
     }
 }
