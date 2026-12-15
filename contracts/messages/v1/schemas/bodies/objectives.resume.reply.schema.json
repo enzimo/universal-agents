@@ -108,100 +108,19 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_found"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_allowed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "changed_since_read"
-        },
-        "current_version": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "current_version"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_changed_since_read_sha256"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "action_unavailable"
-        },
-        "current_status": {
-          "type": "string",
-          "enum": [
-            "proposed",
-            "active",
-            "paused",
-            "blocked",
-            "satisfied",
-            "failed",
-            "cancelled",
-            "abandoned",
-            "deleting",
-            "deleted"
-          ]
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "current_status"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_action_unavailable_with_status"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "runtime_error"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
     }
   ]
 }

@@ -1496,10 +1496,21 @@ def test_the_generator_refuses_records_and_notices_that_break_the_contract(chang
 
 
 def reply_variant(schemas: dict, kind: str, outcome: str) -> dict:
-    """The alternative of a kind's reply schema with this outcome."""
+    """The alternative of a kind's reply schema with this outcome.
 
-    reply = schemas[REGISTRY["kinds"][kind]["reply"]["body"]]
-    return next(variant for variant in reply["oneOf"] if variant["properties"]["outcome"]["const"] == outcome)
+    If the alternative is a shared ``$ref``, materializes a deep copy inline in
+    ``reply["oneOf"]`` so test mutations stay local to ``kind`` and ``oneOf.remove(...)`` works.
+    """
+
+    reply_file = REGISTRY["kinds"][kind]["reply"]["body"]
+    reply = schemas[reply_file]
+    resolver = EXPORT.ModelWriter(schemas)
+    for index, (_vfile, resolved) in enumerate(EXPORT.alternatives(resolver, reply_file, reply)):
+        if resolved["properties"]["outcome"]["const"] == outcome:
+            if "$ref" in reply["oneOf"][index]:
+                reply["oneOf"][index] = copy.deepcopy(resolved)
+            return reply["oneOf"][index]
+    raise StopIteration(f"{kind} reply has no outcome {outcome!r}")
 
 
 def drop_reply_outcome(registry: dict, schemas: dict, kind: str, outcome: str) -> None:
@@ -2377,10 +2388,11 @@ def variant_values(file: str, node: dict, path: str, found: dict, depth: int = 0
     if depth > 32:
         raise AssertionError(f"{file}{path}: schema nesting exceeds the frame limit; example coverage cannot skip it")
     if "oneOf" in node:
-        key = EXPORT.discriminator(file, "", node)
-        found.setdefault(f"{path}.{key}", set()).update(variant["properties"][key]["const"] for variant in node["oneOf"])
-        for variant in node["oneOf"]:
-            variant_values(file, variant, path, found, depth + 1)
+        key = EXPORT.discriminator(file, "", node, resolver=RESOLVER)
+        resolved = EXPORT.alternatives(RESOLVER, file, node)
+        found.setdefault(f"{path}.{key}", set()).update(variant["properties"][key]["const"] for _vf, variant in resolved)
+        for vfile, variant in resolved:
+            variant_values(vfile, variant, path, found, depth + 1)
     if node.get("type") == "array":
         variant_values(file, node["items"], path + "[]", found, depth + 1)
     for name, child in node.get("properties", {}).items():
@@ -2444,8 +2456,9 @@ def fixed_values(file: str, node: dict, path: str, found: dict, depth: int = 0) 
         found.setdefault(path, set()).update(node["enum"])
     if node.get("type") == "boolean":
         found.setdefault(path, set()).update({True, False})
-    for variant in node.get("oneOf", []):
-        fixed_values(file, variant, path, found, depth + 1)
+    if "oneOf" in node:
+        for vfile, variant in EXPORT.alternatives(RESOLVER, file, node):
+            fixed_values(vfile, variant, path, found, depth + 1)
     if node.get("type") == "array":
         fixed_values(file, node["items"], path + "[]", found, depth + 1)
     for name, child in node.get("properties", {}).items():
@@ -4341,3 +4354,142 @@ def test_delivery_advisories_contract_rules_and_permissions() -> None:
     dlq_schema = json.loads((CONTRACT / "schemas/bodies/dlq.notice.schema.json").read_text())
     assert "pattern" in dlq_schema["properties"]["original"]["properties"]["subject"]
     assert "pattern" in dlq_schema["properties"]["release"]
+
+
+def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
+    """D3 + C07: every shared reply_error_* $ref in common.schema.json has no downward body refs,
+    and inlining every reply_error_* ref across all reply schemas preserves closed error objects,
+    unique outcomes, and exact reply_errors / reply_shape parity with KINDS."""
+
+    schemas = EXPORT.load_schemas()
+    common = schemas["common.schema.json"]
+    reply_error_defs = {
+        name: spec
+        for name, spec in common["$defs"].items()
+        if name.startswith("reply_error_")
+    }
+    assert len(reply_error_defs) >= 30
+
+    def _walk_refs(node: object) -> list[str]:
+        found: list[str] = []
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                found.append(ref)
+            for value in node.values():
+                found.extend(_walk_refs(value))
+        elif isinstance(node, list):
+            for item in node:
+                found.extend(_walk_refs(item))
+        return found
+
+    for def_name, spec in reply_error_defs.items():
+        assert spec.get("type") == "object", def_name
+        assert spec.get("additionalProperties") is False, def_name
+        assert "outcome" in spec.get("required", []), def_name
+        assert isinstance(spec["properties"]["outcome"].get("const"), str), def_name
+        for ref in _walk_refs(spec):
+            assert ref.startswith("#/$defs/"), f"{def_name} must not point outside common.schema.json: {ref}"
+
+    writer = EXPORT.ModelWriter(schemas)
+    inlined_ref_count = 0
+    for kind_name, entry in REGISTRY["kinds"].items():
+        if "reply" not in entry:
+            continue
+        reply_file = entry["reply"]["body"]
+        reply_doc = schemas[reply_file]
+        inlined_variants = []
+        for variant in reply_doc["oneOf"]:
+            ref = variant.get("$ref")
+            if isinstance(ref, str) and ref.startswith("../common.schema.json#/$defs/reply_error_"):
+                def_name = ref.rsplit("/", 1)[-1]
+                assert def_name in reply_error_defs
+                inlined_variants.append(copy.deepcopy(reply_error_defs[def_name]))
+                inlined_ref_count += 1
+            else:
+                inlined_variants.append(variant)
+        outcomes = [v["properties"]["outcome"]["const"] for v in inlined_variants]
+        assert len(outcomes) == len(set(outcomes)), f"{kind_name}: duplicate outcome after inlining"
+        assert set(outcomes) - {"ok"} == set(kinds.KINDS[kind_name].reply_errors)
+        computed_shape = EXPORT.shape(writer, reply_file, reply_doc)
+        assert computed_shape == kinds.KINDS[kind_name].reply_shape
+    assert inlined_ref_count >= 550
+
+
+def test_every_generated_wire_model_and_adapter_rebuilds_cleanly() -> None:
+    """Phase 1.1 + C08: force-rebuild every WireModel subclass and every adapter in KINDS and
+    STATE_RECORDS so defer_build=True and LazyTypeAdapter cannot hide a broken generated schema."""
+
+    from custom_messages.wire.spec import WireValidator
+
+    def _all_subclasses(cls: type) -> list[type]:
+        seen: list[type] = []
+        for sub in cls.__subclasses__():
+            seen.append(sub)
+            seen.extend(_all_subclasses(sub))
+        return seen
+
+    subclasses = _all_subclasses(models.WireModel)
+    assert len(subclasses) >= 700
+    for sub in subclasses:
+        sub.model_rebuild(force=True)
+        assert sub.__pydantic_complete__, f"{sub.__name__} failed to complete model_rebuild"
+
+    for name, spec in kinds.KINDS.items():
+        assert isinstance(spec.body_model, WireValidator), name
+        if hasattr(spec.body_model, "_get"):
+            spec.body_model._get()
+        if spec.reply_model is not None:
+            assert isinstance(spec.reply_model, WireValidator), name
+            if hasattr(spec.reply_model, "_get"):
+                spec.reply_model._get()
+    for name, state_spec in kinds.STATE_RECORDS.items():
+        assert isinstance(state_spec.body_model, WireValidator), name
+        if hasattr(state_spec.body_model, "_get"):
+            state_spec.body_model._get()
+
+
+def test_concurrent_first_use_of_lazy_adapter_and_deferred_model_in_fresh_interpreter() -> None:
+    """Phase 1.1 + C08: concurrent first-use validation across 12 threads in a fresh interpreter
+    succeeds cleanly for both a LazyTypeAdapter and a directly validated deferred WireModel."""
+
+    import subprocess
+    import sys
+
+    script = r"""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from custom_messages.wire import models
+from custom_messages.wire.kinds import KINDS
+
+sample_frame = json.load(open("contracts/messages/v1/examples/valid/task.request/for-person.json", encoding="utf-8"))
+sample_reply = json.load(open("contracts/messages/v1/examples/valid/memory.replace.reply/not_allowed.json", encoding="utf-8"))
+
+assert not models.Frame.__pydantic_complete__ or not hasattr(models.Frame, "_ensure_built")
+barrier = Barrier(12)
+
+def worker(_idx: int) -> tuple[str, str, str]:
+    barrier.wait()
+    frame = models.Frame.model_validate(sample_frame)
+    body = KINDS["task.request"].body_model.validate_python(sample_frame["body"])
+    reply = KINDS["memory.replace"].reply_model.validate_python(sample_reply["body"])
+    return frame.kind, body.task_id, reply.outcome
+
+with ThreadPoolExecutor(max_workers=12) as pool:
+    results = list(pool.map(worker, range(12)))
+
+assert len(results) == 12
+assert len(set(results)) == 1
+assert results[0][0] == "task.request"
+assert results[0][2] == "not_allowed"
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

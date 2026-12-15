@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional, Protocol, runtime_checkable
 
-from pydantic import TypeAdapter
+
+@runtime_checkable
+class WireValidator(Protocol):
+    """Runtime validation interface implemented by generated lazy wire adapters."""
+
+    def validate_python(self, instance: Any, /, **kwargs: Any) -> Any: ...
 
 
 def prune(value: Any, shape: Any) -> Any:
@@ -72,8 +77,8 @@ class KindSpec:
     copies: tuple[str, ...]
     # JSON pointers into the frame whose values make the idempotency key.
     idempotency: tuple[str, ...]
-    body_model: TypeAdapter[Any]
-    reply_model: Optional[TypeAdapter[Any]]
+    body_model: WireValidator
+    reply_model: Optional[WireValidator]
     reply_errors: tuple[str, ...]
     senders: tuple[str, ...]
     # Audience target -> the fewer roles that may publish to that address (registry
@@ -129,7 +134,7 @@ class StateSpec:
     # recent one (registry fresh_seconds; the block list's fresh_check tools). None when no
     # reader judges the record by its age.
     fresh_seconds: Optional[int]
-    body_model: TypeAdapter[Any]
+    body_model: WireValidator
     # What a newer minor's record body may hold that this version knows (see prune).
     body_shape: Any
 

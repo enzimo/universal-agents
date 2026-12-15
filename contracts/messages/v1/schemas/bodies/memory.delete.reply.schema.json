@@ -27,167 +27,31 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_allowed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_found"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "invalid_request"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_request"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "changed_since_read"
-        },
-        "current_version": {
-          "$ref": "../common.schema.json#/$defs/record_version"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "current_version"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_changed_since_read_record_version"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "change_conflict"
-        },
-        "case_id": {
-          "$ref": "../common.schema.json#/$defs/record_id"
-        },
-        "brief": {
-          "$ref": "../common.schema.json#/$defs/blob_ref"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "case_id",
-        "brief"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_change_conflict_with_brief"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "request_closed"
-        },
-        "request_state": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 500
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_request_closed_with_state"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "needs_person_decision"
-        },
-        "case_id": {
-          "$ref": "../common.schema.json#/$defs/record_id"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_needs_person_decision_with_case_id"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "record_busy"
-        },
-        "retry_at": {
-          "$ref": "../common.schema.json#/$defs/timestamp"
-        },
-        "claim": {
-          "description": "When another request's claim made it wait: that claim.",
-          "$ref": "../common.schema.json#/$defs/busy_claim"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "retry_at"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_record_busy_with_retry_at"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "runtime_error"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
     }
   ]
 }
