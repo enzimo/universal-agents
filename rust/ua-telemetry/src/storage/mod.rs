@@ -1,5 +1,6 @@
 //! Backend-neutral telemetry storage interface, canonical DDL export, and shared helpers.
 
+pub mod postgres;
 pub mod sqlite;
 
 use crate::config::ResolvedStorageConfig;
@@ -511,10 +512,11 @@ pub fn aggregate_root_delegations(
     }
 }
 
-/// Unified storage enum across SQLite (CP2a) and PostgreSQL (CP2b).
+/// Unified storage enum across SQLite and PostgreSQL.
 #[derive(Clone)]
 pub enum TelemetryStore {
     Sqlite(sqlite::SqliteStore),
+    Postgres(postgres::PostgresStore),
 }
 
 impl TelemetryStore {
@@ -524,9 +526,9 @@ impl TelemetryStore {
             ResolvedStorageConfig::Sqlite { path } => {
                 Ok(Self::Sqlite(sqlite::SqliteStore::open_rw(path).await?))
             }
-            ResolvedStorageConfig::Postgres { .. } => Err(StorageError::UnsupportedBackend(
-                "PostgreSQL backend is wired in CP2b".into(),
-            )),
+            ResolvedStorageConfig::Postgres { dsn } => {
+                Ok(Self::Postgres(postgres::PostgresStore::open_rw(dsn).await?))
+            }
         }
     }
 
@@ -536,8 +538,8 @@ impl TelemetryStore {
             ResolvedStorageConfig::Sqlite { path } => Ok(Self::Sqlite(
                 sqlite::SqliteStore::open_readonly(path).await?,
             )),
-            ResolvedStorageConfig::Postgres { .. } => Err(StorageError::UnsupportedBackend(
-                "PostgreSQL backend is wired in CP2b".into(),
+            ResolvedStorageConfig::Postgres { dsn } => Ok(Self::Postgres(
+                postgres::PostgresStore::open_readonly(dsn).await?,
             )),
         }
     }
@@ -548,6 +550,7 @@ impl TelemetryStore {
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_activity_events(events).await,
+            Self::Postgres(store) => store.upsert_activity_events(events).await,
         }
     }
 
@@ -557,6 +560,7 @@ impl TelemetryStore {
     ) -> Result<Vec<TaskActivityEvent>, StorageError> {
         match self {
             Self::Sqlite(store) => store.list_recent_events(filter).await,
+            Self::Postgres(store) => store.list_recent_events(filter).await,
         }
     }
 
@@ -566,6 +570,7 @@ impl TelemetryStore {
     ) -> Result<Vec<TaskActivityEvent>, StorageError> {
         match self {
             Self::Sqlite(store) => store.list_lead_progress_events(query).await,
+            Self::Postgres(store) => store.list_lead_progress_events(query).await,
         }
     }
 
@@ -577,6 +582,11 @@ impl TelemetryStore {
     ) -> Result<RootDelegationSummary, StorageError> {
         match self {
             Self::Sqlite(store) => {
+                store
+                    .summarize_root_delegations(top_level_task_id, team_id, conversation_id)
+                    .await
+            }
+            Self::Postgres(store) => {
                 store
                     .summarize_root_delegations(top_level_task_id, team_id, conversation_id)
                     .await
@@ -596,12 +606,18 @@ impl TelemetryStore {
                     .find_latest_top_level_task_id(conversation_id, team_id, created_after)
                     .await
             }
+            Self::Postgres(store) => {
+                store
+                    .find_latest_top_level_task_id(conversation_id, team_id, created_after)
+                    .await
+            }
         }
     }
 
     pub async fn get_health(&self) -> Result<ActivityCollectorHealth, StorageError> {
         match self {
             Self::Sqlite(store) => store.get_health().await,
+            Self::Postgres(store) => store.get_health().await,
         }
     }
 
@@ -611,6 +627,7 @@ impl TelemetryStore {
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_turns(turns).await,
+            Self::Postgres(store) => store.upsert_turns(turns).await,
         }
     }
 
@@ -620,6 +637,7 @@ impl TelemetryStore {
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_actions(actions).await,
+            Self::Postgres(store) => store.upsert_actions(actions).await,
         }
     }
 
@@ -629,12 +647,14 @@ impl TelemetryStore {
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_spans(spans).await,
+            Self::Postgres(store) => store.upsert_spans(spans).await,
         }
     }
 
     pub async fn current_max_seq(&self) -> Result<i64, StorageError> {
         match self {
             Self::Sqlite(store) => store.current_max_seq().await,
+            Self::Postgres(store) => store.current_max_seq().await,
         }
     }
 
@@ -644,6 +664,7 @@ impl TelemetryStore {
     ) -> Result<TelemetryScope, StorageError> {
         match self {
             Self::Sqlite(store) => store.create_scope(scope).await,
+            Self::Postgres(store) => store.create_scope(scope).await,
         }
     }
 
@@ -653,6 +674,7 @@ impl TelemetryStore {
     ) -> Result<Vec<TelemetryScope>, StorageError> {
         match self {
             Self::Sqlite(store) => store.list_scopes(team_id).await,
+            Self::Postgres(store) => store.list_scopes(team_id).await,
         }
     }
 
@@ -662,12 +684,14 @@ impl TelemetryStore {
     ) -> Result<Option<TelemetryScope>, StorageError> {
         match self {
             Self::Sqlite(store) => store.get_scope(scope_id).await,
+            Self::Postgres(store) => store.get_scope(scope_id).await,
         }
     }
 
     pub async fn online_backup(&self, dest: &Path) -> Result<(), StorageError> {
         match self {
             Self::Sqlite(store) => store.online_backup(dest).await,
+            Self::Postgres(store) => store.online_backup(dest).await,
         }
     }
 }
@@ -843,8 +867,10 @@ pub(crate) fn decide_span_stamp(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::models::{ActionPhase, UsageStatus};
+    use serde_json::json;
 
     #[test]
     fn activity_event_alter_columns_match_canonical_create_table_types() {
@@ -863,5 +889,276 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn bare_span(
+        trace_id: &str,
+        span_id: &str,
+        team_id: Option<&str>,
+        scope: VisibilityScope,
+        owner: Option<&str>,
+    ) -> TelemetrySpan {
+        TelemetrySpan {
+            span_row_id: format!("{trace_id}:{span_id}"),
+            ingest_seq: None,
+            trace_id: trace_id.into(),
+            span_id: span_id.into(),
+            parent_span_id: None,
+            service_name: Some("ua".into()),
+            scope_name: None,
+            name: "op".into(),
+            kind: 1,
+            start_time_unix_nano: 10,
+            end_time_unix_nano: 20,
+            duration_ms: 1,
+            status_code: 0,
+            status_message: None,
+            created_at: "2026-04-22T12:00:00Z".into(),
+            team_id: team_id.map(str::to_string),
+            owner_canonical_user_id: owner.map(str::to_string),
+            visibility_scope: scope,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        }
+    }
+
+    #[test]
+    fn decide_span_stamp_enforces_shared_inheritance_backfill_and_conflict_rules() {
+        // 1. Wrapper (person, alice, no team) on empty trace triggers retroactive propagation.
+        let mut w = bare_span("t", "w", None, VisibilityScope::Person, Some("alice"));
+        let d_w = decide_span_stamp(&TraceStampLookup::None, &mut w);
+        assert!(d_w.propagate_retroactively);
+        assert!(d_w.backfill_team_id.is_none());
+        assert!(d_w.conflict_reason.is_none());
+
+        // 2. Unstamped child naming team_a inherits (person, alice, team_a) and requests team backfill.
+        let mut c1 = bare_span(
+            "t",
+            "c1",
+            Some("team_a"),
+            VisibilityScope::PrivateUnowned,
+            None,
+        );
+        let d_c1 = decide_span_stamp(&d_w.next_cache_state, &mut c1);
+        assert_eq!(c1.visibility_scope, VisibilityScope::Person);
+        assert_eq!(c1.owner_canonical_user_id.as_deref(), Some("alice"));
+        assert_eq!(c1.team_id.as_deref(), Some("team_a"));
+        assert_eq!(d_c1.backfill_team_id.as_deref(), Some("team_a"));
+        assert!(!d_c1.propagate_retroactively);
+
+        // 3. Unstamped child naming team_b conflicts and stays private_unowned.
+        let mut c2 = bare_span(
+            "t",
+            "c2",
+            Some("team_b"),
+            VisibilityScope::PrivateUnowned,
+            None,
+        );
+        let d_c2 = decide_span_stamp(&d_c1.next_cache_state, &mut c2);
+        assert_eq!(c2.visibility_scope, VisibilityScope::PrivateUnowned);
+        assert!(d_c2.conflict_reason.is_some());
+
+        // 4. Agreeing follow-up stamped span without team_id inherits trace team without retroactive UPDATE.
+        let mut s2 = bare_span("t", "s2", None, VisibilityScope::Person, Some("alice"));
+        let d_s2 = decide_span_stamp(&d_c1.next_cache_state, &mut s2);
+        assert_eq!(s2.team_id.as_deref(), Some("team_a"));
+        assert!(!d_s2.propagate_retroactively);
+        assert!(d_s2.backfill_team_id.is_none());
+
+        // 5. Conflicting stamped span transitions cache to Conflict.
+        let mut bad = bare_span("t", "bad", Some("team_b"), VisibilityScope::Team, None);
+        let d_bad = decide_span_stamp(&d_s2.next_cache_state, &mut bad);
+        assert_eq!(d_bad.next_cache_state, TraceStampLookup::Conflict);
+        assert!(d_bad.conflict_reason.is_some());
+    }
+
+    /// Backend-neutral contract suite exercising `TelemetryStore` across both SQLite and PostgreSQL (C40).
+    pub(crate) async fn run_shared_store_contract_suite(store: &TelemetryStore) {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let team = format!("team_{}", &suffix[..8]);
+        let root_id = format!("root_{suffix}");
+        let conv_id = format!("conv_{suffix}");
+
+        let ev = TaskActivityEvent {
+            message_class: "task_activity_event".into(),
+            activity_event_id: format!("evt_{suffix}"),
+            created_at: "2026-04-22T12:00:00+00:00".into(),
+            sequence: 1,
+            team_id: Some(team.clone()),
+            manager_agent_id: Some("lead".into()),
+            manager_name: Some("Lead".into()),
+            top_level_task_id: Some(root_id.clone()),
+            task_id: Some(root_id.clone()),
+            parent_task_id: None,
+            objective_id: None,
+            objective_title: None,
+            correlation_id: None,
+            conversation_id: Some(conv_id.clone()),
+            session_key: None,
+            agent_id: Some("lead".into()),
+            agent_name: Some("Lead".into()),
+            named_agent_type: Some("TeamArchitect".into()),
+            activity_type: TaskActivityType::TaskStarted,
+            stage: TaskActivityStage::Queued,
+            summary: "Started".into(),
+            detail: Some("detail".into()),
+            user_visible: true,
+            trace_id: None,
+            span_id: None,
+            details: json!({"ok": true}),
+        };
+        assert_eq!(
+            store
+                .upsert_activity_events(vec![ev.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.upsert_activity_events(vec![ev]).await.unwrap(), 0);
+
+        let recent = store
+            .list_recent_events(RecentEventsFilter {
+                limit: 10,
+                team_id: Some(team.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].summary, "Started");
+
+        let turn = TelemetryTurnRecord {
+            turn_id: format!("turn_{suffix}"),
+            ingest_seq: None,
+            created_at: "2026-04-22T12:00:01Z".into(),
+            team_id: Some(team.clone()),
+            owner_canonical_user_id: Some("alice".into()),
+            visibility_scope: VisibilityScope::Person,
+            conversation_id: Some(conv_id.clone()),
+            top_level_task_id: Some(root_id.clone()),
+            task_id: Some(root_id.clone()),
+            parent_task_id: None,
+            objective_id: None,
+            schedule_id: None,
+            agent_id: Some("lead".into()),
+            agent_name: Some("Lead".into()),
+            named_agent_type: Some("TeamArchitect".into()),
+            provider: Some("anthropic".into()),
+            model_id: Some("claude-sonnet-4".into()),
+            usage_status: UsageStatus::Observed,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            total_tokens: Some(15),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            latency_ms: Some(100),
+            first_token_ms: Some(25),
+            cycle_count: Some(1),
+            tool_call_count: Some(0),
+            failover_occurred: false,
+            failover_from_model: None,
+            failover_to_model: None,
+            failover_reason: None,
+            outcome: Some("completed".into()),
+            error_kind: None,
+            trace_id: None,
+            span_id: None,
+            metadata: json!({"k": "v"}),
+        }
+        .into_checked(512)
+        .unwrap();
+        assert_eq!(store.upsert_turns(vec![turn.clone()]).await.unwrap(), 1);
+        assert_eq!(store.upsert_turns(vec![turn]).await.unwrap(), 0);
+
+        let action = TelemetryActionEvent {
+            action_event_id: String::new(),
+            action_id: format!("act_{suffix}"),
+            raw_tool_use_id: None,
+            input_fingerprint: None,
+            ingest_seq: None,
+            created_at: "2026-04-22T12:00:02Z".into(),
+            team_id: Some(team.clone()),
+            owner_canonical_user_id: Some("alice".into()),
+            visibility_scope: VisibilityScope::Person,
+            conversation_id: Some(conv_id),
+            top_level_task_id: Some(root_id.clone()),
+            task_id: Some(root_id),
+            parent_task_id: None,
+            objective_id: None,
+            agent_id: Some("lead".into()),
+            agent_name: Some("Lead".into()),
+            named_agent_type: Some("TeamArchitect".into()),
+            tool_name: "file_read".into(),
+            catalog_tool_id: Some("fn:files".into()),
+            operation_name: Some("read".into()),
+            phase: ActionPhase::Completed,
+            status: Some("ok".into()),
+            duration_ms: Some(10),
+            error_kind: None,
+            denial_reason: None,
+            attempt_number: 1,
+            redacted_input_preview: Some("in".into()),
+            redacted_output_preview: Some("out".into()),
+            debug_input_preview: None,
+            debug_output_preview: None,
+            input_bytes: Some(2),
+            output_bytes: Some(3),
+            redaction_applied: false,
+            trace_id: None,
+            span_id: None,
+            metadata: json!({}),
+        }
+        .into_checked(512, false, 4096)
+        .unwrap();
+        assert_eq!(store.upsert_actions(vec![action.clone()]).await.unwrap(), 1);
+        assert_eq!(store.upsert_actions(vec![action]).await.unwrap(), 0);
+
+        let trace_id = format!("tr_{suffix}");
+        let w = bare_span(&trace_id, "w", None, VisibilityScope::Person, Some("alice"))
+            .into_checked()
+            .unwrap();
+        let c = bare_span(
+            &trace_id,
+            "c1",
+            Some(&team),
+            VisibilityScope::PrivateUnowned,
+            None,
+        )
+        .into_checked()
+        .unwrap();
+        assert_eq!(store.upsert_spans(vec![w, c]).await.unwrap(), 2);
+
+        let max_seq = store.current_max_seq().await.unwrap();
+        assert!(max_seq >= 5);
+        let scope = TelemetryScope {
+            scope_id: format!("scope_{suffix}"),
+            name: "contract".into(),
+            description: None,
+            created_at: "2026-04-22T12:01:00Z".into(),
+            created_by: Some("admin".into()),
+            team_id: Some(team),
+            through_sequence: max_seq,
+            filters: json!({}),
+        };
+        store.create_scope(scope.clone()).await.unwrap();
+        assert_eq!(
+            store.get_scope(scope.scope_id.clone()).await.unwrap(),
+            Some(scope)
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_store_contract_suite_passes_on_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResolvedStorageConfig::Sqlite {
+            path: dir.path().join("contract.db"),
+        };
+        let store = TelemetryStore::open_rw(&cfg).await.unwrap();
+        run_shared_store_contract_suite(&store).await;
     }
 }
