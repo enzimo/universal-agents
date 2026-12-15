@@ -1,0 +1,26 @@
+[package]
+name = "ua-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lib]
+name = "ua_telemetry"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ua-telemetry"
+path = "src/main.rs"
