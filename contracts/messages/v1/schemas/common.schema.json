@@ -2028,6 +2028,14 @@
             "$ref": "#/$defs/decision_ahead"
           },
           "maxItems": 8
+        },
+        "peer_person": {
+          "description": "Opaque person reference asserted by a federated peer installation, always paired with that peer's installation id.",
+          "$ref": "#/$defs/peer_person_ref"
+        },
+        "outside_party": {
+          "description": "Verified outside party named by an external edge adapter (such as A2A 1.0); never copied from untrusted payload fields.",
+          "$ref": "#/$defs/outside_party_ref"
         }
       },
       "required": [
@@ -2793,6 +2801,399 @@
         "state",
         "created_at",
         "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "federation_quotas": {
+      "description": "Traffic and storage limits enforced per federated peer installation or cross-team link.",
+      "type": "object",
+      "properties": {
+        "messages_per_hour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "max_queued_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 107374182400
+        },
+        "max_dead_letter_copies": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        }
+      },
+      "required": [
+        "messages_per_hour",
+        "max_queued_bytes",
+        "max_dead_letter_copies"
+      ],
+      "additionalProperties": false
+    },
+    "peer_person_ref": {
+      "description": "Opaque person identifier asserted by a federated peer installation, scoped to that peer's installation id.",
+      "type": "object",
+      "properties": {
+        "installation": {
+          "$ref": "#/$defs/installation_id"
+        },
+        "person_ref": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "display_name": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "installation",
+        "person_ref"
+      ],
+      "additionalProperties": false
+    },
+    "outside_party_ref": {
+      "description": "Verified external party identity assigned by an outside-agent edge adapter from its pinned agreement.",
+      "type": "object",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/token_id"
+        },
+        "party_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "a2a",
+            "acp"
+          ]
+        },
+        "display_name": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "adapter_id",
+        "party_id",
+        "protocol"
+      ],
+      "additionalProperties": false
+    },
+    "federation_scope": {
+      "description": "Authorized teams, peer teams, durable kinds, quotas, and lifetime for a federation agreement.",
+      "type": "object",
+      "properties": {
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/team_id"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "peer_teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/team_id"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/kind"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "quotas": {
+          "$ref": "#/$defs/federation_quotas"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "teams",
+        "kinds",
+        "quotas"
+      ],
+      "additionalProperties": false
+    },
+    "federation_pairing_record": {
+      "description": "Pending, active, denied, or revoked federation pairing between this installation and a peer UA installation.",
+      "type": "object",
+      "properties": {
+        "pairing_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "peer": {
+          "$ref": "#/$defs/installation_id"
+        },
+        "peer_endpoint": {
+          "$ref": "#/$defs/short_text"
+        },
+        "authority_keys": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/application_key"
+          },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "contract_sha256": {
+          "$ref": "#/$defs/contract_sha256"
+        },
+        "scope": {
+          "$ref": "#/$defs/federation_scope"
+        },
+        "approved_scope": {
+          "$ref": "#/$defs/federation_scope"
+        },
+        "matching_code": {
+          "type": "string",
+          "pattern": "^[A-Z2-9]{8}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "active",
+            "denied",
+            "revoked",
+            "expired"
+          ]
+        },
+        "invite_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "agreement_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decided_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "decision_note": {
+          "$ref": "#/$defs/note_text"
+        },
+        "recommendation": {
+          "$ref": "#/$defs/host_join_recommendation"
+        }
+      },
+      "required": [
+        "pairing_id",
+        "peer",
+        "peer_endpoint",
+        "authority_keys",
+        "scope",
+        "matching_code",
+        "state",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "federation_invite_record": {
+      "description": "Metadata for a single-use administrator federation invite (never carries the secret).",
+      "type": "object",
+      "properties": {
+        "invite_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "scope": {
+          "$ref": "#/$defs/federation_scope"
+        },
+        "pinned_public_key_sha256": {
+          "$ref": "#/$defs/sha256_digest"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "active",
+            "pending_confirm",
+            "used",
+            "revoked",
+            "expired"
+          ]
+        },
+        "created_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "note": {
+          "$ref": "#/$defs/note_text"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "bound_peer": {
+          "$ref": "#/$defs/installation_id"
+        },
+        "bound_pairing_id": {
+          "$ref": "#/$defs/record_id"
+        }
+      },
+      "required": [
+        "invite_id",
+        "scope",
+        "state",
+        "created_at",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "team_link_record": {
+      "description": "Summary of a same-installation team-to-team delegation link.",
+      "type": "object",
+      "properties": {
+        "link_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "from_team": {
+          "$ref": "#/$defs/team_id"
+        },
+        "to_team": {
+          "$ref": "#/$defs/team_id"
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/kind"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "quotas": {
+          "$ref": "#/$defs/federation_quotas"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "active",
+            "revoked",
+            "expired"
+          ]
+        },
+        "issued_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decided_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "note": {
+          "$ref": "#/$defs/note_text"
+        }
+      },
+      "required": [
+        "link_id",
+        "from_team",
+        "to_team",
+        "kinds",
+        "state",
+        "issued_at",
+        "expires_at"
+      ],
+      "additionalProperties": false
+    },
+    "external_peer_record": {
+      "description": "Pinned external team adapter agreement (A2A 1.0 primary, ACP slot reserved).",
+      "type": "object",
+      "properties": {
+        "peer_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "adapter_id": {
+          "$ref": "#/$defs/token_id"
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "a2a",
+            "acp"
+          ]
+        },
+        "display_name": {
+          "$ref": "#/$defs/short_text"
+        },
+        "agent_card_url": {
+          "$ref": "#/$defs/short_text"
+        },
+        "agent_card_sha256": {
+          "$ref": "#/$defs/sha256_digest"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "inbound",
+            "outbound",
+            "bidirectional"
+          ]
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/team_id"
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "standing_tools": {
+          "$ref": "#/$defs/tool_list"
+        },
+        "matching_code": {
+          "type": "string",
+          "pattern": "^[A-Z2-9]{8}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "active",
+            "denied",
+            "revoked"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "decided_by": {
+          "$ref": "#/$defs/person_ref"
+        },
+        "decision_note": {
+          "$ref": "#/$defs/note_text"
+        },
+        "recommendation": {
+          "$ref": "#/$defs/host_join_recommendation"
+        }
+      },
+      "required": [
+        "peer_id",
+        "adapter_id",
+        "protocol",
+        "display_name",
+        "agent_card_url",
+        "agent_card_sha256",
+        "direction",
+        "teams",
+        "matching_code",
+        "state",
+        "created_at",
+        "updated_at"
       ],
       "additionalProperties": false
     }

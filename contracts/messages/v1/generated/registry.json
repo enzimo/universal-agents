@@ -950,6 +950,480 @@
       "topology_edge": "none",
       "wakes_model": "never"
     },
+    "external_peers.decide": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/external_peers.decide.schema.json",
+      "body_rules": [
+        {
+          "unique": "/body/standing_tools"
+        }
+      ],
+      "class": "request_reply",
+      "description": "Administrator approves (optionally narrowing teams and standing tools) or denies a pending external peer.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/external_peers.decide.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "external_peers.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/external_peers.list.schema.json",
+      "class": "request_reply",
+      "description": "List pending, active, or recent external team (A2A/ACP) peer agreements.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/external_peers.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway",
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "external_peers.propose": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/external_peers.propose.schema.json",
+      "body_rules": [
+        {
+          "unique": "/body/standing_tools"
+        }
+      ],
+      "class": "request_reply",
+      "description": "Record a pending external team peer proposal with a pinned Agent Card digest.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/external_peers.propose.reply.schema.json",
+        "errors": [
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "external_peers.recommend": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/external_peers.recommend.schema.json",
+      "class": "request_reply",
+      "description": "TeamLead attaches a read-only recommendation to a pending external peer proposal.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/external_peers.recommend.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "external_peers.revoke": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/external_peers.revoke.schema.json",
+      "class": "request_reply",
+      "description": "Administrator revokes an active external team peer agreement.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/external_peers.revoke.reply.schema.json",
+        "errors": [
+          "not_found",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation.decide": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/federation.decide.schema.json",
+      "class": "request_reply",
+      "description": "Administrator approves (optionally narrowing scope/quotas) or denies a pending federation pairing.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation.decide.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/federation.list.schema.json",
+      "class": "request_reply",
+      "description": "List pending, active, or recent federation pairings for Gateway Inbox or TeamLead review.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway",
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation.propose": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/federation.propose.schema.json",
+      "class": "request_reply",
+      "description": "Record a federation pairing proposal with a peer installation (optionally redeeming a single-use invite).",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation.propose.reply.schema.json",
+        "errors": [
+          "invalid_scope",
+          "invite_invalid",
+          "invite_expired",
+          "invite_used",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation.recommend": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/federation.recommend.schema.json",
+      "class": "request_reply",
+      "description": "TeamLead attaches a read-only recommendation to a pending federation pairing without altering keys or scope.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation.recommend.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_decided",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation.revoke": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/federation.revoke.schema.json",
+      "class": "request_reply",
+      "description": "Administrator revokes an active federation agreement with a peer installation.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation.revoke.reply.schema.json",
+        "errors": [
+          "not_found",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation_invites.create": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/federation_invites.create.schema.json",
+      "class": "request_reply",
+      "description": "Administrator creates a short-lived single-use federation invite (key-pinned auto-admit or unpinned Inbox confirm).",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation_invites.create.reply.schema.json",
+        "errors": [
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation_invites.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/federation_invites.list.schema.json",
+      "class": "request_reply",
+      "description": "Administrator lists federation invites (metadata only, never secrets).",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation_invites.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "federation_invites.revoke": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/federation_invites.revoke.schema.json",
+      "class": "request_reply",
+      "description": "Administrator revokes an unused federation invite.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/federation_invites.revoke.reply.schema.json",
+        "errors": [
+          "not_found",
+          "already_used",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
     "heartbeat_items.add": {
       "address": "svc.team",
       "admission": {
@@ -6468,6 +6942,111 @@
       "topology_edge": "none",
       "wakes_model": "never"
     },
+    "team_links.list": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "none",
+      "body": "bodies/team_links.list.schema.json",
+      "class": "request_reply",
+      "description": "List same-installation team-to-team delegation links.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/message_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/team_links.list.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway",
+        "lead_host"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "team_links.revoke": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/team_links.revoke.schema.json",
+      "class": "request_reply",
+      "description": "Administrator revokes a same-installation team delegation link.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/team_links.revoke.reply.schema.json",
+        "errors": [
+          "not_found",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
+    "team_links.set": {
+      "address": "_install.{sender}.svc",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "high"
+      },
+      "authority": "none",
+      "body": "bodies/team_links.set.schema.json",
+      "class": "request_reply",
+      "description": "Administrator creates or updates a signed same-installation team delegation link.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "installation_authority"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/team_links.set.reply.schema.json",
+        "errors": [
+          "invalid_scope",
+          "not_allowed",
+          "runtime_error"
+        ]
+      },
+      "routing": "named",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
     "tool.setup.request": {
       "address": "work.edge.{edge}",
       "admission": {
@@ -6681,7 +7260,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.1",
+  "protocol": "1.2",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",
@@ -6832,6 +7411,18 @@
       "writers": [
         "installation_authority",
         "edge_adapter"
+      ]
+    },
+    "team_link": {
+      "body": "state/team_link.schema.json",
+      "bucket": "UA1_CERTS",
+      "description": "A same-installation team-to-team delegation link authorizing one team's lead or team services to send agreed durable kinds to another team.",
+      "key": "team_link.<from_team>.<to_team>",
+      "max_lifetime_seconds": 31622400,
+      "signer": "authority",
+      "write_rule": "rewritten with a higher sequence to change, renew or revoke it; only this installation's authority signs it; deleted once receivers forget it (README, \"Trust over time\")",
+      "writers": [
+        "installation_authority"
       ]
     },
     "team_view": {

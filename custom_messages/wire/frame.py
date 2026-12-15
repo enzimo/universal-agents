@@ -558,10 +558,20 @@ def _verify_sender(frame: Frame, certificate: HostCertificate, session: Optional
         raise FrameRefused("wrong_sender", f"{frame.kind} to a {target} comes only from {', '.join(allowed)} hosts", at="/kind")
     _verify_outside_boundary(frame, roles, session, receiver)
     if frame.issuer.installation == trust.installation:
-        # Within an installation a host speaks inside the team it names; reaching
-        # another team needs an agreement between teams, which this contract does not define yet.
         if frame.audience.team != frame.issuer.team:
-            raise FrameRefused("wrong_sender", "a frame stays within its issuer's team", at="/audience/team")
+            link = trust.team_link(frame.issuer.team, frame.audience.team)
+            if link is None:
+                raise FrameRefused("wrong_sender", "a frame stays within its issuer's team", at="/audience/team")
+            if is_reply or spec.delivery_class not in BETWEEN_INSTALLATIONS or frame.kind not in link.kinds:
+                raise FrameRefused(
+                    "wrong_sender",
+                    f"the team link from {link.from_team} to {link.to_team} does not allow {frame.kind}",
+                    at="/kind",
+                )
+            if not link.covers(issued_at):
+                raise FrameRefused("wrong_sender", "the team link did not cover the frame's issue time", at="/issued_at")
+            if not _speaks_for_team(roles, session):
+                raise FrameRefused("wrong_sender", "between teams only the lead or the team services talk", at="/issuer")
         return
     agreement = trust.agreement(frame.issuer.installation)
     assert agreement is not None  # _issuer_certificate refused installations without one
@@ -569,6 +579,8 @@ def _verify_sender(frame: Frame, certificate: HostCertificate, session: Optional
         raise FrameRefused("wrong_sender", f"the agreement with {agreement.peer} does not allow {frame.kind}", at="/kind")
     if frame.audience.team not in agreement.teams:
         raise FrameRefused("wrong_sender", f"the agreement with {agreement.peer} does not allow this team", at="/audience/team")
+    if agreement.peer_teams and frame.issuer.team not in agreement.peer_teams:
+        raise FrameRefused("wrong_sender", f"the agreement with {agreement.peer} does not allow issuer team {frame.issuer.team}", at="/issuer/team")
     if not agreement.covers(issued_at):
         raise FrameRefused("wrong_sender", "the agreement did not cover the frame's issue time", at="/issued_at")
     if not _speaks_for_team(roles, session):

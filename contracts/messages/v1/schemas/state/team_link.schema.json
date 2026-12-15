@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/state/team_link.schema.json",
+  "title": "Same-installation team delegation link",
+  "description": "Recorded by this installation's authority: authorizes one team's lead or team services to send agreed durable kinds to another team in the same installation.",
+  "type": "object",
+  "properties": {
+    "link_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "installation": {
+      "$ref": "../common.schema.json#/$defs/installation_id"
+    },
+    "from_team": {
+      "$ref": "../common.schema.json#/$defs/team_id"
+    },
+    "to_team": {
+      "$ref": "../common.schema.json#/$defs/team_id"
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/kind"
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "quotas": {
+      "$ref": "../common.schema.json#/$defs/federation_quotas"
+    },
+    "issued_at": {
+      "$ref": "../common.schema.json#/$defs/timestamp"
+    },
+    "expires_at": {
+      "$ref": "../common.schema.json#/$defs/timestamp"
+    }
+  },
+  "required": [
+    "link_id",
+    "installation",
+    "from_team",
+    "to_team",
+    "kinds",
+    "issued_at",
+    "expires_at"
+  ],
+  "additionalProperties": false
+}

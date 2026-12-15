@@ -252,7 +252,8 @@
         "installation_authority": [
           "host.{installation}.>",
           "revocations.{installation}",
-          "agreement.*"
+          "agreement.*",
+          "team_link.*.*"
         ],
         "team_services": [
           "session.{installation}.{team}.*"

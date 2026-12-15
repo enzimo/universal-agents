@@ -1,0 +1,32 @@
+{
+  "protocol": "1.2",
+  "kind": "team_links.list",
+  "message_id": "01928f3a-7b2c-7851-8000-000000000851",
+  "idempotency_key": "team_links.list:4xL93wz1fjj5xks27j2nkVRSvf_CEXYmOUZBzfeyqMY",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "authority"
+  },
+  "subject": "ua.v1._install.gateway-1.svc",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "states": [
+      "active"
+    ],
+    "limit": 50
+  },
+  "body_digest": "E5TVa4ybhOAuMWtnDjZQ6Ootd9ON5AuwswJMmsV8IDI",
+  "signature": "spbx1ISKXxsw2J7-H832ndUf2_ogk9bhY8OyOuwW_QOXUBolcqzUiFjWR_Nk8lmyEoMZBipLyqYpnxb_RsVsDg"
+}

@@ -85,6 +85,45 @@
     "install_svc": {
       "address": "ua.v1._install.{sender}.svc",
       "messages": {
+        "external_peers_decide": {
+          "$ref": "#/components/messages/external_peers_decide"
+        },
+        "external_peers_list": {
+          "$ref": "#/components/messages/external_peers_list"
+        },
+        "external_peers_propose": {
+          "$ref": "#/components/messages/external_peers_propose"
+        },
+        "external_peers_recommend": {
+          "$ref": "#/components/messages/external_peers_recommend"
+        },
+        "external_peers_revoke": {
+          "$ref": "#/components/messages/external_peers_revoke"
+        },
+        "federation_decide": {
+          "$ref": "#/components/messages/federation_decide"
+        },
+        "federation_invites_create": {
+          "$ref": "#/components/messages/federation_invites_create"
+        },
+        "federation_invites_list": {
+          "$ref": "#/components/messages/federation_invites_list"
+        },
+        "federation_invites_revoke": {
+          "$ref": "#/components/messages/federation_invites_revoke"
+        },
+        "federation_list": {
+          "$ref": "#/components/messages/federation_list"
+        },
+        "federation_propose": {
+          "$ref": "#/components/messages/federation_propose"
+        },
+        "federation_recommend": {
+          "$ref": "#/components/messages/federation_recommend"
+        },
+        "federation_revoke": {
+          "$ref": "#/components/messages/federation_revoke"
+        },
         "host_invites_create": {
           "$ref": "#/components/messages/host_invites_create"
         },
@@ -111,6 +150,15 @@
         },
         "hosts_retire": {
           "$ref": "#/components/messages/hosts_retire"
+        },
+        "team_links_list": {
+          "$ref": "#/components/messages/team_links_list"
+        },
+        "team_links_revoke": {
+          "$ref": "#/components/messages/team_links_revoke"
+        },
+        "team_links_set": {
+          "$ref": "#/components/messages/team_links_set"
         }
       },
       "parameters": {
@@ -145,6 +193,45 @@
         },
         "debug_dump_reply": {
           "$ref": "#/components/messages/debug_dump_reply"
+        },
+        "external_peers_decide_reply": {
+          "$ref": "#/components/messages/external_peers_decide_reply"
+        },
+        "external_peers_list_reply": {
+          "$ref": "#/components/messages/external_peers_list_reply"
+        },
+        "external_peers_propose_reply": {
+          "$ref": "#/components/messages/external_peers_propose_reply"
+        },
+        "external_peers_recommend_reply": {
+          "$ref": "#/components/messages/external_peers_recommend_reply"
+        },
+        "external_peers_revoke_reply": {
+          "$ref": "#/components/messages/external_peers_revoke_reply"
+        },
+        "federation_decide_reply": {
+          "$ref": "#/components/messages/federation_decide_reply"
+        },
+        "federation_invites_create_reply": {
+          "$ref": "#/components/messages/federation_invites_create_reply"
+        },
+        "federation_invites_list_reply": {
+          "$ref": "#/components/messages/federation_invites_list_reply"
+        },
+        "federation_invites_revoke_reply": {
+          "$ref": "#/components/messages/federation_invites_revoke_reply"
+        },
+        "federation_list_reply": {
+          "$ref": "#/components/messages/federation_list_reply"
+        },
+        "federation_propose_reply": {
+          "$ref": "#/components/messages/federation_propose_reply"
+        },
+        "federation_recommend_reply": {
+          "$ref": "#/components/messages/federation_recommend_reply"
+        },
+        "federation_revoke_reply": {
+          "$ref": "#/components/messages/federation_revoke_reply"
         },
         "heartbeat_items_add_reply": {
           "$ref": "#/components/messages/heartbeat_items_add_reply"
@@ -445,6 +532,15 @@
         },
         "team_delete_person_data_reply": {
           "$ref": "#/components/messages/team_delete_person_data_reply"
+        },
+        "team_links_list_reply": {
+          "$ref": "#/components/messages/team_links_list_reply"
+        },
+        "team_links_revoke_reply": {
+          "$ref": "#/components/messages/team_links_revoke_reply"
+        },
+        "team_links_set_reply": {
+          "$ref": "#/components/messages/team_links_set_reply"
         },
         "topics_find_threads_reply": {
           "$ref": "#/components/messages/topics_find_threads_reply"
@@ -1585,6 +1681,565 @@
           ]
         },
         "summary": "A receiver set a message aside; the exact bytes are at dlq.raw.<copy>, and the notice holds identifiers only. The team services tell administrators."
+      },
+      "external_peers_decide": {
+        "name": "external_peers.decide",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.decide.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.decide"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator approves (optionally narrowing teams and standing tools) or denies a pending external peer."
+      },
+      "external_peers_decide_reply": {
+        "name": "external_peers.decide.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.decide.reply.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.decide.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "external_peers_list": {
+        "name": "external_peers.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.list.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "List pending, active, or recent external team (A2A/ACP) peer agreements."
+      },
+      "external_peers_list_reply": {
+        "name": "external_peers.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "external_peers_propose": {
+        "name": "external_peers.propose",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.propose.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.propose"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Record a pending external team peer proposal with a pinned Agent Card digest."
+      },
+      "external_peers_propose_reply": {
+        "name": "external_peers.propose.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.propose.reply.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.propose.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "external_peers_recommend": {
+        "name": "external_peers.recommend",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.recommend.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.recommend"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "TeamLead attaches a read-only recommendation to a pending external peer proposal."
+      },
+      "external_peers_recommend_reply": {
+        "name": "external_peers.recommend.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.recommend.reply.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.recommend.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "external_peers_revoke": {
+        "name": "external_peers.revoke",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.revoke.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.revoke"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator revokes an active external team peer agreement."
+      },
+      "external_peers_revoke_reply": {
+        "name": "external_peers.revoke.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/external_peers.revoke.reply.schema.json"
+                },
+                "kind": {
+                  "const": "external_peers.revoke.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_decide": {
+        "name": "federation.decide",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.decide.schema.json"
+                },
+                "kind": {
+                  "const": "federation.decide"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator approves (optionally narrowing scope/quotas) or denies a pending federation pairing."
+      },
+      "federation_decide_reply": {
+        "name": "federation.decide.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.decide.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation.decide.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_invites_create": {
+        "name": "federation_invites.create",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.create.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.create"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator creates a short-lived single-use federation invite (key-pinned auto-admit or unpinned Inbox confirm)."
+      },
+      "federation_invites_create_reply": {
+        "name": "federation_invites.create.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.create.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.create.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_invites_list": {
+        "name": "federation_invites.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.list.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator lists federation invites (metadata only, never secrets)."
+      },
+      "federation_invites_list_reply": {
+        "name": "federation_invites.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_invites_revoke": {
+        "name": "federation_invites.revoke",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.revoke.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.revoke"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator revokes an unused federation invite."
+      },
+      "federation_invites_revoke_reply": {
+        "name": "federation_invites.revoke.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation_invites.revoke.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation_invites.revoke.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_list": {
+        "name": "federation.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.list.schema.json"
+                },
+                "kind": {
+                  "const": "federation.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "List pending, active, or recent federation pairings for Gateway Inbox or TeamLead review."
+      },
+      "federation_list_reply": {
+        "name": "federation.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_propose": {
+        "name": "federation.propose",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.propose.schema.json"
+                },
+                "kind": {
+                  "const": "federation.propose"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Record a federation pairing proposal with a peer installation (optionally redeeming a single-use invite)."
+      },
+      "federation_propose_reply": {
+        "name": "federation.propose.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.propose.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation.propose.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_recommend": {
+        "name": "federation.recommend",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.recommend.schema.json"
+                },
+                "kind": {
+                  "const": "federation.recommend"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "TeamLead attaches a read-only recommendation to a pending federation pairing without altering keys or scope."
+      },
+      "federation_recommend_reply": {
+        "name": "federation.recommend.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.recommend.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation.recommend.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "federation_revoke": {
+        "name": "federation.revoke",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.revoke.schema.json"
+                },
+                "kind": {
+                  "const": "federation.revoke"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator revokes an active federation agreement with a peer installation."
+      },
+      "federation_revoke_reply": {
+        "name": "federation.revoke.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/federation.revoke.reply.schema.json"
+                },
+                "kind": {
+                  "const": "federation.revoke.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
       },
       "heartbeat_items_add": {
         "name": "heartbeat_items.add",
@@ -6216,6 +6871,135 @@
           ]
         }
       },
+      "team_links_list": {
+        "name": "team_links.list",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.list.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.list"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "List same-installation team-to-team delegation links."
+      },
+      "team_links_list_reply": {
+        "name": "team_links.list.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.list.reply.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "team_links_revoke": {
+        "name": "team_links.revoke",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.revoke.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.revoke"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator revokes a same-installation team delegation link."
+      },
+      "team_links_revoke_reply": {
+        "name": "team_links.revoke.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.revoke.reply.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.revoke.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "team_links_set": {
+        "name": "team_links.set",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.set.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.set"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Administrator creates or updates a signed same-installation team delegation link."
+      },
+      "team_links_set_reply": {
+        "name": "team_links.set.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/team_links.set.reply.schema.json"
+                },
+                "kind": {
+                  "const": "team_links.set.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
       "tool_setup_request": {
         "name": "tool.setup.request",
         "payload": {
@@ -6416,7 +7200,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.1"
+    "version": "1.2"
   },
   "operations": {
     "receive_access_decision_agent": {
@@ -6772,6 +7556,279 @@
           "$ref": "#/channels/dlq_notice/messages/dlq_notice"
         }
       ]
+    },
+    "receive_external_peers_decide_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_decide_reply"
+          }
+        ]
+      }
+    },
+    "receive_external_peers_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_external_peers_propose_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_propose"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_propose_reply"
+          }
+        ]
+      }
+    },
+    "receive_external_peers_recommend_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_recommend_reply"
+          }
+        ]
+      }
+    },
+    "receive_external_peers_revoke_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_revoke_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_decide_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_decide_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_invites_create_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_create"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_create_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_invites_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_invites_revoke_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_revoke_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_propose_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_propose"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_propose_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_recommend_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_recommend_reply"
+          }
+        ]
+      }
+    },
+    "receive_federation_revoke_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_revoke_reply"
+          }
+        ]
+      }
     },
     "receive_heartbeat_items_add_team_services": {
       "action": "receive",
@@ -9301,6 +10358,69 @@
         ]
       }
     },
+    "receive_team_links_list_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_team_links_revoke_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_revoke_reply"
+          }
+        ]
+      }
+    },
+    "receive_team_links_set_installation_service": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_set"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_set_reply"
+          }
+        ]
+      }
+    },
     "receive_tool_setup_request_edge": {
       "action": "receive",
       "channel": {
@@ -9750,6 +10870,279 @@
           "$ref": "#/channels/dlq_notice/messages/dlq_notice"
         }
       ]
+    },
+    "send_external_peers_decide_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_decide_reply"
+          }
+        ]
+      }
+    },
+    "send_external_peers_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_list_reply"
+          }
+        ]
+      }
+    },
+    "send_external_peers_propose_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_propose"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_propose_reply"
+          }
+        ]
+      }
+    },
+    "send_external_peers_recommend_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_recommend_reply"
+          }
+        ]
+      }
+    },
+    "send_external_peers_revoke_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/external_peers_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/external_peers_revoke_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_decide_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_decide"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_decide_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_invites_create_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_create"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_create_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_invites_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_list_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_invites_revoke_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_invites_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_invites_revoke_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_list_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_propose_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_propose"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_propose_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_recommend_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_recommend"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_recommend_reply"
+          }
+        ]
+      }
+    },
+    "send_federation_revoke_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/federation_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/federation_revoke_reply"
+          }
+        ]
+      }
     },
     "send_heartbeat_items_add_team_services": {
       "action": "send",
@@ -12275,6 +13668,69 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/team_delete_person_data_reply"
+          }
+        ]
+      }
+    },
+    "send_team_links_list_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_list"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_list_reply"
+          }
+        ]
+      }
+    },
+    "send_team_links_revoke_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_revoke"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_revoke_reply"
+          }
+        ]
+      }
+    },
+    "send_team_links_set_installation_service": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/install_svc"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/install_svc/messages/team_links_set"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/team_links_set_reply"
           }
         ]
       }

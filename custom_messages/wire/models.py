@@ -649,6 +649,23 @@ class WorkContextDeadline(WireModel):
     rule: Literal['partial_result', 'stop', 'continue']
 
 
+class PeerPersonRef(WireModel):
+    "Opaque person identifier asserted by a federated peer installation, scoped to that peer's installation id."
+
+    installation: InstallationId
+    person_ref: PersonRef
+    display_name: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class OutsidePartyRef(WireModel):
+    "Verified external party identity assigned by an outside-agent edge adapter from its pinned agreement."
+
+    adapter_id: TokenId
+    party_id: RecordId
+    protocol: Literal['a2a', 'acp']
+    display_name: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
 class WorkContext(WireModel):
     "Where a task sits in its request and how it should run."
 
@@ -670,6 +687,8 @@ class WorkContext(WireModel):
     deadline: Union[WorkContextDeadline, MISSING] = Field(default=MISSING)
     expected_offline_until: Union[Timestamp, MISSING] = Field(default=MISSING)
     decisions_ahead: Union[Annotated[list[DecisionAhead], Field(max_length=8)], MISSING] = Field(default=MISSING)
+    peer_person: Union[PeerPersonRef, MISSING] = Field(default=MISSING)
+    outside_party: Union[OutsidePartyRef, MISSING] = Field(default=MISSING)
 
 
 class LedgerSnapshotDelegationsItem(WireModel):
@@ -901,6 +920,96 @@ class HostInviteRecord(WireModel):
     revoked_at: Union[Timestamp, MISSING] = Field(default=MISSING)
 
 
+class FederationQuotas(WireModel):
+    "Traffic and storage limits enforced per federated peer installation or cross-team link."
+
+    messages_per_hour: Annotated[int, Field(ge=1, le=1000000)]
+    max_queued_bytes: Annotated[int, Field(ge=1024, le=107374182400)]
+    max_dead_letter_copies: Annotated[int, Field(ge=1, le=100000)]
+
+
+class FederationScope(WireModel):
+    "Authorized teams, peer teams, durable kinds, quotas, and lifetime for a federation agreement."
+
+    teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
+    peer_teams: Union[Annotated[list[TeamId], Field(min_length=1, max_length=64)], MISSING] = Field(default=MISSING)
+    kinds: Annotated[list[Kind], Field(min_length=1, max_length=256)]
+    quotas: FederationQuotas
+    expires_at: Union[Timestamp, MISSING] = Field(default=MISSING)
+
+
+class FederationPairingRecord(WireModel):
+    "Pending, active, denied, or revoked federation pairing between this installation and a peer UA installation."
+
+    pairing_id: RecordId
+    peer: InstallationId
+    peer_endpoint: ShortText
+    authority_keys: Annotated[list[ApplicationKey], Field(min_length=1, max_length=4)]
+    contract_sha256: Union[ContractSha256, MISSING] = Field(default=MISSING)
+    scope: FederationScope
+    approved_scope: Union[FederationScope, MISSING] = Field(default=MISSING)
+    matching_code: Annotated[str, StringConstraints(pattern='^[A-Z2-9]{8}$')]
+    state: Literal['pending', 'active', 'denied', 'revoked', 'expired']
+    invite_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    agreement_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    created_at: Timestamp
+    updated_at: Timestamp
+    decided_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    decision_note: Union[NoteText, MISSING] = Field(default=MISSING)
+    recommendation: Union[HostJoinRecommendation, MISSING] = Field(default=MISSING)
+
+
+class FederationInviteRecord(WireModel):
+    "Metadata for a single-use administrator federation invite (never carries the secret)."
+
+    invite_id: RecordId
+    scope: FederationScope
+    pinned_public_key_sha256: Union[Sha256Digest, MISSING] = Field(default=MISSING)
+    state: Literal['active', 'pending_confirm', 'used', 'revoked', 'expired']
+    created_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+    created_at: Timestamp
+    expires_at: Timestamp
+    bound_peer: Union[InstallationId, MISSING] = Field(default=MISSING)
+    bound_pairing_id: Union[RecordId, MISSING] = Field(default=MISSING)
+
+
+class TeamLinkRecord(WireModel):
+    "Summary of a same-installation team-to-team delegation link."
+
+    link_id: RecordId
+    from_team: TeamId
+    to_team: TeamId
+    kinds: Annotated[list[Kind], Field(min_length=1, max_length=256)]
+    quotas: Union[FederationQuotas, MISSING] = Field(default=MISSING)
+    state: Literal['active', 'revoked', 'expired']
+    issued_at: Timestamp
+    expires_at: Timestamp
+    decided_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeerRecord(WireModel):
+    "Pinned external team adapter agreement (A2A 1.0 primary, ACP slot reserved)."
+
+    peer_id: RecordId
+    adapter_id: TokenId
+    protocol: Literal['a2a', 'acp']
+    display_name: ShortText
+    agent_card_url: ShortText
+    agent_card_sha256: Sha256Digest
+    direction: Literal['inbound', 'outbound', 'bidirectional']
+    teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
+    standing_tools: Union[ToolList, MISSING] = Field(default=MISSING)
+    matching_code: Annotated[str, StringConstraints(pattern='^[A-Z2-9]{8}$')]
+    state: Literal['pending', 'active', 'denied', 'revoked']
+    created_at: Timestamp
+    updated_at: Timestamp
+    decided_by: Union[PersonRef, MISSING] = Field(default=MISSING)
+    decision_note: Union[NoteText, MISSING] = Field(default=MISSING)
+    recommendation: Union[HostJoinRecommendation, MISSING] = Field(default=MISSING)
+
+
 class Frame(WireModel):
     "Every message between processes is one frame. The signature covers the RFC 8785 canonical JSON of the frame without its signature, after the domain prefix universal-agents/message-frame/v1 and a newline. The issuer's host certificate and agent session are looked up in the receiver's trust store. The body is checked against the schema its kind names in the registry."
 
@@ -925,7 +1034,7 @@ class Frame(WireModel):
 class State(WireModel):
     "Every key-value record is one state record, signed with Ed25519 over the domain prefix universal-agents/state-record/v1 and a newline, then the RFC 8785 canonical JSON of the record without its signature. The registry names, per record, who signs it and the schema its body follows. Readers verify every record they use; where it is stored adds no trust."
 
-    record: Literal['agent', 'agent_session', 'agreement', 'block_list', 'certificate', 'host', 'partition_owner', 'placement', 'revocations', 'team_view']
+    record: Literal['agent', 'agent_session', 'agreement', 'block_list', 'certificate', 'host', 'partition_owner', 'placement', 'revocations', 'team_link', 'team_view']
     protocol: ProtocolLabel
     key: StateKey
     writer: StateWriter
@@ -976,6 +1085,10 @@ class AgreementState(WireModel):
     authority_keys: Annotated[list[ApplicationKey], Field(min_length=1, max_length=4)]
     teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
     kinds: Annotated[list[Kind], Field(min_length=1, max_length=256)]
+    contract_sha256: Union[ContractSha256, MISSING] = Field(default=MISSING)
+    quotas: Union[FederationQuotas, MISSING] = Field(default=MISSING)
+    peer_teams: Union[Annotated[list[TeamId], Field(min_length=1, max_length=64)], MISSING] = Field(default=MISSING)
+    peer_endpoint: Union[ShortText, MISSING] = Field(default=MISSING)
     issued_at: Timestamp
     expires_at: Timestamp
 
@@ -1128,6 +1241,19 @@ class RevocationsState(WireModel):
     installation: InstallationId
     revocation_epoch: Annotated[int, Field(ge=1, le=9007199254740991)]
     entries: Annotated[list[RevocationsStateEntriesItem], Field(max_length=2000)]
+    expires_at: Timestamp
+
+
+class TeamLinkState(WireModel):
+    "Recorded by this installation's authority: authorizes one team's lead or team services to send agreed durable kinds to another team in the same installation."
+
+    link_id: RecordId
+    installation: InstallationId
+    from_team: TeamId
+    to_team: TeamId
+    kinds: Annotated[list[Kind], Field(min_length=1, max_length=256)]
+    quotas: Union[FederationQuotas, MISSING] = Field(default=MISSING)
+    issued_at: Timestamp
     expires_at: Timestamp
 
 
@@ -1869,6 +1995,435 @@ class DlqNoticeBody(WireModel):
     claimed: Union[DlqNoticeBodyClaimed, MISSING] = Field(default=MISSING)
     raw: DlqNoticeBodyRaw
     release: Annotated[str, StringConstraints(pattern='^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$', min_length=1, max_length=64)]
+
+
+class ExternalPeersDecideBody(WireModel):
+    "Administrator approves (optionally narrowing teams/standing_tools) or denies a pending external peer."
+
+    request_id: RecordId
+    peer_id: RecordId
+    decision: Literal['approve', 'deny']
+    actor_person_id: PersonRef
+    teams: Union[Annotated[list[TeamId], Field(min_length=1, max_length=64)], MISSING] = Field(default=MISSING)
+    standing_tools: Union[ToolList, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersDecideReplyOk(WireModel):
+    outcome: Literal['ok']
+    peer: ExternalPeerRecord
+
+
+class ExternalPeersDecideReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersDecideReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersDecideReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersDecideReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersDecideReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersListBody(WireModel):
+    "List pending, active, or recent external (A2A/ACP) team peer agreements."
+
+    states: Union[Annotated[list[Literal['pending', 'active', 'denied', 'revoked']], Field(min_length=1, max_length=4)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=500)], MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersListReplyOk(WireModel):
+    outcome: Literal['ok']
+    peers: Annotated[list[ExternalPeerRecord], Field(max_length=500)]
+
+
+class ExternalPeersListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersProposeBody(WireModel):
+    "Propose pinning an external (A2A 1.0 or ACP) peer via its Agent Card digest."
+
+    request_id: RecordId
+    adapter_id: TokenId
+    protocol: Literal['a2a', 'acp']
+    display_name: ShortText
+    agent_card_url: ShortText
+    agent_card_sha256: Sha256Digest
+    direction: Literal['inbound', 'outbound', 'bidirectional']
+    teams: Annotated[list[TeamId], Field(min_length=1, max_length=64)]
+    standing_tools: Union[ToolList, MISSING] = Field(default=MISSING)
+    actor_person_id: Union[PersonRef, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersProposeReplyOk(WireModel):
+    outcome: Literal['ok']
+    peer: ExternalPeerRecord
+
+
+class ExternalPeersProposeReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersProposeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersProposeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRecommendBody(WireModel):
+    "TeamLead attaches a read-only recommendation to a pending external peer proposal."
+
+    request_id: RecordId
+    peer_id: RecordId
+    suggested_decision: Literal['approve', 'narrow', 'deny']
+    summary: ShortText
+    notes: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRecommendReplyOk(WireModel):
+    outcome: Literal['ok']
+    peer: ExternalPeerRecord
+
+
+class ExternalPeersRecommendReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRecommendReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRecommendReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRecommendReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRevokeBody(WireModel):
+    "Administrator revokes an active external peer agreement."
+
+    request_id: RecordId
+    peer_id: RecordId
+    actor_person_id: PersonRef
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRevokeReplyOk(WireModel):
+    outcome: Literal['ok']
+    peer: ExternalPeerRecord
+
+
+class ExternalPeersRevokeReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRevokeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ExternalPeersRevokeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideBody(WireModel):
+    "Administrator approves (optionally narrowing scope/quotas) or denies a pending federation pairing."
+
+    request_id: RecordId
+    pairing_id: RecordId
+    decision: Literal['approve', 'deny']
+    actor_person_id: PersonRef
+    approved_scope: Union[FederationScope, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideReplyOk(WireModel):
+    outcome: Literal['ok']
+    pairing: FederationPairingRecord
+
+
+class FederationDecideReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationDecideReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationListBody(WireModel):
+    "List pending, active, or recent federation pairings."
+
+    states: Union[Annotated[list[Literal['pending', 'active', 'denied', 'revoked', 'expired']], Field(min_length=1, max_length=5)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=500)], MISSING] = Field(default=MISSING)
+
+
+class FederationListReplyOk(WireModel):
+    outcome: Literal['ok']
+    pairings: Annotated[list[FederationPairingRecord], Field(max_length=500)]
+
+
+class FederationListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeBody(WireModel):
+    "Record a federation pairing proposal (optionally redeeming a single-use invite)."
+
+    request_id: RecordId
+    peer: InstallationId
+    peer_endpoint: ShortText
+    authority_keys: Annotated[list[ApplicationKey], Field(min_length=1, max_length=4)]
+    contract_sha256: Union[ContractSha256, MISSING] = Field(default=MISSING)
+    scope: FederationScope
+    invite: Union[HostInviteToken, MISSING] = Field(default=MISSING)
+    actor_person_id: Union[PersonRef, MISSING] = Field(default=MISSING)
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyOk(WireModel):
+    outcome: Literal['ok']
+    pairing: FederationPairingRecord
+
+
+class FederationProposeReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyInviteInvalid(WireModel):
+    outcome: Literal['invite_invalid']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyInviteExpired(WireModel):
+    outcome: Literal['invite_expired']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyInviteUsed(WireModel):
+    outcome: Literal['invite_used']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationProposeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRecommendBody(WireModel):
+    "TeamLead attaches a read-only recommendation to a pending federation pairing."
+
+    request_id: RecordId
+    pairing_id: RecordId
+    suggested_decision: Literal['approve', 'narrow', 'deny']
+    summary: ShortText
+    notes: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationRecommendReplyOk(WireModel):
+    outcome: Literal['ok']
+    pairing: FederationPairingRecord
+
+
+class FederationRecommendReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRecommendReplyAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRecommendReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRecommendReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRevokeBody(WireModel):
+    "Administrator revokes an active federation agreement with a peer installation."
+
+    request_id: RecordId
+    peer: InstallationId
+    actor_person_id: PersonRef
+    reason: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationRevokeReplyOk(WireModel):
+    outcome: Literal['ok']
+    peer: InstallationId
+    revoked_at: Timestamp
+
+
+class FederationRevokeReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRevokeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationRevokeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesCreateBody(WireModel):
+    "Administrator creates a single-use federation invite."
+
+    request_id: RecordId
+    actor_person_id: PersonRef
+    scope: FederationScope
+    pinned_public_key_sha256: Union[Sha256Digest, MISSING] = Field(default=MISSING)
+    ttl_seconds: Annotated[int, Field(ge=60, le=604800)]
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesCreateReplyOk(WireModel):
+    outcome: Literal['ok']
+    invite: FederationInviteRecord
+    secret: ShortText
+
+
+class FederationInvitesCreateReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesCreateReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesCreateReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesListBody(WireModel):
+    "List single-use federation invites (metadata only)."
+
+    states: Union[Annotated[list[Literal['active', 'pending_confirm', 'used', 'revoked', 'expired']], Field(min_length=1, max_length=5)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=500)], MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesListReplyOk(WireModel):
+    outcome: Literal['ok']
+    invites: Annotated[list[FederationInviteRecord], Field(max_length=500)]
+
+
+class FederationInvitesListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesRevokeBody(WireModel):
+    "Administrator revokes an unused federation invite."
+
+    request_id: RecordId
+    invite_id: RecordId
+    actor_person_id: PersonRef
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesRevokeReplyOk(WireModel):
+    outcome: Literal['ok']
+    invite: FederationInviteRecord
+
+
+class FederationInvitesRevokeReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesRevokeReplyAlreadyUsed(WireModel):
+    outcome: Literal['already_used']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesRevokeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class FederationInvitesRevokeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HeartbeatItemsAddBody(WireModel):
@@ -9225,6 +9780,91 @@ class TeamDeletePersonDataReplyRuntimeError(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
+class TeamLinksListBody(WireModel):
+    "List same-installation team-to-team delegation links."
+
+    states: Union[Annotated[list[Literal['active', 'revoked', 'expired']], Field(min_length=1, max_length=3)], MISSING] = Field(default=MISSING)
+    limit: Union[Annotated[int, Field(ge=1, le=500)], MISSING] = Field(default=MISSING)
+
+
+class TeamLinksListReplyOk(WireModel):
+    outcome: Literal['ok']
+    links: Annotated[list[TeamLinkRecord], Field(max_length=500)]
+
+
+class TeamLinksListReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksListReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksRevokeBody(WireModel):
+    "Administrator revokes a same-installation team delegation link."
+
+    request_id: RecordId
+    from_team: TeamId
+    to_team: TeamId
+    actor_person_id: PersonRef
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksRevokeReplyOk(WireModel):
+    outcome: Literal['ok']
+    link: TeamLinkRecord
+
+
+class TeamLinksRevokeReplyNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksRevokeReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksRevokeReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksSetBody(WireModel):
+    "Administrator creates or updates a signed same-installation team delegation link."
+
+    request_id: RecordId
+    from_team: TeamId
+    to_team: TeamId
+    kinds: Annotated[list[Kind], Field(min_length=1, max_length=256)]
+    quotas: Union[FederationQuotas, MISSING] = Field(default=MISSING)
+    ttl_seconds: Annotated[int, Field(ge=60, le=31622400)]
+    actor_person_id: PersonRef
+    note: Union[NoteText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksSetReplyOk(WireModel):
+    outcome: Literal['ok']
+    link: TeamLinkRecord
+
+
+class TeamLinksSetReplyInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksSetReplyNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class TeamLinksSetReplyRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
 class ToolSetupRequestBodySetupSignIn(WireModel):
     type: Literal['sign_in']
     owner: Literal['person']
@@ -9439,6 +10079,32 @@ DebugDumpReplyAdapter = TypeAdapter(Annotated[Union[DebugDumpReplyOk, DebugDumpR
 DeliveryReceiptBodyAdapter = TypeAdapter(DeliveryReceiptBody)
 DeliveryRefusedBodyAdapter = TypeAdapter(DeliveryRefusedBody)
 DlqNoticeBodyAdapter = TypeAdapter(DlqNoticeBody)
+ExternalPeersDecideBodyAdapter = TypeAdapter(ExternalPeersDecideBody)
+ExternalPeersDecideReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersDecideReplyOk, ExternalPeersDecideReplyNotFound, ExternalPeersDecideReplyAlreadyDecided, ExternalPeersDecideReplyInvalidScope, ExternalPeersDecideReplyNotAllowed, ExternalPeersDecideReplyRuntimeError], Field(discriminator='outcome')])
+ExternalPeersListBodyAdapter = TypeAdapter(ExternalPeersListBody)
+ExternalPeersListReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersListReplyOk, ExternalPeersListReplyNotAllowed, ExternalPeersListReplyRuntimeError], Field(discriminator='outcome')])
+ExternalPeersProposeBodyAdapter = TypeAdapter(ExternalPeersProposeBody)
+ExternalPeersProposeReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersProposeReplyOk, ExternalPeersProposeReplyInvalidScope, ExternalPeersProposeReplyNotAllowed, ExternalPeersProposeReplyRuntimeError], Field(discriminator='outcome')])
+ExternalPeersRecommendBodyAdapter = TypeAdapter(ExternalPeersRecommendBody)
+ExternalPeersRecommendReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersRecommendReplyOk, ExternalPeersRecommendReplyNotFound, ExternalPeersRecommendReplyAlreadyDecided, ExternalPeersRecommendReplyNotAllowed, ExternalPeersRecommendReplyRuntimeError], Field(discriminator='outcome')])
+ExternalPeersRevokeBodyAdapter = TypeAdapter(ExternalPeersRevokeBody)
+ExternalPeersRevokeReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersRevokeReplyOk, ExternalPeersRevokeReplyNotFound, ExternalPeersRevokeReplyNotAllowed, ExternalPeersRevokeReplyRuntimeError], Field(discriminator='outcome')])
+FederationDecideBodyAdapter = TypeAdapter(FederationDecideBody)
+FederationDecideReplyAdapter = TypeAdapter(Annotated[Union[FederationDecideReplyOk, FederationDecideReplyNotFound, FederationDecideReplyAlreadyDecided, FederationDecideReplyInvalidScope, FederationDecideReplyNotAllowed, FederationDecideReplyRuntimeError], Field(discriminator='outcome')])
+FederationListBodyAdapter = TypeAdapter(FederationListBody)
+FederationListReplyAdapter = TypeAdapter(Annotated[Union[FederationListReplyOk, FederationListReplyNotAllowed, FederationListReplyRuntimeError], Field(discriminator='outcome')])
+FederationProposeBodyAdapter = TypeAdapter(FederationProposeBody)
+FederationProposeReplyAdapter = TypeAdapter(Annotated[Union[FederationProposeReplyOk, FederationProposeReplyInvalidScope, FederationProposeReplyInviteInvalid, FederationProposeReplyInviteExpired, FederationProposeReplyInviteUsed, FederationProposeReplyNotAllowed, FederationProposeReplyRuntimeError], Field(discriminator='outcome')])
+FederationRecommendBodyAdapter = TypeAdapter(FederationRecommendBody)
+FederationRecommendReplyAdapter = TypeAdapter(Annotated[Union[FederationRecommendReplyOk, FederationRecommendReplyNotFound, FederationRecommendReplyAlreadyDecided, FederationRecommendReplyNotAllowed, FederationRecommendReplyRuntimeError], Field(discriminator='outcome')])
+FederationRevokeBodyAdapter = TypeAdapter(FederationRevokeBody)
+FederationRevokeReplyAdapter = TypeAdapter(Annotated[Union[FederationRevokeReplyOk, FederationRevokeReplyNotFound, FederationRevokeReplyNotAllowed, FederationRevokeReplyRuntimeError], Field(discriminator='outcome')])
+FederationInvitesCreateBodyAdapter = TypeAdapter(FederationInvitesCreateBody)
+FederationInvitesCreateReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesCreateReplyOk, FederationInvitesCreateReplyInvalidScope, FederationInvitesCreateReplyNotAllowed, FederationInvitesCreateReplyRuntimeError], Field(discriminator='outcome')])
+FederationInvitesListBodyAdapter = TypeAdapter(FederationInvitesListBody)
+FederationInvitesListReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesListReplyOk, FederationInvitesListReplyNotAllowed, FederationInvitesListReplyRuntimeError], Field(discriminator='outcome')])
+FederationInvitesRevokeBodyAdapter = TypeAdapter(FederationInvitesRevokeBody)
+FederationInvitesRevokeReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesRevokeReplyOk, FederationInvitesRevokeReplyNotFound, FederationInvitesRevokeReplyAlreadyUsed, FederationInvitesRevokeReplyNotAllowed, FederationInvitesRevokeReplyRuntimeError], Field(discriminator='outcome')])
 HeartbeatItemsAddBodyAdapter = TypeAdapter(HeartbeatItemsAddBody)
 HeartbeatItemsAddReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsAddReplyOk, HeartbeatItemsAddReplyNotFound, HeartbeatItemsAddReplyObjectiveLinkRefused, HeartbeatItemsAddReplyChangeConflict, HeartbeatItemsAddReplyRequestClosed, HeartbeatItemsAddReplyNeedsPersonDecision, HeartbeatItemsAddReplyRecordBusy, HeartbeatItemsAddReplyRuntimeError], Field(discriminator='outcome')])
 HeartbeatItemsDisableBodyAdapter = TypeAdapter(HeartbeatItemsDisableBody)
@@ -9654,6 +10320,12 @@ TasksSteerBodyAdapter = TypeAdapter(TasksSteerBody)
 TasksSteerReplyAdapter = TypeAdapter(Annotated[Union[TasksSteerReplyOk, TasksSteerReplyNotStarted, TasksSteerReplyRequestFinished, TasksSteerReplyFeatureOff, TasksSteerReplyNotAllowed], Field(discriminator='outcome')])
 TeamDeletePersonDataBodyAdapter = TypeAdapter(TeamDeletePersonDataBody)
 TeamDeletePersonDataReplyAdapter = TypeAdapter(Annotated[Union[TeamDeletePersonDataReplyOk, TeamDeletePersonDataReplyRetryLater, TeamDeletePersonDataReplyNotAllowed, TeamDeletePersonDataReplyRuntimeError], Field(discriminator='outcome')])
+TeamLinksListBodyAdapter = TypeAdapter(TeamLinksListBody)
+TeamLinksListReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksListReplyOk, TeamLinksListReplyNotAllowed, TeamLinksListReplyRuntimeError], Field(discriminator='outcome')])
+TeamLinksRevokeBodyAdapter = TypeAdapter(TeamLinksRevokeBody)
+TeamLinksRevokeReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksRevokeReplyOk, TeamLinksRevokeReplyNotFound, TeamLinksRevokeReplyNotAllowed, TeamLinksRevokeReplyRuntimeError], Field(discriminator='outcome')])
+TeamLinksSetBodyAdapter = TypeAdapter(TeamLinksSetBody)
+TeamLinksSetReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksSetReplyOk, TeamLinksSetReplyInvalidScope, TeamLinksSetReplyNotAllowed, TeamLinksSetReplyRuntimeError], Field(discriminator='outcome')])
 ToolSetupRequestBodyAdapter = TypeAdapter(ToolSetupRequestBody)
 ToolSetupResultBodyAdapter = TypeAdapter(ToolSetupResultBody)
 TopicsFindThreadsBodyAdapter = TypeAdapter(TopicsFindThreadsBody)
@@ -9672,4 +10344,5 @@ HostStateAdapter = TypeAdapter(HostState)
 PartitionOwnerStateAdapter = TypeAdapter(PartitionOwnerState)
 PlacementStateAdapter = TypeAdapter(PlacementState)
 RevocationsStateAdapter = TypeAdapter(RevocationsState)
+TeamLinkStateAdapter = TypeAdapter(TeamLinkState)
 TeamViewStateAdapter = TypeAdapter(Annotated[Union[TeamViewStateRoster, TeamViewStateTask, TeamViewStateRequest, TeamViewStateObjective, TeamViewStateTopologies], Field(discriminator='entry')])

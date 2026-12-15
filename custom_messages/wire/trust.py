@@ -110,13 +110,25 @@ RESERVED_RUNTIME_PREFIXES = (PEER_SENDER_SLOT.split("{", 1)[0], INSTALLATION_SCO
 
 # Where each trust record's body says when it ends; the record's own expiry, when it
 # has one, must say the same, so the record has one validity window.
-BODY_END = {"certificate": "expires_at", "agent_session": "ends_at", "agreement": "expires_at", "revocations": "expires_at"}
-# Record names (registry state_records). The first four vouch for keys and agents and are
+BODY_END = {
+    "certificate": "expires_at",
+    "agent_session": "ends_at",
+    "agreement": "expires_at",
+    "team_link": "expires_at",
+    "revocations": "expires_at",
+}
+# Record names (registry state_records). The first five vouch for keys, agents, and links and are
 # kept by the trust store; the others report state and are verified when read.
-CERTIFICATE, REVOCATIONS, AGENT_SESSION, AGREEMENT = "certificate", "revocations", "agent_session", "agreement"
+CERTIFICATE, REVOCATIONS, AGENT_SESSION, AGREEMENT, TEAM_LINK = (
+    "certificate",
+    "revocations",
+    "agent_session",
+    "agreement",
+    "team_link",
+)
 HOST, AGENT, PLACEMENT, TEAM_VIEW, BLOCK_LIST = "host", "agent", "placement", "team_view", "block_list"
 PARTITION_OWNER = "partition_owner"
-TRUST_RECORDS = frozenset({CERTIFICATE, REVOCATIONS, AGENT_SESSION, AGREEMENT})
+TRUST_RECORDS = frozenset({CERTIFICATE, REVOCATIONS, AGENT_SESSION, AGREEMENT, TEAM_LINK})
 WRITER_AUTHORITY = "authority"
 # The installation authority's host role: it issues certificates and the revocations
 # record, so its installation traffic (join and renewal replies) is accepted without a
@@ -258,6 +270,13 @@ class AgentSession:
 
 
 @dataclass(frozen=True)
+class FederationQuotas:
+    messages_per_hour: int
+    max_queued_bytes: int
+    max_dead_letter_copies: int
+
+
+@dataclass(frozen=True)
 class Agreement:
     agreement_id: str
     peer: str
@@ -266,6 +285,24 @@ class Agreement:
     kinds: frozenset[str]
     issued_at: datetime
     expires_at: datetime
+    contract_sha256: Optional[str] = None
+    quotas: Optional[FederationQuotas] = None
+    peer_teams: frozenset[str] = frozenset()
+    peer_endpoint: Optional[str] = None
+
+    def covers(self, moment: datetime) -> bool:
+        return within(self.issued_at, self.expires_at, moment)
+
+
+@dataclass(frozen=True)
+class TeamLink:
+    link_id: str
+    from_team: str
+    to_team: str
+    kinds: frozenset[str]
+    issued_at: datetime
+    expires_at: datetime
+    quotas: Optional[FederationQuotas] = None
 
     def covers(self, moment: datetime) -> bool:
         return within(self.issued_at, self.expires_at, moment)
@@ -357,6 +394,7 @@ class TrustStore:
         self._revocations: dict[str, _Revocations] = {}
         self._sessions: dict[tuple[str, str, str], AgentSession] = {}
         self._agreements: dict[str, Agreement] = {}
+        self._team_links: dict[tuple[str, str], TeamLink] = {}
         self._minimums: dict[tuple[str, Optional[str]], tuple[int, int]] = {}
         # (installation, runtime, replaced certificate id) -> when the earliest replacement was issued.
         self._replacements: dict[tuple[str, str, str], datetime] = {}
@@ -403,6 +441,9 @@ class TrustStore:
 
     def agreement(self, peer: str) -> Optional[Agreement]:
         return self._agreements.get(peer)
+
+    def team_link(self, from_team: str, to_team: str) -> Optional[TeamLink]:
+        return self._team_links.get((from_team, to_team))
 
     def certificates_with_key(self, installation: str, key_id: str) -> list[HostCertificate]:
         """Every held certificate of the installation that names this key id."""
@@ -737,7 +778,8 @@ class TrustStore:
         if held_sequence >= document.sequence or (held is None and not revoked and self._forgettable(document.record, issued_at)):
             return False
         keeper = {CERTIFICATE: self._keep_certificate, REVOCATIONS: self._keep_revocations,
-                  AGENT_SESSION: self._keep_session, AGREEMENT: self._keep_agreement}[document.record]
+                  AGENT_SESSION: self._keep_session, AGREEMENT: self._keep_agreement,
+                  TEAM_LINK: self._keep_team_link}[document.record]
         entry = keeper(document, record.body, record.signer)
         self._revoked_public_keys.clear()
         latest = issued_at if held is None else max(issued_at, held.issued_at)
@@ -766,7 +808,7 @@ class TrustStore:
         forgotten = [slot for slot, held in self._sequences.items()
                      if self._forgettable(slot[0], held.issued_at) and not self._revoked_certificate(slot[0], held.entry)]
         lookups: dict[str, dict[Any, Any]] = {CERTIFICATE: self._certificates, AGENT_SESSION: self._sessions,
-                                              AGREEMENT: self._agreements}
+                                              AGREEMENT: self._agreements, TEAM_LINK: self._team_links}
         for slot in forgotten:
             del lookups[slot[0]][self._sequences.pop(slot).entry]
         self._revoked_public_keys.clear()
@@ -824,8 +866,12 @@ class TrustStore:
     def _authority_key(self, installation: str, key_id: str, record: str) -> Ed25519PublicKey:
         if installation == self.installation:
             key = self._anchors.get(key_id)
-        elif record == AGREEMENT:
-            raise FrameRefused("wrong_issuer", "only this installation's authority records agreements", at="/writer/installation")
+        elif record in (AGREEMENT, TEAM_LINK):
+            raise FrameRefused(
+                "wrong_issuer",
+                "only this installation's authority records agreements and team links",
+                at="/writer/installation",
+            )
         else:
             agreement = self._agreements.get(installation)
             key = agreement.authority_keys.get(key_id) if agreement else None
@@ -1037,10 +1083,62 @@ class TrustStore:
         issued_at, expires_at = parse_timestamp(body.issued_at), parse_timestamp(body.expires_at)
         if expires_at <= issued_at:
             raise FrameRefused("invalid_body", "an agreement must end after it starts", at="/body/expires_at")
+        raw_quotas = body.quotas
+        quotas = (
+            FederationQuotas(
+                messages_per_hour=int(raw_quotas.messages_per_hour),
+                max_queued_bytes=int(raw_quotas.max_queued_bytes),
+                max_dead_letter_copies=int(raw_quotas.max_dead_letter_copies),
+            )
+            if raw_quotas is not MISSING and raw_quotas is not None
+            else None
+        )
+        raw_peer_teams = body.peer_teams
+        peer_teams = frozenset(raw_peer_teams) if raw_peer_teams is not MISSING and raw_peer_teams is not None else frozenset()
+        contract_sha256 = None if body.contract_sha256 is MISSING else body.contract_sha256
+        peer_endpoint = None if body.peer_endpoint is MISSING else body.peer_endpoint
         self._agreements[body.peer] = Agreement(
             agreement_id=body.agreement_id, peer=body.peer,
             authority_keys={key.key_id: _public_key(key.public_key, f"/body/authority_keys/{index}/public_key")
                             for index, key in enumerate(body.authority_keys)},
             teams=frozenset(body.teams), kinds=frozenset(body.kinds), issued_at=issued_at, expires_at=expires_at,
+            contract_sha256=contract_sha256, quotas=quotas, peer_teams=peer_teams, peer_endpoint=peer_endpoint,
         )
         return str(body.peer)
+
+    def _keep_team_link(self, document: State, body: Any, _signer: Optional[HostCertificate]) -> tuple[str, str]:
+        if body.installation != self.installation:
+            raise FrameRefused("wrong_issuer", "a team link names this installation", at="/body/installation")
+        if body.from_team == body.to_team:
+            raise FrameRefused("invalid_body", "a team link must connect two distinct teams", at="/body/to_team")
+        self._expect_key(document, f"team_link.{body.from_team}.{body.to_team}")
+        for index, kind in enumerate(body.kinds):
+            spec = KINDS.get(kind)
+            if (spec is not None and spec.delivery_class not in BETWEEN_INSTALLATIONS) or (
+                kind in _INSTALLATION_LOCAL_ACCESS_KINDS
+            ):
+                raise FrameRefused("invalid_body", f"{kind} cannot travel between teams", at=f"/body/kinds/{index}")
+        issued_at, expires_at = parse_timestamp(body.issued_at), parse_timestamp(body.expires_at)
+        if expires_at <= issued_at:
+            raise FrameRefused("invalid_body", "a team link must end after it starts", at="/body/expires_at")
+        raw_quotas = body.quotas
+        quotas = (
+            FederationQuotas(
+                messages_per_hour=int(raw_quotas.messages_per_hour),
+                max_queued_bytes=int(raw_quotas.max_queued_bytes),
+                max_dead_letter_copies=int(raw_quotas.max_dead_letter_copies),
+            )
+            if raw_quotas is not MISSING and raw_quotas is not None
+            else None
+        )
+        key = (str(body.from_team), str(body.to_team))
+        self._team_links[key] = TeamLink(
+            link_id=body.link_id,
+            from_team=str(body.from_team),
+            to_team=str(body.to_team),
+            kinds=frozenset(body.kinds),
+            issued_at=issued_at,
+            expires_at=expires_at,
+            quotas=quotas,
+        )
+        return key

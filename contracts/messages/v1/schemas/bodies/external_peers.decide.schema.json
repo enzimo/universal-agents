@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/external_peers.decide.schema.json",
+  "title": "external_peers.decide request",
+  "description": "Administrator approves (optionally narrowing teams/standing_tools) or denies a pending external peer.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "peer_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "deny"
+      ]
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "teams": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/team_id"
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "standing_tools": {
+      "$ref": "../common.schema.json#/$defs/tool_list"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "peer_id",
+    "decision",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

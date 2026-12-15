@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation.decide.schema.json",
+  "title": "federation.decide request",
+  "description": "Administrator approves (optionally narrowing scope/quotas) or denies a pending federation pairing.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "pairing_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "deny"
+      ]
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "approved_scope": {
+      "$ref": "../common.schema.json#/$defs/federation_scope"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "pairing_id",
+    "decision",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

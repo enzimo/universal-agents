@@ -1,6 +1,6 @@
 {
   "record": "partition_owner",
-  "protocol": "1.1",
+  "protocol": "1.2",
   "key": "team_example.partition.8",
   "writer": {
     "type": "host",
@@ -22,5 +22,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "ImGtKQlSH0ftCb6Zn4UX4ogIqBW_hsBSse38HXihvyU",
-  "signature": "eYLu7QSiVxbbWQ-lnoprSXtA2XRxcvg2prbrB0qdHeNKwEbg3FOeHWOH5moYaiUn591nGzTGKGUE8aMLqAvBAw"
+  "signature": "vm9D8qIKSYgQDFov2hsGbd12BKX7A-PfzyQWq-1YEeoxhN3KDUc8qqh7oWWeWrZJ52BhTNICZoXmHgFd_dMtAg"
 }

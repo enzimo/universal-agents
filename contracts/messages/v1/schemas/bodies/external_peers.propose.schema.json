@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/external_peers.propose.schema.json",
+  "title": "external_peers.propose request",
+  "description": "Propose pinning an external (A2A 1.0 or ACP) peer via its Agent Card digest.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "adapter_id": {
+      "$ref": "../common.schema.json#/$defs/token_id"
+    },
+    "protocol": {
+      "type": "string",
+      "enum": [
+        "a2a",
+        "acp"
+      ]
+    },
+    "display_name": {
+      "$ref": "../common.schema.json#/$defs/short_text"
+    },
+    "agent_card_url": {
+      "$ref": "../common.schema.json#/$defs/short_text"
+    },
+    "agent_card_sha256": {
+      "$ref": "../common.schema.json#/$defs/sha256_digest"
+    },
+    "direction": {
+      "type": "string",
+      "enum": [
+        "inbound",
+        "outbound",
+        "bidirectional"
+      ]
+    },
+    "teams": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/team_id"
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "standing_tools": {
+      "$ref": "../common.schema.json#/$defs/tool_list"
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "adapter_id",
+    "protocol",
+    "display_name",
+    "agent_card_url",
+    "agent_card_sha256",
+    "direction",
+    "teams"
+  ],
+  "additionalProperties": false
+}

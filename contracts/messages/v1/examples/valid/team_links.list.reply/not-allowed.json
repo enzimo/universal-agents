@@ -1,0 +1,32 @@
+{
+  "protocol": "1.2",
+  "kind": "team_links.list.reply",
+  "message_id": "01928f3a-7b2c-7853-8000-000000000853",
+  "idempotency_key": "team_links.list.reply:wU-gN25KyemPKp1Yt7cLnYmjXFN5efMAPZvS1AcO1y0",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7851-8000-000000000851",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "not_allowed",
+    "message": "Sample not_allowed outcome"
+  },
+  "causation_id": "01928f3a-7b2c-7851-8000-000000000851",
+  "body_digest": "ZaKjUgpF_KKhNR6ruSdNPiKrvSi0PTEs1GoAE24nvD8",
+  "signature": "PzAInSXelI24uxONQ0ub7Vc3B9qzQvKtmNF3UMeP-HaVuVPdNj8GeQI83jOGv7j909EHXuMSJDr05mxn7SZsCA"
+}
