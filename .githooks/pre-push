@@ -1,5 +1,24 @@
 #!/bin/sh
-# Refuses pushes whose new commits contain personal details anywhere: email,
-# message or any added line, including lines a later commit deleted. Catches
-# commits made before the hooks were enabled or with --no-verify.
-exec python3 scripts/check_personal_details.py --pushed
+# 1. Refuses pushes whose new commits contain personal details anywhere: email,
+#    message or any added line, including lines a later commit deleted. Catches
+#    commits made before the hooks were enabled or with --no-verify.
+# 2. Runs the fast local runtime architecture boundary ratchet suite when the
+#    repository virtual environment is available (and explains how to enable it
+#    if .venv is absent instead of failing with a bare-python ModuleNotFoundError).
+set -eu
+
+python3 scripts/check_personal_details.py --pushed
+
+ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+PYTEST_BIN=""
+if [ -x "${ROOT_DIR}/.venv/bin/pytest" ]; then
+    PYTEST_BIN="${ROOT_DIR}/.venv/bin/pytest"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/pytest" ]; then
+    PYTEST_BIN="${VIRTUAL_ENV}/bin/pytest"
+fi
+
+if [ -n "${PYTEST_BIN}" ]; then
+    "${PYTEST_BIN}" tests/test_runtime_architecture_boundaries.py -q
+else
+    echo "pre-push: skipping architecture boundary check (.venv/bin/pytest not found; create .venv per CONTRIBUTING.md to enforce locally)." >&2
+fi

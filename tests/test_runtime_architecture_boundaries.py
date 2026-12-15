@@ -1,0 +1,1759 @@
+"""Static ratchets for runtime boundaries and composition hosts."""
+
+from __future__ import annotations
+
+import ast
+import collections
+from functools import cache
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Folders that never hold project runtime code anywhere in the path.
+NON_RUNTIME_PARTS = frozenset({".venv", "tests", "target", "node_modules", "deleteme", "__pycache__"})
+# Top-level non-runtime directories (top-level only so nested */contracts/ runtime packages are ALWAYS scanned).
+TOP_LEVEL_NON_RUNTIME_DIRS = frozenset({
+    "contracts",
+    "data",
+    "docs",
+    "rust",
+    "scripts",
+    "tests",
+    "user_docs_source",
+    ".github",
+})
+
+
+@cache
+def _project_python_files() -> tuple[Path, ...]:
+    """Return the project's own Python files: tracked, or new and not ignored.
+
+    Asking git instead of walking the folder keeps virtualenvs and caches that
+    tools create inside the checkout (CI builds ``.ci-skillspector`` here) out of
+    every whole-repository check, while a new module a contributor has not
+    committed yet is still checked.
+    """
+
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    paths = (REPO_ROOT / relative for relative in sorted(set(filter(None, listed.split("\0")))))
+    # A tracked file deleted in the working tree is still listed until staged.
+    return tuple(path for path in paths if path.is_file())
+
+# Services whose staged plans are applied through apply_change
+# (access_control.changes): they describe a plan and apply it with the
+# approval they are given, and never decide authority themselves.
+CHANGE_SERVICES = (
+    ("custom_agents/runtime_restart_service.py", "RuntimeRestartService"),
+    ("custom_agents/runtime_settings_service.py", "RuntimeSettingsService"),
+    ("custom_agents/generated_agent_provisioning.py", "GeneratedAgentProvisioningService"),
+    ("custom_agents/skill_installation.py", "SkillInstallationService"),
+    ("custom_agents/skill_uninstallation.py", "SkillUninstallationService"),
+    ("custom_agents/mcp_hosting_changes.py", "HostedMCPServerChangeService"),
+    ("custom_agents/execution_changes.py", "ManagedServiceChangeService"),
+    ("custom_agents/execution_changes.py", "SSHInteractionChangeService"),
+    ("custom_agents/system_schedule_changes.py", "SystemScheduleChangeService"),
+)
+OLD_AUTHORITY_MODULE_PREFIXES = (
+    "custom_agents.authorization",
+    "custom_agents.permission_",
+    "custom_agents.persistent_permission_policy",
+    "custom_agents.admin_elevation",
+    "storage.permission_repository",
+)
+
+CATALOG_DEPENDENT_CANARY_MARKERS = (
+    "GeneratedAgentProvisioningService(",
+    "SkillInstallationService(",
+)
+# The old permission system, removed in access Phase 4d. Its replacement is
+# access_control plus custom_agents.access_runtime.
+OLD_PERMISSION_SYSTEM_PATHS = (
+    "custom_agents/admin_elevation.py",
+    "custom_agents/authorization.py",
+    "custom_agents/authorization_access_request.py",
+    "custom_agents/authorization_administration.py",
+    "custom_agents/authorization_administration_outcomes.py",
+    "custom_agents/authorization_compatibility.py",
+    "custom_agents/authorization_lifecycle_compatibility.py",
+    "custom_agents/authorization_message_compatibility.py",
+    "custom_agents/authorization_protocol.py",
+    "custom_agents/authorization_provider.py",
+    "custom_agents/authorization_rollout.py",
+    "custom_agents/authorization_snapshot_distribution.py",
+    "custom_agents/cedar_authorization.py",
+    "custom_agents/delegated_interrupt_runtime.py",
+    "custom_agents/delegated_tool_policy.py",
+    "custom_agents/emergency_deny.py",
+    "custom_agents/framework_invocation_target.py",
+    "custom_agents/human_interactions.py",
+    "custom_agents/permission_control_plane.py",
+    "custom_agents/permission_delegation.py",
+    "custom_agents/permission_message_runtime.py",
+    "custom_agents/permission_resume_authority.py",
+    "custom_agents/permission_user_approval.py",
+    "custom_agents/permission_workflow.py",
+    "custom_agents/persistent_permission_policy.py",
+    "custom_agents/task_steering_dispatch.py",
+    "custom_messages/contracts/authorization_user_copy.py",
+    "custom_messages/contracts/authorization_v1.py",
+    "custom_messages/contracts/human_interaction_v1.py",
+    "custom_messages/permission_workflow.py",
+    "custom_tools/providers/permissions.py",
+    "scripts/reset_permission_storage.py",
+    "storage/human_interaction_repository.py",
+    "storage/permission_ports.py",
+    "storage/permission_repository.py",
+    "storage/permission_schema.py",
+    # The last part of 4d-5: the old schemas, definitions, tools and the
+    # Rust evaluator's version 1 protocol.
+    "data/schemas/authorization",
+    "ua_definitions/authorization",
+    "scripts/emergency_deny_sign.py",
+    "scripts/export_authorization_schemas.py",
+    "scripts/verify_authorization_compatibility.py",
+    "scripts/verify_authorization_lifecycle_compatibility.py",
+    "scripts/verify_authorization_message_compatibility.py",
+    "rust/ua-cedar-authorizer/src/message_compatibility.rs",
+)
+
+
+@cache
+def _parsed_ast(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+@cache
+def _imports(path: Path) -> tuple[str, ...]:
+    tree = _parsed_ast(path)
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.append(node.module)
+        elif isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+    return tuple(imported)
+
+
+def _collect_imports_from_tree(
+    tree: ast.AST,
+    *,
+    pkg: str = "",
+    include_lazy: bool = True,
+) -> list[str]:
+    """Collect runtime imports from an AST, excluding TYPE_CHECKING blocks and optionally lazy in-function imports."""
+    imported: list[str] = []
+
+    def visit(node: ast.AST, *, in_fn: bool = False) -> None:
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+        ):
+            for child in node.orelse:
+                visit(child, in_fn=in_fn)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            if not include_lazy:
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_fn=True)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.append(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parts = pkg.split(".") if pkg else []
+                up = node.level - 1
+                if up:
+                    parts = parts[:-up] if up <= len(parts) else []
+                base = ".".join([*parts, *([base] if base else [])])
+            if base:
+                imported.append(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        imported.append(f"{base}.{alias.name}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_fn=in_fn)
+
+    visit(tree)
+    return imported
+
+
+@cache
+def _runtime_imports(path: Path) -> tuple[str, ...]:
+    """Collect imports that execute at runtime, excluding TYPE_CHECKING blocks."""
+    rel = path.relative_to(REPO_ROOT)
+    mod = _module_name(path)
+    pkg = mod if rel.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
+    return tuple(_collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=True))
+
+
+def _module_name(path: Path) -> str:
+    rel = path.relative_to(REPO_ROOT)
+    if rel.name == "__init__.py":
+        return ".".join(rel.parts[:-1])
+    return ".".join(rel.with_suffix("").parts)
+
+
+def _resolve_known_module(imported: str, known: dict[str, Path] | set[str]) -> str | None:
+    cur = imported
+    while cur:
+        if cur in known:
+            return cur
+        if "." not in cur:
+            return None
+        cur = cur.rsplit(".", 1)[0]
+    return None
+
+
+def _loads_agent_catalog_composition(path: Path) -> bool:
+    tree = _parsed_ast(path)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(
+            alias.name == "custom_agents.agent_catalog" for alias in node.names
+        ):
+            return True
+        if isinstance(node, ast.ImportFrom) and (
+            node.module == "custom_agents.agent_catalog"
+            or (
+                node.module == "custom_agents"
+                and any(alias.name == "agent_catalog" for alias in node.names)
+            )
+        ):
+            return True
+    return False
+
+
+@cache
+def _production_module_map() -> dict[str, Path]:
+    return {
+        _module_name(path): path
+        for path in _production_python_files()
+        if _module_name(path)
+    }
+
+
+def _build_module_graph(*, include_lazy: bool) -> dict[str, set[str]]:
+    modules = _production_module_map()
+    graph: dict[str, set[str]] = {module: set() for module in modules}
+    for module, path in modules.items():
+        pkg = module if path.name == "__init__.py" else (module.rsplit(".", 1)[0] if "." in module else "")
+        for imported in _collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=include_lazy):
+            target = _resolve_known_module(imported, modules)
+            if target and target != module:
+                graph[module].add(target)
+    return graph
+
+
+@cache
+def _runtime_module_graph() -> dict[str, set[str]]:
+    return _build_module_graph(include_lazy=True)
+
+
+@cache
+def _top_level_module_graph() -> dict[str, set[str]]:
+    return _build_module_graph(include_lazy=False)
+
+
+def _strongly_connected_components(
+    graph: dict[str, set[str]],
+) -> list[frozenset[str]]:
+    next_index = 0
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    indices: dict[str, int] = {}
+    low_links: dict[str, int] = {}
+    components: list[frozenset[str]] = []
+
+    def visit(module: str) -> None:
+        nonlocal next_index
+        indices[module] = next_index
+        low_links[module] = next_index
+        next_index += 1
+        stack.append(module)
+        on_stack.add(module)
+        for dependency in graph[module]:
+            if dependency not in indices:
+                visit(dependency)
+                low_links[module] = min(low_links[module], low_links[dependency])
+            elif dependency in on_stack:
+                low_links[module] = min(low_links[module], indices[dependency])
+        if low_links[module] != indices[module]:
+            return
+        component: set[str] = set()
+        while stack:
+            dependency = stack.pop()
+            on_stack.remove(dependency)
+            component.add(dependency)
+            if dependency == module:
+                break
+        if len(component) > 1:
+            components.append(frozenset(component))
+
+    for module in graph:
+        if module not in indices:
+            visit(module)
+    return components
+
+
+def _has_dependency_path(graph: dict[str, set[str]], source: str, target: str) -> bool:
+    pending = [source]
+    visited = {source}
+    while pending:
+        current = pending.pop()
+        for dependency in graph[current]:
+            if dependency == target:
+                return True
+            if dependency not in visited:
+                visited.add(dependency)
+                pending.append(dependency)
+    return False
+
+
+@pytest.mark.parametrize(
+    ("downstream", "upstream"),
+    (
+        (
+            "secure_tool_broker.credential_automations",
+            "secure_tool_broker.executors",
+        ),
+        ("secure_tool_broker.xurl_executor", "secure_tool_broker.hub_cli_executor"),
+        ("custom_agents.runtime_setting_registry", "custom_agents.runtime_settings_service"),
+    ),
+)
+def test_resolved_runtime_import_cycles_cannot_return(
+    downstream: str, upstream: str
+) -> None:
+    graph = _runtime_module_graph()
+
+    assert not _has_dependency_path(graph, downstream, upstream)
+
+
+# Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
+# lazy-import module cycles (including nested */contracts/ packages) cannot grow.
+MAX_ALL_IMPORT_MODULE_SCCS = 3
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 112
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 108
+
+
+def test_production_runtime_import_graph_is_acyclic() -> None:
+    """Top-level imports form a strict DAG; lazy-import cycles are frozen shrink-only."""
+    modules = _production_module_map()
+    nested_contracts = [m for m in modules if ".contracts" in m]
+    assert len(nested_contracts) >= 30, (
+        f"Expected nested */contracts/ packages to be scanned, found only {len(nested_contracts)}"
+    )
+
+    top_sccs = _strongly_connected_components(_top_level_module_graph())
+    assert top_sccs == [], f"Top-level module import cycle(s) introduced: {top_sccs}"
+
+    all_sccs = _strongly_connected_components(_runtime_module_graph())
+    total_in_sccs = sum(len(comp) for comp in all_sccs)
+    largest = max((len(comp) for comp in all_sccs), default=0)
+    assert len(all_sccs) <= MAX_ALL_IMPORT_MODULE_SCCS
+    assert total_in_sccs <= MAX_ALL_IMPORT_MODULE_SCC_TOTAL
+    assert largest <= MAX_ALL_IMPORT_MODULE_SCC_LARGEST
+
+
+@pytest.mark.parametrize(
+    ("downstream", "forbidden_upstream"),
+    (
+        ("custom_agents.strands_agent", "custom_agents.strands_team"),
+        ("custom_agents.sdk.strands.mcp", "custom_tools.registry"),
+        ("custom_tools.non_interactive_shell", "custom_tools.registry"),
+        ("custom_tools.python_env_tool", "custom_tools.registry"),
+    ),
+)
+def test_removed_runtime_back_imports_cannot_return(
+    downstream: str,
+    forbidden_upstream: str,
+) -> None:
+    assert forbidden_upstream not in _runtime_module_graph()[downstream]
+
+
+def test_obsolete_aggregate_tool_paths_stay_deleted() -> None:
+    assert not (REPO_ROOT / "custom_tools/strands_tools.py").exists()
+    assert not (REPO_ROOT / "custom_agents/tool_runtime_context.py").exists()
+
+
+def test_obsolete_phase_4b_module_paths_stay_deleted() -> None:
+    obsolete = (
+        "assistant_gateway/http_hosting.py",
+        "custom_agents/identifiers.py",
+        "custom_agents/managed_mcp_server.py",
+        "custom_agents/mcp_connections.py",
+        "custom_agents/mcp_hosting.py",
+        "custom_agents/permission_models.py",
+        "assistant_gateway/facade.py",
+        "assistant_gateway/facade_context.py",
+        "assistant_gateway/website_facade.py",
+        "assistant_gateway/interactive_apps/session_commands.py",
+    )
+
+    assert [path for path in obsolete if (REPO_ROOT / path).exists()] == []
+
+
+def test_old_permission_system_paths_stay_deleted() -> None:
+    assert [path for path in OLD_PERMISSION_SYSTEM_PATHS if (REPO_ROOT / path).exists()] == []
+
+
+# PR #305 (5a8b8dec) merged release/0.10 into main, restoring team_transfer modules
+# that secure_tool_broker imports directly. Keep assistant_gateway/custom_agents/
+# custom_tools/strands strictly forbidden and freeze loaded team_transfer modules shrink-only.
+_FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
+    {
+        "team_transfer",
+        "team_transfer.container",
+        "team_transfer.crypto",
+        "team_transfer.errors",
+        "team_transfer.export_requests",
+        "team_transfer.format",
+        "team_transfer.private_files",
+        "team_transfer.sections",
+        "team_transfer.team_ids",
+        "team_transfer.titles",
+    }
+)
+
+
+def test_secure_broker_import_does_not_load_runtime_host_packages() -> None:
+    probe = f"""
+import sys
+import secure_tool_broker.service
+
+strict_forbidden = (
+    "assistant_gateway",
+    "custom_agents",
+    "custom_tools",
+    "strands",
+)
+allowed_transfer = {sorted(_FROZEN_BROKER_TEAM_TRANSFER_MODULES)!r}
+loaded_strict = sorted(
+    name
+    for name in sys.modules
+    if any(name == prefix or name.startswith(prefix + ".") for prefix in strict_forbidden)
+)
+loaded_extra_transfer = sorted(
+    name
+    for name in sys.modules
+    if (name == "team_transfer" or name.startswith("team_transfer."))
+    and name not in allowed_transfer
+)
+if loaded_strict or loaded_extra_transfer:
+    raise SystemExit(
+        "broker import loaded forbidden modules: "
+        + ", ".join(loaded_strict + loaded_extra_transfer)
+    )
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_tool_providers_do_not_import_catalog_composition() -> None:
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "custom_tools/providers").glob("*.py"):
+        for imported in _runtime_imports(path):
+            if imported == "custom_agents.agent_catalog":
+                violations.append((path.name, imported))
+
+    assert violations == []
+
+
+def test_tool_provider_modules_remain_bounded() -> None:
+    violations: list[tuple[str, int]] = []
+    for path in (REPO_ROOT / "custom_tools/providers").glob("[!_]*.py"):
+        statement_count = sum(
+            isinstance(node, ast.stmt)
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        )
+        if statement_count > 650:
+            violations.append((path.name, statement_count))
+
+    assert violations == []
+
+
+def test_cross_process_message_kernel_does_not_import_runtime_hosts() -> None:
+    forbidden_prefixes = (
+        "assistant_gateway",
+        "custom_agents",
+        "custom_tools",
+        "custom_transport",
+        "model_providers",
+        "secure_tool_broker",
+        "storage",
+        "team_transfer",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "custom_messages").rglob("*.py"):
+        for imported in _imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((path.name, imported))
+
+    assert violations == []
+
+
+def test_agent_runtime_does_not_import_concrete_remote_runtime_hosts() -> None:
+    forbidden_prefixes = (
+        "assistant_gateway.gateway",
+        "secure_tool_broker.executors",
+        "secure_tool_broker.service",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "custom_agents").rglob("*.py"):
+        for imported in _imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
+    violations: list[str] = []
+    for path in (REPO_ROOT / "tests").glob("live*.py"):
+        source = path.read_text(encoding="utf-8")
+        if not any(marker in source for marker in CATALOG_DEPENDENT_CANARY_MARKERS):
+            continue
+        if not _loads_agent_catalog_composition(path):
+            violations.append(path.name)
+
+    assert violations == []
+
+
+# PR #305 (5a8b8dec) merged release/0.10 into main without transfer_codec, so
+# broker and gateway import these exact team_transfer helper modules. Frozen shrink-only
+# until Phase 2 extracts the leaf codec package.
+_FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
+    {
+        ("secure_tool_broker/credential_transfer.py", "team_transfer.crypto"),
+        ("secure_tool_broker/credential_transfer.py", "team_transfer.team_ids"),
+        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.container"),
+        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.crypto"),
+        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.format"),
+        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
+        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.team_ids"),
+        ("secure_tool_broker/team_export_page.py", "team_transfer.crypto"),
+        ("secure_tool_broker/team_export_page.py", "team_transfer.export_requests"),
+        ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
+        ("secure_tool_broker/team_export_page.py", "team_transfer.titles"),
+    }
+)
+_FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS = frozenset(
+    {
+        ("assistant_gateway/application/broker_sign_in.py", "team_transfer.export_requests"),
+        ("assistant_gateway/application/commands/team_export.py", "team_transfer.export_requests"),
+        ("assistant_gateway/application/team_exports.py", "team_transfer.export_requests"),
+        ("assistant_gateway/config.py", "team_transfer.runtime_guard"),
+    }
+)
+
+
+def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
+    strict_forbidden = ("assistant_gateway", "custom_agents", "strands")
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "secure_tool_broker").rglob("*.py"):
+        relative_path = path.relative_to(REPO_ROOT).as_posix()
+        for imported in _imports(path):
+            if imported.startswith(strict_forbidden):
+                violations.append((relative_path, imported))
+            elif (
+                (imported == "team_transfer" or imported.startswith("team_transfer."))
+                and (relative_path, imported) not in _FROZEN_BROKER_TEAM_TRANSFER_IMPORTS
+            ):
+                violations.append((relative_path, imported))
+
+    assert violations == []
+
+
+def test_assistant_gateway_does_not_import_team_transfer() -> None:
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "assistant_gateway").rglob("*.py"):
+        relative_path = path.relative_to(REPO_ROOT).as_posix()
+        for imported in _imports(path):
+            if (
+                (imported == "team_transfer" or imported.startswith("team_transfer."))
+                and (relative_path, imported) not in _FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS
+            ):
+                violations.append((relative_path, imported))
+
+    assert violations == []
+
+
+def test_custom_messages_runtime_import_does_not_load_model_providers_or_team_transfer() -> None:
+    probe = """
+import importlib
+import pkgutil
+import sys
+import custom_messages
+
+for info in pkgutil.walk_packages(custom_messages.__path__, custom_messages.__name__ + "."):
+    importlib.import_module(info.name)
+
+forbidden_prefixes = (
+    "assistant_gateway",
+    "custom_agents",
+    "custom_tools",
+    "model_providers",
+    "strands",
+    "team_transfer",
+)
+loaded = sorted(
+    name
+    for name in sys.modules
+    if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden_prefixes)
+)
+if loaded:
+    raise SystemExit("custom_messages import loaded forbidden packages: " + ", ".join(loaded))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> None:
+    moved = {
+        "EndpointKind",
+        "InvalidEndpointAddress",
+        "checked_endpoint_url",
+        "endpoint_address",
+    }
+    violations: list[tuple[str, str]] = []
+    for path in _project_python_files():
+        if any(part in NON_RUNTIME_PARTS - {"tests"} for part in path.relative_to(REPO_ROOT).parts):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "model_providers.endpoints":
+                for alias in node.names:
+                    if alias.name in moved:
+                        violations.append((path.relative_to(REPO_ROOT).as_posix(), alias.name))
+    assert violations == []
+
+
+def test_mcp_control_plane_is_runtime_neutral() -> None:
+    forbidden_prefixes = (
+        "assistant_gateway",
+        "custom_agents",
+        "custom_tools",
+        "secure_tool_broker",
+        "storage",
+        "strands",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "mcp_control").rglob("*.py"):
+        for imported in _imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_authorized_operation_kernel_remains_transport_and_domain_neutral() -> None:
+    kernel = REPO_ROOT / "custom_agents/governance/authorized_operations.py"
+    forbidden_prefixes = (
+        "assistant_gateway",
+        "custom_agents",
+        "custom_messages",
+        "custom_tools",
+        "custom_transport",
+        "secure_tool_broker",
+        "storage",
+    )
+
+    violations = [
+        imported
+        for imported in _runtime_imports(kernel)
+        if imported.startswith(forbidden_prefixes)
+    ]
+
+    assert violations == []
+
+
+@pytest.mark.parametrize(("relative_path", "class_name"), CHANGE_SERVICES)
+def test_change_services_describe_and_apply_without_deciding_authority(
+    relative_path: str,
+    class_name: str,
+) -> None:
+    path = REPO_ROOT / relative_path
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    class_node = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    methods = {node.name: node for node in class_node.body if isinstance(node, ast.FunctionDef)}
+    assert {"describe", "apply"} <= set(methods)
+    assert [argument.arg for argument in methods["apply"].args.args] == ["self", "change_id", "approval"]
+    assert not [name for name in _imports(path) if name.startswith(OLD_AUTHORITY_MODULE_PREFIXES)]
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [relative_path for relative_path, _ in CHANGE_SERVICES],
+)
+def test_change_services_do_not_reintroduce_kernel_helpers(
+    relative_path: str,
+) -> None:
+    tree = ast.parse((REPO_ROOT / relative_path).read_text(encoding="utf-8"))
+    forbidden_helpers = {
+        "_actor",
+        "_atomic_write",
+        "_atomic_write_json",
+        "_bytes_hash",
+        "_canonical_json",
+        "_current_task_id",
+        "_json_hash",
+        "_load_plan",
+        "_plan_digest",
+    }
+    module_functions = {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    assert module_functions.isdisjoint(forbidden_helpers)
+
+
+def test_website_capabilities_cannot_flatten_into_the_core_application() -> None:
+    website_tree = ast.parse(
+        (REPO_ROOT / "assistant_gateway/application/website_application.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    facet_class_names = {
+        "WebIdentityApplication",
+        "WebSessionApplication",
+        "WebOperationsApplication",
+    }
+    facet_methods = {
+        node.name
+        for class_node in website_tree.body
+        if isinstance(class_node, ast.ClassDef) and class_node.name in facet_class_names
+        for node in class_node.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    core_tree = ast.parse(
+        (REPO_ROOT / "assistant_gateway/application/gateway_application.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    core_class = next(
+        node
+        for node in core_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GatewayApplication"
+    )
+    core_methods = {
+        node.name
+        for node in core_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    assert facet_methods
+    assert core_methods.isdisjoint(facet_methods)
+
+    adapter_tree = ast.parse(
+        (REPO_ROOT / "assistant_gateway/interactive_apps/website.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    flat_calls = {
+        node.attr
+        for node in ast.walk(adapter_tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr in facet_methods
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "application"
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "self"
+    }
+    assert flat_calls == set()
+
+
+def test_gateway_application_layer_is_runtime_neutral() -> None:
+    forbidden_prefixes = (
+        "assistant_gateway.config",
+        "assistant_gateway.gateway",
+        "assistant_gateway.store",
+        "custom_agents",
+        "secure_tool_broker",
+        "storage",
+        "nats",
+        "aiohttp",
+        "httpx",
+    )
+    violations: list[tuple[str, str]] = []
+    for path in (REPO_ROOT / "assistant_gateway/application").rglob("*.py"):
+        for imported in _runtime_imports(path):
+            if imported.startswith(forbidden_prefixes):
+                violations.append((str(path.relative_to(REPO_ROOT)), imported))
+
+    assert violations == []
+
+
+def test_public_application_contracts_remain_typed_and_persistence_neutral() -> None:
+    contract_paths = (
+        REPO_ROOT / "assistant_gateway/application/gateway_application.py",
+        REPO_ROOT / "assistant_gateway/application/route_context.py",
+        REPO_ROOT / "assistant_gateway/application/procedures.py",
+        REPO_ROOT / "assistant_gateway/application/access_reviews.py",
+        REPO_ROOT / "assistant_gateway/application/website_application.py",
+        REPO_ROOT / "custom_messages/contracts/installed_permissions_v1.py",
+    )
+    forbidden_import_prefixes = (
+        "assistant_gateway.domain",
+        "assistant_gateway.ports.repositories",
+        "assistant_gateway.store",
+        "storage",
+    )
+    violations: list[str] = []
+
+    def annotation_uses(annotation: ast.expr | None, name: str) -> bool:
+        return annotation is not None and any(
+            isinstance(node, ast.Name) and node.id == name
+            for node in ast.walk(annotation)
+        )
+
+    for path in contract_paths:
+        relative_path = str(path.relative_to(REPO_ROOT))
+        for imported in _runtime_imports(path):
+            if imported.startswith(forbidden_import_prefixes):
+                violations.append(f"{relative_path}: imports {imported}")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for class_node in (
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_")
+        ):
+            for node in class_node.body:
+                if isinstance(node, ast.AnnAssign):
+                    for forbidden_name in ("Any", "dict"):
+                        if annotation_uses(node.annotation, forbidden_name):
+                            violations.append(
+                                f"{relative_path}:{class_node.name} field uses "
+                                f"{forbidden_name}"
+                            )
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if node.name.startswith("_") and not node.name.startswith("__"):
+                    continue
+                if node.args.kwarg is not None:
+                    violations.append(
+                        f"{relative_path}:{class_node.name}.{node.name} uses **kwargs"
+                    )
+                annotations = [
+                    argument.annotation
+                    for argument in (
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                    )
+                ] + [node.returns]
+                for forbidden_name in ("Any", "dict"):
+                    if any(
+                        annotation_uses(annotation, forbidden_name)
+                        for annotation in annotations
+                    ):
+                        violations.append(
+                            f"{relative_path}:{class_node.name}.{node.name} uses "
+                            f"{forbidden_name}"
+                        )
+
+    assert violations == []
+
+
+def test_user_gateway_remains_a_lifecycle_and_composition_host() -> None:
+    tree = ast.parse(
+        (REPO_ROOT / "assistant_gateway/gateway.py").read_text(encoding="utf-8")
+    )
+    gateway_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UserGateway"
+    )
+    method_names = {
+        node.name
+        for node in gateway_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    assert method_names == {
+        "__init__",
+        "bind_event_sink",
+        "connect",
+        "close",
+        "__aenter__",
+        "__aexit__",
+    }
+
+
+def test_user_gateway_does_not_reintroduce_web_identity_forwarders() -> None:
+    tree = ast.parse(
+        (REPO_ROOT / "assistant_gateway/gateway.py").read_text(encoding="utf-8")
+    )
+    gateway_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "UserGateway"
+    )
+    method_names = {
+        node.name
+        for node in gateway_class.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    assert method_names.isdisjoint(
+        {
+            "activate_web_user_enrollment_token",
+            "consume_web_user_invite",
+            "is_web_chat_user_active",
+            "issue_web_user_enrollment_token",
+            "resolve_web_user_token",
+            "revoke_pending_web_user_enrollment_token",
+        }
+    )
+
+
+def test_generated_agent_provisioning_does_not_reabsorb_runtime_hydration() -> None:
+    generated_tree = ast.parse(
+        (REPO_ROOT / "custom_agents/generated_agent_provisioning.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    generated_functions = {
+        node.name
+        for node in generated_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+    assert "apply_generated_agent_provisioning" not in generated_functions
+    assert "custom_agents.generated_agent_provisioning" not in _runtime_imports(
+        REPO_ROOT / "custom_agents/generated_agent_runtime.py"
+    )
+
+
+def test_capability_attachments_and_tool_groups_are_gone() -> None:
+    """Tools follow grants (access plan Phase 7); nothing attaches tool groups any more."""
+
+    for relative in (
+        "custom_agents/capability_attachments.py",
+        "custom_agents/capability_runtime.py",
+        "custom_agents/capability_registry.py",
+        "custom_agents/delegation_registry.py",
+        "custom_tools/tool_registry_port.py",
+        "custom_messages/contracts/capability_v1.py",
+        "ua_definitions/capability_registry",
+    ):
+        assert not (REPO_ROOT / relative).exists(), relative
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "class_name", "method_budget", "statement_budget"),
+    (
+        # Compose held-guidance retries and file retention in the host, and stop
+        # passing reply leftovers on before the page watches stop at shutdown
+        # (reply_leftovers); their services own the behavior. The host's method
+        # limit stays six. Statement budget recalibrated from 128 to 139 after
+        # Protocol 1.0 / Web Chat progress updates (#262, #281, #296, #298, #317, #320).
+        ("assistant_gateway/gateway.py", "UserGateway", 6, 139),
+        (
+            "assistant_gateway/application/runtime_application.py",
+            "GatewayRuntimeApplication",
+            23,
+            85,
+        ),
+        (
+            "assistant_gateway/application/website_runtime_application.py",
+            "WebsiteRuntimeApplication",
+            7,
+            25,
+        ),
+        ("custom_agents/strands_agent.py", "UniversalAgent", 230, 1_815),
+        # Statement budget recalibrated from 1355 to 1379 after Phase 4 steering,
+        # cutoff/stand-in, and Web Chat windowing updates (#292, #294, #296, #304, #319).
+        ("custom_agents/task_manager.py", "TaskManager", 207, 1_379),
+        (
+            "secure_tool_broker/service.py",
+            "SecureToolBrokerService",
+            65,
+            876,
+        ),
+    ),
+)
+def test_large_facades_cannot_grow(
+    relative_path: str,
+    class_name: str,
+    method_budget: int,
+    statement_budget: int,
+) -> None:
+    tree = ast.parse((REPO_ROOT / relative_path).read_text(encoding="utf-8"))
+    class_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    methods = [
+        node
+        for node in class_node.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    statements = sum(isinstance(node, ast.stmt) for node in ast.walk(class_node))
+
+    # Host/application budgets are Phase 2 limits; legacy runtimes remain ratchets.
+    assert len(methods) <= method_budget
+    assert statements <= statement_budget
+
+
+# ADR-019: durable work is pulled, never pushed. Only the transport adapter and
+# the Protocol 1 kernel subscribe to NATS, nothing creates a deliver group (the
+# push consumer shape that handed work to busy agents), and only NATS_CLIENT_MODULES
+# may touch a raw NATS/JetStream handle (cited by AGENTS.md, README_ARCHITECTURE.md,
+# custom_transport/protocol1/state_records.py, and team_services/lock.py).
+NATS_SUBSCRIBERS = frozenset(
+    {
+        "custom_transport/nats_adapter.py",
+        "custom_transport/nats_pull.py",
+        "custom_transport/protocol1/bucket_reads.py",
+        "custom_transport/protocol1/dead_letters.py",
+        "custom_transport/protocol1/live.py",
+        "custom_transport/protocol1/mapping_check.py",
+    }
+)
+NATS_CLIENT_MODULES = frozenset(
+    {
+        "custom_transport/jetstream_account.py",
+        "custom_transport/nats_adapter.py",
+        "custom_transport/nats_pull.py",
+        "custom_transport/protocol1/blobs.py",
+        "custom_transport/protocol1/bucket_reads.py",
+        "custom_transport/protocol1/dead_letters.py",
+        "custom_transport/protocol1/durable_outbox.py",
+        "custom_transport/protocol1/durable_receiver.py",
+        "custom_transport/protocol1/joining.py",
+        "custom_transport/protocol1/live.py",
+        "custom_transport/protocol1/mapping_check.py",
+        "custom_transport/protocol1/state_records.py",
+        "installation_authority/queues.py",
+        "installation_authority/revocation.py",
+        "installation_authority/service.py",
+        "instance_upgrades/gateway_work.py",
+        "team_services/lock.py",
+    }
+)
+NATS_CLIENT_NAMES = ("_js", "js", "jetstream", "_nc", "nc", "nats_client")
+_RAW_NATS_HANDLE_METHODS = frozenset(
+    {
+        "subscribe",
+        "pull_subscribe",
+        "pull_subscribe_bind",
+        "jetstream",
+        "publish",
+        "request",
+        "key_value",
+        "create_key_value",
+        "object_store",
+        "create_object_store",
+        "add_stream",
+        "update_stream",
+        "delete_stream",
+        "stream_info",
+        "add_consumer",
+        "delete_consumer",
+        "consumer_info",
+    }
+)
+
+
+@cache
+def _production_python_files() -> tuple[Path, ...]:
+    result: list[Path] = []
+    for path in _project_python_files():
+        parts = path.relative_to(REPO_ROOT).parts
+        if not parts:
+            continue
+        if parts[0] in TOP_LEVEL_NON_RUNTIME_DIRS:
+            continue
+        if any(part in NON_RUNTIME_PARTS for part in parts):
+            continue
+        result.append(path)
+    return tuple(result)
+
+
+def _find_nats_subscription_violations(tree: ast.AST, relative: str) -> list[str]:
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if any(keyword.arg == "deliver_group" for keyword in node.keywords):
+            offenders.append(f"{relative}:{node.lineno} deliver_group")
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"subscribe", "pull_subscribe", "pull_subscribe_bind"}
+            and ast.unparse(func.value).split(".")[-1] in NATS_CLIENT_NAMES
+            and relative not in NATS_SUBSCRIBERS
+        ):
+            offenders.append(f"{relative}:{node.lineno} {func.attr}")
+    return offenders
+
+
+def _find_raw_nats_handle_violations(tree: ast.AST, relative: str) -> list[str]:
+    if relative in NATS_CLIENT_MODULES:
+        return []
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if (
+                node.func.attr in _RAW_NATS_HANDLE_METHODS
+                and ast.unparse(node.func.value).split(".")[-1] in NATS_CLIENT_NAMES
+            ):
+                offenders.append(f"{relative}:{node.lineno} {node.func.attr}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "nats" or alias.name.startswith("nats.aio"):
+                    offenders.append(f"{relative}:{node.lineno} import {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("nats.aio"):
+            offenders.append(f"{relative}:{node.lineno} from {node.module}")
+    return offenders
+
+
+def test_work_is_pulled_and_only_the_transport_adapter_subscribes() -> None:
+    offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        offenders.extend(_find_nats_subscription_violations(_parsed_ast(path), relative))
+    assert offenders == []
+
+
+def test_only_listed_modules_use_raw_nats_handles() -> None:
+    """Enforce NATS_CLIENT_MODULES cited in AGENTS.md, README_ARCHITECTURE.md, state_records.py, and lock.py."""
+    assert "custom_transport/protocol1/state_records.py" in NATS_CLIENT_MODULES
+    assert "team_services/lock.py" in NATS_CLIENT_MODULES
+    offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        offenders.extend(_find_raw_nats_handle_violations(_parsed_ast(path), relative))
+    assert offenders == []
+
+
+# Who may write Objective records. A new record is inserted (creation and the
+# team import into a fresh instance); every change to a stored record goes
+# through ``ObjectiveCoordinator.change_objective``, which has the store apply
+# it to the stored row in one write transaction, so no copy read earlier is
+# ever written back over a newer change.
+OBJECTIVE_RECORD_WRITERS = {
+    "storage/objective_repository.py",
+    "custom_agents/task_manager_objectives.py",
+    "team_transfer/objectives.py",
+}
+_OBJECTIVE_WRITES = {"insert_objective", "_insert_objective", "_commit_change"}
+
+
+def test_only_the_objective_coordinator_writes_objective_records() -> None:
+    offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if relative in OBJECTIVE_RECORD_WRITERS:
+            continue
+        tree = _parsed_ast(path)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            through_store = node.attr == "change_objective" and ast.unparse(node.value).endswith("objective_repository")
+            if node.attr in _OBJECTIVE_WRITES or through_store:
+                offenders.append(f"{relative}:{node.lineno} {node.attr}")
+    assert offenders == []
+
+
+# Strands invocations that may skip invoke_with_tool_stop: the helper itself,
+# the model-switch check, whose agent has no tools, and the skill review, whose
+# agent has no tools either and which runs inside its staging tool call as a
+# counted call of the turn's ToolStop (turn_registry.run_on_turn_loop).
+_INVOCATIONS_WITHOUT_TOOL_STOP = {
+    "custom_agents/sdk/strands/turn_tool_stop.py",
+    "custom_agents/runtime_model_switch.py",
+    "custom_agents/skill_semantic_review.py",
+}
+
+
+def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
+    """A turn's commands stop with it only when its invocation carries its ToolStop
+    (custom_agents.sdk.strands.turn_tool_stop)."""
+
+    callers = set()
+    for path in sorted((REPO_ROOT / "custom_agents").rglob("*.py")):
+        tree = _parsed_ast(path)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"invoke_async", "stream_async"}
+            ):
+                callers.add(path.relative_to(REPO_ROOT).as_posix())
+    assert callers - _INVOCATIONS_WITHOUT_TOOL_STOP == set()
+    assert callers == _INVOCATIONS_WITHOUT_TOOL_STOP
+
+
+# NOTE: test_production_code_uses_durable_waits_with_no_strands_interrupts from
+# 979702e3^ was intentionally retired: PR #305 (5a8b8dec / f8f2bcae) restored
+# custom_agents/sdk/strands/paused_tool_calls.py and local Strands interrupts for
+# access-request waits, as documented in AGENTS.md.
+
+_REUSABLE_GRANT_IDS_ALLOWED = frozenset(
+    {
+        "access_control/decisions.py",
+        "custom_agents/access_runtime.py",
+        "custom_agents/code_access.py",
+        "custom_agents/folder_access.py",
+    }
+)
+
+
+def test_reusable_grant_ids_is_confined_to_trusted_enforcement_points() -> None:
+    """Only trusted per-call enforcement points pass reusable_grant_ids into AccessService."""
+
+    offenders: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if relative in _REUSABLE_GRANT_IDS_ALLOWED:
+            continue
+        tree = _parsed_ast(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} kw reusable_grant_ids")
+            elif isinstance(node, ast.arg) and node.arg == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} arg reusable_grant_ids")
+            elif isinstance(node, ast.Name) and node.id == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} name reusable_grant_ids")
+            elif isinstance(node, ast.Attribute) and node.attr == "reusable_grant_ids":
+                offenders.append(f"{relative}:{node.lineno} attr .reusable_grant_ids")
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value == "reusable_grant_ids"
+            ):
+                offenders.append(f"{relative}:{node.lineno} string 'reusable_grant_ids'")
+    assert offenders == []
+
+
+def test_task_manager_layer_does_not_import_task_terminalization_runtime() -> None:
+    """C14: task-manager modules must not depend on the agent-side task_terminalization_runtime."""
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "custom_agents").glob("task_manager*.py")):
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        for imported in _imports(path):
+            if imported == "custom_agents.task_terminalization_runtime" or imported.startswith(
+                "custom_agents.task_terminalization_runtime."
+            ):
+                offenders.append(f"{relative} imports {imported}")
+    assert offenders == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 0.1 / 0.2 Hardened Shrink-Only Ratchets (Axiomatic Design Audit)
+# ---------------------------------------------------------------------------
+
+PHASE02_DELETED_ORPHAN_MODULES = (
+    "custom_tools/raw_html_tool.py",
+    "custom_agents/task_memory_snapshot_runtime.py",
+    "custom_agents/memory_graph_context_builder.py",
+    "custom_agents/custom_agent_utils.py",
+    "custom_agents/context_engine/factory.py",
+)
+
+
+def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
+    assert [p for p in PHASE02_DELETED_ORPHAN_MODULES if (REPO_ROOT / p).exists()] == []
+
+
+# Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
+MAX_TOP_LEVEL_PKG_SCC = 27
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 28
+MAX_ALL_IMPORT_PKG_SCC = 29
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 37
+
+
+def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
+    pkg_edges: set[tuple[str, str]] = set()
+    pkgs: set[str] = set()
+    for src, targets in module_graph.items():
+        sp = src.split(".")[0]
+        pkgs.add(sp)
+        for dst in targets:
+            dp = dst.split(".")[0]
+            pkgs.add(dp)
+            if sp != dp:
+                pkg_edges.add((sp, dp))
+    pkg_graph: dict[str, set[str]] = {p: set() for p in pkgs}
+    for sp, dp in pkg_edges:
+        pkg_graph[sp].add(dp)
+    sccs = _strongly_connected_components(pkg_graph)
+    largest = max((len(c) for c in sccs), default=0)
+    two_cycles = sum(1 for a, b in pkg_edges if (b, a) in pkg_edges) // 2
+    return largest, two_cycles
+
+
+def test_package_coupling_cycles_cannot_grow() -> None:
+    top_scc, top_two = _package_cycle_metrics(_top_level_module_graph())
+    all_scc, all_two = _package_cycle_metrics(_runtime_module_graph())
+    assert top_scc <= MAX_TOP_LEVEL_PKG_SCC
+    assert top_two <= MAX_TOP_LEVEL_PKG_TWO_CYCLES
+    assert all_scc <= MAX_ALL_IMPORT_PKG_SCC
+    assert all_two <= MAX_ALL_IMPORT_PKG_TWO_CYCLES
+
+
+# Ratchet 4: Single-writer SQL table registry (shrink-only; instance_upgrades allowlisted until 0.11).
+_SQL_WRITE_RE = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_SQL_CREATE_RE = re.compile(
+    r"\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
+_SQL_NOT_TABLES = frozenset({"SET", "OR", "INTO", "FROM", "TABLE", "WHERE", "VALUES", "ON", "EXCLUDED"})
+_ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
+    {
+        "instance_upgrades.authority_tokens",
+        "instance_upgrades.gateway_work",
+    }
+)
+FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
+    "agent_deferred_messages": frozenset({"storage.runtime_custody", "storage.runtime_state_repository"}),
+    "completed_tasks": frozenset({"storage.history_cleanup_repository", "storage.task_archive_repository"}),
+    "conversation_artifacts": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
+    "conversation_context_epochs": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
+    "conversation_task_links": frozenset({
+        "storage.conversation_repository",
+        "storage.history_cleanup_repository",
+        "storage.manager_retention",
+    }),
+    "conversation_thread_tags": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
+    "conversation_threads": frozenset({
+        "storage.conversation_repository",
+        "storage.history_cleanup_repository",
+        "storage.manager_retention",
+    }),
+    "conversation_turn_tags": frozenset({
+        "storage.conversation_repository",
+        "storage.history_cleanup_repository",
+        "storage.manager_retention",
+    }),
+    "execution_run_attempts": frozenset({"storage.execution_control_repository", "storage.execution_retention"}),
+    "gateway_requests": frozenset({"storage.gateway_agent_trails", "storage.gateway_state_repository"}),
+    "gateway_sessions": frozenset({"storage.gateway_agent_trails", "storage.gateway_state_repository"}),
+    "memory_review_jobs": frozenset({
+        "storage.history_cleanup_repository",
+        "storage.memory_review_cleanup_repository",
+        "storage.memory_review_repository",
+        "storage.person_departure_repository",
+    }),
+    "objectives": frozenset({"storage.durable_owner_scope_repository", "storage.objective_repository"}),
+    "plans": frozenset({"storage.durable_owner_scope_repository", "storage.plan_repository"}),
+    "scheduled_messages": frozenset({"storage.schedule_repository", "storage.schedule_worker_repository"}),
+}
+
+
+def _sql_strings(tree: ast.AST) -> list[str]:
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append(node.value)
+        elif isinstance(node, ast.JoinedStr):
+            out.append("".join(v.value if isinstance(v, ast.Constant) else " ? " for v in node.values))
+    return out
+
+
+def _find_sql_multi_writer_violations(
+    trees_by_module: dict[str, ast.AST],
+) -> tuple[dict[str, set[str]], set[str]]:
+    creators: dict[str, set[str]] = collections.defaultdict(set)
+    writers: dict[str, set[str]] = collections.defaultdict(set)
+    for module, tree in trees_by_module.items():
+        for text in _sql_strings(tree):
+            for tbl in _SQL_CREATE_RE.findall(text):
+                creators[tbl].add(module)
+            if not re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text):
+                continue
+            for tbl in _SQL_WRITE_RE.findall(text):
+                if tbl.upper() in _SQL_NOT_TABLES:
+                    continue
+                writers[tbl].add(module)
+    prod_multi: dict[str, set[str]] = {}
+    upgrade_writers: set[str] = set()
+    for tbl, mods in writers.items():
+        if tbl not in creators:
+            continue
+        for mod in mods:
+            if mod.startswith("instance_upgrades.") and mod not in creators[tbl]:
+                upgrade_writers.add(mod)
+        prod_mods = {mod for mod in mods if not mod.startswith("instance_upgrades.")}
+        if len(prod_mods) > 1:
+            prod_multi[tbl] = prod_mods
+    return prod_multi, upgrade_writers
+
+
+def test_single_writer_sql_table_ratchet() -> None:
+    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
+    prod_multi, upgrade_writers = _find_sql_multi_writer_violations(trees)
+    assert upgrade_writers <= _ALLOWED_UPGRADE_SQL_WRITERS, (
+        f"Unexpected instance_upgrades SQL writer(s): {sorted(upgrade_writers - _ALLOWED_UPGRADE_SQL_WRITERS)}"
+    )
+    new_tables = set(prod_multi) - set(FROZEN_MULTI_WRITER_SQL_TABLES)
+    assert not new_tables, f"New multi-writer SQL table(s): { {t: sorted(prod_multi[t]) for t in sorted(new_tables)} }"
+    extra_writers = {
+        tbl: sorted(mods - FROZEN_MULTI_WRITER_SQL_TABLES[tbl])
+        for tbl, mods in prod_multi.items()
+        if mods - FROZEN_MULTI_WRITER_SQL_TABLES[tbl]
+    }
+    assert not extra_writers, f"New writer(s) added to frozen SQL table(s): {extra_writers}"
+
+
+# Ratchet 5: Every production Strands @tool must be catalogued in ua_definitions/access/.
+# MCP server endpoint tools exposed via FastMCP (mcp/noop_mcp.py, mcp/skills_mcp.py) are
+# governed by mcp:* server entries rather than Strands fn:* Python tool entries.
+_ALLOWED_NON_STRANDS_MCP_TOOLS = frozenset(
+    {
+        ("mcp/noop_mcp.py", "noop_echo"),
+        ("mcp/skills_mcp.py", "load_skill"),
+    }
+)
+
+
+def _find_tool_decorators(tree: ast.AST, relative: str) -> list[tuple[str, int, str]]:
+    found: list[tuple[str, int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                dec_src = ast.unparse(dec)
+                if (
+                    dec_src == "tool"
+                    or dec_src.startswith("tool(")
+                    or dec_src.endswith(".tool")
+                    or ".tool(" in dec_src
+                ):
+                    tool_name = node.name
+                    if isinstance(dec, ast.Call):
+                        for kw in dec.keywords:
+                            if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                tool_name = kw.value.value
+                    found.append((relative, node.lineno, tool_name))
+    return found
+
+
+def _find_uncatalogued_strands_tools(
+    trees_by_rel: dict[str, ast.AST],
+    catalog_text: str,
+) -> list[tuple[str, int, str]]:
+    uncatalogued: list[tuple[str, int, str]] = []
+    for relative, tree in trees_by_rel.items():
+        for rel, lineno, name in _find_tool_decorators(tree, relative):
+            if (rel, name) in _ALLOWED_NON_STRANDS_MCP_TOOLS:
+                continue
+            if not re.search(r"\b" + re.escape(name) + r"\b", catalog_text):
+                uncatalogued.append((rel, lineno, name))
+    return uncatalogued
+
+
+def test_every_production_strands_tool_is_catalogued() -> None:
+    catalog_text = "\n".join(
+        path.read_text(encoding="utf-8", errors="ignore")
+        for path in sorted((REPO_ROOT / "ua_definitions" / "access").rglob("*"))
+        if path.is_file()
+    )
+    trees = {path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path) for path in _production_python_files()}
+    uncatalogued = _find_uncatalogued_strands_tools(trees, catalog_text)
+    assert uncatalogued == [], f"Uncatalogued Strands @tool function(s): {uncatalogued}"
+
+
+# Ratchet 7: R1 external private-field access channels on UniversalAgent, AgentProcessHost, TaskManager.
+_R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
+    "UniversalAgent": (
+        "custom_agents.strands_agent",
+        frozenset({
+            "agent", "self.agent", "self._agent", "owner_agent", "self.owner_agent",
+            "runtime_agent", "self._owner_agent", "manager.agent", "self._manager.agent", "host.agent",
+        }),
+    ),
+    "AgentProcessHost": (
+        "custom_agents.agent_host",
+        frozenset({
+            "host", "self.host", "self._host", "agent_host", "self._agent_host",
+            "agent._agent_host", "self.agent._agent_host", "self._agent._agent_host",
+        }),
+    ),
+    "TaskManager": (
+        "custom_agents.task_manager",
+        frozenset({
+            "manager", "self.manager", "self._manager", "task_manager", "self.task_manager",
+            "self._task_manager", "agent.task_manager", "self.agent.task_manager", "self._agent.task_manager",
+        }),
+    ),
+}
+MAX_R1_PRIVATE_FIELD_CHANNELS = 128
+MAX_R1_PRIVATE_FIELD_SITES = 1028
+
+
+def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
+    class_idx: dict[str, ast.ClassDef] = {}
+    for tree in trees_by_module.values():
+        for node in getattr(tree, "body", ()):
+            if isinstance(node, ast.ClassDef):
+                class_idx.setdefault(node.name, node)
+
+    def _fields_of(cls_name: str, seen: set[str]) -> set[str]:
+        if cls_name in seen or cls_name not in class_idx:
+            return set()
+        seen.add(cls_name)
+        node = class_idx[cls_name]
+        out: set[str] = set()
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Attribute)
+                and isinstance(sub.value, ast.Name)
+                and sub.value.id == "self"
+                and isinstance(sub.ctx, ast.Store)
+                and sub.attr.startswith("_")
+                and not sub.attr.startswith("__")
+            ):
+                out.add(sub.attr)
+            elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id.startswith("_"):
+                out.add(sub.target.id)
+            elif (
+                isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and sub.name.startswith("_")
+                and not sub.name.startswith("__")
+            ):
+                out.add(sub.name)
+        for base in node.bases:
+            bname = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+            if bname:
+                out |= _fields_of(bname, seen)
+        return out
+
+    return {cls: _fields_of(cls, set()) for cls in _R1_OWNERS}
+
+
+def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tuple[int, int]:
+    owner_fields = _collect_owner_private_fields(trees_by_module)
+    channel_count = 0
+    site_count = 0
+    for mod, tree in trees_by_module.items():
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for node in ast.walk(tree):
+            recv: str | None = None
+            attr: str | None = None
+            if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
+                recv, attr = ast.unparse(node.value), node.attr
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"getattr", "setattr", "hasattr"}
+                and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value.startswith("_")
+                and not node.args[1].value.startswith("__")
+            ):
+                recv, attr = ast.unparse(node.args[0]), node.args[1].value
+            if recv is None or attr is None:
+                continue
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr in owner_fields[cls]:
+                    hits[cls].add((attr, node.lineno))
+        for sites in hits.values():
+            channel_count += 1
+            site_count += len(sites)
+    return channel_count, site_count
+
+
+def test_r1_external_private_field_access_ratchet() -> None:
+    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
+    channels, sites = _count_r1_private_field_accesses(trees)
+    assert channels <= MAX_R1_PRIVATE_FIELD_CHANNELS
+    assert sites <= MAX_R1_PRIVATE_FIELD_SITES
+
+
+# Ratchet 8: instance_upgrades import boundary (permanent modules frozen shrink-only until 0.11).
+ALLOWED_INSTANCE_UPGRADES_IMPORTERS = frozenset(
+    {
+        "assistant_cli",
+        "docker.launch_headless",
+        "docker.run_bundle",
+        "team_transfer.control",
+        "team_transfer.protocol1_ids",
+    }
+)
+
+
+def _find_instance_upgrades_importers(module_graph: dict[str, set[str]]) -> set[str]:
+    return {
+        src
+        for src, targets in module_graph.items()
+        if not src.startswith("instance_upgrades")
+        and any(dst == "instance_upgrades" or dst.startswith("instance_upgrades.") for dst in targets)
+    }
+
+
+def test_instance_upgrades_import_boundary_ratchet() -> None:
+    importers = _find_instance_upgrades_importers(_runtime_module_graph())
+    extra = importers - ALLOWED_INSTANCE_UPGRADES_IMPORTERS
+    assert not extra, f"New permanent module(s) importing instance_upgrades: {sorted(extra)}"
+
+
+# Ratchet 9: Silent broad except ratchet (including empty containers []/{}/()/set()).
+MAX_SILENT_BROAD_EXCEPTS = 107
+
+
+def _is_empty_container_expr(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
+        return True
+    if isinstance(node, ast.Dict) and len(node.keys) == 0:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "list", "dict", "tuple"}
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    return False
+
+
+def _find_silent_broad_excepts(tree: ast.AST, relative: str) -> list[str]:
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        ty = node.type
+        is_broad = (
+            ty is None
+            or (isinstance(ty, ast.Name) and ty.id in {"Exception", "BaseException"})
+            or (
+                isinstance(ty, ast.Tuple)
+                and any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in ty.elts)
+            )
+        )
+        if not is_broad or len(node.body) != 1:
+            continue
+        stmt = node.body[0]
+        if isinstance(stmt, (ast.Pass, ast.Continue)) or (
+            isinstance(stmt, ast.Return)
+            and (stmt.value is None or isinstance(stmt.value, ast.Constant) or _is_empty_container_expr(stmt.value))
+        ):
+            found.append(f"{relative}:{node.lineno}")
+    return found
+
+
+def test_silent_broad_except_ratchet() -> None:
+    silent: list[str] = []
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        silent.extend(_find_silent_broad_excepts(_parsed_ast(path), relative))
+    assert len(silent) <= MAX_SILENT_BROAD_EXCEPTS, (
+        f"Silent broad except count grew to {len(silent)} (budget {MAX_SILENT_BROAD_EXCEPTS})"
+    )
+
+
+# Ratchet 10: OS process execution module boundary (shrink-only).
+MAX_OS_PROCESS_EXEC_MODULES = 54
+
+
+def _uses_os_process_execution(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name == "subprocess" for alias in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            return True
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            if node.func.value.id == "os" and node.func.attr in {
+                "system", "popen", "execv", "execve", "execvp", "execvpe", "spawnl", "spawnv"
+            }:
+                return True
+            if node.func.value.id == "asyncio" and node.func.attr in {
+                "create_subprocess_exec", "create_subprocess_shell"
+            }:
+                return True
+    return False
+
+
+def test_os_process_execution_module_ratchet() -> None:
+    exec_mods = [
+        mod for mod, path in _production_module_map().items() if _uses_os_process_execution(_parsed_ast(path))
+    ]
+    assert len(exec_mods) <= MAX_OS_PROCESS_EXEC_MODULES
+
+
+# Ratchet 11: Planted-violation self-tests proving every new ratchet actually catches regressions.
+def test_new_architecture_ratchets_catch_planted_violations() -> None:
+    # 1. Raw NATS handle outside NATS_CLIENT_MODULES + deliver_group push consumer
+    bad_nats = ast.parse("async def f(js, nc):\n    await js.publish('a', b'x')\n    await nc.subscribe('b', deliver_group='g')\n")
+    assert _find_raw_nats_handle_violations(bad_nats, "custom_agents/sneaky.py")
+    assert _find_nats_subscription_violations(bad_nats, "custom_agents/sneaky.py")
+
+    # 2. Single-writer SQL ratchet catches a second writer to a created table
+    sql_trees = {
+        "storage.alpha": ast.parse("SQL = 'CREATE TABLE foo_items (id TEXT); INSERT INTO foo_items VALUES (1)'\n"),
+        "custom_agents.sneaky": ast.parse("SQL = 'UPDATE foo_items SET id = 2'\n"),
+    }
+    prod_multi, _ = _find_sql_multi_writer_violations(sql_trees)
+    assert "foo_items" in prod_multi and "custom_agents.sneaky" in prod_multi["foo_items"]
+
+    # 3. Uncatalogued Strands @tool catches a new tool absent from ua_definitions/access
+    bad_tool = {"custom_tools/sneaky.py": ast.parse("@tool\ndef sneaky_unlisted_tool():\n    return 'ok'\n")}
+    assert _find_uncatalogued_strands_tools(bad_tool, "fn:other_tool") == [("custom_tools/sneaky.py", 2, "sneaky_unlisted_tool")]
+
+    # 4. R1 private-field detector catches external agent._secret access
+    r1_trees = {
+        "custom_agents.strands_agent": ast.parse("class UniversalAgent:\n    def __init__(self):\n        self._secret_bag = 1\n"),
+        "custom_agents.sneaky": ast.parse("def f(agent):\n    return agent._secret_bag\n"),
+    }
+    ch, sites = _count_r1_private_field_accesses(r1_trees)
+    assert (ch, sites) == (1, 1)
+
+    # 5. instance_upgrades importer detector catches a new permanent importer
+    iu_importers = _find_instance_upgrades_importers({"custom_agents.sneaky": {"instance_upgrades.foo"}})
+    assert iu_importers == {"custom_agents.sneaky"}
+
+    # 6. Silent broad except detector catches pass, continue, return None/const, and empty containers []/{}/()/set()
+    for snippet in (
+        "try:\n    x()\nexcept Exception:\n    pass\n",
+        "try:\n    x()\nexcept:\n    return []\n",
+        "try:\n    x()\nexcept BaseException:\n    return {}\n",
+        "try:\n    x()\nexcept Exception:\n    return set()\n",
+    ):
+        assert _find_silent_broad_excepts(ast.parse(snippet), "custom_agents/sneaky.py"), snippet
+
+    # 7. OS process execution detector catches subprocess and os.system
+    assert _uses_os_process_execution(ast.parse("import subprocess\n"))
+    assert _uses_os_process_execution(ast.parse("import os\nos.system('id')\n"))
+
+    # 8. Package cycle metrics catch a planted 2-cycle
+    scc, two = _package_cycle_metrics({"pkg_a.x": {"pkg_b.y"}, "pkg_b.y": {"pkg_a.x"}})
+    assert (scc, two) == (2, 1)
