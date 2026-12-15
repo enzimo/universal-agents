@@ -23,6 +23,12 @@ ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV = "ACTIVITY_COLLECTOR_ADMIN_TOKEN"
 ACTIVITY_COLLECTOR_INGEST_TOKEN_ENV = "ACTIVITY_COLLECTOR_INGEST_TOKEN"
 
 
+ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV = "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"
+
+
+ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV = "ACTIVITY_COLLECTOR_POSTGRES_DSN"
+
+
 class CollectorSqliteStorageSettings(BaseModel):
     path: Optional[str] = STORAGE_DEFAULTS.activity_collector_db_path.value
 
@@ -75,6 +81,10 @@ class ActivityCollectorSettings(BaseModel):
     admin_url_path: str = ACTIVITY_COLLECTOR_DEFAULTS.admin_url_path.value
     otel_trace_base_url: Optional[str] = None
     ingest_token_env_var: str = ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value
+    preview_max_chars: int = ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value
+    debug_preview_enabled: bool = ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value
+    debug_preview_max_chars: int = ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value
+    otlp_ingest_enabled: bool = ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value
     storage: CollectorStorageSettings = Field(default_factory=CollectorStorageSettings)
 
     @field_validator("base_url", "otel_trace_base_url", mode="before")
@@ -142,7 +152,13 @@ class ActivityCollectorSettings(BaseModel):
             )
         return parsed
 
-    @field_validator("batch_max_events", "max_buffered_events", mode="before")
+    @field_validator(
+        "batch_max_events",
+        "max_buffered_events",
+        "preview_max_chars",
+        "debug_preview_max_chars",
+        mode="before",
+    )
     @classmethod
     def _normalize_int_settings(cls, value: Any, info: Any) -> int:
         try:
@@ -162,6 +178,14 @@ class ActivityCollectorSettings(BaseModel):
         if info.field_name == "max_buffered_events" and parsed > 100_000:
             raise ValueError(
                 "activity_collector.max_buffered_events must be at most 100000."
+            )
+        if info.field_name == "preview_max_chars" and (parsed < 64 or parsed > 2_048):
+            raise ValueError(
+                "activity_collector.preview_max_chars must be between 64 and 2048."
+            )
+        if info.field_name == "debug_preview_max_chars" and (parsed < 512 or parsed > 4_096):
+            raise ValueError(
+                "activity_collector.debug_preview_max_chars must be between 512 and 4096."
             )
         return parsed
 
@@ -195,6 +219,13 @@ class ActivityCollectorSettings(BaseModel):
         self, *, env: Optional[Mapping[str, str]] = None
     ) -> Optional[str]:
         return get_env_with_file_fallback(self.ingest_token_env_var, env=env)
+
+    def resolve_agent_query_token(
+        self, *, env: Optional[Mapping[str, str]] = None
+    ) -> Optional[str]:
+        return get_env_with_file_fallback(
+            ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV, env=env
+        )
 
     def require_user_token(self, *, env: Optional[Mapping[str, str]] = None) -> str:
         token = self.resolve_user_token(env=env)

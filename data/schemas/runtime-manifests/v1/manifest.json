@@ -11,7 +11,7 @@
     {
       "filename": "ActivityCollectorRuntimeManifestV1.schema.json",
       "model": "ActivityCollectorRuntimeManifestV1",
-      "sha256": "8fdaa621aa98a4d10b10233ebe40096e41f18edd85d8f0ff8ef1f1058d58ac58"
+      "sha256": "eeeafb460153858be40923e6cb8b2656c7aa6eaa9be71f2e58aa76091f273c0e"
     },
     {
       "filename": "SecureBrokerRuntimeManifestV1.schema.json",

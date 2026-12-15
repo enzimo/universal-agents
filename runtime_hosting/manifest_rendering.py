@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from runtime_settings.telemetry import (
     ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV,
+    ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV,
+    ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
     ACTIVITY_COLLECTOR_USER_TOKEN_ENV,
 )
 from assistant_gateway.config import (
@@ -41,7 +43,11 @@ def _with_hash(model: type[_ManifestT], payload: dict[str, object]) -> _Manifest
     return model.model_validate({**payload, "content_sha256": content_sha256})
 
 
-def _storage_manifest(settings: StorageSettings) -> RuntimeStorageManifestV1:
+def _storage_manifest(
+    settings: StorageSettings,
+    *,
+    postgres_dsn_env_var: str = "POSTGRES_DSN",
+) -> RuntimeStorageManifestV1:
     if settings.backend == STORAGE_BACKEND_SQLITE:
         return RuntimeStorageManifestV1(
             backend=STORAGE_BACKEND_SQLITE,
@@ -49,7 +55,7 @@ def _storage_manifest(settings: StorageSettings) -> RuntimeStorageManifestV1:
         )
     return RuntimeStorageManifestV1(
         backend=STORAGE_BACKEND_POSTGRES,
-        postgres_dsn=RuntimeSecretReferenceV1.for_env("POSTGRES_DSN"),
+        postgres_dsn=RuntimeSecretReferenceV1.for_env(postgres_dsn_env_var),
     )
 
 
@@ -156,7 +162,10 @@ def render_activity_collector_runtime_manifest(
         "admin_url_path": settings.admin_url_path,
         "otel_trace_base_url": settings.otel_trace_base_url,
         "batch_max_events": settings.batch_max_events,
-        "storage": _storage_manifest(config.activity_collector_storage_settings),
+        "storage": _storage_manifest(
+            config.activity_collector_storage_settings,
+            postgres_dsn_env_var=ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+        ),
         "user_token": RuntimeSecretReferenceV1.for_env(
             ACTIVITY_COLLECTOR_USER_TOKEN_ENV
         ),
@@ -164,6 +173,21 @@ def render_activity_collector_runtime_manifest(
             ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV
         ),
         "ingest_token": RuntimeSecretReferenceV1.for_env(settings.ingest_token_env_var),
+        "agent_query_token": RuntimeSecretReferenceV1.for_env(
+            ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV
+        ),
+        "state_dir": str(config.layout.state_dir),
+        "retention_record_path": str(
+            config.layout.row_retention_record_path("activity_collector")
+        ),
+        "retention_grace_state_path": str(
+            config.layout.row_retention_record_path("manager")
+        ),
+        "activity_events_days": int(config.retention.activity_events_days),
+        "preview_max_chars": int(settings.preview_max_chars),
+        "debug_preview_enabled": bool(settings.debug_preview_enabled),
+        "debug_preview_max_chars": int(settings.debug_preview_max_chars),
+        "otlp_ingest_enabled": bool(settings.otlp_ingest_enabled),
     }
     return _with_hash(ActivityCollectorRuntimeManifestV1, payload)
 

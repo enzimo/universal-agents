@@ -39,6 +39,7 @@ tokio-postgres-rustls = { version = "=0.14.0", default-features = false, feature
 tokio-stream = { version = "=0.1.19", default-features = false, features = ["sync"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", default-features = false, features = ["fmt", "env-filter"] }
 uuid = { version = "=1.29.0", features = ["v4"] }
 x509-cert = "=0.2.5"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }

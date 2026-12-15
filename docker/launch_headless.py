@@ -1888,18 +1888,14 @@ def build_gateway_command(
 
 
 def build_activity_collector_command(
-    config_path: Path,
+    config_path: Path | None = None,
     *,
     python_executable: str | None = None,
 ) -> list[str]:
-    return [
-        python_executable or sys.executable,
-        "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-        "run-activity-collector",
-        "--config",
-        str(config_path),
-    ]
+    del config_path, python_executable
+    from activity_collector.binary import build_telemetry_serve_command
+
+    return build_telemetry_serve_command()
 
 
 def build_adapter_host_command(
@@ -3299,7 +3295,14 @@ def main() -> int:
         renamed=renamed_secrets,
     )
     gateway_env = service_envs.gateway
-    activity_collector_env = service_envs.activity_collector
+    activity_collector_env = dict(service_envs.activity_collector)
+    from activity_collector.binary import inject_collector_postgres_dsn
+
+    inject_collector_postgres_dsn(
+        config,
+        activity_collector_env,
+        source_env=runtime_env,
+    )
     secure_tool_broker_env = service_envs.secure_broker
     execution_controller_env = service_envs.execution_controller
     adapter_host_env = service_envs.adapter_host

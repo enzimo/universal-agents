@@ -1155,3 +1155,43 @@ def _export_request(requests_dir: Path, export_id: str, minute: int) -> None:
             requested_at_utc=datetime(2026, 10, 14, 10, minute, tzinfo=timezone.utc),
         ),
     )
+
+
+def test_activity_collector_command_and_scoped_telemetry_secrets(tmp_path: Path) -> None:
+    from activity_collector.binary import inject_collector_postgres_dsn
+    from docker.launch_headless import build_activity_collector_command
+
+    cmd = build_activity_collector_command(tmp_path / "instance_config.yaml")
+    assert Path(cmd[0]).name == "ua-telemetry"
+    assert cmd[1:] == ["serve"]
+
+    base = {
+        "ACTIVITY_COLLECTOR_POSTGRES_DSN": "postgresql://u:collector_pw@db:5432/collector",
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN": "acq_secret_agent_query",
+        "POSTGRES_DSN": "postgresql://u:manager_pw@db:5432/manager",
+    }
+    collector_env = scoped_environment("activity_collector", base)
+    manager_env = scoped_environment("manager", base)
+    agent_env = scoped_environment("agent", base)
+    gateway_env = scoped_environment("gateway", base)
+    broker_env = scoped_environment("secure_broker", base)
+
+    assert collector_env["ACTIVITY_COLLECTOR_POSTGRES_DSN"] == base["ACTIVITY_COLLECTOR_POSTGRES_DSN"]
+    for other in (manager_env, agent_env, gateway_env, broker_env):
+        assert "ACTIVITY_COLLECTOR_POSTGRES_DSN" not in other
+
+    for allowed in (manager_env, agent_env, collector_env):
+        assert allowed["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"] == "acq_secret_agent_query"
+    for withheld in (gateway_env, broker_env):
+        assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in withheld
+
+    config = _make_config(tmp_path)
+    config.activity_collector.storage.backend = "postgres"
+    config.activity_collector.storage.postgres.dsn = "postgresql://u:dedicated@db:5432/act"
+    injected = inject_collector_postgres_dsn(
+        config,
+        {"POSTGRES_DSN": base["POSTGRES_DSN"]},
+        source_env={"POSTGRES_DSN": base["POSTGRES_DSN"]},
+    )
+    assert injected["ACTIVITY_COLLECTOR_POSTGRES_DSN"] == "postgresql://u:dedicated@db:5432/act"
+

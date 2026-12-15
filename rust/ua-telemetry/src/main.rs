@@ -1,14 +1,288 @@
 //! Entry point for the `ua-telemetry` binary.
+//!
+//! Security invariants:
+//! - Secrets (tokens, PostgreSQL DSN) are NEVER accepted on CLI arguments; they are resolved
+//!   exclusively from environment variables or `*_FILE` companions referenced by `UA_RUNTIME_MANIFEST`.
+//! - Retention has no production clock-override flag (`--dry-run` can only force count-only mode,
+//!   never bypass the 3-day manager grace window).
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
-        println!("ua-telemetry {}", env!("CARGO_PKG_VERSION"));
-        return;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+use ua_telemetry::config::{UA_RUNTIME_MANIFEST_ENV, load_runtime_config};
+use ua_telemetry::http::{AppState, serve_http};
+use ua_telemetry::retention::{
+    DEFAULT_RETENTION_INTERVAL_SECS, RetentionConfig, ensure_retention_record, run_retention_loop,
+    run_retention_once,
+};
+use ua_telemetry::storage::{SqlDialect, TelemetryStore, canonical_schema_sql};
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
+fn usage() -> &'static str {
+    "Usage:
+  ua-telemetry serve [--manifest <PATH>]
+  ua-telemetry retention run [--manifest <PATH>] [--dry-run]
+  ua-telemetry schema --dialect <sqlite|postgres>
+  ua-telemetry --version | -V | --help | -h
+
+Secrets are read only from environment variables or *_FILE paths named in UA_RUNTIME_MANIFEST."
+}
+
+fn resolve_manifest_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path);
     }
-    eprintln!(
-        "ua-telemetry {} (full CLI commands are added in upcoming checkpoints)",
-        env!("CARGO_PKG_VERSION")
+    std::env::var(UA_RUNTIME_MANIFEST_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            format!(
+                "No runtime manifest specified. Set {UA_RUNTIME_MANIFEST_ENV} or pass --manifest <PATH>."
+            )
+        })
+}
+
+fn parse_manifest_arg(args: &[String]) -> Result<(Option<PathBuf>, bool), String> {
+    let mut manifest: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--manifest requires a file path.".to_string());
+                };
+                manifest = Some(PathBuf::from(val));
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            "--json" => {
+                // JSON is the default output format for retention run.
+            }
+            other => {
+                return Err(format!("Unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    Ok((manifest, dry_run))
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+async fn cmd_serve(args: &[String]) -> Result<(), String> {
+    let (explicit_manifest, dry_run) = parse_manifest_arg(args)?;
+    if dry_run {
+        return Err("--dry-run is only supported on `ua-telemetry retention run`.".to_string());
+    }
+    let manifest_path = resolve_manifest_path(explicit_manifest)?;
+    let cfg = load_runtime_config(&manifest_path).map_err(|e| e.to_string())?;
+    let store = TelemetryStore::open_rw(&cfg.storage)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let bind_addr = format!("{}:{}", cfg.manifest.bind_host, cfg.manifest.bind_port);
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|err| format!("Failed to bind activity collector on {bind_addr}: {err}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.clone());
+
+    tracing::info!(
+        event = "telemetry_collector_listening",
+        address = %local_addr,
+        team_id = %cfg.manifest.team_id,
+        user_url_path = %cfg.manifest.user_url_path,
+        admin_url_path = %cfg.manifest.admin_url_path,
+        "Activity collector listening"
     );
-    std::process::exit(2);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!(
+            event = "telemetry_collector_shutdown_signal",
+            "Received shutdown signal; draining HTTP server and retention loop"
+        );
+        let _ = signal_tx.send(true);
+    });
+
+    let retention_handle = RetentionConfig::from_runtime(&cfg).map(|ret_cfg| {
+        let ret_store = store.clone();
+        let ret_rx = shutdown_rx.clone();
+        tokio::spawn(run_retention_loop(
+            ret_store,
+            ret_cfg,
+            Duration::from_secs(DEFAULT_RETENTION_INTERVAL_SECS),
+            ret_rx,
+        ))
+    });
+
+    let state = Arc::new(AppState::new(cfg, store));
+    let serve_result = serve_http(state, listener, shutdown_rx).await;
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = retention_handle {
+        match tokio::time::timeout(Duration::from_secs(15), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    event = "store_retention_task_join_error",
+                    error = %err,
+                    "Retention background task exited abnormally during shutdown"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    event = "store_retention_shutdown_timeout",
+                    "Retention background task did not exit within 15s during shutdown"
+                );
+            }
+        }
+    }
+
+    serve_result.map_err(|err| format!("HTTP server error: {err}"))
+}
+
+async fn cmd_retention_run(args: &[String]) -> Result<bool, String> {
+    let (explicit_manifest, dry_run) = parse_manifest_arg(args)?;
+    let manifest_path = resolve_manifest_path(explicit_manifest)?;
+    let cfg = load_runtime_config(&manifest_path).map_err(|e| e.to_string())?;
+    let mut ret_cfg = RetentionConfig::from_runtime(&cfg).ok_or_else(|| {
+        "Retention paths are not configured in the activity collector manifest.".to_string()
+    })?;
+    ret_cfg.force_dry_run = dry_run;
+
+    let store = TelemetryStore::open_rw(&cfg.storage)
+        .await
+        .map_err(|e| e.to_string())?;
+    ensure_retention_record(&ret_cfg, chrono::Utc::now());
+    let outcome = run_retention_once(&store, &ret_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    let serialized = serde_json::to_string_pretty(&outcome)
+        .map_err(|e| format!("Failed to serialize retention result: {e}"))?;
+    println!("{serialized}");
+    Ok(outcome.succeeded)
+}
+
+fn cmd_schema(args: &[String]) -> Result<(), String> {
+    let mut dialect: Option<SqlDialect> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dialect" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("--dialect requires 'sqlite' or 'postgres'.".to_string());
+                };
+                dialect = match val.to_ascii_lowercase().as_str() {
+                    "sqlite" => Some(SqlDialect::Sqlite),
+                    "postgres" | "postgresql" => Some(SqlDialect::Postgres),
+                    other => {
+                        return Err(format!(
+                            "Unsupported SQL dialect '{other}' (expected 'sqlite' or 'postgres')."
+                        ));
+                    }
+                };
+            }
+            other => return Err(format!("Unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    let Some(dialect) = dialect else {
+        return Err("--dialect <sqlite|postgres> is required.".to_string());
+    };
+    print!("{}", canonical_schema_sql(dialect));
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_logging();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
+        println!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "--version" | "-V") {
+        println!("ua-telemetry {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "serve" => match cmd_serve(&args[1..]).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::FAILURE
+            }
+        },
+        "retention" => {
+            if args.get(1).map(String::as_str) != Some("run") {
+                eprintln!("Usage: ua-telemetry retention run [--manifest <PATH>] [--dry-run]");
+                return ExitCode::from(2);
+            }
+            match cmd_retention_run(&args[2..]).await {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "schema" => match cmd_schema(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::from(2)
+            }
+        },
+        other => {
+            eprintln!("Unknown command '{other}'.\n\n{}", usage());
+            ExitCode::from(2)
+        }
+    }
 }

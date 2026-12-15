@@ -153,6 +153,15 @@ class ActivityCollectorRuntimeManifestV1(HashedRuntimeManifestModel):
     user_token: RuntimeSecretReferenceV1
     admin_token: RuntimeSecretReferenceV1
     ingest_token: RuntimeSecretReferenceV1
+    agent_query_token: RuntimeSecretReferenceV1 | None = None
+    state_dir: str | None = None
+    retention_record_path: str | None = None
+    retention_grace_state_path: str | None = None
+    activity_events_days: int = Field(ge=0)
+    preview_max_chars: int = Field(default=512, ge=64, le=2_048)
+    debug_preview_enabled: bool = False
+    debug_preview_max_chars: int = Field(default=4_096, ge=512, le=4_096)
+    otlp_ingest_enabled: bool = True
 
     @model_validator(mode="after")
     def _verify_content_hash(self) -> Self:

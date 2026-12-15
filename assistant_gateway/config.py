@@ -2430,15 +2430,22 @@ class GatewayInstanceConfig(BaseModel):
         storage_cfg = self.activity_collector.storage.model_dump(mode="json")
         if self.activity_collector.storage.backend == STORAGE_BACKEND_POSTGRES:
             postgres_cfg = dict(storage_cfg.get(STORAGE_BACKEND_POSTGRES) or {})
-            effective_dsn = _resolve_env_postgres_dsn(
-                configured_dsn=postgres_cfg.get("dsn"),
+            collector_env_dsn = get_env_with_file_fallback(
+                "ACTIVITY_COLLECTOR_POSTGRES_DSN",
                 env=env,
-                setting_label="activity_collector.storage.postgres.dsn",
+            )
+            effective_dsn = (
+                collector_env_dsn
+                or _resolve_env_postgres_dsn(
+                    configured_dsn=postgres_cfg.get("dsn"),
+                    env=env,
+                    setting_label="activity_collector.storage.postgres.dsn",
+                )
             )
             if not effective_dsn:
                 raise ValueError(
                     "activity_collector.storage.postgres.dsn is required when activity_collector.storage.backend=postgres "
-                    "unless POSTGRES_DSN is set in the environment"
+                    "unless ACTIVITY_COLLECTOR_POSTGRES_DSN or POSTGRES_DSN is set in the environment"
                 )
             postgres_cfg["dsn"] = effective_dsn
             storage_cfg[STORAGE_BACKEND_POSTGRES] = postgres_cfg

@@ -22,7 +22,10 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TextIO
 import yaml
 
 from assistant_gateway.bootstrap import bootstrap_instance, seed_default_gateway_user
-from activity_collector.service import run_activity_collector
+from activity_collector.binary import (
+    build_telemetry_serve_command,
+    inject_collector_postgres_dsn,
+)
 from assistant_gateway.channel_bridge import ChannelBridge
 from runtime_settings.common import DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY, TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY, TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING
 from assistant_gateway.config import GatewayInstanceConfig, inspect_instance_config_version, migrate_instance_config_file
@@ -4482,8 +4485,40 @@ async def _run_adapter_host_service(
 async def _run_activity_collector_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
+    import signal
+    from runtime_hosting.manifest_rendering import (
+        render_activity_collector_runtime_manifest,
+    )
+    from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
+
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    await run_activity_collector(build_collector_runtime_settings(config))
+    manifest = render_activity_collector_runtime_manifest(config)
+    manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"]
+    manifest_path.write_text(
+        manifest.model_dump_json(indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    child_env = dict(os.environ)
+    child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+    inject_collector_postgres_dsn(config, child_env, source_env=child_env)
+    command = build_telemetry_serve_command()
+    proc = await asyncio.create_subprocess_exec(*command, env=child_env)
+    try:
+        returncode = await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        raise
+    if returncode != 0:
+        raise RuntimeError(f"ua-telemetry serve exited with status {returncode}.")
 
 
 async def _run_installation_authority_service(

@@ -62,6 +62,16 @@
           "title": "Connect Timeout Seconds",
           "type": "number"
         },
+        "debug_preview_enabled": {
+          "default": false,
+          "title": "Debug Preview Enabled",
+          "type": "boolean"
+        },
+        "debug_preview_max_chars": {
+          "default": 4096,
+          "title": "Debug Preview Max Chars",
+          "type": "integer"
+        },
         "drop_when_unavailable": {
           "default": true,
           "title": "Drop When Unavailable",
@@ -93,6 +103,16 @@
           ],
           "default": null,
           "title": "Otel Trace Base Url"
+        },
+        "otlp_ingest_enabled": {
+          "default": true,
+          "title": "Otlp Ingest Enabled",
+          "type": "boolean"
+        },
+        "preview_max_chars": {
+          "default": 512,
+          "title": "Preview Max Chars",
+          "type": "integer"
         },
         "request_timeout_seconds": {
           "default": 2.0,

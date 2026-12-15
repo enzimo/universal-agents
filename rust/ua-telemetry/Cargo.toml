@@ -30,6 +30,7 @@ tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 x509-cert.workspace = true
 
