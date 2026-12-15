@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from runtime_settings.transport import NatsAccountSettings, TransportSettings
 from team_services import process
 from team_services.lock import LockConnectionClosed, LockLost
 from team_services.memory import SIDE_BY_SIDE_KINDS, MemoryOperations
@@ -94,8 +95,11 @@ async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, ca
     boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
-    transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
-                                nats=SimpleNamespace(credential_lifetime_seconds=3600))
+    transport = TransportSettings(
+        nats_servers=["nats://127.0.0.1:4222"],
+        subject_prefix="ua",
+        nats=NatsAccountSettings(credential_lifetime_seconds=3600),
+    )
     config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
                              transport=transport, instance_name="test",
                              layout=layout)
@@ -737,8 +741,11 @@ async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_co
     boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
-    transport = SimpleNamespace(nats_servers=["nats://127.0.0.1:4222"], nats_url=None, subject_prefix="ua",
-                                nats=SimpleNamespace(credential_lifetime_seconds=3600))
+    transport = TransportSettings(
+        nats_servers=["nats://127.0.0.1:4222"],
+        subject_prefix="ua",
+        nats=NatsAccountSettings(credential_lifetime_seconds=3600),
+    )
     config = SimpleNamespace(manager=SimpleNamespace(team_id="team_one", named_agent_type="TeamArchitect"),
                              transport=transport, instance_name="test", layout=layout)
     with pytest.raises(SystemExit) as exited:

@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import ipaddress
 import logging
+import os
 import shutil
 import socket
 import ssl
@@ -33,6 +34,7 @@ from custom_transport.nats_adapter import (
     NatsTlsOptions,
     NatsTransportAdapter,
     NatsTransportConfig,
+    _disallowed_plaintext_hosts,
     bootstrap_join_connection,
     nats_transport_config_from_settings,
 )
@@ -354,22 +356,36 @@ def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_l
     assert "errors.pydantic.dev" not in caplog.text
 
 
-def test_refusal_redacts_url_credentials_and_names_setting_on_malformed_url() -> None:
-    """C19: Embedded URL logins never appear in refusal messages; malformed URLs name the setting."""
+def test_refusal_redacts_url_credentials_and_names_setting_on_malformed_url(
+    tmp_path: Path,
+) -> None:
+    """C19/C28: Embedded URL logins (including short ones) never appear in refusal or Pydantic errors;
+    malformed URLs name the setting."""
 
-    cred_url = "nats://alice-user:topsecret-pass@nats.remote.test:4222"
+    # Short login so Pydantic cannot accidentally hide it by length truncation (C28).
+    cred_url = "nats://u1:pw9@10.0.0.5:4222"
     for fn, expected_setting in (
         (lambda: reject_plaintext_remote_nats_env_vars({"NATS_URL": cred_url}), "NATS_URL"),
         (lambda: reject_plaintext_remote_nats_env_vars({"NATS_SERVERS": cred_url}), "NATS_SERVERS"),
         (lambda: TransportSettings(nats_url=cred_url), "transport.nats_url"),
+        (
+            lambda: GatewayInstanceConfig.model_validate(
+                {
+                    "instance_name": "short-login-test",
+                    "instance_root": str(tmp_path / "inst"),
+                    "transport": {"nats_url": cred_url},
+                }
+            ),
+            "transport.nats_url",
+        ),
     ):
         with pytest.raises(ValueError) as exc_info:
             fn()
         msg = str(exc_info.value)
         assert expected_setting in msg
-        assert "nats.remote.test" in msg
-        assert "alice-user" not in msg
-        assert "topsecret-pass" not in msg
+        assert "10.0.0.5" in msg
+        assert "u1" not in msg
+        assert "pw9" not in msg
 
     for fn, expected_setting in (
         (lambda: reject_plaintext_remote_nats_env_vars({"NATS_URL": "nats://[::1"}), "NATS_URL"),
@@ -381,6 +397,69 @@ def test_refusal_redacts_url_credentials_and_names_setting_on_malformed_url() ->
         msg = str(exc_info.value)
         assert expected_setting in msg
         assert "Unreadable NATS address" in msg
+
+
+def test_precheck_resolves_relative_explicit_env_path_from_cwd_like_launcher(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C26: Relative --env resolves against cwd in both precheck_early_nats_auth and resolve_env_file_path."""
+    from docker.launch_headless import load_env_file_values, resolve_env_file_path
+    from instance_upgrades.nats_auth_cleanup import (
+        _resolve_raw_layout_and_env_file,
+        precheck_early_nats_auth,
+    )
+
+    caller_dir = tmp_path / "caller-cwd"
+    caller_dir.mkdir()
+    instance_root = tmp_path / "other-instance"
+    instance_root.mkdir()
+
+    # Put a different team.env inside instance_root so any wrong-base resolution is caught.
+    (instance_root / "team.env").write_text(
+        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=nats://10.99.99.99:4222\n",
+        encoding="utf-8",
+    )
+    cwd_env = caller_dir / "team.env"
+    cwd_env.write_text(
+        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=tls://nats.example.test:4222\n",
+        encoding="utf-8",
+    )
+    config = GatewayInstanceConfig.create(
+        instance_name="rel-env-test",
+        instance_root=str(instance_root),
+        team_id="team_rel",
+        timezone="UTC",
+    )
+    config_path = config.save()
+    raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    monkeypatch.chdir(caller_dir)
+    _, precheck_env = _resolve_raw_layout_and_env_file(raw_saved, config_path, "team.env")
+    launcher_env = resolve_env_file_path(config, "team.env", report_ignored_env_file=False)
+    assert precheck_env == cwd_env.resolve()
+    assert launcher_env == cwd_env.resolve()
+
+    # Pre-check reads cwd_env (tls://, valid) and ignores the plaintext file in instance_root.
+    precheck_early_nats_auth(
+        config_path,
+        "team.env",
+        env_loader=load_env_file_values,
+        environ={},
+    )
+
+    # And when cwd_env has plaintext remote NATS, pre-check refuses using cwd_env's host.
+    cwd_env.write_text(
+        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=nats://10.44.55.66:4222\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"10\.44\.55\.66.*NATS_URL"):
+        precheck_early_nats_auth(
+            config_path,
+            "team.env",
+            env_loader=load_env_file_values,
+            environ={},
+        )
 
 
 @pytest.mark.asyncio
@@ -478,6 +557,13 @@ async def test_plaintext_loopback_refuses_non_loopback_discovered_and_reconnecte
     )
     await adapter4.connect()
     assert state["closed"] == 3
+
+    # 5. C29: Unknown non-None server shapes fail closed as <unreadable> instead of being skipped
+    fake_unknown = SimpleNamespace(
+        connected_url="nats://127.0.0.1:4222",
+        discovered_servers=[42, object()],
+    )
+    assert _disallowed_plaintext_hosts(fake_unknown, tls_enabled=False) == ["<unreadable>"]
 
 
 def test_agent_process_path_propagates_transport_tls_from_yaml_and_env(
@@ -683,9 +769,15 @@ def _free_tcp_port() -> int:
 
 
 def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subprocess.Popen[bytes], int]:
-    binary = shutil.which("nats-server")
-    if not binary:
-        pytest.skip("nats-server binary not installed")
+    configured = os.environ.get("LIVE_TEST_NATS_SERVER")
+    if configured:
+        if not Path(configured).is_file():
+            pytest.fail(f"LIVE_TEST_NATS_SERVER points to a missing file: {configured!r}")
+        binary = configured
+    else:
+        binary = shutil.which("nats-server")
+        if not binary:
+            pytest.skip("nats-server binary not installed")
     port = _free_tcp_port()
     conf_path = tmp_path / f"{name}.conf"
     conf_path.write_text(f"host: 0.0.0.0\nport: {port}\n{conf_body}", encoding="utf-8")
@@ -708,8 +800,12 @@ def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subp
 @pytest.mark.live
 @pytest.mark.nats
 @pytest.mark.asyncio
-async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(tmp_path: Path) -> None:
-    """C22: Real nats-server TLS handshake matrix through NatsTransportAdapter."""
+async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C22/C27: Real nats-server TLS handshake matrix through NatsTransportAdapter."""
+    from nats.errors import NoServersError
 
     pki = _write_live_tls_pki(tmp_path / "pki")
     tls_block = f'tls {{\n  cert_file: "{pki["server_cert"]}"\n  key_file: "{pki["server_key"]}"\n}}\n'
@@ -751,22 +847,31 @@ async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(tmp_path: P
             await a_ok.close()
 
         # 2. Missing CA is refused against private-CA server
+        caplog.clear()
         a_no_ca = _make_adapter([f"tls://127.0.0.2:{tls_port}"])
-        with pytest.raises(Exception):
+        with caplog.at_level(logging.WARNING), pytest.raises(NoServersError):
             await asyncio.wait_for(a_no_ca.connect(), timeout=10.0)
         await a_no_ca.close()
+        assert "event=nats_connect_failed" in caplog.text
+        assert "error_type=SSLCertVerificationError" in caplog.text
 
         # 3. tls:// pointed at a plaintext server is refused (no downgrade)
+        caplog.clear()
         a_plain = _make_adapter([f"tls://127.0.0.2:{plain_port}"], tls_ca_cert_path=pki["ca"])
-        with pytest.raises(Exception):
+        with caplog.at_level(logging.WARNING), pytest.raises(NoServersError):
             await asyncio.wait_for(a_plain.connect(), timeout=10.0)
         await a_plain.close()
+        assert "event=nats_connect_failed" in caplog.text
+        assert "error_type=SecureConnWantedError" in caplog.text
 
         # 4. mTLS server requires client cert; connects when client cert/key are configured
+        caplog.clear()
         a_mtls_no_cert = _make_adapter([f"tls://127.0.0.2:{mtls_port}"], tls_ca_cert_path=pki["ca"])
-        with pytest.raises(Exception):
+        with caplog.at_level(logging.WARNING), pytest.raises(NoServersError):
             await asyncio.wait_for(a_mtls_no_cert.connect(), timeout=10.0)
         await a_mtls_no_cert.close()
+        assert "event=nats_connect_failed" in caplog.text
+        assert "error_type=SSLError" in caplog.text
 
         a_mtls_ok = _make_adapter(
             [f"tls://127.0.0.2:{mtls_port}"],

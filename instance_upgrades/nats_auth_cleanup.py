@@ -48,6 +48,7 @@ from docker.nats_service import (
 from instance_upgrades.protocol1_ids import load_saved_for_check
 from internal_credentials import remove_env_file_keys
 from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.secrets_source import resolve_launch_env_file_path
 from runtime_settings.transport import (
     REMOVED_NATS_AUTH_ENV_VARS,
     drop_retired_nats_auth_settings,
@@ -184,30 +185,12 @@ def _resolve_raw_layout_and_env_file(
     layout = InstanceLayout.at(instance_root)
     raw_launch = raw_saved.get("launch")
     launch = raw_launch if isinstance(raw_launch, Mapping) else {}
-    secrets_source = str(launch.get("secrets_source") or "env_file").strip().lower()
-    if secrets_source == "environment":
-        if explicit_env_path:
-            raise ValueError(
-                f"An env file was given ({explicit_env_path}), but launch.secrets_source is "
-                "environment, so secrets come only from environment variables and Docker secrets. "
-                "Remove --env (or TEAM_ASSISTANT_ENV_FILE), or set launch.secrets_source to env_file."
-            )
-        return layout, None
-    raw_env = explicit_env_path or launch.get("env_file_path")
-    if not raw_env:
-        return layout, None
-    candidate = Path(str(raw_env)).expanduser()
-    env_path = (
-        candidate.resolve()
-        if candidate.is_absolute()
-        else (instance_root / candidate).resolve()
+    env_path = resolve_launch_env_file_path(
+        secrets_source=launch.get("secrets_source"),
+        configured_env_file_path=launch.get("env_file_path"),
+        explicit_env_path=explicit_env_path,
+        instance_root=instance_root,
     )
-    if not env_path.exists():
-        if explicit_env_path:
-            raise FileNotFoundError(f"Explicit env file does not exist: {env_path}")
-        return layout, None
-    if not env_path.is_file():
-        raise ValueError(f"Env path is not a file: {env_path}")
     return layout, env_path
 
 

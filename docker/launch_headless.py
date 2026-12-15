@@ -73,6 +73,7 @@ from assistant_gateway.config import (
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
+from runtime_settings.secrets_source import resolve_launch_env_file_path
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
@@ -443,30 +444,18 @@ def resolve_env_file_path(
     reports it.
     """
 
-    if config.launch.secrets_from_environment:
-        if explicit_env_path:
-            raise ValueError(
-                f"An env file was given ({explicit_env_path}), but launch.secrets_source is "
-                "environment, so secrets come only from environment variables and Docker secrets. "
-                "Remove --env (or TEAM_ASSISTANT_ENV_FILE), or set launch.secrets_source to env_file."
-            )
-        if report_ignored_env_file:
-            _warn_ignored_team_env(config)
-        return None
-    raw_path = explicit_env_path or config.launch.env_file_path
-    if not raw_path:
-        return None
-    env_path = Path(raw_path).expanduser().resolve()
-    if not env_path.exists():
-        if explicit_env_path:
-            raise FileNotFoundError(f"Explicit env file does not exist: {env_path}")
-        LOGGER.warning(
+    resolved = resolve_launch_env_file_path(
+        secrets_source=config.launch.secrets_source,
+        configured_env_file_path=config.launch.env_file_path,
+        explicit_env_path=explicit_env_path,
+        instance_root=config.instance_root_path,
+        on_missing_configured=lambda env_path: LOGGER.warning(
             "Configured env file does not exist at %s; continuing without it.", env_path
-        )
-        return None
-    if not env_path.is_file():
-        raise ValueError(f"Env path is not a file: {env_path}")
-    return env_path
+        ),
+    )
+    if config.launch.secrets_from_environment and report_ignored_env_file:
+        _warn_ignored_team_env(config)
+    return resolved
 
 
 def warn_missing_environment_secrets(

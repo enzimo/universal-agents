@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, cast
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from config_backup_retention import prune_config_backups
 from config_file_updates import config_revision, replace_config_file
 from storage.backends import (
@@ -2162,6 +2162,8 @@ class LaunchSettings(BaseModel):
 
 
 class GatewayInstanceConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     _config_path: Optional[Path] = PrivateAttr(default=None)
     _source_revision: str | None = PrivateAttr(default=None)
 

@@ -622,6 +622,8 @@ class NatsTlsSettings(BaseModel):
 
 
 class TransportSettings(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     type: str = TRANSPORT_DEFAULTS.type.value
     nats_url: str = TRANSPORT_DEFAULTS.nats_url.value
     nats_servers: list[str] = Field(

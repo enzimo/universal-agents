@@ -584,6 +584,9 @@ def _optional_path(value: Optional[Path | str]) -> Optional[Path]:
     return Path(text) if text else None
 
 
+_UNREADABLE_SERVER_ENDPOINT = "<unreadable>"
+
+
 def _server_endpoint_text(raw: Any) -> str:
     """Normalize a NATS URL string, ParseResult, or URL-like object without leaking credentials."""
 
@@ -595,7 +598,7 @@ def _server_endpoint_text(raw: Any) -> str:
         return _strip_url_credentials(raw)
     if hasattr(raw, "geturl"):
         return str(raw.geturl()).strip()
-    return ""
+    return _UNREADABLE_SERVER_ENDPOINT
 
 
 def _disallowed_plaintext_hosts(nc: Any, *, tls_enabled: bool) -> list[str]:
@@ -614,6 +617,10 @@ def _disallowed_plaintext_hosts(nc: Any, *, tls_enabled: bool) -> list[str]:
     disallowed: list[str] = []
     for text in candidates:
         if not text:
+            continue
+        if text == _UNREADABLE_SERVER_ENDPOINT:
+            if _UNREADABLE_SERVER_ENDPOINT not in disallowed:
+                disallowed.append(_UNREADABLE_SERVER_ENDPOINT)
             continue
         if not is_local_nats_endpoint(text):
             host = nats_endpoint_host(text)
