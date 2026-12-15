@@ -339,7 +339,13 @@ def _task_result_sender_flags(verified: Any) -> tuple[bool, bool]:
     return sender_is_lead, sender_is_team_services
 
 
-def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: datetime) -> NewTaskCustodyRequest:
+def _extract_request_fields(
+    team_id: str,
+    delivery: DurableDelivery,
+    now: datetime,
+    *,
+    allowed_topologies: Sequence[str] = ("hub_and_spoke",),
+) -> NewTaskCustodyRequest:
     verified = delivery.verified
     body = verified.raw.get("body")
     if not isinstance(body, Mapping):
@@ -452,15 +458,35 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         )
         raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
     if requester_target == "agent" and not (sender_is_team_services or sender_is_scheduler):
-        # Release 0.10 lead-only policy (C03 Option a): only an authenticated lead session
-        # on a lead_host may submit agent-replying task.request copies on work.team.
-        # Worker-originated agent-replying requests are refused across all hosts and
-        # topologies (peer-delegation custody is not enabled on release/0.10).
+        is_lead_requester = (
+            sender_is_lead_host
+            and session_role == "lead"
+            and issuer_agent is not None
+            and requester_id == issuer_agent
+        )
+        is_valid_nested_worker = False
         if (
-            not (sender_is_lead_host and session_role == "lead")
-            or issuer_agent is None
-            or requester_id != issuer_agent
+            not is_lead_requester
+            and session_role == "worker"
+            and issuer_agent is not None
+            and requester_id == issuer_agent
+            and "nested" in set(allowed_topologies)
+            and str(work.get("topology") or "").strip() == "nested"
+            and parent_task_id is not None
         ):
+            from custom_agents.nested_delegation import validate_nested_delegation
+
+            nested_err = validate_nested_delegation(
+                work,
+                task_id=task_id,
+                issuer_agent=issuer_agent,
+                issuer_role="worker",
+                target_kind=target_kind,
+                target_id=target_id,
+            )
+            if nested_err is None:
+                is_valid_nested_worker = True
+        if not (is_lead_requester or is_valid_nested_worker):
             _LOGGER.warning(
                 "Refused task.request copy with unauthorized or spoofed agent requester_id. "
                 "event=team_custody_request_requester_refused team=%s task_id=%s runtime=%s "
@@ -676,6 +702,7 @@ class TeamCustodyService:
         schedule_store: Any = None,
         edges_fn: Callable[[], tuple[str, ...]] = lambda: (),
         access_list_builder: Optional[Any] = None,
+        allowed_topologies: Sequence[str] = ("hub_and_spoke",),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -697,6 +724,14 @@ class TeamCustodyService:
         ] = None
         self._person_steering: Optional[Any] = None
         self._shared_work: Optional[Any] = None
+        self._allowed_topologies: tuple[str, ...] = ("hub_and_spoke",)
+        self.set_allowed_topologies(allowed_topologies)
+
+    def set_allowed_topologies(self, allowed: Sequence[str]) -> None:
+        """Configure team-allowed topologies (e.g. enabling ``nested`` worker delegation)."""
+
+        cleaned = tuple(dict.fromkeys(str(t).strip() for t in allowed if str(t).strip()))
+        self._allowed_topologies = cleaned or ("hub_and_spoke",)
 
     def set_person_steering(self, service: Any) -> None:
         """Attach ``PersonSteeringService`` so ``task.account`` copies update active steering holds."""
@@ -905,7 +940,59 @@ class TeamCustodyService:
         """Record queued custody, mirror ``not_started`` to team view, and track root blobs."""
 
         now = self._clock()
-        req = _extract_request_fields(self._team_id, delivery, now)
+        req = _extract_request_fields(
+            self._team_id,
+            delivery,
+            now,
+            allowed_topologies=self._allowed_topologies,
+        )
+        if req.sender_session_role == "worker" and req.requester_target == "agent":
+            parent_row = (
+                await asyncio.to_thread(self._repository.get, self._team_id, req.parent_task_id)
+                if req.parent_task_id
+                else None
+            )
+            if (
+                parent_row is None
+                or parent_row.state != STATE_CLAIMED
+                or parent_row.holder_agent_id != req.sender_agent_id
+            ):
+                self._logger.warning(
+                    "Refused nested worker task.request copy whose sender does not hold claimed parent custody. "
+                    "event=team_custody_nested_parent_unheld team=%s task_id=%s parent_task_id=%s sender=%s",
+                    self._team_id,
+                    req.task_id,
+                    req.parent_task_id or "-",
+                    req.sender_agent_id or "-",
+                )
+                raise DeliveryRefused("edge_not_allowed", task_id=req.task_id)
+            raw_body = delivery.verified.raw.get("body")
+            raw_work = raw_body.get("work") if isinstance(raw_body, Mapping) else None
+            raw_limits = raw_work.get("delegation_limits") if isinstance(raw_work, Mapping) else None
+            max_children = int(raw_limits.get("max_children", 0)) if isinstance(raw_limits, Mapping) else 0
+            if max_children > 0 and req.parent_task_id:
+                existing_root_rows = await asyncio.to_thread(
+                    self._repository.list_by_root_tasks,
+                    self._team_id,
+                    [req.root_task_id],
+                    open_only=True,
+                )
+                open_children = [
+                    c
+                    for c in existing_root_rows
+                    if c.parent_task_id == req.parent_task_id and c.task_id != req.task_id
+                ]
+                if len(open_children) >= max_children:
+                    self._logger.warning(
+                        "Refused nested worker task.request copy exceeding delegation_limits.max_children. "
+                        "event=team_custody_nested_max_children_exceeded team=%s task_id=%s parent_task_id=%s open=%d max=%d",
+                        self._team_id,
+                        req.task_id,
+                        req.parent_task_id,
+                        len(open_children),
+                        max_children,
+                    )
+                    raise DeliveryRefused("edge_not_allowed", task_id=req.task_id)
         await self._reject_if_person_departed(
             req.person_ref,
             task_id=req.task_id,
