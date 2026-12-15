@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import ssl
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 from urllib.parse import urlsplit
 
 from runtime_settings.transport import is_local_nats_endpoint, nats_endpoint_host
@@ -179,8 +179,66 @@ def render_remote_leaf_server_config(
     )
 
 
+def render_federation_peer_export_subjects(
+    *,
+    peer_installation: str,
+    allowed_teams: Sequence[str],
+) -> tuple[str, ...]:
+    """Return the exact NATS export subjects for a federated peer installation.
+
+    Each peer installation connects into its own isolated account with sender slot
+    ``x-<peer_installation>`` and may publish only to the agreed local teams' work subjects
+    (partitioning always runs inside the receiving account, never on cross-account imports).
+    """
+
+    slot = f"x-{peer_installation}"
+    subjects: list[str] = []
+    for team in sorted(set(allowed_teams)):
+        subjects.append(f"ua.v1.{team}.{slot}.work.>")
+    return tuple(subjects)
+
+
+def render_federation_leaf_remote_block(
+    *,
+    peer_leaf_url: str,
+    ca_file: Path,
+    local_account: Optional[str] = None,
+    credentials_file: Optional[Path] = None,
+    client_cert_file: Optional[Path] = None,
+    client_key_file: Optional[Path] = None,
+    deny_imports: Sequence[str] = ("$JS.API.>", "$KV.>", "$OBJ.>", "$SYS.>"),
+    deny_exports: Sequence[str] = ("$JS.API.>", "$KV.>", "$OBJ.>", "$SYS.>"),
+) -> str:
+    """Render one TLS-enforced inter-installation ``leafnodes.remotes`` entry.
+
+    Blocks JetStream/KV/system subjects across the installation boundary so only explicit
+    Protocol 1 work subjects travel between installations.
+    """
+
+    require_tls_for_remote_nats_endpoints((peer_leaf_url,), allow_loopback_plaintext=False)
+    tls_lines = [f"      ca_file: {_conf_str(ca_file)}"]
+    if client_cert_file is not None and client_key_file is not None:
+        tls_lines.append(f"      cert_file: {_conf_str(client_cert_file)}")
+        tls_lines.append(f"      key_file: {_conf_str(client_key_file)}")
+    lines = [f"    url: {_conf_str(peer_leaf_url)}"]
+    if local_account:
+        lines.append(f"    account: {_conf_str(local_account)}")
+    if credentials_file is not None:
+        lines.append(f"    credentials: {_conf_str(credentials_file)}")
+    if deny_imports:
+        rendered_in = ", ".join(_conf_str(s) for s in deny_imports)
+        lines.append(f"    deny_imports: [{rendered_in}]")
+    if deny_exports:
+        rendered_out = ", ".join(_conf_str(s) for s in deny_exports)
+        lines.append(f"    deny_exports: [{rendered_out}]")
+    lines.append("    tls {\n" + "\n".join(tls_lines) + "\n    }")
+    return "  {\n" + "\n".join(lines) + "\n  }"
+
+
 __all__ = [
     "build_nats_tls_context",
+    "render_federation_leaf_remote_block",
+    "render_federation_peer_export_subjects",
     "render_hub_tls_leafnode_block",
     "render_remote_leaf_server_config",
     "require_tls_for_remote_nats_endpoints",
