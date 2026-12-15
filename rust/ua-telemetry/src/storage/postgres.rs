@@ -35,6 +35,7 @@ use crate::storage::{
 use deadpool_postgres::{
     Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
 };
+use der::Decode as _;
 use percent_encoding::percent_decode_str;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -651,20 +652,92 @@ fn parse_keyword_dsn_into_params(
     Ok(())
 }
 
+/// Match a certificate Common Name against `server_name` following libpq's CN fallback rules
+/// (exact case-insensitive match, or a single leading `*.` wildcard over a single non-empty DNS
+/// label with at least two remaining labels; never wildcard on IP literals, C54).
+fn cn_matches_server_name(cn: &str, server_name: &ServerName<'_>) -> bool {
+    let cn_trimmed = cn.trim();
+    if cn_trimmed.is_empty() {
+        return false;
+    }
+    match server_name {
+        ServerName::DnsName(dns) => {
+            let host = dns.as_ref().trim_end_matches('.');
+            let pat = cn_trimmed.trim_end_matches('.');
+            if pat.eq_ignore_ascii_case(host) {
+                return true;
+            }
+            if let Some(rest) = pat.strip_prefix("*.") {
+                // Require at least two labels after "*." (e.g. "*.example.internal") and no extra wildcards.
+                if rest.contains('*') || !rest.contains('.') {
+                    return false;
+                }
+                let suffix = format!(".{rest}");
+                if host.len() > suffix.len()
+                    && host[host.len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+                {
+                    let label = &host[..host.len() - suffix.len()];
+                    return !label.is_empty() && !label.contains('.');
+                }
+            }
+            false
+        }
+        ServerName::IpAddress(ip) => {
+            let ip_str = std::net::IpAddr::from(*ip).to_string();
+            cn_trimmed.eq_ignore_ascii_case(&ip_str)
+        }
+        _ => false,
+    }
+}
+
+/// Check libpq-compatible CN fallback ONLY when the certificate has NO `subjectAltName` extension
+/// (OID 2.5.29.17). If any SAN extension exists, returns `false` per RFC 6125 and libpq (C54).
+fn cert_matches_cn_without_san(
+    end_entity: &CertificateDer<'_>,
+    server_name: &ServerName<'_>,
+) -> bool {
+    const OID_SUBJECT_ALT_NAME: &str = "2.5.29.17";
+    const OID_COMMON_NAME: &str = "2.5.4.3";
+
+    let Ok(cert) = x509_cert::Certificate::from_der(end_entity.as_ref()) else {
+        return false;
+    };
+    if let Some(exts) = cert.tbs_certificate.extensions.as_deref()
+        && exts
+            .iter()
+            .any(|ext| ext.extn_id.to_string() == OID_SUBJECT_ALT_NAME)
+    {
+        return false;
+    }
+    for rdn in &cert.tbs_certificate.subject.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid.to_string() == OID_COMMON_NAME
+                && let Ok(cn) = std::str::from_utf8(atv.value.value())
+                && cn_matches_server_name(cn, server_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Certificate verifier for libpq `sslmode=verify-full`, `verify-ca`, and `require` with
-/// explicit `sslrootcert` (C49, C50).
+/// explicit `sslrootcert` (C49, C50, C54).
 ///
 /// Behavior:
 /// - Always delegates normal chain, expiry, and TLS 1.2/1.3 handshake signature verification to
 ///   `WebPkiServerVerifier`.
 /// - When `verify_hostname == false` (`verify-ca` or `require` + `sslrootcert`), permits
 ///   `NotValidForName` / `NotValidForNameContext` after chain verification succeeds.
+/// - When `verify_hostname == true` (`verify-full`) and `WebPkiServerVerifier` fails only on
+///   hostname mismatch, falls back to subject Common Name ONLY if the certificate has NO
+///   `subjectAltName` extension (matching libpq/OpenSSL, C54).
 /// - Narrowly preserves libpq/psycopg compatibility for self-signed `CA:TRUE` server certificates
 ///   explicitly pinned in `sslrootcert` (C50a): when `WebPkiServerVerifier` returns
-///   `CaUsedAsEndEntity` (after validity-time checks have already passed in `rustls-webpki`),
-///   accepts ONLY if `end_entity` byte-equals one of the explicitly loaded `pinned_root_certs`
-///   (never system roots!), and when `verify_hostname == true` still enforces subject-name
-///   verification via `webpki::EndEntityCert::verify_is_valid_for_subject_name`.
+///   `webpki::Error::CaUsedAsEndEntity` (after validity-time checks have already passed), accepts
+///   ONLY if `end_entity` byte-equals one of the explicitly loaded `pinned_root_certs` (never
+///   system roots!), and when `verify_hostname == true` still enforces SAN or CN-without-SAN check.
 #[derive(Debug)]
 struct PostgresCertVerifier {
     inner: Arc<WebPkiServerVerifier>,
@@ -674,10 +747,11 @@ struct PostgresCertVerifier {
 
 impl PostgresCertVerifier {
     fn is_ca_used_as_end_entity(err: &rustls::Error) -> bool {
+        // C57a: Downcast the locked rustls-webpki error directly instead of matching display text.
         matches!(
             err,
             rustls::Error::InvalidCertificate(CertificateError::Other(other))
-                if other.to_string().contains("CaUsedAsEndEntity")
+                if other.0.downcast_ref::<webpki::Error>() == Some(&webpki::Error::CaUsedAsEndEntity)
         )
     }
 
@@ -698,11 +772,15 @@ impl PostgresCertVerifier {
         if self.verify_hostname {
             let parsed = webpki::EndEntityCert::try_from(end_entity)
                 .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
-            parsed
+            if parsed
                 .verify_is_valid_for_subject_name(server_name)
-                .map_err(|_| {
-                    rustls::Error::InvalidCertificate(CertificateError::NotValidForName)
-                })?;
+                .is_err()
+                && !cert_matches_cn_without_san(end_entity, server_name)
+            {
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName,
+                ));
+            }
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -728,6 +806,11 @@ impl ServerCertVerifier for PostgresCertVerifier {
             Err(rustls::Error::InvalidCertificate(
                 CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
             )) if !self.verify_hostname => Ok(ServerCertVerified::assertion()),
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) if self.verify_hostname && cert_matches_cn_without_san(end_entity, server_name) => {
+                Ok(ServerCertVerified::assertion())
+            }
             Err(err)
                 if Self::is_ca_used_as_end_entity(&err) && !self.pinned_root_certs.is_empty() =>
             {
@@ -968,34 +1051,93 @@ fn error_chain_contains_tls_error(err: &(dyn std::error::Error + 'static)) -> bo
     false
 }
 
-fn map_pg_err(err: tokio_postgres::Error) -> StorageError {
-    if let Some(db) = err.as_db_error() {
-        StorageError::Database(format!(
-            "PostgreSQL error ({}): {}",
-            db.code().code(),
-            db.message()
-        ))
-    } else {
-        StorageError::Database(format!("PostgreSQL client error: {err}"))
+fn error_chain_contains_io_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = current {
+        if e.downcast_ref::<std::io::Error>().is_some() {
+            return true;
+        }
+        current = e.source();
     }
+    false
 }
 
-/// Classify pool acquisition errors (C46, C50):
-/// - Timeouts, closed pool, and network I/O errors map to `StorageError::Unavailable` and log
-///   `event = "storage_unavailable"`.
-/// - Permanent database errors (wrong password, missing database) and TLS certificate refusals
-///   map to `StorageError::Database` with the redacted target so operators see the real cause.
+/// Classify PostgreSQL SQLSTATE codes into transient (`true` -> `StorageError::Unavailable`,
+/// retryable) vs permanent (`false` -> `StorageError::Database`) (C55).
+///
+/// Transient: class 08 (connection exception), class 53 (insufficient resources, e.g. 53300
+/// too_many_connections), 57P01 (admin_shutdown), 57P02 (crash_shutdown), 57P03
+/// (cannot_connect_now / starting up), and 55P03 (lock_not_available).
+/// Permanent: class 28 (auth), 3D000 (unknown database), 42501 (privilege), and all others.
+pub(crate) fn is_transient_pg_sqlstate(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || matches!(code, "57P01" | "57P02" | "57P03" | "55P03")
+}
+
+fn map_pg_err(err: tokio_postgres::Error) -> StorageError {
+    if let Some(db) = err.as_db_error() {
+        let code = db.code().code();
+        let msg = format!("PostgreSQL error ({code}): {}", db.message());
+        return if is_transient_pg_sqlstate(code) {
+            StorageError::Unavailable(msg)
+        } else {
+            StorageError::Database(msg)
+        };
+    }
+    if error_chain_contains_tls_error(&err) {
+        return StorageError::Database(format!("PostgreSQL TLS error: {err}"));
+    }
+    if err.is_closed() || error_chain_contains_io_error(&err) {
+        return StorageError::Unavailable(format!("PostgreSQL connection interrupted: {err}"));
+    }
+    StorageError::Database(format!("PostgreSQL client error: {err}"))
+}
+
+/// Classify pool acquisition errors (C46, C50, C55):
+/// - Timeouts, closed pool, network I/O errors, and transient server SQLSTATEs (57P03 starting up,
+///   53300 too_many_connections, 57P01/57P02 shutdown, class 08) map to `StorageError::Unavailable`
+///   and log `event = "storage_unavailable"`.
+/// - Permanent database errors (class 28 auth, 3D000 unknown database, etc.) and TLS refusals map
+///   to `StorageError::Database` and log `event = "storage_connect_refused"` with `target`.
 fn map_pool_err(target: &str, err: PoolError) -> StorageError {
     match err {
         PoolError::Backend(pg_err) => {
             if let Some(db) = pg_err.as_db_error() {
+                let code = db.code().code();
+                if is_transient_pg_sqlstate(code) {
+                    tracing::warn!(
+                        event = "storage_unavailable",
+                        target = %target,
+                        sqlstate = code,
+                        error = %db.message(),
+                        "PostgreSQL target temporarily unavailable"
+                    );
+                    return StorageError::Unavailable(format!(
+                        "PostgreSQL target '{target}' is temporarily unavailable ({code}): {}",
+                        db.message()
+                    ));
+                }
+                tracing::warn!(
+                    event = "storage_connect_refused",
+                    target = %target,
+                    sqlstate = code,
+                    error = %db.message(),
+                    "PostgreSQL refused connection"
+                );
                 return StorageError::Database(format!(
-                    "PostgreSQL error on '{target}' ({}): {}",
-                    db.code().code(),
+                    "PostgreSQL error on '{target}' ({code}): {}",
                     db.message()
                 ));
             }
             if error_chain_contains_tls_error(&pg_err) {
+                tracing::warn!(
+                    event = "storage_connect_refused",
+                    target = %target,
+                    kind = "tls",
+                    error = %pg_err,
+                    "PostgreSQL TLS handshake failed"
+                );
                 return StorageError::Database(format!(
                     "PostgreSQL TLS handshake failed for '{target}': {pg_err}"
                 ));
@@ -1997,7 +2139,7 @@ impl PostgresStore {
             let attrs_raw: String = row.try_get(21).map_err(map_pg_err)?;
             let events_raw: String = row.try_get(22).map_err(map_pg_err)?;
             let res_raw: String = row.try_get(23).map_err(map_pg_err)?;
-            let (attributes, events, resource) =
+            let (attributes, events, resource, _) =
                 parse_span_json_fields(&span_row_id, &attrs_raw, &events_raw, &res_raw);
             out.push(TelemetrySpan {
                 span_row_id,
@@ -2294,40 +2436,45 @@ async fn ensure_activity_event_columns_pg(tx: &Transaction<'_>) -> Result<(), St
     Ok(())
 }
 
+fn map_schema_lock_err(context: &str, err: tokio_postgres::Error) -> StorageError {
+    if err
+        .as_db_error()
+        .is_some_and(|db| db.code().code() == "55P03")
+    {
+        StorageError::Unavailable(format!(
+            "Timed out waiting for PostgreSQL lock during {context}; another session or upgrade is holding the lock. Retry once it finishes."
+        ))
+    } else {
+        map_pg_err(err)
+    }
+}
+
 async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<(), StorageError> {
+    init_postgres_schema_with_lock_timeout(client, "60s").await
+}
+
+async fn init_postgres_schema_with_lock_timeout(
+    client: &mut deadpool_postgres::Object,
+    lock_timeout: &str,
+) -> Result<(), StorageError> {
     let started = Instant::now();
     let tx = begin_write_tx(client).await?;
 
-    // C52: Disable the 30s statement_timeout for DDL/index creation on large upgraded tables,
-    // and bound the advisory lock wait so concurrent callers see a clear "upgrade in progress"
-    // error rather than a generic timeout.
-    tx.batch_execute("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '60s';")
-        .await
-        .map_err(map_pg_err)?;
+    // C52/C56: Disable statement_timeout so large index builds never abort midway, while KEEPING
+    // lock_timeout set for the entire setup transaction so an existing long transaction on
+    // activity_events never stalls startup or queues live writers indefinitely.
+    tx.batch_execute(&format!(
+        "SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = '{lock_timeout}';"
+    ))
+    .await
+    .map_err(map_pg_err)?;
 
     tx.execute(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         &[&SCHEMA_SETUP_LOCK_KEY],
     )
     .await
-    .map_err(|err| {
-        if err
-            .as_db_error()
-            .is_some_and(|db| db.code().code() == "55P03")
-        {
-            StorageError::Unavailable(
-                "Another process is currently upgrading the telemetry PostgreSQL schema; retry once the upgrade finishes."
-                    .into(),
-            )
-        } else {
-            map_pg_err(err)
-        }
-    })?;
-
-    // Clear lock_timeout after acquiring the schema lock so long index builds are not cut short.
-    tx.batch_execute("SET LOCAL lock_timeout = 0;")
-        .await
-        .map_err(map_pg_err)?;
+    .map_err(|err| map_schema_lock_err("schema setup advisory lock", err))?;
 
     // C42: On an existing 0.9/0.10 PostgreSQL database, activity_events already exists WITHOUT
     // `ingest_seq`. Add missing columns BEFORE running the canonical DDL batch so
@@ -2338,12 +2485,17 @@ async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<
         .map_err(map_pg_err)?
         .try_get(0)
         .map_err(map_pg_err)?;
-    let existing_activity_rows: i64 = if activity_table_exists {
-        tx.query_one("SELECT COUNT(*)::BIGINT FROM activity_events", &[])
-            .await
-            .map_err(map_pg_err)?
-            .try_get(0)
-            .map_err(map_pg_err)?
+    // C56: Use planner catalog estimate (instant, zero table scan) instead of COUNT(*).
+    let estimated_activity_rows: i64 = if activity_table_exists {
+        tx.query_opt(
+            "SELECT GREATEST(COALESCE(reltuples, 0), 0)::BIGINT
+             FROM pg_class WHERE oid = to_regclass('activity_events')",
+            &[],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .and_then(|r| r.try_get::<_, i64>(0).ok())
+        .unwrap_or(0)
     } else {
         0
     };
@@ -2351,17 +2503,25 @@ async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<
         event = "schema_upgrade_started",
         backend = "Postgres",
         activity_table_exists = activity_table_exists,
-        existing_activity_rows = existing_activity_rows,
+        estimated_activity_rows = estimated_activity_rows,
         "Starting PostgreSQL telemetry schema setup/upgrade"
     );
 
     if activity_table_exists {
-        ensure_activity_event_columns_pg(&tx).await?;
+        ensure_activity_event_columns_pg(&tx)
+            .await
+            .map_err(|err| match err {
+                StorageError::Unavailable(_) => StorageError::Unavailable(
+                    "Timed out waiting for table lock on activity_events while adding missing columns; another session holds a lock."
+                        .into(),
+                ),
+                other => other,
+            })?;
     }
 
     tx.batch_execute(&canonical_schema_sql(SqlDialect::Postgres))
         .await
-        .map_err(map_pg_err)?;
+        .map_err(|err| map_schema_lock_err("telemetry table/index setup", err))?;
 
     ensure_activity_event_columns_pg(&tx).await?;
 
@@ -2370,7 +2530,7 @@ async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<
         &[],
     )
     .await
-    .map_err(map_pg_err)?;
+    .map_err(|err| map_schema_lock_err("telemetry_seq initialization", err))?;
 
     tx.execute(
         "UPDATE telemetry_seq
@@ -2385,13 +2545,13 @@ async fn init_postgres_schema(client: &mut deadpool_postgres::Object) -> Result<
         &[],
     )
     .await
-    .map_err(map_pg_err)?;
+    .map_err(|err| map_schema_lock_err("telemetry_seq watermark seeding", err))?;
 
     tx.commit().await.map_err(map_pg_err)?;
     tracing::info!(
         event = "schema_upgrade_finished",
         backend = "Postgres",
-        existing_activity_rows = existing_activity_rows,
+        estimated_activity_rows = estimated_activity_rows,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "Finished PostgreSQL telemetry schema setup/upgrade"
     );
@@ -2713,6 +2873,98 @@ CduMkG80nQ==
             "verify-full must still check server name on pinned self-signed CA:TRUE cert"
         );
 
+        // C54: CN-only self-signed CA:TRUE cert (no SAN, matching PostgreSQL manual recipe)
+        // succeeds under verify-full for matching CN and rejects mismatching IP/host; wildcard CN
+        // matches one leftmost label and rejects multi-label/bare domain.
+        const TEST_CN_ONLY_LOCALHOST_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBPDCB46ADAgECAhRRaiwqYnIDDC0gti6jQDmdwrP3+DAKBggqhkjOPQQDAjAU
+MRIwEAYDVQQDDAlsb2NhbGhvc3QwHhcNMjYxMjE0MTc0MDEwWhcNMzYxMjEyMTc0
+MDEwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjOPQMB
+BwNCAAQoEBFOYDA1o4qLb9H4WRr6nVjqDr547pBvVYPnghaglTaaPokw7w9+QzSN
+MN5dYfi7bHgCPNHD1OkyFsmK9HfxoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqG
+SM49BAMCA0gAMEUCIQCbuszgy9QzP0rgXLgq8269ePVumy3JIW94GTPFFMnJXQIg
+L3P3Qe0rskmsBp1qxrx4FzVjRR8r6ukJwnk5x87DDyc=
+-----END CERTIFICATE-----
+";
+        const TEST_CN_ONLY_WILDCARD_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBTzCB9aADAgECAhQnAOXcboqZnJHQs6TtXgIA53yy3DAKBggqhkjOPQQDAjAd
+MRswGQYDVQQDDBIqLmV4YW1wbGUuaW50ZXJuYWwwHhcNMjYxMjE0MTc0MDEwWhcN
+MzYxMjEyMTc0MDEwWjAdMRswGQYDVQQDDBIqLmV4YW1wbGUuaW50ZXJuYWwwWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAAQeRr7EQlPr9O0OPuawMKAvAjrB0BBI7htI
+ba7ziVP4YepqDbHylXj6/Xfd65m3mAGFXqEJMDTTZj57fl0U6gCLoxMwETAPBgNV
+HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
+1MR0DI6PZ/mf2hQQTG/w6AIhAJ6Siz6ZNOZwYUKZZ+mJOPS/M05KECTvzi2FrQRL
+6fY4
+-----END CERTIFICATE-----
+";
+        let mut cn_pem = NamedTempFile::new().unwrap();
+        write!(cn_pem, "{TEST_CN_ONLY_LOCALHOST_PEM}").unwrap();
+        let cn_der = parse_single_pem_der(TEST_CN_ONLY_LOCALHOST_PEM);
+        let v_cn_full = build_postgres_cert_verifier(
+            Some(cn_pem.path().to_str().unwrap()),
+            true,
+            Arc::clone(&provider),
+        )
+        .unwrap();
+        assert!(
+            v_cn_full
+                .verify_server_cert(&cn_der, &[], &localhost_name, &[], now)
+                .is_ok(),
+            "verify-full must accept CN-only pinned cert matching CN=localhost"
+        );
+        assert!(
+            v_cn_full
+                .verify_server_cert(&cn_der, &[], &loopback_ip, &[], now)
+                .is_err(),
+            "verify-full must reject CN-only pinned cert when connecting to 127.0.0.1"
+        );
+
+        let mut wc_pem = NamedTempFile::new().unwrap();
+        write!(wc_pem, "{TEST_CN_ONLY_WILDCARD_PEM}").unwrap();
+        let wc_der = parse_single_pem_der(TEST_CN_ONLY_WILDCARD_PEM);
+        let v_wc_full = build_postgres_cert_verifier(
+            Some(wc_pem.path().to_str().unwrap()),
+            true,
+            Arc::clone(&provider),
+        )
+        .unwrap();
+        let good_sub = ServerName::try_from("db.example.internal").unwrap();
+        let deep_sub = ServerName::try_from("a.b.example.internal").unwrap();
+        let bare = ServerName::try_from("example.internal").unwrap();
+        assert!(
+            v_wc_full
+                .verify_server_cert(&wc_der, &[], &good_sub, &[], now)
+                .is_ok()
+        );
+        assert!(
+            v_wc_full
+                .verify_server_cert(&wc_der, &[], &deep_sub, &[], now)
+                .is_err()
+        );
+        assert!(
+            v_wc_full
+                .verify_server_cert(&wc_der, &[], &bare, &[], now)
+                .is_err()
+        );
+
+        // C55: SQLSTATE transient vs permanent classification table.
+        for transient in [
+            "08000", "08006", "53300", "53100", "57P01", "57P02", "57P03", "55P03",
+        ] {
+            assert!(
+                is_transient_pg_sqlstate(transient),
+                "expected {transient} to be classified transient/Unavailable"
+            );
+        }
+        for permanent in ["28000", "28P01", "3D000", "42501", "23505", "42703"] {
+            assert!(
+                !is_transient_pg_sqlstate(permanent),
+                "expected {permanent} to be classified permanent/Database"
+            );
+        }
+
         // Missing or empty sslrootcert must fail closed cleanly.
         assert!(matches!(
             build_rustls_client_config(
@@ -2948,8 +3200,14 @@ CduMkG80nQ==
             .await
             .expect("sslmode=verify-ca with matching CA should succeed against 127.0.0.1");
 
-        // 3. sslmode=verify-full with host=localhost succeeds (CA and SAN DNS:localhost match).
-        let localhost_dsn = base_dsn.replace("@127.0.0.1:", "@localhost:");
+        // 3. sslmode=verify-full with host=localhost&hostaddr=127.0.0.1 succeeds (C57b: pins IPv4
+        // target while checking cert against DNS:localhost regardless of runner DNS ordering).
+        let localhost_dsn = dsn_with_query_params(&base_dsn, "host=localhost&hostaddr=127.0.0.1");
+        assert_eq!(
+            parse_postgres_dsn(&localhost_dsn).unwrap().host_display,
+            "localhost",
+            "expected localhost_dsn to check certificate against localhost"
+        );
         let full_localhost_dsn = dsn_with_query_params(
             &localhost_dsn,
             &format!("sslmode=verify-full&sslrootcert={root_cert}"),
@@ -2961,7 +3219,7 @@ CduMkG80nQ==
         // 4. sslmode=verify-full against 127.0.0.1 FAILS (SAN has DNS:localhost only, no IP).
         let full_ip_dsn = dsn_with_query_params(
             &base_dsn,
-            &format!("sslmode=verify-full&sslrootcert={root_cert}"),
+            &format!("host=127.0.0.1&sslmode=verify-full&sslrootcert={root_cert}"),
         );
         let ip_err = PostgresStore::open_rw(&full_ip_dsn)
             .await
@@ -2988,6 +3246,40 @@ CduMkG80nQ==
                 "expected StorageError::Database for wrong CA under sslmode={mode}, got {bad_err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_schema_setup_fails_within_lock_timeout_on_held_table_lock() {
+        // C56: Holding an ACCESS EXCLUSIVE lock on activity_events causes schema setup to fail
+        // cleanly with StorageError::Unavailable within lock_timeout instead of hanging forever.
+        let dsn = require_live_postgres_dsn();
+        let _store = PostgresStore::open_rw(&dsn).await.unwrap();
+        let parsed = parse_postgres_dsn(&dsn).unwrap();
+        let pool = PostgresStore::build_pool(&parsed).unwrap();
+
+        let mut holder = pool.get().await.unwrap();
+        let hold_tx = holder.transaction().await.unwrap();
+        hold_tx
+            .execute("LOCK TABLE activity_events IN ACCESS EXCLUSIVE MODE", &[])
+            .await
+            .unwrap();
+
+        let mut contender = pool.get().await.unwrap();
+        let started = Instant::now();
+        let err = init_postgres_schema_with_lock_timeout(&mut contender, "500ms")
+            .await
+            .expect_err("schema setup must fail within lock_timeout when table lock is held");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, StorageError::Unavailable(_)),
+            "expected StorageError::Unavailable on 55P03 lock timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "expected lock_timeout failure in <5s, took {elapsed:?}"
+        );
+        let _ = hold_tx.rollback().await;
     }
 
     #[tokio::test]

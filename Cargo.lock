@@ -713,6 +713,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der_derive",
  "flagset",
+ "pem-rfc7468",
  "zeroize",
 ]
 
@@ -1602,6 +1603,15 @@ dependencies = [
  "ttf-parser",
  "unicode-bidi",
  "unicode-normalization",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
 ]
 
 [[package]]
@@ -2587,6 +2597,7 @@ version = "0.10.0"
 dependencies = [
  "chrono",
  "deadpool-postgres",
+ "der",
  "hex",
  "percent-encoding",
  "regex",
@@ -2605,6 +2616,7 @@ dependencies = [
  "tokio-postgres-rustls",
  "tracing",
  "uuid",
+ "x509-cert",
 ]
 
 [[package]]

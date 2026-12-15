@@ -918,13 +918,14 @@ pub(crate) fn plan_retroactive_update(
 
 /// Parse the JSON columns of a stored `telemetry_spans` row, logging a structured warning
 /// (`event = "telemetry_span_json_unreadable"`) on any corrupt or mistyped JSON instead of hiding
-/// corruption silently (C53).
+/// corruption silently (C53). Returns `(attributes, events, resource, replaced_columns)`.
 pub(crate) fn parse_span_json_fields(
     span_row_id: &str,
     attrs_raw: &str,
     events_raw: &str,
     res_raw: &str,
-) -> (Value, Vec<Value>, Value) {
+) -> (Value, Vec<Value>, Value, Vec<&'static str>) {
+    let mut replaced = Vec::new();
     let attributes = match serde_json::from_str::<Value>(attrs_raw) {
         Ok(val @ Value::Object(_)) => val,
         Ok(_) => {
@@ -935,6 +936,7 @@ pub(crate) fn parse_span_json_fields(
                 reason = "expected JSON object",
                 "Stored span attributes_json is not a JSON object; substituting empty object"
             );
+            replaced.push("attributes_json");
             Value::Object(Map::new())
         }
         Err(err) => {
@@ -945,6 +947,7 @@ pub(crate) fn parse_span_json_fields(
                 error = %err,
                 "Stored span attributes_json could not be parsed; substituting empty object"
             );
+            replaced.push("attributes_json");
             Value::Object(Map::new())
         }
     };
@@ -958,6 +961,7 @@ pub(crate) fn parse_span_json_fields(
                 reason = "expected JSON array",
                 "Stored span events_json is not a JSON array; substituting empty array"
             );
+            replaced.push("events_json");
             Vec::new()
         }
         Err(err) => {
@@ -968,6 +972,7 @@ pub(crate) fn parse_span_json_fields(
                 error = %err,
                 "Stored span events_json could not be parsed; substituting empty array"
             );
+            replaced.push("events_json");
             Vec::new()
         }
     };
@@ -981,6 +986,7 @@ pub(crate) fn parse_span_json_fields(
                 reason = "expected JSON object",
                 "Stored span resource_json is not a JSON object; substituting empty object"
             );
+            replaced.push("resource_json");
             Value::Object(Map::new())
         }
         Err(err) => {
@@ -991,10 +997,11 @@ pub(crate) fn parse_span_json_fields(
                 error = %err,
                 "Stored span resource_json could not be parsed; substituting empty object"
             );
+            replaced.push("resource_json");
             Value::Object(Map::new())
         }
     };
-    (attributes, events, resource)
+    (attributes, events, resource, replaced)
 }
 
 #[cfg(test)]
@@ -1521,6 +1528,30 @@ pub(crate) mod tests {
             store.get_scope(scope.scope_id.clone()).await.unwrap(),
             Some(scope)
         );
+    }
+
+    #[test]
+    fn parse_span_json_fields_reports_corrupt_and_mistyped_columns() {
+        let (a, e, r, replaced) = parse_span_json_fields(
+            "t:s",
+            r#"{"k":1}"#,
+            r#"[{"name":"exception"}]"#,
+            r#"{"s":1}"#,
+        );
+        assert!(replaced.is_empty());
+        assert_eq!(a["k"], json!(1));
+        assert_eq!(e.len(), 1);
+        assert_eq!(r["s"], json!(1));
+
+        let (a2, e2, r2, replaced2) =
+            parse_span_json_fields("t:bad", "{truncated", r#"{"not":"array"}"#, "[1,2]");
+        assert_eq!(
+            replaced2,
+            vec!["attributes_json", "events_json", "resource_json"]
+        );
+        assert_eq!(a2, json!({}));
+        assert!(e2.is_empty());
+        assert_eq!(r2, json!({}));
     }
 
     #[tokio::test]

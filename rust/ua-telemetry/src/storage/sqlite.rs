@@ -1420,7 +1420,7 @@ impl SqliteStore {
                         let attrs_raw: String = row.get(21)?;
                         let events_raw: String = row.get(22)?;
                         let res_raw: String = row.get(23)?;
-                        let (attributes, events, resource) =
+                        let (attributes, events, resource, _) =
                             parse_span_json_fields(&span_row_id, &attrs_raw, &events_raw, &res_raw);
                         Ok(TelemetrySpan {
                             span_row_id,
