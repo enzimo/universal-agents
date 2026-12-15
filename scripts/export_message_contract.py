@@ -3075,6 +3075,8 @@ def render_python(registry: dict[str, Any], schemas: dict[str, dict[str, Any]], 
         "            adapter = self._adapter\n"
         "            if adapter is None:\n"
         "                adapter = TypeAdapter(self._factory())\n"
+        "                if not adapter.pydantic_complete:\n"
+        "                    adapter.rebuild(force=True)\n"
         "                self._adapter = adapter\n"
         "            return adapter\n\n"
         "    def validate_python(self, instance: Any, /, **kwargs: Any) -> Any:\n"

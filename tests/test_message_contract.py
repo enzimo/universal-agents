@@ -4472,15 +4472,15 @@ def test_every_generated_wire_model_and_adapter_rebuilds_cleanly() -> None:
     for name, spec in kinds.KINDS.items():
         assert isinstance(spec.body_model, models.LazyTypeAdapter), name
         assert isinstance(spec.body_model, WireValidator), name
-        spec.body_model.build()
+        assert spec.body_model.build().pydantic_complete, f"{name} body adapter did not compile"
         if spec.reply_model is not None:
             assert isinstance(spec.reply_model, models.LazyTypeAdapter), name
             assert isinstance(spec.reply_model, WireValidator), name
-            spec.reply_model.build()
+            assert spec.reply_model.build().pydantic_complete, f"{name} reply adapter did not compile"
     for name, state_spec in kinds.STATE_RECORDS.items():
         assert isinstance(state_spec.body_model, models.LazyTypeAdapter), name
         assert isinstance(state_spec.body_model, WireValidator), name
-        state_spec.body_model.build()
+        assert state_spec.body_model.build().pydantic_complete, f"{name} state adapter did not compile"
 
 
 def test_concurrent_first_use_of_lazy_adapter_and_deferred_model_in_fresh_interpreter() -> None:
