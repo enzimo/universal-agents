@@ -351,8 +351,15 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
 
 
 @pytest.mark.asyncio
-async def test_decision_125_host_join_paths_and_admin_inbox_handlers(tmp_path: Path) -> None:
+async def test_decision_125_host_join_paths_and_admin_inbox_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import nats
+    from runtime_settings import protocol_features
+
+    # Exercise the underlying Decision 125 engine explicitly; default-inactive refusal
+    # is verified in tests/test_phase04_protocol_features_inactive.py.
+    monkeypatch.setattr(protocol_features, "REMOTE_HOSTS_ACTIVE", True)
 
     now = datetime(2026, 12, 14, 18, 0, 0, tzinfo=timezone.utc)
     installation = "inst_d125"

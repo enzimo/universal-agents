@@ -2435,6 +2435,8 @@ variable, stops the start with a message that names it.
 
 ## Remote hosts and host pairing
 
+> **Not yet active in this release:** TLS for non-loopback NATS connections (`tls://`) is active today, but remote host pairing, invites, and remote host joins (Protocol 1.1) are **not yet active** while remote access and custody guards remain unwired. Attempts to approve remote host joins, create invites, or connect unlisted remote hosts are refused cleanly; listing, denying, revoking invites, and retiring stale development hosts remain available.
+
 Worker hosts can run on separate machines — including intermittent hosts such as
 laptops — without giving those machines direct access to the team's databases.
 
@@ -2514,6 +2516,8 @@ signed directional link between two teams on the same installation in
 
 ### Pairing two Universal Agents installations (federation)
 
+> **Not yet active in this release:** Cross-installation federation pairing and cross-installation traffic (Protocol 1.2) are **not yet active** while runtime quota guards remain unwired. Proposals, approvals, invites, and cross-installation frames are refused cleanly; listing, denying, and revoking stale development entries remain available. (Same-installation team links above remain active.)
+
 Two Universal Agents installations connect over a TLS-only leaf link that
 forwards only agreed cross-installation work subjects (`x-<installation>`) and
 blocks direct access to either side's JetStream streams, KV buckets, or system
@@ -2540,6 +2544,8 @@ or with `assistant_cli federation`:
   agent can never approve, deny, create invites, or revoke agreements.
 
 ### Connecting external A2A 1.0 agents
+
+> **Not yet active in this release:** External A2A/ACP peer pairing and external peer traffic (Protocol 1.2) are **not yet active** while runtime external-adapter guards remain unwired. Proposals, approvals, and inbound/outbound external peer traffic are refused cleanly; listing, denying, and revoking stale development entries remain available.
 
 External non-Universal-Agents peers connect through the **A2A 1.0** adapter
 (with the same plugin slot reserved for future coding-agent protocols):

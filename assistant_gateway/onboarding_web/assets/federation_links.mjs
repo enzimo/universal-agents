@@ -11,6 +11,9 @@
 export const FEDERATION_API = "/api/web-chat/federation";
 export const TEAM_LINKS_API = "/api/web-chat/team-links";
 export const EXTERNAL_PEERS_API = "/api/web-chat/external-peers";
+export const FEDERATION_ACTIVE = false;
+export const FEDERATION_INACTIVE_NOTICE =
+  "Cross-installation federation and external peer pairing (Protocol 1.2) are not yet active in this release while runtime quota and external-adapter guards remain unwired.";
 
 export function formatMatchingCode(code) {
   const clean = String(code || "").trim().toUpperCase();
@@ -20,7 +23,10 @@ export function formatMatchingCode(code) {
   return clean || "UNKNOWN";
 }
 
-export function buildFederationCardModel(pairing) {
+export function buildFederationCardModel(
+  pairing,
+  { federationActive = FEDERATION_ACTIVE } = {}
+) {
   const rec = pairing && pairing.recommendation ? pairing.recommendation : null;
   const scope = pairing.approved_scope || pairing.scope || {};
   return {
@@ -29,6 +35,8 @@ export function buildFederationCardModel(pairing) {
     endpoint: String(pairing.peer_endpoint || ""),
     matchingCode: formatMatchingCode(pairing.matching_code),
     state: String(pairing.state || "pending"),
+    approvalEnabled: Boolean(federationActive),
+    inactiveNotice: federationActive ? null : FEDERATION_INACTIVE_NOTICE,
     teams: Array.isArray(scope.teams) ? [...scope.teams] : [],
     peerTeams: Array.isArray(scope.peer_teams) ? [...scope.peer_teams] : [],
     kinds: Array.isArray(scope.kinds) ? [...scope.kinds] : [],
@@ -44,7 +52,10 @@ export function buildFederationCardModel(pairing) {
   };
 }
 
-export function buildExternalPeerCardModel(peer) {
+export function buildExternalPeerCardModel(
+  peer,
+  { federationActive = FEDERATION_ACTIVE } = {}
+) {
   const rec = peer && peer.recommendation ? peer.recommendation : null;
   return {
     peerId: String(peer.peer_id || ""),
@@ -56,6 +67,8 @@ export function buildExternalPeerCardModel(peer) {
     direction: String(peer.direction || "bidirectional"),
     matchingCode: formatMatchingCode(peer.matching_code),
     state: String(peer.state || "pending"),
+    approvalEnabled: Boolean(federationActive),
+    inactiveNotice: federationActive ? null : FEDERATION_INACTIVE_NOTICE,
     teams: Array.isArray(peer.teams) ? [...peer.teams] : [],
     standingTools: Array.isArray(peer.standing_tools) ? [...peer.standing_tools] : [],
     recommendation: rec

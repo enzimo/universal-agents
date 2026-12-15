@@ -6092,16 +6092,25 @@ def _hosts_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
+    from runtime_settings.protocol_features import (
+        REMOTE_HOSTS_INACTIVE_MESSAGE,
+        remote_hosts_active,
+    )
+
+    sub = args.hosts_command
+    if sub in {"approve", "create-invite"} and not remote_hosts_active():
+        print(_json.dumps({"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}, indent=2))
+        raise SystemExit(1)
+
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
     from installation_authority.joins import HostJoinStore, validate_scope_bounds
 
-    cfg = GatewayInstanceConfig.from_yaml(args.config)
-    authority = load_authority_keys(cfg.layout.trust_authority_dir)
+    cfg = GatewayInstanceConfig.load_saved(args.config)
+    authority = load_authority_keys(cfg.layout)
     store = HostJoinStore.open(cfg.layout.trust_authority_dir, authority.installation)
     now = datetime.now(timezone.utc)
     known_teams = frozenset({cfg.manager.team_id})
-    sub = args.hosts_command
     if sub == "list-joins":
         states = [args.status] if args.status else None
         print(_json.dumps(store.list_joins(states=states, now=now), indent=2))
@@ -6165,12 +6174,24 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
+    from runtime_settings.protocol_features import (
+        FEDERATION_INACTIVE_MESSAGE,
+        federation_active,
+    )
+
+    if (
+        (args.command == "federation" and args.federation_command in {"approve", "create-invite", "propose"})
+        or (args.command == "external-peers" and args.external_peers_command in {"approve", "propose"})
+    ) and not federation_active():
+        print(_json.dumps({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}, indent=2))
+        raise SystemExit(1)
+
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
     from installation_authority.federation import FederationStore, validate_federation_scope
 
-    cfg = GatewayInstanceConfig.from_yaml(args.config)
-    authority = load_authority_keys(cfg.layout.trust_authority_dir)
+    cfg = GatewayInstanceConfig.load_saved(args.config)
+    authority = load_authority_keys(cfg.layout)
     store = FederationStore(
         cfg.layout.trust_authority_dir / "federation.json",
         installation=authority.installation,

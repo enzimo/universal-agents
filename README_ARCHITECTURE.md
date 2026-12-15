@@ -10112,6 +10112,8 @@ frames, and adds zero-turn fixed-message reminders:
 
 ## Remote Hosts, Protocol 1.1 Pairing, Remote Access, and Custody Windows
 
+> **Current release status (inactive by default):** Non-loopback NATS TLS enforcement (`tls://`, `transport.tls.*` / `NATS_TLS_*`) is **active today**. Remote host pairing, invites, remote host joins, and renewals of remote hosts are **disabled at admission** (`runtime_settings/protocol_features.py`: `remote_hosts_active() == False`) while the remote access (`access_control/remote_access.py`, `team_services/block_list.py`, `team_services/access_lists.py`) and custody-window (`team_services/custody_renewal.py`, `custom_agents/custody_window_guard.py`) guard modules remain unwired into production worker/service processes. The authority (`installation_authority/service.py`), Gateway Inbox (`website_handlers/host_joins.py`), CLI (`assistant_cli.py hosts`), and advisory tool (`recommend_host_join`) refuse new remote joins, invites, approvals, recommendations, and renewals of previously approved remote hosts cleanly (`event=remote_host_admission_inactive`); read-only listing, denying, revoking invites, and retiring stale dev hosts remain available.
+
 Protocol `1.1` extends Protocol `1.0` additively so worker hosts can run on
 remote machines (including laptops and intermittent hosts) without opening
 direct database connections or widening trust boundaries:
@@ -10165,7 +10167,7 @@ direct database connections or widening trust boundaries:
   never commit stale results. Remote workers coordinate on shared team resources
   through signed `shared_work.claim` and `shared_work.release` requests on
   `svc.team`.
-- **Host pairing, invites, retirement, and Gateway Inbox (`installation_authority/joins.py`, `installation_authority/service.py`, `assistant_gateway/host_joins_client.py`, `assistant_gateway/interactive_apps/website_handlers/host_joins.py`, `assistant_cli/_hosts.py`, `custom_agents/runtime_control_tools.py`):**
+- **Host pairing, invites, retirement, and Gateway Inbox (`installation_authority/joins.py`, `installation_authority/service.py`, `assistant_gateway/host_joins_client.py`, `assistant_gateway/interactive_apps/website_handlers/host_joins.py`, `assistant_gateway/onboarding_web/assets/host_joins.mjs`, `assistant_cli.py`, `custom_tools/providers/runtime_control.py`):**
   Unlisted remote hosts that connect with `host.join` enter a `pending` queue on
   the installation authority with a deterministic 8-character Crockford Base32
   `review_code` (`derive_review_code`) derived from installation, runtime,
@@ -10185,6 +10187,8 @@ direct database connections or widening trust boundaries:
   `tests/host_joins_ui.test.mjs`.
 
 ### Protocol 1.2 Outside Participants: Federation, Team Links, and External Adapters
+
+> **Current release status (federation and external peers inactive by default; same-installation team links active):** Same-installation signed `team_link.<from_team>.<to_team>` delegation (lead/team_services only) is **active today**. Cross-installation federation pairing and external A2A/ACP peer pairing and traffic are **disabled** (`runtime_settings/protocol_features.py`: `federation_active() == False`) while runtime quota (`team_services/federation_quotas.py`) and external-adapter (`external_adapters/a2a.py`) wiring remain incomplete. Proposals, approvals, invites, recommendations, cross-installation frames arriving at `LiveHost.verify`, and inbound/outbound A2A adapter calls are refused cleanly (`event=federation_admission_inactive`, `event=federation_traffic_inactive`); read-only listing and deny/revoke cleanup remain available.
 
 - **Additive Protocol `1.2` message contract (`contracts/messages/v1/`):**
   Extends `state/agreement.schema.json` with optional `contract_sha256`,
