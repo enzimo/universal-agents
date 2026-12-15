@@ -2553,3 +2553,37 @@ External non-Universal-Agents peers connect through the **A2A 1.0** adapter
   worker.
 - Revoking an external peer immediately stops both inbound and outbound A2A
   requests for that peer.
+
+## Team communication topologies
+
+By default, every team uses the **`hub_and_spoke`** topology: TeamLead delegates
+subtasks to workers and talks to people, and workers only report back to
+TeamLead. Administrators can optionally enable additional topologies in
+`agent.allowed_topologies` (always keeping `hub_and_spoke` included), and
+TeamLead chooses which enabled topology applies to each request:
+
+- **`same_type_peers`**: Workers of the same agent type working on the same
+  root request can ask each other direct `input` or `coordination` questions
+  and share verified finding references without waiting for a TeamLead turn.
+  Team services record a metadata-only summary (`colleague_exchange`) so
+  TeamLead knows who coordinated with whom, while message text and finding
+  contents stay between the workers.
+- **`all_peers`**: Any two workers on the same root request (regardless of
+  agent type) can exchange direct `input` or `coordination` questions and
+  answers under the same metadata-only visibility rule.
+- **`nested`**: A worker can delegate bounded subtasks to other workers within
+  limits set by TeamLead (`max_depth`, `max_children`, and optional
+  `allowed_agent_types`). Sub-workers can tighten those limits for their own
+  children, never widen them; delegation chains are checked for cycles and
+  depth limits; and team services verify that a delegating worker holds active
+  custody on its parent task before admitting child subtasks.
+
+**Fixed safety rules in every topology:**
+
+- Workers never contact a person directly (except direct scheduled or system
+  work given to that worker). Under `nested`, any question that requires a
+  person, budget, scope, or setup decision escalates to the top TeamLead.
+- Sideways peer exchanges stay strictly inside one root request and can never
+  request access, budget, scope changes, or outside help.
+- Cross-team and external-agent traffic still passes only through TeamLead and
+  team services.
