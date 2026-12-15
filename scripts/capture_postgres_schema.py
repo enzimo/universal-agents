@@ -520,7 +520,7 @@ def open_all_postgres_stores(
         except Exception as exc:
             errors.append(f"explicit {mod_name}.{attr}: {exc}")
 
-    # 3. Change ledger tables (created via ensure_ledger_tables, not a repository class).
+    # 3. Standalone table initializers (not backed by a repository class).
     try:
         from storage.change_ledger import ensure_ledger_tables
 
@@ -533,6 +533,30 @@ def open_all_postgres_stores(
             errors.append("missing module storage.change_ledger")
     except Exception as exc:
         errors.append(f"storage.change_ledger.ensure_ledger_tables: {exc}")
+
+    try:
+        from storage.operation_outcomes import ensure_outcome_table
+
+        with connect_postgres(dsn) as conn:
+            ensure_outcome_table(conn)
+            conn.commit()
+        opened.append("storage.operation_outcomes.ensure_outcome_table")
+    except ModuleNotFoundError:
+        pass
+    except Exception as exc:
+        errors.append(f"storage.operation_outcomes.ensure_outcome_table: {exc}")
+
+    try:
+        from storage.protocol1_replay_ledger import ensure_replay_ledger_table
+
+        with connect_postgres(dsn) as conn:
+            ensure_replay_ledger_table(conn, POSTGRES)
+            conn.commit()
+        opened.append("storage.protocol1_replay_ledger.ensure_replay_ledger_table")
+    except ModuleNotFoundError:
+        pass
+    except Exception as exc:
+        errors.append(f"storage.protocol1_replay_ledger.ensure_replay_ledger_table: {exc}")
 
     # 4. Lazy archive table in durable_owner_scope_repository (idempotent DDL).
     try:
@@ -744,9 +768,16 @@ out_path.write_text(
         driver_path.unlink(missing_ok=True)
 
 
-def capture_tags(tags: list[str], out_fixture: Path, *, repo: Path = _REPO_ROOT) -> list[str]:
+def capture_tags(
+    tags: list[str],
+    out_fixture: Path,
+    *,
+    repo: Path = _REPO_ROOT,
+    allow_errors: bool = False,
+) -> list[str]:
     """Archive each git tag oldest-first, record its PostgreSQL DDL, and write ``out_fixture``."""
     captures: list[tuple[str, list[str]]] = []
+    all_errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="ua-pg-capture-") as td:
         work = Path(td)
         for tag in tags:
@@ -760,11 +791,21 @@ def capture_tags(tags: list[str], out_fixture: Path, *, repo: Path = _REPO_ROOT)
             subprocess.run(["tar", "-x", "-C", str(tag_dir)], input=archive.stdout, check=True)
             out_json = work / f"capture_{tag}.json"
             data = _capture_checkout_in_subprocess(tag_dir, out_json)
+            tag_errors = list(data.get("errors") or [])
             print(
-                f"{tag}: {len(data['tables'])} tables, {len(data['recorded'])} DDL statements",
+                f"{tag}: {len(data['tables'])} tables, {len(data['recorded'])} DDL statements, {len(tag_errors)} errors",
                 file=sys.stderr,
             )
+            for err in tag_errors:
+                print(f"  [{tag}] ERROR: {err}", file=sys.stderr)
+                all_errors.append(f"[{tag}] {err}")
             captures.append((tag, data["recorded"]))
+
+    if all_errors and not allow_errors:
+        raise RuntimeError(
+            f"Capture encountered {len(all_errors)} store error(s) (pass --allow-errors to ignore):\n"
+            + "\n".join(f"  - {err}" for err in all_errors)
+        )
 
     merged = merge_oldest_first(captures)
     tag_list = " and ".join(tags)
@@ -786,9 +827,18 @@ def main(argv: list[str] | None = None) -> int:
     cap = sub.add_parser("capture", help="capture PostgreSQL DDL from git tags oldest-first")
     cap.add_argument("--tags", nargs="+", required=True, help="git tags ordered oldest-first (e.g. v0.9.4 v0.9.15)")
     cap.add_argument("--out", type=Path, required=True, help="output SQL fixture path")
+    cap.add_argument(
+        "--allow-errors",
+        action="store_true",
+        help="write fixture even if some store initializers failed during capture",
+    )
     args = parser.parse_args(argv)
     if args.command == "capture":
-        merged = capture_tags(list(args.tags), args.out)
+        try:
+            merged = capture_tags(list(args.tags), args.out, allow_errors=bool(args.allow_errors))
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         print(f"Wrote {len(merged)} statements to {args.out}")
     return 0
 

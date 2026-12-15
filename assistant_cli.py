@@ -6089,53 +6089,51 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
 
 
 def _cli_authority_write_unsupported_message(command: str, subcommand: str) -> str:
+    browser_auth_hint = (
+        "While signed in to Web Chat as an administrator, send a same-origin browser request "
+        "(using the session cookie, without Authorization or X-Web-Chat-Session headers) with "
+        "X-UA-Permission-CSRF set to permission_csrf_token from GET /api/web-chat/session"
+    )
     route_hints = {
         ("team-links", "set"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/team-links "
-            "on the running gateway with your web sign-in token and JSON body "
+            f"{browser_auth_hint}: POST /api/web-chat/team-links with JSON body "
             '{"from_team": "...", "to_team": "...", "kinds": ["task.request", "task.result"], "ttl_seconds": 86400}.'
         ),
         ("team-links", "revoke"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/team-links/revoke "
-            "on the running gateway with your web sign-in token and JSON body "
+            f"{browser_auth_hint}: POST /api/web-chat/team-links/revoke with JSON body "
             '{"from_team": "...", "to_team": "..."}.'
         ),
         ("hosts", "deny"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/joins/<join_id>/decision "
-            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+            f"{browser_auth_hint}: POST /api/web-chat/host-joins/<join_id>/decision with JSON body "
+            '{"decision": "deny"}.'
         ),
         ("hosts", "revoke-invite"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/invites/<invite_id>/revoke "
-            "on the running gateway with your web sign-in token."
+            f"{browser_auth_hint}: POST /api/web-chat/host-invites/<invite_id>/revoke."
         ),
         ("hosts", "retire"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/<runtime>/retire "
-            "on the running gateway with your web sign-in token."
+            f"{browser_auth_hint}: POST /api/web-chat/hosts/<runtime>/retire."
         ),
         ("federation", "deny"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/pairings/<pairing_id>/decision "
-            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+            f"{browser_auth_hint}: POST /api/web-chat/federation/pairings/<pairing_id>/decision with JSON body "
+            '{"decision": "deny"}.'
         ),
         ("federation", "revoke"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/peers/<peer>/revoke "
-            "on the running gateway with your web sign-in token."
+            f"{browser_auth_hint}: POST /api/web-chat/federation/peers/<peer>/revoke."
         ),
         ("federation", "revoke-invite"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/invites/<invite_id>/revoke "
-            "on the running gateway with your web sign-in token."
+            f"{browser_auth_hint}: POST /api/web-chat/federation/invites/<invite_id>/revoke."
         ),
         ("external-peers", "deny"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/external-peers/<peer_id>/decision "
-            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+            f"{browser_auth_hint}: POST /api/web-chat/external-peers/<peer_id>/decision with JSON body "
+            '{"decision": "deny"}.'
         ),
         ("external-peers", "revoke"): (
-            "Send an administrator-authenticated HTTP request to POST /api/web-chat/external-peers/<peer_id>/revoke "
-            "on the running gateway with your web sign-in token."
+            f"{browser_auth_hint}: POST /api/web-chat/external-peers/<peer_id>/revoke."
         ),
     }
     next_step = route_hints.get(
         (command, subcommand),
-        "Send an administrator-authenticated HTTP request to the matching /api/web-chat/ endpoint on the running gateway with your web sign-in token.",
+        f"{browser_auth_hint} to the matching /api/web-chat/ endpoint.",
     )
     return (
         "This CLI command cannot modify installation authority state directly on disk "

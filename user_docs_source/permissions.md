@@ -2435,7 +2435,7 @@ variable, stops the start with a message that names it.
 
 ## Remote hosts and host pairing
 
-> **Not yet active in this release:** TLS for non-loopback NATS connections (`tls://`) is active today, but remote hosts (Protocol 1.1) are **not yet active** because workers do not enforce remote access or custody checks yet. Run workers on the same machine as the team. Attempts to approve remote host joins, create invites, or connect unlisted remote hosts are refused cleanly; read-only listing (`assistant_cli hosts list-joins` and `assistant_cli hosts list-invites`) remains available, and cleanup of earlier records runs through the gateway's administrator HTTP routes (`POST /api/web-chat/hosts/joins/<join_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/hosts/invites/<invite_id>/revoke`, and `POST /api/web-chat/hosts/<runtime>/retire`) using your web sign-in token.
+> **Not yet active in this release:** TLS for non-loopback NATS connections (`tls://`) is active today, but remote hosts (Protocol 1.1) are **not yet active** because workers do not enforce remote access or custody checks yet. Run workers on the same machine as the team. Attempts to approve remote host joins, create invites, or connect unlisted remote hosts are refused cleanly; read-only listing (`assistant_cli hosts list-joins` and `assistant_cli hosts list-invites`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/host-joins/<join_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/host-invites/<invite_id>/revoke`, and `POST /api/web-chat/hosts/<runtime>/retire`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
 
 Worker hosts are designed to run on separate machines — including intermittent hosts such as
 laptops — without giving those machines direct access to the team's databases.
@@ -2458,12 +2458,14 @@ CLI write commands for remote hosts are unavailable:
 
 - **Inspect earlier records:** Administrators can list earlier join requests and
   invites with `assistant_cli hosts list-joins`, `assistant_cli hosts list-invites`,
-  or `GET /api/web-chat/hosts/joins`.
-- **Clean up earlier records:** Administrators can deny a pending request,
-  revoke an invite, or retire an earlier host through the gateway's administrator
-  HTTP routes (`POST /api/web-chat/hosts/joins/<join_id>/decision`,
-  `POST /api/web-chat/hosts/invites/<invite_id>/revoke`, or
-  `POST /api/web-chat/hosts/<runtime>/retire`) with their web sign-in token.
+  `GET /api/web-chat/host-joins`, or `GET /api/web-chat/host-invites`.
+- **Clean up earlier records:** While signed in to Web Chat as an administrator,
+  send a same-origin browser request (using the session cookie and
+  `X-UA-Permission-CSRF` from `GET /api/web-chat/session`, as shown under
+  *Linking two teams on the same installation* below) to
+  `POST /api/web-chat/host-joins/<join_id>/decision`,
+  `POST /api/web-chat/host-invites/<invite_id>/revoke`, or
+  `POST /api/web-chat/hosts/<runtime>/retire`.
 - **TeamLead recommendations:** When remote hosts are active, TeamLead can only
   post read-only recommendations (`approve` or `deny` with notes) and can never
   approve, deny, create invites, or retire hosts. In this release,
@@ -2500,16 +2502,29 @@ administrator-approved, and revocable.
 ### Linking two teams on the same installation
 
 By default, messages stay inside their own team. An administrator can create or
-revoke a signed directional link between two teams on the same installation by
-sending an authenticated HTTP request to the running gateway with their web
-sign-in token (CLI write commands for team links are not supported yet; read-only
-listing works with `assistant_cli team-links list` or `GET /api/web-chat/team-links`):
+revoke a signed directional link between two teams on the same installation from
+a signed-in administrator's Web Chat browser session (these write routes require
+the browser session cookie, a same-origin `Origin`, and the `X-UA-Permission-CSRF`
+header from `GET /api/web-chat/session`; token headers are refused with HTTP 403,
+and CLI write commands are not supported yet). Read-only listing works with
+`assistant_cli team-links list` or `GET /api/web-chat/team-links`:
 
-- **Create or update a link:** Send `POST /api/web-chat/team-links` with JSON body
-  `{"from_team": "<source-team>", "to_team": "<target-team>", "kinds": ["task.request", "task.result"], "ttl_seconds": 86400}`.
-- **Revoke a link:** Send `POST /api/web-chat/team-links/revoke` with JSON body
-  `{"from_team": "<source-team>", "to_team": "<target-team>"}`. Revocation
-  immediately blocks new cross-team messages.
+- **Create or update a link:** Open the browser console while signed in to Web
+  Chat as an administrator and run:
+
+  ```javascript
+  const s = await (await fetch('/api/web-chat/session')).json();
+  await fetch('/api/web-chat/team-links', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-UA-Permission-CSRF': s.permission_csrf_token },
+    body: JSON.stringify({ from_team: '<source-team>', to_team: '<target-team>', kinds: ['task.request', 'task.result'], ttl_seconds: 86400 }),
+  });
+  ```
+
+- **Revoke a link:** From the same signed-in Web Chat browser console, send
+  `POST /api/web-chat/team-links/revoke` with `X-UA-Permission-CSRF: s.permission_csrf_token`
+  and JSON body `{"from_team": "<source-team>", "to_team": "<target-team>"}`.
+  Revocation immediately blocks new cross-team messages.
 - Only each team's lead (or `team_services`) can send delegated work across a
   team link; workers never talk directly across teams.
 - Access-control messages (`access.request`, `access.decision`) never travel
@@ -2517,7 +2532,7 @@ listing works with `assistant_cli team-links list` or `GET /api/web-chat/team-li
 
 ### Pairing two Universal Agents installations (federation — not yet active in this release)
 
-> **Not yet active in this release:** Cross-installation federation pairing and cross-installation traffic (Protocol 1.2) are **not yet active** because runtime quota checks are not enabled yet. Keep work within this installation (same-installation team links above remain active). Proposals, approvals, invites, and cross-installation frames are refused cleanly; read-only listing (`assistant_cli federation list` and `assistant_cli federation list-invites`) remains available, and cleanup of earlier records runs through the gateway's administrator HTTP routes (`POST /api/web-chat/federation/pairings/<pairing_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/federation/peers/<peer>/revoke`, and `POST /api/web-chat/federation/invites/<invite_id>/revoke`) using your web sign-in token.
+> **Not yet active in this release:** Cross-installation federation pairing and cross-installation traffic (Protocol 1.2) are **not yet active** because runtime quota checks are not enabled yet. Keep work within this installation (same-installation team links above remain active). Proposals, approvals, invites, and cross-installation frames are refused cleanly; read-only listing (`assistant_cli federation list` and `assistant_cli federation list-invites`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/federation/pairings/<pairing_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/federation/peers/<peer>/revoke`, and `POST /api/web-chat/federation/invites/<invite_id>/revoke`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
 
 Two Universal Agents installations are designed to connect over a TLS-only leaf
 link that forwards only agreed cross-installation work subjects (`x-<installation>`)
@@ -2533,8 +2548,8 @@ commands are unavailable:
   quotas (`messages_per_hour`, `max_queued_bytes`, `max_dead_letter_copies`).
 - **List or clean up earlier records:** List earlier records with
   `assistant_cli federation list` or `assistant_cli federation list-invites`, and
-  revoke or deny earlier records through the gateway administrator HTTP routes
-  listed in the notice above.
+  revoke or deny earlier records from a signed-in administrator's Web Chat browser
+  session using the routes in the notice above.
 - **TeamLead recommendations:** When federation is active, TeamLead can only
   attach advisory `approve` or `deny` notes and can never approve, deny, create
   invites, or revoke agreements. In this release, `recommend_federation_link` is
@@ -2542,7 +2557,7 @@ commands are unavailable:
 
 ### Connecting external A2A 1.0 agents (not yet active in this release)
 
-> **Not yet active in this release:** External A2A/ACP peer pairing and external peer traffic (Protocol 1.2) are **not yet active** because external adapters are not enabled yet. Keep work within this installation. Proposals, approvals, and inbound/outbound external peer traffic are refused cleanly; read-only listing (`assistant_cli external-peers list`) remains available, and cleanup of earlier records runs through the gateway's administrator HTTP routes (`POST /api/web-chat/external-peers/<peer_id>/decision` with `{"decision": "deny"}` and `POST /api/web-chat/external-peers/<peer_id>/revoke`) using your web sign-in token.
+> **Not yet active in this release:** External A2A/ACP peer pairing and external peer traffic (Protocol 1.2) are **not yet active** because external adapters are not enabled yet. Keep work within this installation. Proposals, approvals, and inbound/outbound external peer traffic are refused cleanly; read-only listing (`assistant_cli external-peers list`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/external-peers/<peer_id>/decision` with `{"decision": "deny"}` and `POST /api/web-chat/external-peers/<peer_id>/revoke`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
 
 External non-Universal-Agents peers are designed to connect through the **A2A 1.0**
 adapter (with the same plugin slot reserved for future coding-agent protocols).
@@ -2556,8 +2571,9 @@ commands are unavailable:
   local person's authority token, and reach only TeamLead — never directly to a
   worker.
 - Earlier external peer records can be listed with `assistant_cli external-peers list`
-  or revoked through `POST /api/web-chat/external-peers/<peer_id>/revoke` with
-  an administrator web sign-in token.
+  or revoked from a signed-in administrator's Web Chat browser session via
+  `POST /api/web-chat/external-peers/<peer_id>/revoke` with `X-UA-Permission-CSRF`
+  from `GET /api/web-chat/session`.
 
 ## Team communication topologies
 

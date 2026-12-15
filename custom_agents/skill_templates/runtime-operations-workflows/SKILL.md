@@ -172,9 +172,10 @@ refused at admission — do not call `recommend_host_join` or
 Administrators can still list earlier requests with `assistant_cli hosts
 list-joins`, `assistant_cli hosts list-invites`, `assistant_cli federation
 list`, `assistant_cli federation list-invites`, and `assistant_cli
-external-peers list`, and same-installation team links remain active through the
-gateway's administrator HTTP routes (`POST /api/web-chat/team-links` and
-`POST /api/web-chat/team-links/revoke` with an administrator web sign-in token;
+external-peers list`, and same-installation team links remain active from a
+signed-in administrator's Web Chat browser session (`POST /api/web-chat/team-links`
+and `POST /api/web-chat/team-links/revoke` with the browser session cookie and
+`X-UA-Permission-CSRF` from `GET /api/web-chat/session`;
 `assistant_cli team-links list` lists current links).
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"

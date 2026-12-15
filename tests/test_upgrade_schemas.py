@@ -432,8 +432,10 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
 
 
 def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driver(tmp_path: Path):
-    """C34: verify in the hermetic suite that every PostgreSQL initializer used by the live
-    upgrade test imports cleanly and runs without error (no missing classes like ChangeLedger)."""
+    """C34 + C39: verify in the hermetic suite that every PostgreSQL initializer imports and opens
+    cleanly, that upgrading the replayed 0.9 fixture produces the exact fresh 0.10 column set for
+    every shared table, and that no storage/*.py module containing CREATE TABLE is silently skipped."""
+    import psycopg
     from psycopg.conninfo import make_conninfo
     from scripts.capture_postgres_schema import open_all_postgres_stores, recording_psycopg_driver
     from storage.change_ledger import ensure_ledger_tables
@@ -451,25 +453,75 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
     )
     assert "search_path=ua_upg09_hermetic" in scoped
 
-    with recording_psycopg_driver() as state:
+    # 1. Fresh 0.10 schema open
+    with recording_psycopg_driver() as fresh_state:
         opened, errors = open_all_postgres_stores(
             scoped,
-            artifacts_dir=str(tmp_path / "artifacts"),
-            logger=logging.getLogger("test.pg_upgrade_hermetic"),
+            artifacts_dir=str(tmp_path / "fresh_artifacts"),
+            logger=logging.getLogger("test.pg_upgrade_fresh"),
             strict=True,
         )
     assert errors == []
     assert len(opened) >= 35
     assert "storage.change_ledger.ensure_ledger_tables" in opened
-    assert "changed_fields" in state.tables_cols.get("change_ledger", set())
-    assert "knowledge_page_search" in state.tables_cols
+    assert "changed_fields" in fresh_state.tables_cols.get("change_ledger", set())
+    assert "knowledge_page_search" in fresh_state.tables_cols
+
+    # 2. C39: Upgraded 0.9 -> 0.10 schema must match fresh 0.10 column sets for every shared table
+    fixture_statements = read_schema_statements(POSTGRES_FIXTURE)
+    with recording_psycopg_driver() as upgraded_state:
+        with psycopg.connect(scoped) as conn:
+            for stmt in fixture_statements:
+                conn.execute(stmt)
+        fixture_tables = set(upgraded_state.tables_cols)
+        _opened_upg, errors_upg = open_all_postgres_stores(
+            scoped,
+            artifacts_dir=str(tmp_path / "upgraded_artifacts"),
+            logger=logging.getLogger("test.pg_upgrade_seeded"),
+            strict=True,
+        )
+    assert errors_upg == []
+    shared_tables = sorted(fixture_tables & set(fresh_state.tables_cols))
+    assert len(shared_tables) >= 125
+    mismatches: dict[str, tuple[set[str], set[str]]] = {}
+    for table in shared_tables:
+        missing = fresh_state.tables_cols[table] - upgraded_state.tables_cols[table]
+        extra = upgraded_state.tables_cols[table] - fresh_state.tables_cols[table]
+        if missing or extra:
+            mismatches[table] = (missing, extra)
+    assert mismatches == {}, f"Upgraded 0.9->0.10 PostgreSQL columns differ from fresh 0.10: {mismatches}"
+
+    # 3. C39: Every storage/*.py module containing CREATE TABLE must be opened directly or explicitly
+    # accounted for as a helper whose tables another opened store creates (so new stores aren't silently skipped).
+    opened_modules = {".".join(name.split(".")[:2]) for name in opened}
+    transitive_or_doc_modules = {
+        "storage.db_locks",  # docstring example only
+        "storage.runtime_snapshot_maintenance",  # offline repair helper (capture-only)
+        "storage.schedule_occurrences",  # called by schedule_repository
+        "storage.sqlite_connection",  # docstring/SQLite helper
+        "storage.table_columns",  # docstring example only
+        "storage.team_late_work_sql",  # called by team_custody_repository
+        "storage.team_steering_sql",  # called by team_custody_repository
+        "storage.thread_record_sql",  # called by runtime_state_repository
+        "storage.work_ledger_sql",  # called by runtime_state_repository
+    }
+    storage_dir = POSTGRES_FIXTURE.parents[3] / "storage"
+    ddl_modules = {
+        f"storage.{py.stem}"
+        for py in sorted(storage_dir.glob("*.py"))
+        if "CREATE TABLE" in py.read_text(encoding="utf-8").upper()
+    }
+    unaccounted = sorted(ddl_modules - opened_modules - transitive_or_doc_modules)
+    assert unaccounted == [], (
+        f"New storage modules with CREATE TABLE are not covered by open_all_postgres_stores: {unaccounted}"
+    )
 
 
 @pytest.mark.live
 @pytest.mark.postgres
 def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
-    """Phase 0.5 / C10 / C34: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL
-    and verify every current 0.10 PostgreSQL store upgrades it cleanly in place."""
+    """Phase 0.5 / C10 / C34 / C39: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL,
+    open every 0.10 store initializer, and compare every shared table's columns against a fresh 0.10 schema."""
     dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_DSN")
     if not dsn:
         pytest.skip("LIVE_TEST_POSTGRES_DSN or POSTGRES_DSN is required for live PostgreSQL upgrade tests")
@@ -478,34 +530,61 @@ def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
     from psycopg.conninfo import make_conninfo
     from scripts.capture_postgres_schema import open_all_postgres_stores
 
-    schema = f"ua_upg09_{secrets.token_hex(6)}"
-    scoped_dsn = make_conninfo(dsn, options=f"-csearch_path={schema}")
+    token = secrets.token_hex(6)
+    upgraded_schema = f"ua_upg09_{token}"
+    fresh_schema = f"ua_fresh10_{token}"
+    upgraded_dsn = make_conninfo(dsn, options=f"-csearch_path={upgraded_schema}")
+    fresh_dsn = make_conninfo(dsn, options=f"-csearch_path={fresh_schema}")
     statements = read_schema_statements(POSTGRES_FIXTURE)
     with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute(f"CREATE SCHEMA {schema}")
+        admin.execute(f"CREATE SCHEMA {upgraded_schema}")
+        admin.execute(f"CREATE SCHEMA {fresh_schema}")
     try:
-        with psycopg.connect(scoped_dsn) as conn:
+        with psycopg.connect(upgraded_dsn) as conn:
             for stmt in statements:
                 conn.execute(stmt)
             conn.commit()
-        opened, errors = open_all_postgres_stores(
-            scoped_dsn,
-            artifacts_dir=str(tmp_path / "artifacts"),
+        opened_upg, errors_upg = open_all_postgres_stores(
+            upgraded_dsn,
+            artifacts_dir=str(tmp_path / "upgraded_artifacts"),
             logger=logging.getLogger("test.pg_upgrade"),
             strict=True,
         )
-        assert errors == []
-        assert "storage.change_ledger.ensure_ledger_tables" in opened
-        with psycopg.connect(scoped_dsn) as conn:
-            cols = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = %s AND table_name = 'change_ledger'",
-                    (schema,),
+        assert errors_upg == []
+        assert "storage.change_ledger.ensure_ledger_tables" in opened_upg
+
+        _opened_fresh, errors_fresh = open_all_postgres_stores(
+            fresh_dsn,
+            artifacts_dir=str(tmp_path / "fresh_artifacts"),
+            logger=logging.getLogger("test.pg_fresh"),
+            strict=True,
+        )
+        assert errors_fresh == []
+
+        def _schema_columns(schema_name: str) -> dict[str, set[str]]:
+            result: dict[str, set[str]] = {}
+            with psycopg.connect(dsn) as conn:
+                rows = conn.execute(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = %s",
+                    (schema_name,),
                 ).fetchall()
-            }
-            assert "changed_fields" in cols
+            for table_name, column_name in rows:
+                result.setdefault(str(table_name), set()).add(str(column_name))
+            return result
+
+        upg_cols = _schema_columns(upgraded_schema)
+        fresh_cols = _schema_columns(fresh_schema)
+        assert "changed_fields" in upg_cols.get("change_ledger", set())
+        shared = sorted(set(upg_cols) & set(fresh_cols))
+        assert len(shared) >= 125
+        mismatches = {
+            t: (fresh_cols[t] - upg_cols[t], upg_cols[t] - fresh_cols[t])
+            for t in shared
+            if fresh_cols[t] != upg_cols[t]
+        }
+        assert mismatches == {}, f"Live PostgreSQL upgraded columns differ from fresh 0.10: {mismatches}"
     finally:
         with psycopg.connect(dsn, autocommit=True) as admin:
-            admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            admin.execute(f"DROP SCHEMA IF EXISTS {upgraded_schema} CASCADE")
+            admin.execute(f"DROP SCHEMA IF EXISTS {fresh_schema} CASCADE")

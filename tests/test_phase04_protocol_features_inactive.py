@@ -646,12 +646,15 @@ def test_real_cli_commands_refuse_inactive_admission_before_config_load_and_supp
     cfg_path = cfg.save()
     host_keys.ensure_authority_keys(cfg.layout, "inst_cli_d1")
 
-    # C30 + C35: Direct-file CLI write commands (retire, deny, revoke, team-links set/revoke) refuse cleanly
-    # with concrete gateway administrator HTTP route next steps instead of editing authority files behind
-    # the running authority's back and printing 'ok'.
+    # C30 + C35 + C38: Direct-file CLI write commands (retire, deny, revoke, team-links set/revoke) refuse
+    # cleanly with verified gateway administrator HTTP route next steps and browser-session CSRF instructions.
     for argv, expected_route in (
         (["hosts", "retire", "--config", str(cfg_path), "worker-1"], "POST /api/web-chat/hosts/<runtime>/retire"),
-        (["hosts", "deny", "--config", str(cfg_path), "join_1"], "POST /api/web-chat/hosts/joins/<join_id>/decision"),
+        (["hosts", "deny", "--config", str(cfg_path), "join_1"], "POST /api/web-chat/host-joins/<join_id>/decision"),
+        (
+            ["hosts", "revoke-invite", "--config", str(cfg_path), "hinv_1"],
+            "POST /api/web-chat/host-invites/<invite_id>/revoke",
+        ),
         (
             ["team-links", "set", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
             "POST /api/web-chat/team-links",
@@ -678,6 +681,9 @@ def test_real_cli_commands_refuse_inactive_admission_before_config_load_and_supp
         assert out["outcome"] == "not_allowed"
         assert "running installation authority" in out["message"].lower()
         assert expected_route in out["message"]
+        assert "X-UA-Permission-CSRF" in out["message"]
+        assert "web sign-in token" not in out["message"].lower()
+        assert "bearer" not in out["message"].lower()
 
     for argv in (
         ["hosts", "list-joins", "--config", str(cfg_path)],
@@ -738,14 +744,71 @@ def test_docs_and_skill_template_truthfully_document_inactive_status() -> None:
     assert "/audience/team" in agents_md
     assert "never approve, deny, create invites, or retire hosts" in agents_md
 
-    # C30 + C33 + C35: Plain language (no 'unwired' jargon), real HTTP routes, and no refused CLI write commands in docs
+    # C30 + C33 + C35 + C38: Plain language, real browser-session CSRF instructions, no refused CLI writes,
+    # and every documented /api/web-chat/... method+path verified against WebsiteGatewayApplication's route table.
+    import re as _re
+
     assert "not yet active" in perms_md.lower()
     assert "POST /api/web-chat/team-links" in perms_md
     assert "POST /api/web-chat/team-links/revoke" in perms_md
     assert "POST /api/web-chat/team-links" in skill_md
     assert "POST /api/web-chat/team-links/revoke" in skill_md
+    assert "X-UA-Permission-CSRF" in perms_md
+    assert "X-UA-Permission-CSRF" in skill_md
     assert "running authority API" not in perms_md
     assert "running authority API" not in skill_md
+    assert "web sign-in token" not in perms_md.lower()
+    assert "web sign-in token" not in skill_md.lower()
+
+    # Extract actual (METHOD, path) routes from WebsiteGatewayApplication in website.py
+    website_src = (
+        REPO_ROOT / "assistant_gateway" / "interactive_apps" / "website.py"
+    ).read_text(encoding="utf-8")
+    actual_routes = {
+        (method, path)
+        for method, path in _re.findall(
+            r'\(\s*"(GET|POST|PUT|DELETE|PATCH)"\s*,\s*"(/api/web-chat/[^"]+)"',
+            website_src,
+        )
+    }
+    assert ("GET", "/api/web-chat/session") in actual_routes
+    assert ("POST", "/api/web-chat/host-joins/{join_id}/decision") in actual_routes
+    assert ("POST", "/api/web-chat/host-invites/{invite_id}/revoke") in actual_routes
+
+    # Check every (METHOD, /api/web-chat/...) referenced in CLI hints, permissions.md remote/federation section, and SKILL.md
+    import assistant_cli as _cli
+
+    cli_hint_texts = [
+        _cli._cli_authority_write_unsupported_message(cmd, sub)
+        for cmd, sub in (
+            ("team-links", "set"),
+            ("team-links", "revoke"),
+            ("hosts", "deny"),
+            ("hosts", "revoke-invite"),
+            ("hosts", "retire"),
+            ("federation", "deny"),
+            ("federation", "revoke"),
+            ("federation", "revoke-invite"),
+            ("external-peers", "deny"),
+            ("external-peers", "revoke"),
+        )
+    ]
+    perms_remote_section = perms_md[perms_md.index("## Remote hosts and host pairing") :]
+    route_ref_re = _re.compile(r"\b(GET|POST|PUT|DELETE|PATCH)\s+(/api/web-chat/[A-Za-z0-9_/<>{}-]+)")
+    checked_refs: set[tuple[str, str]] = set()
+    for label, text in (
+        ("assistant_cli hints", "\n".join(cli_hint_texts)),
+        ("permissions.md", perms_remote_section),
+        ("SKILL.md", skill_md),
+    ):
+        for method, raw_path in route_ref_re.findall(text):
+            normalized_path = _re.sub(r"<([^>]+)>", r"{\1}", raw_path).rstrip(".,;:")
+            checked_refs.add((method, normalized_path))
+            assert (method, normalized_path) in actual_routes, (
+                f"{label} references nonexistent route {method} {normalized_path!r}"
+            )
+    assert len(checked_refs) >= 12
+
     for refused_cli in (
         "assistant_cli team-links set",
         "assistant_cli team-links revoke",
