@@ -27,8 +27,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 
 /// Exact 1 MiB HTTP body cap matching Python's `ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES`.
 pub const ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES: usize = 1_048_576;
@@ -38,6 +38,8 @@ pub const CONVERSATION_PROGRESS_ROOT_LOOKUP_HOURS: i64 = 24;
 const DEFAULT_MANAGER_NAMED_AGENT_TYPE: &str = "TeamArchitect";
 const SSE_CHANNEL_CAPACITY: usize = 64;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum time `serve_http` waits for open connections to drain after shutdown is signalled (C62).
+const HTTP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TEAM_WIDE_EXCLUDED_ACTIVITY_TYPES: &[&str] = &["thinking"];
 
@@ -120,18 +122,27 @@ pub struct AppState {
     pub auth: CollectorAuth,
     pub metrics: Mutex<CollectorMetrics>,
     pub broadcaster: SseBroadcaster,
+    sse_shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
     pub fn new(config: CollectorRuntimeConfig, store: TelemetryStore) -> Self {
         let auth = CollectorAuth::from_runtime_config(&config);
+        let (sse_shutdown_tx, _) = watch::channel(false);
         Self {
             config,
             store,
             auth,
             metrics: Mutex::new(CollectorMetrics::default()),
             broadcaster: SseBroadcaster::new(),
+            sse_shutdown_tx,
         }
+    }
+
+    /// Signal all open SSE streams to terminate cleanly (called automatically by `serve_http` on
+    /// shutdown, C62).
+    pub fn close_sse_streams(&self) {
+        let _ = self.sse_shutdown_tx.send(true);
     }
 
     fn record_ingest(&self, inserted: usize, received: usize) {
@@ -212,25 +223,62 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Serve the HTTP router on `listener` until `shutdown` signals `true`.
+/// Serve the HTTP router on `listener` until `shutdown` signals `true`, terminating open SSE
+/// streams immediately and capping total post-signal drain time (C62).
 pub async fn serve_http(
     state: Arc<AppState>,
     listener: TcpListener,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let sse_state = Arc::clone(&state);
     let router = build_router(state);
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            if *shutdown.borrow() {
-                return;
-            }
-            while shutdown.changed().await.is_ok() {
-                if *shutdown.borrow() {
-                    break;
+    let (drain_tx, mut drain_rx) = watch::channel(false);
+    let mut serve_fut = Box::pin(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                if *drain_rx.borrow() {
+                    return;
                 }
+                while drain_rx.changed().await.is_ok() {
+                    if *drain_rx.borrow() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    let wait_shutdown = async {
+        if *shutdown.borrow() {
+            return;
+        }
+        while shutdown.changed().await.is_ok() {
+            if *shutdown.borrow() {
+                break;
             }
-        })
-        .await
+        }
+    };
+
+    tokio::select! {
+        res = &mut serve_fut => return res,
+        () = wait_shutdown => {}
+    }
+
+    // End every open SSE stream so axum's graceful shutdown drains cleanly instead of hanging,
+    // and enforce a hard upper bound in case a non-SSE peer keeps a socket open (C62).
+    sse_state.close_sse_streams();
+    let _ = drain_tx.send(true);
+    match tokio::time::timeout(HTTP_SHUTDOWN_DRAIN_TIMEOUT, serve_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!(
+                event = "http_shutdown_drain_timeout",
+                timeout_secs = HTTP_SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "HTTP server exceeded graceful drain timeout; closing remaining connections"
+            );
+            Ok(())
+        }
+    }
 }
 
 async fn auth_middleware(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
@@ -440,19 +488,24 @@ fn is_terminal_stage_str(stage: &str) -> bool {
     TaskActivityStage::from_db_str(stage).is_some_and(|s| s.is_terminal())
 }
 
+/// Collect agents in first-seen insertion order (matching Python's dict insertion order, C64b).
 fn list_agents(events: &[TaskActivityEvent]) -> Vec<CollectorAgentView> {
-    let mut agents: BTreeMap<String, CollectorAgentView> = BTreeMap::new();
+    let mut agents: Vec<CollectorAgentView> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
-    let ensure_agent = |agents: &mut BTreeMap<String, CollectorAgentView>,
+    let ensure_agent = |agents: &mut Vec<CollectorAgentView>,
+                        index_by_id: &mut HashMap<String, usize>,
                         agent_id: Option<&str>,
                         name: Option<&str>,
                         named_agent_type: Option<&str>,
                         is_team_lead: bool|
-     -> Option<String> {
+     -> Option<usize> {
         let stable_id = agent_id.map(str::trim).filter(|s| !s.is_empty())?;
-        let entry = agents
-            .entry(stable_id.to_string())
-            .or_insert_with(|| CollectorAgentView {
+        let idx = if let Some(&existing) = index_by_id.get(stable_id) {
+            existing
+        } else {
+            let new_idx = agents.len();
+            agents.push(CollectorAgentView {
                 agent_id: stable_id.to_string(),
                 name: name.map(str::to_string),
                 named_agent_type: named_agent_type.map(str::to_string),
@@ -469,6 +522,10 @@ fn list_agents(events: &[TaskActivityEvent]) -> Vec<CollectorAgentView> {
                 latest_activity_type: None,
                 active_task_ids: BTreeSet::new(),
             });
+            index_by_id.insert(stable_id.to_string(), new_idx);
+            new_idx
+        };
+        let entry = &mut agents[idx];
         if let Some(n) = name.filter(|s| !s.is_empty()) {
             entry.name = Some(n.to_string());
         }
@@ -476,12 +533,13 @@ fn list_agents(events: &[TaskActivityEvent]) -> Vec<CollectorAgentView> {
             entry.named_agent_type = Some(t.to_string());
         }
         entry.is_team_lead = entry.is_team_lead || is_team_lead;
-        Some(stable_id.to_string())
+        Some(idx)
     };
 
     for event in events {
-        let mgr_id = ensure_agent(
+        let mgr_idx = ensure_agent(
             &mut agents,
+            &mut index_by_id,
             event.manager_agent_id.as_deref(),
             event.manager_name.as_deref(),
             Some(DEFAULT_MANAGER_NAMED_AGENT_TYPE),
@@ -489,8 +547,9 @@ fn list_agents(events: &[TaskActivityEvent]) -> Vec<CollectorAgentView> {
         );
         let emitter_is_lead = event.manager_agent_id.is_some()
             && event.agent_id.as_deref() == event.manager_agent_id.as_deref();
-        let emitter_id = ensure_agent(
+        let emitter_idx = ensure_agent(
             &mut agents,
+            &mut index_by_id,
             event.agent_id.as_deref(),
             event.agent_name.as_deref(),
             event.named_agent_type.as_deref(),
@@ -503,28 +562,33 @@ fn list_agents(events: &[TaskActivityEvent]) -> Vec<CollectorAgentView> {
             .filter(|s| !s.is_empty())
             .or_else(|| event.task_id.as_deref().filter(|s| !s.is_empty()));
 
-        for id in [mgr_id, emitter_id].into_iter().flatten() {
-            if let Some(agent) = agents.get_mut(&id) {
-                agent.last_seen_at = Some(event.created_at.clone());
-                agent.latest_stage = Some(event.stage.as_str().to_string());
-                agent.latest_activity_type = Some(event.activity_type.as_str().to_string());
-                if let Some(tid) = task_id {
-                    if event.stage.is_terminal() {
-                        agent.active_task_ids.remove(tid);
-                    } else {
-                        agent.active_task_ids.insert(tid.to_string());
-                    }
+        for idx in [mgr_idx, emitter_idx].into_iter().flatten() {
+            let agent = &mut agents[idx];
+            agent.last_seen_at = Some(event.created_at.clone());
+            agent.latest_stage = Some(event.stage.as_str().to_string());
+            agent.latest_activity_type = Some(event.activity_type.as_str().to_string());
+            if let Some(tid) = task_id {
+                if event.stage.is_terminal() {
+                    agent.active_task_ids.remove(tid);
+                } else {
+                    agent.active_task_ids.insert(tid.to_string());
                 }
             }
         }
     }
 
-    let mut out: Vec<CollectorAgentView> = agents.into_values().collect();
-    for agent in &mut out {
+    for agent in &mut agents {
         let active_count = agent.active_task_ids.len();
         agent.is_executing = active_count > 0;
         agent.has_execution_capacity = active_count == 0;
     }
+    agents
+}
+
+/// Stable sort matching Python `sorted(items, key=lambda item: (item.is_team_lead is not True, item.name or ""))`
+/// so ties preserve first-seen insertion order (C64b).
+fn sorted_agent_refs(agents: &[CollectorAgentView]) -> Vec<&CollectorAgentView> {
+    let mut out: Vec<&CollectorAgentView> = agents.iter().collect();
     out.sort_by(|a, b| {
         (!a.is_team_lead, a.name.as_deref().unwrap_or(""))
             .cmp(&(!b.is_team_lead, b.name.as_deref().unwrap_or("")))
@@ -880,7 +944,12 @@ fn build_team_summary(
         .collect();
     let spawned_slice = &spawned_all[spawned_all.len().saturating_sub(12)..];
 
-    let active_workers: Vec<Value> = active_agents
+    let mut sorted_active = active_agents.clone();
+    sorted_active.sort_by(|a, b| {
+        (!a.is_team_lead, a.name.as_deref().unwrap_or(""))
+            .cmp(&(!b.is_team_lead, b.name.as_deref().unwrap_or("")))
+    });
+    let active_workers: Vec<Value> = sorted_active
         .iter()
         .map(|status| {
             json!({
@@ -956,8 +1025,8 @@ async fn build_admin_payload(state: &AppState) -> Result<Value, StorageError> {
     let task_states = build_task_states(state, &events);
     let objective_states = build_objective_states(&events);
 
-    let agent_views: Vec<Value> = agents
-        .iter()
+    let agent_views: Vec<Value> = sorted_agent_refs(&agents)
+        .into_iter()
         .map(|status| {
             let per_agent: Vec<Value> = events
                 .iter()
@@ -1308,22 +1377,40 @@ async fn handle_admin_health(State(state): State<Arc<AppState>>) -> Response {
 
 type SseBoxStream = Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
 
-fn make_sse_response(rx: broadcast::Receiver<String>) -> Response {
-    let initial = tokio_stream::once(Ok::<SseEvent, Infallible>(
-        SseEvent::default().data(r#"{"type":"ready"}"#),
-    ));
-    let updates = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(payload) => Some(Ok(SseEvent::default().data(payload))),
-        Err(BroadcastStreamRecvError::Lagged(_)) => {
-            let payload = json!({
-                "type": "refresh",
-                "timestamp": format_utc_iso(Utc::now()),
-            })
-            .to_string();
-            Some(Ok(SseEvent::default().data(payload)))
-        }
-    });
-    let stream: SseBoxStream = Box::pin(initial.chain(updates));
+enum SseSignal {
+    Event(SseEvent),
+    Shutdown,
+}
+
+fn make_sse_response(
+    rx: broadcast::Receiver<String>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response {
+    let stream: SseBoxStream = if *shutdown_rx.borrow() {
+        Box::pin(tokio_stream::empty())
+    } else {
+        let initial = tokio_stream::once(Ok::<SseEvent, Infallible>(
+            SseEvent::default().data(r#"{"type":"ready"}"#),
+        ));
+        let updates = BroadcastStream::new(rx).filter_map(|item| match item {
+            Ok(payload) => Some(SseSignal::Event(SseEvent::default().data(payload))),
+            Err(BroadcastStreamRecvError::Lagged(_)) => {
+                let payload = json!({
+                    "type": "refresh",
+                    "timestamp": format_utc_iso(Utc::now()),
+                })
+                .to_string();
+                Some(SseSignal::Event(SseEvent::default().data(payload)))
+            }
+        });
+        let shutdown_stream = WatchStream::new(shutdown_rx)
+            .filter_map(|stopped| stopped.then_some(SseSignal::Shutdown));
+        let live = updates.merge(shutdown_stream).map_while(|sig| match sig {
+            SseSignal::Event(ev) => Some(Ok(ev)),
+            SseSignal::Shutdown => None,
+        });
+        Box::pin(initial.chain(live))
+    };
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(SSE_KEEPALIVE_INTERVAL))
         .into_response();
@@ -1334,12 +1421,12 @@ fn make_sse_response(rx: broadcast::Receiver<String>) -> Response {
 
 async fn handle_user_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.broadcaster.subscribe_user();
-    make_sse_response(rx)
+    make_sse_response(rx, state.sse_shutdown_tx.subscribe())
 }
 
 async fn handle_admin_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx = state.broadcaster.subscribe_admin();
-    make_sse_response(rx)
+    make_sse_response(rx, state.sse_shutdown_tx.subscribe())
 }
 
 async fn handle_user_page() -> Html<String> {
@@ -2165,5 +2252,134 @@ mod tests {
             .expect("serve_http must exit promptly on shutdown")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_http_closes_open_sse_streams_and_shuts_down_promptly() {
+        // C62: An open /api/stream/user EventSource must receive EOF and serve_http must finish
+        // promptly when shutdown fires, rather than hanging on open SSE connections.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_dir, state) = test_state(100).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+
+        let handle = tokio::spawn(serve_http(state, listener, rx));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /api/stream/user HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer user-token\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        // Read until the initial ready SSE frame arrives.
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let n = tokio::time::timeout_at(ready_deadline, stream.read(&mut chunk))
+                .await
+                .expect("timed out waiting for SSE ready frame")
+                .unwrap();
+            assert!(n > 0, "SSE stream closed before ready frame");
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if text.contains(r#"{"type":"ready"}"#) {
+                assert!(text.starts_with("HTTP/1.1 200 OK"));
+                break;
+            }
+        }
+
+        // Trigger shutdown while the SSE client is still connected: client must reach EOF and
+        // serve_http must return within 2 seconds.
+        tx.send(true).unwrap();
+
+        let eof_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut tail = Vec::new();
+        tokio::time::timeout_at(eof_deadline, stream.read_to_end(&mut tail))
+            .await
+            .expect("SSE client did not observe EOF after shutdown")
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("serve_http hung on open SSE connection during shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn team_summary_picks_first_seen_manager_and_breaks_worker_ties_by_insertion_order() {
+        // C64b: Match Python dict insertion order when two managers appear (e.g. lead takeover).
+        let (_dir, state) = test_state(100).await;
+        let app = build_router(Arc::clone(&state));
+
+        let mut e1 = mk_event(
+            "evt-mgr-1",
+            TaskActivityType::TaskStarted,
+            TaskActivityStage::Running,
+            "Started by Zoe",
+            "2026-04-22T12:00:00+00:00",
+            1,
+        );
+        e1.manager_agent_id = Some("mgr-z".into());
+        e1.manager_name = Some("Zoe".into());
+        e1.agent_id = Some("w-2".into());
+        e1.agent_name = Some("Worker".into());
+
+        let mut e2 = mk_event(
+            "evt-mgr-2",
+            TaskActivityType::Resumed,
+            TaskActivityStage::Running,
+            "Takeover by Alice",
+            "2026-04-22T12:01:00+00:00",
+            2,
+        );
+        e2.manager_agent_id = Some("mgr-a".into());
+        e2.manager_name = Some("Alice".into());
+        e2.agent_id = Some("w-1".into());
+        e2.agent_name = Some("Worker".into());
+
+        state
+            .store
+            .upsert_activity_events(vec![e1, e2])
+            .await
+            .unwrap();
+
+        let summary = read_body_json(
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/user/team-summary")
+                    .header("authorization", "Bearer user-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        // First-seen manager ("Zoe", mgr-z) wins over alphabetically earlier "Alice" (mgr-a).
+        assert_eq!(summary["team"]["manager_agent_id"], json!("mgr-z"));
+        assert_eq!(summary["team"]["manager_name"], json!("Zoe"));
+        // Workers with identical name ("Worker") keep first-seen order (w-2 before w-1).
+        let worker_ids: Vec<&str> = summary["team"]["active_workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["name"] == json!("Worker"))
+            .map(|w| w["agent_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(worker_ids, vec!["w-2", "w-1"]);
+    }
+
+    #[test]
+    fn embedded_favicon_matches_canonical_onboarding_asset() {
+        // C64c: Keep the crate-local favicon copy byte-identical to the canonical asset.
+        let canonical =
+            include_bytes!("../../../assistant_gateway/onboarding_web/assets/favicon.ico");
+        assert_eq!(FAVICON_ICO_BYTES, canonical);
     }
 }

@@ -1645,17 +1645,11 @@ impl SqliteStore {
         cutoff_iso: String,
         limit: usize,
     ) -> Result<Vec<String>, StorageError> {
-        let tbl = table.table_name();
-        let pk = table.pk_column();
+        let sql = table.fetch_expired_sql(SqlDialect::Sqlite);
         let lim = limit.max(1) as i64;
         self.readers
             .with_conn(move |conn| {
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT {pk} FROM {tbl} WHERE created_at < ?1 \
-                         ORDER BY created_at ASC, {pk} ASC LIMIT ?2"
-                    ))
-                    .map_err(map_sql_err)?;
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
                 let rows = stmt
                     .query_map(rusqlite::params![cutoff_iso, lim], |row| {
                         row.get::<_, String>(0)
@@ -3296,8 +3290,12 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_expired_pks_uses_created_at_index_without_temp_sort() {
-        // C58: Every RetentionTable must satisfy fetch_expired_pks via a (created_at, pk) index
-        // without full table scans or temporary B-tree sorting.
+        // C58/C63: Every RetentionTable must satisfy the exact shared fetch_expired_sql query via
+        // a created_at index without a full table scan or full-table temp B-tree sort.
+        // `activity_events` reuses the existing 0.9/0.10 idx_activity_events_created_at (created_at
+        // DESC) so upgrades avoid building a second created_at index, allowing SQLite's bounded
+        // tie-break `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`; the 3 new tables have covering
+        // `(created_at, pk)` indexes and must emit zero TEMP B-TREE clauses.
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("retention_plan.db");
         let _store = SqliteStore::open_rw(&db_path).await.unwrap();
@@ -3305,10 +3303,9 @@ mod tests {
 
         for table in crate::storage::RetentionTable::ALL {
             let tbl = table.table_name();
-            let pk = table.pk_column();
             let sql = format!(
-                "EXPLAIN QUERY PLAN SELECT {pk} FROM {tbl} WHERE created_at < ?1 \
-                 ORDER BY created_at ASC, {pk} ASC LIMIT ?2"
+                "EXPLAIN QUERY PLAN {}",
+                table.fetch_expired_sql(SqlDialect::Sqlite)
             );
             let mut stmt = conn.prepare(&sql).unwrap();
             let plans: Vec<String> = stmt
@@ -3330,8 +3327,14 @@ mod tests {
             );
             assert!(
                 !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
-                "Unexpected temp B-tree sort for {tbl}: {joined}"
+                "Unexpected full temp B-tree sort for {tbl}: {joined}"
             );
+            if table != crate::storage::RetentionTable::ActivityEvents {
+                assert!(
+                    !joined.contains("TEMP B-TREE"),
+                    "Unexpected temp B-tree for {tbl}: {joined}"
+                );
+            }
         }
     }
 }

@@ -2437,17 +2437,10 @@ impl PostgresStore {
         cutoff_iso: String,
         limit: usize,
     ) -> Result<Vec<String>, StorageError> {
-        let tbl = table.table_name();
-        let pk = table.pk_column();
+        let sql = table.fetch_expired_sql(SqlDialect::Postgres);
         let lim = limit.max(1) as i64;
         let client = self.get_client().await?;
-        let stmt = client
-            .prepare_cached(&format!(
-                "SELECT {pk} FROM {tbl} WHERE created_at < $1 \
-                 ORDER BY created_at ASC, {pk} ASC LIMIT $2"
-            ))
-            .await
-            .map_err(map_pg_err)?;
+        let stmt = client.prepare_cached(&sql).await.map_err(map_pg_err)?;
         let rows = client
             .query(&stmt, &[&cutoff_iso, &lim])
             .await

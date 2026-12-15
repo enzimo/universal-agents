@@ -195,7 +195,6 @@ pub fn canonical_schema_sql(dialect: SqlDialect) -> String {
     ingest_seq {int64}
 );
 CREATE INDEX IF NOT EXISTS idx_activity_events_created_at ON activity_events(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_activity_events_created_pk ON activity_events(created_at, activity_event_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_team_id ON activity_events(team_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_top_level_task_id ON activity_events(top_level_task_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_objective_id ON activity_events(objective_id);
@@ -557,6 +556,20 @@ impl RetentionTable {
             Self::TelemetryActions => "action_event_id",
             Self::TelemetrySpans => "span_row_id",
         }
+    }
+
+    /// Canonical `fetch_expired_pks` SQL shared by SQLite, PostgreSQL, and the EXPLAIN plan test (C63).
+    pub fn fetch_expired_sql(self, dialect: SqlDialect) -> String {
+        let tbl = self.table_name();
+        let pk = self.pk_column();
+        let (p1, p2) = match dialect {
+            SqlDialect::Sqlite => ("?1", "?2"),
+            SqlDialect::Postgres => ("$1", "$2"),
+        };
+        format!(
+            "SELECT {pk} FROM {tbl} WHERE created_at < {p1} \
+             ORDER BY created_at ASC, {pk} ASC LIMIT {p2}"
+        )
     }
 }
 

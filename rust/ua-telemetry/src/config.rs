@@ -383,6 +383,32 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
+fn validate_dashboard_url_path(field_name: &str, path: &str) -> Result<(), ConfigError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed != path {
+        return Err(ConfigError::InvalidManifest(format!(
+            "{field_name} must be a non-empty path starting with '/' and without surrounding whitespace"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | '*' | '?' | '#'))
+    {
+        return Err(ConfigError::InvalidManifest(format!(
+            "{field_name} must be a fixed literal path without wildcards, braces, query, fragment, or whitespace"
+        )));
+    }
+    let reserved = ["/healthz", "/api", "/v1"];
+    for prefix in reserved {
+        if trimmed == prefix || trimmed.starts_with(&format!("{prefix}/")) {
+            return Err(ConfigError::InvalidManifest(format!(
+                "{field_name} ('{trimmed}') conflicts with reserved route prefix '{prefix}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn has_non_empty(opt: &Option<String>) -> bool {
     opt.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
 }
@@ -425,14 +451,11 @@ fn validate_manifest(manifest: &ActivityCollectorRuntimeManifestV1) -> Result<()
             "bind_port must be between 1 and 65535".into(),
         ));
     }
-    if !manifest.user_url_path.starts_with('/') || manifest.user_url_path.trim().is_empty() {
+    validate_dashboard_url_path("user_url_path", &manifest.user_url_path)?;
+    validate_dashboard_url_path("admin_url_path", &manifest.admin_url_path)?;
+    if manifest.user_url_path == manifest.admin_url_path {
         return Err(ConfigError::InvalidManifest(
-            "user_url_path must be a non-empty path starting with '/'".into(),
-        ));
-    }
-    if !manifest.admin_url_path.starts_with('/') || manifest.admin_url_path.trim().is_empty() {
-        return Err(ConfigError::InvalidManifest(
-            "admin_url_path must be a non-empty path starting with '/'".into(),
+            "user_url_path and admin_url_path must be distinct".into(),
         ));
     }
     if manifest.batch_max_events == 0 || manifest.batch_max_events > 1_000 {
@@ -869,5 +892,37 @@ mod tests {
             err.to_string(),
             "ACTIVITY_COLLECTOR_USER_TOKEN or ACTIVITY_COLLECTOR_USER_TOKEN_FILE must be set to run the activity collector."
         );
+    }
+
+    #[test]
+    fn refuses_wildcard_reserved_or_duplicate_dashboard_paths() {
+        // C64a: Invalid dashboard paths must fail with ConfigError::InvalidManifest instead of
+        // panicking in axum::Router::route or bypassing exact-path auth classification.
+        for bad in [
+            "/team/{name}",
+            "/team/*",
+            "/healthz",
+            "/api",
+            "/api/user/team-summary",
+            "/v1/traces",
+            "/user?x=1",
+            " /user",
+        ] {
+            let mut obj = base_manifest_obj();
+            obj["user_url_path"] = json!(bad);
+            let err = parse_and_verify_manifest(&signed_manifest(obj)).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidManifest(_)),
+                "expected InvalidManifest for user_url_path='{bad}', got {err:?}"
+            );
+        }
+
+        let mut dup = base_manifest_obj();
+        dup["user_url_path"] = json!("/dashboard");
+        dup["admin_url_path"] = json!("/dashboard");
+        assert!(matches!(
+            parse_and_verify_manifest(&signed_manifest(dup)),
+            Err(ConfigError::InvalidManifest(_))
+        ));
     }
 }
