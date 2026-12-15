@@ -348,7 +348,7 @@ def _append_page_status_findings(
         )
 
 
-def _summarize_health(
+def summarize_knowledge_health(
     pages: list[KnowledgePageDetailPayload],
     *,
     space: ExportSpace,
@@ -805,7 +805,7 @@ class GatewayKnowledgeHealthAndExport:
         person_id = str(context.canonical_user_id or "").strip()
         stop_event = threading.Event()
         return await _run_off_loop(
-            lambda: _summarize_health(
+            lambda: summarize_knowledge_health(
                 active_details,
                 space=space,
                 now=self._now(),

@@ -69,10 +69,15 @@ start none of them, and nothing runs on a schedule except the nightly check of
 on candidates that are published.
 
 The real-browser probes (`tests/test_*_browser.py`, such as
-`tests/test_broker_card_browser.py` for the broker cards in Web Chat) are
+`tests/test_broker_card_browser.py` for the broker cards in Web Chat, and
+`node tests/knowledge_workspace_browser_probe.mjs` for `/knowledge`) are
 opt-in and run in no workflow, because they need Node Playwright with Chromium
-on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` before tagging a
-release that touches Web Chat or the broker's pages.
+on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` (and
+`node tests/knowledge_workspace_browser_probe.mjs`) before tagging a release
+that touches Web Chat, the broker's pages, or the standalone Knowledge
+workspace. When editing `knowledge_ui/`, rebuild the committed static bundle
+and freshness manifest with `npm --prefix knowledge_ui run build` (verified in
+CI by the `knowledge-ui` job and locally by `python3 scripts/check_knowledge_bundle.py`).
 
 Before pushing, run the tests the change affects and the static checks locally,
 as `AGENTS.md` asks; the git hooks in `.githooks` run the personal-details check

@@ -722,7 +722,7 @@ export function QuietMarkdownEditor({
             type="button"
             className="kb-btn kb-btn-sm"
             disabled={!inTable}
-            title={inTable ? "Add a row below" : "Place the cursor in a table"}
+            aria-describedby={!inTable ? "kb-table-bar-hint" : undefined}
             onClick={() => editor.chain().focus().addRowAfter().run()}
           >
             + Row
@@ -731,13 +731,7 @@ export function QuietMarkdownEditor({
             type="button"
             className="kb-btn kb-btn-sm"
             disabled={!inTable || toolbarState.inTableHeader}
-            title={
-              !inTable
-                ? "Place the cursor in a table"
-                : toolbarState.inTableHeader
-                  ? "Cannot remove the table header row"
-                  : "Remove current table row"
-            }
+            aria-describedby={!inTable || toolbarState.inTableHeader ? "kb-table-bar-hint" : undefined}
             onClick={() => editor.chain().focus().deleteRow().run()}
           >
             - Row
@@ -746,7 +740,7 @@ export function QuietMarkdownEditor({
             type="button"
             className="kb-btn kb-btn-sm"
             disabled={!inTable}
-            title={inTable ? "Add a column after" : "Place the cursor in a table"}
+            aria-describedby={!inTable ? "kb-table-bar-hint" : undefined}
             onClick={() => editor.chain().focus().addColumnAfter().run()}
           >
             + Column
@@ -755,7 +749,7 @@ export function QuietMarkdownEditor({
             type="button"
             className="kb-btn kb-btn-sm"
             disabled={!inTable}
-            title={inTable ? "Remove current column" : "Place the cursor in a table"}
+            aria-describedby={!inTable ? "kb-table-bar-hint" : undefined}
             onClick={() => editor.chain().focus().deleteColumn().run()}
           >
             - Column
@@ -764,11 +758,22 @@ export function QuietMarkdownEditor({
             type="button"
             className="kb-btn kb-btn-sm kb-btn-danger"
             disabled={!inTable}
-            title={inTable ? "Delete this table" : "Place the cursor in a table"}
+            aria-describedby={!inTable ? "kb-table-bar-hint" : undefined}
             onClick={() => editor.chain().focus().deleteTable().run()}
           >
             Delete table
           </button>
+          <span
+            id="kb-table-bar-hint"
+            className={`kb-ed-table-hint${inTable && !toolbarState.inTableHeader ? " is-idle" : ""}`}
+            data-testid="table-bar-hint"
+          >
+            {!inTable
+              ? "Place the cursor in a table"
+              : toolbarState.inTableHeader
+                ? "Header row cannot be removed"
+                : "Place the cursor in a table"}
+          </span>
         </div>
       ) : null}
 

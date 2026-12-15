@@ -39,11 +39,16 @@ from assistant_gateway.application.workspace_text_presentation import (  # noqa:
 )
 from access_control import safe_open  # noqa: E402
 from assistant_gateway.interactive_apps.website_support import (  # noqa: E402
-    _KNOWLEDGE_ASSET_MAX_BYTES,
-    _KNOWLEDGE_ASSETS_PREFIX,
-    _KNOWLEDGE_CSP,
-    _KNOWLEDGE_WORKSPACE_ROUTE,
+    KNOWLEDGE_ASSET_MAX_BYTES,
+    KNOWLEDGE_ASSETS_PREFIX,
+    KNOWLEDGE_WORKSPACE_ROUTE,
+    knowledge_asset_headers,
+    knowledge_shell_headers,
     parse_knowledge_asset_request,
+)
+from knowledge_base.exporter import (  # noqa: E402
+    ExportSizeLimitError,
+    KnowledgeExportError,
 )
 from assistant_gateway.onboarding_web import provider_test as provider_test_runtime  # noqa: E402
 from custom_agents.agent_catalog import get_onboarding_agent_catalog  # noqa: E402
@@ -55,6 +60,7 @@ EXPORT_FILENAME = "universal_agents_onboarding_appearance.json"
 CHAT_ASSET_FILENAME = "chat.html"
 WEB_CHAT_SESSION_COOKIE = "ua_web_chat_session"
 WEB_CHAT_PREVIEW_SESSION = "dev-preview-session"
+WEB_CHAT_PREVIEW_CSRF_TOKEN = "dev-preview-csrf-token"
 WEB_CHAT_APPEARANCE_ROUTE = "/api/web-chat/appearance"
 WEB_CHAT_PREVIEW_SESSION_KEY = "website:web-chat:dev"
 WEB_CHAT_PREVIEW_CONVERSATION_ID = "dev-preview"
@@ -116,6 +122,7 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         directory: str | None = None,
         export_dir: str | None = None,
         knowledge_bundle_dir: str | None = None,
+        knowledge_state: preview_knowledge.PreviewKnowledgeState | None = None,
         **kwargs: object,
     ) -> None:
         self.export_dir = (
@@ -126,6 +133,11 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
             Path(knowledge_bundle_dir).expanduser().resolve()
             if knowledge_bundle_dir
             else asset_base / "knowledge_app"
+        )
+        self._knowledge_state = (
+            knowledge_state
+            if knowledge_state is not None
+            else preview_knowledge.PreviewKnowledgeState()
         )
         super().__init__(*args, directory=directory, **kwargs)
 
@@ -191,10 +203,10 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 return
             self._write_preview_workspace_content()
             return
-        if route in {_KNOWLEDGE_WORKSPACE_ROUTE, _KNOWLEDGE_WORKSPACE_ROUTE + "/"}:
+        if route in {KNOWLEDGE_WORKSPACE_ROUTE, KNOWLEDGE_WORKSPACE_ROUTE + "/"}:
             self._serve_knowledge_workspace_shell()
             return
-        if route.startswith(_KNOWLEDGE_ASSETS_PREFIX + "/"):
+        if route.startswith(KNOWLEDGE_ASSETS_PREFIX + "/"):
             self._serve_knowledge_workspace_asset(route)
             return
         if route == preview_knowledge.KNOWLEDGE_PREFIX + "/export":
@@ -760,7 +772,7 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
                 "permanent_token_required": False,
                 "permanent_token_status": "complete",
                 "enrollment_label": "",
-                "permission_csrf_token": "dev-preview-csrf-token",
+                "permission_csrf_token": WEB_CHAT_PREVIEW_CSRF_TOKEN,
             },
             headers=headers,
         )
@@ -992,18 +1004,14 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
     # The preview signs in as an administrator, who may open the Status page;
     # its report is an all-clear with no findings.
     def _preview_knowledge_state(self) -> preview_knowledge.PreviewKnowledgeState:
-        state = getattr(self.server, "preview_knowledge_state", None)
-        if state is None:
-            state = preview_knowledge.PreviewKnowledgeState()
-            setattr(self.server, "preview_knowledge_state", state)
-        return state
+        return self._knowledge_state
 
     def _serve_knowledge_workspace_shell(self) -> None:
         try:
             body = safe_open.read_bytes(
                 self.knowledge_bundle_dir,
                 ("index.html",),
-                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+                max_bytes=KNOWLEDGE_ASSET_MAX_BYTES,
             )
         except safe_open.UnsafePath:
             msg = (
@@ -1020,15 +1028,14 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", _KNOWLEDGE_CSP)
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        for key, value in knowledge_shell_headers().items():
+            if key.lower() != "cache-control":
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
     def _serve_knowledge_workspace_asset(self, route: str) -> None:
-        asset_path = route.removeprefix(_KNOWLEDGE_ASSETS_PREFIX + "/")
+        asset_path = route.removeprefix(KNOWLEDGE_ASSETS_PREFIX + "/")
         parsed = parse_knowledge_asset_request(self.path, asset_path)
         if parsed is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
@@ -1038,19 +1045,24 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
             data = safe_open.read_bytes(
                 self.knowledge_bundle_dir,
                 parts,
-                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+                max_bytes=KNOWLEDGE_ASSET_MAX_BYTES,
             )
         except safe_open.UnsafePath:
             self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
             return
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in knowledge_asset_headers(content_type).items():
+            if key.lower() != "cache-control":
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
+
+    def _require_preview_session_key(self, raw_session_key: object) -> bool:
+        if str(raw_session_key or "").strip():
+            return True
+        self._write_json_error(HTTPStatus.BAD_REQUEST, "session_key is required.")
+        return False
 
     def _write_preview_knowledge_export(self) -> None:
         """Build and return a preview Knowledge export ZIP archive."""
@@ -1059,9 +1071,30 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
             self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
             return
         query = urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query)
-        zip_bytes, headers = preview_knowledge.answer_export(
-            query, state=self._preview_knowledge_state()
-        )
+        if not self._require_preview_session_key((query.get("session_key") or [""])[0]):
+            return
+        try:
+            zip_bytes, headers = preview_knowledge.answer_export(
+                query, state=self._preview_knowledge_state()
+            )
+        except ExportSizeLimitError as exc:
+            self._write_json(
+                {
+                    "status": "refused",
+                    "error": {"code": "export_too_large", "message": str(exc)},
+                },
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+        except KnowledgeExportError as exc:
+            self._write_json(
+                {
+                    "status": "refused",
+                    "error": {"code": "export_failed", "message": str(exc)},
+                },
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
+            )
+            return
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(zip_bytes)))
@@ -1077,9 +1110,13 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         if not self._web_chat_session_valid():
             self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
             return
+        query = urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query)
+        if route != f"{preview_knowledge.KNOWLEDGE_PREFIX}/access":
+            if not self._require_preview_session_key((query.get("session_key") or [""])[0]):
+                return
         payload = preview_knowledge.answer_get(
             route,
-            urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query),
+            query,
             state=self._preview_knowledge_state(),
         )
         if payload is None:
@@ -1096,8 +1133,16 @@ class PreviewRequestHandler(SimpleHTTPRequestHandler):
         if not self._web_chat_session_valid():
             self._write_json_error(HTTPStatus.UNAUTHORIZED, "Web Chat session is invalid or expired.")
             return
+        if self.headers.get("X-UA-Permission-CSRF") != WEB_CHAT_PREVIEW_CSRF_TOKEN:
+            self._write_json_error(
+                HTTPStatus.FORBIDDEN,
+                "Missing or invalid permission CSRF token.",
+            )
+            return
         body = self._read_json_payload("knowledge change")
         if body is None:
+            return
+        if not self._require_preview_session_key(body.get("session_key")):
             return
         answered = preview_knowledge.answer_post(
             route, body, state=self._preview_knowledge_state()
@@ -1685,6 +1730,7 @@ def build_handler(
 ) -> type[PreviewRequestHandler]:
     """Return a request handler bound to the preview asset directory."""
 
+    knowledge_state = preview_knowledge.PreviewKnowledgeState()
     return partial(
         PreviewRequestHandler,
         directory=str(asset_root.resolve()),
@@ -1694,6 +1740,7 @@ def build_handler(
             if knowledge_bundle_dir
             else None
         ),
+        knowledge_state=knowledge_state,
     )  # type: ignore[return-value]
 
 

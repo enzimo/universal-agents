@@ -295,7 +295,7 @@ async def test_knowledge_shell_and_assets_csp_headers_and_traversal_safety(
             assert shell.headers["X-Content-Type-Options"] == "nosniff"
             assert shell.headers["X-Frame-Options"] == "DENY"
             csp = shell.headers["Content-Security-Policy"]
-            assert csp == website_support._KNOWLEDGE_CSP
+            assert csp == website_support.KNOWLEDGE_CSP
             parsed_csp = {
                 part.split(" ", 1)[0]: part.split(" ", 1)[1]
                 for part in (segment.strip() for segment in csp.split(";"))
@@ -1808,3 +1808,207 @@ async def test_wiki_health_caps_findings_and_bounds_link_cache_targets(tmp_path:
     assert service._link_scan_cached_targets <= 40
     assert service._link_scan_cached_targets == sum(len(v) for v in service._link_scan_cache.values())
     assert len(service._link_scan_cache) == 2  # 2 * 15 = 30 <= 40 (3 * 15 = 45 would exceed 40)
+
+
+@pytest.mark.asyncio
+async def test_committed_knowledge_bundle_served_by_gateway_and_licenses_complete(
+    tmp_path: Path,
+) -> None:
+    """Verify the real committed `/knowledge` bundle serves cleanly through gateway routes (C12, C14, C75, C84)."""
+
+    from scripts.check_knowledge_bundle import REPO_ROOT, verify_knowledge_bundle
+
+    # 1. Freshness manifest matches current knowledge_ui source + lockfile and committed bundle (C12).
+    assert verify_knowledge_bundle(REPO_ROOT) == []
+
+    bundle_root = website_support.KNOWLEDGE_APP_ASSET_ROOT
+    assert (bundle_root / "index.html").is_file()
+    assert (bundle_root / "THIRD_PARTY_LICENSES.txt").is_file()
+
+    site = _build_site(tmp_path / "real_bundle")
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        shell = await client.get("/knowledge")
+        assert shell.status == 200
+        assert shell.content_type == "text/html"
+        assert shell.headers["Cache-Control"] == "no-store"
+        assert shell.headers["Content-Security-Policy"] == website_support.KNOWLEDGE_CSP
+        shell_html = await shell.text()
+        # C75.3: Mermaid stays strictly lazy-loaded (not preloaded by index.html).
+        assert "mermaid-vendor.js" not in shell_html
+
+        # C14: Every /knowledge-assets/ URL referenced by index.html and emitted CSS loads cleanly.
+        html_refs = sorted(set(re.findall(r"/knowledge-assets/[^\"')]+", shell_html)))
+        assert html_refs, "Expected /knowledge-assets/ references in built index.html"
+        css_urls = [u for u in html_refs if u.endswith(".css")]
+        assert css_urls, "Expected emitted CSS asset in built index.html"
+        for url in html_refs:
+            resp = await client.get(url)
+            assert resp.status == 200, f"Failed to load {url}: status={resp.status}"
+            assert resp.headers["Cache-Control"] == "no-store"
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+            if url.endswith(".css"):
+                css_text = await resp.text()
+                # C75.1: Zero legacy .woff/.ttf URLs remain in the emitted stylesheet.
+                assert not re.search(
+                    r"url\([^)]*\.(?:woff|ttf)(?:[?#][^)]*)?\)", css_text, re.IGNORECASE
+                )
+                font_refs = sorted(
+                    set(re.findall(r"/knowledge-assets/[^\"')]+\.woff2", css_text))
+                )
+                assert len(font_refs) == 20, f"Expected 20 KaTeX woff2 fonts, found {len(font_refs)}"
+                for font_url in font_refs:
+                    font_resp = await client.get(font_url)
+                    assert font_resp.status == 200, font_url
+                    assert font_resp.content_type == "font/woff2"
+
+        # C14: Every committed file under knowledge_app/ (except index.html) passes the allowlist.
+        expected_mime = {
+            ".js": "application/javascript",
+            ".css": "text/css",
+            ".woff2": "font/woff2",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+            ".txt": "text/plain",
+        }
+        bundle_files = sorted(p for p in bundle_root.rglob("*") if p.is_file())
+        assert any(p.name == "mermaid-vendor.js" for p in bundle_files)
+        for file_path in bundle_files:
+            rel = file_path.relative_to(bundle_root).as_posix()
+            if rel == "index.html":
+                continue
+            resp = await client.get(f"/knowledge-assets/{rel}")
+            assert resp.status == 200, f"Bundle file rejected by /knowledge-assets/: {rel}"
+            assert resp.content_type == expected_mime[file_path.suffix.lower()], rel
+
+        # C75.2, C84: THIRD_PARTY_LICENSES.txt includes full license text for every bundled package.
+        licenses_resp = await client.get("/knowledge-assets/THIRD_PARTY_LICENSES.txt")
+        assert licenses_resp.status == 200
+        licenses_text = await licenses_resp.text()
+        entries = re.findall(r"^([^\n]+ \d[^\n]* \([^\n]+\))\n-+\n", licenses_text, re.MULTILINE)
+        assert len(entries) >= 50, f"Expected >= 50 bundled license entries, got {len(entries)}"
+        single_line_entries = re.findall(
+            r"^([^\n]+)\n-+\nLicense: [^\n]+(?:\n\n|\Z)", licenses_text, re.MULTILINE
+        )
+        assert single_line_entries == [], (
+            f"Bundled packages missing license text in THIRD_PARTY_LICENSES.txt: {single_line_entries}"
+        )
+
+
+def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preview server matches gateway rules for slugification, session_key, CSRF, export errors, and history (C101)."""
+
+    from http.server import ThreadingHTTPServer
+    from urllib import error as urllib_error, request as urllib_request
+
+    from scripts import preview_knowledge, run_onboarding_aesthetic_preview as preview_srv
+
+    handler = preview_srv.build_handler(
+        asset_root=preview_srv.DEFAULT_ASSET_ROOT,
+        knowledge_bundle_dir=website_support.KNOWLEDGE_APP_ASSET_ROOT,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    cookie = f"{preview_srv.WEB_CHAT_SESSION_COOKIE}={preview_srv.WEB_CHAT_PREVIEW_SESSION}"
+    csrf = preview_srv.WEB_CHAT_PREVIEW_CSRF_TOKEN
+    sk = preview_srv.WEB_CHAT_PREVIEW_SESSION_KEY
+
+    def _req(
+        path: str,
+        *,
+        method: str = "GET",
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, bytes]:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req_headers = {"Cookie": cookie, **(headers or {})}
+        if data is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib_request.Request(f"{base}{path}", data=data, headers=req_headers, method=method)
+        try:
+            with urllib_request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read()
+        except urllib_error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    try:
+        # 1. Missing session_key on reads, exports, and changes returns 400 (except /access).
+        assert _req("/api/web-chat/knowledge/access")[0] == 200
+        status_read, body_read = _req("/api/web-chat/knowledge/pages?space=team")
+        assert status_read == 400 and b"session_key is required." in body_read
+        status_exp, body_exp = _req("/api/web-chat/knowledge/export?format=markdown&space=team")
+        assert status_exp == 400 and b"session_key is required." in body_exp
+
+        # 2. Missing CSRF header on changes returns 403; missing session_key in body returns 400.
+        status_no_csrf, _ = _req(
+            "/api/web-chat/knowledge/pages/team",
+            method="POST",
+            payload={"session_key": sk, "title": "Release Notes", "page": "Release Notes", "body": "Hi"},
+        )
+        assert status_no_csrf == 403
+        status_no_sk, body_no_sk = _req(
+            "/api/web-chat/knowledge/pages/team",
+            method="POST",
+            payload={"title": "Release Notes", "page": "Release Notes", "body": "Hi"},
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_no_sk == 400 and b"session_key is required." in body_no_sk
+
+        # 3. Spaced page name slugifies cleanly and subsequent exports succeed (C101.1).
+        status_create, body_create = _req(
+            "/api/web-chat/knowledge/pages/team",
+            method="POST",
+            payload={
+                "session_key": sk,
+                "title": "Release Notes",
+                "page": "Release Notes",
+                "body": "Notes body.",
+            },
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_create == 200
+        created = json.loads(body_create.decode("utf-8"))
+        assert created["page"]["page"] == "release-notes"
+
+        status_save, _ = _req(
+            "/api/web-chat/knowledge/pages/team/release-notes/save",
+            method="POST",
+            payload={"session_key": sk, "title": "Release Notes", "body": "Updated notes body."},
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_save == 200
+
+        status_hist, body_hist = _req(
+            f"/api/web-chat/knowledge/pages/team/release-notes/history?session_key={sk}"
+        )
+        assert status_hist == 200
+        revs = json.loads(body_hist.decode("utf-8"))["revisions"]
+        assert [(r["revision"], r["change_kind"]) for r in revs] == [(2, "edit"), (1, "create")]
+
+        status_zip, zip_bytes = _req(
+            f"/api/web-chat/knowledge/export?session_key={sk}&format=markdown&space=team"
+        )
+        assert status_zip == 200
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            assert "team/release-notes.md" in zf.namelist()
+
+        # 4. Exporter KnowledgeExportError returns structured 422 refusal instead of dropping connection (C101.2).
+        def _boom(*_args: object, **_kwargs: object) -> tuple[bytes, dict[str, str]]:
+            raise KnowledgeExportError("Simulated export failure.")
+
+        monkeypatch.setattr(preview_knowledge, "answer_export", _boom)
+        status_fail, body_fail = _req(
+            f"/api/web-chat/knowledge/export?session_key={sk}&format=markdown&space=team"
+        )
+        assert status_fail == 422
+        refused = json.loads(body_fail.decode("utf-8"))
+        assert refused["status"] == "refused"
+        assert refused["error"]["code"] == "export_failed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

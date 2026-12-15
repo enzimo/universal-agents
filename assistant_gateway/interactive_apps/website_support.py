@@ -35,8 +35,8 @@ def require_website_runtime(
 _CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
 _WEB_CHAT_ROUTE = "/webchat"
-_KNOWLEDGE_WORKSPACE_ROUTE = "/knowledge"
-_KNOWLEDGE_ASSETS_PREFIX = "/knowledge-assets"
+KNOWLEDGE_WORKSPACE_ROUTE = "/knowledge"
+KNOWLEDGE_ASSETS_PREFIX = "/knowledge-assets"
 
 _WEB_CHAT_SESSION_COOKIE = "ua_web_chat_session"
 
@@ -61,7 +61,7 @@ _WEB_CHAT_CSP = "; ".join(
     )
 )
 
-_KNOWLEDGE_CSP = "; ".join(
+KNOWLEDGE_CSP = "; ".join(
     (
         "default-src 'self'",
         "base-uri 'none'",
@@ -79,7 +79,7 @@ _KNOWLEDGE_CSP = "; ".join(
     )
 )
 
-_KNOWLEDGE_ASSET_MAX_BYTES = 20 * 1024 * 1024
+KNOWLEDGE_ASSET_MAX_BYTES = 20 * 1024 * 1024
 _KNOWLEDGE_ASSET_CONTENT_TYPES: dict[str, str] = {
     ".js": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -92,6 +92,30 @@ _KNOWLEDGE_ASSET_CONTENT_TYPES: dict[str, str] = {
     ".txt": "text/plain; charset=utf-8",
 }
 _KNOWLEDGE_RAW_PATH_FORBIDDEN = ("..", "\\", "%2e", "%2f", "%5c", "%00")
+
+
+def knowledge_shell_headers() -> dict[str, str]:
+    """Security headers shared by the gateway and preview server for ``/knowledge``."""
+
+    return {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": KNOWLEDGE_CSP,
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+    }
+
+
+def knowledge_asset_headers(content_type: str) -> dict[str, str]:
+    """Response headers shared by the gateway and preview server for ``/knowledge-assets/*``."""
+
+    return {
+        "Content-Type": content_type,
+        "Cache-Control": "no-store",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+    }
 
 
 

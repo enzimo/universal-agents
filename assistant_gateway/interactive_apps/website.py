@@ -33,10 +33,11 @@ from assistant_gateway.interactive_apps.website_support import (
     LOGGER,
     ONBOARDING_ASSET_ROOT,
     _CONFIG_EDITOR_ASSETS,
-    _KNOWLEDGE_ASSET_MAX_BYTES,
-    _KNOWLEDGE_ASSETS_PREFIX,
-    _KNOWLEDGE_CSP,
-    _KNOWLEDGE_WORKSPACE_ROUTE,
+    KNOWLEDGE_ASSET_MAX_BYTES,
+    KNOWLEDGE_ASSETS_PREFIX,
+    KNOWLEDGE_WORKSPACE_ROUTE,
+    knowledge_asset_headers,
+    knowledge_shell_headers,
     WEB_CHAT_MODULE_ASSETS,
     parse_knowledge_asset_request,
     web_chat_csp,
@@ -671,11 +672,11 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ("GET", "/config-editor/", self._handle_config_editor_shell),
                     ("GET", _WEB_CHAT_ROUTE, self._handle_web_chat_shell),
                     ("GET", _WEB_CHAT_ROUTE + "/", self._handle_web_chat_shell),
-                    ("GET", _KNOWLEDGE_WORKSPACE_ROUTE, self._handle_knowledge_workspace_shell),
-                    ("GET", _KNOWLEDGE_WORKSPACE_ROUTE + "/", self._handle_knowledge_workspace_shell),
+                    ("GET", KNOWLEDGE_WORKSPACE_ROUTE, self._handle_knowledge_workspace_shell),
+                    ("GET", KNOWLEDGE_WORKSPACE_ROUTE + "/", self._handle_knowledge_workspace_shell),
                     (
                         "GET",
-                        _KNOWLEDGE_ASSETS_PREFIX + "/{asset_path:.+}",
+                        KNOWLEDGE_ASSETS_PREFIX + "/{asset_path:.+}",
                         self._handle_knowledge_workspace_asset,
                     ),
                 ]
@@ -818,7 +819,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 safe_open.read_bytes,
                 root,
                 ("index.html",),
-                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+                max_bytes=KNOWLEDGE_ASSET_MAX_BYTES,
             )
         except safe_open.UnsafePath:
             return web.Response(
@@ -833,13 +834,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
             body=body,
             content_type="text/html",
             charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": _KNOWLEDGE_CSP,
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-            },
+            headers=knowledge_shell_headers(),
         )
 
     async def _handle_knowledge_workspace_asset(self, request: web.Request) -> web.Response:
@@ -855,19 +850,13 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                 safe_open.read_bytes,
                 root,
                 parts,
-                max_bytes=_KNOWLEDGE_ASSET_MAX_BYTES,
+                max_bytes=KNOWLEDGE_ASSET_MAX_BYTES,
             )
         except safe_open.UnsafePath as exc:
             raise web.HTTPNotFound(text="Asset not found.") from exc
         response = web.Response(
             body=data,
-            headers={
-                "Content-Type": content_type,
-                "Cache-Control": "no-store",
-                "Cross-Origin-Resource-Policy": "same-origin",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=knowledge_asset_headers(content_type),
         )
         if content_type.startswith(("application/javascript", "text/", "image/svg+xml")):
             response.enable_compression()

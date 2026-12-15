@@ -1251,3 +1251,30 @@ test("editor formula rendering keeps KaTeX layout classes (C80) and refused edit
     }
   });
 });
+
+test("createKnowledgeExtensions alone blocks paste-rule rewrites without enablePasteRules option (C102)", () => {
+  withJsdom(() => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const editor = new Editor({
+      element: host,
+      extensions: createKnowledgeExtensions(),
+      content: checkVisualEditorFidelity("").doc,
+    });
+    try {
+      editor.commands.setTextSelection(1);
+      editor.view.pasteHTML(
+        "<p>Keep <code>~~old~~</code>, ~~gone~~, <code>__init__</code>, and https://example.test literal.</p>",
+      );
+      const serialized = JSON.stringify(editor.getJSON());
+      assert.equal(serialized.includes('"type":"strike"'), false, "Paste rules must not add strike mark");
+      assert.equal(serialized.includes('"type":"link"'), false, "Paste rules must not auto-link pasted URL");
+      assert.equal(
+        saveChecked(editor),
+        "Keep `~~old~~`, \\~\\~gone\\~\\~, `__init__`, and https://example.test literal.",
+      );
+    } finally {
+      editor.destroy();
+    }
+  });
+});

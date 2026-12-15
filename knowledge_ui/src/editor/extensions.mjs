@@ -956,12 +956,34 @@ export function createKnowledgeExtensions({
         title: { default: null },
       };
     },
+    // C97, C102: Disable Link's regex paste rules inside the extension itself so
+    // pasted prose URLs stay literal even if a caller omits `enablePasteRules: false`,
+    // while `linkOnPaste: true` (a ProseMirror plugin) still links selected text.
+    addPasteRules() {
+      return [];
+    },
   }).configure({
     openOnClick: false,
     autolink: false,
     linkOnPaste: true,
     isAllowedUri: url => isSafeLinkHref(url),
     validate: url => isSafeLinkHref(url),
+  });
+
+  // C102: Also strip Strike's regex paste rule inside StarterKit so `createKnowledgeExtensions`
+  // alone prevents `~~...~~` inside pasted HTML code/prose from turning into strikethrough.
+  const KnowledgeStarterKit = StarterKit.extend({
+    addExtensions() {
+      return (this.parent?.() || []).map(ext =>
+        ext?.name === "strike"
+          ? ext.extend({
+              addPasteRules() {
+                return [];
+              },
+            })
+          : ext,
+      );
+    },
   });
 
   const KnowledgeBulletList = BulletList.extend({
@@ -1636,7 +1658,7 @@ export function createKnowledgeExtensions({
   });
 
   return [
-    StarterKit.configure({
+    KnowledgeStarterKit.configure({
       // Disable built-ins we replace or intentionally exclude from our codec schema.
       underline: false,
       bold: false,

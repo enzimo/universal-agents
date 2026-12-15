@@ -70,8 +70,14 @@ function resolveBundleDir(requestedDir) {
   if (fs.existsSync(path.join(DEFAULT_BUNDLE_DIR, "index.html"))) {
     return { dir: DEFAULT_BUNDLE_DIR, cleanup: () => {} };
   }
+  const viteBin = path.join(REPO_ROOT, "knowledge_ui", "node_modules", "vite", "bin", "vite.js");
+  if (!fs.existsSync(viteBin)) {
+    throw new Error(
+      "Compiled /knowledge bundle is missing and knowledge_ui/node_modules is not installed. Run `npm ci` in knowledge_ui/ first.",
+    );
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ua-kb-workspace-probe-"));
-  execFileSync("npx", ["vite", "build", "--outDir", tmpDir], {
+  execFileSync(process.execPath, [viteBin, "build", "--outDir", tmpDir], {
     cwd: path.join(REPO_ROOT, "knowledge_ui"),
     stdio: "pipe",
   });
@@ -340,13 +346,49 @@ async function main() {
     assert.ok((await page.locator('[data-testid="article-body"] blockquote[data-callout]').count()) > 0, "Expected rendered callout");
     checks.push("A4.1: Sign-in, /knowledge boot, local KaTeX math, sanitized Mermaid SVG, callout, and highlighted code");
 
-    // --- 2. Sticky TOC & Wikipedia-style hover link preview ---
+    // --- 2. Sticky TOC & Wikipedia-style hover link preview (C99.1) ---
     const tocLinks = page.locator('[data-testid="toc-rail"] button.kb-toc-link');
     const tocCount = await tocLinks.count();
     assert.ok(tocCount >= 4, `Expected >= 4 sticky TOC entries, got ${tocCount}`);
     const tocText = await page.locator('[data-testid="toc-rail"]').innerText();
     assert.ok(tocText.includes("Reliability targets") && tocText.includes("Team roster"), `Unexpected TOC text: ${tocText}`);
-    await tocLinks.filter({ hasText: "Team roster" }).first().click();
+
+    // Verify sticky positioning + active heading tracking on scroll, then TOC click scrolls back up.
+    await page.evaluate(() => window.scrollTo(0, 1200));
+    await page.waitForFunction(() => {
+      const title = document.querySelector('[data-testid="article-title"]');
+      const active = document.querySelector('[data-testid="toc-rail"] button.kb-toc-link.is-active');
+      return title && title.getBoundingClientRect().top < -200 && active && active.textContent.trim() === "Team roster";
+    });
+    const stickyMetrics = await page.evaluate(() => {
+      const rail = document.querySelector('[data-testid="toc-rail"]');
+      const title = document.querySelector('[data-testid="article-title"]');
+      const active = document.querySelector('[data-testid="toc-rail"] button.kb-toc-link.is-active');
+      return {
+        railTop: rail ? rail.getBoundingClientRect().top : -1,
+        titleTop: title ? title.getBoundingClientRect().top : 0,
+        viewportHeight: window.innerHeight,
+        activeText: active ? active.textContent.trim() : "",
+      };
+    });
+    assert.ok(
+      stickyMetrics.titleTop < -200,
+      `Expected article title scrolled above viewport, got top=${stickyMetrics.titleTop}`,
+    );
+    assert.ok(
+      stickyMetrics.railTop >= -1 && stickyMetrics.railTop < stickyMetrics.viewportHeight / 2,
+      `Expected sticky TOC rail to remain at top of viewport after scroll, got top=${stickyMetrics.railTop}`,
+    );
+    assert.equal(stickyMetrics.activeText, "Team roster");
+
+    await tocLinks.filter({ hasText: "Shipping software" }).first().click();
+    await page.waitForFunction(() => {
+      const headings = Array.from(document.querySelectorAll('[data-testid="article-body"] h2'));
+      const target = headings.find(h => h.textContent.trim() === "Shipping software");
+      if (!target) return false;
+      const top = target.getBoundingClientRect().top;
+      return top >= -20 && top <= 160;
+    });
 
     const existingLink = page.locator('[data-testid="article-body"] [data-wikilink-slug="release-process"][data-wikilink-exists="true"]').first();
     await existingLink.scrollIntoViewIfNeeded();
@@ -358,8 +400,28 @@ async function main() {
       `Expected hover preview summary for Release process, got: ${previewCardText}`,
     );
     await page.mouse.move(10, 10);
-    await page.waitForTimeout(120);
-    checks.push("A4.2: Sticky TOC navigation and [[wikilink]] hover preview card");
+    await page.waitForSelector('[data-testid="hover-preview-card"]', { state: "detached" });
+    checks.push("A4.2: Sticky TOC positioning/navigation and [[wikilink]] hover preview card");
+
+    // --- 2b. Wiki Health before red-link creation reports [[rollback-plan]], frozen pages, and open notes (C99.3) ---
+    await page.click('[data-testid="nav-health"]');
+    await page.waitForSelector('[data-testid="wiki-health-view"] .kb-health-grid');
+    const preHealthText = await page.locator('[data-testid="wiki-health-view"]').innerText();
+    assert.ok(
+      preHealthText.includes("[[rollback-plan]]") && preHealthText.includes("Home"),
+      `Expected broken link [[rollback-plan]] referenced in Home before creation, got: ${preHealthText}`,
+    );
+    assert.ok(
+      preHealthText.includes("On-call handbook"),
+      `Expected frozen page 'On-call handbook' in Wiki Health, got: ${preHealthText}`,
+    );
+    assert.ok(
+      preHealthText.includes("Release process"),
+      `Expected open-notes page 'Release process' in Wiki Health, got: ${preHealthText}`,
+    );
+    assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
 
     // --- 3. Clickable red link opens New Page pre-filled and creates missing page ---
     const redLink = page.locator('[data-testid="article-body"] [data-wikilink-slug="rollback-plan"][data-wikilink-exists="false"]').first();
@@ -388,14 +450,17 @@ async function main() {
     assert.ok((await page.locator('[data-testid="editor-math-inline"] .katex').count()) > 0);
     assert.ok((await page.locator('[data-testid="editor-math-block"] .mfrac, [data-testid="editor-math-block"] .frac-line').count()) > 0);
 
-    // C82/C96: Table bar is always mounted in visual mode, disabled outside table, and causes ZERO layout shift on mousedown.
+    // C82/C96/C100: Table bar is always mounted in visual mode, explains disabled state inline
+    // (no native tooltip dependency), and causes ZERO layout shift on mousedown.
     const tableBar = page.locator(".kb-ed-table-bar");
     await tableBar.waitFor({ state: "visible" });
     const addRowBtn = tableBar.locator("button", { hasText: "+ Row" });
     const delRowBtn = tableBar.locator("button", { hasText: "- Row" });
+    const tableHint = tableBar.locator('[data-testid="table-bar-hint"]');
     assert.equal(await addRowBtn.isDisabled(), true, "Expected '+ Row' disabled outside table");
     assert.equal(await delRowBtn.isDisabled(), true, "Expected '- Row' disabled outside table");
-    assert.equal(await addRowBtn.getAttribute("title"), "Place the cursor in a table");
+    assert.equal(await addRowBtn.getAttribute("title"), null, "Disabled table buttons should not rely on native title tooltips");
+    assert.equal((await tableHint.innerText()).trim(), "Place the cursor in a table");
 
     const annCell = page.locator('[data-testid="tiptap-editor-content"] td', { hasText: "Ann Smith" }).first();
     await annCell.scrollIntoViewIfNeeded();
@@ -412,11 +477,12 @@ async function main() {
     );
     await page.mouse.up();
 
-    // Verify table header disables '- Row', body row enables it, and block inserts stay disabled in cells.
+    // Verify table header disables '- Row' with inline hint, body row enables it, and block inserts stay disabled in cells.
     await page.locator('[data-testid="tiptap-editor-content"] th').first().click();
     await page.waitForTimeout(60);
     assert.equal(await addRowBtn.isDisabled(), false, "Expected '+ Row' enabled in table header");
     assert.equal(await delRowBtn.isDisabled(), true, "Expected '- Row' disabled in table header");
+    assert.equal((await tableHint.innerText()).trim(), "Header row cannot be removed");
     await annCell.click();
     await page.waitForTimeout(60);
     assert.equal(await delRowBtn.isDisabled(), false, "Expected '- Row' enabled in table body row");
@@ -572,72 +638,137 @@ async function main() {
     await page.waitForSelector('[data-testid="article-reader"]');
     checks.push("A4.5: Ctrl+K quick switcher and visual revision diff");
 
-    // --- 6. Theme switching (Ink dark Mermaid re-render, Sepia, High Contrast, Font, Width) ---
+    // --- 6. Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid, Font, Width) (C99.5) ---
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
     await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    assert.equal(
+      await page.evaluate(() => getComputedStyle(document.body).backgroundColor),
+      "rgb(248, 247, 243)",
+      "Expected Paper theme background color",
+    );
     await page.selectOption('[data-testid="theme-select"]', "ink");
-    await page.waitForTimeout(350);
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "ink");
-    const inkStroke = await page.evaluate(() => {
+    await page.waitForFunction(() => {
       const pathEl = document.querySelector(
         '[data-testid="article-body"] svg path.flowchart-link, [data-testid="article-body"] svg .edgePath path',
       );
-      return pathEl ? getComputedStyle(pathEl).stroke : "";
+      return (
+        document.documentElement.getAttribute("data-theme") === "ink" &&
+        getComputedStyle(document.body).backgroundColor === "rgb(20, 21, 24)" &&
+        Boolean(pathEl && getComputedStyle(pathEl).stroke && getComputedStyle(pathEl).stroke !== "rgb(0, 0, 0)")
+      );
     });
-    assert.ok(inkStroke && inkStroke !== "rgb(0, 0, 0)", `Expected light Mermaid edges on Ink theme, got ${inkStroke}`);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(20, 21, 24)");
 
     await page.selectOption('[data-testid="theme-select"]', "sepia");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "sepia");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(243, 237, 224)");
+
     await page.selectOption('[data-testid="theme-select"]', "contrast");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "contrast");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(0, 0, 0)");
+
     await page.selectOption('[data-testid="font-select"]', "serif");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-font")), "serif");
     await page.selectOption('[data-testid="width-select"]', "wide");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
     await page.selectOption('[data-testid="theme-select"]', "paper");
-    checks.push("A4.6: Theme switching (Paper/Ink/Sepia/Contrast + dark Mermaid), font, and width toggles");
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(248, 247, 243)");
+    checks.push("A4.6: Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid), font, and width toggles");
 
-    // --- 7. Wiki Health view ---
+    // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
     await page.click('[data-testid="nav-health"]');
     await page.waitForSelector('[data-testid="wiki-health-view"] .kb-health-grid');
     const healthText = await page.locator('[data-testid="wiki-health-view"]').innerText();
     assert.ok(healthText.includes("Wiki Health") && healthText.includes("Frozen pages"), `Unexpected Wiki Health view: ${healthText}`);
+    assert.ok(
+      !healthText.includes("[[rollback-plan]]"),
+      `Expected [[rollback-plan]] broken link cleared after page creation, got: ${healthText}`,
+    );
+    assert.ok(
+      healthText.includes("On-call handbook") && healthText.includes("Release process"),
+      `Expected frozen page and open notes findings in Wiki Health, got: ${healthText}`,
+    );
     assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
-    checks.push("A4.7: Wiki Health dashboard rendered with zero errors");
+    checks.push("A4.7: Wiki Health dashboard verified before and after broken-link fix with sample findings");
 
-    // --- 8. Export ZIP downloads (Markdown vault + offline HTML) ---
+    // --- 7b. Create a page with a spaced page name ('Release Notes') and verify slugification + clean open (C101) ---
+    await page.click('[data-testid="new-page-btn"]');
+    await page.waitForSelector('[data-testid="page-editor"]');
+    await page.fill('[data-testid="editor-title-input"]', "Release Notes");
+    await page.fill('[data-testid="editor-slug-input"]', "Release Notes");
+    await page.locator('[data-testid="tiptap-editor-content"]').click();
+    await page.keyboard.type("Summary of shipped changes.");
+    await page.click('[data-testid="save-page-btn"]');
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.equal(await page.locator('[data-testid="article-title"]').innerText(), "Release Notes");
+    const createdBody = await page.locator('[data-testid="article-body"]').innerText();
+    assert.ok(
+      createdBody.includes("Summary of shipped changes.") && !createdBody.includes("does not exist yet"),
+      `C101 regression: newly created spaced page name did not open cleanly: ${createdBody}`,
+    );
+
+    // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
     await page.click('[data-testid="export-menu-btn"]');
-    const [mdResp] = await Promise.all([
+    const [mdDownload, mdResp] = await Promise.all([
+      page.waitForEvent("download"),
       page.waitForResponse(r => r.url().includes("/api/web-chat/knowledge/export") && r.url().includes("format=markdown")),
       page.click('[data-testid="export-markdown-btn"]'),
     ]);
     assert.equal(mdResp.status(), 200);
     assert.ok((mdResp.headers()["content-type"] || "").includes("application/zip"));
-    const mdZip = Buffer.from(await mdResp.body());
+    assert.equal(mdDownload.suggestedFilename(), "knowledge-team-markdown.zip");
+    const mdFilePath = await mdDownload.path();
+    assert.ok(mdFilePath, "Expected Playwright to save Markdown export download");
+    const mdZip = fs.readFileSync(mdFilePath);
     assert.equal(mdZip.subarray(0, 4).toString("hex"), "504b0304", "Markdown export is not a valid ZIP header");
     const mdCheck = inspectZipBytes(mdZip);
     assert.equal(mdCheck.bad, null, `Corrupt Markdown export ZIP entry: ${mdCheck.bad}`);
-    assert.ok(mdCheck.names.includes("README.md") && mdCheck.names.includes("team/home.md"), `Unexpected Markdown ZIP entries: ${mdCheck.names.join(", ")}`);
+    assert.ok(
+      mdCheck.names.includes("README.md") &&
+        mdCheck.names.includes("team/home.md") &&
+        mdCheck.names.includes("team/release-notes.md"),
+      `Unexpected Markdown ZIP entries: ${mdCheck.names.join(", ")}`,
+    );
 
     await page.click('[data-testid="export-menu-btn"]');
-    const [htmlResp] = await Promise.all([
+    const [htmlDownload, htmlResp] = await Promise.all([
+      page.waitForEvent("download"),
       page.waitForResponse(r => r.url().includes("/api/web-chat/knowledge/export") && r.url().includes("format=html")),
       page.click('[data-testid="export-html-btn"]'),
     ]);
     assert.equal(htmlResp.status(), 200);
-    const htmlZip = Buffer.from(await htmlResp.body());
+    assert.equal(htmlDownload.suggestedFilename(), "knowledge-team-html.zip");
+    const htmlFilePath = await htmlDownload.path();
+    assert.ok(htmlFilePath, "Expected Playwright to save HTML export download");
+    const htmlZip = fs.readFileSync(htmlFilePath);
     const htmlCheck = inspectZipBytes(htmlZip);
     assert.equal(htmlCheck.bad, null, `Corrupt HTML export ZIP entry: ${htmlCheck.bad}`);
     assert.ok(
-      htmlCheck.names.includes("index.html") && htmlCheck.names.includes("assets/wiki.css") && htmlCheck.names.includes("pages/team/home.html"),
+      htmlCheck.names.includes("index.html") &&
+        htmlCheck.names.includes("assets/wiki.css") &&
+        htmlCheck.names.includes("pages/team/home.html") &&
+        htmlCheck.names.includes("pages/team/release-notes.html"),
       `Unexpected HTML ZIP entries: ${htmlCheck.names.join(", ")}`,
     );
-    checks.push("A4.8: Export ZIP downloads verified (valid Markdown vault and offline HTML archives)");
+    checks.push("A4.8: Real browser download events and valid Markdown + HTML export ZIP files verified (including slugified Release Notes)");
 
-    // --- 9. Classic /webchat?view=knowledge stays intact and links to /knowledge ---
+    // --- 9. Classic /webchat?view=knowledge renders pages cleanly and links to /knowledge (C99.4) ---
     await page.goto(`${preview.baseUrl}/webchat?view=knowledge`, { waitUntil: "load" });
     await page.waitForSelector('a[href="/knowledge"]');
-    checks.push("A4.9: Classic /webchat?view=knowledge still works and links to /knowledge");
+    await page.waitForFunction(() => {
+      const title = document.querySelector("#knowledge-viewer-title");
+      const viewer = document.querySelector("#knowledge-viewer");
+      return (
+        Boolean(title && title.textContent.trim() === "Home") &&
+        Boolean(viewer && viewer.textContent.includes("Shipping software"))
+      );
+    });
+    await page.click("#knowledge-browse");
+    await page.waitForFunction(() => {
+      const list = document.querySelector("#knowledge-list");
+      return Boolean(list && list.textContent.includes("Release process"));
+    });
+    checks.push("A4.9: Classic /webchat?view=knowledge renders Home and lists Release process alongside /knowledge link");
 
     const pageCsp = await page.evaluate(() => window.__cspViolations || []);
     cspViolations.push(...pageCsp);

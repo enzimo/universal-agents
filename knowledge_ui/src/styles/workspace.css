@@ -1002,6 +1002,16 @@ a {
   border: 1px solid var(--kb-border);
 }
 
+.kb-ed-table-hint {
+  margin-left: auto;
+  font-size: 0.78rem;
+  color: var(--kb-ink-muted);
+}
+
+.kb-ed-table-hint.is-idle {
+  visibility: hidden;
+}
+
 .kb-ed-canvas {
   position: relative;
 }

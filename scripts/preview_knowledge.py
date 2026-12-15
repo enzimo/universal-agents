@@ -23,7 +23,7 @@ from typing import Any
 from assistant_gateway.application.knowledge_health import (
     EXPORT_MAX_PAGES,
     HEALTH_MAX_PAGES,
-    _summarize_health,
+    summarize_knowledge_health,
 )
 from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
     build_content_disposition,
@@ -321,7 +321,6 @@ class PreviewKnowledgeState:
         }
 
     def _links(self, space: str, body: str) -> list[dict[str, Any]]:
-        pages = self._space_store(space)
         links = []
         for raw in dict.fromkeys(match.strip() for match in _LINK_RE.findall(body)):
             target_space = space
@@ -439,17 +438,16 @@ class PreviewKnowledgeState:
             {"kind": "person", "label": "Beatrix"},
             {"kind": "person", "label": "You"},
         ]
-        kinds = ["edit", "edit", "edit", "create"]
         revisions = [
             {
                 "revision": detail["revision"] - index,
                 "title": detail["title"],
                 "status": "active",
-                "change_kind": "create"
-                if detail["revision"] - index == 1
-                else kinds[index % 4],
+                "change_kind": "create" if detail["revision"] - index == 1 else "edit",
                 "change_summary": "Edit published after review" if index == 1 else "",
-                "created_at_utc": f"2026-10-{max(1, 10 - index):02d}T12:00:00Z",
+                "created_at_utc": detail["updated_at_utc"]
+                if index == 0
+                else f"2026-10-{max(1, 10 - index):02d}T12:00:00Z",
                 "editor": editors[index % 4],
             }
             for index in range(detail["revision"])
@@ -481,7 +479,7 @@ class PreviewKnowledgeState:
                 raw = self._detail(space_name, slug)
                 if raw is not None:
                     details.append(KnowledgePageDetailPayload.model_validate(raw))
-        return _summarize_health(
+        return summarize_knowledge_health(
             details,
             space=export_space,
             now=datetime.now(timezone.utc),
@@ -677,7 +675,7 @@ class PreviewKnowledgeState:
         if chosen is not None:
             self.proposals = [p for p in self.proposals if p["contribution_id"] != contrib_id]
             if decision == "publish":
-                slug = str(body.get("page") or chosen["page"])
+                slug = slugify(str(body.get("page") or chosen["page"])) or chosen["page"]
                 existing = self.team.get(slug)
                 next_rev = int(existing["revision"]) + 1 if existing else 1
                 new_body = str(body.get("body") or chosen["body"])
@@ -701,7 +699,7 @@ class PreviewKnowledgeState:
     ) -> tuple[HTTPStatus, dict[str, Any]]:
         store = self._space_store(space)
         title = str(body.get("title") or "").strip() or "Untitled"
-        slug = str(body.get("page") or "").strip() or slugify(title) or "untitled"
+        slug = slugify(str(body.get("page") or "")) or slugify(title) or "untitled"
         if slug in store and store[slug].get("status", "active") == "active":
             return HTTPStatus.CONFLICT, {
                 "status": "refused",
