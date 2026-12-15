@@ -4,8 +4,8 @@ pub mod sqlite;
 
 use crate::config::ResolvedStorageConfig;
 use crate::models::{
-    TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent, TelemetryScope,
-    TelemetrySpan, TelemetryTurnRecord,
+    Checked, TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent,
+    TelemetryScope, TelemetrySpan, TelemetryTurnRecord,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -126,7 +126,7 @@ pub const ACTIVITY_EVENT_COLUMNS: &[(&str, &str)] = &[
     ("span_id", "TEXT"),
     ("details_json", "TEXT"),
     ("full_event_json", "TEXT"),
-    ("ingest_seq", "INTEGER"),
+    ("ingest_seq", "BIGINT"),
 ];
 
 /// Required tables that must exist before read-only CLI subcommands can query a database (C11).
@@ -139,11 +139,28 @@ pub const REQUIRED_TELEMETRY_TABLES: &[&str] = &[
     "telemetry_scopes",
 ];
 
-/// Return canonical DDL statements for all collector-owned tables and indexes (C09).
-pub fn canonical_schema_sql(dialect: SqlDialect) -> &'static str {
-    let _ = dialect;
-    // Standard SQL DDL valid identically on SQLite 3.35+ and PostgreSQL 14+.
-    r#"CREATE TABLE IF NOT EXISTS activity_events (
+/// Return canonical DDL statements for all collector-owned tables and indexes for the requested
+/// SQL dialect (C09, C28).
+///
+/// Dialect notes:
+/// - `activity_events` preserves exact 0.9/0.10 column types (`sequence INTEGER`,
+///   `user_visible INTEGER`) while using `BIGINT` for `ingest_seq` on both SQLite and PostgreSQL
+///   so upgraded and fresh PostgreSQL databases agree on 64-bit sequence binds.
+/// - Retention single-flight locking uses an OS file lock in `state/` for SQLite and a session
+///   advisory lock on PostgreSQL (no database lock table that can outlive a crashed container PID).
+pub fn canonical_schema_sql(dialect: SqlDialect) -> String {
+    let int64 = match dialect {
+        SqlDialect::Sqlite | SqlDialect::Postgres => "BIGINT",
+    };
+    let bool_int = match dialect {
+        SqlDialect::Sqlite | SqlDialect::Postgres => "INTEGER",
+    };
+    let header_comment = match dialect {
+        SqlDialect::Sqlite => "-- ua-telemetry schema (SQLite WAL)\n",
+        SqlDialect::Postgres => "-- ua-telemetry schema (PostgreSQL)\n",
+    };
+    format!(
+        r#"{header_comment}CREATE TABLE IF NOT EXISTS activity_events (
     activity_event_id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
     sequence INTEGER NOT NULL,
@@ -165,12 +182,12 @@ pub fn canonical_schema_sql(dialect: SqlDialect) -> &'static str {
     stage TEXT NOT NULL,
     summary TEXT NOT NULL,
     detail TEXT,
-    user_visible INTEGER NOT NULL,
+    user_visible {bool_int} NOT NULL,
     trace_id TEXT,
     span_id TEXT,
     details_json TEXT NOT NULL,
     full_event_json TEXT NOT NULL,
-    ingest_seq BIGINT
+    ingest_seq {int64}
 );
 CREATE INDEX IF NOT EXISTS idx_activity_events_created_at ON activity_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_events_team_id ON activity_events(team_id);
@@ -183,12 +200,12 @@ CREATE INDEX IF NOT EXISTS idx_activity_events_conv_order ON activity_events(con
 
 CREATE TABLE IF NOT EXISTS telemetry_seq (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    current_seq BIGINT NOT NULL
+    current_seq {int64} NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS telemetry_turns (
     turn_id TEXT PRIMARY KEY,
-    ingest_seq BIGINT NOT NULL,
+    ingest_seq {int64} NOT NULL,
     created_at TEXT NOT NULL,
     team_id TEXT,
     owner_canonical_user_id TEXT,
@@ -205,17 +222,17 @@ CREATE TABLE IF NOT EXISTS telemetry_turns (
     provider TEXT,
     model_id TEXT,
     usage_status TEXT NOT NULL,
-    input_tokens BIGINT,
-    output_tokens BIGINT,
-    total_tokens BIGINT,
-    cache_read_tokens BIGINT,
-    cache_write_tokens BIGINT,
-    reasoning_tokens BIGINT,
-    latency_ms BIGINT,
-    first_token_ms BIGINT,
-    cycle_count BIGINT,
-    tool_call_count BIGINT,
-    failover_occurred INTEGER NOT NULL,
+    input_tokens {int64},
+    output_tokens {int64},
+    total_tokens {int64},
+    cache_read_tokens {int64},
+    cache_write_tokens {int64},
+    reasoning_tokens {int64},
+    latency_ms {int64},
+    first_token_ms {int64},
+    cycle_count {int64},
+    tool_call_count {int64},
+    failover_occurred {bool_int} NOT NULL,
     failover_from_model TEXT,
     failover_to_model TEXT,
     failover_reason TEXT,
@@ -236,7 +253,7 @@ CREATE TABLE IF NOT EXISTS telemetry_actions (
     action_id TEXT NOT NULL,
     raw_tool_use_id TEXT,
     input_fingerprint TEXT,
-    ingest_seq BIGINT NOT NULL,
+    ingest_seq {int64} NOT NULL,
     created_at TEXT NOT NULL,
     team_id TEXT,
     owner_canonical_user_id TEXT,
@@ -254,7 +271,7 @@ CREATE TABLE IF NOT EXISTS telemetry_actions (
     operation_name TEXT,
     phase TEXT NOT NULL,
     status TEXT,
-    duration_ms BIGINT,
+    duration_ms {int64},
     error_kind TEXT,
     denial_reason TEXT,
     attempt_number INTEGER NOT NULL,
@@ -262,9 +279,9 @@ CREATE TABLE IF NOT EXISTS telemetry_actions (
     redacted_output_preview TEXT,
     debug_input_preview TEXT,
     debug_output_preview TEXT,
-    input_bytes BIGINT,
-    output_bytes BIGINT,
-    redaction_applied INTEGER NOT NULL,
+    input_bytes {int64},
+    output_bytes {int64},
+    redaction_applied {bool_int} NOT NULL,
     trace_id TEXT,
     span_id TEXT,
     metadata_json TEXT NOT NULL
@@ -277,7 +294,7 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_actions_task_tool ON telemetry_actions(
 
 CREATE TABLE IF NOT EXISTS telemetry_spans (
     span_row_id TEXT PRIMARY KEY,
-    ingest_seq BIGINT NOT NULL,
+    ingest_seq {int64} NOT NULL,
     trace_id TEXT NOT NULL,
     span_id TEXT NOT NULL,
     parent_span_id TEXT,
@@ -285,9 +302,9 @@ CREATE TABLE IF NOT EXISTS telemetry_spans (
     scope_name TEXT,
     name TEXT NOT NULL,
     kind INTEGER NOT NULL,
-    start_time_unix_nano BIGINT NOT NULL,
-    end_time_unix_nano BIGINT NOT NULL,
-    duration_ms BIGINT NOT NULL,
+    start_time_unix_nano {int64} NOT NULL,
+    end_time_unix_nano {int64} NOT NULL,
+    duration_ms {int64} NOT NULL,
     status_code INTEGER NOT NULL,
     status_message TEXT,
     created_at TEXT NOT NULL,
@@ -313,15 +330,10 @@ CREATE TABLE IF NOT EXISTS telemetry_scopes (
     created_at TEXT NOT NULL,
     created_by TEXT,
     team_id TEXT,
-    through_sequence BIGINT NOT NULL,
+    through_sequence {int64} NOT NULL,
     filters_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS telemetry_retention_lock (
-    lock_id INTEGER PRIMARY KEY CHECK (lock_id = 1),
-    holder_pid INTEGER NOT NULL,
-    acquired_at TEXT NOT NULL
 );"#
+    )
 }
 
 /// Raw column values for one `activity_events` row used by backend-neutral reconstruction.
@@ -594,7 +606,7 @@ impl TelemetryStore {
 
     pub async fn upsert_turns(
         &self,
-        turns: Vec<TelemetryTurnRecord>,
+        turns: Vec<Checked<TelemetryTurnRecord>>,
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_turns(turns).await,
@@ -603,14 +615,17 @@ impl TelemetryStore {
 
     pub async fn upsert_actions(
         &self,
-        actions: Vec<TelemetryActionEvent>,
+        actions: Vec<Checked<TelemetryActionEvent>>,
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_actions(actions).await,
         }
     }
 
-    pub async fn upsert_spans(&self, spans: Vec<TelemetrySpan>) -> Result<usize, StorageError> {
+    pub async fn upsert_spans(
+        &self,
+        spans: Vec<Checked<TelemetrySpan>>,
+    ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_spans(spans).await,
         }
@@ -652,6 +667,30 @@ impl TelemetryStore {
     pub async fn online_backup(&self, dest: &Path) -> Result<(), StorageError> {
         match self {
             Self::Sqlite(store) => store.online_backup(dest).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_event_alter_columns_match_canonical_create_table_types() {
+        for dialect in [SqlDialect::Sqlite, SqlDialect::Postgres] {
+            let ddl = canonical_schema_sql(dialect);
+            let start = ddl
+                .find("CREATE TABLE IF NOT EXISTS activity_events (")
+                .unwrap();
+            let end = ddl[start..].find(");").unwrap() + start;
+            let body = &ddl[start..end];
+            for (col_name, col_type) in ACTIVITY_EVENT_COLUMNS {
+                let expected_fragment = format!("    {col_name} {col_type}");
+                assert!(
+                    body.contains(&expected_fragment),
+                    "DDL for {dialect:?} missing '{expected_fragment}'"
+                );
+            }
         }
     }
 }

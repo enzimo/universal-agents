@@ -1,13 +1,104 @@
 //! Wire contracts and storage models for activity events, turns, tool actions, OTLP spans,
 //! and frozen-upper-bound analysis scopes.
 
-use crate::redaction::{sanitize_preview, truncate_chars};
-use chrono::Utc;
+use crate::redaction::{
+    MAX_SPAN_STATUS_MESSAGE_CHARS, redact_sensitive_text, sanitize_preview, truncate_chars,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use uuid::Uuid;
+
+/// Maximum serialized byte size for `metadata_json` on turns and actions (C24).
+pub const MAX_METADATA_JSON_BYTES: usize = 4 * 1024;
+/// Maximum character length for a stored OTLP span name (C24).
+pub const MAX_SPAN_NAME_CHARS: usize = 256;
+
+/// Type-level proof that a telemetry record passed `normalize_and_validate` (C24).
+///
+/// The inner value is private and can only be constructed through the model's `into_checked`
+/// constructor so storage `upsert_*` methods can never accidentally persist unchecked inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked<T>(T);
+
+impl<T> Checked<T> {
+    pub fn inner(&self) -> &T {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+fn normalize_rfc3339_utc(field: &str, raw: &str) -> Result<String, ValidationError> {
+    let parsed = DateTime::parse_from_rfc3339(raw.trim()).map_err(|_| {
+        ValidationError(format!(
+            "{field} must be a valid RFC 3339 timestamp (got invalid value)"
+        ))
+    })?;
+    Ok(parsed
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Micros, true))
+}
+
+fn redact_json_value(value: Value) -> (Value, bool) {
+    match value {
+        Value::String(s) => {
+            let (clean, changed) = redact_sensitive_text(&s);
+            (Value::String(clean), changed)
+        }
+        Value::Array(items) => {
+            let mut any_changed = false;
+            let mut out = Vec::with_capacity(items.len().min(64));
+            for item in items.into_iter().take(64) {
+                let (v, changed) = redact_json_value(item);
+                any_changed |= changed;
+                out.push(v);
+            }
+            (Value::Array(out), any_changed)
+        }
+        Value::Object(map) => {
+            let mut any_changed = false;
+            let mut out = Map::new();
+            for (k, v) in map {
+                let (rv, changed) = redact_json_value(v);
+                any_changed |= changed;
+                out.insert(k, rv);
+            }
+            (Value::Object(out), any_changed)
+        }
+        other => (other, false),
+    }
+}
+
+/// Redact every string inside `metadata` and cap its serialized JSON byte size (C24).
+fn sanitize_metadata(value: Value) -> (Value, bool) {
+    let (redacted, changed) = redact_json_value(value);
+    let mut map = match redacted {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    if serde_json::to_string(&map).map_or(usize::MAX, |s| s.len()) <= MAX_METADATA_JSON_BYTES {
+        return (Value::Object(map), changed);
+    }
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    let mut kept = Map::new();
+    for key in keys {
+        if let Some(val) = map.remove(&key) {
+            kept.insert(key.clone(), val);
+            let serialized_len = serde_json::to_string(&kept).map_or(usize::MAX, |s| s.len());
+            if serialized_len + 24 > MAX_METADATA_JSON_BYTES {
+                kept.remove(&key);
+            }
+        }
+    }
+    kept.insert("_truncated".to_string(), Value::Bool(true));
+    (Value::Object(kept), changed)
+}
 
 /// Validation error returned when an ingested telemetry record violates required invariants (C18).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,7 +583,8 @@ pub struct TelemetryTurnRecord {
 }
 
 impl TelemetryTurnRecord {
-    /// Validate invariants, redact free-text fields, and normalize scope/owner before persistence (C18).
+    /// Validate invariants, normalize `created_at` to UTC RFC 3339, redact free-text & metadata,
+    /// and normalize scope/owner before persistence (C18, C24).
     pub fn normalize_and_validate(
         &mut self,
         preview_max_chars: usize,
@@ -502,6 +594,7 @@ impl TelemetryTurnRecord {
         }
         self.turn_id = self.turn_id.trim().to_string();
         self.ingest_seq = None;
+        self.created_at = normalize_rfc3339_utc("created_at", &self.created_at)?;
 
         check_non_negative("input_tokens", self.input_tokens)?;
         check_non_negative("output_tokens", self.output_tokens)?;
@@ -526,7 +619,18 @@ impl TelemetryTurnRecord {
         if let Some(err_kind) = self.error_kind.as_deref() {
             self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
         }
+        let raw_meta = std::mem::replace(&mut self.metadata, Value::Object(Map::new()));
+        let (clean_meta, _) = sanitize_metadata(raw_meta);
+        self.metadata = clean_meta;
         Ok(())
+    }
+
+    pub fn into_checked(
+        mut self,
+        preview_max_chars: usize,
+    ) -> Result<Checked<Self>, ValidationError> {
+        self.normalize_and_validate(preview_max_chars)?;
+        Ok(Checked(self))
     }
 }
 
@@ -607,8 +711,9 @@ pub struct TelemetryActionEvent {
 }
 
 impl TelemetryActionEvent {
-    /// Validate invariants, recompute deterministic `action_event_id`, normalize scope/owner,
-    /// and apply server-side defense-in-depth redaction + preview size bounds (C06, C18).
+    /// Validate invariants, normalize `created_at` to UTC RFC 3339, recompute deterministic
+    /// `action_event_id`, normalize scope/owner, and apply server-side defense-in-depth redaction
+    /// + preview/metadata size bounds (C06, C18, C24).
     pub fn normalize_and_validate(
         &mut self,
         preview_max_chars: usize,
@@ -624,6 +729,7 @@ impl TelemetryActionEvent {
         self.action_id = self.action_id.trim().to_string();
         self.tool_name = self.tool_name.trim().to_string();
         self.ingest_seq = None;
+        self.created_at = normalize_rfc3339_utc("created_at", &self.created_at)?;
 
         check_non_negative("duration_ms", self.duration_ms)?;
         check_non_negative("input_bytes", self.input_bytes)?;
@@ -672,8 +778,26 @@ impl TelemetryActionEvent {
         if let Some(err_kind) = self.error_kind.as_deref() {
             self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
         }
+        let raw_meta = std::mem::replace(&mut self.metadata, Value::Object(Map::new()));
+        let (clean_meta, meta_redacted) = sanitize_metadata(raw_meta);
+        any_redacted |= meta_redacted;
+        self.metadata = clean_meta;
         self.redaction_applied = any_redacted;
         Ok(())
+    }
+
+    pub fn into_checked(
+        mut self,
+        preview_max_chars: usize,
+        debug_preview_enabled: bool,
+        debug_preview_max_chars: usize,
+    ) -> Result<Checked<Self>, ValidationError> {
+        self.normalize_and_validate(
+            preview_max_chars,
+            debug_preview_enabled,
+            debug_preview_max_chars,
+        )?;
+        Ok(Checked(self))
     }
 }
 
@@ -737,12 +861,24 @@ impl TelemetrySpan {
         self.span_id = self.span_id.trim().to_string();
         self.span_row_id = format!("{}:{}", self.trace_id, self.span_id);
         self.ingest_seq = None;
+        self.created_at = normalize_rfc3339_utc("created_at", &self.created_at)?;
+        let (clean_name, _) = sanitize_preview(self.name.trim(), MAX_SPAN_NAME_CHARS);
+        self.name = clean_name;
+        if let Some(msg) = self.status_message.take() {
+            let (clean_msg, _) = sanitize_preview(&msg, MAX_SPAN_STATUS_MESSAGE_CHARS);
+            self.status_message = Some(clean_msg);
+        }
         self.duration_ms = self.duration_ms.max(0);
         let (scope, owner) =
             normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
         Ok(())
+    }
+
+    pub fn into_checked(mut self) -> Result<Checked<Self>, ValidationError> {
+        self.normalize_and_validate()?;
+        Ok(Checked(self))
     }
 }
 
@@ -862,6 +998,70 @@ mod tests {
             VisibilityScope::PrivateUnowned
         );
         assert_eq!(person_no_owner.owner_canonical_user_id, None);
+    }
+
+    #[test]
+    fn checked_validation_enforces_rfc3339_utc_metadata_caps_and_span_sanitization() {
+        // Non-RFC3339 created_at is rejected (cannot escape retention or sort order, C24).
+        let bad_ts: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-bad-ts",
+            "created_at": "9999-soon"
+        }))
+        .unwrap();
+        assert!(bad_ts.into_checked(512).is_err());
+
+        // Timezone offset is normalized to canonical UTC RFC 3339, and metadata is redacted + capped.
+        let mut big_meta = Map::new();
+        big_meta.insert("secret".into(), json!("token=sk-proj-1234567890abcdefghij"));
+        for i in 0..50 {
+            big_meta.insert(format!("k{i:02}"), json!("v".repeat(200)));
+        }
+        let turn: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-tz",
+            "created_at": "2026-04-22T08:00:00-04:00",
+            "metadata": Value::Object(big_meta)
+        }))
+        .unwrap();
+        let checked = turn.into_checked(512).unwrap();
+        assert_eq!(checked.inner().created_at, "2026-04-22T12:00:00.000000Z");
+        let meta_str = serde_json::to_string(&checked.inner().metadata).unwrap();
+        assert!(meta_str.len() <= MAX_METADATA_JSON_BYTES);
+        assert!(!meta_str.contains("sk-proj-1234567890"));
+        assert_eq!(checked.inner().metadata["_truncated"], json!(true));
+
+        // Span status_message and name are redacted and capped (C24).
+        let span = TelemetrySpan {
+            span_row_id: String::new(),
+            ingest_seq: None,
+            trace_id: "tr-1".into(),
+            span_id: "sp-1".into(),
+            parent_span_id: None,
+            service_name: None,
+            scope_name: None,
+            name: format!("tool {}", "a".repeat(400)),
+            kind: 1,
+            start_time_unix_nano: 0,
+            end_time_unix_nano: 10,
+            duration_ms: -5,
+            status_code: 2,
+            status_message: Some("Failed with password=hunter2 ".repeat(30)),
+            created_at: "2026-04-22T12:00:00+00:00".into(),
+            team_id: None,
+            owner_canonical_user_id: None,
+            visibility_scope: VisibilityScope::System,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        };
+        let checked_span = span.into_checked().unwrap();
+        assert!(checked_span.inner().name.chars().count() <= MAX_SPAN_NAME_CHARS);
+        let msg = checked_span.inner().status_message.as_deref().unwrap();
+        assert!(msg.chars().count() <= MAX_SPAN_STATUS_MESSAGE_CHARS);
+        assert!(!msg.contains("hunter2"));
+        assert_eq!(checked_span.inner().duration_ms, 0);
     }
 
     #[test]
