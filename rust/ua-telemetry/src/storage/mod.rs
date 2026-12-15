@@ -5,7 +5,7 @@ pub mod sqlite;
 use crate::config::ResolvedStorageConfig;
 use crate::models::{
     Checked, TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent,
-    TelemetryScope, TelemetrySpan, TelemetryTurnRecord,
+    TelemetryScope, TelemetrySpan, TelemetryTurnRecord, VisibilityScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -668,6 +668,176 @@ impl TelemetryStore {
     pub async fn online_backup(&self, dest: &Path) -> Result<(), StorageError> {
         match self {
             Self::Sqlite(store) => store.online_backup(dest).await,
+        }
+    }
+}
+
+/// Backend-neutral trace visibility stamp state shared by SQLite and PostgreSQL (C27, C31, C34, C39, C40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TraceStamp {
+    pub visibility: VisibilityScope,
+    pub owner: Option<String>,
+    pub team_id: Option<String>,
+}
+
+/// Result of looking up existing stamped spans on a `trace_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TraceStampLookup {
+    None,
+    Unanimous(TraceStamp),
+    Conflict,
+}
+
+/// Pure decision returned by `decide_span_stamp` telling the storage backend what SQL follow-ups
+/// (if any) to execute after inserting `span` (C40).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpanStampDecision {
+    pub next_cache_state: TraceStampLookup,
+    /// True only on `None -> Unanimous`, signalling that waiting `private_unowned` rows on this
+    /// trace should be retroactively stamped.
+    pub propagate_retroactively: bool,
+    /// When the trace's agreed stamp just learned its first `team_id` (was `None`, now `Some`),
+    /// fill `team_id` on earlier already-stamped rows of this trace where `team_id IS NULL` (C39b).
+    pub backfill_team_id: Option<String>,
+    /// Optional conflict message to log under `event = "telemetry_span_trace_stamp_conflict"`.
+    pub conflict_reason: Option<&'static str>,
+}
+
+/// Merge two trace stamps under the C34 rule: a missing `team_id` (`None`) says nothing, so two
+/// stamps conflict iff `(visibility, owner)` differ or both name different `team_id` values.
+pub(crate) fn merge_trace_stamps(
+    existing: &TraceStamp,
+    incoming: &TraceStamp,
+) -> Option<TraceStamp> {
+    if existing.visibility != incoming.visibility || existing.owner != incoming.owner {
+        return None;
+    }
+    let team_id = match (&existing.team_id, &incoming.team_id) {
+        (Some(a), Some(b)) if a != b => return None,
+        (Some(a), _) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+    Some(TraceStamp {
+        visibility: existing.visibility,
+        owner: existing.owner.clone(),
+        team_id,
+    })
+}
+
+/// Pure SQL-free span visibility/team stamping decision shared by SQLite and PostgreSQL (C40).
+///
+/// Rules (C01, C27, C31, C34, C39):
+/// - Missing `team_id` (`None`) says nothing; when a trace with a unanimous team-less stamp first
+///   sees a span naming a team ("first span to name a team wins"), that team is adopted into the
+///   trace stamp and backfilled onto earlier stamped rows with `team_id IS NULL` (C39b).
+/// - Two spans with different `(visibility, owner)` or two different named teams mark the trace
+///   `Conflict` (fail-closed): unstamped spans stay `private_unowned`.
+/// - Retroactive propagation runs only on `None -> Unanimous` (never on agreeing follow-up stamps).
+pub(crate) fn decide_span_stamp(
+    existing: &TraceStampLookup,
+    span: &mut TelemetrySpan,
+) -> SpanStampDecision {
+    if span.visibility_scope == VisibilityScope::PrivateUnowned {
+        match existing {
+            TraceStampLookup::Unanimous(stamp) => {
+                let team_mismatch = matches!(
+                    (&span.team_id, &stamp.team_id),
+                    (Some(a), Some(b)) if a != b
+                );
+                if team_mismatch {
+                    SpanStampDecision {
+                        next_cache_state: existing.clone(),
+                        propagate_retroactively: false,
+                        backfill_team_id: None,
+                        conflict_reason: Some(
+                            "Unstamped span team_id disagrees with trace stamp; keeping private_unowned",
+                        ),
+                    }
+                } else {
+                    span.visibility_scope = stamp.visibility;
+                    span.owner_canonical_user_id = stamp.owner.clone();
+                    let mut next_stamp = stamp.clone();
+                    let mut backfill = None;
+                    if span.team_id.is_none() {
+                        span.team_id = stamp.team_id.clone();
+                    } else if stamp.team_id.is_none() {
+                        // C34/C39b: First span to name a team under a team-less unanimous stamp
+                        // updates the agreed stamp and backfills earlier team-less stamped rows.
+                        next_stamp.team_id = span.team_id.clone();
+                        backfill = span.team_id.clone();
+                    }
+                    SpanStampDecision {
+                        next_cache_state: TraceStampLookup::Unanimous(next_stamp),
+                        propagate_retroactively: false,
+                        backfill_team_id: backfill,
+                        conflict_reason: None,
+                    }
+                }
+            }
+            TraceStampLookup::Conflict => SpanStampDecision {
+                next_cache_state: TraceStampLookup::Conflict,
+                propagate_retroactively: false,
+                backfill_team_id: None,
+                conflict_reason: Some(
+                    "Trace carries conflicting visibility/team stamps; keeping unstamped span private_unowned",
+                ),
+            },
+            TraceStampLookup::None => SpanStampDecision {
+                next_cache_state: TraceStampLookup::None,
+                propagate_retroactively: false,
+                backfill_team_id: None,
+                conflict_reason: None,
+            },
+        }
+    } else {
+        let incoming = TraceStamp {
+            visibility: span.visibility_scope,
+            owner: span.owner_canonical_user_id.clone(),
+            team_id: span.team_id.clone(),
+        };
+        match existing {
+            TraceStampLookup::None => SpanStampDecision {
+                next_cache_state: TraceStampLookup::Unanimous(incoming),
+                propagate_retroactively: true,
+                backfill_team_id: None,
+                conflict_reason: None,
+            },
+            TraceStampLookup::Unanimous(stamp) => match merge_trace_stamps(stamp, &incoming) {
+                Some(merged) => {
+                    // C39b: If the incoming agreeing stamp omitted team_id while the trace already
+                    // knows one, inherit it; if the incoming stamp introduces the trace's first
+                    // team_id, backfill earlier stamped rows with team_id IS NULL.
+                    let mut backfill = None;
+                    if stamp.team_id.is_none() && merged.team_id.is_some() {
+                        backfill = merged.team_id.clone();
+                    } else if span.team_id.is_none() && merged.team_id.is_some() {
+                        span.team_id = merged.team_id.clone();
+                    }
+                    SpanStampDecision {
+                        next_cache_state: TraceStampLookup::Unanimous(merged),
+                        propagate_retroactively: false,
+                        backfill_team_id: backfill,
+                        conflict_reason: None,
+                    }
+                }
+                None => SpanStampDecision {
+                    next_cache_state: TraceStampLookup::Conflict,
+                    propagate_retroactively: false,
+                    backfill_team_id: None,
+                    conflict_reason: Some(
+                        "Trace carries conflicting visibility/team stamps; refusing retroactive re-stamp",
+                    ),
+                },
+            },
+            TraceStampLookup::Conflict => SpanStampDecision {
+                next_cache_state: TraceStampLookup::Conflict,
+                propagate_retroactively: false,
+                backfill_team_id: None,
+                conflict_reason: Some(
+                    "Trace carries conflicting visibility/team stamps; refusing retroactive re-stamp",
+                ),
+            },
         }
     }
 }

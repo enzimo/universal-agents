@@ -61,8 +61,28 @@ fn normalize_rfc3339_utc(field: &str, raw: &str) -> Result<(String, bool), Valid
     Ok((utc.to_rfc3339_opts(SecondsFormat::Micros, false), false))
 }
 
-fn sanitize_id(raw: &str) -> String {
-    truncate_chars(raw.trim(), MAX_ID_CHARS)
+/// Maximum allowed length for a metadata object key name at any depth (C38).
+const MAX_METADATA_KEY_LEN: usize = 64;
+
+fn validate_key_id(field: &str, raw: &str) -> Result<String, ValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError(format!("{field} must not be empty")));
+    }
+    if trimmed.chars().count() > MAX_ID_CHARS {
+        return Err(ValidationError(format!(
+            "{field} exceeds maximum length of {MAX_ID_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_valid_metadata_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_METADATA_KEY_LEN
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn sanitize_opt_id(opt: &mut Option<String>) {
@@ -119,6 +139,11 @@ fn redact_json_value(value: Value, budget: &mut usize) -> (Value, bool, bool) {
             let mut any_truncated = false;
             let mut out = Map::new();
             for (k, v) in map {
+                if !is_valid_metadata_key(&k) {
+                    // C38: Drop arbitrary or oversized nested key names instead of copying them verbatim.
+                    any_truncated = true;
+                    continue;
+                }
                 if *budget == 0 {
                     any_truncated = true;
                     break;
@@ -154,17 +179,25 @@ fn sanitize_metadata(value: Value) -> (Value, bool) {
     const MARKER_RESERVE: usize = 64;
     let budget = MAX_METADATA_JSON_BYTES.saturating_sub(MARKER_RESERVE);
 
-    let mut keys: Vec<String> = map
-        .keys()
-        .filter(|k| !k.starts_with('_'))
-        .cloned()
-        .collect();
+    let mut keys: Vec<String> = Vec::with_capacity(map.len());
+    let mut any_truncated = false;
+    for k in map.keys() {
+        if k.starts_with('_') {
+            // Strip sender-supplied collector markers silently (C37).
+            continue;
+        }
+        if !is_valid_metadata_key(k) {
+            // C38: Drop non-field-name keys at top level and mark _truncated.
+            any_truncated = true;
+            continue;
+        }
+        keys.push(k.clone());
+    }
     keys.sort();
 
     let mut kept = Map::new();
     let mut running_bytes: usize = 2; // "{}"
     let mut any_redacted = false;
-    let mut any_truncated = false;
     let mut skipped_keys: usize = 0;
 
     for key in keys {
@@ -469,12 +502,16 @@ impl VisibilityScope {
     }
 }
 
-/// Enforce the C05/C18 scope/owner invariant: `owner_canonical_user_id` is `Some(non_empty)`
-/// **if and only if** `visibility_scope == VisibilityScope::Person`. Any inconsistent combination
-/// fails closed to `(VisibilityScope::PrivateUnowned, None)`.
+/// Enforce the C05/C18/C41 scope/owner/team invariant:
+/// - `VisibilityScope::Person` requires a non-empty `owner_canonical_user_id`.
+/// - `VisibilityScope::Team` requires `owner_canonical_user_id == None` AND a non-empty `team_id`.
+/// - `VisibilityScope::System` requires `owner_canonical_user_id == None`.
+///
+/// Any inconsistent combination fails closed to `(VisibilityScope::PrivateUnowned, None)`.
 pub fn normalize_scope_and_owner(
     scope: VisibilityScope,
     owner: Option<String>,
+    has_team_id: bool,
 ) -> (VisibilityScope, Option<String>) {
     let trimmed_owner = owner.and_then(|s| {
         let t = s.trim();
@@ -484,10 +521,10 @@ pub fn normalize_scope_and_owner(
             Some(t.to_string())
         }
     });
-    match (scope, trimmed_owner) {
-        (VisibilityScope::Person, Some(person)) => (VisibilityScope::Person, Some(person)),
-        (VisibilityScope::Team, None) => (VisibilityScope::Team, None),
-        (VisibilityScope::System, None) => (VisibilityScope::System, None),
+    match (scope, trimmed_owner, has_team_id) {
+        (VisibilityScope::Person, Some(person), _) => (VisibilityScope::Person, Some(person)),
+        (VisibilityScope::Team, None, true) => (VisibilityScope::Team, None),
+        (VisibilityScope::System, None, _) => (VisibilityScope::System, None),
         _ => (VisibilityScope::PrivateUnowned, None),
     }
 }
@@ -695,10 +732,7 @@ impl TelemetryTurnRecord {
         &mut self,
         preview_max_chars: usize,
     ) -> Result<(), ValidationError> {
-        if self.turn_id.trim().is_empty() {
-            return Err(ValidationError("turn_id must not be empty".into()));
-        }
-        self.turn_id = sanitize_id(&self.turn_id);
+        self.turn_id = validate_key_id("turn_id", &self.turn_id)?;
         self.ingest_seq = None;
         let (normalized_ts, clamped) = normalize_rfc3339_utc("created_at", &self.created_at)?;
         self.created_at = normalized_ts;
@@ -714,14 +748,18 @@ impl TelemetryTurnRecord {
         check_non_negative("cycle_count", self.cycle_count)?;
         check_non_negative("tool_call_count", self.tool_call_count)?;
 
-        let (scope, mut owner) =
-            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        // C37/C41: Sanitize team_id before normalizing scope so Team scope without team_id fails closed.
+        sanitize_opt_id(&mut self.team_id);
+        let (scope, mut owner) = normalize_scope_and_owner(
+            self.visibility_scope,
+            self.owner_canonical_user_id.take(),
+            self.team_id.is_some(),
+        );
         sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
         // C37: Bound identifier columns and sanitize/redact label columns.
-        sanitize_opt_id(&mut self.team_id);
         sanitize_opt_id(&mut self.conversation_id);
         sanitize_opt_id(&mut self.top_level_task_id);
         sanitize_opt_id(&mut self.task_id);
@@ -849,13 +887,10 @@ impl TelemetryActionEvent {
         debug_preview_enabled: bool,
         debug_preview_max_chars: usize,
     ) -> Result<(), ValidationError> {
-        if self.action_id.trim().is_empty() {
-            return Err(ValidationError("action_id must not be empty".into()));
-        }
+        self.action_id = validate_key_id("action_id", &self.action_id)?;
         if self.tool_name.trim().is_empty() {
             return Err(ValidationError("tool_name must not be empty".into()));
         }
-        self.action_id = sanitize_id(&self.action_id);
         let (clean_tool, tool_redacted) = sanitize_preview(self.tool_name.trim(), MAX_LABEL_CHARS);
         self.tool_name = clean_tool;
         self.ingest_seq = None;
@@ -870,8 +905,12 @@ impl TelemetryActionEvent {
         self.action_event_id =
             deterministic_action_event_id(&self.action_id, self.phase, self.attempt_number);
 
-        let (scope, mut owner) =
-            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        sanitize_opt_id(&mut self.team_id);
+        let (scope, mut owner) = normalize_scope_and_owner(
+            self.visibility_scope,
+            self.owner_canonical_user_id.take(),
+            self.team_id.is_some(),
+        );
         sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
@@ -879,7 +918,6 @@ impl TelemetryActionEvent {
         // C37: Bound identifier columns and sanitize/redact label columns.
         sanitize_opt_id(&mut self.raw_tool_use_id);
         sanitize_opt_id(&mut self.input_fingerprint);
-        sanitize_opt_id(&mut self.team_id);
         sanitize_opt_id(&mut self.conversation_id);
         sanitize_opt_id(&mut self.top_level_task_id);
         sanitize_opt_id(&mut self.task_id);
@@ -1003,16 +1041,11 @@ impl TelemetrySpan {
     /// Enforce metadata-only OTLP filtering (C01, C15, C30), UTC RFC 3339 timestamp normalization
     /// (C24, C33), and owner/scope consistency before persistence.
     pub fn normalize_and_validate(&mut self) -> Result<(), ValidationError> {
-        if self.trace_id.trim().is_empty() || self.span_id.trim().is_empty() {
-            return Err(ValidationError(
-                "trace_id and span_id must not be empty".into(),
-            ));
-        }
+        self.trace_id = validate_key_id("trace_id", &self.trace_id)?;
+        self.span_id = validate_key_id("span_id", &self.span_id)?;
         if self.name.trim().is_empty() {
             return Err(ValidationError("span name must not be empty".into()));
         }
-        self.trace_id = sanitize_id(&self.trace_id);
-        self.span_id = sanitize_id(&self.span_id);
         self.span_row_id = format!("{}:{}", self.trace_id, self.span_id);
         self.ingest_seq = None;
         let (normalized_ts, _) = normalize_rfc3339_utc("created_at", &self.created_at)?;
@@ -1024,15 +1057,18 @@ impl TelemetrySpan {
             self.status_message = Some(clean_msg);
         }
         self.duration_ms = self.duration_ms.max(0);
-        let (scope, mut owner) =
-            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        sanitize_opt_id(&mut self.team_id);
+        let (scope, mut owner) = normalize_scope_and_owner(
+            self.visibility_scope,
+            self.owner_canonical_user_id.take(),
+            self.team_id.is_some(),
+        );
         sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
         // C37: Bound identifier columns and sanitize/redact service_name and scope_name.
         sanitize_opt_id(&mut self.parent_span_id);
-        sanitize_opt_id(&mut self.team_id);
         sanitize_opt_id(&mut self.top_level_task_id);
         sanitize_opt_id(&mut self.task_id);
         sanitize_opt_id(&mut self.agent_id);
@@ -1387,6 +1423,172 @@ mod tests {
         assert_eq!(
             checked_span.inner().resource["service.name"],
             json!("ua-agent")
+        );
+    }
+
+    #[test]
+    fn metadata_key_allowlist_overlong_key_refusal_label_limits_and_team_scope_guard() {
+        // C38: Non-field-name metadata keys at top level and nested depths are dropped and mark _truncated.
+        let bad_keys: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-bad-keys",
+            "created_at": "2026-04-22T12:00:00Z",
+            "visibility_scope": "team",
+            "team_id": null,
+            "conversation_id": "c".repeat(400),
+            "provider": "prov password=hunter2",
+            "model_id": format!("model-{}", "m".repeat(400)),
+            "metadata": {
+                "password=hunter2 my card 4111 1111 1111 1111": 1,
+                "n": {
+                    "api_key=sk-proj-1234567890abcdefghij": 2,
+                    "ok_nested.key-1": 3
+                }
+            }
+        }))
+        .unwrap();
+        let checked_turn = bad_keys.into_checked(512).unwrap();
+        // C41(3): Team scope without team_id fails closed to private_unowned.
+        assert_eq!(
+            checked_turn.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        // C41(1): Turn optional IDs truncated and labels redacted + capped.
+        assert_eq!(
+            checked_turn
+                .inner()
+                .conversation_id
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ID_CHARS
+        );
+        assert!(
+            !checked_turn
+                .inner()
+                .provider
+                .as_deref()
+                .unwrap()
+                .contains("hunter2")
+        );
+        assert!(
+            checked_turn
+                .inner()
+                .model_id
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count()
+                <= MAX_LABEL_CHARS
+        );
+        // C38 assertions:
+        let meta_str = serde_json::to_string(&checked_turn.inner().metadata).unwrap();
+        assert!(!meta_str.contains("hunter2"));
+        assert!(!meta_str.contains("sk-proj-1234567890"));
+        assert_eq!(
+            checked_turn.inner().metadata["n"]["ok_nested.key-1"],
+            json!(3)
+        );
+        assert_eq!(checked_turn.inner().metadata["_truncated"], json!(true));
+
+        // C41(1,3): Action label redaction/capping + Team scope without team_id fails closed.
+        let action: TelemetryActionEvent = serde_json::from_value(json!({
+            "action_id": "act-1",
+            "created_at": "2026-04-22T12:00:00Z",
+            "visibility_scope": "team",
+            "task_id": "t".repeat(400),
+            "tool_name": "run password=hunter2",
+            "operation_name": format!("op-{}", "o".repeat(400)),
+            "status": "err password=hunter2",
+            "phase": "failed"
+        }))
+        .unwrap();
+        let checked_act = action.into_checked(512, false, 4096).unwrap();
+        assert_eq!(
+            checked_act.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        assert_eq!(
+            checked_act
+                .inner()
+                .task_id
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_ID_CHARS
+        );
+        assert!(!checked_act.inner().tool_name.contains("hunter2"));
+        assert!(
+            !checked_act
+                .inner()
+                .status
+                .as_deref()
+                .unwrap()
+                .contains("hunter2")
+        );
+        assert!(
+            checked_act
+                .inner()
+                .operation_name
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count()
+                <= MAX_LABEL_CHARS
+        );
+
+        // C41(2): Key IDs longer than MAX_ID_CHARS are refused (never truncated into collisions).
+        let long_id = "k".repeat(MAX_ID_CHARS + 1);
+        let long_turn: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": long_id,
+            "created_at": "2026-04-22T12:00:00Z"
+        }))
+        .unwrap();
+        assert!(long_turn.into_checked(512).is_err());
+
+        let long_action: TelemetryActionEvent = serde_json::from_value(json!({
+            "action_id": "a".repeat(MAX_ID_CHARS + 1),
+            "tool_name": "read",
+            "phase": "started",
+            "created_at": "2026-04-22T12:00:00Z"
+        }))
+        .unwrap();
+        assert!(long_action.into_checked(512, false, 4096).is_err());
+
+        let long_span = TelemetrySpan {
+            span_row_id: String::new(),
+            ingest_seq: None,
+            trace_id: "t".repeat(MAX_ID_CHARS + 1),
+            span_id: "sp-1".into(),
+            parent_span_id: None,
+            service_name: None,
+            scope_name: None,
+            name: "op".into(),
+            kind: 1,
+            start_time_unix_nano: 0,
+            end_time_unix_nano: 1,
+            duration_ms: 0,
+            status_code: 0,
+            status_message: None,
+            created_at: "2026-04-22T12:00:00Z".into(),
+            team_id: None,
+            owner_canonical_user_id: None,
+            visibility_scope: VisibilityScope::Team,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        };
+        assert!(long_span.clone().into_checked().is_err());
+        let mut teamless_span = long_span;
+        teamless_span.trace_id = "tr-ok".into();
+        let checked_teamless = teamless_span.into_checked().unwrap();
+        assert_eq!(
+            checked_teamless.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
         );
     }
 
