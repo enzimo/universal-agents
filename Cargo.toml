@@ -11,11 +11,15 @@ version = "0.10.0"
 
 [workspace.dependencies]
 anydoc = "=0.1.9"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "=0.23.1"
 cedar-policy = "=4.15.0"
 chrono = { version = "=0.4.45", features = ["serde"] }
 deadpool-postgres = { version = "=0.15.0", default-features = false, features = ["rt_tokio_1"] }
 der = "=0.7.10"
+futures-core = "=0.3.34"
 hex = "=0.4.3"
+http-body-util = "=0.1.5"
 percent-encoding = "=2.3.2"
 regex = "=1.13.1"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "backup"] }
@@ -27,10 +31,13 @@ rustls-webpki = { version = "=0.103.17", default-features = false, features = ["
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
+subtle = "=2.6.1"
 tempfile = "=3.27.0"
-tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-postgres = "=0.7.19"
 tokio-postgres-rustls = { version = "=0.14.0", default-features = false, features = ["ring"] }
+tokio-stream = { version = "=0.1.19", default-features = false, features = ["sync"] }
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tracing = "=0.1.45"
 uuid = { version = "=1.29.0", features = ["v4"] }
 x509-cert = "=0.2.5"
