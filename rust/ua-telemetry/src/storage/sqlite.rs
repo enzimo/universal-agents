@@ -3293,4 +3293,45 @@ mod tests {
         assert!(spans[0].events.is_empty());
         assert_eq!(spans[0].resource, json!({}));
     }
+
+    #[tokio::test]
+    async fn fetch_expired_pks_uses_created_at_index_without_temp_sort() {
+        // C58: Every RetentionTable must satisfy fetch_expired_pks via a (created_at, pk) index
+        // without full table scans or temporary B-tree sorting.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("retention_plan.db");
+        let _store = SqliteStore::open_rw(&db_path).await.unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+
+        for table in crate::storage::RetentionTable::ALL {
+            let tbl = table.table_name();
+            let pk = table.pk_column();
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT {pk} FROM {tbl} WHERE created_at < ?1 \
+                 ORDER BY created_at ASC, {pk} ASC LIMIT ?2"
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let plans: Vec<String> = stmt
+                .query_map(
+                    rusqlite::params!["2026-04-01T00:00:00+00:00", 1000i64],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let joined = plans.join(" | ");
+            assert!(
+                joined.contains("USING") && joined.contains("INDEX"),
+                "Expected index usage for {tbl}, got EXPLAIN QUERY PLAN: {joined}"
+            );
+            assert!(
+                !joined.contains(&format!("SCAN {tbl}")),
+                "Unexpected full table scan for {tbl}: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "Unexpected temp B-tree sort for {tbl}: {joined}"
+            );
+        }
+    }
 }

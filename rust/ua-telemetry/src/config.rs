@@ -231,8 +231,12 @@ impl fmt::Debug for CollectorRuntimeConfig {
     }
 }
 
+pub const COLLECTOR_RECORD_FILENAME: &str = "retention_run_activity_collector.json";
+pub const MANAGER_RECORD_FILENAME: &str = "retention_run_manager.json";
+pub const SQLITE_LOCK_FILENAME: &str = "retention_activity_collector.lock";
+
 impl CollectorRuntimeConfig {
-    /// Resolve `state/retention_run_activity_collector.json` path.
+    /// Resolve `state/retention_run_activity_collector.json` path (honoring explicit manifest path, C59).
     pub fn retention_record_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
             .manifest
@@ -248,10 +252,10 @@ impl CollectorRuntimeConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|dir| PathBuf::from(dir).join("retention_run_activity_collector.json"))
+            .map(|dir| PathBuf::from(dir).join(COLLECTOR_RECORD_FILENAME))
     }
 
-    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor).
+    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor, C59).
     pub fn retention_grace_state_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
             .manifest
@@ -267,7 +271,22 @@ impl CollectorRuntimeConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|dir| PathBuf::from(dir).join("retention_run_manager.json"))
+            .map(|dir| PathBuf::from(dir).join(MANAGER_RECORD_FILENAME))
+    }
+
+    /// Resolve single-flight SQLite retention lock path in `state_dir` (or beside `record_path`).
+    pub fn retention_lock_path(&self) -> Option<PathBuf> {
+        if let Some(dir) = self
+            .manifest
+            .state_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(dir).join(SQLITE_LOCK_FILENAME));
+        }
+        self.retention_record_path()
+            .and_then(|p| p.parent().map(|dir| dir.join(SQLITE_LOCK_FILENAME)))
     }
 }
 

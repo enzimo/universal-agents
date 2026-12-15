@@ -27,6 +27,7 @@ pub enum StorageError {
     Io(String),
     Database(String),
     Unavailable(String),
+    LockTimeout(String),
     SchemaTooOld(String),
     InvalidArgument(String),
     UnsupportedBackend(String),
@@ -39,6 +40,7 @@ impl fmt::Display for StorageError {
             Self::Io(msg) => write!(f, "Storage I/O error: {msg}"),
             Self::Database(msg) => write!(f, "Storage database error: {msg}"),
             Self::Unavailable(msg) => write!(f, "Storage temporarily unavailable: {msg}"),
+            Self::LockTimeout(msg) => write!(f, "Storage lock timed out: {msg}"),
             Self::SchemaTooOld(msg) => write!(f, "Telemetry database schema needs upgrade: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "Invalid storage request: {msg}"),
             Self::UnsupportedBackend(msg) => write!(f, "Unsupported storage operation: {msg}"),
@@ -193,6 +195,7 @@ pub fn canonical_schema_sql(dialect: SqlDialect) -> String {
     ingest_seq {int64}
 );
 CREATE INDEX IF NOT EXISTS idx_activity_events_created_at ON activity_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_events_created_pk ON activity_events(created_at, activity_event_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_team_id ON activity_events(team_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_top_level_task_id ON activity_events(top_level_task_id);
 CREATE INDEX IF NOT EXISTS idx_activity_events_objective_id ON activity_events(objective_id);
@@ -245,6 +248,7 @@ CREATE TABLE IF NOT EXISTS telemetry_turns (
     span_id TEXT,
     metadata_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_created ON telemetry_turns(created_at, turn_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_turns_team_created ON telemetry_turns(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_turns_ingest_seq ON telemetry_turns(ingest_seq);
 CREATE INDEX IF NOT EXISTS idx_telemetry_turns_owner_created ON telemetry_turns(owner_canonical_user_id, created_at DESC);
@@ -289,6 +293,7 @@ CREATE TABLE IF NOT EXISTS telemetry_actions (
     span_id TEXT,
     metadata_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_created ON telemetry_actions(created_at, action_event_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_actions_action_order ON telemetry_actions(action_id, created_at ASC, ingest_seq ASC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_actions_team_created ON telemetry_actions(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_actions_ingest_seq ON telemetry_actions(ingest_seq);
@@ -321,6 +326,7 @@ CREATE TABLE IF NOT EXISTS telemetry_spans (
     events_json TEXT NOT NULL,
     resource_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_created ON telemetry_spans(created_at, span_row_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_start ON telemetry_spans(trace_id, start_time_unix_nano ASC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_stamp ON telemetry_spans(trace_id, visibility_scope, owner_canonical_user_id, team_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_team_created ON telemetry_spans(team_id, created_at DESC);
@@ -1628,6 +1634,206 @@ pub(crate) mod tests {
             store.get_scope(scope.scope_id.clone()).await.unwrap(),
             Some(scope)
         );
+
+        // 4. Retention storage primitives across all 4 tables (C60 — runs on SQLite and live PG).
+        let old_ts_1 = "2020-01-01T00:00:00+00:00";
+        let old_ts_2 = "2020-01-02T00:00:00+00:00";
+        let cutoff = "2020-02-01T00:00:00+00:00";
+        let old_ev_1 = TaskActivityEvent {
+            message_class: "task_activity_event".into(),
+            activity_event_id: format!("ret_ev_1_{suffix}"),
+            created_at: old_ts_1.into(),
+            sequence: 1,
+            team_id: Some(format!("ret_{}", &suffix[..6])),
+            manager_agent_id: None,
+            manager_name: None,
+            top_level_task_id: None,
+            task_id: None,
+            parent_task_id: None,
+            objective_id: None,
+            objective_title: None,
+            correlation_id: None,
+            conversation_id: None,
+            session_key: None,
+            agent_id: None,
+            agent_name: None,
+            named_agent_type: None,
+            activity_type: TaskActivityType::ToolPhase,
+            stage: TaskActivityStage::Running,
+            summary: "old".into(),
+            detail: None,
+            user_visible: true,
+            trace_id: None,
+            span_id: None,
+            details: json!({}),
+        };
+        let mut old_ev_2 = old_ev_1.clone();
+        old_ev_2.activity_event_id = format!("ret_ev_2_{suffix}");
+        old_ev_2.created_at = old_ts_2.into();
+        old_ev_2.sequence = 2;
+        store
+            .upsert_activity_events(vec![old_ev_1.clone(), old_ev_2.clone()])
+            .await
+            .unwrap();
+
+        let mk_old_turn = |id: String, ts: &str| {
+            TelemetryTurnRecord {
+                turn_id: id,
+                ingest_seq: None,
+                created_at: ts.into(),
+                team_id: None,
+                owner_canonical_user_id: None,
+                visibility_scope: VisibilityScope::System,
+                conversation_id: None,
+                top_level_task_id: None,
+                task_id: None,
+                parent_task_id: None,
+                objective_id: None,
+                schedule_id: None,
+                agent_id: None,
+                agent_name: None,
+                named_agent_type: None,
+                provider: None,
+                model_id: None,
+                usage_status: UsageStatus::Missing,
+                input_tokens: None,
+                output_tokens: None,
+                total_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                latency_ms: None,
+                first_token_ms: None,
+                cycle_count: None,
+                tool_call_count: None,
+                failover_occurred: false,
+                failover_from_model: None,
+                failover_to_model: None,
+                failover_reason: None,
+                outcome: None,
+                error_kind: None,
+                trace_id: None,
+                span_id: None,
+                metadata: json!({}),
+            }
+            .into_checked(512)
+            .unwrap()
+        };
+        let t_old_1 = format!("ret_turn_1_{suffix}");
+        let t_old_2 = format!("ret_turn_2_{suffix}");
+        store
+            .upsert_turns(vec![
+                mk_old_turn(t_old_1.clone(), old_ts_1),
+                mk_old_turn(t_old_2.clone(), old_ts_2),
+            ])
+            .await
+            .unwrap();
+
+        let mk_old_act = |id: String, ts: &str| {
+            TelemetryActionEvent {
+                action_event_id: String::new(),
+                action_id: id,
+                raw_tool_use_id: None,
+                input_fingerprint: None,
+                ingest_seq: None,
+                created_at: ts.into(),
+                team_id: None,
+                owner_canonical_user_id: None,
+                visibility_scope: VisibilityScope::System,
+                conversation_id: None,
+                top_level_task_id: None,
+                task_id: None,
+                parent_task_id: None,
+                objective_id: None,
+                agent_id: None,
+                agent_name: None,
+                named_agent_type: None,
+                tool_name: "read".into(),
+                catalog_tool_id: None,
+                operation_name: None,
+                phase: ActionPhase::Completed,
+                status: None,
+                duration_ms: None,
+                error_kind: None,
+                denial_reason: None,
+                attempt_number: 1,
+                redacted_input_preview: None,
+                redacted_output_preview: None,
+                debug_input_preview: None,
+                debug_output_preview: None,
+                input_bytes: None,
+                output_bytes: None,
+                redaction_applied: false,
+                trace_id: None,
+                span_id: None,
+                metadata: json!({}),
+            }
+            .into_checked(512, false, 4096)
+            .unwrap()
+        };
+        let a_old_1 = mk_old_act(format!("ret_act_1_{suffix}"), old_ts_1);
+        let a_old_1_pk = a_old_1.inner().action_event_id.clone();
+        let a_old_2 = mk_old_act(format!("ret_act_2_{suffix}"), old_ts_2);
+        let a_old_2_pk = a_old_2.inner().action_event_id.clone();
+        store.upsert_actions(vec![a_old_1, a_old_2]).await.unwrap();
+
+        let mut sp1 = bare_span(
+            &format!("ret_tr_{suffix}"),
+            "s1",
+            None,
+            VisibilityScope::System,
+            None,
+        );
+        sp1.created_at = old_ts_1.into();
+        let mut sp2 = bare_span(
+            &format!("ret_tr_{suffix}"),
+            "s2",
+            None,
+            VisibilityScope::System,
+            None,
+        );
+        sp2.created_at = old_ts_2.into();
+        let sp1 = sp1.into_checked().unwrap();
+        let sp2 = sp2.into_checked().unwrap();
+        let sp1_pk = sp1.inner().span_row_id.clone();
+        let sp2_pk = sp2.inner().span_row_id.clone();
+        store.upsert_spans(vec![sp1, sp2]).await.unwrap();
+
+        for (tbl, pk1, pk2) in [
+            (
+                RetentionTable::ActivityEvents,
+                old_ev_1.activity_event_id,
+                old_ev_2.activity_event_id,
+            ),
+            (RetentionTable::TelemetryTurns, t_old_1, t_old_2),
+            (RetentionTable::TelemetryActions, a_old_1_pk, a_old_2_pk),
+            (RetentionTable::TelemetrySpans, sp1_pk, sp2_pk),
+        ] {
+            let expired_before = store.count_expired_rows(tbl, cutoff.into()).await.unwrap();
+            assert!(expired_before >= 2, "expected >=2 expired in {tbl:?}");
+            let first = store
+                .fetch_expired_pks(tbl, cutoff.into(), 1)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 1);
+            let fetched = store
+                .fetch_expired_pks(tbl, cutoff.into(), 100)
+                .await
+                .unwrap();
+            let pos1 = fetched
+                .iter()
+                .position(|id| id == &pk1)
+                .expect("pk1 present");
+            let pos2 = fetched
+                .iter()
+                .position(|id| id == &pk2)
+                .expect("pk2 present");
+            assert!(pos1 < pos2, "expected older pk1 before pk2 in {tbl:?}");
+            let deleted = store.delete_rows_by_pks(tbl, vec![pk1, pk2]).await.unwrap();
+            assert_eq!(deleted, 2);
+            let oldest = store.oldest_row_timestamp(tbl).await.unwrap();
+            assert!(oldest.is_some(), "recent rows must survive in {tbl:?}");
+        }
     }
 
     #[test]

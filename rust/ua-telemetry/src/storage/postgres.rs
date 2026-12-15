@@ -1239,11 +1239,17 @@ impl std::fmt::Debug for PostgresStore {
 }
 
 const RETENTION_ADVISORY_LOCK_KEY: &str = "retention:ua_telemetry";
+const SQL_ADVISORY_LOCK_TRY: &str =
+    "SELECT pg_try_advisory_lock(hashtextextended($1 || ':' || COALESCE(current_schema(), ''), 0))";
+const SQL_ADVISORY_LOCK_UNLOCK: &str =
+    "SELECT pg_advisory_unlock(hashtextextended($1 || ':' || COALESCE(current_schema(), ''), 0))";
+const SQL_SCHEMA_SETUP_XACT_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || COALESCE(current_schema(), ''), 0))";
 
 /// Session-level PostgreSQL advisory lock guard for single-flight retention.
-/// Released explicitly via `unlock()`, or if dropped early (e.g. cancelled task/panic), detaches
-/// the connection from the pool via `Object::take` so closing the session immediately releases
-/// the PostgreSQL advisory lock instead of returning a locked session to the pool.
+/// Released explicitly via `unlock()`, or if dropped early (e.g. cancelled task/panic) or if
+/// `pg_advisory_unlock` fails/returns `false` (C61b), detaches the connection from the pool via
+/// `Object::take` so closing the session immediately releases the PostgreSQL advisory lock instead
+/// of returning a locked session to the pool.
 pub struct PostgresRetentionLockGuard {
     client: Option<deadpool_postgres::Object>,
 }
@@ -1251,13 +1257,26 @@ pub struct PostgresRetentionLockGuard {
 impl PostgresRetentionLockGuard {
     pub async fn unlock(mut self) {
         if let Some(client) = self.client.take() {
-            let _ = client
-                .execute(
-                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
-                    &[&RETENTION_ADVISORY_LOCK_KEY],
-                )
-                .await;
-            drop(client);
+            let unlocked = match client
+                .query_one(SQL_ADVISORY_LOCK_UNLOCK, &[&RETENTION_ADVISORY_LOCK_KEY])
+                .await
+            {
+                Ok(row) => row.try_get::<_, bool>(0).unwrap_or(false),
+                Err(err) => {
+                    tracing::warn!(
+                        event = "store_retention_unlock_failed",
+                        error = %err,
+                        "Failed to release PostgreSQL retention advisory lock; detaching session from pool"
+                    );
+                    false
+                }
+            };
+            if unlocked {
+                drop(client);
+            } else {
+                // C61b: Never return a potentially still-locked session to a Fast-recycled pool.
+                let _ = deadpool_postgres::Object::take(client);
+            }
         }
     }
 }
@@ -2351,7 +2370,8 @@ impl PostgresStore {
         ))
     }
 
-    /// Try to acquire a non-blocking session-level advisory lock for single-flight retention.
+    /// Try to acquire a non-blocking session-level advisory lock for single-flight retention
+    /// scoped to the current PostgreSQL schema (C61c).
     /// Returns `Ok(None)` if another collector instance is already running retention.
     pub async fn try_acquire_retention_lock(
         &self,
@@ -2359,10 +2379,7 @@ impl PostgresStore {
         self.require_writable()?;
         let client = self.get_client().await?;
         let row = client
-            .query_one(
-                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
-                &[&RETENTION_ADVISORY_LOCK_KEY],
-            )
+            .query_one(SQL_ADVISORY_LOCK_TRY, &[&RETENTION_ADVISORY_LOCK_KEY])
             .await
             .map_err(map_pg_err)?;
         let acquired: bool = row.try_get(0).map_err(map_pg_err)?;
@@ -2459,15 +2476,23 @@ impl PostgresStore {
             .await
             .map_err(map_pg_err)?;
         let tx = begin_write_tx(&mut client).await?;
-        // C52: Allow a bounded retention delete batch to complete cleanly without tripping the 30s
-        // interactive statement_timeout if the table is under heavy load.
-        tx.batch_execute("SET LOCAL statement_timeout = 0;")
+        // C61a: Keep the pool's 30s statement_timeout intact and cap lock waits at 5s so a
+        // conflicting table/row lock never stalls the retention pass indefinitely.
+        tx.batch_execute("SET LOCAL lock_timeout = '5s';")
             .await
             .map_err(map_pg_err)?;
-        let changed = tx
-            .execute(&delete_stmt, &[&pks])
-            .await
-            .map_err(map_pg_err)?;
+        let changed = tx.execute(&delete_stmt, &[&pks]).await.map_err(|err| {
+            if err
+                .as_db_error()
+                .is_some_and(|db| db.code().code() == "55P03")
+            {
+                StorageError::LockTimeout(format!(
+                    "PostgreSQL lock timeout while deleting expired rows from {tbl}: {err}"
+                ))
+            } else {
+                map_pg_err(err)
+            }
+        })?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(changed as usize)
     }
@@ -2623,12 +2648,9 @@ async fn init_postgres_schema_with_lock_timeout(
     .await
     .map_err(map_pg_err)?;
 
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        &[&SCHEMA_SETUP_LOCK_KEY],
-    )
-    .await
-    .map_err(|err| map_schema_lock_err("schema setup advisory lock", err))?;
+    tx.execute(SQL_SCHEMA_SETUP_XACT_LOCK, &[&SCHEMA_SETUP_LOCK_KEY])
+        .await
+        .map_err(|err| map_schema_lock_err("schema setup advisory lock", err))?;
 
     // C42: On an existing 0.9/0.10 PostgreSQL database, activity_events already exists WITHOUT
     // `ingest_seq`. Add missing columns BEFORE running the canonical DDL batch so
@@ -3515,5 +3537,53 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
             elapsed < Duration::from_secs(5),
             "500-span PostgreSQL batch took {elapsed:?}, expected < 5s"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_retention_session_lock_contention_and_drop_detach() {
+        // C60/C61: Verify single-flight session advisory lock contention, Drop-based detach on
+        // early drop (without unlock), pool health after detach, and explicit unlock().
+        let dsn = require_live_postgres_dsn();
+        let store = PostgresStore::open_rw(&dsn).await.unwrap();
+
+        // 1. Acquire lock; a second acquire while held must return None.
+        let guard = store
+            .try_acquire_retention_lock()
+            .await
+            .unwrap()
+            .expect("first retention lock acquire should succeed");
+        assert!(
+            store.try_acquire_retention_lock().await.unwrap().is_none(),
+            "second retention lock acquire must return None while first guard is held"
+        );
+
+        // 2. Drop without calling unlock(): Object::take detaches the session so PostgreSQL
+        //    releases the advisory lock once the closed TCP socket is processed.
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reacquired = loop {
+            if let Some(g) = store.try_acquire_retention_lock().await.unwrap() {
+                break g;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "retention advisory lock was not released within 5s after dropping guard"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+
+        // Pool must still serve normal queries cleanly after detaching the dropped session.
+        assert!(store.get_health().await.is_ok());
+
+        // 3. Explicit unlock() releases the lock immediately for the next pass.
+        reacquired.unlock().await;
+        let final_guard = store
+            .try_acquire_retention_lock()
+            .await
+            .unwrap()
+            .expect("retention lock acquire after explicit unlock() should succeed");
+        final_guard.unlock().await;
     }
 }

@@ -15,6 +15,10 @@
 //!   reclaims SQLite pages via `PRAGMA incremental_vacuum` after live deletes, and atomically
 //!   writes `state/retention_run_activity_collector.json`.
 
+use crate::config::{
+    COLLECTOR_RECORD_FILENAME, CollectorRuntimeConfig, MANAGER_RECORD_FILENAME,
+    SQLITE_LOCK_FILENAME,
+};
 use crate::storage::{RetentionTable, StorageError, TelemetryStore};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -33,45 +37,71 @@ pub const DEFAULT_BATCH_SIZE: usize = 1000;
 pub const DEFAULT_VACUUM_MAX_PAGES: usize = 500;
 pub const SETTING_GROUP_ACTIVITY_EVENTS: &str = "activity_events";
 pub const OWNER_ACTIVITY_COLLECTOR: &str = "activity_collector";
-pub const MANAGER_RECORD_FILENAME: &str = "retention_run_manager.json";
-pub const COLLECTOR_RECORD_FILENAME: &str = "retention_run_activity_collector.json";
-pub const SQLITE_LOCK_FILENAME: &str = "retention_activity_collector.lock";
 
 /// Configuration for one retention pass or background retention loop.
 #[derive(Debug, Clone)]
 pub struct RetentionConfig {
-    pub state_dir: PathBuf,
+    /// Explicit path to `retention_run_activity_collector.json` (from manifest or `state_dir`).
+    pub record_path: PathBuf,
+    /// Explicit path to `retention_run_manager.json` (from manifest or `state_dir`).
+    pub manager_record_path: PathBuf,
+    /// Explicit path to the OS advisory file lock used for SQLite single-flight passes.
+    pub lock_path: PathBuf,
     /// Retention period in days for `activity_events` and the three telemetry tables (`0` = keep forever).
     pub activity_events_days: u32,
     pub batch_size: usize,
     pub time_budget: Duration,
     pub vacuum_max_pages: usize,
-    /// Optional operator override (e.g., `ua-telemetry retention run --dry-run`).
-    pub dry_run_override: Option<bool>,
+    /// When `true`, forces a count-only dry run even after the 3-day manager grace period has
+    /// elapsed (e.g., `ua-telemetry retention run --dry-run`). Never bypasses grace (C61d).
+    pub force_dry_run: bool,
 }
 
 impl RetentionConfig {
-    pub fn new(state_dir: PathBuf, activity_events_days: u32) -> Self {
+    /// Build a `RetentionConfig` using explicit paths from a state directory (used in tests and
+    /// standalone tooling where no runtime manifest is present).
+    pub fn from_state_dir(state_dir: PathBuf, activity_events_days: u32) -> Self {
         Self {
-            state_dir,
+            record_path: state_dir.join(COLLECTOR_RECORD_FILENAME),
+            manager_record_path: state_dir.join(MANAGER_RECORD_FILENAME),
+            lock_path: state_dir.join(SQLITE_LOCK_FILENAME),
             activity_events_days,
             batch_size: DEFAULT_BATCH_SIZE,
             time_budget: DEFAULT_TIME_BUDGET,
             vacuum_max_pages: DEFAULT_VACUUM_MAX_PAGES,
-            dry_run_override: None,
+            force_dry_run: false,
         }
     }
 
-    pub fn manager_record_path(&self) -> PathBuf {
-        self.state_dir.join(MANAGER_RECORD_FILENAME)
+    /// Build a `RetentionConfig` from the resolved `CollectorRuntimeConfig` manifest paths (C59).
+    /// Returns `None` when neither explicit retention paths nor `state_dir` are configured.
+    pub fn from_runtime(cfg: &CollectorRuntimeConfig) -> Option<Self> {
+        let record_path = cfg.retention_record_path()?;
+        let manager_record_path = cfg.retention_grace_state_path()?;
+        let lock_path = cfg.retention_lock_path()?;
+        let activity_events_days = cfg.manifest.activity_events_days;
+        Some(Self {
+            record_path,
+            manager_record_path,
+            lock_path,
+            activity_events_days,
+            batch_size: DEFAULT_BATCH_SIZE,
+            time_budget: DEFAULT_TIME_BUDGET,
+            vacuum_max_pages: DEFAULT_VACUUM_MAX_PAGES,
+            force_dry_run: false,
+        })
     }
 
-    pub fn collector_record_path(&self) -> PathBuf {
-        self.state_dir.join(COLLECTOR_RECORD_FILENAME)
+    pub fn manager_record_path(&self) -> &Path {
+        &self.manager_record_path
     }
 
-    pub fn sqlite_lock_path(&self) -> PathBuf {
-        self.state_dir.join(SQLITE_LOCK_FILENAME)
+    pub fn collector_record_path(&self) -> &Path {
+        &self.record_path
+    }
+
+    pub fn sqlite_lock_path(&self) -> &Path {
+        &self.lock_path
     }
 }
 
@@ -130,20 +160,13 @@ pub fn format_utc_iso(dt: DateTime<Utc>) -> String {
     }
 }
 
+/// Parse an RFC 3339 timestamp string, matching Python `_time_of` (C61e: reject JSON numbers so
+/// unexpected numeric values fail safe to dry run rather than bypassing the grace window).
 fn parse_timestamp_value(val: &Value) -> Option<DateTime<Utc>> {
     match val {
         Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
             .ok()
             .map(|dt| dt.with_timezone(&Utc)),
-        Value::Number(n) => {
-            let secs = n.as_f64()?;
-            if !secs.is_finite() {
-                return None;
-            }
-            let whole = secs.trunc() as i64;
-            let nanos = ((secs - secs.trunc()).abs() * 1_000_000_000.0).round() as u32;
-            DateTime::<Utc>::from_timestamp(whole, nanos.min(999_999_999))
-        }
         _ => None,
     }
 }
@@ -267,6 +290,46 @@ fn write_json_atomically(path: &Path, payload: &Value) -> Result<(), StorageErro
     Ok(())
 }
 
+/// Create `retention_run_activity_collector.json` when it does not yet exist so the Status page
+/// can detect if retention never succeeds within 2 days of startup (C59, parity with Python's
+/// `ensure_row_retention_run_record`). Leaves any existing valid record untouched.
+pub fn ensure_retention_record(cfg: &RetentionConfig, now: DateTime<Utc>) {
+    let path = cfg.collector_record_path();
+    let existing = read_retention_record(path);
+    if !existing.is_empty() {
+        return;
+    }
+    let moment_iso = format_utc_iso(now);
+    let mut group_days = Map::new();
+    group_days.insert(
+        SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
+        Value::Number(cfg.activity_events_days.into()),
+    );
+    let initial = serde_json::json!({
+        "record_version": RUN_RECORD_VERSION,
+        "owner": OWNER_ACTIVITY_COLLECTOR,
+        "first_recorded_at": moment_iso,
+        "last_run_at": Value::Null,
+        "last_success_at": Value::Null,
+        "active_since": Value::Null,
+        "dry_run": false,
+        "deletes_from": Value::Null,
+        "group_active_since": {},
+        "group_deletes_from": {},
+        "group_days": Value::Object(group_days),
+        "rules": {},
+    });
+    if let Err(err) = write_json_atomically(path, &initial) {
+        tracing::warn!(
+            event = "store_retention_record_init_failed",
+            owner = OWNER_ACTIVITY_COLLECTOR,
+            path = %path.display(),
+            error = %err,
+            "Could not create initial database row retention run record"
+        );
+    }
+}
+
 /// Hold either an OS file lock (SQLite) or a PostgreSQL session advisory lock for one pass.
 enum SingleFlightLock {
     Sqlite(File),
@@ -293,18 +356,19 @@ async fn try_acquire_single_flight(
 ) -> Result<Option<SingleFlightLock>, StorageError> {
     match store {
         TelemetryStore::Sqlite(_) => {
-            if !cfg.state_dir.as_os_str().is_empty() {
-                std::fs::create_dir_all(&cfg.state_dir).map_err(|err| {
-                    StorageError::Io(format!("{}: {err}", cfg.state_dir.display()))
-                })?;
-            }
             let lock_path = cfg.sqlite_lock_path();
+            if let Some(parent) = lock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| StorageError::Io(format!("{}: {err}", parent.display())))?;
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .truncate(false)
-                .open(&lock_path)
+                .open(lock_path)
                 .map_err(|err| StorageError::Io(format!("{}: {err}", lock_path.display())))?;
             match file.try_lock() {
                 Ok(()) => Ok(Some(SingleFlightLock::Sqlite(file))),
@@ -442,6 +506,37 @@ async fn run_rule_for_table(
                     break;
                 }
             }
+            Err(StorageError::LockTimeout(msg)) => {
+                // C61a: A lock timeout while deleting a batch is transient contention, not a
+                // failed rule. Stop this table cleanly and resume on the next pass.
+                tracing::warn!(
+                    event = "store_retention_lock_timeout",
+                    owner = OWNER_ACTIVITY_COLLECTOR,
+                    table = %table_name,
+                    rule_id = %rule_id,
+                    deleted_so_far = total_deleted,
+                    error = %msg,
+                    "Database row retention delete batch hit lock timeout; deferring remainder to next pass"
+                );
+                let oldest_kept = store.oldest_row_timestamp(table).await.ok().flatten();
+                return RetentionRuleOutcome {
+                    rule_id,
+                    table: table_name,
+                    setting_group: SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
+                    retention_days,
+                    rows: total_deleted,
+                    total_rows: total_deleted,
+                    related_rows: BTreeMap::new(),
+                    files: 0,
+                    bytes: 0,
+                    dry_run: false,
+                    oldest_kept,
+                    more_remaining: true,
+                    failed: false,
+                    error: None,
+                    skipped: false,
+                };
+            }
             Err(err) => {
                 tracing::warn!(
                     event = "store_retention_failed",
@@ -537,10 +632,11 @@ pub(crate) async fn run_retention_once_at(
     };
 
     let deadline = started + cfg.time_budget;
-    let manager_record = read_retention_record(&cfg.manager_record_path());
+    let manager_record = read_retention_record(cfg.manager_record_path());
     let grace = grace_window_for_activity_events(&manager_record, now);
 
-    let effective_dry_run = cfg.dry_run_override.unwrap_or(grace.in_grace);
+    // C61d: force_dry_run can only make a pass count-only; it can never bypass 3-day grace.
+    let effective_dry_run = cfg.force_dry_run || grace.in_grace;
     let cutoff = now - ChronoDuration::days(i64::from(cfg.activity_events_days));
     let cutoff_iso = format_utc_iso(cutoff);
 
@@ -642,7 +738,7 @@ pub(crate) async fn run_retention_once_at(
 
     // Atomically write state/retention_run_activity_collector.json matching Python's schema.
     let record_path = cfg.collector_record_path();
-    let previous = read_retention_record(&record_path);
+    let previous = read_retention_record(record_path);
     let moment_iso = format_utc_iso(now);
     let first_recorded_at = previous
         .get("first_recorded_at")
@@ -715,7 +811,7 @@ pub(crate) async fn run_retention_once_at(
         "rules": Value::Object(rules_obj),
     });
 
-    if let Err(err) = write_json_atomically(&record_path, &record_json) {
+    if let Err(err) = write_json_atomically(record_path, &record_json) {
         tracing::error!(
             event = "store_retention_record_failed",
             owner = OWNER_ACTIVITY_COLLECTOR,
@@ -730,13 +826,15 @@ pub(crate) async fn run_retention_once_at(
 }
 
 /// Background 6-hour retention scheduler wired into `ua-telemetry serve`.
-/// Runs one pass shortly after start and then every `interval`, exiting cleanly on shutdown.
+/// Ensures the initial run record exists before the first pass (C59), runs one pass shortly after
+/// start and then every `interval`, and exits cleanly on shutdown.
 pub async fn run_retention_loop(
     store: TelemetryStore,
     cfg: RetentionConfig,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    ensure_retention_record(&cfg, Utc::now());
     let eff_interval = interval.max(Duration::from_secs(1));
     loop {
         if *shutdown.borrow() {
@@ -943,15 +1041,18 @@ mod tests {
         .await
         .unwrap();
 
-        // Seed 2 expired (>45d) and 1 recent (10d) row in ALL FOUR tables.
-        store
-            .upsert_activity_events(vec![
-                mk_event("e-old-1", 60, 1),
-                mk_event("e-old-2", 50, 2),
-                mk_event("e-new", 10, 3),
-            ])
-            .await
-            .unwrap();
+        // Seed enough expired (>45d) rows in ALL FOUR tables to guarantee SQLite frees multiple
+        // pages during the live pass so incremental_vacuum reclaims > 0 pages (C60), plus 1 recent
+        // (10d) row per table that must survive.
+        let mut seed_events: Vec<TaskActivityEvent> = (0..60)
+            .map(|i| {
+                let mut e = mk_event(&format!("e-old-{i}"), 60, i + 1);
+                e.detail = Some("p".repeat(2048));
+                e
+            })
+            .collect();
+        seed_events.push(mk_event("e-new", 10, 999));
+        store.upsert_activity_events(seed_events).await.unwrap();
         store
             .upsert_turns(vec![
                 mk_turn("t-old-1", 60),
@@ -977,30 +1078,73 @@ mod tests {
             .await
             .unwrap();
 
-        let cfg = RetentionConfig::new(state_dir.clone(), 45);
+        let cfg = RetentionConfig::from_state_dir(state_dir.clone(), 45);
 
-        // 1. Without retention_run_manager.json: fails safe to dry run (counts 8 rows, deletes 0).
+        // 1a. Missing retention_run_manager.json: fails safe to dry run (counts 66, deletes 0).
         let no_mgr = run_retention_once_at(&store, &cfg, base_now())
             .await
             .unwrap();
         assert!(no_mgr.succeeded);
         assert!(no_mgr.dry_run);
-        assert_eq!(no_mgr.total_rows, 8);
+        assert_eq!(no_mgr.total_rows, 66);
         assert_eq!(
             store
                 .list_recent_events(RecentEventsFilter {
-                    limit: 10,
+                    limit: 100,
                     ..Default::default()
                 })
                 .await
                 .unwrap()
                 .len(),
-            3
+            61
         );
 
-        // 2. Write manager grace anchor at base_now(); 1 day later is still in 3-day grace.
+        // 1b. Corrupt/invalid JSON manager file also fails safe to dry run (C60).
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(cfg.manager_record_path(), "{not valid json").unwrap();
+        let bad_json = run_retention_once_at(&store, &cfg, base_now())
+            .await
+            .unwrap();
+        assert!(bad_json.succeeded);
+        assert!(bad_json.dry_run);
+        assert_eq!(bad_json.total_rows, 66);
+
+        // 1c. Manager file missing `activity_events` entry or holding numeric timestamp fails safe
+        //     to dry run (C60, C61e).
         write_json_atomically(
-            &cfg.manager_record_path(),
+            cfg.manager_record_path(),
+            &json!({
+                "record_version": 1,
+                "owner": "manager",
+                "group_active_since": { "other_group": format_utc_iso(base_now() - ChronoDuration::days(10)) }
+            }),
+        )
+        .unwrap();
+        let missing_group = run_retention_once_at(&store, &cfg, base_now())
+            .await
+            .unwrap();
+        assert!(missing_group.dry_run);
+        assert_eq!(missing_group.total_rows, 66);
+
+        write_json_atomically(
+            cfg.manager_record_path(),
+            &json!({
+                "record_version": 1,
+                "owner": "manager",
+                "group_active_since": { "activity_events": 1700000000 }
+            }),
+        )
+        .unwrap();
+        let numeric_anchor = run_retention_once_at(&store, &cfg, base_now())
+            .await
+            .unwrap();
+        assert!(numeric_anchor.dry_run);
+        assert_eq!(numeric_anchor.total_rows, 66);
+
+        // 2. Write valid manager grace anchor at base_now(); 1 day later is still in 3-day grace.
+        let expected_deletes_from = format_utc_iso(base_now() + ChronoDuration::days(3));
+        write_json_atomically(
+            cfg.manager_record_path(),
             &json!({
                 "record_version": 1,
                 "owner": "manager",
@@ -1015,10 +1159,38 @@ mod tests {
             .await
             .unwrap();
         assert!(in_grace.dry_run);
-        assert_eq!(in_grace.total_rows, 8);
-        assert!(in_grace.deletes_from.is_some());
+        assert_eq!(in_grace.total_rows, 66);
+        assert_eq!(
+            in_grace.deletes_from.as_deref(),
+            Some(expected_deletes_from.as_str())
+        );
+        // C60: Verify saved record during grace dry run includes deletes_from & group_deletes_from.
+        let saved_dry = read_retention_record(cfg.collector_record_path());
+        assert_eq!(saved_dry["dry_run"], json!(true));
+        assert_eq!(saved_dry["deletes_from"], json!(expected_deletes_from));
+        assert_eq!(
+            saved_dry["group_deletes_from"]["activity_events"],
+            json!(expected_deletes_from)
+        );
+        assert!(saved_dry["last_success_at"].is_string());
 
-        // 3. After 3 full days + 5s: prunes 2 expired rows from each of the 4 tables (8 total).
+        // 2b. C61d: force_dry_run=true forces a count-only pass even after 3-day grace has elapsed.
+        let mut forced_dry_cfg = cfg.clone();
+        forced_dry_cfg.force_dry_run = true;
+        let forced_dry = run_retention_once_at(
+            &store,
+            &forced_dry_cfg,
+            base_now()
+                + ChronoDuration::days(ROW_RETENTION_GRACE_DAYS)
+                + ChronoDuration::seconds(5),
+        )
+        .await
+        .unwrap();
+        assert!(forced_dry.dry_run);
+        assert_eq!(forced_dry.total_rows, 66);
+
+        // 3. After 3 full days + 5s: prunes 60 events + 2 turns + 2 actions + 2 spans (66 total)
+        //    and reclaims SQLite pages via incremental_vacuum (C60).
         let live = run_retention_once_at(
             &store,
             &cfg,
@@ -1030,9 +1202,22 @@ mod tests {
         .unwrap();
         assert!(live.succeeded);
         assert!(!live.dry_run);
-        assert_eq!(live.total_rows, 8);
+        assert_eq!(live.total_rows, 66);
+        assert!(
+            live.vacuum_pages_reclaimed > 0,
+            "expected incremental_vacuum to reclaim pages after deleting 60 x 2KiB rows"
+        );
         for outcome in &live.outcomes {
-            assert_eq!(outcome.rows, 2, "expected 2 pruned in {}", outcome.table);
+            let expected = if outcome.table == "activity_events" {
+                60
+            } else {
+                2
+            };
+            assert_eq!(
+                outcome.rows, expected,
+                "expected {expected} pruned in {}",
+                outcome.table
+            );
             assert!(!outcome.failed && !outcome.skipped);
         }
 
@@ -1062,12 +1247,12 @@ mod tests {
                 .is_empty()
         );
 
-        let saved = read_retention_record(&cfg.collector_record_path());
+        let saved = read_retention_record(cfg.collector_record_path());
         assert_eq!(saved["record_version"], json!(1));
         assert_eq!(saved["owner"], json!("activity_collector"));
         assert!(saved["last_success_at"].is_string());
         assert_eq!(saved["dry_run"], json!(false));
-        assert_eq!(saved["rules"]["activity_events"]["rows"], json!(2));
+        assert_eq!(saved["rules"]["activity_events"]["rows"], json!(60));
         assert_eq!(saved["rules"]["telemetry_turns"]["rows"], json!(2));
         assert_eq!(saved["rules"]["telemetry_actions"]["rows"], json!(2));
         assert_eq!(saved["rules"]["telemetry_spans"]["rows"], json!(2));
@@ -1077,17 +1262,25 @@ mod tests {
             .upsert_activity_events(vec![mk_event("e-ancient", 200, 99)])
             .await
             .unwrap();
-        let disabled_cfg = RetentionConfig::new(state_dir, 0);
-        let disabled_res = run_retention_once_at(
-            &store,
-            &disabled_cfg,
-            base_now() + ChronoDuration::days(ROW_RETENTION_GRACE_DAYS + 1),
-        )
-        .await
-        .unwrap();
+        let disabled_cfg = RetentionConfig::from_state_dir(state_dir, 0);
+        let disabled_at = base_now() + ChronoDuration::days(ROW_RETENTION_GRACE_DAYS + 1);
+        let disabled_res = run_retention_once_at(&store, &disabled_cfg, disabled_at)
+            .await
+            .unwrap();
         assert!(disabled_res.succeeded);
         assert_eq!(disabled_res.total_rows, 0);
         assert!(disabled_res.outcomes.iter().all(|o| o.skipped));
+        // C60: Verify disabled pass saved record still shows last_success_at, dry_run=false, skipped=true.
+        let saved_disabled = read_retention_record(disabled_cfg.collector_record_path());
+        assert_eq!(
+            saved_disabled["last_success_at"],
+            json!(format_utc_iso(disabled_at))
+        );
+        assert_eq!(saved_disabled["dry_run"], json!(false));
+        assert_eq!(
+            saved_disabled["rules"]["activity_events"]["skipped"],
+            json!(true)
+        );
         assert_eq!(
             store
                 .list_recent_events(RecentEventsFilter {
@@ -1102,22 +1295,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_respects_single_flight_lock_time_budget_and_loop_shutdown() {
+    async fn retention_ensure_record_runtime_paths_single_flight_budget_and_loop() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("budget.db");
         let state_dir = dir.path().join("state");
-        let store = TelemetryStore::open_rw(&ResolvedStorageConfig::Sqlite { path: db_path })
-            .await
-            .unwrap();
+        let store = TelemetryStore::open_rw(&ResolvedStorageConfig::Sqlite {
+            path: db_path.clone(),
+        })
+        .await
+        .unwrap();
+
+        // C59: RetentionConfig::from_runtime honors explicit manifest paths instead of rebuilding
+        // from state_dir.
+        let custom_record = dir.path().join("custom/collector_ret.json");
+        let custom_manager = dir.path().join("custom/manager_ret.json");
+        let runtime_cfg = CollectorRuntimeConfig {
+            manifest: crate::config::ActivityCollectorRuntimeManifestV1 {
+                schema_version: 1,
+                service: "activity_collector".into(),
+                source_config_schema_version: 1,
+                source_config_sha256: "a".repeat(64),
+                content_sha256: "b".repeat(64),
+                team_id: "team_ret".into(),
+                bind_host: "127.0.0.1".into(),
+                bind_port: 8787,
+                user_url_path: "/user".into(),
+                admin_url_path: "/admin".into(),
+                otel_trace_base_url: None,
+                batch_max_events: 500,
+                storage: crate::config::RuntimeStorageManifestV1 {
+                    backend: crate::config::StorageBackend::Sqlite,
+                    sqlite_path: Some(db_path.to_string_lossy().into_owned()),
+                    postgres_dsn: None,
+                },
+                user_token: crate::config::RuntimeSecretReferenceV1::for_env("USER_TOK"),
+                admin_token: crate::config::RuntimeSecretReferenceV1::for_env("ADMIN_TOK"),
+                ingest_token: crate::config::RuntimeSecretReferenceV1::for_env("INGEST_TOK"),
+                agent_query_token: None,
+                state_dir: Some(state_dir.to_string_lossy().into_owned()),
+                retention_record_path: Some(custom_record.to_string_lossy().into_owned()),
+                retention_grace_state_path: Some(custom_manager.to_string_lossy().into_owned()),
+                activity_events_days: 30,
+                preview_max_chars: 512,
+                debug_preview_enabled: false,
+                debug_preview_max_chars: 4096,
+                otlp_ingest_enabled: false,
+            },
+            storage: ResolvedStorageConfig::Sqlite {
+                path: db_path.clone(),
+            },
+            user_token: "u".into(),
+            admin_token: "a".into(),
+            ingest_token: "i".into(),
+            agent_query_token: None,
+        };
+        let from_rt = RetentionConfig::from_runtime(&runtime_cfg).unwrap();
+        assert_eq!(from_rt.collector_record_path(), custom_record.as_path());
+        assert_eq!(from_rt.manager_record_path(), custom_manager.as_path());
+        assert_eq!(from_rt.activity_events_days, 30);
 
         let events: Vec<TaskActivityEvent> = (0..6)
             .map(|i| mk_event(&format!("e-old-{i}"), 60 + i, i + 1))
             .collect();
         store.upsert_activity_events(events).await.unwrap();
 
-        let mut cfg = RetentionConfig::new(state_dir.clone(), 45);
+        let mut cfg = RetentionConfig::from_state_dir(state_dir.clone(), 45);
         write_json_atomically(
-            &cfg.manager_record_path(),
+            cfg.manager_record_path(),
             &json!({
                 "record_version": 1,
                 "owner": "manager",
@@ -1126,7 +1370,23 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Holding the OS file lock makes a concurrent pass skip cleanly without deleting.
+        // C59: ensure_retention_record creates the record when missing with Python keys, and
+        // leaves an existing record untouched.
+        let t0 = base_now() - ChronoDuration::hours(2);
+        ensure_retention_record(&cfg, t0);
+        let ensured = read_retention_record(cfg.collector_record_path());
+        assert_eq!(ensured["record_version"], json!(1));
+        assert_eq!(ensured["owner"], json!("activity_collector"));
+        assert_eq!(ensured["first_recorded_at"], json!(format_utc_iso(t0)));
+        assert_eq!(ensured["last_run_at"], Value::Null);
+        assert_eq!(ensured["last_success_at"], Value::Null);
+
+        ensure_retention_record(&cfg, base_now());
+        let ensured_again = read_retention_record(cfg.collector_record_path());
+        assert_eq!(ensured_again, ensured);
+
+        // 1. Holding the OS file lock makes a concurrent pass skip cleanly without deleting AND
+        //    without modifying the existing record (C59).
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -1140,6 +1400,7 @@ mod tests {
             .unwrap();
         assert!(locked_res.skipped_due_to_lock);
         assert_eq!(locked_res.total_rows, 0);
+        assert_eq!(read_retention_record(cfg.collector_record_path()), ensured);
         lock_file.unlock().unwrap();
         drop(lock_file);
 
@@ -1167,7 +1428,7 @@ mod tests {
         // 3. Background loop runs and exits cleanly on shutdown signal.
         let (tx, rx) = tokio::sync::watch::channel(false);
         let loop_store = store.clone();
-        let loop_cfg = RetentionConfig::new(state_dir, 45);
+        let loop_cfg = RetentionConfig::from_state_dir(state_dir, 45);
         let handle = tokio::spawn(run_retention_loop(
             loop_store,
             loop_cfg,
