@@ -64,7 +64,10 @@ depend on review.
 - Turn on the Git hooks once in every clone:
   `git config core.hooksPath .githooks`. They check staged files and the
   commit email (pre-commit), the commit message (commit-msg), and every
-  commit a push would upload (pre-push).
+  commit a push would upload (pre-push). The `pre-push` hook also runs
+  `tests/test_runtime_architecture_boundaries.py` (~25 s) using `.venv/bin/pytest`
+  in the current checkout or main repository (so git worktrees run it too),
+  skipping with a notice to stderr only when no `.venv` is present.
 - The **Personal details** workflow runs the checker's tests, then checks
   tracked files and only the commits each push or pull request adds
   (`--github-event`). A manual run checks every commit, and so does a run

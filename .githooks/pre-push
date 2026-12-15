@@ -10,9 +10,17 @@ set -eu
 python3 scripts/check_personal_details.py --pushed
 
 ROOT_DIR="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+COMMON_GIT_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+MAIN_DIR=""
+if [ -n "${COMMON_GIT_DIR}" ]; then
+    MAIN_DIR="$(dirname "${COMMON_GIT_DIR}")"
+fi
+
 PYTEST_BIN=""
 if [ -x "${ROOT_DIR}/.venv/bin/pytest" ]; then
     PYTEST_BIN="${ROOT_DIR}/.venv/bin/pytest"
+elif [ -n "${MAIN_DIR}" ] && [ -x "${MAIN_DIR}/.venv/bin/pytest" ]; then
+    PYTEST_BIN="${MAIN_DIR}/.venv/bin/pytest"
 elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "${VIRTUAL_ENV}/bin/pytest" ]; then
     PYTEST_BIN="${VIRTUAL_ENV}/bin/pytest"
 fi
@@ -20,5 +28,5 @@ fi
 if [ -n "${PYTEST_BIN}" ]; then
     "${PYTEST_BIN}" tests/test_runtime_architecture_boundaries.py -q
 else
-    echo "pre-push: skipping architecture boundary check (.venv/bin/pytest not found; create .venv per CONTRIBUTING.md to enforce locally)." >&2
+    echo "pre-push: skipping architecture boundary check (.venv/bin/pytest not found in checkout or main repo; create .venv per CONTRIBUTING.md to enforce locally)." >&2
 fi
