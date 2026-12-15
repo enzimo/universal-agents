@@ -66,6 +66,6 @@
     "knowledge_ui/src/workspace/preferences.mjs": "727c583b310c648c7f30dcb0c52562d696379e8644dd3b0803882f31a6af21de",
     "knowledge_ui/src/workspace/proposals.mjs": "c710398a4899195256e5aa49243aa9657a99a9844732348c3128c511bde0aa4a",
     "knowledge_ui/src/workspace/renderRuntime.mjs": "a585fdd151a39f67deaa4d4c8b329a312050d67e26cf490f03104ab73fd9a8cb",
-    "knowledge_ui/vite.config.mjs": "8525b46e85cab0aa8cf4a54a34c10d6fc639e1fff0442fc6d49aefaa4096b861"
+    "knowledge_ui/vite.config.mjs": "4a4a75bf5073b47146b03e9c59b3043775f37d5fab9bca1d935d54a6dae00de9"
   }
 }

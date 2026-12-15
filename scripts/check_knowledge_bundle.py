@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify the freshness manifest for the committed `/knowledge` bundle (C12, C103).
+"""Verify the freshness manifest for the committed `/knowledge` bundle (C12, C103, C107).
 
 Ensures that the compiled static files under
 ``assistant_gateway/onboarding_web/assets/knowledge_app/``, the build inputs
-under ``knowledge_ui/``, and every shared repository file imported by
-``knowledge_ui/src/`` match ``knowledge_ui/bundle-manifest.json``.
+under ``knowledge_ui/``, and every repository source file recorded in
+``knowledge_ui/bundle-manifest.json`` by the Vite build match their current
+SHA-256 digests.
 
 Only ``npm --prefix knowledge_ui run build`` (via Vite's build plugin) writes
 the manifest; this script is strictly read-only so the check cannot be bypassed
@@ -17,7 +18,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import re
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,18 +29,6 @@ SOURCE_TOP_FILES = (
 )
 SOURCE_DIRS = ("scripts", "src")
 REQUIRED_BUNDLE_FILES = ("index.html", "THIRD_PARTY_LICENSES.txt")
-
-_IMPORT_SPECIFIER_RE = re.compile(
-    r"""(?:
-        \bfrom\s*["'](?P<from_spec>\.\.?/[^"']+)["']
-        | \bimport\s*["'](?P<side_spec>\.\.?/[^"']+)["']
-        | \bimport\s*\(\s*["'](?P<dyn_spec>\.\.?/[^"']+)["']
-        | @import\s+(?:url\(\s*)?["'](?P<css_spec>\.\.?/[^"']+)["']
-    )""",
-    re.VERBOSE,
-)
-_WALKABLE_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".css"})
-_RESOLVE_EXTENSIONS = ("", ".mjs", ".js", ".jsx", ".ts", ".tsx", ".css")
 
 
 def _sha256_file(path: Path) -> str:
@@ -57,83 +45,6 @@ def _collect_tree(root: Path, base: Path) -> list[str]:
     return found
 
 
-def _resolve_relative_import(importer: Path, specifier: str, repo_root: Path) -> Path | None:
-    clean_spec = specifier.split("?", 1)[0].split("#", 1)[0]
-    if not clean_spec:
-        return None
-    repo_resolved = repo_root.resolve()
-    raw_base = importer.parent / clean_spec
-    candidates = [Path(f"{raw_base}{ext}") for ext in _RESOLVE_EXTENSIONS]
-    candidates.extend(
-        raw_base / f"index{ext}" for ext in (".mjs", ".js", ".jsx", ".ts", ".tsx")
-    )
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-            resolved.relative_to(repo_resolved)
-        except (OSError, ValueError):
-            continue
-        if resolved.is_file():
-            return resolved
-    return None
-
-
-def _extract_relative_specifiers(source_text: str) -> list[str]:
-    specifiers: list[str] = []
-    for match in _IMPORT_SPECIFIER_RE.finditer(source_text):
-        spec = (
-            match.group("from_spec")
-            or match.group("side_spec")
-            or match.group("dyn_spec")
-            or match.group("css_spec")
-        )
-        if spec:
-            specifiers.append(spec)
-    return specifiers
-
-
-def discover_external_source_files(repo_root: Path = REPO_ROOT) -> list[str]:
-    """Return sorted repo-relative paths outside `knowledge_ui/` imported by `knowledge_ui/src/`."""
-
-    repo_resolved = repo_root.resolve()
-    ui_resolved = (repo_resolved / "knowledge_ui").resolve()
-    src_dir = ui_resolved / "src"
-    if not src_dir.is_dir():
-        return []
-
-    visited: set[Path] = set()
-    queue: list[Path] = sorted(
-        p.resolve()
-        for p in src_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in _WALKABLE_SUFFIXES
-    )
-    external: set[str] = set()
-
-    while queue:
-        current = queue.pop(0)
-        if current in visited:
-            continue
-        visited.add(current)
-        try:
-            content = current.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        for spec in _extract_relative_specifiers(content):
-            target = _resolve_relative_import(current, spec, repo_resolved)
-            if target is None:
-                continue
-            if target not in visited and target.suffix.lower() in _WALKABLE_SUFFIXES:
-                queue.append(target)
-            try:
-                target.relative_to(ui_resolved)
-            except ValueError:
-                rel = target.relative_to(repo_resolved).as_posix()
-                if "/node_modules/" not in f"/{rel}/":
-                    external.add(rel)
-
-    return sorted(external)
-
-
 def _is_safe_repo_rel(rel: str) -> bool:
     if not rel or rel.startswith("/") or "\\" in rel:
         return False
@@ -142,7 +53,7 @@ def _is_safe_repo_rel(rel: str) -> bool:
 
 
 def compute_knowledge_bundle_manifest(repo_root: Path = REPO_ROOT) -> dict[str, object]:
-    """Compute the deterministic source and bundle SHA-256 manifest."""
+    """Compute SHA-256 digests for base `knowledge_ui/` sources and committed bundle files."""
 
     ui_dir = repo_root / "knowledge_ui"
     bundle_dir = (
@@ -159,7 +70,6 @@ def compute_knowledge_bundle_manifest(repo_root: Path = REPO_ROOT) -> dict[str, 
             source_paths.add(candidate.relative_to(repo_root).as_posix())
     for dir_name in SOURCE_DIRS:
         source_paths.update(_collect_tree(ui_dir / dir_name, repo_root))
-    source_paths.update(discover_external_source_files(repo_root))
 
     source_files = {
         rel: _sha256_file(repo_root / rel) for rel in sorted(source_paths)
@@ -225,25 +135,23 @@ def verify_knowledge_bundle(repo_root: Path = REPO_ROOT) -> list[str]:
         return problems
 
     recorded_source_map = {str(k): str(v) for k, v in recorded_sources.items()}
-    for rel in sorted(recorded_source_map):
-        if not _is_safe_repo_rel(rel):
-            problems.append(f"knowledge_ui source invalid manifest path: {rel}")
-
     actual = compute_knowledge_bundle_manifest(repo_root)
     actual_source_map: dict[str, str] = dict(actual["source_files"])  # type: ignore[arg-type]
 
-    # Also verify any additional external files recorded by Vite (e.g. non-JS assets)
-    # that still exist on disk, so an extra manifest entry is checked rather than silently trusted.
+    # Trust the Vite build's recorded source list for any repo file outside the base
+    # `knowledge_ui/{src,scripts,top}` set (including shared classic-view modules and
+    # any sibling modules under `knowledge_ui/`), while enforcing repo path safety (C107).
     repo_resolved = repo_root.resolve()
     for rel in sorted(recorded_source_map):
-        if rel in actual_source_map or not _is_safe_repo_rel(rel):
+        if not _is_safe_repo_rel(rel):
+            problems.append(f"knowledge_ui source invalid manifest path: {rel}")
             continue
-        if rel.startswith("knowledge_ui/"):
+        if rel in actual_source_map:
             continue
-        candidate = (repo_resolved / rel).resolve()
         try:
+            candidate = (repo_resolved / rel).resolve()
             candidate.relative_to(repo_resolved)
-        except ValueError:
+        except (OSError, ValueError):
             problems.append(f"knowledge_ui source path escapes repository: {rel}")
             continue
         if candidate.is_file():

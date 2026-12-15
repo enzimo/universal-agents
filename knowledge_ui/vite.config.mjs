@@ -4,16 +4,13 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import {
+  BUNDLE_DIR,
   REPO_ROOT,
   compareCodeUnits,
   writeBundleManifest,
 } from "./scripts/write-bundle-manifest.mjs";
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const OUT_DIR = path.resolve(
-  ROOT_DIR,
-  "../assistant_gateway/onboarding_web/assets/knowledge_app",
-);
 
 const LICENSE_FILE_PREFIX_RE = /^(?:licen|copying|notice)/i;
 
@@ -172,13 +169,14 @@ function emitThirdPartyLicenses() {
 /**
  * Records all non-`node_modules` repo files compiled into the bundle (including
  * shared classic-view modules under `assistant_gateway/onboarding_web/assets/`)
- * and writes `knowledge_ui/bundle-manifest.json` after the bundle emits (C103).
+ * and writes `knowledge_ui/bundle-manifest.json` only after a successful build
+ * into the committed bundle directory (C103, C106).
  */
 function emitBundleManifest() {
   let bundledRepoFiles = [];
-  let buildSucceeded = false;
   return {
     name: "ua-emit-bundle-manifest",
+    enforce: "post",
     generateBundle() {
       const files = new Set();
       for (const moduleId of this.getModuleIds()) {
@@ -197,10 +195,9 @@ function emitBundleManifest() {
         }
       }
       bundledRepoFiles = Array.from(files).sort(compareCodeUnits);
-      buildSucceeded = true;
     },
-    closeBundle(error) {
-      if (error || !buildSucceeded) return;
+    writeBundle(options) {
+      if (!options?.dir || path.resolve(options.dir) !== BUNDLE_DIR) return;
       writeBundleManifest({ extraRepoFiles: bundledRepoFiles });
     },
   };
@@ -211,7 +208,7 @@ export default defineConfig({
   base: "/knowledge-assets/",
   plugins: [react(), woff2OnlyKatexFonts(), emitThirdPartyLicenses(), emitBundleManifest()],
   build: {
-    outDir: OUT_DIR,
+    outDir: BUNDLE_DIR,
     emptyOutDir: true,
     sourcemap: false,
     cssCodeSplit: false,

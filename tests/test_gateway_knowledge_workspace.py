@@ -2017,8 +2017,9 @@ def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_error
 def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_shortcut(
     tmp_path: Path,
 ) -> None:
-    """Verify freshness check covers shared external modules, flags unlisted imports, and has no --write bypass (C103)."""
+    """Verify freshness check trusts Vite's manifest list safely, catches drift, and has no --write bypass (C103, C107)."""
 
+    import hashlib
     import shutil
     from scripts import check_knowledge_bundle
 
@@ -2027,33 +2028,34 @@ def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_sh
         check_knowledge_bundle.main(["--write"])
     assert exc_info.value.code == 2
 
-    # 2. All direct and transitive imports outside knowledge_ui/ are discovered and listed in the manifest.
-    external = check_knowledge_bundle.discover_external_source_files(check_knowledge_bundle.REPO_ROOT)
+    # 2. The committed manifest lists all four shared classic-view modules compiled by Vite.
     expected_external = [
         "assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs",
         "assistant_gateway/onboarding_web/assets/knowledge_page.mjs",
         "assistant_gateway/onboarding_web/assets/knowledge_render.mjs",
         "assistant_gateway/onboarding_web/assets/settings_support.mjs",
     ]
-    assert external == expected_external
     manifest = json.loads(
         (check_knowledge_bundle.REPO_ROOT / "knowledge_ui" / "bundle-manifest.json").read_text(
             encoding="utf-8"
         )
     )
-    for rel in expected_external:
-        assert rel in manifest["source_files"], f"Manifest missing shared module: {rel}"
+    recorded_external = sorted(
+        rel for rel in manifest["source_files"] if not rel.startswith("knowledge_ui/")
+    )
+    assert recorded_external == expected_external
 
-    # 3. Copy the minimal tracked files into tmp_path to test failure modes without mutating the repo.
+    # 3. Copy the minimal tracked files into tmp_path to test failure and edge modes without mutating the repo.
     fake_repo = tmp_path / "repo"
     for rel in manifest["source_files"]:
         src = check_knowledge_bundle.REPO_ROOT / rel
         dst = fake_repo / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+    fake_manifest_path = fake_repo / "knowledge_ui" / "bundle-manifest.json"
     shutil.copy2(
         check_knowledge_bundle.REPO_ROOT / "knowledge_ui" / "bundle-manifest.json",
-        fake_repo / "knowledge_ui" / "bundle-manifest.json",
+        fake_manifest_path,
     )
     bundle_rel_root = Path("assistant_gateway/onboarding_web/assets/knowledge_app")
     for rel in manifest["bundle_files"]:
@@ -2073,11 +2075,51 @@ def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_sh
     shared_file.write_text(original_shared, encoding="utf-8")
     assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
 
-    # 3b. Dropping an external import from the manifest fails even if file contents did not change.
-    stripped = json.loads((fake_repo / "knowledge_ui" / "bundle-manifest.json").read_text(encoding="utf-8"))
-    stripped["source_files"].pop("assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs")
-    (fake_repo / "knowledge_ui" / "bundle-manifest.json").write_text(
-        json.dumps(stripped, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    # 3b. Adding an unlisted file under knowledge_ui/src/ fails the check.
+    extra_src = fake_repo / "knowledge_ui" / "src" / "unlisted_temp.mjs"
+    extra_src.write_text("export const temp = 1;\n", encoding="utf-8")
     problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
-    assert any("knowledge_navigation.mjs" in p and "not in manifest" in p for p in problems), problems
+    assert any("unlisted_temp.mjs" in p and "not in manifest" in p for p in problems), problems
+    extra_src.unlink()
+    assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
+
+    # 3c. C107a: A comment mentioning an external import produces no false alarm once hashed in the manifest.
+    toc_rel = "knowledge_ui/src/markdown/toc.mjs"
+    toc_file = fake_repo / toc_rel
+    original_toc = toc_file.read_text(encoding="utf-8")
+    commented_toc = (
+        original_toc
+        + '\n// Example comment: import { x } from "../../../assistant_gateway/onboarding_web/assets/chat_links.mjs";\n'
+    )
+    toc_file.write_text(commented_toc, encoding="utf-8")
+    updated = json.loads(fake_manifest_path.read_text(encoding="utf-8"))
+    updated["source_files"][toc_rel] = hashlib.sha256(commented_toc.encode("utf-8")).hexdigest()
+    fake_manifest_path.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
+
+    # 3d. C107b: A file inside knowledge_ui/ outside src/ and scripts/ recorded by Vite is verified cleanly.
+    sibling_rel = "knowledge_ui/shared/label.mjs"
+    sibling_file = fake_repo / sibling_rel
+    sibling_file.parent.mkdir(parents=True, exist_ok=True)
+    sibling_content = "export const LABEL = 'ok';\n"
+    sibling_file.write_text(sibling_content, encoding="utf-8")
+    updated["source_files"][sibling_rel] = hashlib.sha256(sibling_content.encode("utf-8")).hexdigest()
+    fake_manifest_path.write_text(json.dumps(updated, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
+
+    sibling_file.write_text("export const LABEL = 'changed';\n", encoding="utf-8")
+    problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
+    assert any(sibling_rel in p and "hash mismatch" in p for p in problems), problems
+
+    # 3e. Invalid and repository-escaping paths in the manifest are refused.
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+    escape_link = fake_repo / "knowledge_ui" / "shared" / "escape.mjs"
+    escape_link.symlink_to(outside_file)
+    bad_manifest = json.loads(fake_manifest_path.read_text(encoding="utf-8"))
+    bad_manifest["source_files"]["../outside.txt"] = "0" * 64
+    bad_manifest["source_files"]["knowledge_ui/shared/escape.mjs"] = hashlib.sha256(b"secret").hexdigest()
+    fake_manifest_path.write_text(json.dumps(bad_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
+    assert any("invalid manifest path" in p and "../outside.txt" in p for p in problems), problems
+    assert any("escapes repository" in p and "escape.mjs" in p for p in problems), problems
