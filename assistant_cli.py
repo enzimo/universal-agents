@@ -71,18 +71,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "assistant_gateway.adapter_host.composition",
         "GatewayAdapterHostRuntime",
     ),
-    "GatewayApplication": (
-        "assistant_gateway.application.gateway_application",
-        "GatewayApplication",
-    ),
-    "GatewayApplicationResponse": (
-        "assistant_gateway.application.gateway_application",
-        "GatewayApplicationResponse",
-    ),
-    "GatewayDeliveryEvent": (
-        "assistant_gateway.application.gateway_application",
-        "GatewayDeliveryEvent",
-    ),
     "GatewayInstanceConfig": ("assistant_gateway.config", "GatewayInstanceConfig"),
     "HEARTBEAT_DEFAULTS": ("default_values", "HEARTBEAT_DEFAULTS"),
     "INTERACTIVE_APP_DEFAULTS": ("default_values", "INTERACTIVE_APP_DEFAULTS"),
@@ -94,7 +82,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "NatsGatewayManagerRuntime",
     ),
     "OnboardingReport": ("assistant_gateway.onboarding_reconciliation", "OnboardingReport"),
-    "OnboardingTemplate": ("assistant_gateway.onboarding_engine", "OnboardingTemplate"),
     "SECRETS_SOURCE_ENVIRONMENT": ("runtime_settings.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
     "UnexpectedCloseSignal": ("custom_transport.unexpected_close", "UnexpectedCloseSignal"),
     "UserGateway": ("assistant_gateway.gateway", "UserGateway"),
@@ -253,26 +240,18 @@ def __getattr__(name: str) -> Any:
     if name in _LAZY_IMPORTS:
         module_name, attr_name = _LAZY_IMPORTS[name]
         module = import_module(module_name)
-        value = module if attr_name is None else getattr(module, attr_name)
-        globals()[name] = value
-        return value
+        return module if attr_name is None else getattr(module, attr_name)
     if name in _OPTIONAL_LAZY_IMPORTS:
         module_name, attr_name = _OPTIONAL_LAZY_IMPORTS[name]
         try:
             module = import_module(module_name)
-            value = module if attr_name is None else getattr(module, attr_name)
+            return module if attr_name is None else getattr(module, attr_name)
         except ImportError:
-            value = None
-        globals()[name] = value
-        return value
+            return None
     if name == "INTERACTIVE_SESSION_HELP":
-        value = _lazy("build_interactive_session_help")(include_exit=True)
-        globals()[name] = value
-        return value
+        return _lazy("build_interactive_session_help")(include_exit=True)
     if name == "BROKER_CREDENTIAL_STATE_ENV_KEYS":
-        value = (_lazy("BROKER_APPEARANCE_ENV"), *_BROKER_CREDENTIAL_STATE_ENV_SUFFIX)
-        globals()[name] = value
-        return value
+        return (_lazy("BROKER_APPEARANCE_ENV"), *_BROKER_CREDENTIAL_STATE_ENV_SUFFIX)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

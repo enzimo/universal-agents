@@ -22,11 +22,6 @@ import asyncio
 from collections import Counter
 from pathlib import Path
 
-from team_transfer.cli_parsers import (  # noqa: F401
-    _new_team_id_argument,
-    _passphrase_argument,
-    add_team_parsers,
-)
 from team_transfer.container import TransferFileError, TransferReader
 from team_transfer.crypto import TransferKeyError
 from team_transfer.format import TransferManifestV1
@@ -300,7 +295,6 @@ def plan_summary(plan: ImportPlan, *, dry_run: bool) -> list[str]:
 
 
 __all__ = [
-    "add_team_parsers",
     "manifest_summary",
     "plan_summary",
     "read_passphrase",

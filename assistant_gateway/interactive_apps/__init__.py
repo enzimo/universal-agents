@@ -151,6 +151,4 @@ def __getattr__(name: str):
     from importlib import import_module
 
     module_name, attribute_name = target
-    value = getattr(import_module(module_name), attribute_name)
-    globals()[name] = value
-    return value
+    return getattr(import_module(module_name), attribute_name)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 import re
 from typing import Any, Iterable, Literal
@@ -285,7 +286,6 @@ class HydratedAgentDefinition:
     description: str
     prompt: str
     backstory: str
-    tools: tuple[Any, ...]
     default_tools: tuple[str, ...]
     provisioning_record_path: str | None
     source_path: str
@@ -296,6 +296,16 @@ class HydratedAgentDefinition:
     # What the definition file declares, before the running code expands its
     # role's standard tools and default tools, or prepends the shared prompt.
     declared: dict[str, Any]
+
+    @cached_property
+    def tools(self) -> tuple[Any, ...]:
+        """Hydrate Strands tool callables on first access so catalog/onboarding/authority
+        callers do not import custom_tools.registry or strands."""
+        return _hydrate_tools(
+            self.named_agent_type,
+            agent_role(self.named_agent_type, self.access_role),
+            self.default_tools,
+        )
 
     def to_runtime_config(self) -> dict[str, Any]:
         return {
@@ -519,17 +529,6 @@ def agent_role(agent_type: str, access_role: str) -> str:
     return AGENT_ROLE_SYSTEM if access_role == AGENT_ROLE_SYSTEM else AGENT_ROLE_WORKER
 
 
-def _provider_tools() -> tuple[Any, ...]:
-    """Load Strands provider tools on demand so importing agent_catalog stays fast and light."""
-
-    patched = globals().get("ALL_PROVIDER_TOOLS")
-    if patched is not None:
-        return tuple(patched)
-    from custom_tools.registry import ALL_PROVIDER_TOOLS
-
-    return tuple(ALL_PROVIDER_TOOLS)
-
-
 def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> tuple[Any, ...]:
     """The functions of the role's standard tool sets and of the default tools.
 
@@ -539,12 +538,13 @@ def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> 
     """
 
     from custom_tools.provider_contract import tool_name
+    from custom_tools.registry import ALL_PROVIDER_TOOLS
 
     catalog = builtin_tool_catalog()
     names = functions_of_tool_sets(
         catalog, (*STANDARD_TOOL_SETS_BY_ROLE.get(role, ()), INTERNET_SET)
     ) | functions_of_tools(catalog, default_tool_ids(agent_type, default_tools, catalog))
-    provider = {tool_name(tool): tool for tool in _provider_tools()}
+    provider = {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
     return tuple(provider[name] for name in sorted(names) if name in provider)
 
 
@@ -822,12 +822,16 @@ def load_agent_catalog(
                 )
             team_templates[normalized_template_name] = template
 
+    catalog = builtin_tool_catalog()
     hydrated: dict[str, HydratedAgentDefinition] = {}
     for agent_type, (
         prompt_source_path,
         source_path,
         definition,
     ) in agent_documents.items():
+        # Validate default_tools against the static tool catalog immediately on load
+        # (without importing custom_tools.registry or strands; Strands callables hydrate lazily on .tools).
+        default_tool_ids(agent_type, definition.default_tools, catalog)
         own_prompt = _own_prompt(definition, catalog_path=prompt_source_path)
         access_role = _access_role(agent_type, definition, source_path)
         hydrated[agent_type] = HydratedAgentDefinition(
@@ -837,11 +841,6 @@ def load_agent_catalog(
             description=definition.description,
             prompt=_hydrate_prompt(own_prompt, definition),
             backstory=_hydrate_backstory(definition.backstory),
-            tools=_hydrate_tools(
-                agent_type,
-                agent_role(agent_type, access_role),
-                definition.default_tools,
-            ),
             default_tools=tuple(definition.default_tools),
             provisioning_record_path=(
                 str((source_path.parent / definition.provisioning_record_ref).resolve())

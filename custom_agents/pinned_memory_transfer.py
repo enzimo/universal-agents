@@ -771,8 +771,6 @@ def import_summary(run: ImportRun) -> list[str]:
 
 # -- command line -------------------------------------------------------------------
 
-from custom_agents.pinned_memory_cli import add_memory_parsers  # noqa: E402
-
 
 def run_memory_command(args: argparse.Namespace) -> None:
     if args.memory_command == "export":
@@ -810,7 +808,6 @@ __all__ = [
     "ImportOutcome",
     "PersonTargets",
     "PinnedMemoryExportV1",
-    "add_memory_parsers",
     "apply_import",
     "build_export",
     "export_memories",
