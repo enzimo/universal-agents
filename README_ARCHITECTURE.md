@@ -10231,3 +10231,49 @@ direct database connections or widening trust boundaries:
   `tests/test_phase6_a2a_external_adapters.py`,
   `tests/test_phase6_cross_installation_cutoff.py`, and
   `tests/federation_links_ui.test.mjs`.
+
+### Protocol 1.3 Active Team Topologies: `same_type_peers`, `all_peers`, and `nested`
+
+- **Additive Protocol `1.3` message contract (`contracts/messages/v1/`):**
+  Promotes `same_type_peers`, `all_peers`, and `nested` to `status: active`
+  alongside the default `hub_and_spoke` in `team-topologies.yaml`; adds
+  optional `delegation_limits` (`max_depth`, `max_children`,
+  `allowed_agent_types`) and `nested_chain` to `work_context`; extends
+  `task.question` (`can_answer: "peer"`) and `task.answer` (`passed_on.from: "peer"`)
+  with optional `peer_edge` (`root_task_id`, `topology`, `sender_agent_type`,
+  `target_agent_type`, `finding_refs`); and allows `worker_host` to send
+  `task.request` (agent/pool only, never `work.edge.*`) and `task.steer` and
+  receive delegated subtask replies while keeping `task.stop` restricted to
+  `lead_host` and `team_services`.
+- **Wire enforcement (`custom_messages/wire/frame.py`):**
+  `_verify_topology_body_rules` and `_verify_peer_edge_body` verify that
+  `delegation_limits` and `nested_chain` appear only when `work.topology == "nested"`,
+  that `nested_chain` starts at the team lead, stays cycle-free across task IDs
+  and agent IDs, and stays within `delegation_limits.max_depth`, and that
+  `peer_edge` enforces `can_answer == "peer"`, `input`/`coordination` purposes
+  only, unique `finding_refs` digests, and matching agent types under
+  `same_type_peers`.
+- **3-layer routing, peer recorder, and nested custody (`custom_agents/nested_delegation.py`, `custom_agents/thread_records.py`, `custom_agents/protocol1_routing.py`, `team_services/peer_exchanges.py`, `team_services/custody.py`):**
+  - Layer 1 (`render_topology_contact_paragraph`) renders the active topology's
+    contact rules from `team-topologies.yaml` (falling back safely to
+    `hub_and_spoke` only for unknown topology names).
+  - Layer 2 (`classify_outbound_publish`, `enforce_outbound_topology`) and
+    Layer 3 (`enforce_inbound_topology_on_agent`) verify sideways peer frames
+    against the receiver's own durable thread record for `peer_edge.root_task_id`
+    and verified roster agent types, and validate downward `nested` worker
+    requests against team `allowed_topologies` and `validate_nested_delegation`.
+  - `PeerExchangeRecorder` emits schema-valid, metadata-only
+    `colleague_exchange` `ledger.fact` entries (`asked`, `answered`, `closed`)
+    so the lead tracks peer exchanges without inspecting worker message or
+    finding content.
+  - `TeamCustodyService` admits worker-originated `nested` `task.request` copies
+    only when `"nested"` is enabled for the team, the sender holds claimed
+    custody on `parent_task_id`, `validate_nested_delegation` succeeds, and
+    `open_children < max_children`.
+  - Fixed safety rules remain enforced in every topology: workers never talk
+    directly to a person (except direct person-given scheduled/system work),
+    person-involving needs escalate to `top_lead_from_nested_chain`, and
+    sideways peer exchanges never ask for access, budget, scope, or outside help.
+- **Verification:** `tests/test_phase7_protocol13_contract.py`,
+  `tests/test_phase7_peer_and_nested_topologies.py`, and live NATS JetStream
+  end-to-end coverage in `tests/test_live_phase7_topologies.py`.

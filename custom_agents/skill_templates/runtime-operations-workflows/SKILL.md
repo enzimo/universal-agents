@@ -1884,3 +1884,22 @@ and call `decide_late_work` with the subtask's short label and `late_message_id`
 Late status reports (`task.report`) from a former holder are informational only and cannot
 be adopted; use `merge` or `drop`. Late arrivals past the 7-day abandonment limit are set
 aside automatically with a notice.
+
+### Team communication topologies (`same_type_peers`, `all_peers`, `nested`)
+
+Every team defaults to `hub_and_spoke`. When an administrator enables `same_type_peers`,
+`all_peers`, or `nested` in `agent.allowed_topologies`, you may choose an allowed topology
+for a request:
+
+- Under **`same_type_peers`** and **`all_peers`**, workers on the same root request can
+  exchange direct `input` and `coordination` questions and share finding references without
+  needing a TeamLead turn. Team services emit metadata-only `colleague_exchange` ledger
+  facts (`asked`, `answered`, `closed`) so you stay aware of active peer exchanges without
+  inspecting their private contents.
+- Under **`nested`**, set explicit `delegation_limits` (`max_depth`, `max_children`, and
+  optional `allowed_agent_types`) when delegating to a sub-lead worker. Workers may only
+  narrow those limits further, never widen them, and any question requiring a person,
+  access, budget, scope, or setup decision escalates back to you (the top TeamLead).
+- Fixed boundaries hold in every topology: workers never message a person directly on
+  delegated work, sideways peer questions never ask for access, budget, or scope, and
+  cross-team or external-agent traffic still flows exclusively through TeamLead.
