@@ -170,6 +170,114 @@ def _read_raw_yaml_mapping(path: Path) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, dict) else {}
 
 
+def _resolve_raw_layout_and_env_file(
+    raw_saved: Mapping[str, Any],
+    config_path: Path,
+    explicit_env_path: str | None,
+) -> tuple[InstanceLayout, Path | None]:
+    raw_root = str(raw_saved.get("instance_root") or "").strip()
+    instance_root = (
+        Path(raw_root).expanduser().resolve()
+        if raw_root
+        else config_path.parent.resolve()
+    )
+    layout = InstanceLayout.at(instance_root)
+    raw_launch = raw_saved.get("launch")
+    launch = raw_launch if isinstance(raw_launch, Mapping) else {}
+    secrets_source = str(launch.get("secrets_source") or "env_file").strip().lower()
+    if secrets_source == "environment":
+        if explicit_env_path:
+            raise ValueError(
+                f"An env file was given ({explicit_env_path}), but launch.secrets_source is "
+                "environment, so secrets come only from environment variables and Docker secrets. "
+                "Remove --env (or TEAM_ASSISTANT_ENV_FILE), or set launch.secrets_source to env_file."
+            )
+        return layout, None
+    raw_env = explicit_env_path or launch.get("env_file_path")
+    if not raw_env:
+        return layout, None
+    candidate = Path(str(raw_env)).expanduser()
+    env_path = (
+        candidate.resolve()
+        if candidate.is_absolute()
+        else (instance_root / candidate).resolve()
+    )
+    if not env_path.exists():
+        if explicit_env_path:
+            raise FileNotFoundError(f"Explicit env file does not exist: {env_path}")
+        return layout, None
+    if not env_path.is_file():
+        raise ValueError(f"Env path is not a file: {env_path}")
+    return layout, env_path
+
+
+def _check_early_nats_policy(
+    raw_saved: Mapping[str, Any],
+    *,
+    env_file_values: Mapping[str, str],
+    ambient_env: Mapping[str, str],
+    env_file_path: Path | None,
+    config_path: Path,
+    layout: InstanceLayout | None,
+) -> ExternalNatsReason | None:
+    combined_env = {**env_file_values, **ambient_env}
+    external_reason = detect_external_nats(
+        raw_saved,
+        env_file_values=env_file_values,
+        ambient_env=ambient_env,
+        env_file_path=env_file_path,
+        config_path=config_path,
+        layout=layout,
+    )
+    if external_reason is not None:
+        explanation = external_reason.explain()
+        reject_removed_nats_auth_env_vars(combined_env, reason=explanation)
+        drop_retired_nats_auth_settings(
+            dict(raw_saved),
+            allow_non_empty=False,
+            reason=explanation,
+            log_removed=False,
+        )
+    reject_plaintext_remote_nats_env_vars(combined_env)
+    reject_plaintext_remote_nats_config(raw_saved)
+    return external_reason
+
+
+def precheck_early_nats_auth(
+    config_path: Path,
+    explicit_env_path: str | None,
+    *,
+    env_loader: EnvLoader,
+    environ: Mapping[str, str] | None = None,
+) -> None:
+    """Validate raw saved YAML and env NATS auth/TLS policy BEFORE Pydantic model loading.
+
+    Ensures operators see a single plain-language refusal sentence (never a raw Pydantic
+    validation dump or embedded URL credentials) and preserves external legacy-auth
+    refusal ordering before TLS validation.
+    """
+
+    resolved_path = config_path.expanduser().resolve()
+    try:
+        raw_saved = _read_raw_yaml_mapping(resolved_path)
+    except yaml.YAMLError:
+        # Let load_saved_for_check report malformed YAML with its standard error message.
+        return
+    raw_layout, raw_env_path = _resolve_raw_layout_and_env_file(
+        raw_saved, resolved_path, explicit_env_path
+    )
+    env_file_values = env_loader(raw_env_path)
+    ambient = dict(os.environ if environ is None else environ)
+    _check_early_nats_policy(
+        raw_saved,
+        env_file_values=env_file_values,
+        ambient_env=ambient,
+        env_file_path=raw_env_path,
+        config_path=resolved_path,
+        layout=raw_layout,
+    )
+
+
 def inspect_early_nats_auth(
     config_path: Path,
     explicit_env_path: str | None,
@@ -181,12 +289,20 @@ def inspect_early_nats_auth(
 ) -> EarlyNatsAuthInspection:
     """Inspect config and env BEFORE any disk mutation; refuse external NATS legacy auth immediately.
 
-    Resolves the env file once through ``env_resolver`` (``resolve_env_file_path``) on the
-    in-memory config from ``load_saved_for_check(..., allow_bundled_nats_auth_cleanup=True)``,
-    so early detection, external refusal, and bundled cleanup all read the exact env file the
+    Checks raw saved YAML and env before constructing ``GatewayInstanceConfig`` so NATS
+    legacy-auth and remote-TLS refusals never surface as raw Pydantic validation dumps,
+    then resolves the env file once through ``env_resolver`` on the in-memory config so
+    early detection, external refusal, and bundled cleanup all read the exact env file the
     launcher will read and respect ``launch.secrets_source: environment``.
     """
 
+    if config is None:
+        precheck_early_nats_auth(
+            config_path,
+            explicit_env_path,
+            env_loader=env_loader,
+            environ=environ,
+        )
     loaded_config = (
         config
         if config is not None
@@ -198,7 +314,7 @@ def inspect_early_nats_auth(
     ambient = dict(os.environ if environ is None else environ)
     combined_env = {**env_file_values, **ambient}
 
-    external_reason = detect_external_nats(
+    external_reason = _check_early_nats_policy(
         raw_saved,
         env_file_values=env_file_values,
         ambient_env=ambient,
@@ -206,17 +322,6 @@ def inspect_early_nats_auth(
         config_path=loaded_config.config_path,
         layout=loaded_config.layout,
     )
-    if external_reason is not None:
-        explanation = external_reason.explain()
-        reject_removed_nats_auth_env_vars(combined_env, reason=explanation)
-        drop_retired_nats_auth_settings(
-            dict(raw_saved),
-            allow_non_empty=False,
-            reason=explanation,
-            log_removed=False,
-        )
-        reject_plaintext_remote_nats_env_vars(combined_env)
-        reject_plaintext_remote_nats_config(raw_saved)
 
     return EarlyNatsAuthInspection(
         config=loaded_config,

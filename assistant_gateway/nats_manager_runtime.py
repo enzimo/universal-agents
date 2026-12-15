@@ -13,6 +13,7 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
     JetStreamStreamList,
+    NatsTlsOptions,
     NatsTransportAdapter,
     nats_transport_config_from_settings,
 )
@@ -112,7 +113,24 @@ class NatsGatewayManagerRuntime:
         else:
             self._adapter = NatsTransportAdapter(
                 config=nats_transport_config_from_settings(
-                    settings,
+                    NatsTlsOptions(
+                        ca_cert_path=(
+                            Path(settings.tls_ca_cert_path)
+                            if settings.tls_ca_cert_path
+                            else None
+                        ),
+                        client_cert_path=(
+                            Path(settings.tls_client_cert_path)
+                            if settings.tls_client_cert_path
+                            else None
+                        ),
+                        client_key_path=(
+                            Path(settings.tls_client_key_path)
+                            if settings.tls_client_key_path
+                            else None
+                        ),
+                        check_hostname=settings.tls_check_hostname,
+                    ),
                     servers=settings.servers,
                     name=settings.name,
                     subject_prefix=settings.subject_prefix,

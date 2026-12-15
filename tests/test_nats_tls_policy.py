@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import ipaddress
+import logging
+import shutil
+import socket
 import ssl
+import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
 from assistant_gateway.deployment_environment import apply_deployment_environment
@@ -22,6 +30,7 @@ from assistant_gateway.nats_manager_runtime import (
     NatsGatewayManagerRuntimeSettings,
 )
 from custom_transport.nats_adapter import (
+    NatsTlsOptions,
     NatsTransportAdapter,
     NatsTransportConfig,
     bootstrap_join_connection,
@@ -247,13 +256,13 @@ def test_missing_ca_file_fails_before_socket_open(tmp_path: Path) -> None:
 
 
 def test_settings_and_env_refuse_plaintext_remote_nats_with_setting_name(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match=r"NATS_URL.*10\.0\.0\.5.*tls://"):
+    with pytest.raises(ValueError, match=r"10\.0\.0\.5.*NATS_URL.*tls://"):
         reject_plaintext_remote_nats_env_vars({"NATS_URL": "nats://10.0.0.5:4222"})
 
-    with pytest.raises(ValueError, match=r"NATS_SERVERS.*nats\.remote\.test.*tls://"):
+    with pytest.raises(ValueError, match=r"nats\.remote\.test.*NATS_SERVERS.*tls://"):
         reject_plaintext_remote_nats_env_vars({"NATS_SERVERS": "nats://nats.remote.test:4222"})
 
-    with pytest.raises(ValueError, match=r"transport\.nats_url.*10\.0\.0\.5.*tls://"):
+    with pytest.raises(ValueError, match=r"10\.0\.0\.5.*transport\.nats_url.*tls://"):
         TransportSettings(nats_url="nats://10.0.0.5:4222")
 
     # apply_deployment_environment propagates NATS_TLS_CA_CERT and enforces TLS policy
@@ -267,38 +276,525 @@ def test_settings_and_env_refuse_plaintext_remote_nats_with_setting_name(tmp_pat
     assert cfg.transport.tls.ca_cert_path == str(ca_path)
 
 
-def test_launch_headless_refuses_plaintext_remote_nats_before_any_disk_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("launcher", ["launch_headless", "run_bundle"])
+@pytest.mark.parametrize("source", ["config_yaml", "env_file"])
+def test_launchers_refuse_plaintext_remote_nats_before_any_disk_change_without_leaking_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    launcher: str,
+    source: str,
 ) -> None:
-    """C03: Plaintext remote NATS in config or env refuses before any upgrade writes under instance_root."""
-    from docker import launch_headless
+    """C03/C19/C22/C23: Both launchers refuse plaintext remote NATS cleanly before disk writes,
+    with no raw Pydantic dump and no leaked URL credentials."""
+    from docker import launch_headless, run_bundle
 
-    instance_root = tmp_path / "instance"
+    instance_root = tmp_path / f"instance-{launcher}-{source}"
     instance_root.mkdir(parents=True)
     config_path = instance_root / "instance_config.yaml"
+    env_path = tmp_path / f"team-{launcher}-{source}.env"
+    secret_user = "secret-nats-user"
+    secret_pass = "secret-nats-password"
+    bad_url = f"nats://{secret_user}:{secret_pass}@10.0.0.5:4222"
+
+    if source == "config_yaml":
+        transport_block = f"transport:\n  nats_url: {bad_url}\n"
+        env_contents = "TEAM_LOCAL_NATS_ENABLED=false\n"
+        expected_setting = "transport.nats_url"
+    else:
+        transport_block = ""
+        env_contents = f"TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL={bad_url}\n"
+        expected_setting = "NATS_URL"
+
     original_yaml = (
         "schema_version: 12\n"
-        "instance_name: legacy-ext-plain\n"
+        f"instance_name: legacy-{launcher}-{source}\n"
         f"instance_root: {instance_root}\n"
         "team_id: team_ext\n"
         "timezone: UTC\n"
-        "transport:\n"
-        "  nats_url: nats://10.0.0.5:4222\n"
+        f"{transport_block}"
     )
     config_path.write_text(original_yaml, encoding="utf-8")
-    env_path = tmp_path / "team.env"
-    env_path.write_text("TEAM_LOCAL_NATS_ENABLED=false\n", encoding="utf-8")
+    env_path.write_text(env_contents, encoding="utf-8")
 
-    for var in ("NATS_URL", "NATS_SERVERS", "NATS_USER", "NATS_PASSWORD", "TEAM_LOCAL_NATS_ENABLED"):
+    for var in (
+        "NATS_URL",
+        "NATS_SERVERS",
+        "NATS_USER",
+        "NATS_PASSWORD",
+        "NATS_USER_FILE",
+        "NATS_PASSWORD_FILE",
+        "TEAM_LOCAL_NATS_ENABLED",
+    ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(config_path), "--env", str(env_path)])
+    monkeypatch.setattr(
+        sys, "argv", [f"{launcher}.py", "--config", str(config_path), "--env", str(env_path)]
+    )
 
-    rc = launch_headless.main()
+    caplog.set_level(logging.ERROR)
+    if launcher == "launch_headless":
+        rc = launch_headless.main()
+    else:
+        monkeypatch.setattr(
+            run_bundle, "run_supervised_bundle", lambda **_kw: pytest.fail("bundle must not start")
+        )
+        rc = run_bundle.main()
+
     assert rc == 2
     assert config_path.read_text(encoding="utf-8") == original_yaml
-    assert env_path.read_text(encoding="utf-8") == "TEAM_LOCAL_NATS_ENABLED=false\n"
+    assert env_path.read_text(encoding="utf-8") == env_contents
     assert not (instance_root / "trust").exists()
     assert not (instance_root / "state").exists()
+    assert expected_setting in caplog.text
+    assert "10.0.0.5" in caplog.text
+    assert "tls://" in caplog.text
+    assert secret_user not in caplog.text
+    assert secret_pass not in caplog.text
+    assert "validation error" not in caplog.text.lower()
+    assert "errors.pydantic.dev" not in caplog.text
+
+
+def test_refusal_redacts_url_credentials_and_names_setting_on_malformed_url() -> None:
+    """C19: Embedded URL logins never appear in refusal messages; malformed URLs name the setting."""
+
+    cred_url = "nats://alice-user:topsecret-pass@nats.remote.test:4222"
+    for fn, expected_setting in (
+        (lambda: reject_plaintext_remote_nats_env_vars({"NATS_URL": cred_url}), "NATS_URL"),
+        (lambda: reject_plaintext_remote_nats_env_vars({"NATS_SERVERS": cred_url}), "NATS_SERVERS"),
+        (lambda: TransportSettings(nats_url=cred_url), "transport.nats_url"),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        msg = str(exc_info.value)
+        assert expected_setting in msg
+        assert "nats.remote.test" in msg
+        assert "alice-user" not in msg
+        assert "topsecret-pass" not in msg
+
+    for fn, expected_setting in (
+        (lambda: reject_plaintext_remote_nats_env_vars({"NATS_URL": "nats://[::1"}), "NATS_URL"),
+        (lambda: reject_plaintext_remote_nats_env_vars({"NATS_SERVERS": "nats://[::1"}), "NATS_SERVERS"),
+        (lambda: TransportSettings(nats_url="nats://[::1"), "transport.nats_url"),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            fn()
+        msg = str(exc_info.value)
+        assert expected_setting in msg
+        assert "Unreadable NATS address" in msg
+
+
+@pytest.mark.asyncio
+async def test_plaintext_loopback_refuses_non_loopback_discovered_and_reconnected_servers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C21: A plaintext loopback connection fails closed if a cluster advertises or reconnects to a non-loopback peer."""
+    import nats.aio.client as nats_client_mod
+
+    state: dict[str, Any] = {
+        "discovered": ["nats://127.0.0.2:4222"],
+        "connected_url": "nats://127.0.0.1:4222",
+        "closed": 0,
+        "callbacks": {},
+    }
+
+    class _ClusterFakeNatsClient:
+        def __init__(self) -> None:
+            self.options: dict[str, Any] = {"allow_reconnect": True}
+            self.is_connected = True
+            self.is_closed = False
+            self.stats = {"reconnects": 1}
+            self.last_error = None
+
+        @property
+        def discovered_servers(self) -> list[str]:
+            return list(state["discovered"])
+
+        @property
+        def connected_url(self) -> str:
+            return str(state["connected_url"])
+
+        async def connect(self, **kwargs: Any) -> None:
+            state["callbacks"] = dict(kwargs)
+
+        async def close(self) -> None:
+            self.is_closed = True
+            state["closed"] += 1
+
+    monkeypatch.setattr(nats_client_mod, "Client", _ClusterFakeNatsClient)
+
+    # 1. Non-loopback discovered server present right after initial connect -> fails closed immediately
+    adapter = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], jetstream_enabled=False)
+    )
+    with pytest.raises(ValueError, match=r"127\.0\.0\.2.*no_advertise: true.*tls://"):
+        await adapter.connect()
+    assert state["closed"] == 1
+
+    # 2. Clean initial loopback connect, then server advertises a non-loopback peer -> discovered_server_cb closes client
+    state["discovered"] = []
+    adapter2 = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], jetstream_enabled=False)
+    )
+    await adapter2.connect()
+    state["discovered"] = ["nats://10.20.30.40:4222"]
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await state["callbacks"]["discovered_server_cb"]()
+        if adapter2._lifecycle.force_close_task is not None:
+            await adapter2._lifecycle.force_close_task
+    assert "event=nats_plaintext_discovered_remote_refused" in caplog.text
+    assert "no_advertise: true" in caplog.text
+    assert state["closed"] == 2
+
+    # 3. Clean initial loopback connect, then reconnected_cb reports non-loopback connected_url -> closes without firing reconnect hooks
+    state["discovered"] = []
+    adapter3 = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], jetstream_enabled=False)
+    )
+    reconnect_fired = False
+
+    def _on_reconnect() -> None:
+        nonlocal reconnect_fired
+        reconnect_fired = True
+
+    adapter3.add_reconnect_callback(_on_reconnect)
+    await adapter3.connect()
+    state["connected_url"] = "nats://10.20.30.41:4222"
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        await state["callbacks"]["reconnected_cb"]()
+        if adapter3._lifecycle.force_close_task is not None:
+            await adapter3._lifecycle.force_close_task
+    assert "event=nats_plaintext_reconnect_remote_refused" in caplog.text
+    assert not reconnect_fired
+    assert state["closed"] == 3
+
+    # 4. TLS connection allows non-loopback discovered peers
+    state["connected_url"] = "tls://127.0.0.2:4222"
+    state["discovered"] = ["tls://127.0.0.3:4222"]
+    adapter4 = NatsTransportAdapter(
+        config=NatsTransportConfig(servers=["tls://127.0.0.2:4222"], jetstream_enabled=False)
+    )
+    await adapter4.connect()
+    assert state["closed"] == 3
+
+
+def test_agent_process_path_propagates_transport_tls_from_yaml_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C22: config.yaml and NATS_TLS_* env vars propagate through config_loader -> TeamComms adapter config."""
+    import config_loader
+    from custom_agents.strands_team import _transport_agent_kwargs
+    from custom_tools.comms_tools import TeamComms
+
+    ca_path = _write_self_signed_ca(tmp_path)
+    base_doc = yaml.safe_load((REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+
+    for var in (
+        "NATS_URL",
+        "NATS_SERVERS",
+        "NATS_TLS_CA_CERT",
+        "NATS_TLS_CLIENT_CERT",
+        "NATS_TLS_CLIENT_KEY",
+        "NATS_TLS_CHECK_HOSTNAME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. From config.yaml transport.tls
+    yaml_doc = yaml.safe_load(yaml.safe_dump(base_doc))
+    yaml_doc["transport"]["nats_url"] = "tls://nats.example.test:4222"
+    yaml_doc["transport"]["nats_servers"] = ["tls://nats.example.test:4222"]
+    yaml_doc["transport"]["tls"] = {
+        "ca_cert_path": str(ca_path),
+        "check_hostname": False,
+    }
+    cfg_path = tmp_path / "yaml_tls.yaml"
+    cfg_path.write_text(yaml.safe_dump(yaml_doc), encoding="utf-8")
+
+    cfg = config_loader.load_config(str(cfg_path))
+    agent_settings = config_loader.resolve_agent_type_settings(cfg, "TeamLead")
+    kw = _transport_agent_kwargs(dict(agent_settings))
+    comms = TeamComms()
+    comms.configure_transport(
+        team_id="team_tls",
+        named_agent_type_queue_map={},
+        **{k: v for k, v in kw.items() if k.startswith("nats_")},
+    )
+    adapter = comms._ensure_nats_adapter("team_tls")
+    assert adapter.config.servers == ["tls://nats.example.test:4222"]
+    assert adapter.config.tls_ca_cert_path == ca_path
+    assert adapter.config.tls_check_hostname is False
+
+    # 2. From NATS_URL + NATS_TLS_CA_CERT env overrides
+    env_cfg_path = tmp_path / "env_tls.yaml"
+    env_cfg_path.write_text(yaml.safe_dump(base_doc), encoding="utf-8")
+    monkeypatch.setenv("NATS_URL", "tls://env-nats.example.test:4222")
+    monkeypatch.setenv("NATS_TLS_CA_CERT", str(ca_path))
+    cfg2 = config_loader.load_config(str(env_cfg_path))
+    agent_settings2 = config_loader.resolve_agent_type_settings(cfg2, "TeamLead")
+    kw2 = _transport_agent_kwargs(dict(agent_settings2))
+    comms2 = TeamComms()
+    comms2.configure_transport(
+        team_id="team_tls",
+        named_agent_type_queue_map={},
+        **{k: v for k, v in kw2.items() if k.startswith("nats_")},
+    )
+    adapter2 = comms2._ensure_nats_adapter("team_tls")
+    assert adapter2.config.servers == ["tls://env-nats.example.test:4222"]
+    assert adapter2.config.tls_ca_cert_path == ca_path
+    assert adapter2.config.tls_check_hostname is True
+
+
+def test_nats_transport_config_from_settings_rejects_unrecognized_inputs() -> None:
+    """C24: Shared builder accepts only TransportSettings or NatsTlsOptions and rejects unknown keys."""
+
+    with pytest.raises(TypeError, match="TransportSettings or NatsTlsOptions"):
+        nats_transport_config_from_settings({"tls": {}})  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Unrecognized NATS TLS option"):
+        NatsTlsOptions.from_mapping({"unknown_tls_flag": True})
+
+    with pytest.raises(ValueError, match="servers must be passed explicitly"):
+        nats_transport_config_from_settings(NatsTlsOptions())
+
+
+def _write_live_tls_pki(tls_dir: Path) -> dict[str, Path]:
+    """Generate test CA, server cert (with SKI/AKI + SAN 127.0.0.2), and client cert/key for Python 3.14."""
+
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def _gen_key() -> rsa.RSAPrivateKey:
+        return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def _name(cn: str) -> x509.Name:
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    def _make_ca(cn: str) -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
+        k = _gen_key()
+        c = (
+            x509.CertificateBuilder()
+            .subject_name(_name(cn))
+            .issuer_name(_name(cn))
+            .public_key(k.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=2))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(True, False, False, False, False, True, True, False, False),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(k.public_key()),
+                critical=False,
+            )
+            .sign(k, hashes.SHA256())
+        )
+        return k, c
+
+    def _make_leaf(
+        ca_key: rsa.RSAPrivateKey,
+        ca_cert: x509.Certificate,
+        cn: str,
+        *,
+        sans: list[x509.GeneralName],
+        client: bool = False,
+    ) -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
+        k = _gen_key()
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(_name(cn))
+            .issuer_name(ca_cert.subject)
+            .public_key(k.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=2))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(k.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.KeyUsage(True, False, True, False, False, False, False, False, False),
+                critical=True,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage(
+                    [ExtendedKeyUsageOID.CLIENT_AUTH if client else ExtendedKeyUsageOID.SERVER_AUTH]
+                ),
+                critical=False,
+            )
+        )
+        if sans:
+            builder = builder.add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        return k, builder.sign(ca_key, hashes.SHA256())
+
+    ca_key, ca_cert = _make_ca("ua-live-test-ca.example.test")
+    srv_key, srv_cert = _make_leaf(
+        ca_key,
+        ca_cert,
+        "nats.example.test",
+        sans=[
+            x509.DNSName("nats.example.test"),
+            x509.IPAddress(ipaddress.ip_address("127.0.0.2")),
+        ],
+    )
+    cli_key, cli_cert = _make_leaf(
+        ca_key, ca_cert, "client.example.test", sans=[], client=True
+    )
+
+    paths = {
+        "ca": tls_dir / "ca.pem",
+        "server_cert": tls_dir / "server.pem",
+        "server_key": tls_dir / "server.key",
+        "client_cert": tls_dir / "client.pem",
+        "client_key": tls_dir / "client.key",
+    }
+    paths["ca"].write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    paths["server_cert"].write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
+    paths["server_key"].write_bytes(
+        srv_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    paths["client_cert"].write_bytes(cli_cert.public_bytes(serialization.Encoding.PEM))
+    paths["client_key"].write_bytes(
+        cli_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    return paths
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subprocess.Popen[bytes], int]:
+    binary = shutil.which("nats-server")
+    if not binary:
+        pytest.skip("nats-server binary not installed")
+    port = _free_tcp_port()
+    conf_path = tmp_path / f"{name}.conf"
+    conf_path.write_text(f"host: 0.0.0.0\nport: {port}\n{conf_body}", encoding="utf-8")
+    proc = subprocess.Popen(
+        [binary, "-c", str(conf_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc, port
+        except OSError:
+            time.sleep(0.05)
+    proc.terminate()
+    raise RuntimeError(f"nats-server {name} did not open port {port} in time")
+
+
+@pytest.mark.live
+@pytest.mark.nats
+@pytest.mark.asyncio
+async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(tmp_path: Path) -> None:
+    """C22: Real nats-server TLS handshake matrix through NatsTransportAdapter."""
+
+    pki = _write_live_tls_pki(tmp_path / "pki")
+    tls_block = f'tls {{\n  cert_file: "{pki["server_cert"]}"\n  key_file: "{pki["server_key"]}"\n}}\n'
+    mtls_block = (
+        f'tls {{\n  cert_file: "{pki["server_cert"]}"\n  key_file: "{pki["server_key"]}"\n'
+        f'  ca_file: "{pki["ca"]}"\n  verify: true\n}}\n'
+    )
+    procs: list[subprocess.Popen[bytes]] = []
+    try:
+        p_tls, tls_port = _start_nats_process(tmp_path, "tls", tls_block)
+        procs.append(p_tls)
+        p_plain, plain_port = _start_nats_process(tmp_path, "plain", "")
+        procs.append(p_plain)
+        p_mtls, mtls_port = _start_nats_process(tmp_path, "mtls", mtls_block)
+        procs.append(p_mtls)
+
+        def _make_adapter(servers: list[str], **tls_kwargs: Any) -> NatsTransportAdapter:
+            return NatsTransportAdapter(
+                config=NatsTransportConfig(
+                    servers=servers,
+                    jetstream_enabled=False,
+                    connect_timeout=2.0,
+                    initial_connect_max_reconnect_attempts=1,
+                    reconnect_time_wait_seconds=0.05,
+                    **tls_kwargs,
+                )
+            )
+
+        # 1. Configured CA succeeds over TLS and passes messages
+        a_ok = _make_adapter([f"tls://127.0.0.2:{tls_port}"], tls_ca_cert_path=pki["ca"])
+        await a_ok.connect()
+        try:
+            nc = a_ok.nats_connection
+            sub = await nc.subscribe("tls.probe")
+            await nc.publish("tls.probe", b"encrypted-ok")
+            msg = await sub.next_msg(timeout=2.0)
+            assert msg.data == b"encrypted-ok"
+        finally:
+            await a_ok.close()
+
+        # 2. Missing CA is refused against private-CA server
+        a_no_ca = _make_adapter([f"tls://127.0.0.2:{tls_port}"])
+        with pytest.raises(Exception):
+            await asyncio.wait_for(a_no_ca.connect(), timeout=10.0)
+        await a_no_ca.close()
+
+        # 3. tls:// pointed at a plaintext server is refused (no downgrade)
+        a_plain = _make_adapter([f"tls://127.0.0.2:{plain_port}"], tls_ca_cert_path=pki["ca"])
+        with pytest.raises(Exception):
+            await asyncio.wait_for(a_plain.connect(), timeout=10.0)
+        await a_plain.close()
+
+        # 4. mTLS server requires client cert; connects when client cert/key are configured
+        a_mtls_no_cert = _make_adapter([f"tls://127.0.0.2:{mtls_port}"], tls_ca_cert_path=pki["ca"])
+        with pytest.raises(Exception):
+            await asyncio.wait_for(a_mtls_no_cert.connect(), timeout=10.0)
+        await a_mtls_no_cert.close()
+
+        a_mtls_ok = _make_adapter(
+            [f"tls://127.0.0.2:{mtls_port}"],
+            tls_ca_cert_path=pki["ca"],
+            tls_client_cert_path=pki["client_cert"],
+            tls_client_key_path=pki["client_key"],
+        )
+        await a_mtls_ok.connect()
+        try:
+            nc = a_mtls_ok.nats_connection
+            sub = await nc.subscribe("mtls.probe")
+            await nc.publish("mtls.probe", b"mtls-ok")
+            msg = await sub.next_msg(timeout=2.0)
+            assert msg.data == b"mtls-ok"
+        finally:
+            await a_mtls_ok.close()
+
+        # 5. Loopback plaintext connects even when CA path is configured beside it
+        a_local = _make_adapter([f"nats://127.0.0.1:{plain_port}"], tls_ca_cert_path=pki["ca"])
+        await a_local.connect()
+        await a_local.close()
+    finally:
+        for proc in procs:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def test_unsupported_nats_plus_tls_removed_from_code_and_docs(tmp_path: Path) -> None:

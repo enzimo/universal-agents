@@ -49,7 +49,9 @@ from runtime_settings.values import (
 )
 
 
-def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_env_overrides(
+    config: Dict[str, Any], *, ignore_nats_env: bool = False
+) -> Dict[str, Any]:
     """
     Override config values with environment variables.
 
@@ -83,7 +85,8 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     reject_removed_secure_cli_env_var()
     reject_removed_web_service_env_vars()
     reject_removed_nats_auth_env_vars()
-    reject_plaintext_remote_nats_env_vars()
+    if not ignore_nats_env:
+        reject_plaintext_remote_nats_env_vars()
     # Ensure nested dicts exist
     if "transport" not in config:
         config["transport"] = {}
@@ -181,15 +184,16 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     config["web_services"]["searxng"] = searxng
 
     config["transport"]["type"] = TRANSPORT_DEFAULTS.type.value
-    if env_value := os.getenv("NATS_URL"):
-        config["transport"]["nats_url"] = env_value
-        config["transport"]["nats_servers"] = [env_value]
-    if env_value := os.getenv("NATS_SERVERS"):
-        config["transport"]["nats_servers"] = [
-            item.strip()
-            for item in os.getenv("NATS_SERVERS", "").split(",")
-            if item.strip()
-        ]
+    if not ignore_nats_env:
+        if env_value := os.getenv("NATS_URL"):
+            config["transport"]["nats_url"] = env_value
+            config["transport"]["nats_servers"] = [env_value]
+        if env_value := os.getenv("NATS_SERVERS"):
+            config["transport"]["nats_servers"] = [
+                item.strip()
+                for item in os.getenv("NATS_SERVERS", "").split(",")
+                if item.strip()
+            ]
     if env_value := os.getenv("NATS_NAME"):
         config["transport"]["nats_name"] = env_value
     if env_value := os.getenv("NATS_SUBJECT_PREFIX"):
@@ -221,7 +225,8 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         )
     if tls_cfg:
         config["transport"]["tls"] = tls_cfg
-    reject_plaintext_remote_nats_config(config)
+    if not ignore_nats_env:
+        reject_plaintext_remote_nats_config(config)
 
     # LLM settings
     if env_value := os.getenv("LLM_PROVIDER"):

@@ -48,6 +48,7 @@ from env_secrets import PROCESS_POSTGRES, environment_for, materialize_secret_fi
 from instance_upgrades.nats_auth_cleanup import (
     cleanup_bundled_nats_auth_env_file,
     inspect_early_nats_auth,
+    precheck_early_nats_auth,
     strip_bundled_ambient_nats_auth_env,
 )
 from runtime_settings.transport import (
@@ -858,6 +859,18 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    try:
+        # Check raw saved YAML and env NATS auth/TLS policy before building the config model
+        # so external NATS refusals print one clean sentence (never a raw Pydantic dump) and
+        # preserve external legacy-auth refusal ordering before any disk mutation.
+        precheck_early_nats_auth(
+            config_path,
+            args.env,
+            env_loader=load_env_file_values,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Bundle launch refused. %s", exc)
+        return 2
     try:
         # Only the saved file, upgraded in memory: the file itself is upgraded only after the
         # id check passed (run_supervised_bundle). Startup agent types protocol 1 cannot carry

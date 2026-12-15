@@ -93,7 +93,12 @@ NATS_TLS_CA_CERT_ENV: Final = "NATS_TLS_CA_CERT"
 NATS_TLS_CLIENT_CERT_ENV: Final = "NATS_TLS_CLIENT_CERT"
 NATS_TLS_CLIENT_KEY_ENV: Final = "NATS_TLS_CLIENT_KEY"
 NATS_TLS_CHECK_HOSTNAME_ENV: Final = "NATS_TLS_CHECK_HOSTNAME"
-TLS_SETTINGS_SECTION: Final = ("transport", "tls")
+TLS_SETTING_PATHS: Final[tuple[tuple[str, ...], ...]] = (
+    ("transport", "tls", "ca_cert_path"),
+    ("transport", "tls", "client_cert_path"),
+    ("transport", "tls", "client_key_path"),
+    ("transport", "tls", "check_hostname"),
+)
 
 
 def split_nats_servers(raw: object) -> list[str]:
@@ -130,11 +135,12 @@ def validate_nats_endpoints_tls_policy(
 ) -> tuple[str, ...]:
     """Validate that every non-loopback NATS endpoint uses ``tls://`` and no list mixes plaintext with TLS.
 
-    Returns a normalized tuple of endpoints. Loopback endpoints (``127.0.0.1``, ``localhost``,
-    ``::1``) may use plaintext ``nats://`` when ``allow_loopback_plaintext`` is True, unless
-    mixed in the same server list with ``tls://`` endpoints (``nats-py`` enforces TLS uniformly
-    across every server in a client's pool). Unsupported schemes such as ``nats+tls://`` are
-    refused with instructions to switch to ``tls://``.
+    Returns a normalized tuple of endpoints. Never includes raw endpoint strings in error
+    messages so embedded URL credentials (``user:password@``) can never leak into logs or
+    refusal text. Loopback endpoints (``127.0.0.1``, ``localhost``, ``::1``) may use plaintext
+    ``nats://`` when ``allow_loopback_plaintext`` is True, unless mixed in the same server list
+    with ``tls://`` endpoints (``nats-py`` enforces TLS uniformly across every server in a
+    client's pool).
     """
 
     normalized: list[str] = []
@@ -145,10 +151,21 @@ def validate_nats_endpoints_tls_policy(
         endpoint = str(raw or "").strip()
         if not endpoint:
             continue
-        parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
+        try:
+            parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
+        except ValueError:
+            raise ValueError(
+                f"Unreadable NATS address{where}: cannot parse URL. "
+                "Provide a valid tls:// address for external NATS servers or a loopback nats:// address."
+            ) from None
         scheme = (parsed.scheme or "nats").lower()
-        local = is_local_nats_endpoint(endpoint)
         host = nats_endpoint_host(endpoint)
+        if host in {"<empty>", "<invalid>"}:
+            raise ValueError(
+                f"Unreadable NATS address{where}: missing or invalid hostname. "
+                "Provide a valid tls:// address for external NATS servers or a loopback nats:// address."
+            )
+        local = host.lower() in _LOOPBACK_NATS_HOSTS
         if scheme == "tls":
             has_tls = True
             normalized.append(endpoint)
@@ -159,12 +176,12 @@ def validate_nats_endpoints_tls_policy(
             continue
         if scheme == "nats+tls":
             raise ValueError(
-                f"Unsupported NATS scheme {endpoint!r}{where} (host {host!r}): "
+                f"Unsupported NATS scheme {scheme}://{host}{where}: "
                 "nats-py does not accept nats+tls://; switch to tls:// "
                 "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA)."
             )
         raise ValueError(
-            f"Plaintext NATS endpoint {endpoint!r}{where} (host {host!r}) is refused for non-loopback connections: "
+            f"Plaintext NATS endpoint ({scheme}:// host {host!r}){where} is refused for non-loopback connections: "
             "switch external NATS URLs to tls:// before starting "
             "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA). "
             "Loopback endpoints (127.0.0.1, localhost, ::1) remain allowed on nats://."

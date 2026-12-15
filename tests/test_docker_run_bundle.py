@@ -56,8 +56,8 @@ def test_bundle_env_points_every_process_at_the_bundled_nats_and_postgres(
     config = _make_config(tmp_path, manager_storage_backend="postgres")
     saved_path = config.save()
     effective_env = {
-        "NATS_URL": "nats://nats.external:4223",
-        "NATS_SERVERS": "nats://nats.external:4223",
+        "NATS_URL": "tls://nats.external:4223",
+        "NATS_SERVERS": "tls://nats.external:4223",
     }
     if dsn_source == "environment":
         effective_env["POSTGRES_DSN"] = operator_dsn
@@ -112,7 +112,7 @@ def test_bundle_env_drops_a_store_folder_the_container_supplied(
 
     config = _make_config(tmp_path)
     ambient = {"PATH": "/usr/bin", BUNDLED_NATS_STORE_DIR_ENV: "/srv/old-nats/data"}
-    effective_env = {"NATS_URL": "nats://nats.operator:4333", "NATS_SERVERS": "nats://nats.operator:4333"}
+    effective_env = {"NATS_URL": "tls://nats.operator:4333", "NATS_SERVERS": "tls://nats.operator:4333"}
 
     with caplog.at_level(logging.WARNING, logger="docker.run_bundle"):
         runtime_env = build_bundle_runtime_env(

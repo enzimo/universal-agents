@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_transport.nats_adapter import (
+    NatsTlsOptions,
     NatsTransportAdapter,
     nats_transport_config_from_settings,
 )
@@ -123,7 +124,7 @@ class TeamComms(BaseModel):
         if self.nats_adapter is None:
             self.nats_adapter = NatsTransportAdapter(
                 config=nats_transport_config_from_settings(
-                    {"tls": self.nats_tls},
+                    NatsTlsOptions.from_mapping(self.nats_tls),
                     servers=list(self.nats_servers or [self.nats_url]),
                     name=self.nats_name,
                     subject_prefix=self.nats_subject_prefix,

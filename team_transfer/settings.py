@@ -43,7 +43,7 @@ from runtime_settings.transport import (
     REPLICAS_SETTING,
     RETIRED_NATS_AUTH_SETTINGS,
     RETIRED_PRESENCE_SETTING,
-    TLS_SETTINGS_SECTION,
+    TLS_SETTING_PATHS,
     upgraded_replicas,
 )
 from team_transfer.format import TransferModel
@@ -93,9 +93,10 @@ _INSTALLATION_SETTINGS: Final[dict[tuple[str, ...], str]] = {
     CREDENTIAL_LIFETIME_SETTING: (
         "NATS credential lifetime is an installation-wide transport setting; this instance keeps its own"
     ),
-    TLS_SETTINGS_SECTION: (
-        "NATS TLS certificate paths belong to each host's local filesystem; this instance keeps its own"
-    ),
+    **{
+        path: "NATS TLS certificate settings belong to each host's local deployment; this instance keeps its own"
+        for path in TLS_SETTING_PATHS
+    },
 }
 _CONFIG_KEY: Final = "settings.config"
 _MAX_VALIDATION_ROUNDS: Final = 50

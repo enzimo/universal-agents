@@ -203,10 +203,16 @@ def _make_nats_keypair() -> tuple[bytes, str]:
 
 
 def test_tls_policy_refuses_remote_plaintext_and_builds_context(tmp_path: Path) -> None:
-    assert require_tls_for_remote_nats_endpoints(["nats://127.0.0.1:4222", "tls://hub.example.com:7422"]) == (
+    assert require_tls_for_remote_nats_endpoints(["nats://127.0.0.1:4222"]) == (
         "nats://127.0.0.1:4222",
+    )
+    assert require_tls_for_remote_nats_endpoints(["tls://hub.example.com:7422"]) == (
         "tls://hub.example.com:7422",
     )
+    with pytest.raises(ValueError, match="Mixed plaintext nats:// and tls://"):
+        require_tls_for_remote_nats_endpoints(
+            ["nats://127.0.0.1:4222", "tls://hub.example.com:7422"]
+        )
     with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
         require_tls_for_remote_nats_endpoints(["nats://10.20.30.40:4222"])
     with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
