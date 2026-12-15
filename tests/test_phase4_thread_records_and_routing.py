@@ -445,7 +445,8 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
             allowed_topologies=("hub_and_spoke", "same_type_peers"),
         )
 
-    # C11: lead selecting an explicitly allowed Phase 7 topology stores it, and Step 2 clamps enforcement with warning.
+    # C11 / Phase 7: lead selecting an explicitly allowed topology stores and activates it;
+    # only unknown topologies fall back safely to hub_and_spoke with a warning.
     lead_allowed_frame, lead_allowed_decoded = _fake_verified_request_frame(
         task_id="task-lead-phase7",
         topology="same_type_peers",
@@ -461,9 +462,10 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
         allowed_topologies=("hub_and_spoke", "same_type_peers"),
     )
     assert row.topology == "same_type_peers"
+    assert effective_step2_topology(row.topology, task_id=row.task_id) == "same_type_peers"
     with caplog.at_level(logging.WARNING):
-        assert effective_step2_topology(row.topology, task_id=row.task_id) == "hub_and_spoke"
-    assert "step2_topology_clamped_to_hub_and_spoke" in caplog.text
+        assert effective_step2_topology("future_mesh", task_id=row.task_id) == "hub_and_spoke"
+    assert "unknown_topology_fallback_to_hub_and_spoke" in caplog.text
 
     # C14: missing reply_target/reply_id raises InvalidThreadRecordError (never falls back to runtime id).
     missing_reply_frame, missing_reply_decoded = _fake_verified_request_frame(

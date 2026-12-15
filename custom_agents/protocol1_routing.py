@@ -26,6 +26,11 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 import yaml
 
+from custom_agents.nested_delegation import (
+    PEER_TOPOLOGIES,
+    validate_nested_delegation,
+    validate_peer_exchange,
+)
 from custom_agents.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     ResolvedTarget,
@@ -105,6 +110,7 @@ class RoutingDecision:
     sender_role: str
     given_by_person: bool = False
     target: Optional[ResolvedTarget] = None
+    validation_error: Optional[str] = None
 
 
 @lru_cache(maxsize=1)
@@ -463,8 +469,9 @@ def _classify_agent_to_agent_edge(
     question_row: Optional[TaskThreadQuestionRow],
     custody_requester_matches: bool = False,
     task_info: Any = None,
+    topology: str = DEFAULT_THREAD_TOPOLOGY,
 ) -> str:
-    """Single shared agent-to-agent edge classifier used by both Layer 2 and Layer 3 (C20).
+    """Single shared agent-to-agent edge classifier used by both Layer 2 and Layer 3 (C20, Phase 7).
 
     Having one classifier keeps send-side and receive-side rules identical:
     - In ``hub_and_spoke``, a worker sending an upward requester kind (``task.report``, ``task.result``,
@@ -472,13 +479,19 @@ def _classify_agent_to_agent_edge(
       including for ``schedule_run`` and ``system_work`` tasks whose requester is ``edge``/``scheduler``.
     - Sending those same frames to another worker (``target_role == 'worker'``) is ``'sideways'``
       unless that worker is the verified requester/delegator of the task.
+    - In ``nested``, a worker sending ``task.request`` to a non-lead worker travels ``'down'``.
+    - In ``same_type_peers`` / ``all_peers``, worker-to-worker ``task.answer`` travels ``'sideways'``.
     """
 
     if sender_agent_id and target_agent_id and sender_agent_id == target_agent_id:
         return NOT_CHECKED
 
     if kind == "task.request":
-        return DOWN if sender_role == "lead" else "sideways"
+        if sender_role == "lead":
+            return DOWN
+        if topology == "nested" and target_role != "lead":
+            return DOWN
+        return "sideways"
 
     if _is_upward_requester_kind(kind) or kind == "task.question":
         if sender_role == "lead":
@@ -524,16 +537,20 @@ def _classify_agent_to_agent_edge(
 
     if kind == "task.answer":
         if direction_context == "outbound":
+            if delegation is not None and (
+                delegation.holder_agent_id == target_agent_id
+                or delegation.target_id == target_agent_id
+            ):
+                return DOWN
             if (
                 question_row is not None
                 and question_row.direction == "inbound"
                 and question_row.peer_id == target_agent_id
             ):
-                return DOWN
-            if delegation is not None and (
-                delegation.holder_agent_id == target_agent_id
-                or delegation.target_id == target_agent_id
-            ):
+                if sender_role == "worker" and target_role == "worker" and topology in PEER_TOPOLOGIES:
+                    return "sideways"
+                if sender_role == "lead" and target_role == "lead" and topology == "all_peers":
+                    return "sideways"
                 return DOWN
             if (
                 record is not None
@@ -541,22 +558,30 @@ def _classify_agent_to_agent_edge(
                 and record.requester_id == target_agent_id
             ):
                 return "up"
-            return DOWN if sender_role == "lead" else "sideways"
+            if sender_role == "lead":
+                return "sideways" if (target_role == "lead" and topology == "all_peers") else DOWN
+            return "sideways"
         # Inbound:
-        if (
-            question_row is not None
-            and question_row.direction == "outbound"
-            and question_row.peer_target == "agent"
-            and question_row.peer_id == sender_agent_id
-        ):
-            return DOWN if sender_role == "lead" else "up"
         if (
             record is not None
             and record.requester_target == "agent"
             and record.requester_id == sender_agent_id
         ):
             return DOWN
-        return DOWN if sender_role == "lead" else "sideways"
+        if (
+            question_row is not None
+            and question_row.direction == "outbound"
+            and question_row.peer_target == "agent"
+            and question_row.peer_id == sender_agent_id
+        ):
+            if sender_role == "lead":
+                return "sideways" if (target_role == "lead" and topology == "all_peers") else DOWN
+            if topology in PEER_TOPOLOGIES:
+                return "sideways"
+            return "up"
+        if sender_role == "lead":
+            return "sideways" if (target_role == "lead" and topology == "all_peers") else DOWN
+        return "sideways"
 
     if _is_downward_control_kind(kind):
         if sender_role == "lead":
@@ -634,6 +659,12 @@ def classify_outbound_publish(
         if record is not None
         else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
     )
+    if record is None and ctx.parent_topology is None and kind == "task.request":
+        raw_work = body.get("work")
+        if isinstance(raw_work, Mapping):
+            body_topo = str(raw_work.get("topology") or "").strip()
+            if body_topo in TOPOLOGIES:
+                topology = body_topo
 
     given_by_person = _is_direct_person_given_record(
         record,
@@ -692,9 +723,60 @@ def classify_outbound_publish(
                 question_row=question_row,
                 custody_requester_matches=custody_requester_matches,
                 task_info=task_info,
+                topology=topology,
             )
     else:
         edge = "sideways"
+
+    validation_error: Optional[str] = None
+    active_topo_for_validation = topology if topology in TOPOLOGIES else DEFAULT_THREAD_TOPOLOGY
+    if (
+        edge == "sideways"
+        and kind in {"task.question", "task.answer"}
+        and active_topo_for_validation in PEER_TOPOLOGIES
+    ):
+        validation_error = validate_peer_exchange(
+            kind=kind,
+            body=body,
+            active_topology=active_topo_for_validation,
+            sender_agent_id=sender_agent_id,
+            target_agent_id=target_id,
+            expected_root_task_id=record.root_task_id if record is not None else None,
+            verified_sender_agent_type=(
+                _read_roster_agent_type(team_view_reader, sender_agent_id)
+                if team_view_reader is not None and sender_agent_id
+                else None
+            ),
+            verified_target_agent_type=(
+                _read_roster_agent_type(team_view_reader, target_id)
+                if team_view_reader is not None and target_id
+                else None
+            ),
+        )
+    elif (
+        edge == DOWN
+        and kind == "task.request"
+        and sender_role == "worker"
+        and active_topo_for_validation == "nested"
+    ):
+        raw_work = body.get("work")
+        if not isinstance(raw_work, Mapping):
+            validation_error = "Nested worker task.request requires work object."
+        else:
+            target_agent_type = (
+                _read_roster_agent_type(team_view_reader, target_id)
+                if target == "agent" and team_view_reader is not None and target_id
+                else (target_id if target == "pool" else None)
+            )
+            validation_error = validate_nested_delegation(
+                raw_work,
+                task_id=str(body.get("task_id") or "").strip(),
+                issuer_agent=sender_agent_id,
+                issuer_role=sender_role,
+                target_kind=target,
+                target_id=target_id,
+                target_agent_type=target_agent_type,
+            )
 
     return RoutingDecision(
         kind=kind,
@@ -704,6 +786,7 @@ def classify_outbound_publish(
         sender_role=sender_role,
         given_by_person=given_by_person,
         target=ResolvedTarget(target=target, target_id=target_id),
+        validation_error=validation_error,
     )
 
 
@@ -728,7 +811,7 @@ def enforce_outbound_topology(
         decision.edge,
         given_by_person=decision.given_by_person,
     )
-    if not allowed:
+    if not allowed or decision.validation_error is not None:
         target_desc = (
             f"{decision.target.target}:{decision.target.target_id}"
             if decision.target is not None
@@ -737,7 +820,7 @@ def enforce_outbound_topology(
         (logger or _LOGGER).warning(
             "Outbound protocol 1 frame refused by Layer 2 topology guard. "
             "event=protocol1_outbound_topology_refused kind=%s topology=%s sender_role=%s "
-            "sender_id=%s edge=%s given_by_person=%s task_id=%s target=%s",
+            "sender_id=%s edge=%s given_by_person=%s task_id=%s target=%s reason=%s",
             decision.kind,
             active_topology,
             decision.sender_role,
@@ -746,10 +829,18 @@ def enforce_outbound_topology(
             decision.given_by_person,
             task_id or "-",
             target_desc,
+            decision.validation_error or "edge_not_allowed",
+        )
+        msg = (
+            decision.validation_error
+            if decision.validation_error is not None
+            else (
+                f"Topology {active_topology!r} does not allow {decision.sender_role!r} to send "
+                f"{decision.kind!r} on edge {decision.edge!r} (target={target_desc})."
+            )
         )
         raise TopologyEdgeNotAllowedError(
-            f"Topology {active_topology!r} does not allow {decision.sender_role!r} to send "
-            f"{decision.kind!r} on edge {decision.edge!r} (target={target_desc}).",
+            msg,
             kind=decision.kind,
             topology=active_topology,
             sender_role=decision.sender_role,
@@ -811,6 +902,17 @@ def _read_roster_entry(team_view_reader: Any, agent_id: str) -> Any:
     return None
 
 
+def _read_roster_agent_type(team_view_reader: Any, agent_id: str) -> Optional[str]:
+    entry = _read_roster_entry(team_view_reader, agent_id)
+    if entry is None:
+        return None
+    raw = getattr(entry, "agent_type", None)
+    if raw is None and isinstance(entry, Mapping):
+        raw = entry.get("agent_type")
+    cleaned = str(raw or "").strip()
+    return cleaned or None
+
+
 async def _refresh_roster_entry(
     team_view_reader: Any, agent_id: str, *, logger: Optional[logging.Logger] = None
 ) -> Any:
@@ -857,6 +959,7 @@ async def enforce_inbound_topology_on_agent(
     team_id: Optional[str] = None,
     task_id: Optional[str] = None,
     question_id: Optional[str] = None,
+    allowed_topologies: Sequence[str] = (DEFAULT_THREAD_TOPOLOGY,),
     logger: Optional[logging.Logger] = None,
 ) -> Optional[RoutingDecision]:
     """Layer 3 receive-side topology guard on an agent's inbox/pool/control queue (11A.2, C02).
@@ -907,11 +1010,39 @@ async def enforce_inbound_topology_on_agent(
     delegation = ctx.delegation
     question_row = ctx.question
 
+    # For inbound peer task.question/task.answer, look up the receiver's own thread record
+    # sharing peer_edge.root_task_id so the verified, lead-chosen topology governs admission
+    # without trusting an unverified sender claim.
+    peer_root_record: Optional[TaskThreadRecordRow] = None
+    raw_peer_edge = body_map.get("peer_edge")
+    if (
+        record is None
+        and kind in {"task.question", "task.answer"}
+        and isinstance(raw_peer_edge, Mapping)
+        and thread_store is not None
+    ):
+        claimed_root = str(raw_peer_edge.get("root_task_id") or "").strip()
+        if claimed_root:
+            peer_root_record = await asyncio.to_thread(thread_store.find_by_root_task_id, claimed_root)
+
+    effective_record = record or peer_root_record
     topology = (
-        record.topology
-        if record is not None
+        effective_record.topology
+        if effective_record is not None
         else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
     )
+    allowed_set = frozenset(str(t).strip() for t in allowed_topologies if str(t).strip()) or frozenset(
+        {DEFAULT_THREAD_TOPOLOGY}
+    )
+    if (
+        effective_record is None
+        and kind == "task.request"
+        and sender_role == "worker"
+        and "nested" in allowed_set
+    ):
+        raw_work = body_map.get("work")
+        if isinstance(raw_work, Mapping) and str(raw_work.get("topology") or "").strip() == "nested":
+            topology = "nested"
 
     norm_receiver_role = (
         "lead" if str(receiver_role or "").strip().lower() in {"lead", "team_lead"} else "worker"
@@ -953,14 +1084,77 @@ async def enforce_inbound_topology_on_agent(
         delegation=delegation,
         question_row=question_row,
         custody_requester_matches=custody_requester_matches,
+        topology=topology,
     )
 
     active_topology = effective_step2_topology(topology, logger=logger, task_id=resolved_task_id)
-    if not _topology_edge_permitted(kind, active_topology, sender_role, edge, given_by_person=False):
+    validation_error: Optional[str] = None
+    if (
+        edge == "sideways"
+        and kind in {"task.question", "task.answer"}
+        and active_topology in PEER_TOPOLOGIES
+    ):
+        if effective_record is None:
+            validation_error = (
+                "Receiver holds no thread record for peer_edge.root_task_id; refusing sideways peer frame."
+            )
+        else:
+            validation_error = validate_peer_exchange(
+                kind=kind,
+                body=body_map,
+                active_topology=active_topology,
+                sender_agent_id=sender_agent_id,
+                target_agent_id=receiver_agent_id,
+                expected_root_task_id=effective_record.root_task_id,
+                verified_sender_agent_type=(
+                    _read_roster_agent_type(team_view_reader, sender_agent_id)
+                    if team_view_reader is not None and sender_agent_id
+                    else None
+                ),
+                verified_target_agent_type=(
+                    _read_roster_agent_type(team_view_reader, receiver_agent_id)
+                    if team_view_reader is not None and receiver_agent_id
+                    else None
+                ),
+            )
+    elif (
+        edge == DOWN
+        and kind == "task.request"
+        and sender_role == "worker"
+        and active_topology == "nested"
+    ):
+        raw_work = body_map.get("work")
+        if "nested" not in allowed_set:
+            validation_error = "Team configuration does not allow nested worker delegation."
+        elif not isinstance(raw_work, Mapping):
+            validation_error = "Nested worker task.request requires work object."
+        else:
+            audience_obj = getattr(verified.frame, "audience", None)
+            aud_target = str(getattr(audience_obj, "target", "") or "agent").strip()
+            aud_id = str(getattr(audience_obj, "id", "") or receiver_agent_id).strip()
+            target_agent_type = (
+                _read_roster_agent_type(team_view_reader, receiver_agent_id)
+                if team_view_reader is not None and receiver_agent_id
+                else (aud_id if aud_target == "pool" else None)
+            )
+            validation_error = validate_nested_delegation(
+                raw_work,
+                task_id=str(resolved_task_id or "").strip(),
+                issuer_agent=sender_agent_id,
+                issuer_role=sender_role,
+                target_kind="agent",
+                target_id=receiver_agent_id,
+                target_agent_type=target_agent_type,
+            )
+
+    if (
+        not _topology_edge_permitted(kind, active_topology, sender_role, edge, given_by_person=False)
+        or validation_error is not None
+    ):
         (logger or _LOGGER).warning(
             "Agent refused inbound protocol 1 frame because topology does not allow this edge (Layer 3). "
             "event=protocol1_inbound_topology_refused receiver_agent_id=%s receiver_role=%s "
-            "sender_agent_id=%s sender_role=%s kind=%s edge=%s topology=%s task_id=%s message_id=%s",
+            "sender_agent_id=%s sender_role=%s kind=%s edge=%s topology=%s task_id=%s message_id=%s reason=%s",
             receiver_agent_id,
             norm_receiver_role,
             sender_agent_id or "-",
@@ -970,6 +1164,7 @@ async def enforce_inbound_topology_on_agent(
             active_topology,
             resolved_task_id or "-",
             verified.frame.message_id,
+            validation_error or "edge_not_allowed",
         )
         raise DeliveryRefused("edge_not_allowed", task_id=resolved_task_id)
 

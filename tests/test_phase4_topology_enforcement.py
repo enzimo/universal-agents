@@ -317,11 +317,15 @@ def test_layer1_contact_text_and_registry_rule_resolution(
     assert "hub_and_spoke" in worker_para
     assert texts["hub_and_spoke"]["worker"] in worker_para
 
-    # Phase 7 topology name falls back safely to hub_and_spoke with a warning in Step 2.
+    # Phase 7 topology names render their active contact text; only unknown names fall back safely.
+    all_peers_para = render_topology_contact_paragraph("worker", topology="all_peers")
+    assert "all_peers" in all_peers_para
+    assert texts["all_peers"]["worker"] in all_peers_para
+
     caplog.set_level(logging.WARNING)
-    fallback_para = render_topology_contact_paragraph("worker", topology="all_peers")
+    fallback_para = render_topology_contact_paragraph("worker", topology="unknown_mesh")
     assert "hub_and_spoke" in fallback_para
-    assert any("step2_topology_clamped_to_hub_and_spoke" in rec.message for rec in caplog.records)
+    assert any("unknown_topology_fallback_to_hub_and_spoke" in rec.message for rec in caplog.records)
 
     # All 5 routing rules from KINDS resolve deterministically via ThreadRecordStore.
     store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "rules.db"))
