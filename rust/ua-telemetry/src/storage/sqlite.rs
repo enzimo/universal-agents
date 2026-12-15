@@ -26,10 +26,10 @@ use crate::models::{
 };
 use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
-    REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RootDelegationSummary,
-    SqlDialect, SqliteDiagnostics, StorageError, TraceStamp, TraceStampLookup,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
-    plan_retroactive_update, reconstruct_activity_event,
+    REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
+    RootDelegationSummary, SqlDialect, SqliteDiagnostics, StorageError, TraceStamp,
+    TraceStampLookup, aggregate_root_delegations, canonical_schema_sql, decide_span_stamp,
+    parse_span_json_fields, plan_retroactive_update, reconstruct_activity_event,
 };
 use rusqlite::backup::Backup;
 use rusqlite::types::Value as SqlValue;
@@ -1595,6 +1595,108 @@ impl SqliteStore {
                 .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
                 .map_err(map_sql_err)?;
             Ok((before - after).max(0))
+        })
+        .await
+    }
+
+    pub async fn count_expired_rows(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+    ) -> Result<usize, StorageError> {
+        let tbl = table.table_name();
+        self.readers
+            .with_conn(move |conn| {
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {tbl} WHERE created_at < ?1"),
+                        [cutoff_iso],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_err)?;
+                Ok(count.max(0) as usize)
+            })
+            .await
+    }
+
+    pub async fn oldest_row_timestamp(
+        &self,
+        table: RetentionTable,
+    ) -> Result<Option<String>, StorageError> {
+        let tbl = table.table_name();
+        self.readers
+            .with_conn(move |conn| {
+                let raw: Option<String> = conn
+                    .query_row(&format!("SELECT MIN(created_at) FROM {tbl}"), [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(map_sql_err)?;
+                Ok(raw.and_then(|s| {
+                    let t = s.trim().to_string();
+                    if t.is_empty() { None } else { Some(t) }
+                }))
+            })
+            .await
+    }
+
+    pub async fn fetch_expired_pks(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let tbl = table.table_name();
+        let pk = table.pk_column();
+        let lim = limit.max(1) as i64;
+        self.readers
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {pk} FROM {tbl} WHERE created_at < ?1 \
+                         ORDER BY created_at ASC, {pk} ASC LIMIT ?2"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params![cutoff_iso, lim], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(map_sql_err)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(map_sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn delete_rows_by_pks(
+        &self,
+        table: RetentionTable,
+        pks: Vec<String>,
+    ) -> Result<usize, StorageError> {
+        if pks.is_empty() {
+            return Ok(0);
+        }
+        let tbl = table.table_name();
+        let pk = table.pk_column();
+        self.with_writer(move |conn| {
+            let tx = conn.transaction().map_err(map_sql_err)?;
+            let mut deleted = 0usize;
+            for chunk in pks.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let params: Vec<SqlValue> =
+                    chunk.iter().map(|id| SqlValue::Text(id.clone())).collect();
+                let changed = tx
+                    .execute(
+                        &format!("DELETE FROM {tbl} WHERE {pk} IN ({placeholders})"),
+                        params_from_iter(params),
+                    )
+                    .map_err(map_sql_err)?;
+                deleted += changed;
+            }
+            tx.commit().map_err(map_sql_err)?;
+            Ok(deleted)
         })
         .await
     }

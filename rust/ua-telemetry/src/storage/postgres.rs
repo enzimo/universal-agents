@@ -27,10 +27,10 @@ use crate::models::{
 };
 use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
-    REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RootDelegationSummary,
-    SqlDialect, StorageError, TraceStamp, TraceStampLookup, aggregate_root_delegations,
-    canonical_schema_sql, decide_span_stamp, parse_span_json_fields, plan_retroactive_update,
-    reconstruct_activity_event,
+    REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
+    RootDelegationSummary, SqlDialect, StorageError, TraceStamp, TraceStampLookup,
+    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
+    plan_retroactive_update, reconstruct_activity_event,
 };
 use deadpool_postgres::{
     Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
@@ -1238,6 +1238,39 @@ impl std::fmt::Debug for PostgresStore {
     }
 }
 
+const RETENTION_ADVISORY_LOCK_KEY: &str = "retention:ua_telemetry";
+
+/// Session-level PostgreSQL advisory lock guard for single-flight retention.
+/// Released explicitly via `unlock()`, or if dropped early (e.g. cancelled task/panic), detaches
+/// the connection from the pool via `Object::take` so closing the session immediately releases
+/// the PostgreSQL advisory lock instead of returning a locked session to the pool.
+pub struct PostgresRetentionLockGuard {
+    client: Option<deadpool_postgres::Object>,
+}
+
+impl PostgresRetentionLockGuard {
+    pub async fn unlock(mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = client
+                .execute(
+                    "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                    &[&RETENTION_ADVISORY_LOCK_KEY],
+                )
+                .await;
+            drop(client);
+        }
+    }
+}
+
+impl Drop for PostgresRetentionLockGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            // Detach from pool so the session closes and PostgreSQL drops the advisory lock.
+            let _ = deadpool_postgres::Object::take(client);
+        }
+    }
+}
+
 impl PostgresStore {
     fn build_pool(parsed: &ParsedPostgresDsn) -> Result<Pool, StorageError> {
         let mgr_config = ManagerConfig {
@@ -2316,6 +2349,127 @@ impl PostgresStore {
             "Online SQLite backup is only supported for SQLite storage; use pg_dump or native PostgreSQL backups for PostgreSQL."
                 .into(),
         ))
+    }
+
+    /// Try to acquire a non-blocking session-level advisory lock for single-flight retention.
+    /// Returns `Ok(None)` if another collector instance is already running retention.
+    pub async fn try_acquire_retention_lock(
+        &self,
+    ) -> Result<Option<PostgresRetentionLockGuard>, StorageError> {
+        self.require_writable()?;
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                &[&RETENTION_ADVISORY_LOCK_KEY],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let acquired: bool = row.try_get(0).map_err(map_pg_err)?;
+        if acquired {
+            Ok(Some(PostgresRetentionLockGuard {
+                client: Some(client),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn count_expired_rows(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+    ) -> Result<usize, StorageError> {
+        let tbl = table.table_name();
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(&format!(
+                "SELECT COUNT(*)::BIGINT FROM {tbl} WHERE created_at < $1"
+            ))
+            .await
+            .map_err(map_pg_err)?;
+        let row = client
+            .query_one(&stmt, &[&cutoff_iso])
+            .await
+            .map_err(map_pg_err)?;
+        let count: i64 = row.try_get(0).map_err(map_pg_err)?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub async fn oldest_row_timestamp(
+        &self,
+        table: RetentionTable,
+    ) -> Result<Option<String>, StorageError> {
+        let tbl = table.table_name();
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(&format!("SELECT MIN(created_at) FROM {tbl}"))
+            .await
+            .map_err(map_pg_err)?;
+        let row = client.query_one(&stmt, &[]).await.map_err(map_pg_err)?;
+        let raw: Option<String> = row.try_get(0).map_err(map_pg_err)?;
+        Ok(raw.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }))
+    }
+
+    pub async fn fetch_expired_pks(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        let tbl = table.table_name();
+        let pk = table.pk_column();
+        let lim = limit.max(1) as i64;
+        let client = self.get_client().await?;
+        let stmt = client
+            .prepare_cached(&format!(
+                "SELECT {pk} FROM {tbl} WHERE created_at < $1 \
+                 ORDER BY created_at ASC, {pk} ASC LIMIT $2"
+            ))
+            .await
+            .map_err(map_pg_err)?;
+        let rows = client
+            .query(&stmt, &[&cutoff_iso, &lim])
+            .await
+            .map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(r.try_get::<_, String>(0).map_err(map_pg_err)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_rows_by_pks(
+        &self,
+        table: RetentionTable,
+        pks: Vec<String>,
+    ) -> Result<usize, StorageError> {
+        self.require_writable()?;
+        if pks.is_empty() {
+            return Ok(0);
+        }
+        let tbl = table.table_name();
+        let pk = table.pk_column();
+        let mut client = self.get_client().await?;
+        let delete_stmt = client
+            .prepare_cached(&format!("DELETE FROM {tbl} WHERE {pk} = ANY($1)"))
+            .await
+            .map_err(map_pg_err)?;
+        let tx = begin_write_tx(&mut client).await?;
+        // C52: Allow a bounded retention delete batch to complete cleanly without tripping the 30s
+        // interactive statement_timeout if the table is under heavy load.
+        tx.batch_execute("SET LOCAL statement_timeout = 0;")
+            .await
+            .map_err(map_pg_err)?;
+        let changed = tx
+            .execute(&delete_stmt, &[&pks])
+            .await
+            .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(changed as usize)
     }
 }
 

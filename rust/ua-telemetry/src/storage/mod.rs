@@ -514,6 +514,46 @@ pub fn aggregate_root_delegations(
     }
 }
 
+/// Allowlisted collector-owned tables pruned by `retention.rs` (static identifiers only, zero SQL injection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetentionTable {
+    ActivityEvents,
+    TelemetryTurns,
+    TelemetryActions,
+    TelemetrySpans,
+}
+
+impl RetentionTable {
+    pub const ALL: [Self; 4] = [
+        Self::ActivityEvents,
+        Self::TelemetryTurns,
+        Self::TelemetryActions,
+        Self::TelemetrySpans,
+    ];
+
+    pub fn table_name(self) -> &'static str {
+        match self {
+            Self::ActivityEvents => "activity_events",
+            Self::TelemetryTurns => "telemetry_turns",
+            Self::TelemetryActions => "telemetry_actions",
+            Self::TelemetrySpans => "telemetry_spans",
+        }
+    }
+
+    pub fn rule_id(self) -> &'static str {
+        self.table_name()
+    }
+
+    pub fn pk_column(self) -> &'static str {
+        match self {
+            Self::ActivityEvents => "activity_event_id",
+            Self::TelemetryTurns => "turn_id",
+            Self::TelemetryActions => "action_event_id",
+            Self::TelemetrySpans => "span_row_id",
+        }
+    }
+}
+
 /// Unified storage enum across SQLite and PostgreSQL.
 #[derive(Clone)]
 pub enum TelemetryStore {
@@ -705,6 +745,66 @@ impl TelemetryStore {
         match self {
             Self::Sqlite(store) => store.online_backup(dest).await,
             Self::Postgres(store) => store.online_backup(dest).await,
+        }
+    }
+
+    /// Count rows older than `cutoff_iso` on `table` using a read connection (dry-run & more_remaining).
+    pub async fn count_expired_rows(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+    ) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.count_expired_rows(table, cutoff_iso).await,
+            Self::Postgres(store) => store.count_expired_rows(table, cutoff_iso).await,
+        }
+    }
+
+    /// Return `MIN(created_at)` for `table` on a read connection (`oldest_kept` reporting).
+    pub async fn oldest_row_timestamp(
+        &self,
+        table: RetentionTable,
+    ) -> Result<Option<String>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.oldest_row_timestamp(table).await,
+            Self::Postgres(store) => store.oldest_row_timestamp(table).await,
+        }
+    }
+
+    /// Read-first discovery of up to `limit` primary keys older than `cutoff_iso` so steady-state
+    /// retention passes with zero expired rows never acquire a write transaction.
+    pub async fn fetch_expired_pks(
+        &self,
+        table: RetentionTable,
+        cutoff_iso: String,
+        limit: usize,
+    ) -> Result<Vec<String>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.fetch_expired_pks(table, cutoff_iso, limit).await,
+            Self::Postgres(store) => store.fetch_expired_pks(table, cutoff_iso, limit).await,
+        }
+    }
+
+    /// Delete one bounded batch of primary keys from `table`.
+    pub async fn delete_rows_by_pks(
+        &self,
+        table: RetentionTable,
+        pks: Vec<String>,
+    ) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.delete_rows_by_pks(table, pks).await,
+            Self::Postgres(store) => store.delete_rows_by_pks(table, pks).await,
+        }
+    }
+
+    /// Reclaim up to `max_pages` freelist pages on SQLite (no-op returning 0 on PostgreSQL).
+    pub async fn incremental_vacuum(&self, max_pages: usize) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store
+                .incremental_vacuum(max_pages.min(u32::MAX as usize) as u32)
+                .await
+                .map(|n| n.max(0) as usize),
+            Self::Postgres(_) => Ok(0),
         }
     }
 }
