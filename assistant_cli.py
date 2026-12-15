@@ -1744,6 +1744,85 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("runtime", help="Host runtime identifier to retire.")
             p.add_argument("--reason", default="decommissioned", choices=("compromised", "decommissioned", "quarantined"))
 
+    fed_parser = subparsers.add_parser(
+        "federation",
+        help="Administrator commands for cross-installation federation pairings and invites.",
+    )
+    fed_sub = fed_parser.add_subparsers(dest="federation_command", required=True)
+    for sub_name, help_text in (
+        ("list", "List federation pairings."),
+        ("approve", "Approve a pending federation pairing."),
+        ("deny", "Deny a pending federation pairing."),
+        ("revoke", "Revoke an active federation agreement by peer installation ID."),
+        ("create-invite", "Create a single-use federation invite."),
+        ("list-invites", "List federation invites."),
+        ("revoke-invite", "Revoke an unused federation invite."),
+    ):
+        p = fed_sub.add_parser(sub_name, help=help_text)
+        p.add_argument("--config", required=True, help="Path to gateway/instance YAML config.")
+        p.add_argument("--actor", default="cli_admin", help="Administrator person identifier for audit.")
+        if sub_name in {"list", "list-invites"}:
+            p.add_argument("--status", default=None, help="Optional status filter.")
+        if sub_name in {"approve", "deny"}:
+            p.add_argument("pairing_id", help="Federation pairing identifier.")
+            p.add_argument("--note", default=None, help="Optional decision note.")
+        if sub_name == "revoke":
+            p.add_argument("peer", help="Peer installation identifier.")
+            p.add_argument("--reason", default=None, help="Optional revocation reason.")
+        if sub_name == "create-invite":
+            p.add_argument("--teams", required=True, help="Comma-separated local team IDs.")
+            p.add_argument("--kinds", default="task.request,task.result", help="Comma-separated durable kinds.")
+            p.add_argument("--messages-per-hour", type=int, default=500)
+            p.add_argument("--max-queued-bytes", type=int, default=10 * 1024 * 1024)
+            p.add_argument("--max-dlq-copies", type=int, default=100)
+            p.add_argument("--ttl-seconds", type=int, default=3600)
+            p.add_argument("--pinned-fingerprint", default=None)
+            p.add_argument("--note", default=None)
+        if sub_name == "revoke-invite":
+            p.add_argument("invite_id", help="Federation invite identifier.")
+            p.add_argument("--note", default=None)
+
+    tl_parser = subparsers.add_parser(
+        "team-links",
+        help="Administrator commands for same-installation team-to-team delegation links.",
+    )
+    tl_sub = tl_parser.add_subparsers(dest="team_links_command", required=True)
+    for sub_name, help_text in (
+        ("list", "List same-installation team delegation links."),
+        ("set", "Create or update a same-installation team delegation link."),
+        ("revoke", "Revoke a same-installation team delegation link."),
+    ):
+        p = tl_sub.add_parser(sub_name, help=help_text)
+        p.add_argument("--config", required=True, help="Path to gateway/instance YAML config.")
+        p.add_argument("--actor", default="cli_admin", help="Administrator person identifier for audit.")
+        if sub_name in {"set", "revoke"}:
+            p.add_argument("--from-team", required=True)
+            p.add_argument("--to-team", required=True)
+            p.add_argument("--note", default=None)
+        if sub_name == "set":
+            p.add_argument("--kinds", default="task.request,task.result")
+            p.add_argument("--ttl-seconds", type=int, default=86400 * 30)
+
+    ext_parser = subparsers.add_parser(
+        "external-peers",
+        help="Administrator commands for pinned external team peers (A2A 1.0 / ACP).",
+    )
+    ext_sub = ext_parser.add_subparsers(dest="external_peers_command", required=True)
+    for sub_name, help_text in (
+        ("list", "List external team peers."),
+        ("approve", "Approve a pending external peer."),
+        ("deny", "Deny a pending external peer."),
+        ("revoke", "Revoke an active external peer."),
+    ):
+        p = ext_sub.add_parser(sub_name, help=help_text)
+        p.add_argument("--config", required=True, help="Path to gateway/instance YAML config.")
+        p.add_argument("--actor", default="cli_admin", help="Administrator person identifier for audit.")
+        if sub_name == "list":
+            p.add_argument("--status", default=None)
+        else:
+            p.add_argument("peer_id", help="External peer identifier.")
+            p.add_argument("--note", default=None)
+
     return parser
 
 
@@ -6082,6 +6161,158 @@ def _hosts_command(args: argparse.Namespace) -> None:
         return
 
 
+def _federation_cli_command(args: argparse.Namespace) -> None:
+    import json as _json
+    from datetime import datetime, timezone
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from custom_transport.protocol1.host_keys import load_authority_keys
+    from installation_authority.federation import FederationStore, validate_federation_scope
+
+    cfg = GatewayInstanceConfig.from_yaml(args.config)
+    authority = load_authority_keys(cfg.layout.trust_authority_dir)
+    store = FederationStore(
+        cfg.layout.trust_authority_dir / "federation.json",
+        installation=authority.installation,
+        local_authority_public_key=authority.public_key_text,
+    )
+    now = datetime.now(timezone.utc)
+    known_teams = frozenset({cfg.manager.team_id})
+
+    if args.command == "federation":
+        sub = args.federation_command
+        if sub == "list":
+            states = [args.status] if args.status else None
+            print(_json.dumps(store.list_pairings(states=states), indent=2))
+            return
+        if sub in {"approve", "deny"}:
+            outcome, rec, msg = store.decide_pairing(
+                args.pairing_id,
+                decision=sub,
+                actor_person_id=args.actor,
+                now=now,
+                known_teams=known_teams,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "pairing": rec, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+        if sub == "revoke":
+            outcome, rec, msg = store.revoke_peer(
+                args.peer,
+                actor_person_id=args.actor,
+                now=now,
+                reason=args.reason,
+            )
+            print(_json.dumps({"outcome": outcome, "peer": args.peer, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+        if sub == "create-invite":
+            scope: dict[str, Any] = {
+                "teams": [t.strip() for t in args.teams.split(",") if t.strip()],
+                "kinds": [k.strip() for k in args.kinds.split(",") if k.strip()],
+                "quotas": {
+                    "messages_per_hour": int(args.messages_per_hour),
+                    "max_queued_bytes": int(args.max_queued_bytes),
+                    "max_dead_letter_copies": int(args.max_dlq_copies),
+                },
+            }
+            err = validate_federation_scope(scope, known_teams=known_teams)
+            if err is not None:
+                print(_json.dumps({"outcome": "invalid_scope", "message": err}, indent=2))
+                raise SystemExit(1)
+            inv, secret = store.create_invite(
+                scope=scope,
+                ttl_seconds=int(args.ttl_seconds),
+                actor_person_id=args.actor,
+                now=now,
+                pinned_public_key_sha256=args.pinned_fingerprint,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": "ok", "invite": inv, "secret": secret}, indent=2))
+            return
+        if sub == "list-invites":
+            states = [args.status] if args.status else None
+            print(_json.dumps(store.list_invites(states=states, now=now), indent=2))
+            return
+        if sub == "revoke-invite":
+            outcome, inv, msg = store.revoke_invite(
+                args.invite_id,
+                actor_person_id=args.actor,
+                now=now,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "invite": inv, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+
+    if args.command == "team-links":
+        sub = args.team_links_command
+        if sub == "list":
+            print(_json.dumps(store.list_team_links(now=now), indent=2))
+            return
+        if sub == "set":
+            kinds = [k.strip() for k in args.kinds.split(",") if k.strip()]
+            outcome, link, msg = store.set_team_link(
+                from_team=args.from_team,
+                to_team=args.to_team,
+                kinds=kinds,
+                ttl_seconds=int(args.ttl_seconds),
+                actor_person_id=args.actor,
+                now=now,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "link": link, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+        if sub == "revoke":
+            outcome, link, msg = store.revoke_team_link(
+                from_team=args.from_team,
+                to_team=args.to_team,
+                actor_person_id=args.actor,
+                now=now,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "link": link, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+
+    if args.command == "external-peers":
+        sub = args.external_peers_command
+        if sub == "list":
+            states = [args.status] if args.status else None
+            print(_json.dumps(store.list_external_peers(states=states), indent=2))
+            return
+        if sub in {"approve", "deny"}:
+            outcome, rec, msg = store.decide_external_peer(
+                args.peer_id,
+                decision=sub,
+                actor_person_id=args.actor,
+                now=now,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "peer": rec, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+        if sub == "revoke":
+            outcome, rec, msg = store.revoke_external_peer(
+                args.peer_id,
+                actor_person_id=args.actor,
+                now=now,
+                note=args.note,
+            )
+            print(_json.dumps({"outcome": outcome, "peer": rec, "message": msg}, indent=2))
+            if outcome != "ok":
+                raise SystemExit(1)
+            return
+
+
 def _nats_external_account_setup(args: argparse.Namespace) -> None:
     from custom_transport.protocol1.nats_operator import (
         account_signing_keys_path,
@@ -6156,6 +6387,9 @@ def main() -> None:
         return
     if args.command == "hosts":
         _hosts_command(args)
+        return
+    if args.command in {"federation", "team-links", "external-peers"}:
+        _federation_cli_command(args)
         return
     if args.command == "access":
         _access_command(args)

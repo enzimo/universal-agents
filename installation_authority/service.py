@@ -153,6 +153,10 @@ from installation_authority.expected_hosts import (
     read_expected_hosts,
     validate_expected_host_edges,
 )
+from installation_authority.federation import (
+    FederationStore,
+    validate_federation_scope,
+)
 from installation_authority.joins import (
     DEFAULT_RETRY_AFTER_SECONDS,
     HostJoinStore,
@@ -333,6 +337,11 @@ class InstallationAuthority:
         self._ledger = IssueLedger(layout.host_trust_dir(AUTHORITY_RUNTIME) / ISSUED_FILENAME, self.installation,
                                    logger=logger)
         self._joins = HostJoinStore.open(layout.trust_authority_dir, self.installation, logger=logger)
+        self._federation = FederationStore(
+            layout.trust_authority_dir / "federation.json",
+            installation=self.installation,
+            local_authority_public_key=self.authority.public_key_text,
+        )
         # The authority host's trust store, opened first at start: it keeps the newest
         # revocations record across restarts and serves the live host afterwards.
         self._trust: Optional[PersistentTrustStore] = None
@@ -2105,6 +2114,8 @@ class InstallationAuthority:
             return await self.answer_host_invites_revoke(verified)
         if verified.frame.kind == "hosts.retire":
             return await self.answer_hosts_retire(verified)
+        if verified.frame.kind.startswith(("federation.", "federation_invites.", "team_links.", "external_peers.")):
+            return await self._handle_phase6_admin(verified)
         raise Unsupported(verified.frame.kind)
 
     def _approved_remote_expected(self, runtime: str) -> Optional[ExpectedHost]:
@@ -2272,6 +2283,388 @@ class InstallationAuthority:
             "revoked_certificate_ids": [str(cert.certificate_id) for cert in revoked_certs],
             "revocation_epoch": rev_epoch,
         }
+
+    async def _publish_signed_agreement(
+        self,
+        pairing: Mapping[str, Any],
+        *,
+        now: datetime,
+        revoked: bool = False,
+    ) -> None:
+        """Sign and store ``agreement.<peer>`` in ``UA1_CERTS`` (or immediately expire on revoke)."""
+
+        peer = str(pairing["peer"])
+        scope = pairing.get("approved_scope") or pairing["scope"]
+        key = f"agreement.{peer}"
+        seq = self._federation.next_sequence(key, now=now)
+        issued_at = now
+        if revoked:
+            expires_at = now + timedelta(milliseconds=1)
+        elif scope.get("expires_at"):
+            expires_at = parse_timestamp(str(scope["expires_at"]))
+        else:
+            expires_at = now + timedelta(days=365)
+        body: dict[str, Any] = {
+            "agreement_id": str(pairing.get("agreement_id") or f"agr_{peer}_{seq}"),
+            "installation": self.installation,
+            "peer": peer,
+            "authority_keys": [dict(k) for k in pairing["authority_keys"]],
+            "teams": list(scope["teams"]),
+            "kinds": list(scope["kinds"]),
+            "quotas": dict(scope["quotas"]),
+            "peer_endpoint": str(pairing["peer_endpoint"]),
+            "issued_at": format_timestamp(issued_at),
+            "expires_at": format_timestamp(expires_at),
+        }
+        if pairing.get("contract_sha256"):
+            body["contract_sha256"] = str(pairing["contract_sha256"])
+        if scope.get("peer_teams"):
+            body["peer_teams"] = list(scope["peer_teams"])
+        doc = {
+            "record": "agreement",
+            "protocol": PROTOCOL,
+            "key": key,
+            "writer": {
+                "type": "authority",
+                "installation": self.installation,
+                "key_id": self.authority.key_id,
+            },
+            "sequence": seq,
+            "issued_at": format_timestamp(issued_at),
+            "body": body,
+            "algorithm": "ed25519",
+        }
+        signed = sign_state(doc, self.authority.private_key)
+        raw = json.dumps(signed, separators=(",", ":")).encode("utf-8")
+        if self._js is not None:
+            await self._put_cert_record(key, raw)
+
+    async def _publish_signed_team_link(
+        self,
+        link: Mapping[str, Any],
+        *,
+        now: datetime,
+        revoked: bool = False,
+    ) -> None:
+        """Sign and store ``team_link.<from_team>.<to_team>`` in ``UA1_CERTS``."""
+
+        from_team = str(link["from_team"])
+        to_team = str(link["to_team"])
+        key = f"team_link.{from_team}.{to_team}"
+        seq = self._federation.next_sequence(key, now=now)
+        issued_at = now
+        expires_at = now + timedelta(milliseconds=1) if revoked else parse_timestamp(str(link["expires_at"]))
+        body: dict[str, Any] = {
+            "link_id": str(link["link_id"]),
+            "installation": self.installation,
+            "from_team": from_team,
+            "to_team": to_team,
+            "kinds": list(link["kinds"]),
+            "issued_at": format_timestamp(issued_at),
+            "expires_at": format_timestamp(expires_at),
+        }
+        if link.get("quotas"):
+            body["quotas"] = dict(link["quotas"])
+        doc = {
+            "record": "team_link",
+            "protocol": PROTOCOL,
+            "key": key,
+            "writer": {
+                "type": "authority",
+                "installation": self.installation,
+                "key_id": self.authority.key_id,
+            },
+            "sequence": seq,
+            "issued_at": format_timestamp(issued_at),
+            "body": body,
+            "algorithm": "ed25519",
+        }
+        signed = sign_state(doc, self.authority.private_key)
+        raw = json.dumps(signed, separators=(",", ":")).encode("utf-8")
+        if self._js is not None:
+            await self._put_cert_record(key, raw)
+
+    def _require_any_sender_role(self, verified: VerifiedFrame, roles: tuple[str, ...]) -> Optional[dict[str, Any]]:
+        cert = verified.certificate
+        if cert is None or not (cert.roles & set(roles)):
+            return {
+                "outcome": "not_allowed",
+                "message": f"Only {', '.join(roles)} hosts may call {verified.frame.kind}.",
+            }
+        return None
+
+    async def _handle_phase6_admin(self, verified: VerifiedFrame) -> dict[str, Any]:
+        kind = verified.frame.kind
+        body = verified.raw["body"]
+        now = self.clock()
+
+        if kind == "federation.list":
+            refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                pairings = self._federation.list_pairings(
+                    states=body.get("states"),
+                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                )
+            return {"outcome": "ok", "pairings": pairings}
+
+        if kind == "federation.propose":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, pairing, msg = self._federation.propose_pairing(
+                    peer=str(body["peer"]),
+                    peer_endpoint=str(body["peer_endpoint"]),
+                    authority_keys=body["authority_keys"],
+                    scope=body["scope"],
+                    now=now,
+                    known_teams=self._known_teams(),
+                    contract_sha256=body.get("contract_sha256"),
+                    invite=body.get("invite"),
+                    actor_person_id=body.get("actor_person_id"),
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and pairing is not None:
+                if pairing["state"] == "active":
+                    await self._publish_signed_agreement(pairing, now=now)
+                return {"outcome": "ok", "pairing": pairing}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "federation.decide":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, pairing, msg = self._federation.decide_pairing(
+                    str(body["pairing_id"]),
+                    decision=str(body["decision"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    known_teams=self._known_teams(),
+                    approved_scope=body.get("approved_scope"),
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and pairing is not None:
+                if pairing["state"] == "active":
+                    await self._publish_signed_agreement(pairing, now=now)
+                return {"outcome": "ok", "pairing": pairing}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "federation.recommend":
+            refused = self._require_sender_role(verified, "lead_host")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, pairing, msg = self._federation.recommend_pairing(
+                    str(body["pairing_id"]),
+                    suggested_decision=str(body["suggested_decision"]),
+                    recommended_by_runtime=verified.frame.issuer.runtime,
+                    summary=str(body["summary"]),
+                    now=now,
+                    notes=body.get("notes"),
+                )
+            if outcome == "ok" and pairing is not None:
+                return {"outcome": "ok", "pairing": pairing}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "federation.revoke":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            peer = str(body["peer"])
+            async with self._issue_lock:
+                outcome, pairing, msg = self._federation.revoke_peer(
+                    peer,
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    reason=body.get("reason"),
+                )
+            if outcome == "ok" and pairing is not None:
+                await self._publish_signed_agreement(pairing, now=now, revoked=True)
+                return {"outcome": "ok", "peer": peer, "revoked_at": format_timestamp(now)}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "federation_invites.create":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            scope_err = validate_federation_scope(body["scope"], known_teams=self._known_teams())
+            if scope_err is not None:
+                return {"outcome": "invalid_scope", "message": scope_err}
+            async with self._issue_lock:
+                inv, secret = self._federation.create_invite(
+                    scope=body["scope"],
+                    ttl_seconds=int(body["ttl_seconds"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    pinned_public_key_sha256=body.get("pinned_public_key_sha256"),
+                    note=body.get("note"),
+                )
+            return {"outcome": "ok", "invite": inv, "secret": secret}
+
+        if kind == "federation_invites.list":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                invites = self._federation.list_invites(
+                    states=body.get("states"),
+                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    now=now,
+                )
+            return {"outcome": "ok", "invites": invites}
+
+        if kind == "federation_invites.revoke":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, inv, msg = self._federation.revoke_invite(
+                    str(body["invite_id"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and inv is not None:
+                return {"outcome": "ok", "invite": inv}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "team_links.set":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, link, msg = self._federation.set_team_link(
+                    from_team=str(body["from_team"]),
+                    to_team=str(body["to_team"]),
+                    kinds=body["kinds"],
+                    ttl_seconds=int(body["ttl_seconds"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    quotas=body.get("quotas"),
+                    known_teams=self._known_teams(),
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and link is not None:
+                await self._publish_signed_team_link(link, now=now)
+                return {"outcome": "ok", "link": link}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "team_links.list":
+            refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                links = self._federation.list_team_links(
+                    states=body.get("states"),
+                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    now=now,
+                )
+            return {"outcome": "ok", "links": links}
+
+        if kind == "team_links.revoke":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, link, msg = self._federation.revoke_team_link(
+                    from_team=str(body["from_team"]),
+                    to_team=str(body["to_team"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and link is not None:
+                await self._publish_signed_team_link(link, now=now, revoked=True)
+                return {"outcome": "ok", "link": link}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "external_peers.list":
+            refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                peers = self._federation.list_external_peers(
+                    states=body.get("states"),
+                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                )
+            return {"outcome": "ok", "peers": peers}
+
+        if kind == "external_peers.propose":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, peer, msg = self._federation.propose_external_peer(
+                    adapter_id=str(body["adapter_id"]),
+                    protocol=str(body["protocol"]),
+                    display_name=str(body["display_name"]),
+                    agent_card_url=str(body["agent_card_url"]),
+                    agent_card_sha256=str(body["agent_card_sha256"]),
+                    direction=str(body["direction"]),
+                    teams=body["teams"],
+                    now=now,
+                    standing_tools=body.get("standing_tools"),
+                    known_teams=self._known_teams(),
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and peer is not None:
+                return {"outcome": "ok", "peer": peer}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "external_peers.decide":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, peer, msg = self._federation.decide_external_peer(
+                    str(body["peer_id"]),
+                    decision=str(body["decision"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    teams=body.get("teams"),
+                    standing_tools=body.get("standing_tools"),
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and peer is not None:
+                return {"outcome": "ok", "peer": peer}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "external_peers.recommend":
+            refused = self._require_sender_role(verified, "lead_host")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, peer, msg = self._federation.recommend_external_peer(
+                    str(body["peer_id"]),
+                    suggested_decision=str(body["suggested_decision"]),
+                    recommended_by_runtime=verified.frame.issuer.runtime,
+                    summary=str(body["summary"]),
+                    now=now,
+                    notes=body.get("notes"),
+                )
+            if outcome == "ok" and peer is not None:
+                return {"outcome": "ok", "peer": peer}
+            return {"outcome": outcome, "message": msg}
+
+        if kind == "external_peers.revoke":
+            refused = self._require_sender_role(verified, "gateway")
+            if refused is not None:
+                return refused
+            async with self._issue_lock:
+                outcome, peer, msg = self._federation.revoke_external_peer(
+                    str(body["peer_id"]),
+                    actor_person_id=str(body["actor_person_id"]),
+                    now=now,
+                    note=body.get("note"),
+                )
+            if outcome == "ok" and peer is not None:
+                return {"outcome": "ok", "peer": peer}
+            return {"outcome": outcome, "message": msg}
+
+        raise Unsupported(kind)
 
     def _protocol_mismatch(self) -> dict[str, Any]:
         """The answer to a host on another pre-release contract: the digest this authority runs, and what to install."""
