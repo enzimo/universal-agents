@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "task.answer",
   "message_id": "01928f3a-7b2c-7230-8000-000000000230",
   "idempotency_key": "task.answer:URKNSJLUxbtZCt2uqGIfqMqUu-9UTUPo3S5vnVvGzXc",
@@ -29,5 +29,5 @@
     "text": "Print on recycled paper."
   },
   "body_digest": "aYGoEaUNcYU8FJF-nSzBAVH4QmqwbmDRltfG4LaeMao",
-  "signature": "3unt-8ZBdFP3QSlRfthVZg6T_GekPKwtCGvtd8OFoHKfhx9hadPyOrz7oy5L5jaUzqsp3RvjK47V-aK9PpAUCA"
+  "signature": "0xkx1l6RvFsmaorROZ7LvF-iJh_fq7VCRXQ9ny759ahUC9aK8I_p0RCX9LyXB9KXaEpUZEJBu9sx3AkncGirDg"
 }

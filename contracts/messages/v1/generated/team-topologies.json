@@ -41,7 +41,7 @@
         "worker": "Send results to your lead. You may ask anyone in your team for help."
       },
       "description": "Any agent of the team may ask any other; only the lead talks to people and other teams.",
-      "status": "later"
+      "status": "active"
     },
     "hub_and_spoke": {
       "allowed_edges": {
@@ -78,7 +78,7 @@
         "worker": "Send results to your lead. You may give work to your own sub-team."
       },
       "description": "A worker may lead a sub-team of its own, which follows hub_and_spoke inside.",
-      "status": "later"
+      "status": "active"
     },
     "same_type_peers": {
       "allowed_edges": {
@@ -97,7 +97,7 @@
         "worker": "Send results to your lead. You may ask workers of your own type for help."
       },
       "description": "As hub_and_spoke, and workers of one type may also ask each other.",
-      "status": "later"
+      "status": "active"
     }
   }
 }

@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.2"
+protocol: "1.3"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -353,9 +353,9 @@ kinds:
     address: ["work.agent.{agent}", "work.pool.{pool}", "work.edge.{edge}"]
     copy_to: [work.team]
     body: bodies/task.request.schema.json
-    senders: [gateway, lead_host, scheduler, edge_adapter, team_services]
+    senders: [gateway, lead_host, worker_host, scheduler, edge_adapter, team_services]
     senders_by_address:
-      work.pool.{pool}: [gateway, lead_host, scheduler, team_services]
+      work.pool.{pool}: [gateway, lead_host, worker_host, scheduler, team_services]
       work.edge.{edge}: [lead_host]
     receivers: [lead_host, worker_host, edge_adapter]
     expiry_seconds: 604800
@@ -365,7 +365,7 @@ kinds:
     authority_by_address:
       work.pool.{pool}: none
     # The edge adapter speaks for outside agents, which never hold a person's token.
-    authority_binding: {type: root_task, at: /body/work/root_task_id, senders: [gateway, lead_host, scheduler, team_services]}
+    authority_binding: {type: root_task, at: /body/work/root_task_id, senders: [gateway, lead_host, worker_host, scheduler, team_services]}
     idempotency: [/body/task_id, /message_id]
     admission: {execution_slot: true, accepted_while_paused: false, priority: normal}
     routing: named
@@ -385,7 +385,7 @@ kinds:
     senders: [worker_host, lead_host, edge_adapter, team_services]
     senders_by_address:
       work.edge.{edge}: [worker_host, lead_host, team_services]
-    receivers: [lead_host, gateway, edge_adapter]
+    receivers: [lead_host, worker_host, gateway, edge_adapter]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/task_id, /issuer/agent, /body/outcome/custody_token, /body/sequence]
@@ -417,7 +417,7 @@ kinds:
     senders: [worker_host, lead_host, edge_adapter]
     senders_by_address:
       work.edge.{edge}: [worker_host, lead_host]
-    receivers: [lead_host, gateway, edge_adapter]
+    receivers: [lead_host, worker_host, gateway, edge_adapter]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/question_id]
@@ -460,7 +460,7 @@ kinds:
     copy_to: [work.team]
     body: bodies/task.progress.schema.json
     senders: [worker_host, lead_host, edge_adapter]
-    receivers: [lead_host]
+    receivers: [lead_host, worker_host]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/task_id, /body/custody_token, /body/sequence]
@@ -476,7 +476,7 @@ kinds:
     class: durable
     address: ["work.control.{agent}", "work.edge.{edge}"]
     body: bodies/task.steer.schema.json
-    senders: [lead_host, team_services]
+    senders: [lead_host, worker_host, team_services]
     senders_by_address:
       work.edge.{edge}: [lead_host, team_services]
     receivers: [worker_host, lead_host, edge_adapter]
@@ -500,7 +500,7 @@ kinds:
     copy_to: [work.team]
     body: bodies/task.account.schema.json
     senders: [worker_host, lead_host]
-    receivers: [lead_host]
+    receivers: [lead_host, worker_host]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/task_id, /body/steer_id, /body/stage/type]
@@ -518,7 +518,7 @@ kinds:
     copy_to: [work.team]
     body: bodies/task.claimed.schema.json
     senders: [worker_host, lead_host, edge_adapter]
-    receivers: [lead_host]
+    receivers: [lead_host, worker_host]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/claim_id]
@@ -538,7 +538,7 @@ kinds:
     body_rules:
       - {requires: /body/custody_token, when: [{at: /body/disposition, is: interrupted}]}
     senders: [worker_host, lead_host]
-    receivers: [lead_host]
+    receivers: [lead_host, worker_host]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/handback_id]
@@ -555,7 +555,7 @@ kinds:
     address: work.control.{agent}
     body: bodies/task.report.schema.json
     senders: [worker_host, lead_host]
-    receivers: [lead_host]
+    receivers: [lead_host, worker_host]
     expiry_seconds: 604800
     authority: none
     idempotency: [/body/report_id]

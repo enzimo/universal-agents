@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "federation_invites.revoke",
   "message_id": "01928f3a-7b2c-7840-8000-000000000840",
   "idempotency_key": "federation_invites.revoke:4D9AK62h5IyDuK7Cz0RJHfFQbvtOzy8LSZ4jPevzwPw",
@@ -27,5 +27,5 @@
     "actor_person_id": "person_ref_admin_1"
   },
   "body_digest": "6hdgITqsnXN9Qqo83ocM4LdhLPPI6TsuHeXfK_ds-94",
-  "signature": "5-QKp-eMtenOyMp3P3wwmlNdNkKeTh-xhZHvWFVlIKIfOAV3TUV_UapJx65SkSFZcuE455mDtv2zG1DLW1KkAQ"
+  "signature": "7eyROoG5OHT5i2mzl6Y-TuWH5v5eFBGzCWH-otJZoD85FH6miARm7v9Il-mD7C-kz5GvjMaM2VtGafPsTQcmBA"
 }

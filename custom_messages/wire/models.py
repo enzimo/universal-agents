@@ -666,6 +666,26 @@ class OutsidePartyRef(WireModel):
     display_name: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
+class DelegationLimits(WireModel):
+    "Bounds set by the team lead (or narrowed by a delegating worker) for nested delegation."
+
+    max_depth: Annotated[int, Field(ge=1, le=8)]
+    max_children: Annotated[int, Field(ge=1, le=32)]
+    allowed_agent_types: Union[Annotated[list[AgentType], Field(min_length=1, max_length=32)], MISSING] = Field(default=MISSING)
+
+
+class NestedChainEntry(WireModel):
+    "One ancestor in a nested delegation chain, ordered from top lead down to the current delegator."
+
+    task_id: RecordId
+    agent_id: AgentId
+    agent_type: AgentType
+    agent_role: Literal['lead', 'worker']
+
+
+NestedChain = Annotated[list[NestedChainEntry], Field(min_length=1, max_length=8)]
+
+
 class WorkContext(WireModel):
     "Where a task sits in its request and how it should run."
 
@@ -689,6 +709,8 @@ class WorkContext(WireModel):
     decisions_ahead: Union[Annotated[list[DecisionAhead], Field(max_length=8)], MISSING] = Field(default=MISSING)
     peer_person: Union[PeerPersonRef, MISSING] = Field(default=MISSING)
     outside_party: Union[OutsidePartyRef, MISSING] = Field(default=MISSING)
+    delegation_limits: Union[DelegationLimits, MISSING] = Field(default=MISSING)
+    nested_chain: Union[NestedChain, MISSING] = Field(default=MISSING)
 
 
 class LedgerSnapshotDelegationsItem(WireModel):
@@ -1008,6 +1030,16 @@ class ExternalPeerRecord(WireModel):
     decided_by: Union[PersonRef, MISSING] = Field(default=MISSING)
     decision_note: Union[NoteText, MISSING] = Field(default=MISSING)
     recommendation: Union[HostJoinRecommendation, MISSING] = Field(default=MISSING)
+
+
+class PeerEdge(WireModel):
+    "Metadata for a direct sideways colleague exchange under same_type_peers or all_peers."
+
+    root_task_id: RecordId
+    topology: Literal['same_type_peers', 'all_peers']
+    sender_agent_type: AgentType
+    target_agent_type: AgentType
+    finding_refs: Union[Annotated[list[BlobRef], Field(min_length=1, max_length=8)], MISSING] = Field(default=MISSING)
 
 
 class Frame(WireModel):
@@ -9044,7 +9076,7 @@ class TaskAccountBody(WireModel):
 
 
 class TaskAnswerBodyPassedOn(WireModel):
-    from_: Literal['person', 'lead'] = Field(alias='from')
+    from_: Literal['person', 'lead', 'peer'] = Field(alias='from')
     original_message_id: MessageId
 
 
@@ -9060,6 +9092,7 @@ class TaskAnswerBody(WireModel):
     decision: Union[Literal['resume', 'partial', 'cancel', 'retry', 'retry_in_5_minutes', 'retry_in_10_minutes'], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
     passed_on: Union[TaskAnswerBodyPassedOn, MISSING] = Field(default=MISSING)
+    peer_edge: Union[PeerEdge, MISSING] = Field(default=MISSING)
 
 
 class TaskClaimedBody(WireModel):
@@ -9183,7 +9216,8 @@ class TaskQuestionBody(WireModel):
     conversation_id: Union[RecordId, MISSING] = Field(default=MISSING)
     sequence: Count
     text: LongText
-    can_answer: Literal['lead', 'person']
+    can_answer: Literal['lead', 'person', 'peer']
+    peer_edge: Union[PeerEdge, MISSING] = Field(default=MISSING)
     relays_question_id: Union[RecordId, MISSING] = Field(default=MISSING)
     deadline: Union[Timestamp, MISSING] = Field(default=MISSING)
     assumption: Union[Assumption, MISSING] = Field(default=MISSING)

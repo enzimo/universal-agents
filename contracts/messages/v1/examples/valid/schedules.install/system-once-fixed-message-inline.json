@@ -1,5 +1,5 @@
 {
-  "protocol": "1.2",
+  "protocol": "1.3",
   "kind": "schedules.install",
   "message_id": "01928f3a-7b2c-7000-8000-00000000a016",
   "idempotency_key": "schedules.install:JXUIf4fS7mN4HXwq0Hx1F1b6DeAsKRxrg2Oq3me3RTI",
@@ -80,5 +80,5 @@
     "system_schedule_kind": "unclassified"
   },
   "body_digest": "SQ4ANHI-YQur7P8b8rt-dwsDYVnQBQONVEZs_7d8ois",
-  "signature": "sHf3QoLQUNrTY94Cx5__ZZW3UHo4QiWplx8nZDaoRwp32dgM2VezdoHFt-ho0HSdGmg-EFoOJnQ86vX0eQCCBg"
+  "signature": "E80YZIIFQABY7BW8_wGyV2bJGAM3kIFNGVGhoKrje1dLcRLfX9ox6U9GlEu_AXb8E2vOkYSuQR5AHQb6oHYoCg"
 }

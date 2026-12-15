@@ -71,7 +71,8 @@ def _verify(raw: bytes, frame: dict, trust, receiver: Receiver):
 
 
 def test_protocol_is_1_2() -> None:
-    assert PROTOCOL == "1.2"
+    major, minor = (int(part) for part in PROTOCOL.split(".", 1))
+    assert (major, minor) >= (1, 2)
 
 
 def test_team_link_lifts_same_installation_cross_team_check_for_lead_only() -> None:
