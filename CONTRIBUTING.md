@@ -192,7 +192,11 @@ cargo build --locked --workspace
 
 When a change touches stored tables, also run `./scripts/run_tests.sh upgrade -q`:
 it starts store-created databases with the previous minor version's ordinary
-tables, as an instance upgraded in place has them. The complete historical
+tables, as an instance upgraded in place has them. For PostgreSQL schema changes,
+run `./scripts/run_tests.sh upgrade-postgres -q` with `LIVE_TEST_POSTGRES_DSN`
+pointing at a PostgreSQL 18 instance (CI runs this in `postgres-live`); after a
+release, refresh the PostgreSQL fixture with `scripts/capture_postgres_schema.py capture`.
+The complete historical
 vector schema and a saved embedding have a dedicated test because embedding
 dimensions vary between tests. Both SQLite drivers are covered. When a test
 opens a shared store only in spawned processes, initialize it in the parent

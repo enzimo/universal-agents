@@ -1,8 +1,9 @@
--- Oldest form of every PostgreSQL table, index, and trigger the 0.9 releases created,
--- with the columns each release added when its stores opened, for in-place PostgreSQL
--- upgrade verification (scripts/run_tests.sh upgrade, tests/test_upgrade_schemas.py).
--- Captured from real git tags v0.9.4 and v0.9.15 via a recording psycopg connection
--- wrapper executing every PostgreSQL repository initializer and merged oldest-first.
+-- Oldest form of every PostgreSQL table, index, and trigger the previous minor
+-- releases created, with the columns each release added when its stores opened,
+-- for in-place PostgreSQL upgrade verification (scripts/run_tests.sh upgrade-postgres,
+-- tests/test_upgrade_schemas.py, and CI postgres-live).
+-- Captured from real git tags v0.9.4 and v0.9.15 by scripts/capture_postgres_schema.py
+-- executing every PostgreSQL repository initializer and merged oldest-first.
 CREATE TABLE IF NOT EXISTS access_account_links ( link_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, tool_id TEXT NOT NULL, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL, status TEXT NOT NULL, revoked_at TEXT, revoked_by_json TEXT, payload_json TEXT NOT NULL, created_at TEXT NOT NULL );
 CREATE TABLE IF NOT EXISTS access_account_sharing ( team_id TEXT NOT NULL, subject TEXT NOT NULL, payload_json TEXT NOT NULL, changed_at TEXT NOT NULL, PRIMARY KEY (team_id, subject) );
 CREATE TABLE IF NOT EXISTS access_change_plans ( change_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, kind TEXT NOT NULL, plan_digest TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL );
@@ -133,8 +134,6 @@ CREATE TABLE IF NOT EXISTS gateway_user_team_memberships ( canonical_user_id TEX
 CREATE TABLE IF NOT EXISTS gateway_user_web_invites ( invite_id TEXT PRIMARY KEY, invite_hash TEXT NOT NULL UNIQUE, canonical_user_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', created_at_utc TEXT NOT NULL, expires_at_utc TEXT NOT NULL, consumed_at_utc TEXT, created_by_canonical_user_id TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}' );
 CREATE TABLE IF NOT EXISTS gateway_user_web_tokens ( token_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, canonical_user_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at_utc TEXT NOT NULL, last_used_at_utc TEXT, expires_at_utc TEXT, metadata_json TEXT NOT NULL DEFAULT '{}' );
 CREATE TABLE IF NOT EXISTS gateway_users ( canonical_user_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, timezone TEXT NOT NULL, default_channel_name TEXT, default_chat_id TEXT, default_thread_id TEXT, metadata_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'active', created_at_utc TEXT NOT NULL, updated_at_utc TEXT NOT NULL, last_seen_at_utc TEXT );
-CREATE TABLE IF NOT EXISTS heartbeat_items ( heartbeat_item_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, title TEXT NOT NULL, instruction TEXT NOT NULL, conversation_id TEXT NOT NULL, target_agent_type TEXT, objective_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, last_success_at TEXT, last_failure_at TEXT, source_key TEXT, FOREIGN KEY (source_id) REFERENCES heartbeat_sources(source_id) );
-ALTER TABLE heartbeat_items ADD COLUMN IF NOT EXISTS source_key TEXT;
 CREATE TABLE IF NOT EXISTS heartbeat_sources ( source_id TEXT PRIMARY KEY, title TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL );
 CREATE TABLE IF NOT EXISTS knowledge_contributions ( contribution_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, owner_person_id TEXT NOT NULL, kind TEXT NOT NULL, page_id TEXT NOT NULL DEFAULT '', slug TEXT NOT NULL, base_revision INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', page_type TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', body TEXT NOT NULL DEFAULT '', change_summary TEXT NOT NULL DEFAULT '', review_kinds_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_agent_type TEXT NOT NULL DEFAULT '', actor_display_name TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', work_id TEXT NOT NULL DEFAULT '', created_at_utc TEXT NOT NULL, decided_at_utc TEXT, decided_by_kind TEXT NOT NULL DEFAULT '', decided_by_id TEXT NOT NULL DEFAULT '', decision_reason TEXT NOT NULL DEFAULT '', published_revision INTEGER NOT NULL DEFAULT 0 );
 CREATE TABLE IF NOT EXISTS knowledge_links ( page_id TEXT NOT NULL, team_id TEXT NOT NULL, owner_person_id TEXT NOT NULL DEFAULT '', target_space TEXT NOT NULL, target_slug TEXT NOT NULL, PRIMARY KEY (page_id, target_space, target_slug) );
@@ -198,7 +197,8 @@ CREATE TABLE IF NOT EXISTS worker_pool_events ( team_id TEXT NOT NULL, agent_typ
 CREATE TABLE IF NOT EXISTS worker_pool_incidents ( incident_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, agent_type TEXT NOT NULL, kind TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT, payload_json TEXT NOT NULL );
 CREATE TABLE IF NOT EXISTS worker_pool_limits ( team_id TEXT NOT NULL, scope TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (team_id, scope) );
 CREATE TABLE IF NOT EXISTS worker_task_handbacks ( handback_id TEXT PRIMARY KEY, team_id TEXT NOT NULL, task_id TEXT NOT NULL, worker_agent_id TEXT NOT NULL, disposition TEXT NOT NULL, status TEXT NOT NULL, received_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT NOT NULL );
-CREATE UNIQUE INDEX IF NOT EXISTS access_account_links_one_active_purpose ON access_account_links(team_id, tool_id, owner_kind, owner_id, purpose) WHERE status = 'active';
+CREATE TABLE IF NOT EXISTS heartbeat_items ( heartbeat_item_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, title TEXT NOT NULL, instruction TEXT NOT NULL, conversation_id TEXT NOT NULL, target_agent_type TEXT, objective_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_run_at TEXT, last_success_at TEXT, last_failure_at TEXT, source_key TEXT, FOREIGN KEY (source_id) REFERENCES heartbeat_sources(source_id) );
+ALTER TABLE heartbeat_items ADD COLUMN IF NOT EXISTS source_key TEXT;
 CREATE INDEX IF NOT EXISTS access_account_links_owner ON access_account_links(team_id, tool_id, owner_kind, owner_id, status);
 CREATE INDEX IF NOT EXISTS access_data_folders_team ON access_data_folders(team_id, status, name);
 CREATE INDEX IF NOT EXISTS access_decision_recoveries_request ON access_decision_recoveries(request_id);
@@ -242,14 +242,12 @@ CREATE INDEX IF NOT EXISTS idx_completed_tasks_owner_agent ON completed_tasks(ow
 CREATE INDEX IF NOT EXISTS idx_completed_tasks_owner_user ON completed_tasks(owner_canonical_user_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_completed_tasks_task_id ON completed_tasks(task_id);
 CREATE INDEX IF NOT EXISTS idx_completed_tasks_team ON completed_tasks(team_id, timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_conversation_artifacts_created_at ON conversation_artifacts(created_at);
 CREATE INDEX IF NOT EXISTS idx_conversation_context_epochs_conversation ON conversation_context_epochs(conversation_id, epoch_index DESC);
 CREATE INDEX IF NOT EXISTS idx_conversation_context_epochs_status ON conversation_context_epochs(conversation_id, status, epoch_index DESC);
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_conversation_turn ON conversation_task_links(conversation_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_created ON conversation_task_links(conversation_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_memory_review ON conversation_task_links(conversation_id, memory_review_status, turn_index);
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_owner ON conversation_task_links(owner_agent_id, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_conversation_task_links_request_files_unknown ON conversation_task_links(conversation_id, turn_index) WHERE attachments_recorded = 0;
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_task_id ON conversation_task_links(task_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_task_links_updated ON conversation_task_links(conversation_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversation_thread_tags_lookup ON conversation_thread_tags(tag, team_id, canonical_user_id, status, updated_at DESC);
@@ -262,18 +260,15 @@ CREATE INDEX IF NOT EXISTS idx_execution_services_owner ON execution_managed_ser
 CREATE INDEX IF NOT EXISTS idx_execution_sessions_owner ON execution_interactive_sessions(team_id, owner_scope_kind, owner_id);
 CREATE INDEX IF NOT EXISTS idx_gateway_adapter_inbox_recovery ON gateway_adapter_inbox(status, created_at_utc);
 CREATE INDEX IF NOT EXISTS idx_gateway_adapter_outbox_delivery ON gateway_adapter_outbox( plugin_id, adapter_instance_id, status, stream_position );
-CREATE INDEX IF NOT EXISTS idx_gateway_attachments_created ON gateway_attachments(created_at);
 CREATE INDEX IF NOT EXISTS idx_gateway_attachments_session ON gateway_attachments(session_key, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gateway_deliveries_due ON gateway_deliveries(status, available_after ASC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_gateway_questions_request ON gateway_questions(correlation_id, status);
 CREATE INDEX IF NOT EXISTS idx_gateway_questions_session ON gateway_questions(session_key, status, queued_at);
 CREATE INDEX IF NOT EXISTS idx_gateway_requests_conversation ON gateway_requests(conversation_id, created_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_gateway_requests_running_thread ON gateway_requests(session_key, (COALESCE(conversation_id, ''))) WHERE run_state = 'running';
 CREATE INDEX IF NOT EXISTS idx_gateway_requests_session ON gateway_requests(session_key, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gateway_scheduled_targets_conversation ON gateway_scheduled_targets(conversation_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_gateway_session_conversations_session ON gateway_session_conversations(session_key, updated_at DESC, conversation_id ASC);
 CREATE INDEX IF NOT EXISTS idx_gateway_tool_setups_status ON gateway_tool_setups(status, person_id, tool_id);
-CREATE INDEX IF NOT EXISTS idx_gateway_tool_setups_unsent ON gateway_tool_setups(finished_at) WHERE result_state = 'unsent';
 CREATE INDEX IF NOT EXISTS idx_gateway_transcript_conversation ON gateway_transcript_messages(conversation_id, session_sequence ASC);
 CREATE INDEX IF NOT EXISTS idx_gateway_transcript_owner_events ON gateway_transcript_messages( owner_canonical_user_id, event_sequence ASC );
 CREATE INDEX IF NOT EXISTS idx_gateway_transcript_reply ON gateway_transcript_messages(reply_to_message_id, session_sequence ASC);

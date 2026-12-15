@@ -48,11 +48,9 @@ case "${profile}" in
         profile_args=(-m "not live and not external")
         ;;
     upgrade)
-        export UPGRADE_FROM_POSTGRES
         profile_args=(-m "not live and not external" --upgrade-from "${UPGRADE_FROM}")
         ;;
     upgrade-postgres)
-        export UPGRADE_FROM_POSTGRES
         profile_args=(-m "live and postgres and not external" tests/test_upgrade_schemas.py)
         ;;
     live)

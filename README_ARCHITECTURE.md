@@ -7630,13 +7630,18 @@ the desktop app never offers an older version.
   leave its creation to the workers. Normal and upgrade CI profiles run as
   separate matrix jobs, each with its own 75-minute budget; checks that do not
   depend on the database (access-policy validation, SkillSpector, the GitHub
-  skill-installation canary, runner tests) run only in the normal job. PostgreSQL stores run the same steps
-  through `ensure_column`; the option covers SQLite only, and a one-off
-  comparison of PostgreSQL tables from the same releases (2026-11-01) found
-  the same changes. Tables first created in the current minor version's
-  releases and PostgreSQL-only tables are not covered: a change to them is
-  checked by comparing the `CREATE` statements with the last release tag
-  (AGENTS.md, "Change-specific requirements").
+  skill-installation canary, runner tests) run only in the normal job. PostgreSQL
+  in-place upgrades are covered by `tests/fixtures/upgrade/<minor>-postgres.sql`,
+  captured from real release tags by `scripts/capture_postgres_schema.py capture`
+  (which replays every PostgreSQL store initializer oldest-first and orders
+  `CREATE TABLE` statements by foreign-key dependencies). `scripts/run_tests.sh
+  upgrade-postgres` (and CI's `postgres-live` job on PostgreSQL 18) replays that
+  fixture into an isolated schema and runs `open_all_postgres_stores` against it,
+  covering PostgreSQL-only tables such as `knowledge_page_search` as well as shared
+  stores through `ensure_column`. Tables first created in the current minor
+  version's releases are not yet in the previous minor fixture: compare their
+  `CREATE` statements with the last release tag before pushing (AGENTS.md,
+  "Change-specific requirements").
 
 When a minor version ships, the upgrade steps for releases before the previous
 minor version are removed, as the team transfer's conversion steps are.

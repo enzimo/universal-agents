@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from types import ModuleType, SimpleNamespace
 
@@ -326,22 +327,66 @@ def test_spawn_only_store_uses_previous_tables_and_is_captured(tmp_path):
 
 
 def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complete():
-    """Phase 0.5 / C10: 0.9-postgres.sql captures all 0.9 PostgreSQL tables, indexes, and triggers."""
+    """Phase 0.5 / C10 / C36: 0.9-postgres.sql captures all 0.9 PostgreSQL tables, indexes, and triggers
+    in valid PostgreSQL replay order."""
+    from scripts.capture_postgres_schema import _parse_table_columns, _split_top_level
+
     assert POSTGRES_FIXTURE.is_file(), f"Missing PostgreSQL upgrade fixture: {POSTGRES_FIXTURE}"
     text = POSTGRES_FIXTURE.read_text(encoding="utf-8")
     assert "v0.9.4" in text and "v0.9.15" in text
+    assert "upgrade-postgres" in text
+    assert "scripts/capture_postgres_schema.py" in text
     statements = read_schema_statements(POSTGRES_FIXTURE)
     assert len(statements) >= 300
 
     table_defs: dict[str, str] = {}
+    table_cols: dict[str, set[str]] = {}
     for stmt in statements:
-        m = re.match(
-            r"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
-            stmt,
-            re.IGNORECASE,
-        )
-        if m:
-            table_defs[m.group(1).lower()] = stmt
+        upper = stmt.upper()
+        if upper.startswith("CREATE TABLE"):
+            tbl, cols = _parse_table_columns(stmt)
+            assert tbl is not None, f"Unparseable CREATE TABLE: {stmt}"
+            # PostgreSQL rejects forward FOREIGN KEY references; every target must precede referrers.
+            for ref in re.findall(r"\bREFERENCES\s+(?:public\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?", stmt, re.I):
+                ref_l = ref.lower()
+                assert ref_l == tbl or ref_l in table_defs, (
+                    f"Table {tbl} references {ref_l} before {ref_l} is created"
+                )
+            table_defs[tbl] = stmt
+            table_cols[tbl] = set(cols)
+        elif upper.startswith("ALTER TABLE"):
+            am = re.match(
+                r"^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
+                stmt,
+                re.I,
+            )
+            assert am is not None, f"Unparseable ALTER TABLE: {stmt}"
+            tbl, col = am.group(1).lower(), am.group(2).lower()
+            assert tbl in table_cols, f"ALTER TABLE references unknown table {tbl}"
+            table_cols[tbl].add(col)
+        elif upper.startswith(("CREATE INDEX", "CREATE UNIQUE INDEX")):
+            im = re.match(
+                r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ON\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+USING\s+[a-zA-Z_][a-zA-Z0-9_]*)?\s*\((.+?)\)(?:\s+WHERE\s+(.+))?$",
+                stmt,
+                re.I,
+            )
+            assert im is not None, f"Unparseable CREATE INDEX: {stmt}"
+            idx, tbl, cols_expr, where_clause = im.group(1), im.group(2).lower(), im.group(3), im.group(4)
+            assert tbl in table_cols, f"Index {idx} references unknown table {tbl}"
+            for part in _split_top_level(cols_expr):
+                col_token = part.strip().split()[0].strip('"').lower()
+                if col_token.isidentifier():
+                    assert col_token in table_cols[tbl], (
+                        f"Index {idx} references missing column {tbl}.{col_token}"
+                    )
+            if where_clause:
+                sql_keywords = {"and", "or", "not", "is", "null", "true", "false"}
+                stripped_literals = re.sub(r"'[^']*'", "", where_clause)
+                for ident in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", stripped_literals):
+                    if ident.lower() not in sql_keywords:
+                        assert ident.lower() in table_cols[tbl], (
+                            f"Partial index {idx} WHERE clause references missing column {tbl}.{ident}"
+                        )
 
     assert {
         "scheduled_messages",
@@ -356,7 +401,7 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
         "memory_entities",
         "conversation_task_links",
     } <= set(table_defs)
-    # 0.9 change_ledger did not have changed_fields; 0.10 adds it when ChangeLedger opens.
+    # 0.9 change_ledger did not have changed_fields; 0.10 adds it via ensure_ledger_tables.
     assert "changed_fields" not in table_defs["change_ledger"]
     # Every 0.9 release added these columns when its stores opened.
     assert any(
@@ -386,29 +431,55 @@ def test_the_previous_minor_versions_postgres_fixture_is_well_formed_and_complet
         assert sec_yml.count(pkg) >= 2, f"{pkg} should be checked by both Ruff and Vulture in security-quality.yml"
 
 
+def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driver(tmp_path: Path):
+    """C34: verify in the hermetic suite that every PostgreSQL initializer used by the live
+    upgrade test imports cleanly and runs without error (no missing classes like ChangeLedger)."""
+    from psycopg.conninfo import make_conninfo
+    from scripts.capture_postgres_schema import open_all_postgres_stores, recording_psycopg_driver
+    from storage.change_ledger import ensure_ledger_tables
+    from storage.postgres_connection import connect_postgres
+    from storage.sql_dialect import POSTGRES
+
+    assert callable(make_conninfo)
+    assert callable(ensure_ledger_tables)
+    assert callable(connect_postgres)
+    assert POSTGRES is not None
+
+    scoped = make_conninfo(
+        "postgresql://postgres:postgres@127.0.0.1:5432/ua_test",
+        options="-csearch_path=ua_upg09_hermetic",
+    )
+    assert "search_path=ua_upg09_hermetic" in scoped
+
+    with recording_psycopg_driver() as state:
+        opened, errors = open_all_postgres_stores(
+            scoped,
+            artifacts_dir=str(tmp_path / "artifacts"),
+            logger=logging.getLogger("test.pg_upgrade_hermetic"),
+            strict=True,
+        )
+    assert errors == []
+    assert len(opened) >= 35
+    assert "storage.change_ledger.ensure_ledger_tables" in opened
+    assert "changed_fields" in state.tables_cols.get("change_ledger", set())
+    assert "knowledge_page_search" in state.tables_cols
+
+
 @pytest.mark.live
 @pytest.mark.postgres
-def test_live_postgres_upgrade_from_previous_minor_fixture():
-    """Phase 0.5 / C10: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL
-    and verify current 0.10 stores upgrade it cleanly in place."""
+def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
+    """Phase 0.5 / C10 / C34: replay 0.9-postgres.sql into an isolated schema on live PostgreSQL
+    and verify every current 0.10 PostgreSQL store upgrades it cleanly in place."""
     dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_DSN")
     if not dsn:
         pytest.skip("LIVE_TEST_POSTGRES_DSN or POSTGRES_DSN is required for live PostgreSQL upgrade tests")
     import secrets
-    import urllib.parse
     import psycopg
-    from storage.change_ledger import ChangeLedger
-    from storage.heartbeat_repository import create_heartbeat_repository
-    from storage.knowledge_repository import PostgresKnowledgeRepository
-    from storage.runtime_state_repository import create_runtime_state_repository
+    from psycopg.conninfo import make_conninfo
+    from scripts.capture_postgres_schema import open_all_postgres_stores
 
     schema = f"ua_upg09_{secrets.token_hex(6)}"
-    parsed = urllib.parse.urlsplit(dsn)
-    q = urllib.parse.parse_qs(parsed.query)
-    q["options"] = [f"-csearch_path={schema}"]
-    scoped_dsn = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q, doseq=True), parsed.fragment)
-    )
+    scoped_dsn = make_conninfo(dsn, options=f"-csearch_path={schema}")
     statements = read_schema_statements(POSTGRES_FIXTURE)
     with psycopg.connect(dsn, autocommit=True) as admin:
         admin.execute(f"CREATE SCHEMA {schema}")
@@ -417,11 +488,14 @@ def test_live_postgres_upgrade_from_previous_minor_fixture():
             for stmt in statements:
                 conn.execute(stmt)
             conn.commit()
-        settings = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": scoped_dsn}})
-        ChangeLedger(settings)
-        create_heartbeat_repository(settings, logger=logging.getLogger("test.pg_upgrade"))
-        create_runtime_state_repository(settings, logger=logging.getLogger("test.pg_upgrade"))
-        PostgresKnowledgeRepository(scoped_dsn)
+        opened, errors = open_all_postgres_stores(
+            scoped_dsn,
+            artifacts_dir=str(tmp_path / "artifacts"),
+            logger=logging.getLogger("test.pg_upgrade"),
+            strict=True,
+        )
+        assert errors == []
+        assert "storage.change_ledger.ensure_ledger_tables" in opened
         with psycopg.connect(scoped_dsn) as conn:
             cols = {
                 row[0]

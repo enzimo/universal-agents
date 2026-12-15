@@ -6088,11 +6088,60 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     return InstanceLayout.at(instance_root), partitions
 
 
-_CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE = (
-    "This CLI command cannot safely modify installation authority state directly on disk "
-    "because the running installation authority must sign and publish updates (and revoke certificates). "
-    "Use the running authority's signed API to apply this change; read-only list commands remain available here."
-)
+def _cli_authority_write_unsupported_message(command: str, subcommand: str) -> str:
+    route_hints = {
+        ("team-links", "set"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/team-links "
+            "on the running gateway with your web sign-in token and JSON body "
+            '{"from_team": "...", "to_team": "...", "kinds": ["task.request", "task.result"], "ttl_seconds": 86400}.'
+        ),
+        ("team-links", "revoke"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/team-links/revoke "
+            "on the running gateway with your web sign-in token and JSON body "
+            '{"from_team": "...", "to_team": "..."}.'
+        ),
+        ("hosts", "deny"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/joins/<join_id>/decision "
+            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+        ),
+        ("hosts", "revoke-invite"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/invites/<invite_id>/revoke "
+            "on the running gateway with your web sign-in token."
+        ),
+        ("hosts", "retire"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/hosts/<runtime>/retire "
+            "on the running gateway with your web sign-in token."
+        ),
+        ("federation", "deny"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/pairings/<pairing_id>/decision "
+            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+        ),
+        ("federation", "revoke"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/peers/<peer>/revoke "
+            "on the running gateway with your web sign-in token."
+        ),
+        ("federation", "revoke-invite"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/federation/invites/<invite_id>/revoke "
+            "on the running gateway with your web sign-in token."
+        ),
+        ("external-peers", "deny"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/external-peers/<peer_id>/decision "
+            'on the running gateway with your web sign-in token and JSON body {"decision": "deny"}.'
+        ),
+        ("external-peers", "revoke"): (
+            "Send an administrator-authenticated HTTP request to POST /api/web-chat/external-peers/<peer_id>/revoke "
+            "on the running gateway with your web sign-in token."
+        ),
+    }
+    next_step = route_hints.get(
+        (command, subcommand),
+        "Send an administrator-authenticated HTTP request to the matching /api/web-chat/ endpoint on the running gateway with your web sign-in token.",
+    )
+    return (
+        "This CLI command cannot modify installation authority state directly on disk "
+        "because the running installation authority must sign and publish updates (and revoke certificates). "
+        f"{next_step} Read-only list commands remain available in assistant_cli."
+    )
 
 
 def _hosts_command(args: argparse.Namespace) -> None:
@@ -6109,7 +6158,12 @@ def _hosts_command(args: argparse.Namespace) -> None:
         print(_json.dumps({"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}, indent=2))
         raise SystemExit(1)
     if sub in {"approve", "deny", "create-invite", "revoke-invite", "retire"}:
-        print(_json.dumps({"outcome": "not_allowed", "message": _CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE}, indent=2))
+        print(
+            _json.dumps(
+                {"outcome": "not_allowed", "message": _cli_authority_write_unsupported_message("hosts", sub)},
+                indent=2,
+            )
+        )
         raise SystemExit(1)
 
     from assistant_gateway.config import GatewayInstanceConfig
@@ -6151,7 +6205,19 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
         or (args.command == "team-links" and args.team_links_command in {"set", "revoke"})
         or (args.command == "external-peers" and args.external_peers_command in {"approve", "deny", "revoke"})
     ):
-        print(_json.dumps({"outcome": "not_allowed", "message": _CLI_AUTHORITY_WRITE_UNSUPPORTED_MESSAGE}, indent=2))
+        sub = (
+            args.federation_command
+            if args.command == "federation"
+            else args.team_links_command
+            if args.command == "team-links"
+            else args.external_peers_command
+        )
+        print(
+            _json.dumps(
+                {"outcome": "not_allowed", "message": _cli_authority_write_unsupported_message(args.command, sub)},
+                indent=2,
+            )
+        )
         raise SystemExit(1)
 
     from assistant_gateway.config import GatewayInstanceConfig

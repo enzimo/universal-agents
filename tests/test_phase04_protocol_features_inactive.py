@@ -646,15 +646,28 @@ def test_real_cli_commands_refuse_inactive_admission_before_config_load_and_supp
     cfg_path = cfg.save()
     host_keys.ensure_authority_keys(cfg.layout, "inst_cli_d1")
 
-    # C30: Direct-file CLI write commands (retire, deny, revoke, team-links set/revoke) refuse cleanly
-    # instead of editing authority files behind the running authority's back and printing 'ok'.
-    for argv in (
-        ["hosts", "retire", "--config", str(cfg_path), "worker-1"],
-        ["hosts", "deny", "--config", str(cfg_path), "join_1"],
-        ["team-links", "set", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
-        ["team-links", "revoke", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
-        ["federation", "revoke", "--config", str(cfg_path), "inst_peer"],
-        ["external-peers", "revoke", "--config", str(cfg_path), "ext_1"],
+    # C30 + C35: Direct-file CLI write commands (retire, deny, revoke, team-links set/revoke) refuse cleanly
+    # with concrete gateway administrator HTTP route next steps instead of editing authority files behind
+    # the running authority's back and printing 'ok'.
+    for argv, expected_route in (
+        (["hosts", "retire", "--config", str(cfg_path), "worker-1"], "POST /api/web-chat/hosts/<runtime>/retire"),
+        (["hosts", "deny", "--config", str(cfg_path), "join_1"], "POST /api/web-chat/hosts/joins/<join_id>/decision"),
+        (
+            ["team-links", "set", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
+            "POST /api/web-chat/team-links",
+        ),
+        (
+            ["team-links", "revoke", "--config", str(cfg_path), "--from-team", "team_d1", "--to-team", "team_d2"],
+            "POST /api/web-chat/team-links/revoke",
+        ),
+        (
+            ["federation", "revoke", "--config", str(cfg_path), "inst_peer"],
+            "POST /api/web-chat/federation/peers/<peer>/revoke",
+        ),
+        (
+            ["external-peers", "revoke", "--config", str(cfg_path), "ext_1"],
+            "POST /api/web-chat/external-peers/<peer_id>/revoke",
+        ),
     ):
         capsys.readouterr()
         monkeypatch.setattr("sys.argv", ["assistant_cli.py", *argv])
@@ -664,6 +677,7 @@ def test_real_cli_commands_refuse_inactive_admission_before_config_load_and_supp
         out = json.loads(capsys.readouterr().out)
         assert out["outcome"] == "not_allowed"
         assert "running installation authority" in out["message"].lower()
+        assert expected_route in out["message"]
 
     for argv in (
         ["hosts", "list-joins", "--config", str(cfg_path)],
@@ -724,8 +738,34 @@ def test_docs_and_skill_template_truthfully_document_inactive_status() -> None:
     assert "/audience/team" in agents_md
     assert "never approve, deny, create invites, or retire hosts" in agents_md
 
-    # C30 + C33: Plain language (no 'unwired' jargon) and accurate routes
+    # C30 + C33 + C35: Plain language (no 'unwired' jargon), real HTTP routes, and no refused CLI write commands in docs
     assert "not yet active" in perms_md.lower()
+    assert "POST /api/web-chat/team-links" in perms_md
+    assert "POST /api/web-chat/team-links/revoke" in perms_md
+    assert "POST /api/web-chat/team-links" in skill_md
+    assert "POST /api/web-chat/team-links/revoke" in skill_md
+    assert "running authority API" not in perms_md
+    assert "running authority API" not in skill_md
+    for refused_cli in (
+        "assistant_cli team-links set",
+        "assistant_cli team-links revoke",
+        "assistant_cli hosts invite",
+        "assistant_cli hosts create-invite",
+        "assistant_cli hosts approve",
+        "assistant_cli hosts deny",
+        "assistant_cli hosts retire",
+        "assistant_cli federation invite",
+        "assistant_cli federation create-invite",
+        "assistant_cli federation approve",
+        "assistant_cli federation deny",
+        "assistant_cli federation revoke",
+        "assistant_cli external-peers approve",
+        "assistant_cli external-peers deny",
+        "assistant_cli external-peers revoke",
+        "Gateway Inbox → Hosts",
+        "Gateway Inbox → Links",
+    ):
+        assert refused_cli not in perms_md, f"permissions.md should not instruct administrators to use {refused_cli!r}"
     assert "unwired" not in REMOTE_HOSTS_INACTIVE_MESSAGE.lower()
     assert "unwired" not in FEDERATION_INACTIVE_MESSAGE.lower()
     assert "unwired" not in skill_md.lower()

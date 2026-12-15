@@ -173,7 +173,9 @@ Administrators can still list earlier requests with `assistant_cli hosts
 list-joins`, `assistant_cli hosts list-invites`, `assistant_cli federation
 list`, `assistant_cli federation list-invites`, and `assistant_cli
 external-peers list`, and same-installation team links remain active through the
-running authority API.
+gateway's administrator HTTP routes (`POST /api/web-chat/team-links` and
+`POST /api/web-chat/team-links/revoke` with an administrator web sign-in token;
+`assistant_cli team-links list` lists current links).
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"
 (`event=execution_slot_orphaned`), so queued messages can run. If the person
