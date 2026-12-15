@@ -17,8 +17,10 @@ import {
 import {
   highlightCodeBlocks,
   renderMermaidBlocks,
+  renderSingleMermaidDiagram,
   resolveArticleHashTarget,
 } from "../src/workspace/renderRuntime.mjs";
+import { MERMAID_CONFIG } from "../src/markdown/sanitizer.mjs";
 import { renderMarkdownToSafeHtml } from "../src/markdown/reader.mjs";
 
 test("preferences persist safely, normalize unknown values, and format person-free URLs", () => {
@@ -201,4 +203,52 @@ test("renderMermaidBlocks re-initializes Mermaid with high-contrast dark colors 
   assert.ok(contrastCfg, "High Contrast theme should initialize Mermaid with pure white lines on black");
   assert.equal(contrastCfg.themeVariables.lineColor, "#ffffff");
   assert.equal(contrastCfg.themeVariables.primaryTextColor, "#ffffff");
+});
+
+test("oversized Mermaid blocks skip cleanup and Mermaid rendering and show the error fallback immediately (C113)", async () => {
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const purifier = createDOMPurify(dom.window);
+  const root = dom.window.document.getElementById("root");
+
+  const oversizedDiagram = `flowchart LR\nA${"@".repeat(60000)}${"{img}".repeat(60000)}`;
+  assert.ok(oversizedDiagram.length > MERMAID_CONFIG.maxTextSize);
+  const md = `\`\`\`mermaid\n${oversizedDiagram}\n\`\`\``;
+
+  const start = performance.now();
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify: purifier });
+  root.innerHTML = rendered.html;
+
+  assert.equal(rendered.mermaidBlocks.length, 1);
+  assert.equal(rendered.mermaidBlocks[0].tooLarge, true);
+  assert.equal(rendered.mermaidBlocks[0].renderSource, "");
+
+  let mermaidRenderCalled = false;
+  const fakeMermaid = {
+    initialize() {
+      mermaidRenderCalled = true;
+    },
+    async render() {
+      mermaidRenderCalled = true;
+      return { svg: "<svg></svg>" };
+    },
+  };
+
+  const count = await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+  });
+  const single = await renderSingleMermaidDiagram(oversizedDiagram, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+  });
+  const elapsedMs = performance.now() - start;
+
+  assert.equal(count, 0);
+  assert.equal(mermaidRenderCalled, false, "Mermaid should not be initialized or called for oversized blocks");
+  assert.equal(root.querySelector('[data-mermaid-source="0"]')?.getAttribute("data-mermaid-state"), "error");
+  assert.ok(root.textContent.includes("Diagram could not be rendered"));
+  assert.equal(single.ok, false);
+  assert.equal(single.tooLarge, true);
+  assert.ok(single.error.includes("50,000"));
+  assert.ok(elapsedMs < 1000, `Expected oversized Mermaid fallback in <1s, took ${elapsedMs.toFixed(0)}ms`);
 });

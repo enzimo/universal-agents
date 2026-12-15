@@ -298,6 +298,70 @@ test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, pr
   assert.ok(imgDoc.body.textContent.includes("[Image: Status]"));
 });
 
+test("Mermaid closes @{...} like Mermaid's lexer, checks every @{ independently, and strips unclosed %%{ directives (C112)", () => {
+  // 1. Unmatched '{' inside a node label: Mermaid closes A's block at the first '}', not by counting braces.
+  const braceInLabel = [
+    "flowchart LR",
+    "A@{",
+    "  label: a{b",
+    "}",
+    'B@{ img: "/knowledge-assets/c112-1.png" }',
+    "A --> B",
+  ].join("\n");
+  const cleaned1 = prepareMermaidSource(braceInLabel);
+  assert.ok(!cleaned1.includes("c112-1.png"), `Bypass 1 leaked img: ${cleaned1}`);
+  assert.ok(cleaned1.includes("A@{\n  label: a{b\n}"), `Expected A's safe block kept: ${cleaned1}`);
+  assert.ok(cleaned1.includes("A --> B"));
+
+  // 2. '@{' with stray '{' inside an ordinary quoted label must not stop scanning later blocks.
+  const atBraceInQuotedLabel = 'flowchart LR\nA["@{ { }"] --> B@{ img: "/knowledge-assets/c112-2.png" }';
+  const cleaned2 = prepareMermaidSource(atBraceInQuotedLabel);
+  assert.ok(!cleaned2.includes("c112-2.png"), `Bypass 2 leaked img: ${cleaned2}`);
+  assert.equal(cleaned2, 'flowchart LR\nA["@{ { }"] --> B');
+
+  // 3. '@{' in an ordinary quoted label whose naive scan ends at '}' inside B's label must not skip B@{.
+  const atBraceSwallowingNext = 'flowchart LR\nA["@{"] --> B@{ label: "}", img: "/knowledge-assets/c112-3.png" }';
+  const cleaned3 = prepareMermaidSource(atBraceSwallowingNext);
+  assert.ok(!cleaned3.includes("c112-3.png"), `Bypass 3 leaked img: ${cleaned3}`);
+  assert.equal(cleaned3, 'flowchart LR\nA["@{"] --> B');
+
+  // 3b. Unclosed '@{' in a quoted label followed by an image block, and nested synthesis attempt.
+  const unclosedAtBeforeImg = 'flowchart LR\nA["@{"] --> B@{ img: "/knowledge-assets/c112-3b.png" }';
+  assert.equal(prepareMermaidSource(unclosedAtBeforeImg), 'flowchart LR\nA["@{"] --> B');
+
+  const synthesized = 'flowchart LR\nA@{ label: "@{", b: } " , img: "/knowledge-assets/e1.png" }", img: "/knowledge-assets/e2.png" }';
+  const cleanedSynth = prepareMermaidSource(synthesized);
+  assert.ok(!cleanedSynth.includes("e1.png") && !cleanedSynth.includes("e2.png"), `Synthesized block leaked: ${cleanedSynth}`);
+
+  // 4. Unclosed trailing %%{init: ... directive (Mermaid's directiveRegex makes closing '}%%' optional).
+  const unclosedDirective = 'flowchart LR\nA-->B\n%%{init: {"look": "handDrawn"}';
+  const cleaned4 = prepareMermaidSource(unclosedDirective);
+  assert.ok(!cleaned4.includes("%%{") && !cleaned4.includes("handDrawn"), `Unclosed directive leaked: ${cleaned4}`);
+  assert.equal(cleaned4, "flowchart LR\nA-->B");
+});
+
+test("prepareMermaidSource stays linear on adversarial repeated @/{img}, unclosed %%{, and nested payloads (C113)", () => {
+  const craftedCases = [
+    ["360KB repeated @ + {img}", `flowchart LR\nA${"@".repeat(60000)}${"{img}".repeat(60000)}`],
+    ["180KB unclosed %%{ directives", "%%{".repeat(60000)],
+    ["210KB assembled % + {x}%% directives", `${"%".repeat(60000)}${"{x}%%".repeat(30000)}flowchart LR\nA-->B`],
+    ["200KB unclosed @{ markers", `flowchart LR\n${"@{".repeat(100000)}`],
+    ["180KB chained synthetic @{ nesting", `flowchart LR\nA@{ ${'l: "@{", a: } " , '.repeat(4000)}img: "1" }${'", img: "2" }'.repeat(4000)}`],
+    ["200KB leading blank lines", `${"\n".repeat(200000)}flowchart LR\nA-->B`],
+  ];
+
+  for (const [label, source] of craftedCases) {
+    const start = performance.now();
+    const cleaned = prepareMermaidSource(source);
+    const elapsedMs = performance.now() - start;
+    assert.ok(elapsedMs < 1000, `Expected linear runtime (<1s) for ${label}, took ${elapsedMs.toFixed(0)}ms`);
+    assert.ok(!cleaned.includes("%%{"), `Directive marker survived for ${label}`);
+    if (label.includes("{img}") || label.includes("synthetic")) {
+      assert.ok(!cleaned.includes("@{"), `Expected no live @{ after stripping ${label}`);
+    }
+  }
+});
+
 test("raster data: images render safely in reader while data: links and SVG data: images stay blocked (C58)", () => {
   const md = [
     "![Pixel](data:image/png;base64,iVBORw0KGgo=)",

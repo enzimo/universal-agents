@@ -12,6 +12,7 @@
 
 import { tokenizeMarkdown } from "./parser.mjs";
 import {
+  MERMAID_CONFIG,
   prepareMermaidSource,
   renderMathToHtml,
   sanitizeMarkdownHtml,
@@ -294,10 +295,12 @@ function renderTokensToHtml(tokens, ctx) {
         const code = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
         if (lang.toLowerCase() === "mermaid") {
           const blockIndex = ctx.mermaidBlocks.length;
+          const tooLarge = code.length > MERMAID_CONFIG.maxTextSize;
           ctx.mermaidBlocks.push({
             index: blockIndex,
             source: code,
-            renderSource: prepareMermaidSource(code),
+            renderSource: tooLarge ? "" : prepareMermaidSource(code),
+            tooLarge,
           });
           parts.push(`<div data-mermaid-source="${blockIndex}"></div>\n`);
         } else {

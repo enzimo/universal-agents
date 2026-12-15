@@ -862,6 +862,18 @@ async function main() {
       "  }",
       "  A --> B --> C --> D",
       "```",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  E@{",
+      "    label: a{b",
+      "  }",
+      '  F@{ img: "/knowledge-assets/probe-mermaid-img-4.png" }',
+      '  G["@{ { }"] --> H@{ img: "/knowledge-assets/probe-mermaid-img-5.png" }',
+      '  I["@{"] --> J@{ label: "}", img: "/knowledge-assets/probe-mermaid-img-6.png" }',
+      "  E --> F --> G",
+      '%%{init: {"look": "handDrawn"}',
+      "```",
     ].join("\n");
     await page.fill('[data-testid="raw-markdown-textarea"]', releaseNotesMd);
     await page.click('[data-testid="save-page-btn"]');
@@ -882,32 +894,40 @@ async function main() {
       createdBody.includes("Summary of shipped changes.") && !createdBody.includes("does not exist yet"),
       `C101 regression: newly created spaced page name did not open cleanly: ${createdBody}`,
     );
-    await page.waitForSelector('[data-testid="article-body"] svg');
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-testid="article-body"] svg').length >= 2,
+    );
     await page.waitForTimeout(150);
     page.off("request", onMermaidImgReq);
     const multiLineMermaidResult = await page.evaluate(() => {
-      const svg = document.querySelector('[data-testid="article-body"] svg');
+      const svgs = Array.from(document.querySelectorAll('[data-testid="article-body"] svg'));
       const bodyText = document.querySelector('[data-testid="article-body"]')?.textContent || "";
       return {
-        hasSvg: Boolean(svg),
-        svgText: svg ? svg.textContent || "" : "",
-        imageTagCount: svg ? svg.querySelectorAll("image, feImage").length : -1,
-        hasErrorFallback: bodyText.includes("Could not render Mermaid diagram"),
+        svgCount: svgs.length,
+        svgText: svgs.map(svg => svg.textContent || "").join("\n"),
+        imageTagCount: svgs.reduce((acc, svg) => acc + svg.querySelectorAll("image, feImage").length, 0),
+        hasErrorFallback: bodyText.includes("Diagram could not be rendered"),
+        secondUsesClassicNodes: Boolean(svgs[1] && svgs[1].querySelector("rect.basic")),
       };
     });
-    assert.equal(multiLineMermaidResult.hasSvg, true, "C109 regression: multi-line @{...} Mermaid diagram did not render SVG");
-    assert.equal(multiLineMermaidResult.hasErrorFallback, false, "C109 regression: multi-line @{...} Mermaid fell back to error state");
-    assert.ok(
-      multiLineMermaidResult.svgText.includes("Multi line node"),
-      `C109 regression: multi-line node label missing from rendered SVG: ${multiLineMermaidResult.svgText}`,
+    assert.equal(multiLineMermaidResult.svgCount, 2, "C109/C112 regression: expected both Mermaid diagrams to render SVG");
+    assert.equal(multiLineMermaidResult.hasErrorFallback, false, "C109/C112 regression: Mermaid fell back to error state");
+    assert.equal(
+      multiLineMermaidResult.secondUsesClassicNodes,
+      true,
+      "C112 regression: unclosed %%{init: {\"look\": \"handDrawn\"} directive was applied to the rendered SVG",
     );
-    assert.equal(multiLineMermaidResult.imageTagCount, 0, "C109 regression: rendered SVG contained image/feImage");
+    assert.ok(
+      multiLineMermaidResult.svgText.includes("Multi line node") && multiLineMermaidResult.svgText.includes("a{b"),
+      `C109/C112 regression: safe node labels missing from rendered SVGs: ${multiLineMermaidResult.svgText}`,
+    );
+    assert.equal(multiLineMermaidResult.imageTagCount, 0, "C109/C112 regression: rendered SVG contained image/feImage");
     assert.deepEqual(
       mermaidImageRequests,
       [],
-      `C109 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
+      `C109/C112 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
     );
-    checks.push("C109/F7: Real Chromium Mermaid renders multi-line @{...} node metadata cleanly with zero image requests for escaped/explicit/multiline img");
+    checks.push("C109/C112/F7: Real Chromium Mermaid renders multi-line and brace-label @{...} cleanly with zero image requests across all bypass spellings");
 
     // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
     await page.click('[data-testid="export-menu-btn"]');

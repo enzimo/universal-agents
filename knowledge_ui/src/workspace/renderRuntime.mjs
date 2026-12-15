@@ -128,9 +128,20 @@ export async function renderSingleMermaidDiagram(
   source,
   { mermaidLib, dompurify, theme = "paper" } = {},
 ) {
-  const cleaned = prepareMermaidSource(source || "");
+  const rawSource = String(source || "");
+  if (rawSource.length > MERMAID_CONFIG.maxTextSize) {
+    return {
+      ok: false,
+      empty: false,
+      tooLarge: true,
+      cleaned: "",
+      svg: "",
+      error: `Diagram exceeds the ${MERMAID_CONFIG.maxTextSize.toLocaleString("en-US")}-character rendering limit.`,
+    };
+  }
+  const cleaned = prepareMermaidSource(rawSource);
   if (!cleaned) {
-    return { ok: false, empty: true, cleaned: "", svg: "" };
+    return { ok: false, empty: true, tooLarge: false, cleaned: "", svg: "" };
   }
   let mermaid = mermaidLib;
   if (!mermaid) {
@@ -228,10 +239,25 @@ export function enhanceWikilinkSpans(container) {
   return spans.length;
 }
 
+function renderMermaidErrorFallback(node, doc, sourceText, message) {
+  node.textContent = "";
+  const errNote = doc.createElement("div");
+  errNote.className = "kb-mermaid-error";
+  errNote.textContent = message;
+  const pre = doc.createElement("pre");
+  const code = doc.createElement("code");
+  code.textContent = sourceText;
+  pre.appendChild(code);
+  node.appendChild(errNote);
+  node.appendChild(pre);
+  node.setAttribute("data-mermaid-state", "error");
+}
+
 /**
  * Renders every `div[data-mermaid-source]` inside `container` using `mermaidBlocks`
  * returned by `renderMarkdownToSafeHtml` through Mermaid (`securityLevel: "strict"`)
- * and `sanitizeSvg`.
+ * and `sanitizeSvg`. Oversized blocks (`> MERMAID_CONFIG.maxTextSize`) fall back
+ * immediately without running Mermaid cleanup or rendering (C113).
  */
 export async function renderMermaidBlocks(
   container,
@@ -242,29 +268,46 @@ export async function renderMermaidBlocks(
   const nodes = Array.from(container.querySelectorAll("div[data-mermaid-source]"));
   if (nodes.length === 0) return 0;
 
-  let mermaid = mermaidLib;
-  if (!mermaid) {
-    const mod = await import("mermaid");
-    mermaid = mod.default || mod;
-  }
-  if (signal?.aborted) return 0;
-
-  ensureMermaidInitialized(mermaid, theme);
-
+  let mermaid = mermaidLib || null;
+  let initialized = false;
   let rendered = 0;
+
   for (const node of nodes) {
     if (signal?.aborted) break;
     const idxAttr = node.getAttribute("data-mermaid-source");
     const entry = Array.isArray(mermaidBlocks) ? mermaidBlocks[Number(idxAttr)] : null;
-    const cleaned = entry
-      ? String(entry.renderSource ?? prepareMermaidSource(entry.source || ""))
-      : prepareMermaidSource(idxAttr || "");
+    const rawSource = entry ? String(entry.source || "") : String(idxAttr || "");
     const doc = node.ownerDocument;
+
+    if (Boolean(entry?.tooLarge) || rawSource.length > MERMAID_CONFIG.maxTextSize) {
+      renderMermaidErrorFallback(
+        node,
+        doc,
+        rawSource,
+        `Diagram could not be rendered (exceeds ${MERMAID_CONFIG.maxTextSize.toLocaleString("en-US")} characters). Showing source:`,
+      );
+      continue;
+    }
+
+    const cleaned = entry
+      ? String(entry.renderSource ?? prepareMermaidSource(rawSource))
+      : prepareMermaidSource(rawSource);
     if (!cleaned) {
       node.textContent = "Empty diagram.";
       node.setAttribute("data-mermaid-state", "empty");
       continue;
     }
+
+    if (!mermaid) {
+      const mod = await import("mermaid");
+      mermaid = mod.default || mod;
+      if (signal?.aborted) break;
+    }
+    if (!initialized) {
+      ensureMermaidInitialized(mermaid, theme);
+      initialized = true;
+    }
+
     try {
       mermaidCounter += 1;
       const renderId = `ua-kb-mmd-${mermaidCounter}`;
@@ -278,17 +321,12 @@ export async function renderMermaidBlocks(
       rendered += 1;
     } catch {
       if (signal?.aborted) break;
-      node.textContent = "";
-      const errNote = doc.createElement("div");
-      errNote.className = "kb-mermaid-error";
-      errNote.textContent = "Diagram could not be rendered. Showing source:";
-      const pre = doc.createElement("pre");
-      const code = doc.createElement("code");
-      code.textContent = cleaned;
-      pre.appendChild(code);
-      node.appendChild(errNote);
-      node.appendChild(pre);
-      node.setAttribute("data-mermaid-state", "error");
+      renderMermaidErrorFallback(
+        node,
+        doc,
+        cleaned,
+        "Diagram could not be rendered. Showing source:",
+      );
     }
   }
   return rendered;

@@ -196,7 +196,7 @@ export function MermaidBlockNodeView({ node, updateAttributes, deleteNode }) {
             setErrorText("");
           } else {
             setSvgHtml("");
-            setErrorText("");
+            setErrorText(res.error || "");
           }
         })
         .catch(() => {
