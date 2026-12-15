@@ -5,8 +5,11 @@ served at `/knowledge` (with static assets under `/knowledge-assets/`).
 
 ## Single build command
 
-After editing any file under `knowledge_ui/`, rebuild the committed static
-bundle and refresh `knowledge_ui/bundle-manifest.json` with one command:
+After editing any file under `knowledge_ui/` or any of the shared classic-view
+modules it compiles (`assistant_gateway/onboarding_web/assets/settings_support.mjs`,
+`knowledge_page.mjs`, `knowledge_render.mjs`, `knowledge_navigation.mjs`),
+rebuild the committed static bundle and refresh `knowledge_ui/bundle-manifest.json`
+with one command:
 
 ```bash
 npm --prefix knowledge_ui run build
@@ -14,7 +17,8 @@ npm --prefix knowledge_ui run build
 
 This runs `vite build` (emitting `assistant_gateway/onboarding_web/assets/knowledge_app/`
 including woff2-only KaTeX fonts, lazy-loaded Mermaid chunks, and
-`THIRD_PARTY_LICENSES.txt`) and updates `knowledge_ui/bundle-manifest.json`.
+`THIRD_PARTY_LICENSES.txt`) and writes `knowledge_ui/bundle-manifest.json` from
+the compiled module graph.
 
 Keep `knowledge_ui/node_modules/` uncommitted; commit only source files,
 `knowledge_ui/package-lock.json`, `knowledge_ui/bundle-manifest.json`, and the

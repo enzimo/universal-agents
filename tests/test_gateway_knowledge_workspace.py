@@ -2012,3 +2012,72 @@ def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_error
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_shortcut(
+    tmp_path: Path,
+) -> None:
+    """Verify freshness check covers shared external modules, flags unlisted imports, and has no --write bypass (C103)."""
+
+    import shutil
+    from scripts import check_knowledge_bundle
+
+    # 1. --write shortcut is removed so only `npm --prefix knowledge_ui run build` writes the manifest.
+    with pytest.raises(SystemExit) as exc_info:
+        check_knowledge_bundle.main(["--write"])
+    assert exc_info.value.code == 2
+
+    # 2. All direct and transitive imports outside knowledge_ui/ are discovered and listed in the manifest.
+    external = check_knowledge_bundle.discover_external_source_files(check_knowledge_bundle.REPO_ROOT)
+    expected_external = [
+        "assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs",
+        "assistant_gateway/onboarding_web/assets/knowledge_page.mjs",
+        "assistant_gateway/onboarding_web/assets/knowledge_render.mjs",
+        "assistant_gateway/onboarding_web/assets/settings_support.mjs",
+    ]
+    assert external == expected_external
+    manifest = json.loads(
+        (check_knowledge_bundle.REPO_ROOT / "knowledge_ui" / "bundle-manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    for rel in expected_external:
+        assert rel in manifest["source_files"], f"Manifest missing shared module: {rel}"
+
+    # 3. Copy the minimal tracked files into tmp_path to test failure modes without mutating the repo.
+    fake_repo = tmp_path / "repo"
+    for rel in manifest["source_files"]:
+        src = check_knowledge_bundle.REPO_ROOT / rel
+        dst = fake_repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    shutil.copy2(
+        check_knowledge_bundle.REPO_ROOT / "knowledge_ui" / "bundle-manifest.json",
+        fake_repo / "knowledge_ui" / "bundle-manifest.json",
+    )
+    bundle_rel_root = Path("assistant_gateway/onboarding_web/assets/knowledge_app")
+    for rel in manifest["bundle_files"]:
+        src = check_knowledge_bundle.REPO_ROOT / bundle_rel_root / rel
+        dst = fake_repo / bundle_rel_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
+
+    # 3a. Editing a shared classic-view module fails the freshness check.
+    shared_file = fake_repo / "assistant_gateway/onboarding_web/assets/settings_support.mjs"
+    original_shared = shared_file.read_text(encoding="utf-8")
+    shared_file.write_text(original_shared + "\n// changed\n", encoding="utf-8")
+    problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
+    assert any("settings_support.mjs" in p and "hash mismatch" in p for p in problems), problems
+    shared_file.write_text(original_shared, encoding="utf-8")
+    assert check_knowledge_bundle.verify_knowledge_bundle(fake_repo) == []
+
+    # 3b. Dropping an external import from the manifest fails even if file contents did not change.
+    stripped = json.loads((fake_repo / "knowledge_ui" / "bundle-manifest.json").read_text(encoding="utf-8"))
+    stripped["source_files"].pop("assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs")
+    (fake_repo / "knowledge_ui" / "bundle-manifest.json").write_text(
+        json.dumps(stripped, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
+    assert any("knowledge_navigation.mjs" in p and "not in manifest" in p for p in problems), problems

@@ -3,6 +3,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import {
+  REPO_ROOT,
+  compareCodeUnits,
+  writeBundleManifest,
+} from "./scripts/write-bundle-manifest.mjs";
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const OUT_DIR = path.resolve(
@@ -31,7 +36,7 @@ function readPackageLicenseText(pkgDir) {
   const found = [];
   let entries = [];
   try {
-    entries = fs.readdirSync(pkgDir).sort((a, b) => a.localeCompare(b));
+    entries = fs.readdirSync(pkgDir).sort(compareCodeUnits);
   } catch {
     entries = [];
   }
@@ -138,7 +143,7 @@ function emitThirdPartyLicenses() {
       }
 
       const sorted = Array.from(packages.values()).sort((a, b) =>
-        `${a.name}@${a.version}`.localeCompare(`${b.name}@${b.version}`),
+        compareCodeUnits(`${a.name}@${a.version}`, `${b.name}@${b.version}`),
       );
       const header = [
         "Third-Party Software Licenses for Universal Agents Knowledge Workspace",
@@ -164,10 +169,47 @@ function emitThirdPartyLicenses() {
   };
 }
 
+/**
+ * Records all non-`node_modules` repo files compiled into the bundle (including
+ * shared classic-view modules under `assistant_gateway/onboarding_web/assets/`)
+ * and writes `knowledge_ui/bundle-manifest.json` after the bundle emits (C103).
+ */
+function emitBundleManifest() {
+  let bundledRepoFiles = [];
+  let buildSucceeded = false;
+  return {
+    name: "ua-emit-bundle-manifest",
+    generateBundle() {
+      const files = new Set();
+      for (const moduleId of this.getModuleIds()) {
+        const cleanId = String(moduleId || "").split("?")[0];
+        if (!cleanId || cleanId.startsWith("\0")) continue;
+        if (/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(cleanId)) continue;
+        const absPath = path.resolve(cleanId);
+        const rel = path.relative(REPO_ROOT, absPath).split(path.sep).join("/");
+        if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) continue;
+        try {
+          if (fs.statSync(absPath).isFile()) {
+            files.add(rel);
+          }
+        } catch {
+          // Ignore virtual or non-file module IDs.
+        }
+      }
+      bundledRepoFiles = Array.from(files).sort(compareCodeUnits);
+      buildSucceeded = true;
+    },
+    closeBundle(error) {
+      if (error || !buildSucceeded) return;
+      writeBundleManifest({ extraRepoFiles: bundledRepoFiles });
+    },
+  };
+}
+
 export default defineConfig({
   root: ROOT_DIR,
   base: "/knowledge-assets/",
-  plugins: [react(), woff2OnlyKatexFonts(), emitThirdPartyLicenses()],
+  plugins: [react(), woff2OnlyKatexFonts(), emitThirdPartyLicenses(), emitBundleManifest()],
   build: {
     outDir: OUT_DIR,
     emptyOutDir: true,

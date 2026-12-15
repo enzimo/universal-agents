@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Standalone Quiet/Notion-style Knowledge workspace UI and Markdown codec for Universal Agents.",
   "scripts": {
-    "build": "vite build && node scripts/write-bundle-manifest.mjs",
+    "build": "vite build",
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {

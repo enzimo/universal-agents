@@ -486,16 +486,19 @@ async function main() {
     await annCell.click();
     await page.waitForTimeout(60);
     assert.equal(await delRowBtn.isDisabled(), false, "Expected '- Row' enabled in table body row");
-    assert.equal(
-      await page.locator('[role="toolbar"][aria-label="Markdown formatting"] button', { hasText: "Callout" }).isDisabled(),
-      true,
-      "Expected Callout button disabled inside a table cell",
-    );
+    const calloutBtn = page.locator('[role="toolbar"][aria-label="Markdown formatting"] button', { hasText: "Callout" });
+    const blockHint = page.locator('[data-testid="block-insert-hint"]');
+    assert.equal(await calloutBtn.isDisabled(), true, "Expected Callout button disabled inside a table cell");
+    assert.equal(await calloutBtn.getAttribute("aria-describedby"), "kb-block-insert-hint");
+    assert.equal(await calloutBtn.getAttribute("title"), "Insert callout");
+    assert.equal(await blockHint.isVisible(), true, "Expected inline block-insert hint visible inside table cell");
+    assert.equal((await blockHint.innerText()).trim(), "Block formatting cannot be placed inside a table cell.");
 
     // Move cursor outside the table, then drag over the word "Smith" in the table cell -> must select exactly "Smith".
     await placeCaretInText(page, "API latency", 0);
     await page.waitForTimeout(80);
     assert.equal(await addRowBtn.isDisabled(), true, "Expected table controls disabled after leaving table");
+    assert.equal(await blockHint.isVisible(), false, "Expected inline block-insert hint hidden outside table cell");
     await annCell.scrollIntoViewIfNeeded();
     const smithRect = await getSubstringRectInEditor(page, "Ann Smith", "Smith");
     await page.mouse.move(smithRect.x + 1, smithRect.y + smithRect.height / 2);

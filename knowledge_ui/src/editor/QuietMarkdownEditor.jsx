@@ -521,12 +521,9 @@ export function QuietMarkdownEditor({
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h1 ? " kb-btn-primary" : ""}`}
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("h1")}
-              title={
-                blockInsertDisabled
-                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
-                  : "Heading 1"
-              }
+              title="Heading 1"
             >
               H1
             </button>
@@ -534,12 +531,9 @@ export function QuietMarkdownEditor({
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h2 ? " kb-btn-primary" : ""}`}
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("h2")}
-              title={
-                blockInsertDisabled
-                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
-                  : "Heading 2"
-              }
+              title="Heading 2"
             >
               H2
             </button>
@@ -547,12 +541,9 @@ export function QuietMarkdownEditor({
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.h3 ? " kb-btn-primary" : ""}`}
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("h3")}
-              title={
-                blockInsertDisabled
-                  ? `Headings cannot be placed inside ${singleParagraphPlace}`
-                  : "Heading 3"
-              }
+              title="Heading 3"
             >
               H3
             </button>
@@ -600,12 +591,9 @@ export function QuietMarkdownEditor({
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.bulletList ? " kb-btn-primary" : ""}`}
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("bulletList")}
-              title={
-                blockInsertDisabled
-                  ? `Lists cannot be placed inside ${singleParagraphPlace}`
-                  : "Bullet list"
-              }
+              title="Bullet list"
             >
               List
             </button>
@@ -613,12 +601,9 @@ export function QuietMarkdownEditor({
               type="button"
               className={`kb-btn kb-btn-sm${toolbarState.taskList ? " kb-btn-primary" : ""}`}
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("taskList")}
-              title={
-                blockInsertDisabled
-                  ? `Task lists cannot be placed inside ${singleParagraphPlace}`
-                  : "Task checklist"
-              }
+              title="Task checklist"
             >
               Tasks
             </button>
@@ -626,12 +611,9 @@ export function QuietMarkdownEditor({
               type="button"
               className="kb-btn kb-btn-sm"
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("calloutNote")}
-              title={
-                blockInsertDisabled
-                  ? `Callouts cannot be placed inside ${singleParagraphPlace}`
-                  : "Insert callout"
-              }
+              title="Insert callout"
             >
               Callout
             </button>
@@ -639,12 +621,9 @@ export function QuietMarkdownEditor({
               type="button"
               className="kb-btn kb-btn-sm"
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("table")}
-              title={
-                blockInsertDisabled
-                  ? `Tables cannot be placed inside ${singleParagraphPlace}`
-                  : "Insert table"
-              }
+              title="Insert table"
             >
               Table
             </button>
@@ -652,12 +631,9 @@ export function QuietMarkdownEditor({
               type="button"
               className="kb-btn kb-btn-sm"
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("codeBlock")}
-              title={
-                blockInsertDisabled
-                  ? `Code blocks cannot be placed inside ${singleParagraphPlace}`
-                  : "Insert code block"
-              }
+              title="Insert code block"
             >
               Code
             </button>
@@ -665,12 +641,9 @@ export function QuietMarkdownEditor({
               type="button"
               className="kb-btn kb-btn-sm"
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("mathBlock")}
-              title={
-                blockInsertDisabled
-                  ? `Math blocks cannot be placed inside ${singleParagraphPlace}`
-                  : "Insert LaTeX math block"
-              }
+              title="Insert LaTeX math block"
             >
               Math
             </button>
@@ -678,12 +651,9 @@ export function QuietMarkdownEditor({
               type="button"
               className="kb-btn kb-btn-sm"
               disabled={blockInsertDisabled}
+              aria-describedby={blockInsertDisabled ? "kb-block-insert-hint" : undefined}
               onClick={() => runInsertCommand("mermaidBlock")}
-              title={
-                blockInsertDisabled
-                  ? `Diagrams cannot be placed inside ${singleParagraphPlace}`
-                  : "Insert Mermaid diagram"
-              }
+              title="Insert Mermaid diagram"
             >
               Diagram
             </button>
@@ -709,6 +679,20 @@ export function QuietMarkdownEditor({
           {editorMode === "visual" ? "Raw Markdown" : "Visual editor"}
         </button>
       </div>
+
+      {editorMode === "visual" && editor ? (
+        <div
+          id="kb-block-insert-hint"
+          className={`kb-ed-block-hint${blockInsertDisabled ? "" : " is-idle"}`}
+          role="status"
+          aria-hidden={blockInsertDisabled ? undefined : "true"}
+          data-testid="block-insert-hint"
+        >
+          {blockInsertDisabled
+            ? `Block formatting cannot be placed inside ${singleParagraphPlace}.`
+            : "Block formatting cannot be placed inside a table cell."}
+        </div>
+      ) : null}
 
       {editorMode === "visual" && editor ? (
         <div

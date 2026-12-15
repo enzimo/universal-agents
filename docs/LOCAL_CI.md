@@ -75,9 +75,12 @@ opt-in and run in no workflow, because they need Node Playwright with Chromium
 on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` (and
 `node tests/knowledge_workspace_browser_probe.mjs`) before tagging a release
 that touches Web Chat, the broker's pages, or the standalone Knowledge
-workspace. When editing `knowledge_ui/`, rebuild the committed static bundle
-and freshness manifest with `npm --prefix knowledge_ui run build` (verified in
-CI by the `knowledge-ui` job and locally by `python3 scripts/check_knowledge_bundle.py`).
+workspace. When editing `knowledge_ui/` or the shared classic-view modules it
+compiles (`assistant_gateway/onboarding_web/assets/settings_support.mjs`,
+`knowledge_page.mjs`, `knowledge_render.mjs`, `knowledge_navigation.mjs`),
+rebuild the committed static bundle and freshness manifest with
+`npm --prefix knowledge_ui run build` (verified in CI by the `knowledge-ui` job
+and locally by `python3 scripts/check_knowledge_bundle.py`).
 
 Before pushing, run the tests the change affects and the static checks locally,
 as `AGENTS.md` asks; the git hooks in `.githooks` run the personal-details check
