@@ -100,8 +100,10 @@ CONTRIBUTION_DECISIONS = {
 }
 # What a change request's body may set; everything else comes from the route or the session.
 CHANGE_FIELDS = ("title", "summary", "body", "tags", "note", "confirm_review", "base_revision", "revision", "edited")
+# Creating a new page may also supply an explicit slug (`page`, e.g. from a red link).
+CREATE_FIELDS = (*CHANGE_FIELDS, "page")
 # A decision may also name the page a proposed new page is published under (the
-# editor's Page name field); page routes take the page from the address instead.
+# editor's Page name field); existing-page routes take the page from the address instead.
 DECISION_FIELDS = (*CHANGE_FIELDS, "page")
 NOT_VALID_TEXT = (
     "Nothing was saved because the request was not valid (a value is missing, too long or of the wrong kind). "
@@ -284,7 +286,7 @@ class WebsiteKnowledgeHandlers:
 
     async def create_page(self, request: web.Request) -> web.Response:
         route = {"action": KnowledgeCommandAction.WRITE, "space": request.match_info.get("space", "")}
-        return await self._change(request, route, new_page=True)
+        return await self._change(request, route, new_page=True, allowed=CREATE_FIELDS)
 
     async def change_page(self, request: web.Request) -> web.Response:
         action = PAGE_CHANGES.get(request.match_info.get("change", ""))
@@ -533,6 +535,11 @@ class WebsiteKnowledgeHandlers:
             return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
         except (TeamCommandRefused, TeamServicesUnavailable) as exc:
             return self._not_decided(str(context.canonical_user_id or ""), payload, exc)
+        if payload.action not in KNOWLEDGE_READ_ACTIONS:
+            self.workspace_service.invalidate_health_cache(
+                person_id=str(context.canonical_user_id or ""),
+                space=str(payload.space or "") or None,
+            )
         return result
 
     def _not_decided(

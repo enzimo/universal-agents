@@ -106,7 +106,7 @@ test("preview sample page bodies pass fidelity check cleanly (C01)", () => {
   }
 });
 
-test("unmodeled block constructs survive visual edits untouched via opaque rawMarkdownBlock (C01)", () => {
+test("unmodeled block constructs survive visual edits untouched via opaque rawMarkdownBlock (C01, F8)", () => {
   const withIndentedAndHtml = [
     "# Runbook",
     "",
@@ -122,19 +122,72 @@ test("unmodeled block constructs survive visual edits untouched via opaque rawMa
 
   const check = checkVisualEditorFidelity(withIndentedAndHtml);
   assert.equal(check.safeForVisual, true);
-  assert.equal(check.preservedRawBlocks, 1);
+  assert.equal(check.preservedRawBlocks, 2);
   assert.equal(check.roundTripped, withIndentedAndHtml);
 
   // Simulate editing only the first paragraph inside the TipTap document.
   const editedDoc = structuredClone(check.doc);
   const firstPara = editedDoc.content.find(node => node.type === "paragraph");
   firstPara.content = [{ type: "text", text: "First paragraph after small typo fix." }];
-  const saved = serializeDocToMarkdown(editedDoc);
+  const checked = serializeDocChecked(editedDoc, check.sourceMap);
+  assert.equal(checked.ok, true, checked.error);
 
-  assert.ok(saved.includes("First paragraph after small typo fix."));
-  assert.ok(saved.includes("    indented_code_line()\n    second_line()"));
-  assert.ok(saved.includes("<!-- keep this operator comment -->"));
-  assert.ok(saved.includes("Final paragraph."));
+  const expected = [
+    "# Runbook",
+    "",
+    "First paragraph after small typo fix.",
+    "",
+    "    indented_code_line()",
+    "    second_line()",
+    "",
+    "<!-- keep this operator comment -->",
+    "",
+    "Final paragraph.",
+  ].join("\n");
+  assert.equal(checked.markdown, expected);
+});
+
+test("jagged tables and inline raw HTML or comments stay opaque raw blocks and never drop cells or escape tags (F8)", () => {
+  // 1. Standalone jagged table and standalone raw HTML paragraph route to Raw Markdown.
+  const standaloneJagged = "| a | b |\n| --- | --- |\n| 1 | 2 | 3 |";
+  const jaggedOnly = checkVisualEditorFidelity(standaloneJagged);
+  assert.equal(jaggedOnly.safeForVisual, false);
+  assert.ok(jaggedOnly.unmodeledConstructs.includes("jagged table"));
+
+  const standaloneInlineHtml = "Keep <!-- operator note --> and <div>box</div> intact.";
+  const htmlOnly = checkVisualEditorFidelity(standaloneInlineHtml);
+  assert.equal(htmlOnly.safeForVisual, false);
+  assert.ok(htmlOnly.unmodeledConstructs.includes("raw HTML"));
+
+  // 2. Mixed document isolates the jagged table and raw-HTML paragraph as rawMarkdownBlock
+  //    so editing another paragraph preserves both byte-for-byte without dropping cell 3 or escaping `<`.
+  const mixed = [
+    "Intro paragraph.",
+    "",
+    "| a | b |",
+    "| --- | --- |",
+    "| 1 | 2 | 3 |",
+    "",
+    "Keep <!-- operator note --> and <div>box</div> intact.",
+    "",
+    "Closing paragraph.",
+  ].join("\n");
+  const check = checkVisualEditorFidelity(mixed);
+  assert.equal(check.safeForVisual, true);
+  assert.equal(check.visualBlocks, 2);
+  assert.equal(check.preservedRawBlocks, 2);
+  assert.equal(check.doc.content[1].type, "rawMarkdownBlock");
+  assert.equal(check.doc.content[2].type, "rawMarkdownBlock");
+  assert.equal(check.roundTripped, mixed);
+
+  const edited = structuredClone(check.doc);
+  edited.content[0].content = [{ type: "text", text: "Updated intro paragraph." }];
+  const saved = serializeDocChecked(edited, check.sourceMap);
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(
+    saved.markdown,
+    mixed.replace("Intro paragraph.", "Updated intro paragraph."),
+  );
 });
 
 test("fidelity guard trips to Raw Markdown for cross-block or 100%-raw pages and isolates single unmodeled blocks (C01, C56, C61)", () => {

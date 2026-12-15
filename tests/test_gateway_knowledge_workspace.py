@@ -2123,3 +2123,306 @@ def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_sh
     problems = check_knowledge_bundle.verify_knowledge_bundle(fake_repo)
     assert any("invalid manifest path" in p and "../outside.txt" in p for p in problems), problems
     assert any("escapes repository" in p and "escape.mjs" in p for p in problems), problems
+
+
+@pytest.mark.asyncio
+async def test_export_marks_incomplete_when_pages_vanish_archive_or_merge_between_list_and_read(
+    tmp_path: Path,
+) -> None:
+    """F9: Browser ZIP export marks incomplete=true and records failed_reads if pages disappear, archive, or merge."""
+
+    # Case 1: Page vanishes (`not_found`) between LIST and READ -> failed_reads=1, incomplete=true.
+    pages_missing = [_wire_page("home"), _wire_page("vanishing-page")]
+    site_missing = _build_site(tmp_path / "f9_missing", pages=pages_missing)
+    site_missing.team.fail_reads["vanishing-page"] = {
+        "outcome": "not_found",
+        "message": "Page team/vanishing-page not found.",
+    }
+
+    async with TestClient(TestServer(site_missing.app.build_app())) as client:
+        await _signed_in(client)
+        resp_md = await client.get(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+        )
+        assert resp_md.status == 200
+        assert resp_md.headers["X-Knowledge-Export-Incomplete"] == "true"
+        assert resp_md.headers["X-Knowledge-Export-Failed-Reads"] == "1"
+        assert resp_md.headers["X-Knowledge-Export-Page-Count"] == "1"
+        with zipfile.ZipFile(io.BytesIO(await resp_md.read())) as zf:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            readme = zf.read("README.md").decode("utf-8")
+            assert manifest["incomplete"] is True
+            assert manifest["failed_reads"] == 1
+            assert "Incomplete export" in readme
+            assert "Failed reads:** 1" in readme
+            assert "1 page(s) could not be read" in readme
+
+        resp_html = await client.get(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=html&space=team"
+        )
+        assert resp_html.status == 200
+        assert resp_html.headers["X-Knowledge-Export-Incomplete"] == "true"
+        assert resp_html.headers["X-Knowledge-Export-Failed-Reads"] == "1"
+        with zipfile.ZipFile(io.BytesIO(await resp_html.read())) as zf:
+            index_html = zf.read("index.html").decode("utf-8")
+            assert "1 page(s) could not be read" in index_html
+
+    # Case 2: Page becomes archived between LIST (active) and READ (archived) -> dropped by status filter -> incomplete=true.
+    home_page = _wire_page("home")
+    archiving_page = _wire_page("archiving-page")
+    site_arch = _build_site(tmp_path / "f9_arch", pages=[home_page, archiving_page])
+    original_cmd = site_arch.team.command
+
+    async def _cmd_with_archive_on_read(kind, body, *, person_ref, request_id):
+        if kind == "knowledge.read" and body.get("page") == "archiving-page":
+            return {"outcome": "ok", "page": _wire_page("archiving-page", status="archived")}
+        return await original_cmd(kind, body, person_ref=person_ref, request_id=request_id)
+
+    site_arch.team.command = _cmd_with_archive_on_read  # type: ignore[method-assign]
+
+    async with TestClient(TestServer(site_arch.app.build_app())) as client:
+        await _signed_in(client)
+        resp = await client.get(
+            f"/api/web-chat/knowledge/export?session_key={SESSION_KEY}&format=markdown&space=team"
+        )
+        assert resp.status == 200
+        assert resp.headers["X-Knowledge-Export-Incomplete"] == "true"
+        assert resp.headers["X-Knowledge-Export-Failed-Reads"] == "0"
+        assert resp.headers["X-Knowledge-Export-Page-Count"] == "1"
+        with zipfile.ZipFile(io.BytesIO(await resp.read())) as zf:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert manifest["incomplete"] is True
+            assert manifest["failed_reads"] == 0
+
+
+@pytest.mark.asyncio
+async def test_real_handlers_create_slug_health_cache_invalidation_and_two_person_isolation(
+    tmp_path: Path,
+) -> None:
+    """F3 + F10: Live create_page keeps custom slug, writes invalidate Health cache, and personal/all isolate Alice & Bob."""
+
+    class _TwoPersonGateway(_UserTokenStatefulFakeGateway):
+        def resolve_web_user_token(self, raw_token: str):
+            users = {
+                "token_alice": ("alice", "Alice"),
+                "token_bob": ("bob", "Bob"),
+            }
+            if raw_token not in users:
+                return None
+            uid, name = users[raw_token]
+            return SimpleNamespace(user=SimpleNamespace(canonical_user_id=uid, display_name=name))
+
+    team = Team(tmp_path / "two_person_team")
+    alice = KnowledgeActor(team_id=TEAM, kind=ActorKind.PERSON, actor_id="alice", work_person_id="alice")
+    bob = KnowledgeActor(team_id=TEAM, kind=ActorKind.PERSON, actor_id="bob", work_person_id="bob")
+
+    team.service.write(
+        alice,
+        "team/home",
+        DraftInput(
+            title="Team Home",
+            page_type="reference",
+            summary="Shared entry point.",
+            tags=("overview",),
+            body="See [[rollback-plan]] when a release fails.",
+        ),
+        base_revision=0,
+    )
+    team.service.write(
+        alice,
+        "personal/alice-notes",
+        DraftInput(
+            title="Alice Private Notes",
+            page_type="reference",
+            summary="Alice only.",
+            tags=(),
+            body="Alice secret token marker and [[alice-missing-doc]] plus [[team/home]].",
+        ),
+        base_revision=0,
+    )
+    team.service.write(
+        bob,
+        "personal/bob-notes",
+        DraftInput(
+            title="Bob Private Notes",
+            page_type="reference",
+            summary="Bob only.",
+            tags=(),
+            body="Bob secret marker and [[bob-missing-doc]] plus [[team/home]].",
+        ),
+        base_revision=0,
+    )
+
+    config = _config(tmp_path / "gw")
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    store = GatewayStateStore(str(tmp_path / "gw" / "gateway.db"))
+    gateway = _TwoPersonGateway(store)
+    alice_sk = "website:web-chat:alice"
+    bob_sk = "website:web-chat:bob"
+    for sk, uid in ((alice_sk, "alice"), (bob_sk, "bob")):
+        store.create_session(
+            session_key=sk,
+            conversation_id=f"conv_{uid}",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id=uid,
+            chat_id="web-chat",
+            owner_canonical_user_id=uid,
+        )
+    gateway.knowledge = team.pages
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async def _auth_headers(client: TestClient, token: str) -> dict[str, str]:
+        resp = await client.post("/api/web-chat/auth", json={"token": token})
+        assert resp.status == 200
+        return {
+            "Origin": str(client.make_url("/")).rstrip("/"),
+            "Sec-Fetch-Site": "same-origin",
+            "X-UA-Permission-CSRF": (await resp.json())["permission_csrf_token"],
+        }
+
+    async with (
+        TestClient(TestServer(app.build_app())) as alice_client,
+        TestClient(TestServer(app.build_app())) as bob_client,
+    ):
+        alice_hdrs = await _auth_headers(alice_client, "token_alice")
+        await _auth_headers(bob_client, "token_bob")
+
+        # 1. Two-person isolation on Wiki Health for space=personal and space=all (F10).
+        a_pers = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=personal")
+        ).json()
+        b_pers = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=personal")
+        ).json()
+        assert [item["target_page"] for item in a_pers["broken_links"]] == ["alice-missing-doc"]
+        assert [item["target_page"] for item in b_pers["broken_links"]] == ["bob-missing-doc"]
+        assert "bob-notes" not in json.dumps(a_pers)
+        assert "alice-notes" not in json.dumps(b_pers)
+
+        a_all = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=all")
+        ).json()
+        b_all = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=all")
+        ).json()
+        assert sorted(item["target_page"] for item in a_all["broken_links"]) == [
+            "alice-missing-doc",
+            "rollback-plan",
+        ]
+        assert sorted(item["target_page"] for item in b_all["broken_links"]) == [
+            "bob-missing-doc",
+            "rollback-plan",
+        ]
+        assert "bob-notes" not in json.dumps(a_all)
+        assert "alice-notes" not in json.dumps(b_all)
+
+        # 2. Two-person isolation on browser Export for space=personal and space=all (F10).
+        for fmt in ("markdown", "html"):
+            a_exp = await alice_client.get(
+                f"/api/web-chat/knowledge/export?session_key={alice_sk}&space=all&format={fmt}"
+            )
+            b_exp = await bob_client.get(
+                f"/api/web-chat/knowledge/export?session_key={bob_sk}&space=all&format={fmt}"
+            )
+            assert (a_exp.status, b_exp.status) == (200, 200)
+            with zipfile.ZipFile(io.BytesIO(await a_exp.read())) as zf_a:
+                joined_a = "\n".join(zf_a.namelist())
+                assert "alice-notes" in joined_a
+                assert "bob-notes" not in joined_a
+            with zipfile.ZipFile(io.BytesIO(await b_exp.read())) as zf_b:
+                joined_b = "\n".join(zf_b.namelist())
+                assert "bob-notes" in joined_b
+                assert "alice-notes" not in joined_b
+
+        # 3. Prime team health cache for both Alice and Bob (second read is cached=True).
+        a_team_1 = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=team")
+        ).json()
+        a_team_2 = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=team")
+        ).json()
+        b_team_1 = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=team")
+        ).json()
+        assert a_team_1["cached"] is False
+        assert a_team_2["cached"] is True
+        assert [item["target_page"] for item in a_team_2["broken_links"]] == ["rollback-plan"]
+        assert b_team_1["cached"] is False
+
+        # 4. F3: Create team page with custom slug `rollback-plan` and distinct title `Emergency Rollback Guide`.
+        create_resp = await alice_client.post(
+            "/api/web-chat/knowledge/pages/team",
+            json={
+                "session_key": alice_sk,
+                "page": "rollback-plan",
+                "title": "Emergency Rollback Guide",
+                "summary": "Steps to roll back a release.",
+                "tags": ["release"],
+                "body": "Revert the tag and verify [[home]].",
+            },
+            headers=alice_hdrs,
+        )
+        assert create_resp.status == 200
+        created = (await create_resp.json())["page"]
+        assert created["page"] == "rollback-plan"
+        assert created["title"] == "Emergency Rollback Guide"
+
+        # 5. F3 guard: change_page (`.../save`) still takes slug from route and ignores body `page`.
+        save_resp = await alice_client.post(
+            "/api/web-chat/knowledge/pages/team/rollback-plan/save",
+            json={
+                "session_key": alice_sk,
+                "page": "hijacked-slug",
+                "title": "Emergency Rollback Guide",
+                "summary": "Updated steps.",
+                "tags": ["release"],
+                "body": "Revert the tag and notify [[home]].",
+                "base_revision": created["revision"],
+            },
+            headers=alice_hdrs,
+        )
+        assert save_resp.status == 200
+        assert (await save_resp.json())["page"]["page"] == "rollback-plan"
+
+        # 6. F10: Team write invalidated both Alice's and Bob's team/all Health caches immediately (no refresh=1 needed).
+        a_team_after = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=team")
+        ).json()
+        b_team_after = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=team")
+        ).json()
+        assert a_team_after["cached"] is False
+        assert a_team_after["broken_links"] == []
+        assert b_team_after["cached"] is False
+        assert b_team_after["broken_links"] == []
+
+        # 7. F10: Alice creating a personal page invalidates Alice's personal cache without evicting Bob's personal cache.
+        b_pers_cached = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=personal")
+        ).json()
+        assert b_pers_cached["cached"] is True
+
+        create_pers = await alice_client.post(
+            "/api/web-chat/knowledge/pages/personal",
+            json={
+                "session_key": alice_sk,
+                "page": "alice-missing-doc",
+                "title": "Alice Missing Doc",
+                "summary": "",
+                "tags": [],
+                "body": "Now present.",
+            },
+            headers=alice_hdrs,
+        )
+        assert create_pers.status == 200
+
+        a_pers_after = await (
+            await alice_client.get(f"/api/web-chat/knowledge/health?session_key={alice_sk}&space=personal")
+        ).json()
+        b_pers_still_cached = await (
+            await bob_client.get(f"/api/web-chat/knowledge/health?session_key={bob_sk}&space=personal")
+        ).json()
+        assert a_pers_after["cached"] is False
+        assert a_pers_after["broken_links"] == []
+        assert b_pers_still_cached["cached"] is True

@@ -35,8 +35,9 @@ export function isSafeLinkHref(rawHref) {
 /**
  * Returns true when `rawSrc` is safe for an `<img>` element under the
  * `/knowledge` CSP (`img-src 'self' data: blob:`):
- * raster base64 `data:image/*` (never SVG), local `blob:`, or relative path.
- * Rejects external `http:`/`https:` URLs and active schemes.
+ * raster base64 `data:image/*` (never SVG) or local `blob:`.
+ * Rejects root-relative/relative paths (until Phase 2 adds a dedicated media
+ * prefix), external `http:`/`https:` URLs, and active schemes (F15).
  */
 export function isSafeImageSrc(rawSrc) {
   const candidate = String(rawSrc ?? "").trim();
@@ -46,7 +47,7 @@ export function isSafeImageSrc(rawSrc) {
     return false;
   }
   const schemeMatch = SCHEME_PREFIX_RE.exec(candidate);
-  if (!schemeMatch) return true;
+  if (!schemeMatch) return false;
   const scheme = schemeMatch[1].toLowerCase();
   if (scheme === "data:") return SAFE_DATA_IMAGE_RE.test(candidate);
   if (scheme === "blob:") return SAFE_BLOB_URL_RE.test(candidate);

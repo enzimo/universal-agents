@@ -279,25 +279,51 @@ export function createKnowledgeApiClient({
     return entry.promise;
   }
 
-  async function ensureSessionKey(expectedGen = generation) {
+  function needsSessionVerification({ requireCsrf = false } = {}) {
+    return requireCsrf
+      ? !csrfToken || Boolean(boundPersonId && !sessionInfo)
+      : Boolean(boundPersonId && (!sessionInfo || !csrfToken));
+  }
+
+  async function ensureVerifiedSession({ requireCsrf = false, expectedGen = undefined } = {}) {
     assertNotPersonChanged();
-    assertGeneration(expectedGen);
+    if (expectedGen !== undefined) {
+      assertGeneration(expectedGen);
+    }
+    if (needsSessionVerification({ requireCsrf })) {
+      const refreshed = await refreshSession();
+      if (!refreshed.ok) {
+        throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+      }
+      if (expectedGen !== undefined) {
+        assertGeneration(expectedGen);
+      }
+    }
+  }
+
+  async function ensureSessionKey(expectedGen) {
+    assertNotPersonChanged();
+    const activeGen = expectedGen === undefined ? generation : expectedGen;
+    assertGeneration(activeGen);
+    if (needsSessionVerification({ requireCsrf: false })) {
+      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    }
     if (sessionKey) return sessionKey;
-    if (sessionKeyLookup && sessionKeyLookup.generation === expectedGen) {
+    if (sessionKeyLookup && sessionKeyLookup.generation === activeGen) {
       return sessionKeyLookup.promise;
     }
 
-    const lookup = { generation: expectedGen, promise: null };
+    const lookup = { generation: activeGen, promise: null };
     lookup.promise = (async () => {
       const listResp = await fetchImpl("/api/web-chat/sessions", {
         cache: "no-store",
         credentials: "same-origin",
       });
-      assertGeneration(expectedGen);
+      assertGeneration(activeGen);
       const listPayload = await parseGatewayResponse(
         listResp,
         "Unable to load Web Chat sessions.",
-        expectedGen,
+        activeGen,
       );
       const sessions = Array.isArray(listPayload.sessions) ? listPayload.sessions : [];
       const firstKey = sessions.length > 0 ? String(sessions[0]?.session_key || "").trim() : "";
@@ -310,11 +336,11 @@ export function createKnowledgeApiClient({
         method: "POST",
         credentials: "same-origin",
       });
-      assertGeneration(expectedGen);
+      assertGeneration(activeGen);
       const createdPayload = await parseGatewayResponse(
         createResp,
         "Unable to create a Web Chat session.",
-        expectedGen,
+        activeGen,
       );
       const createdKey = String(createdPayload?.session?.session_key || "").trim();
       if (!createdKey) {
@@ -421,6 +447,9 @@ export function createKnowledgeApiClient({
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assertNotPersonChanged();
       const activeGen = generation;
+      if (needsSessionVerification({ requireCsrf: false })) {
+        await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+      }
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
       const qs = new URLSearchParams({ session_key: key });
@@ -456,16 +485,12 @@ export function createKnowledgeApiClient({
 
   async function postJson(path, body = {}, fallbackMessage = "Save failed.", { signal } = {}) {
     assertNotPersonChanged();
-    if (!csrfToken) {
-      const refreshed = await refreshSession();
-      if (!refreshed.ok) {
-        throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
-      }
-    }
-
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assertNotPersonChanged();
       const activeGen = generation;
+      if (needsSessionVerification({ requireCsrf: true })) {
+        await ensureVerifiedSession({ requireCsrf: true, expectedGen: activeGen });
+      }
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
       const fetchOpts = {
@@ -510,6 +535,9 @@ export function createKnowledgeApiClient({
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assertNotPersonChanged();
       const activeGen = generation;
+      if (needsSessionVerification({ requireCsrf: false })) {
+        await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+      }
       const key = await ensureSessionKey(activeGen);
       assertGeneration(activeGen);
       const qs = new URLSearchParams({

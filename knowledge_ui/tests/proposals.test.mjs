@@ -43,9 +43,16 @@ test("formatRefusalMessage maps server refusal codes to plain-language person co
   const mergedErr = Object.assign(new Error("Merged."), {
     code: "merged",
     status: 409,
-    payload: { target_page: "team/release-guide" },
+    payload: { merged_into: "team/release-guide" },
   });
   assert.match(formatRefusalMessage(mergedErr, "Fallback"), /leads to release-guide/);
+
+  const mergedLegacyErr = Object.assign(new Error("Merged."), {
+    code: "merged",
+    status: 409,
+    payload: { target_page: "team/release-guide" },
+  });
+  assert.match(formatRefusalMessage(mergedLegacyErr, "Fallback"), /leads to release-guide/);
 });
 
 test("computeProposalFieldChanges and isProposalStale surface metadata diffs and stale revisions (C73.3)", () => {

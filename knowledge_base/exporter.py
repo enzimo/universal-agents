@@ -132,6 +132,7 @@ class ExportBundle:
     include_history: bool = False
     truncated: bool = False
     incomplete: bool = False
+    failed_reads: int = 0
     notes_per_page_limit: int | None = None
     page_limit: int | None = None
     total_available_pages: int | None = None
@@ -205,6 +206,7 @@ def build_export_manifest(bundle: ExportBundle, fmt: ExportFormat) -> dict[str, 
         "page_count": len(bundle.pages),
         "truncated": bundle.truncated,
         "incomplete": bundle.incomplete,
+        "failed_reads": bundle.failed_reads,
         "page_limit": bundle.page_limit,
         "total_available_pages": bundle.total_available_pages,
         "include_archived": bundle.include_archived,
@@ -249,7 +251,9 @@ def _render_vault_readme(bundle: ExportBundle) -> str:
         f"- **Truncated:** {'yes' if bundle.truncated else 'no'}",
     ]
     if bundle.incomplete:
-        lines.append("- **Incomplete listing:** yes")
+        lines.append("- **Incomplete export:** yes")
+    if bundle.failed_reads > 0:
+        lines.append(f"- **Failed reads:** {bundle.failed_reads}")
     if bundle.truncated:
         limit_display = bundle.page_limit if bundle.page_limit is not None else len(bundle.pages)
         total_hint = (
@@ -266,10 +270,15 @@ def _render_vault_readme(bundle: ExportBundle) -> str:
             ]
         )
     if bundle.incomplete:
+        failed_hint = (
+            f" ({bundle.failed_reads} page(s) could not be read)"
+            if bundle.failed_reads > 0
+            else ""
+        )
         lines.extend(
             [
                 "",
-                "> **Warning:** The page list changed while this export was collected, so some pages "
+                f"> **Warning:** The page list changed while this export was collected{failed_hint}, so some pages "
                 "may be missing or out of date. Run the export again or use "
                 "`assistant_cli knowledge export --config <instance_config.yaml>` for a consistent snapshot.",
             ]

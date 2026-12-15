@@ -501,6 +501,7 @@ class GatewayKnowledgeHealthAndExport:
         self._now = now_fn
         self._monotonic = monotonic_fn
         self._health_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self._health_write_epoch = 0
         self._inflight_health: dict[tuple[str, str], _InFlightHealthScan] = {}
         self._link_scan_lock = threading.Lock()
         self._link_scan_cache: OrderedDict[
@@ -612,6 +613,36 @@ class GatewayKnowledgeHealthAndExport:
         if self._inflight_health.get(cache_key) is entry and entry.task.done():
             self._inflight_health.pop(cache_key, None)
 
+    def invalidate_health_cache(
+        self,
+        *,
+        person_id: str | None = None,
+        space: str | None = None,
+    ) -> None:
+        """Invalidate cached Wiki Health snapshots affected by a Knowledge write (F10)."""
+
+        self._health_write_epoch += 1
+        normalized_space = (space or "").strip().lower()
+        normalized_person = (person_id or "").strip()
+        to_drop = [
+            key
+            for key in self._health_cache
+            if (
+                (
+                    normalized_space == "personal"
+                    and key[0] == normalized_person
+                    and key[1] in {"personal", "all"}
+                )
+                or (normalized_space == "team" and key[1] in {"team", "all"})
+                or (
+                    not normalized_space
+                    and (not normalized_person or key[0] == normalized_person or key[1] in {"team", "all"})
+                )
+            )
+        ]
+        for key in to_drop:
+            self._health_cache.pop(key, None)
+
     async def health(
         self,
         context: GatewayRouteContextV1,
@@ -630,6 +661,7 @@ class GatewayKnowledgeHealthAndExport:
             if cached is not None:
                 return cached
 
+        epoch_before = self._health_write_epoch
         entry = self._acquire_health_scan(cache_key, context, space=space)
         try:
             report = await asyncio.shield(entry.task)
@@ -640,7 +672,7 @@ class GatewayKnowledgeHealthAndExport:
             self._release_health_scan(cache_key, entry)
             raise
         self._release_health_scan(cache_key, entry)
-        if not report["partial"]:
+        if not report["partial"] and self._health_write_epoch == epoch_before:
             self._store_health_cache(cache_key, report)
         return {**report, "cached": False}
 
@@ -702,6 +734,11 @@ class GatewayKnowledgeHealthAndExport:
             deduped_details = [
                 page for page in _deduplicate_details(details) if page.status in allowed_statuses
             ]
+            incomplete = (
+                listed.incomplete
+                or failed_reads > 0
+                or len(deduped_details) != len(listed.summaries)
+            )
             redirects: dict[PageTarget, PageTarget] = {}
             if not listed.truncated:
                 redirects = await self._resolve_export_redirects(
@@ -725,7 +762,8 @@ class GatewayKnowledgeHealthAndExport:
                 include_notes=include_notes,
                 include_history=False,
                 truncated=listed.truncated,
-                incomplete=listed.incomplete,
+                incomplete=incomplete,
+                failed_reads=failed_reads,
                 notes_per_page_limit=OPEN_NOTES_READ_LIMIT if include_notes else None,
                 page_limit=self._export_max_pages,
                 total_available_pages=listed.total_available,
@@ -755,7 +793,7 @@ class GatewayKnowledgeHealthAndExport:
                 page_limit=self._export_max_pages,
                 total_available_pages=listed.total_available,
                 failed_reads=failed_reads,
-                incomplete=listed.incomplete,
+                incomplete=incomplete,
             )
         finally:
             if not slot_deferred:

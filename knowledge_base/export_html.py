@@ -86,7 +86,7 @@ def is_safe_export_url(url: str) -> bool:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
         return False
-    if candidate.startswith("//"):
+    if candidate.startswith(("//", "/\\", "\\")):
         return False
     parsed = urlsplit(candidate)
     if not parsed.scheme:
@@ -599,9 +599,14 @@ def _render_manifest_banner(bundle: ExportBundle) -> str:
             "</div>"
         )
     if bundle.incomplete:
+        failed_hint = (
+            f" ({bundle.failed_reads} page(s) could not be read)"
+            if bundle.failed_reads > 0
+            else ""
+        )
         banner += (
             '<div class="truncation-notice" role="status">'
-            "The page list changed while this export was collected, so some pages may be missing or out of date. "
+            f"The page list changed while this export was collected{failed_hint}, so some pages may be missing or out of date. "
             "Run the export again or use the offline CLI exporter (<code>assistant_cli knowledge export</code>) "
             "for a consistent snapshot."
             "</div>"

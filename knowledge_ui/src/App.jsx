@@ -58,6 +58,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   const [subMode, setSubMode] = useState("read"); // "read" | "history" | "edit" | "create"
   const [createSeed, setCreateSeed] = useState(null);
+  const [createSeedSeq, setCreateSeedSeq] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
 
@@ -71,6 +72,33 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const previewCacheRef = useRef(new Map());
   const editorDirtyRef = useRef(false);
   const currentUrlRef = useRef(formatLocationUrl(initialLoc));
+  const subModeRef = useRef(subMode);
+  subModeRef.current = subMode;
+  const activeNavRef = useRef({
+    view: initialLoc.view,
+    space: initialLoc.space,
+    slug: initialLoc.page,
+    revision: initialLoc.revision,
+  });
+  activeNavRef.current = { view, space, slug: selectedSlug, revision: selectedRevision };
+  const navTokenRef = useRef(0);
+  const latestActionRef = useRef(0);
+
+  const markNavigation = useCallback(nextNav => {
+    navTokenRef.current += 1;
+    latestActionRef.current += 1;
+    activeNavRef.current = nextNav;
+    setActionBusy(false);
+  }, []);
+
+  const isSameActiveArticle = useCallback((navToken, targetSpace, targetSlug) => {
+    return (
+      navTokenRef.current === navToken &&
+      activeNavRef.current.view === "article" &&
+      activeNavRef.current.space === targetSpace &&
+      activeNavRef.current.slug === targetSlug
+    );
+  }, []);
 
   const handleEditorDirtyChange = useCallback(dirty => {
     editorDirtyRef.current = Boolean(dirty);
@@ -88,8 +116,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     if (info?.reason === "person_changed") {
       // Unmount the entire workspace immediately so no views, topbar name,
       // proposal lists, or background timers survive an account switch (C69, C72).
+      navTokenRef.current += 1;
+      latestActionRef.current += 1;
       previewCacheRef.current.clear();
       editorDirtyRef.current = false;
+      setActionBusy(false);
       setSessionBanner(null);
       setPage(null);
       setDirPages([]);
@@ -187,15 +218,24 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       }
       const next = parseLocationState(window.location.search);
       currentUrlRef.current = formatLocationUrl(next);
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({
+        view: next.view,
+        space: next.space,
+        slug: next.page,
+        revision: next.revision,
+      });
       setView(next.view);
       setSpace(next.space);
       setSelectedSlug(next.page);
       setSelectedRevision(next.revision);
       setSubMode("read");
+      if (wasCreate) setPageTick(t => t + 1);
     }
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [confirmDiscardDraft]);
+  }, [confirmDiscardDraft, markNavigation]);
 
   const pushUrl = useCallback((next, { replace = false } = {}) => {
     const url = formatLocationUrl(next);
@@ -257,10 +297,10 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     };
   }, [bootState.status, apiClient, space, dirStatus, dirQuery, dirOffset, listTick]);
 
-  // Load current article
+  // Load current article (subMode intentionally excluded so entering Edit never refetches and flips isDirty, F6).
   useEffect(() => {
     if (bootState.status !== "ready" || view !== "article") return undefined;
-    if (subMode === "create") return undefined;
+    if (subModeRef.current === "create") return undefined;
     const ac = new AbortController();
     setLoadingPage(true);
     setPageError("");
@@ -288,7 +328,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         if (!ac.signal.aborted) setLoadingPage(false);
       });
     return () => ac.abort();
-  }, [bootState.status, apiClient, view, space, selectedSlug, selectedRevision, subMode, pageTick]);
+  }, [bootState.status, apiClient, view, space, selectedSlug, selectedRevision, pageTick]);
 
   const headings = useMemo(() => {
     if (view !== "article" || subMode !== "read" || !page?.body) return [];
@@ -322,15 +362,19 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const nextSlug = String(targetSlug || "home").trim() || "home";
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({ view: "article", space: nextSpace, slug: nextSlug, revision });
       setView("article");
       setSpace(nextSpace);
       setSelectedSlug(nextSlug);
       setSelectedRevision(revision);
       setSubMode("read");
       setStatusNotice("");
+      if (wasCreate) setPageTick(t => t + 1);
       pushUrl({ view: "article", space: nextSpace, page: nextSlug, revision });
     },
-    [pushUrl, confirmDiscardDraft],
+    [pushUrl, confirmDiscardDraft, markNavigation],
   );
 
   const openCreateMissingPage = useCallback(
@@ -338,6 +382,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const cleanSlug = String(targetSlug || "").trim();
+      subModeRef.current = "create";
+      markNavigation({ view: "article", space: nextSpace, slug: cleanSlug, revision: null });
       setView("article");
       setSpace(nextSpace);
       setCreateSeed({
@@ -345,10 +391,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         title: cleanSlug === "home" ? "Home" : titleFromSlug(cleanSlug),
         body: "",
       });
+      setCreateSeedSeq(s => s + 1);
       setSubMode("create");
       setStatusNotice("");
     },
-    [confirmDiscardDraft],
+    [confirmDiscardDraft, markNavigation],
   );
 
   const handleSelectSpace = useCallback(
@@ -365,79 +412,109 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const handleSelectView = useCallback(
     nextView => {
       if (!confirmDiscardDraft()) return;
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({ view: nextView, space, slug: selectedSlug, revision: null });
       setView(nextView);
       setSubMode("read");
       setStatusNotice("");
+      if (wasCreate && nextView === "article") setPageTick(t => t + 1);
       pushUrl({ view: nextView, space, page: selectedSlug, revision: null });
     },
-    [pushUrl, space, selectedSlug, confirmDiscardDraft],
+    [pushUrl, space, selectedSlug, confirmDiscardDraft, markNavigation],
   );
 
   const handleArchive = useCallback(async () => {
     if (!page) return;
+    const navToken = navTokenRef.current;
+    const targetSpace = page.space;
+    const targetSlug = page.page;
+    const targetTitle = page.title;
+    const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
     try {
-      const res = await apiClient.archivePage(page.space, page.page, {
+      const res = await apiClient.archivePage(targetSpace, targetSlug, {
         base_revision: page.revision,
       });
-      if (res?.page) setPage(res.page);
       setListTick(t => t + 1);
-      setStatusNotice(`Archived "${page.title}".`);
+      if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
+      if (res?.page) setPage(res.page);
+      setStatusNotice(`Archived "${targetTitle}".`);
     } catch (err) {
-      setPageError(formatRefusalMessage(err, "The page was not archived."));
+      if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+        setPageError(formatRefusalMessage(err, "The page was not archived."));
+      }
     } finally {
-      setActionBusy(false);
+      if (latestActionRef.current === actionId) setActionBusy(false);
     }
-  }, [apiClient, page]);
+  }, [apiClient, page, isSameActiveArticle]);
 
   const handleRestore = useCallback(async () => {
     if (!page) return;
+    const isHistorical =
+      Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+    if (isHistorical) return;
+    const navToken = navTokenRef.current;
+    const targetSpace = page.space;
+    const targetSlug = page.page;
+    const targetTitle = page.title;
+    const actionId = ++latestActionRef.current;
     setActionBusy(true);
     setPageError("");
     try {
-      const res = await apiClient.savePage(page.space, page.page, {
+      const res = await apiClient.savePage(targetSpace, targetSlug, {
         title: page.title,
         summary: page.summary || "",
         tags: page.tags || [],
         body: page.body || "",
         base_revision: page.revision,
       });
+      setListTick(t => t + 1);
+      if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
       if (res?.page) setPage(res.page);
       setDirStatus("active");
-      setListTick(t => t + 1);
-      setStatusNotice(`Restored "${page.title}".`);
+      setStatusNotice(`Restored "${targetTitle}".`);
     } catch (err) {
-      setPageError(formatRefusalMessage(err, "The page was not restored."));
+      if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+        setPageError(formatRefusalMessage(err, "The page was not restored."));
+      }
     } finally {
-      setActionBusy(false);
+      if (latestActionRef.current === actionId) setActionBusy(false);
     }
-  }, [apiClient, page]);
+  }, [apiClient, page, isSameActiveArticle]);
 
   const handleRevert = useCallback(
     async targetRevision => {
       if (!page) return;
+      const navToken = navTokenRef.current;
+      const targetSpace = page.space;
+      const targetSlug = page.page;
+      const actionId = ++latestActionRef.current;
       setActionBusy(true);
       setPageError("");
       try {
-        const res = await apiClient.revertPage(page.space, page.page, {
+        const res = await apiClient.revertPage(targetSpace, targetSlug, {
           revision: targetRevision,
           base_revision: page.revision,
         });
+        setListTick(t => t + 1);
+        if (!isSameActiveArticle(navToken, targetSpace, targetSlug)) return;
         const nextPage = res?.page || page;
         setPage(nextPage);
         setSelectedRevision(null);
         setSubMode("read");
-        setListTick(t => t + 1);
         pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
         setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
       } catch (err) {
-        setPageError(formatRefusalMessage(err, "The page was not reverted."));
+        if (isSameActiveArticle(navToken, targetSpace, targetSlug)) {
+          setPageError(formatRefusalMessage(err, "The page was not reverted."));
+        }
       } finally {
-        setActionBusy(false);
+        if (latestActionRef.current === actionId) setActionBusy(false);
       }
     },
-    [apiClient, page, pushUrl],
+    [apiClient, page, pushUrl, isSameActiveArticle],
   );
 
   const handleDownloadExport = useCallback(
@@ -466,8 +543,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         if (result.truncated) {
           notes.push(`Truncated to ${result.pageLimit} of ${result.totalAvailable} pages.`);
         }
-        if (result.incomplete) {
-          notes.push("Some pages changed while exporting.");
+        if (result.incomplete || result.failedReads > 0) {
+          notes.push(
+            result.failedReads > 0
+              ? `Some pages changed while exporting (${result.failedReads} could not be read).`
+              : "Some pages changed while exporting.",
+          );
         }
         setExportNotice(notes.join(" "));
       } catch (err) {
@@ -663,6 +744,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             />
           ) : subMode === "create" || subMode === "edit" ? (
             <PageEditorShell
+              key={
+                subMode === "create"
+                  ? `create:${space}:${createSeed?.slug || ""}:${createSeedSeq}`
+                  : `edit:${page?.space || space}:${page?.page || selectedSlug}:${page?.revision ?? 0}`
+              }
               mode={subMode}
               space={space}
               theme={prefs.theme}
@@ -671,22 +757,33 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               VisualEditorComponent={VisualEditorComponent}
               onDirtyChange={handleEditorDirtyChange}
               onSaved={savedPage => {
+                const nextSpace = savedPage.space || space;
+                subModeRef.current = "read";
+                markNavigation({
+                  view: "article",
+                  space: nextSpace,
+                  slug: savedPage.page,
+                  revision: null,
+                });
                 setSessionBanner(null);
                 setPage(savedPage);
-                setSpace(savedPage.space || space);
+                setSpace(nextSpace);
                 setSelectedSlug(savedPage.page);
                 setSelectedRevision(null);
                 setSubMode("read");
                 setListTick(t => t + 1);
                 setStatusNotice(`Saved "${savedPage.title}".`);
                 pushUrl(
-                  { view: "article", space: savedPage.space || space, page: savedPage.page, revision: null },
+                  { view: "article", space: nextSpace, page: savedPage.page, revision: null },
                   { replace: subMode === "edit" },
                 );
               }}
               onCancel={() => {
+                const wasCreate = subModeRef.current === "create";
+                subModeRef.current = "read";
                 setSubMode("read");
                 setCreateSeed(null);
+                if (wasCreate) setPageTick(t => t + 1);
               }}
             />
           ) : subMode === "history" && page ? (
@@ -737,13 +834,31 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
               onCreateMissingPage={openCreateMissingPage}
               onEdit={() => setSubMode("edit")}
-              onOpenHistory={() => setSubMode("history")}
+              onOpenHistory={() => {
+                if (selectedRevision !== null) {
+                  setSelectedRevision(null);
+                  pushUrl(
+                    { view: "article", space, page: selectedSlug, revision: null },
+                    { replace: true },
+                  );
+                }
+                setSubMode("history");
+              }}
               onArchive={handleArchive}
               onRestore={handleRestore}
               onRevertToShown={handleRevert}
               onRefresh={() => setPageTick(t => t + 1)}
               onOpenProposals={() => handleSelectView("proposals")}
-              onNoteAdded={updated => setPage(updated)}
+              onNoteAdded={updated => {
+                if (
+                  updated &&
+                  activeNavRef.current.view === "article" &&
+                  activeNavRef.current.space === updated.space &&
+                  activeNavRef.current.slug === updated.page
+                ) {
+                  setPage(updated);
+                }
+              }}
               actionBusy={actionBusy}
             />
           )}

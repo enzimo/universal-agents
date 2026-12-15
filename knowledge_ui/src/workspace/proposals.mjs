@@ -28,8 +28,9 @@ export {
  */
 export function formatRefusalMessage(error, fallbackMessage) {
   const code = String(error?.code || "").trim();
-  if (code === "merged" && error?.payload?.target_page) {
-    return mergedText(error.payload.target_page);
+  const mergedInto = error?.payload?.merged_into || error?.payload?.target_page;
+  if (code === "merged" && mergedInto) {
+    return mergedText(mergedInto);
   }
   if (code === "review_required") {
     return TEXT.REVIEW;

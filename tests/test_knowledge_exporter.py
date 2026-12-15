@@ -5,6 +5,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import io
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -1742,3 +1743,74 @@ def test_static_html_data_images_use_placeholder_and_unfinished_footnotes_render
     )
     assert "[^" * 2_000 in unfinished
     assert "<sup " not in unfinished
+
+
+def test_is_safe_export_url_rejects_backslash_prefixes() -> None:
+    """F15: Static HTML URL allowlist rejects protocol-relative and backslash-prefixed URLs."""
+
+    assert is_safe_export_url("https://example.test/docs") is True
+    assert is_safe_export_url("pages/team/home.html") is True
+    assert is_safe_export_url("//evil.example/x") is False
+    assert is_safe_export_url("/\\evil.example/x") is False
+    assert is_safe_export_url("\\evil.example/x") is False
+    assert is_safe_export_url("\\\\evil.example\\share") is False
+
+
+def test_overwrite_retains_backup_on_concurrent_user_note_and_carries_latest_obsidian(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F11: --overwrite copies .obsidian after the swap and keeps backup when a note appears during staging."""
+
+    import knowledge_base.export_offline as offline_mod
+
+    vault_dir = tmp_path / "vault"
+    initial_files = {"team/home.md": b"# Home v1\n", "README.md": b"v1\n"}
+    offline_mod.write_export_directory(initial_files, vault_dir, overwrite=False)
+
+    obs_dir = vault_dir / ".obsidian"
+    obs_dir.mkdir(mode=0o700)
+    (obs_dir / "workspace.json").write_text('{"state": "before-staging"}', encoding="utf-8")
+
+    # Case 1: Only .obsidian/workspace.json changes during staging -> latest .obsidian copied, backup removed.
+    real_write = offline_mod._write_staged_file
+    injected = {"done": False}
+
+    def _update_obsidian_mid_staging(root: Path, parts: tuple[str, ...], content: bytes) -> None:
+        real_write(root, parts, content)
+        if not injected["done"] and parts == ("team", "home.md"):
+            injected["done"] = True
+            (obs_dir / "workspace.json").write_text('{"state": "updated-during-staging"}', encoding="utf-8")
+
+    monkeypatch.setattr(offline_mod, "_write_staged_file", _update_obsidian_mid_staging)
+    offline_mod.write_export_directory({"team/home.md": b"# Home v2\n", "README.md": b"v2\n"}, vault_dir, overwrite=True)
+    monkeypatch.undo()
+
+    assert (vault_dir / "team" / "home.md").read_text(encoding="utf-8") == "# Home v2\n"
+    assert (vault_dir / ".obsidian" / "workspace.json").read_text(encoding="utf-8") == '{"state": "updated-during-staging"}'
+    leftover_backups = [p for p in tmp_path.iterdir() if ".ua-export-old-" in p.name]
+    assert leftover_backups == []
+
+    # Case 2: User adds a new note AND Obsidian updates workspace.json during staging -> backup kept + warned!
+    injected_note = {"done": False}
+
+    def _add_note_mid_staging(root: Path, parts: tuple[str, ...], content: bytes) -> None:
+        real_write(root, parts, content)
+        if not injected_note["done"] and parts == ("team", "home.md"):
+            injected_note["done"] = True
+            (vault_dir / "my-unsaved-note.md").write_text("Important user draft", encoding="utf-8")
+            (vault_dir / ".obsidian" / "workspace.json").write_text('{"state": "latest-v3"}', encoding="utf-8")
+
+    monkeypatch.setattr(offline_mod, "_write_staged_file", _add_note_mid_staging)
+    with caplog.at_level(logging.WARNING, logger="knowledge_base.export_offline"):
+        offline_mod.write_export_directory(
+            {"team/home.md": b"# Home v3\n", "README.md": b"v3\n"}, vault_dir, overwrite=True
+        )
+    monkeypatch.undo()
+
+    assert (vault_dir / "team" / "home.md").read_text(encoding="utf-8") == "# Home v3\n"
+    assert (vault_dir / ".obsidian" / "workspace.json").read_text(encoding="utf-8") == '{"state": "latest-v3"}'
+    backups = [p for p in tmp_path.iterdir() if ".ua-export-old-" in p.name]
+    assert len(backups) == 1
+    assert (backups[0] / "my-unsaved-note.md").read_text(encoding="utf-8") == "Important user draft"
+    assert "knowledge_export_backup_retained" in caplog.text
+    assert "my-unsaved-note.md" in caplog.text

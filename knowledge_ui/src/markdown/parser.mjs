@@ -294,9 +294,9 @@ function taskListCoreRule(state) {
   }
 }
 
-export function createMarkdownParser({ blockOnly = false, permissiveLinks = false } = {}) {
+export function createMarkdownParser({ blockOnly = false, permissiveLinks = false, html = false } = {}) {
   const md = new MarkdownIt("commonmark", {
-    html: false,
+    html: Boolean(html),
     linkify: false,
     typographer: false,
     maxNesting: MARKDOWN_MAX_NESTING,
@@ -326,6 +326,28 @@ export function createMarkdownParser({ blockOnly = false, permissiveLinks = fals
 export const markdownParser = createMarkdownParser();
 const blockOnlyParser = createMarkdownParser({ blockOnly: true });
 const permissiveLinkParser = createMarkdownParser({ permissiveLinks: true });
+const htmlDetectParser = createMarkdownParser({ html: true });
+
+/**
+ * Returns true when `blockRaw` contains CommonMark raw HTML or HTML comments
+ * (block-level or inline) outside code/math spans so the visual editor keeps
+ * the block verbatim as an opaque `rawMarkdownBlock` instead of silently
+ * escaping `<tag>` or `<!-- comment -->` on edit (F8).
+ */
+export function blockContainsRawHtml(blockRaw) {
+  const raw = String(blockRaw ?? "");
+  if (!raw.includes("<")) return false;
+  const tokens = htmlDetectParser.parse(raw, {});
+  for (const tok of tokens) {
+    if (tok.type === "html_block") return true;
+    if (tok.type === "inline" && Array.isArray(tok.children)) {
+      for (const child of tok.children) {
+        if (child.type === "html_inline") return true;
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Returns true when `blockRaw` contains a CommonMark link, autolink, or image

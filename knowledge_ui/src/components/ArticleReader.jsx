@@ -43,10 +43,22 @@ export function ArticleReader({
   const [hoverCard, setHoverCard] = useState(null);
   const hoverAbortRef = useRef(null);
   const hoverTimerRef = useRef(null);
+  const activePageKeyRef = useRef("");
+  const mountedRef = useRef(true);
+  activePageKeyRef.current = page ? `${page.space}/${page.page}` : "";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setConfirmArchive(false);
     setConfirmRevert(false);
+    setNoteText("");
+    setNoteBusy(false);
     setNoteError("");
     setNoteFlags([]);
     setNoteNeedsConfirm(false);
@@ -197,6 +209,7 @@ export function ArticleReader({
   async function submitNote(confirmReview = false) {
     const trimmed = noteText.trim();
     if (!trimmed) return;
+    const submittedKey = `${page.space}/${page.page}`;
     setNoteBusy(true);
     setNoteError("");
     try {
@@ -204,18 +217,22 @@ export function ArticleReader({
         note: trimmed,
         confirm_review: confirmReview,
       });
+      if (!mountedRef.current || activePageKeyRef.current !== submittedKey) return;
       setNoteText("");
       setNoteFlags([]);
       setNoteNeedsConfirm(false);
       if (res?.page) onNoteAdded?.(res.page);
     } catch (err) {
+      if (!mountedRef.current || activePageKeyRef.current !== submittedKey) return;
       const code = err?.code || "";
       const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
       setNoteError(formatRefusalMessage(err, "The note was not added."));
       setNoteFlags(Array.isArray(flags) ? flags : []);
       setNoteNeedsConfirm(code === "review_required");
     } finally {
-      setNoteBusy(false);
+      if (mountedRef.current && activePageKeyRef.current === submittedKey) {
+        setNoteBusy(false);
+      }
     }
   }
 
@@ -229,16 +246,22 @@ export function ArticleReader({
 
       {isArchived ? (
         <div className="kb-banner kb-banner-warn" role="status">
-          <span>This page is archived. Restore it to make edits again.</span>
-          <button
-            type="button"
-            className="kb-btn kb-btn-primary kb-btn-sm"
-            disabled={actionBusy}
-            onClick={onRestore}
-            data-testid="restore-page-btn"
-          >
-            {actionBusy ? "Restoring…" : "Restore"}
-          </button>
+          <span>
+            {isHistorical
+              ? "This page is archived. View the current revision to restore it."
+              : "This page is archived. Restore it to make edits again."}
+          </span>
+          {!isHistorical ? (
+            <button
+              type="button"
+              className="kb-btn kb-btn-primary kb-btn-sm"
+              disabled={actionBusy}
+              onClick={onRestore}
+              data-testid="restore-page-btn"
+            >
+              {actionBusy ? "Restoring…" : "Restore"}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

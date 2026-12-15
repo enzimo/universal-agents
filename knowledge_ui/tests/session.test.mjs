@@ -612,3 +612,85 @@ test("onSessionRestored fires when a read or refresh succeeds after 401 and re-a
   await assert.rejects(() => client.counts(), err => err.status === 401);
   assert.equal(unauthorizedCount, 2);
 });
+
+test("cross-tab account switch after 401 expiry blocks counts, reads, exports, and session-key lookup with person_changed (F1)", async () => {
+  const cases = [
+    { name: "counts", invoke: client => client.counts() },
+    { name: "readPage", invoke: client => client.readPage("personal", "notes") },
+    { name: "downloadExport", invoke: client => client.downloadExport({ format: "markdown", space: "personal" }) },
+    { name: "ensureSessionKey", invoke: client => client.ensureSessionKey() },
+  ];
+
+  for (const scenario of cases) {
+    let signedIn = true;
+    let activePerson = "person-alice";
+    let activeCsrf = "csrf-alice";
+    let activeThread = "web:alice";
+    const unauthorized = [];
+    const postSwitchUrls = [];
+
+    const client = createKnowledgeApiClient({
+      onUnauthorized: info => unauthorized.push(info),
+      fetchImpl: async url => {
+        if (activePerson === "person-bob") {
+          postSwitchUrls.push(url);
+        }
+        if (url === "/api/web-chat/session") {
+          if (!signedIn) {
+            return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+          }
+          return jsonResponse({
+            canonical_user_id: activePerson,
+            display_name: activePerson === "person-alice" ? "Alice" : "Bob",
+            user_bound: true,
+            permission_csrf_token: activeCsrf,
+          });
+        }
+        if (url === "/api/web-chat/knowledge/access") {
+          return jsonResponse({ status: "ok", enabled: true });
+        }
+        if (url === "/api/web-chat/sessions") {
+          if (!signedIn) return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+          return jsonResponse({ sessions: [{ session_key: activeThread }] });
+        }
+        if (!signedIn) {
+          return new Response("Expired", { status: 401, headers: { "Content-Type": "text/plain" } });
+        }
+        if (url.startsWith("/api/web-chat/knowledge/export?")) {
+          return new Response(new Uint8Array([80, 75, 5, 6]), { status: 200 });
+        }
+        return jsonResponse({ status: "ok", pending_proposals: 99, page: { space: "personal", page: "notes", body: "Bob private" } });
+      },
+    });
+
+    const boot = await client.bootstrap();
+    assert.equal(boot.status, "ready");
+
+    // 1. Alice's session expires (401 clears sessionInfo/csrfToken/sessionKey while keeping boundPersonId).
+    signedIn = false;
+    await assert.rejects(() => client.counts(), err => err.status === 401);
+    assert.equal(unauthorized.length, 1);
+    assert.equal(unauthorized[0].reason, "session_expired");
+
+    // 2. Bob signs into Web Chat in another tab.
+    signedIn = true;
+    activePerson = "person-bob";
+    activeCsrf = "csrf-bob";
+    activeThread = "web:bob";
+
+    // 3. Any read, export, counts poll, or session-key lookup MUST verify /api/web-chat/session first
+    //    and reject with person_changed without ever touching /api/web-chat/sessions or Bob's data.
+    await assert.rejects(
+      () => scenario.invoke(client),
+      err => err.status === 403 && err.code === "person_changed",
+      `Expected person_changed for ${scenario.name}`,
+    );
+    assert.deepEqual(
+      postSwitchUrls,
+      ["/api/web-chat/session"],
+      `Expected only /api/web-chat/session after switch for ${scenario.name}, saw: ${postSwitchUrls.join(", ")}`,
+    );
+    assert.equal(unauthorized.length, 2);
+    assert.equal(unauthorized[1].reason, "person_changed");
+  }
+});

@@ -21,11 +21,12 @@
 import {
   MARKDOWN_MAX_NESTING,
   blockContainsDisallowedLink,
+  blockContainsRawHtml,
   markdownParser,
   tokenizeMarkdown,
 } from "./parser.mjs";
 import { isSafeLinkHref } from "./urls.mjs";
-import { hasOddPrecedingBackslashes, matchInlineMathEnd } from "./wikilinks.mjs";
+import { escapeWikilinkPipesInLine, hasOddPrecedingBackslashes, matchInlineMathEnd } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
 const ASCII_PUNCT_RE = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
@@ -468,8 +469,41 @@ function isListTight(tokens, openIndex, closeIndex) {
   return true;
 }
 
+function countTableRowCells(rawLine) {
+  let line = escapeWikilinkPipesInLine(String(rawLine ?? "")).trim();
+  while (line.startsWith(">")) {
+    line = line.slice(1).trimStart();
+  }
+  const result = [];
+  let pos = 0;
+  const max = line.length;
+  let isEscaped = false;
+  let lastPos = 0;
+  let current = "";
+  while (pos < max) {
+    const ch = line.charCodeAt(pos);
+    if (ch === 0x7c) {
+      if (!isEscaped) {
+        result.push(current + line.substring(lastPos, pos));
+        current = "";
+        lastPos = pos + 1;
+      } else {
+        current += line.substring(lastPos, pos - 1);
+        lastPos = pos;
+      }
+    }
+    isEscaped = ch === 0x5c ? !isEscaped : false;
+    pos += 1;
+  }
+  result.push(current + line.substring(lastPos));
+  if (result.length > 0 && result[0] === "") result.shift();
+  if (result.length > 0 && result[result.length - 1] === "") result.pop();
+  return result.length;
+}
+
 function parseTableTokens(tokens, start, end, ctx) {
   const rows = [];
+  const rowLines = [];
   let idx = start + 1;
   while (idx < end) {
     const tok = tokens[idx];
@@ -498,10 +532,23 @@ function parseTableTokens(tokens, start, end, ctx) {
         cellIdx += 1;
       }
       rows.push({ type: "tableRow", content: cells });
+      rowLines.push(rowLine);
       idx = trClose + 1;
       continue;
     }
     idx += 1;
+  }
+  const headerColCount = rows[0]?.content.length ?? 0;
+  if (headerColCount > 0 && Array.isArray(ctx.sourceLines)) {
+    for (const rowLine of rowLines) {
+      if (rowLine !== null && rowLine >= 0 && rowLine < ctx.sourceLines.length) {
+        const rawCellCount = countTableRowCells(ctx.sourceLines[rowLine]);
+        if (rawCellCount !== headerColCount) {
+          ctx.unmodeledConstructs.add("jagged table");
+          break;
+        }
+      }
+    }
   }
   return { type: "table", content: rows };
 }
@@ -2353,6 +2400,9 @@ export function checkVisualEditorFidelity(markdown) {
     if (!isRaw) {
       if (blockContainsDisallowedLink(originalRaw)) {
         blockCtx.unmodeledConstructs.add("link with an address the editor cannot keep");
+      }
+      if (blockContainsRawHtml(originalRaw)) {
+        blockCtx.unmodeledConstructs.add("raw HTML");
       }
       const hasNestedRaw = blockCtx.preservedRawBlocks > 0;
       const canEditVisually =

@@ -72,6 +72,7 @@ class ExportResult:
 class _ExistingTargetPlan:
     replace_existing: bool
     preserve_obsidian: bool
+    had_marker: bool = False
 
 
 def _selected_spaces(space: ExportSpace) -> tuple[KnowledgeSpace, ...]:
@@ -433,7 +434,7 @@ def _check_directory_target(output_dir: Path, *, overwrite: bool) -> _ExistingTa
             f"Refusing --overwrite on {output_dir}: found files not created by the knowledge exporter "
             f"({sample}{extra}). Move those files out or choose a new output folder."
         )
-    return _ExistingTargetPlan(replace_existing=True, preserve_obsidian=has_obsidian)
+    return _ExistingTargetPlan(replace_existing=True, preserve_obsidian=has_obsidian, had_marker=True)
 
 
 def _write_staged_file(root: Path, parts: tuple[str, ...], content: bytes) -> None:
@@ -458,41 +459,36 @@ def _write_staged_file(root: Path, parts: tuple[str, ...], content: bytes) -> No
             os.close(fd)
 
 
-def _read_regular_file_nofollow(path: str) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            return handle.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-def _copy_obsidian_dir_recursive(current_src: Path, staging_root: Path, rel_parts: tuple[str, ...]) -> None:
-    dest_dir = staging_root.joinpath(*rel_parts)
+def _copy_obsidian_dir_recursive(backup_root: Path, dest_root: Path, rel_parts: tuple[str, ...]) -> None:
+    dest_dir = dest_root.joinpath(*rel_parts)
     if not dest_dir.exists():
         os.mkdir(dest_dir, _DIR_MODE)
         os.chmod(dest_dir, _DIR_MODE)
-    with os.scandir(current_src) as entries:
-        for entry in entries:
-            if entry.is_symlink():
+    dir_fd = safe_open.open_directory(backup_root, rel_parts)
+    try:
+        entries = sorted(os.listdir(dir_fd))
+        for name in entries:
+            child_stat = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(child_stat.st_mode):
                 raise KnowledgeExportError(
-                    f"Refusing to carry over symbolic link inside {_OBSIDIAN_DIRNAME}: {entry.name}"
+                    f"Refusing to carry over symbolic link inside {_OBSIDIAN_DIRNAME}: {name}"
                 )
-            if _is_ignored_os_metadata_file(entry):
+            if not stat.S_ISDIR(child_stat.st_mode) and name.lower() in _IGNORED_OS_METADATA_FILES:
                 continue
-            child_parts = (*rel_parts, entry.name)
-            if entry.is_dir(follow_symlinks=False):
-                _copy_obsidian_dir_recursive(Path(entry.path), staging_root, child_parts)
-            elif entry.is_file(follow_symlinks=False):
-                _write_staged_file(staging_root, child_parts, _read_regular_file_nofollow(entry.path))
+            child_parts = (*rel_parts, name)
+            if stat.S_ISDIR(child_stat.st_mode):
+                _copy_obsidian_dir_recursive(backup_root, dest_root, child_parts)
+            elif stat.S_ISREG(child_stat.st_mode):
+                data = safe_open.read_bytes(backup_root, child_parts)
+                _write_staged_file(dest_root, child_parts, data)
+    finally:
+        os.close(dir_fd)
 
 
-def _copy_obsidian_tree_safe(src_dir: Path, staging_root: Path) -> None:
-    """Copy ``.obsidian`` settings into staging without following symlinks."""
+def _copy_obsidian_tree_safe(backup_root: Path, dest_root: Path) -> None:
+    """Copy ``.obsidian`` settings from ``backup_root`` to ``dest_root`` via ``safe_open`` (F11)."""
 
-    _copy_obsidian_dir_recursive(src_dir, staging_root, (_OBSIDIAN_DIRNAME,))
+    _copy_obsidian_dir_recursive(backup_root, dest_root, (_OBSIDIAN_DIRNAME,))
 
 
 def _ensure_parent_dir(output_path: Path) -> Path:
@@ -542,8 +538,6 @@ def write_export_directory(
         for relpath in sorted(all_files):
             parts = validate_archive_relpath(relpath)
             _write_staged_file(staging, parts, all_files[relpath])
-        if plan.preserve_obsidian:
-            _copy_obsidian_tree_safe(target / _OBSIDIAN_DIRNAME, staging)
         if not plan.replace_existing:
             os.rename(staging, target)
             return target
@@ -560,6 +554,55 @@ def write_export_directory(
                     backup,
                 )
             raise
+        # Re-scan backup after swap to detect notes added during staging and copy latest .obsidian safely (F11).
+        unexpected: list[str] = []
+        has_obsidian = False
+        marker_ok = True
+        if plan.had_marker:
+            try:
+                backup_expected = _read_existing_export_marker_files(backup)
+                has_obsidian, unexpected = _scan_unexpected_entries(backup, backup_expected)
+            except (KnowledgeExportError, OSError):
+                marker_ok = False
+        else:
+            has_obsidian, unexpected = _scan_unexpected_entries(backup, set())
+
+        obsidian_has_unexpected = any(
+            item == _OBSIDIAN_DIRNAME or item.startswith(f"{_OBSIDIAN_DIRNAME}/")
+            for item in unexpected
+        )
+        obsidian_copy_ok = True
+        if has_obsidian and not obsidian_has_unexpected:
+            try:
+                _copy_obsidian_tree_safe(backup, target)
+            except (KnowledgeExportError, safe_open.UnsafePath, OSError) as exc:
+                obsidian_copy_ok = False
+                logger.warning(
+                    "Could not carry over %s from previous export; keeping backup folder %s (%s). "
+                    "event=knowledge_export_obsidian_copy_failed backup=%s",
+                    _OBSIDIAN_DIRNAME,
+                    backup,
+                    exc,
+                    backup,
+                )
+
+        if not marker_ok or unexpected or not obsidian_copy_ok:
+            sample = ", ".join(unexpected[:_MAX_UNEXPECTED_REPORTED])
+            extra = (
+                f" (and {len(unexpected) - _MAX_UNEXPECTED_REPORTED} more)"
+                if len(unexpected) > _MAX_UNEXPECTED_REPORTED
+                else ""
+            )
+            logger.warning(
+                "Kept previous export backup at %s because files changed during staging%s. "
+                "event=knowledge_export_backup_retained backup=%s unexpected_count=%d",
+                backup,
+                f" ({sample}{extra})" if sample else "",
+                backup,
+                len(unexpected),
+            )
+            return target
+
         shutil.rmtree(backup)
         return target
     except BaseException:

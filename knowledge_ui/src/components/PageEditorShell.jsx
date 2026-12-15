@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { titleFromSlug } from "../workspace/preferences.mjs";
-import { TEXT, formatRefusalMessage } from "../workspace/proposals.mjs";
+import { TEXT, computeProposalFieldChanges, formatRefusalMessage } from "../workspace/proposals.mjs";
 import { DiffBlock, ReviewFlagList } from "./DiffBlock.jsx";
 
 export function PageEditorShell({
@@ -83,7 +83,11 @@ export function PageEditorShell({
     }
   }
 
-  async function submitSave({ confirmReview = false, overrideBody = null } = {}) {
+  async function submitSave({
+    confirmReview = false,
+    overrideBody = null,
+    overrideBaseRevision = null,
+  } = {}) {
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
       setErrorMessage("Enter a title before saving.");
@@ -106,6 +110,8 @@ export function PageEditorShell({
       .split(",")
       .map(s => s.trim())
       .filter(Boolean);
+    const effectiveBaseRevision =
+      overrideBaseRevision !== null ? Number(overrideBaseRevision) : baseRevision;
 
     setBusy(true);
     setErrorMessage("");
@@ -130,7 +136,7 @@ export function PageEditorShell({
           summary: summary.trim(),
           tags,
           body: finalBody,
-          base_revision: baseRevision,
+          base_revision: effectiveBaseRevision,
           confirm_review: confirmReview,
         });
       }
@@ -219,35 +225,62 @@ export function PageEditorShell({
         </div>
       ) : null}
 
-      {latestPage ? (
-        <div className="kb-card" data-testid="conflict-diff-box">
-          <div className="kb-article-title-row" style={{ marginBottom: 8 }}>
-            <strong>
-              Latest saved version (r{latestPage.revision}) vs. your draft
-            </strong>
-            <button
-              type="button"
-              className="kb-btn kb-btn-primary kb-btn-sm"
-              onClick={() => {
-                setBaseRevision(Number(latestPage.revision || baseRevision));
-                setLatestPage(null);
-                setErrorMessage("");
-                setErrorCode("");
-              }}
-            >
-              Save my draft over r{latestPage.revision}
-            </button>
+      {latestPage ? (() => {
+        const conflictFieldChanges = computeProposalFieldChanges(latestPage, {
+          title: title.trim(),
+          summary: summary.trim(),
+          tags: tagsText
+            .split(",")
+            .map(s => s.trim())
+            .filter(Boolean),
+        });
+        return (
+          <div className="kb-card" data-testid="conflict-diff-box">
+            <div className="kb-article-title-row" style={{ marginBottom: 8 }}>
+              <strong>
+                Latest saved version (r{latestPage.revision}) vs. your draft
+              </strong>
+              <button
+                type="button"
+                className="kb-btn kb-btn-primary kb-btn-sm"
+                disabled={busy}
+                onClick={() => {
+                  const nextBase = Number(latestPage.revision || baseRevision);
+                  setBaseRevision(nextBase);
+                  setLatestPage(null);
+                  submitSave({ confirmReview: false, overrideBaseRevision: nextBase });
+                }}
+                data-testid="save-over-latest-btn"
+              >
+                {busy ? "Saving…" : `Save my draft over r${latestPage.revision}`}
+              </button>
+            </div>
+            <p className="kb-brand-sub" style={{ margin: "0 0 8px" }}>
+              {TEXT.LATEST_SHOWN}
+            </p>
+            {conflictFieldChanges.length > 0 ? (
+              <div style={{ marginBottom: 10 }} data-testid="conflict-field-changes">
+                <strong style={{ fontSize: "0.9rem" }}>Details that differ</strong>
+                <dl style={{ margin: "6px 0 0" }}>
+                  {conflictFieldChanges.map(fc => (
+                    <div key={fc.label} style={{ marginBottom: 4 }}>
+                      <dt style={{ fontWeight: 600, fontSize: "0.86rem" }}>{fc.label}</dt>
+                      <dd style={{ margin: "2px 0 0 12px", fontSize: "0.88rem" }}>
+                        {(fc.before || "(none)") + " → " + (fc.after || "(none)")}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            ) : null}
+            <DiffBlock
+              before={latestPage.body || ""}
+              after={body}
+              emptyLabel="Your draft matches the latest saved body."
+            />
           </div>
-          <p className="kb-brand-sub" style={{ margin: "0 0 8px" }}>
-            {TEXT.LATEST_SHOWN}
-          </p>
-          <DiffBlock
-            before={latestPage.body || ""}
-            after={body}
-            emptyLabel="Your draft matches the latest saved body."
-          />
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       <div className="kb-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <label>

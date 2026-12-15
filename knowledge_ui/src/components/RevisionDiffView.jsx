@@ -11,13 +11,44 @@ export function RevisionDiffView({
   onRevert,
   actionBusy,
 }) {
+  const isPageHistorical =
+    Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+
   const [revisions, setRevisions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [selectedRev, setSelectedRev] = useState(null);
   const [selectedBody, setSelectedBody] = useState("");
   const [loadingRev, setLoadingRev] = useState(false);
+  const [currentBody, setCurrentBody] = useState(() => (isPageHistorical ? "" : page.body || ""));
+  const [loadingCurrent, setLoadingCurrent] = useState(isPageHistorical);
   const [confirmRev, setConfirmRev] = useState(null);
+
+  useEffect(() => {
+    if (!isPageHistorical) {
+      setCurrentBody(page.body || "");
+      setLoadingCurrent(false);
+      return undefined;
+    }
+    const ac = new AbortController();
+    setLoadingCurrent(true);
+    apiClient
+      .readPage(page.space, page.page, { signal: ac.signal })
+      .then(res => {
+        if (!ac.signal.aborted) {
+          setCurrentBody(res?.page?.body || "");
+        }
+      })
+      .catch(err => {
+        if (!ac.signal.aborted) {
+          setError(formatFailureMessage(err, "Could not load the current revision."));
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoadingCurrent(false);
+      });
+    return () => ac.abort();
+  }, [apiClient, page.space, page.page, page.revision, page.shown_revision, page.body, isPageHistorical]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -44,7 +75,8 @@ export function RevisionDiffView({
   useEffect(() => {
     if (!selectedRev) return undefined;
     if (selectedRev === page.revision) {
-      setSelectedBody(page.body || "");
+      setSelectedBody(currentBody);
+      setLoadingRev(false);
       return undefined;
     }
     const ac = new AbortController();
@@ -65,7 +97,7 @@ export function RevisionDiffView({
         if (!ac.signal.aborted) setLoadingRev(false);
       });
     return () => ac.abort();
-  }, [apiClient, page.space, page.page, page.revision, page.body, selectedRev]);
+  }, [apiClient, page.space, page.page, page.revision, currentBody, selectedRev]);
 
   return (
     <section data-testid="revision-diff-view">
@@ -167,12 +199,12 @@ export function RevisionDiffView({
               <h2 style={{ fontSize: "0.96rem", margin: "0 0 8px" }}>
                 Diff: r{selectedRev} → current r{page.revision}
               </h2>
-              {loadingRev ? (
+              {loadingRev || loadingCurrent ? (
                 <p className="kb-brand-sub">Loading revision text…</p>
               ) : (
                 <DiffBlock
                   before={selectedBody}
-                  after={page.body || ""}
+                  after={currentBody}
                   emptyLabel="This revision matches the current text."
                 />
               )}

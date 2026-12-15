@@ -327,6 +327,46 @@ person-request attachments, question-answer attachments, result and notice files
 request or answer text, so long pages,
 revisions, notes, and proposals open and save directly in Web Chat without truncation.
 
+#### The Knowledge workspace
+
+Open `/knowledge` (or select **Open workspace** from **Settings → Knowledge**) for a standalone,
+distraction-free reading and writing view alongside `/webchat?view=knowledge`. It uses your
+existing Web Chat sign-in session, renders everything locally with no external network requests,
+and supports every page, history, note, and proposal workflow from the classic view.
+
+- **Reading and navigation**: browse **Team** and **Personal** pages from the left sidebar, jump
+  between sections with the sticky **On this page** outline on the right, hover over a
+  `[[wikilink]]` to preview that page, and click a red link to create a missing page with its
+  page name and title already filled in. Pages render local LaTeX math, sanitized Mermaid
+  diagrams, syntax-highlighted code blocks, callouts, footnotes, tables, and task lists.
+- **Quick switcher**: press `Cmd+K` (macOS) or `Ctrl+K` (Windows and Linux) anywhere in
+  `/knowledge` to search pages, switch between **Wiki Health** and **My proposals**, change
+  themes, or start an export.
+- **Themes and reading controls**: switch between **Paper** (light), **Ink** (dark),
+  **Warm Sepia**, and **High Contrast** themes, choose **Sans** or **Serif** text, and toggle
+  **Normal** or **Wide** reading width from the top bar. Preferences stay saved in your browser.
+- **Visual and Raw Markdown editing**: select **Edit** or **New page** to write in the live
+  Markdown editor with Markdown typing shortcuts, a `/` insert menu (headings, callouts, tables,
+  code blocks, math, diagrams, dividers), `[[` wikilink autocomplete, and a formatting toolbar.
+  Switch to **Raw Markdown** at any time to edit the plain text directly. Pages that contain
+  Markdown syntax the visual editor does not edit directly (such as reference-style links,
+  jagged tables, raw HTML, or comments) either keep those blocks untouched as raw blocks or open
+  in Raw Markdown automatically so saving never reformats them.
+- **History and visual diff**: select **History & Diff** on any page to inspect earlier revisions
+  side by side with line-by-line additions and removals, read an earlier revision, or revert.
+- **Wiki Health**: open **Wiki Health** from the sidebar or `Cmd/Ctrl+K` to scan **Team**,
+  **Personal**, or **All spaces** for broken `[[wikilinks]]` (with one-click **Create page**),
+  orphan pages, stale pages (180 or more days without updates), open notes, and frozen pages.
+  Scans check up to 500 pages and keep a cached snapshot for up to 60 seconds; saving, creating,
+  archiving, reverting, or adding a note clears the cache automatically, and **Refresh** runs a
+  fresh scan at any time.
+- **Browser ZIP export and limits**: select **Export** in the sidebar (or from `Cmd/Ctrl+K`) to
+  download a ZIP archive of your current space as an **Obsidian / Quiet Markdown vault** or an
+  **Offline static HTML wiki**. Browser exports are capped at **200 pages**, **50 MiB**
+  uncompressed, and up to the **20 newest open notes** per page, and omit full revision history.
+  If your knowledge base is larger, if you need every open note, or if you want full revision
+  history (`--include-history`), use the offline command-line exporter below.
+
 #### Exporting knowledge pages
 
 You can export your knowledge base to open formats that work outside Universal Agents,

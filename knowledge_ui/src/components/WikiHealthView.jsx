@@ -89,6 +89,14 @@ export function WikiHealthView({
         <p className="kb-brand-sub">Scanning knowledge pages…</p>
       ) : report ? (
         <>
+          {report.cached ? (
+            <div className="kb-banner" role="status" data-testid="health-cached-notice">
+              <span>
+                Showing a cached snapshot from {formatLocalTime(report.generated_at_utc)}. Select Refresh to scan again.
+              </span>
+            </div>
+          ) : null}
+
           {report.truncated || report.partial ? (
             <div className="kb-banner kb-banner-warn" role="status">
               <span>

@@ -78,13 +78,26 @@ export const MERMAID_CONFIG = Object.freeze({
     "htmlLabels",
     "theme",
     "themeVariables",
+    "themeCSS",
+    "fontFamily",
+    "altFontFamily",
+    "flowchart",
   ]),
 });
 
 const CALLOUT_VALUE_SET = Object.freeze(new Set(["note", "tip", "important", "warning", "caution"]));
 const ALIGN_VALUE_SET = Object.freeze(new Set(["left", "center", "right"]));
 const SVG_FORBIDDEN_TAGS = Object.freeze([
-  "script", "foreignObject", "iframe", "object", "embed", "animate", "set", "handler",
+  "script",
+  "foreignObject",
+  "iframe",
+  "object",
+  "embed",
+  "animate",
+  "set",
+  "handler",
+  "image",
+  "feImage",
 ]);
 const SVG_EVENT_ATTR_RE = /^on/i;
 
@@ -207,14 +220,73 @@ function stripConfigFromFrontMatter(blockBody) {
   return kept.join("\n");
 }
 
+const MERMAID_IMG_ENTRY_RE =
+  /(?:^|([,\n;]))[ \t]*(?:img|"img"|'img')[ \t]*:[ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\n;}]+)[ \t]*(?=,|\n|;|$)/gi;
+
+function findMatchingBraceEnd(source, openBraceIdx) {
+  let depth = 0;
+  let quote = "";
+  for (let i = openBraceIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < source.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripMermaidNodeImages(source) {
+  if (!source.includes("@{")) return source;
+  let out = "";
+  let cursor = 0;
+  while (cursor < source.length) {
+    const start = source.indexOf("@{", cursor);
+    if (start === -1) {
+      out += source.slice(cursor);
+      break;
+    }
+    const end = findMatchingBraceEnd(source, start + 1);
+    if (end === -1) {
+      out += source.slice(cursor);
+      break;
+    }
+    out += source.slice(cursor, start);
+    const inner = source.slice(start + 2, end);
+    const cleaned = inner
+      .replace(MERMAID_IMG_ENTRY_RE, "")
+      .replace(/^[ \t]*[,;]+[ \t]*/gm, "")
+      .replace(/,[ \t]*(?=,|$)/g, "")
+      .trim();
+    if (cleaned) {
+      out += `@{ ${cleaned} }`;
+    }
+    cursor = end + 1;
+  }
+  return out;
+}
+
 /**
  * Prepares a render-only copy of a Mermaid diagram by stripping the `config:`
  * section (unquoted, quoted, or flow-style) from a leading YAML front-matter
- * block (keeping `title:` and other metadata) and stripping leading
- * `%%{...}%%` init directives (C04, C58, C63). This cleanup is for rendering
- * consistency; Mermaid's `securityLevel: 'strict'`, `secure` protected keys,
- * and DOMPurify SVG sanitization enforce diagram security. Never modifies node
- * labels or stored Markdown.
+ * block (keeping `title:` and other metadata), stripping `%%{...}%%` directives
+ * anywhere in the diagram, and stripping `img:` properties from Mermaid v11
+ * `@{...}` node metadata so Mermaid cannot initiate pre-sanitization Image loads
+ * (C04, C58, C63, F7). Never modifies stored Markdown.
  */
 export function prepareMermaidSource(source) {
   let rest = String(source ?? "").replace(/\r\n?/g, "\n");
@@ -246,11 +318,18 @@ export function prepareMermaidSource(source) {
     }
     break;
   }
+  // Strip any mid-diagram %%{...}%% directives and @{ img: ... } node metadata (F7).
+  rest = rest
+    .replace(/^[ \t]*%%\{[\s\S]*?\}%%[ \t]*(?:\n|$)/gm, "")
+    .replace(/%%\{[\s\S]*?\}%%/g, "");
+  rest = stripMermaidNodeImages(rest);
   return `${preservedFrontMatter}${rest.trim()}`.trim();
 }
 
 function sanitizeSvgAttributesHook(node) {
   if (!node || !node.attributes) return;
+  const tag = typeof node.tagName === "string" ? node.tagName.toLowerCase() : "";
+  let hasExternalHref = false;
   for (const attr of Array.from(node.attributes)) {
     const name = attr.name.toLowerCase();
     if (SVG_EVENT_ATTR_RE.test(name)) {
@@ -262,7 +341,16 @@ function sanitizeSvgAttributesHook(node) {
       const isInternalFragment = value.startsWith("#") && !/[\s"'<>]/.test(value);
       if (!isInternalFragment && !isSafeLinkHref(value)) {
         node.removeAttribute(attr.name);
+      } else if (isExternalHttpHref(value)) {
+        hasExternalHref = true;
       }
+    }
+  }
+  if (tag === "a") {
+    if (hasExternalHref) {
+      node.setAttribute("rel", LINK_REL);
+    } else {
+      node.removeAttribute("rel");
     }
   }
 }

@@ -624,7 +624,7 @@ async function main() {
     assert.ok((await page.locator('[data-testid="article-body"]').innerText()).includes("__init__"));
     checks.push("A4.4/C79/C81/C97: TipTap / menu, [[ autocomplete, HTML code paste, caret stability, Undo recovery, Raw Markdown toggle, and save");
 
-    // --- 5. Cmd/Ctrl+K command palette and Visual Revision Diff ---
+    // --- 5. Cmd/Ctrl+K command palette, Visual Revision Diff (F5), Edit->Create reset (F4), and archived historical Restore guard (F2) ---
     await page.keyboard.press("Control+k");
     await page.waitForSelector('[data-testid="command-palette"]');
     await page.locator('[data-testid="palette-input"]').fill("Release process");
@@ -637,9 +637,45 @@ async function main() {
     await page.waitForSelector('[data-testid="visual-diff"]');
     assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-add').count()) > 0, "Expected added lines in visual revision diff");
     assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-del').count()) > 0, "Expected removed lines in visual revision diff");
+
+    // F5: Read historical r1, then reopen History & Diff -> must diff r1 against current r4, not against r1 itself.
+    await page.locator('[data-testid="revision-diff-view"] button', { hasText: "Read r1" }).click();
+    await page.locator('[data-testid="article-reader"]', { hasText: "Viewing historical revision r1" }).waitFor();
+    await page.click('[data-testid="history-btn"]');
+    await page.waitForSelector('[data-testid="revision-diff-view"]');
+    await page.waitForSelector('[data-testid="visual-diff"] .kb-diff-add');
+    assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-add').count()) > 0, "F5 regression: historical History & Diff lost added lines vs current r4");
     await page.locator('[data-testid="revision-diff-view"] button', { hasText: "Back to article" }).click();
+    await page.locator('[data-testid="edit-page-btn"]').waitFor();
+
+    // F4: Switching directly from Edit mode on Release process to New page mounts a clean empty editor.
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="editor-title-input"]');
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "Release process");
+    await page.click('[data-testid="new-page-btn"]');
+    await page.waitForSelector('[data-testid="editor-slug-input"]');
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "", "F4 regression: previous title leaked into New page editor");
+    assert.equal(
+      (await page.locator('[data-testid="tiptap-editor-content"]').innerText()).trim(),
+      "",
+      "F4 regression: previous page body leaked into New page editor",
+    );
+    await page.locator('[data-testid="page-editor"] button', { hasText: "Cancel" }).click();
     await page.waitForSelector('[data-testid="article-reader"]');
-    checks.push("A4.5: Ctrl+K quick switcher and visual revision diff");
+
+    // F2: Archived page shows Restore on current revision, and hides Restore on historical revision r1.
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=retired-runbook`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.equal(await page.locator('[data-testid="restore-page-btn"]').count(), 1, "Expected Restore button on current revision of archived page");
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=retired-runbook&revision=1`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.ok(
+      (await page.locator('[data-testid="article-reader"]').innerText()).includes("Viewing historical revision r1"),
+      "Expected historical banner on archived r1",
+    );
+    assert.equal(await page.locator('[data-testid="restore-page-btn"]').count(), 0, "F2 regression: Restore button must be hidden on historical view of archived page");
+
+    checks.push("A4.5/F2/F4/F5: Ctrl+K switcher, visual revision diff (including from historical view), clean Edit->Create reset, and archived historical Restore guard");
 
     // --- 6. Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid, Font, Width) (C99.5) ---
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();

@@ -36,7 +36,9 @@ test("URL and image allowlists block active schemes and external images (C03)", 
 
   assert.equal(isSafeImageSrc("data:image/png;base64,iVBORw0KGgo="), true);
   assert.equal(isSafeImageSrc("blob:https://app.example/1234"), true);
-  assert.equal(isSafeImageSrc("/knowledge-assets/icon.png"), true);
+  assert.equal(isSafeImageSrc("/knowledge-assets/icon.png"), false);
+  assert.equal(isSafeImageSrc("/api/web-chat/status"), false);
+  assert.equal(isSafeImageSrc("diagram.png"), false);
   assert.equal(isSafeImageSrc("https://evil.example/tracker.png"), false);
   assert.equal(isSafeImageSrc("data:image/svg+xml;base64,PHN2Zz4="), false);
   assert.equal(isSafeImageSrc("javascript:alert(1)"), false);
@@ -209,6 +211,53 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
   assert.ok(svgDoc.querySelector("rect") !== null);
   assert.ok(svgDoc.querySelector("path") !== null);
   assert.equal(svgDoc.querySelector("text")?.textContent, "Node Label");
+});
+
+test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, protects secure keys, and strips SVG images / adds link rel (F7, F15)", () => {
+  for (const key of ["themeCSS", "fontFamily", "altFontFamily", "flowchart"]) {
+    assert.ok(MERMAID_CONFIG.secure.includes(key), `Expected MERMAID_CONFIG.secure to include ${key}`);
+  }
+
+  const midDirectiveAndImg = [
+    "flowchart LR",
+    '  %%{init: {"themeCSS": "body { display: none; }", "fontFamily": "Evil"}}%%',
+    '  A@{ img: "https://evil.example/beacon.png", label: "Service A" } --> B@{ img: \'https://evil.example/b.png\' }',
+    '  C@{ shape: rect, label: "Safe C" } --> D["Literal img: ok"]',
+  ].join("\n");
+
+  const cleaned = prepareMermaidSource(midDirectiveAndImg);
+  assert.ok(!cleaned.includes("themeCSS"), `Mid-diagram directive leaked: ${cleaned}`);
+  assert.ok(!cleaned.includes("%%{"), `Directive marker leaked: ${cleaned}`);
+  assert.ok(!cleaned.includes("evil.example"), `Mermaid @{ img } URL leaked: ${cleaned}`);
+  assert.ok(cleaned.includes('label: "Service A"'), `Expected non-img metadata preserved: ${cleaned}`);
+  assert.ok(cleaned.includes('C@{ shape: rect, label: "Safe C" }'), `Expected safe shape metadata preserved: ${cleaned}`);
+  assert.ok(cleaned.includes('D["Literal img: ok"]'), `Expected plain label untouched: ${cleaned}`);
+
+  const svgWithImagesAndLinks = [
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">',
+    '<image href="https://evil.example/pixel.png" width="10" height="10"/>',
+    '<defs><filter id="f"><feImage xlink:href="https://evil.example/f.png"/></filter></defs>',
+    '<a href="https://example.test/docs"><text>External Docs</text></a>',
+    '<a href="#local-node"><text>Internal</text></a>',
+    "</svg>",
+  ].join("");
+
+  const cleanSvg = sanitizeSvg(svgWithImagesAndLinks, dompurify);
+  const svgDoc = new JSDOM(`<body>${cleanSvg}</body>`).window.document;
+  assert.equal(svgDoc.querySelectorAll("image, feImage").length, 0);
+  assert.ok(!cleanSvg.includes("evil.example"));
+  const anchors = Array.from(svgDoc.querySelectorAll("a"));
+  assert.equal(anchors.length, 2);
+  assert.equal(anchors[0].getAttribute("href"), "https://example.test/docs");
+  assert.equal(anchors[0].getAttribute("rel"), LINK_REL);
+  assert.equal(anchors[1].getAttribute("href"), "#local-node");
+  assert.equal(anchors[1].getAttribute("rel"), null);
+
+  // F15: root-relative image paths like /api/web-chat/status render as placeholder text, never <img>.
+  const imgProbe = renderMarkdownToSafeHtml("![Status](/api/web-chat/status)", { dompurify });
+  const imgDoc = new JSDOM(`<body>${imgProbe.html}</body>`).window.document;
+  assert.equal(imgDoc.querySelectorAll("img").length, 0);
+  assert.ok(imgDoc.body.textContent.includes("[Image: Status]"));
 });
 
 test("raster data: images render safely in reader while data: links and SVG data: images stay blocked (C58)", () => {
