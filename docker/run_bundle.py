@@ -50,7 +50,11 @@ from instance_upgrades.nats_auth_cleanup import (
     inspect_early_nats_auth,
     strip_bundled_ambient_nats_auth_env,
 )
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+    validate_nats_endpoints_tls_policy,
+)
 from instance_upgrades.protocol1_ids import (
     CHECK_FAILED_EVENT,
     Protocol1IdCheckFailed,
@@ -326,6 +330,7 @@ def build_bundle_runtime_env(
     env = dict(base_env if ambient_env is None else ambient_env)
     drop_supplied_bundled_store_dir(env, source="the container's environment", logger=LOGGER)
     servers = bundle_nats_servers(config, env=base_env, bundled_nats_enabled=bundled_nats_enabled)
+    validate_nats_endpoints_tls_policy(servers, setting_name="NATS_SERVERS")
     env["TRANSPORT_TYPE"] = TRANSPORT_DEFAULTS.type.value
     env["NATS_URL"] = servers[0]
     env["NATS_SERVERS"] = ",".join(servers)
@@ -333,6 +338,7 @@ def build_bundle_runtime_env(
         env["NATS_JETSTREAM_ENABLED"] = "true"
     reject_removed_nats_auth_env_vars(base_env)
     reject_removed_nats_auth_env_vars(env)
+    reject_plaintext_remote_nats_env_vars(env)
     _bundle_postgres_env(config, env, base_env)
     return env
 

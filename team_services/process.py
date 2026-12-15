@@ -44,7 +44,11 @@ from access_control.people_directory import PeopleDirectory
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.wire.frame import Receiver
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+from custom_transport.nats_adapter import (
+    NatsTransportAdapter,
+    NatsTransportConfig,
+    nats_transport_config_from_settings,
+)
 from custom_transport.protocol1.blobs import blob_store_handle
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, TRUST_REFRESH_INTERVAL, MessageHost
@@ -133,11 +137,12 @@ def team_services_profile(team: str) -> HostProfile:
 
 
 def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:
-    transport = config.transport
-    servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
-    return NatsTransportConfig(servers=servers, name=f"{config.instance_name}-team-services",
-                               subject_prefix=transport.subject_prefix, jetstream_enabled=False,
-                               reply_inbox_runtime=TEAM_SERVICES_RUNTIME)
+    return nats_transport_config_from_settings(
+        config.transport,
+        name=f"{config.instance_name}-team-services",
+        jetstream_enabled=False,
+        reply_inbox_runtime=TEAM_SERVICES_RUNTIME,
+    )
 
 
 async def serve_team(host: MessageHost, team: str, stop: asyncio.Event,

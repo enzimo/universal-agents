@@ -27,7 +27,15 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import CRAWL4AI_BASE_URL_ENV, reject_removed_web_service_env_vars
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    NATS_TLS_CA_CERT_ENV,
+    NATS_TLS_CHECK_HOSTNAME_ENV,
+    NATS_TLS_CLIENT_CERT_ENV,
+    NATS_TLS_CLIENT_KEY_ENV,
+    reject_plaintext_remote_nats_config,
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+)
 from runtime_settings.interactive_apps import (
     default_photon_app_config,
     default_signal_app_config,
@@ -75,6 +83,7 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     reject_removed_secure_cli_env_var()
     reject_removed_web_service_env_vars()
     reject_removed_nats_auth_env_vars()
+    reject_plaintext_remote_nats_env_vars()
     # Ensure nested dicts exist
     if "transport" not in config:
         config["transport"] = {}
@@ -198,6 +207,21 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["transport"]["process_consumer_inactive_threshold_seconds"] = float(
             env_value or "0"
         )
+    tls_cfg = dict(config["transport"].get("tls") or {})
+    if env_value := os.getenv(NATS_TLS_CA_CERT_ENV):
+        tls_cfg["ca_cert_path"] = env_value.strip()
+    if env_value := os.getenv(NATS_TLS_CLIENT_CERT_ENV):
+        tls_cfg["client_cert_path"] = env_value.strip()
+    if env_value := os.getenv(NATS_TLS_CLIENT_KEY_ENV):
+        tls_cfg["client_key_path"] = env_value.strip()
+    if env_value := os.getenv(NATS_TLS_CHECK_HOSTNAME_ENV):
+        tls_cfg["check_hostname"] = parse_bool_env_value(
+            NATS_TLS_CHECK_HOSTNAME_ENV,
+            env_value or "",
+        )
+    if tls_cfg:
+        config["transport"]["tls"] = tls_cfg
+    reject_plaintext_remote_nats_config(config)
 
     # LLM settings
     if env_value := os.getenv("LLM_PROVIDER"):

@@ -89,6 +89,11 @@ _REMOVED_NATS_AUTH_GUIDANCE: Final = (
 
 
 _LOOPBACK_NATS_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+NATS_TLS_CA_CERT_ENV: Final = "NATS_TLS_CA_CERT"
+NATS_TLS_CLIENT_CERT_ENV: Final = "NATS_TLS_CLIENT_CERT"
+NATS_TLS_CLIENT_KEY_ENV: Final = "NATS_TLS_CLIENT_KEY"
+NATS_TLS_CHECK_HOSTNAME_ENV: Final = "NATS_TLS_CHECK_HOSTNAME"
+TLS_SETTINGS_SECTION: Final = ("transport", "tls")
 
 
 def split_nats_servers(raw: object) -> list[str]:
@@ -115,6 +120,90 @@ def is_local_nats_endpoint(endpoint: str) -> bool:
 
     host = nats_endpoint_host(endpoint).lower()
     return host in _LOOPBACK_NATS_HOSTS
+
+
+def validate_nats_endpoints_tls_policy(
+    endpoints: Any,
+    *,
+    allow_loopback_plaintext: bool = True,
+    setting_name: str | None = None,
+) -> tuple[str, ...]:
+    """Validate that every non-loopback NATS endpoint uses ``tls://`` and no list mixes plaintext with TLS.
+
+    Returns a normalized tuple of endpoints. Loopback endpoints (``127.0.0.1``, ``localhost``,
+    ``::1``) may use plaintext ``nats://`` when ``allow_loopback_plaintext`` is True, unless
+    mixed in the same server list with ``tls://`` endpoints (``nats-py`` enforces TLS uniformly
+    across every server in a client's pool). Unsupported schemes such as ``nats+tls://`` are
+    refused with instructions to switch to ``tls://``.
+    """
+
+    normalized: list[str] = []
+    has_tls = False
+    has_plaintext = False
+    where = f" in {setting_name}" if setting_name else ""
+    for raw in endpoints:
+        endpoint = str(raw or "").strip()
+        if not endpoint:
+            continue
+        parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
+        scheme = (parsed.scheme or "nats").lower()
+        local = is_local_nats_endpoint(endpoint)
+        host = nats_endpoint_host(endpoint)
+        if scheme == "tls":
+            has_tls = True
+            normalized.append(endpoint)
+            continue
+        if scheme == "nats" and local and allow_loopback_plaintext:
+            has_plaintext = True
+            normalized.append(endpoint)
+            continue
+        if scheme == "nats+tls":
+            raise ValueError(
+                f"Unsupported NATS scheme {endpoint!r}{where} (host {host!r}): "
+                "nats-py does not accept nats+tls://; switch to tls:// "
+                "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA)."
+            )
+        raise ValueError(
+            f"Plaintext NATS endpoint {endpoint!r}{where} (host {host!r}) is refused for non-loopback connections: "
+            "switch external NATS URLs to tls:// before starting "
+            "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA). "
+            "Loopback endpoints (127.0.0.1, localhost, ::1) remain allowed on nats://."
+        )
+    if has_tls and has_plaintext:
+        raise ValueError(
+            f"Mixed plaintext nats:// and tls:// NATS endpoints{where} are refused: "
+            "nats-py applies TLS to every server in a connection pool. "
+            "Use tls:// for every server in the list, or loopback nats:// only."
+        )
+    return tuple(normalized)
+
+
+def reject_plaintext_remote_nats_env_vars(env: Mapping[str, str] | None = None) -> None:
+    """Refuse startup when NATS_URL or NATS_SERVERS names a plaintext non-loopback endpoint or mixes TLS and plaintext."""
+
+    source = os.environ if env is None else env
+    raw_url = str(source.get("NATS_URL") or "").strip()
+    if raw_url:
+        validate_nats_endpoints_tls_policy((raw_url,), setting_name="NATS_URL")
+    raw_servers = str(source.get("NATS_SERVERS") or "").strip()
+    if raw_servers:
+        validate_nats_endpoints_tls_policy(split_nats_servers(raw_servers), setting_name="NATS_SERVERS")
+
+
+def reject_plaintext_remote_nats_config(config: Mapping[str, Any]) -> None:
+    """Refuse startup when transport.nats_url or transport.nats_servers names a plaintext non-loopback endpoint."""
+
+    transport = config.get("transport")
+    if not isinstance(transport, Mapping):
+        return
+    raw_url = transport.get("nats_url")
+    if isinstance(raw_url, str) and raw_url.strip():
+        validate_nats_endpoints_tls_policy((raw_url.strip(),), setting_name="transport.nats_url")
+    raw_servers = transport.get("nats_servers")
+    if isinstance(raw_servers, (list, tuple)):
+        endpoints = [entry.strip() for entry in raw_servers if isinstance(entry, str) and entry.strip()]
+        if endpoints:
+            validate_nats_endpoints_tls_policy(endpoints, setting_name="transport.nats_servers")
 
 
 def transport_config_non_local_nats_signal(config: Mapping[str, Any]) -> tuple[str, str] | None:
@@ -481,6 +570,40 @@ class NatsAccountSettings(BaseModel):
         )
 
 
+class NatsTlsSettings(BaseModel):
+    """``transport.tls``: TLS certificate settings for ``tls://`` NATS endpoints.
+
+    When connecting to an external NATS server with a private CA certificate, set
+    ``ca_cert_path`` (or ``NATS_TLS_CA_CERT``) to the PEM CA bundle. Set both
+    ``client_cert_path`` and ``client_key_path`` for mTLS. When every configured
+    endpoint is loopback ``nats://``, these settings are ignored so local loopback
+    connections do not force TLS.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ca_cert_path: Optional[str] = None
+    client_cert_path: Optional[str] = None
+    client_key_path: Optional[str] = None
+    check_hostname: bool = True
+
+    @field_validator("ca_cert_path", "client_cert_path", "client_key_path", mode="before")
+    @classmethod
+    def _normalize_optional_path(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @model_validator(mode="after")
+    def _validate_client_cert_pair(self) -> "NatsTlsSettings":
+        if (self.client_cert_path is None) != (self.client_key_path is None):
+            raise ValueError(
+                "Both transport.tls.client_cert_path and transport.tls.client_key_path must be set together for mTLS."
+            )
+        return self
+
+
 class TransportSettings(BaseModel):
     type: str = TRANSPORT_DEFAULTS.type.value
     nats_url: str = TRANSPORT_DEFAULTS.nats_url.value
@@ -503,6 +626,7 @@ class TransportSettings(BaseModel):
         gt=0,
     )
     nats: NatsAccountSettings = Field(default_factory=NatsAccountSettings)
+    tls: NatsTlsSettings = Field(default_factory=NatsTlsSettings)
     queues: QueueSettings = Field(default_factory=QueueSettings)
 
     @field_validator("replicas", mode="before")
@@ -520,3 +644,11 @@ class TransportSettings(BaseModel):
         if normalized != TRANSPORT_NATS:
             raise ValueError("NATS/JetStream is the only supported transport.")
         return TRANSPORT_DEFAULTS.type.value
+
+    @model_validator(mode="after")
+    def _validate_remote_tls_policy(self) -> "TransportSettings":
+        if self.nats_url and self.nats_url.strip():
+            validate_nats_endpoints_tls_policy((self.nats_url.strip(),), setting_name="transport.nats_url")
+        if self.nats_servers:
+            validate_nats_endpoints_tls_policy(self.nats_servers, setting_name="transport.nats_servers")
+        return self

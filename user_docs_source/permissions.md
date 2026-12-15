@@ -2440,8 +2440,8 @@ laptops — without giving those machines direct access to the team's databases.
 
 ### TLS and local NATS leaf servers
 
-Every connection between machines must use TLS (`tls://` or `nats+tls://`);
-plaintext `nats://` addresses are accepted only on loopback (`127.0.0.1` or
+Every connection between machines must use TLS (`tls://`);
+plaintext `nats://` addresses are accepted only on loopback (`127.0.0.1`, `localhost`, or
 `::1`). On a remote machine, you can run a local NATS leaf server that connects
 to the hub over TLS while local host processes connect to `127.0.0.1`, keeping
 local messaging working during brief network drops.

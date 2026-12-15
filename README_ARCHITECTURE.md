@@ -10122,11 +10122,16 @@ direct database connections or widening trust boundaries:
   authority operations: `host_joins.list`, `host_joins.decide`,
   `host_joins.recommend`, `host_invites.create`, `host_invites.list`,
   `host_invites.revoke`, and `hosts.retire`.
-- **TLS between machines and local NATS leaf servers (`custom_transport/tls_policy.py`):**
-  `require_tls_for_remote_nats_endpoints` rejects plaintext `nats://` addresses
-  for any non-loopback host (`tls://` or `nats+tls://` required; loopback
-  remains permitted for local processes talking to a local NATS server or local
-  leaf node). `render_hub_tls_leafnode_block` and
+- **TLS between machines and local NATS leaf servers (`custom_transport/tls_policy.py`, `custom_transport/nats_adapter.py`, `runtime_settings/transport.py`):**
+  `require_tls_for_remote_nats_endpoints` (enforced at settings/launcher startup and
+  before socket open in both `bootstrap_join_connection` and
+  `NatsTransportAdapter.connect`) rejects plaintext `nats://` addresses and
+  non-`tls://` schemes for any non-loopback host (`tls://` required;
+  loopback `127.0.0.1`/`localhost`/`::1` remains permitted for local processes
+  talking to a local NATS server or local leaf node, and mixing loopback plaintext
+  with `tls://` in one server list is refused). Operators connecting to a
+  private-CA external NATS server configure `transport.tls.ca_cert_path` (or
+  `NATS_TLS_CA_CERT`) and optional mTLS `client_cert_path`/`client_key_path`. `render_hub_tls_leafnode_block` and
   `render_remote_leaf_server_config` configure TLS hub-to-leaf links, set
   `max_control_line: 32768` so operator-mode host NATS user JWTs connect
   cleanly, and map `$JS.API.>` and `$KV.>` to the hub's JetStream domain

@@ -366,8 +366,9 @@ credentials. These installation settings do not move:
 - The installation's `trust/authority/` NKeys (including
   `nats-account-signing.json` for an external operator-mode server).
 - `transport.nats.credential_lifetime_seconds` (the installation's NATS user
-  credential lifetime, 900 seconds by default), which stays tied to each
-  installation's broker deployment alongside `transport.queues.partitions`.
+  credential lifetime, 900 seconds by default) and `transport.tls` (machine-local
+  TLS certificate paths for external `tls://` NATS servers), which stay tied to
+  each installation's broker deployment alongside `transport.queues.partitions`.
 
 When the old instance used an external NATS server, prepare the new instance
 before starting it:
@@ -376,7 +377,10 @@ before starting it:
    environment. Without it, the new instance starts its own bundled NATS
    server.
 2. Set `NATS_URL` or `NATS_SERVERS` in the new `team.env` or container
-   environment to point at the external NATS server.
+   environment to point at the external NATS server using `tls://` (plaintext
+   `nats://` is refused for non-loopback endpoints). If the server uses a
+   private CA certificate, also set `transport.tls.ca_cert_path` (or
+   `NATS_TLS_CA_CERT`).
 3. Run `python -m assistant_cli nats external-account-setup --config <path> --account-public-key <A...>`
    on the new instance and register the printed account signing key and
    partition mappings in your external NATS operator

@@ -8,7 +8,10 @@ from typing import Awaitable, Callable, Optional
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+from custom_transport.nats_adapter import (
+    NatsTransportAdapter,
+    nats_transport_config_from_settings,
+)
 from custom_transport.unexpected_close import UnexpectedCloseHandler
 from default_values import TRANSPORT_DEFAULTS
 from id_generation import new_id
@@ -44,6 +47,7 @@ class TeamComms(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
+    nats_tls: dict[str, object] = Field(default_factory=dict)
     nats_adapter: Optional[NatsTransportAdapter] = None
     _logger: logging.Logger = PrivateAttr(default_factory=lambda: logging.getLogger(__name__))
     _protocol1_outbound_dispatcher: Optional[
@@ -90,6 +94,7 @@ class TeamComms(BaseModel):
         nats_process_consumer_inactive_threshold_seconds: float = (
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value
         ),
+        nats_tls: Optional[dict[str, object]] = None,
     ) -> None:
         self.team_id = team_id
         self.named_agent_type_queue_map = dict(named_agent_type_queue_map or {})
@@ -109,13 +114,16 @@ class TeamComms(BaseModel):
         self.nats_process_consumer_inactive_threshold_seconds = float(
             nats_process_consumer_inactive_threshold_seconds
         )
+        if nats_tls is not None:
+            self.nats_tls = dict(nats_tls)
         if self.nats_adapter is not None:
             self.nats_adapter.team_id = team_id or self.team_id or "NO_TEAM"
 
     def _ensure_nats_adapter(self, team_id: Optional[str] = None) -> NatsTransportAdapter:
         if self.nats_adapter is None:
             self.nats_adapter = NatsTransportAdapter(
-                config=NatsTransportConfig(
+                config=nats_transport_config_from_settings(
+                    {"tls": self.nats_tls},
                     servers=list(self.nats_servers or [self.nats_url]),
                     name=self.nats_name,
                     subject_prefix=self.nats_subject_prefix,

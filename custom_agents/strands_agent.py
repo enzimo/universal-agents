@@ -518,6 +518,7 @@ class UniversalAgent(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
+    nats_tls: Dict[str, Any] = Field(default_factory=dict)
 
     # Queue mappings
     named_agent_type_queue_map: Dict[str, str] = Field(
@@ -1454,6 +1455,7 @@ class UniversalAgent(BaseModel):
             nats_process_consumer_inactive_threshold_seconds=(
                 self.nats_process_consumer_inactive_threshold_seconds
             ),
+            nats_tls=self.nats_tls,
         )
 
         self._strands_model = self._configure_model()

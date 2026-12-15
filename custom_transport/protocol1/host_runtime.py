@@ -396,6 +396,10 @@ class MessageHost:
             bootstrap,
             name=f"{self.adapter.config.name or runtime}-join",
             connect_timeout=self.adapter.config.connect_timeout,
+            tls_ca_cert_path=self.adapter.config.tls_ca_cert_path,
+            tls_client_cert_path=self.adapter.config.tls_client_cert_path,
+            tls_client_key_path=self.adapter.config.tls_client_key_path,
+            tls_check_hostname=self.adapter.config.tls_check_hostname,
         ) as join_nc:
             try:
                 certificate, keys, rotated_nats_key = await self._join_recovering_revoked_nats_key(

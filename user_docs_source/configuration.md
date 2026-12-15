@@ -1204,7 +1204,16 @@ existing file: keep it private and delete it after the import.
 The manager, gateway, and spawned agents communicate through NATS with
 JetStream-backed delivery where configured. Verify:
 
-- `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers.
+- `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers. Any
+  non-loopback NATS endpoint **must** use `tls://` — plaintext `nats://` to
+  another host is refused at startup before any upgrade or connection runs
+  (loopback `127.0.0.1`, `localhost`, and `::1` remain allowed on `nats://`,
+  and mixing plaintext loopback entries with `tls://` entries in one server
+  list is refused). When your external NATS server uses a private CA
+  certificate, set `transport.tls.ca_cert_path` (or `NATS_TLS_CA_CERT`) to the
+  PEM CA bundle; for mTLS also set `transport.tls.client_cert_path` and
+  `transport.tls.client_key_path` (or `NATS_TLS_CLIENT_CERT` /
+  `NATS_TLS_CLIENT_KEY`).
 - Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
   `*_FILE` forms, `NATS_CREDENTIALS_FILE`, and
   `transport.nats_user`/`transport.nats_password`/`transport.credentials_file`)

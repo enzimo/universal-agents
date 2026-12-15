@@ -82,7 +82,15 @@ from runtime_settings.security import (
     removed_signing_key_env_names,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
-from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS, reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    NATS_TLS_CA_CERT_ENV,
+    NATS_TLS_CHECK_HOSTNAME_ENV,
+    NATS_TLS_CLIENT_CERT_ENV,
+    NATS_TLS_CLIENT_KEY_ENV,
+    REMOVED_NATS_AUTH_ENV_VARS,
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+)
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -635,6 +643,14 @@ def build_instance_env_defaults(
         env_defaults["INTERNAL_WEBSITE_DOCS_ROOT"] = internal_website.docs_root
     if internal_website.skills_dir:
         env_defaults["INTERNAL_WEBSITE_SKILLS_DIR"] = internal_website.skills_dir
+    if config.transport.tls.ca_cert_path:
+        env_defaults[NATS_TLS_CA_CERT_ENV] = config.transport.tls.ca_cert_path
+    if config.transport.tls.client_cert_path:
+        env_defaults[NATS_TLS_CLIENT_CERT_ENV] = config.transport.tls.client_cert_path
+    if config.transport.tls.client_key_path:
+        env_defaults[NATS_TLS_CLIENT_KEY_ENV] = config.transport.tls.client_key_path
+    if not config.transport.tls.check_hostname:
+        env_defaults[NATS_TLS_CHECK_HOSTNAME_ENV] = "false"
     env_defaults["SECURE_TOOL_BROKER_INTERNAL_BASE_URL"] = broker_internal_base_url
     explicit_security_fields = getattr(config.security_layer, "model_fields_set", set())
     if (
@@ -867,6 +883,7 @@ def build_process_env(
     reject_removed_secure_cli_env_var(runtime_env)
     reject_removed_web_service_env_vars(runtime_env)
     reject_removed_nats_auth_env_vars(runtime_env)
+    reject_plaintext_remote_nats_env_vars(runtime_env)
     if not allow_legacy_signing_keys:
         reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
@@ -874,6 +891,7 @@ def build_process_env(
     process_env.update(env_file_values)
     process_env.update(ambient_env)
     materialize_secret_file_envs(process_env)
+    reject_plaintext_remote_nats_env_vars(process_env)
     # This convenience value must reflect the final env precedence, not the instance defaults.
     explicit_website_base_url = str(
         runtime_env.get("INTERNAL_WEBSITE_BASE_URL") or ""

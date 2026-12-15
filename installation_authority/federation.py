@@ -334,8 +334,8 @@ class FederationStore:
         self._expire_invites(now)
         if peer == self._installation:
             return "invalid_scope", None, "Cannot federate an installation with itself."
-        if not peer_endpoint.startswith(("tls://", "nats+tls://")):
-            return "invalid_scope", None, "peer_endpoint must use TLS (tls:// or nats+tls://)."
+        if not peer_endpoint.startswith("tls://"):
+            return "invalid_scope", None, "peer_endpoint must use TLS (tls://)."
         scope_err = validate_federation_scope(scope, known_teams=known_teams)
         if scope_err is not None:
             return "invalid_scope", None, scope_err

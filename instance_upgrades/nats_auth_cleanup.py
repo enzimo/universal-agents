@@ -54,6 +54,8 @@ from runtime_settings.transport import (
     is_local_nats_endpoint,
     nats_endpoint_host,
     present_removed_nats_auth_env_vars,
+    reject_plaintext_remote_nats_config,
+    reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
     split_nats_servers,
     transport_config_non_local_nats_signal,
@@ -213,6 +215,8 @@ def inspect_early_nats_auth(
             reason=explanation,
             log_removed=False,
         )
+        reject_plaintext_remote_nats_env_vars(combined_env)
+        reject_plaintext_remote_nats_config(raw_saved)
 
     return EarlyNatsAuthInspection(
         config=loaded_config,
