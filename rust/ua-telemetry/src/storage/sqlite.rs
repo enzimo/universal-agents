@@ -28,8 +28,8 @@ use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RootDelegationSummary,
     SqlDialect, SqliteDiagnostics, StorageError, TraceStamp, TraceStampLookup,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, plan_retroactive_update,
-    reconstruct_activity_event,
+    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
+    plan_retroactive_update, reconstruct_activity_event,
 };
 use rusqlite::backup::Backup;
 use rusqlite::types::Value as SqlValue;
@@ -1415,12 +1415,15 @@ impl SqliteStore {
                     .map_err(map_sql_err)?;
                 let rows = stmt
                     .query_map([tid], |row| {
+                        let span_row_id: String = row.get(0)?;
                         let vis_raw: String = row.get(17)?;
                         let attrs_raw: String = row.get(21)?;
                         let events_raw: String = row.get(22)?;
                         let res_raw: String = row.get(23)?;
+                        let (attributes, events, resource) =
+                            parse_span_json_fields(&span_row_id, &attrs_raw, &events_raw, &res_raw);
                         Ok(TelemetrySpan {
-                            span_row_id: row.get(0)?,
+                            span_row_id,
                             ingest_seq: Some(row.get(1)?),
                             trace_id: row.get(2)?,
                             span_id: row.get(3)?,
@@ -1441,11 +1444,9 @@ impl SqliteStore {
                             top_level_task_id: row.get(18)?,
                             task_id: row.get(19)?,
                             agent_id: row.get(20)?,
-                            attributes: serde_json::from_str(&attrs_raw)
-                                .unwrap_or_else(|_| Value::Object(Map::new())),
-                            events: serde_json::from_str(&events_raw).unwrap_or_default(),
-                            resource: serde_json::from_str(&res_raw)
-                                .unwrap_or_else(|_| Value::Object(Map::new())),
+                            attributes,
+                            events,
+                            resource,
                         })
                     })
                     .map_err(map_sql_err)?;
@@ -3159,5 +3160,35 @@ mod tests {
             .unwrap();
         assert_eq!(summary.delegated_total, 2);
         assert_eq!(summary.delegated_responded, 1);
+    }
+
+    #[tokio::test]
+    async fn list_spans_for_trace_recovers_cleanly_from_unreadable_span_json() {
+        // C53: Damaged/mistyped JSON columns log event=telemetry_span_json_unreadable and return
+        // empty fallbacks instead of crashing or silently losing the span row.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("corrupt_span_json.db");
+        let store = SqliteStore::open_rw(&db_path).await.unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO telemetry_spans (
+                    span_row_id, ingest_seq, trace_id, span_id, name, kind,
+                    start_time_unix_nano, end_time_unix_nano, duration_ms, status_code,
+                    created_at, visibility_scope, attributes_json, events_json, resource_json
+                ) VALUES (
+                    'tr-bad:sp-1', 1, 'tr-bad', 'sp-1', 'op', 1,
+                    10, 20, 1, 0,
+                    '2026-04-22T12:00:00+00:00', 'system', '{truncated', '{\"not\":\"array\"}', '[1,2]'
+                )",
+                [],
+            )
+            .unwrap();
+        }
+        let spans = store.list_spans_for_trace("tr-bad".into()).await.unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].attributes, json!({}));
+        assert!(spans[0].events.is_empty());
+        assert_eq!(spans[0].resource, json!({}));
     }
 }

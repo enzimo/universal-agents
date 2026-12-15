@@ -916,6 +916,87 @@ pub(crate) fn plan_retroactive_update(
     }
 }
 
+/// Parse the JSON columns of a stored `telemetry_spans` row, logging a structured warning
+/// (`event = "telemetry_span_json_unreadable"`) on any corrupt or mistyped JSON instead of hiding
+/// corruption silently (C53).
+pub(crate) fn parse_span_json_fields(
+    span_row_id: &str,
+    attrs_raw: &str,
+    events_raw: &str,
+    res_raw: &str,
+) -> (Value, Vec<Value>, Value) {
+    let attributes = match serde_json::from_str::<Value>(attrs_raw) {
+        Ok(val @ Value::Object(_)) => val,
+        Ok(_) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "attributes_json",
+                reason = "expected JSON object",
+                "Stored span attributes_json is not a JSON object; substituting empty object"
+            );
+            Value::Object(Map::new())
+        }
+        Err(err) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "attributes_json",
+                error = %err,
+                "Stored span attributes_json could not be parsed; substituting empty object"
+            );
+            Value::Object(Map::new())
+        }
+    };
+    let events = match serde_json::from_str::<Value>(events_raw) {
+        Ok(Value::Array(items)) => items,
+        Ok(_) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "events_json",
+                reason = "expected JSON array",
+                "Stored span events_json is not a JSON array; substituting empty array"
+            );
+            Vec::new()
+        }
+        Err(err) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "events_json",
+                error = %err,
+                "Stored span events_json could not be parsed; substituting empty array"
+            );
+            Vec::new()
+        }
+    };
+    let resource = match serde_json::from_str::<Value>(res_raw) {
+        Ok(val @ Value::Object(_)) => val,
+        Ok(_) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "resource_json",
+                reason = "expected JSON object",
+                "Stored span resource_json is not a JSON object; substituting empty object"
+            );
+            Value::Object(Map::new())
+        }
+        Err(err) => {
+            tracing::warn!(
+                event = "telemetry_span_json_unreadable",
+                span_row_id = %span_row_id,
+                column = "resource_json",
+                error = %err,
+                "Stored span resource_json could not be parsed; substituting empty object"
+            );
+            Value::Object(Map::new())
+        }
+    };
+    (attributes, events, resource)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
