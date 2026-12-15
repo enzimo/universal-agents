@@ -53,6 +53,8 @@ class LazyTypeAdapter:
             adapter = self._adapter
             if adapter is None:
                 adapter = TypeAdapter(self._factory())
+                if not adapter.pydantic_complete:
+                    adapter.rebuild(force=True)
                 self._adapter = adapter
             return adapter
 
