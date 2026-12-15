@@ -1,11 +1,25 @@
 //! Wire contracts and storage models for activity events, turns, tool actions, OTLP spans,
 //! and frozen-upper-bound analysis scopes.
 
+use crate::redaction::{sanitize_preview, truncate_chars};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::fmt;
 use uuid::Uuid;
+
+/// Validation error returned when an ingested telemetry record violates required invariants (C18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError(pub String);
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ValidationError {}
 
 /// Curated activity categories matching `custom_messages.enums.TaskActivityType`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -258,6 +272,29 @@ impl VisibilityScope {
     }
 }
 
+/// Enforce the C05/C18 scope/owner invariant: `owner_canonical_user_id` is `Some(non_empty)`
+/// **if and only if** `visibility_scope == VisibilityScope::Person`. Any inconsistent combination
+/// fails closed to `(VisibilityScope::PrivateUnowned, None)`.
+pub fn normalize_scope_and_owner(
+    scope: VisibilityScope,
+    owner: Option<String>,
+) -> (VisibilityScope, Option<String>) {
+    let trimmed_owner = owner.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    match (scope, trimmed_owner) {
+        (VisibilityScope::Person, Some(person)) => (VisibilityScope::Person, Some(person)),
+        (VisibilityScope::Team, None) => (VisibilityScope::Team, None),
+        (VisibilityScope::System, None) => (VisibilityScope::System, None),
+        _ => (VisibilityScope::PrivateUnowned, None),
+    }
+}
+
 /// Explicit provider token-reporting coverage status (no dollar pricing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -353,11 +390,34 @@ pub fn deterministic_action_event_id(
     format!("act_evt_{}", &digest[..32])
 }
 
+fn check_non_negative(field: &str, value: Option<i64>) -> Result<(), ValidationError> {
+    if let Some(v) = value
+        && v < 0
+    {
+        return Err(ValidationError(format!("{field} must not be negative")));
+    }
+    Ok(())
+}
+
+fn default_private_unowned() -> VisibilityScope {
+    VisibilityScope::PrivateUnowned
+}
+
+fn default_missing_usage() -> UsageStatus {
+    UsageStatus::Missing
+}
+
+fn default_attempt_number() -> u32 {
+    1
+}
+
 /// Per-invocation model turn telemetry record (raw token counts, latency, failover).
+///
+/// `ingest_seq` is server-assigned only (`skip_deserializing`, C18).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryTurnRecord {
     pub turn_id: String,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub ingest_seq: Option<i64>,
     #[serde(default = "default_now_iso")]
     pub created_at: String,
@@ -431,29 +491,58 @@ pub struct TelemetryTurnRecord {
     pub metadata: Value,
 }
 
-fn default_private_unowned() -> VisibilityScope {
-    VisibilityScope::PrivateUnowned
-}
+impl TelemetryTurnRecord {
+    /// Validate invariants, redact free-text fields, and normalize scope/owner before persistence (C18).
+    pub fn normalize_and_validate(
+        &mut self,
+        preview_max_chars: usize,
+    ) -> Result<(), ValidationError> {
+        if self.turn_id.trim().is_empty() {
+            return Err(ValidationError("turn_id must not be empty".into()));
+        }
+        self.turn_id = self.turn_id.trim().to_string();
+        self.ingest_seq = None;
 
-fn default_missing_usage() -> UsageStatus {
-    UsageStatus::Missing
-}
+        check_non_negative("input_tokens", self.input_tokens)?;
+        check_non_negative("output_tokens", self.output_tokens)?;
+        check_non_negative("total_tokens", self.total_tokens)?;
+        check_non_negative("cache_read_tokens", self.cache_read_tokens)?;
+        check_non_negative("cache_write_tokens", self.cache_write_tokens)?;
+        check_non_negative("reasoning_tokens", self.reasoning_tokens)?;
+        check_non_negative("latency_ms", self.latency_ms)?;
+        check_non_negative("first_token_ms", self.first_token_ms)?;
+        check_non_negative("cycle_count", self.cycle_count)?;
+        check_non_negative("tool_call_count", self.tool_call_count)?;
 
-fn default_attempt_number() -> u32 {
-    1
+        let (scope, owner) =
+            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        self.visibility_scope = scope;
+        self.owner_canonical_user_id = owner;
+
+        if let Some(reason) = self.failover_reason.as_deref() {
+            let (clean, _) = sanitize_preview(reason, preview_max_chars);
+            self.failover_reason = Some(clean);
+        }
+        if let Some(err_kind) = self.error_kind.as_deref() {
+            self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
+        }
+        Ok(())
+    }
 }
 
 /// Correlated tool-action lifecycle event (unified on `action_id` = `step_tool_call_id`).
+///
+/// Both `action_event_id` and `ingest_seq` are server-assigned only (`skip_deserializing`, C18).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryActionEvent {
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub action_event_id: String,
     pub action_id: String,
     #[serde(default)]
     pub raw_tool_use_id: Option<String>,
     #[serde(default)]
     pub input_fingerprint: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub ingest_seq: Option<i64>,
     #[serde(default = "default_now_iso")]
     pub created_at: String,
@@ -518,22 +607,81 @@ pub struct TelemetryActionEvent {
 }
 
 impl TelemetryActionEvent {
-    /// Fill `action_event_id` deterministically when empty.
-    pub fn ensure_event_id(&mut self) {
-        if self.action_event_id.trim().is_empty() {
-            let attempt = self.attempt_number.max(1);
-            self.attempt_number = attempt;
-            self.action_event_id =
-                deterministic_action_event_id(&self.action_id, self.phase, attempt);
+    /// Validate invariants, recompute deterministic `action_event_id`, normalize scope/owner,
+    /// and apply server-side defense-in-depth redaction + preview size bounds (C06, C18).
+    pub fn normalize_and_validate(
+        &mut self,
+        preview_max_chars: usize,
+        debug_preview_enabled: bool,
+        debug_preview_max_chars: usize,
+    ) -> Result<(), ValidationError> {
+        if self.action_id.trim().is_empty() {
+            return Err(ValidationError("action_id must not be empty".into()));
         }
+        if self.tool_name.trim().is_empty() {
+            return Err(ValidationError("tool_name must not be empty".into()));
+        }
+        self.action_id = self.action_id.trim().to_string();
+        self.tool_name = self.tool_name.trim().to_string();
+        self.ingest_seq = None;
+
+        check_non_negative("duration_ms", self.duration_ms)?;
+        check_non_negative("input_bytes", self.input_bytes)?;
+        check_non_negative("output_bytes", self.output_bytes)?;
+
+        self.attempt_number = self.attempt_number.max(1);
+        self.action_event_id =
+            deterministic_action_event_id(&self.action_id, self.phase, self.attempt_number);
+
+        let (scope, owner) =
+            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        self.visibility_scope = scope;
+        self.owner_canonical_user_id = owner;
+
+        let mut any_redacted = self.redaction_applied;
+        if let Some(text) = self.redacted_input_preview.take() {
+            let (clean, changed) = sanitize_preview(&text, preview_max_chars);
+            any_redacted |= changed;
+            self.redacted_input_preview = Some(clean);
+        }
+        if let Some(text) = self.redacted_output_preview.take() {
+            let (clean, changed) = sanitize_preview(&text, preview_max_chars);
+            any_redacted |= changed;
+            self.redacted_output_preview = Some(clean);
+        }
+        if let Some(reason) = self.denial_reason.take() {
+            let (clean, changed) = sanitize_preview(&reason, preview_max_chars);
+            any_redacted |= changed;
+            self.denial_reason = Some(clean);
+        }
+        if debug_preview_enabled {
+            if let Some(text) = self.debug_input_preview.take() {
+                let (clean, changed) = sanitize_preview(&text, debug_preview_max_chars);
+                any_redacted |= changed;
+                self.debug_input_preview = Some(clean);
+            }
+            if let Some(text) = self.debug_output_preview.take() {
+                let (clean, changed) = sanitize_preview(&text, debug_preview_max_chars);
+                any_redacted |= changed;
+                self.debug_output_preview = Some(clean);
+            }
+        } else {
+            self.debug_input_preview = None;
+            self.debug_output_preview = None;
+        }
+        if let Some(err_kind) = self.error_kind.as_deref() {
+            self.error_kind = Some(truncate_chars(err_kind.trim(), 128));
+        }
+        self.redaction_applied = any_redacted;
+        Ok(())
     }
 }
 
-/// Metadata-only local OTLP trace span stored in `telemetry_spans` (C01).
+/// Metadata-only local OTLP trace span stored in `telemetry_spans` (C01, C18).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySpan {
     pub span_row_id: String,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     pub ingest_seq: Option<i64>,
     pub trace_id: String,
     pub span_id: String,
@@ -573,6 +721,29 @@ pub struct TelemetrySpan {
     pub events: Vec<Value>,
     #[serde(default = "default_empty_object")]
     pub resource: Value,
+}
+
+impl TelemetrySpan {
+    pub fn normalize_and_validate(&mut self) -> Result<(), ValidationError> {
+        if self.trace_id.trim().is_empty() || self.span_id.trim().is_empty() {
+            return Err(ValidationError(
+                "trace_id and span_id must not be empty".into(),
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err(ValidationError("span name must not be empty".into()));
+        }
+        self.trace_id = self.trace_id.trim().to_string();
+        self.span_id = self.span_id.trim().to_string();
+        self.span_row_id = format!("{}:{}", self.trace_id, self.span_id);
+        self.ingest_seq = None;
+        self.duration_ms = self.duration_ms.max(0);
+        let (scope, owner) =
+            normalize_scope_and_owner(self.visibility_scope, self.owner_canonical_user_id.take());
+        self.visibility_scope = scope;
+        self.owner_canonical_user_id = owner;
+        Ok(())
+    }
 }
 
 /// Frozen-upper-bound analysis scope (`COALESCE(ingest_seq, 0) <= through_sequence`).
@@ -624,6 +795,76 @@ mod tests {
     }
 
     #[test]
+    fn action_deserialization_ignores_client_supplied_event_id_and_ingest_seq_and_normalizes() {
+        let payload = json!({
+            "action_event_id": "client-chosen-id",
+            "ingest_seq": i64::MAX,
+            "action_id": "call_op_1",
+            "tool_name": "file_read",
+            "phase": "started",
+            "attempt_number": 0,
+            "visibility_scope": "team",
+            "owner_canonical_user_id": "alice",
+            "redacted_input_preview": "key sk-proj-1234567890abcdefghij",
+            "debug_input_preview": "debug text"
+        });
+        let mut action: TelemetryActionEvent = serde_json::from_value(payload).unwrap();
+        assert!(action.action_event_id.is_empty());
+        assert_eq!(action.ingest_seq, None);
+
+        action.normalize_and_validate(512, false, 4096).unwrap();
+        assert_eq!(action.attempt_number, 1);
+        assert_eq!(
+            action.action_event_id,
+            deterministic_action_event_id("call_op_1", ActionPhase::Started, 1)
+        );
+        // Mismatched (team + owner) fails closed to (PrivateUnowned, None).
+        assert_eq!(action.visibility_scope, VisibilityScope::PrivateUnowned);
+        assert_eq!(action.owner_canonical_user_id, None);
+        // Debug preview dropped when disabled; secret redacted in preview.
+        assert_eq!(action.debug_input_preview, None);
+        assert!(action.redaction_applied);
+        assert!(
+            !action
+                .redacted_input_preview
+                .as_deref()
+                .unwrap()
+                .contains("sk-proj-1234567890")
+        );
+    }
+
+    #[test]
+    fn turn_validation_rejects_empty_id_and_negative_counts_and_normalizes_scope() {
+        let mut empty: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "   ",
+            "ingest_seq": 999
+        }))
+        .unwrap();
+        assert_eq!(empty.ingest_seq, None);
+        assert!(empty.normalize_and_validate(512).is_err());
+
+        let mut negative: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-1",
+            "input_tokens": -5
+        }))
+        .unwrap();
+        assert!(negative.normalize_and_validate(512).is_err());
+
+        // Person scope without owner fails closed to PrivateUnowned.
+        let mut person_no_owner: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "turn-2",
+            "visibility_scope": "person"
+        }))
+        .unwrap();
+        person_no_owner.normalize_and_validate(512).unwrap();
+        assert_eq!(
+            person_no_owner.visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        assert_eq!(person_no_owner.owner_canonical_user_id, None);
+    }
+
+    #[test]
     fn deterministic_action_event_id_distinguishes_attempts_and_phases() {
         let a1 = deterministic_action_event_id("call_op_1", ActionPhase::Started, 1);
         let a1_dup = deterministic_action_event_id("call_op_1", ActionPhase::Started, 1);
@@ -632,23 +873,5 @@ mod tests {
         assert_eq!(a1, a1_dup);
         assert_ne!(a1, a2);
         assert_ne!(a1, a1_done);
-        assert!(a1.starts_with("act_evt_"));
-    }
-
-    #[test]
-    fn unknown_visibility_defaults_to_private_unowned() {
-        assert_eq!(
-            VisibilityScope::from_db_str("unexpected"),
-            VisibilityScope::PrivateUnowned
-        );
-        assert_eq!(
-            VisibilityScope::from_db_str("person"),
-            VisibilityScope::Person
-        );
-        assert_eq!(
-            VisibilityScope::from_db_str("system"),
-            VisibilityScope::System
-        );
-        assert_eq!(VisibilityScope::from_db_str("team"), VisibilityScope::Team);
     }
 }

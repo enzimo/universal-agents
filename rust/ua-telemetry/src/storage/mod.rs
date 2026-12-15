@@ -1,0 +1,657 @@
+//! Backend-neutral telemetry storage interface, canonical DDL export, and shared helpers.
+
+pub mod sqlite;
+
+use crate::config::ResolvedStorageConfig;
+use crate::models::{
+    TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent, TelemetryScope,
+    TelemetrySpan, TelemetryTurnRecord,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::fmt;
+use std::path::Path;
+
+/// SQL dialect selector for DDL generation and fixture export (`ua-telemetry schema`, C09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    Sqlite,
+    Postgres,
+}
+
+/// Plain-language storage error (never embeds raw passwords or PostgreSQL DSNs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    Io(String),
+    Database(String),
+    SchemaTooOld(String),
+    InvalidArgument(String),
+    UnsupportedBackend(String),
+    Serialization(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "Storage I/O error: {msg}"),
+            Self::Database(msg) => write!(f, "Storage database error: {msg}"),
+            Self::SchemaTooOld(msg) => write!(f, "Telemetry database schema needs upgrade: {msg}"),
+            Self::InvalidArgument(msg) => write!(f, "Invalid storage request: {msg}"),
+            Self::UnsupportedBackend(msg) => write!(f, "Unsupported storage operation: {msg}"),
+            Self::Serialization(msg) => write!(f, "Storage JSON error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+/// Collector repository health matching `/api/admin/health.repository`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityCollectorHealth {
+    pub total_events: i64,
+    pub distinct_teams: i64,
+    pub latest_created_at: Option<String>,
+}
+
+/// Root delegation counts matching Python `RootDelegationSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootDelegationSummary {
+    pub conversation_id: Option<String>,
+    pub stage: Option<String>,
+    pub delegated_total: usize,
+    pub delegated_responded: usize,
+}
+
+/// Query filter for `list_recent_events`.
+#[derive(Debug, Clone, Default)]
+pub struct RecentEventsFilter {
+    pub limit: usize,
+    pub team_id: Option<String>,
+    pub user_visible: Option<bool>,
+    pub top_level_task_id: Option<String>,
+    pub objective_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub exclude_activity_types: Vec<String>,
+    /// Optional frozen upper bound (`COALESCE(ingest_seq, 0) <= through_sequence`, C07).
+    pub through_sequence: Option<i64>,
+}
+
+/// Query filter for `list_lead_progress_events`.
+#[derive(Debug, Clone)]
+pub struct LeadProgressQuery {
+    pub top_level_task_id: String,
+    pub lead_step_types: Vec<String>,
+    pub team_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub limit: usize,
+}
+
+/// Low-level SQLite health details reported by `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteDiagnostics {
+    pub integrity_ok: bool,
+    pub integrity_message: String,
+    pub journal_mode: String,
+    pub auto_vacuum: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+}
+
+/// Required columns on `activity_events` (all 26 0.9/0.10 columns + additive `ingest_seq`).
+pub const ACTIVITY_EVENT_COLUMNS: &[(&str, &str)] = &[
+    ("activity_event_id", "TEXT"),
+    ("created_at", "TEXT"),
+    ("sequence", "INTEGER"),
+    ("team_id", "TEXT"),
+    ("manager_agent_id", "TEXT"),
+    ("manager_name", "TEXT"),
+    ("top_level_task_id", "TEXT"),
+    ("task_id", "TEXT"),
+    ("parent_task_id", "TEXT"),
+    ("objective_id", "TEXT"),
+    ("objective_title", "TEXT"),
+    ("correlation_id", "TEXT"),
+    ("conversation_id", "TEXT"),
+    ("session_key", "TEXT"),
+    ("agent_id", "TEXT"),
+    ("agent_name", "TEXT"),
+    ("named_agent_type", "TEXT"),
+    ("activity_type", "TEXT"),
+    ("stage", "TEXT"),
+    ("summary", "TEXT"),
+    ("detail", "TEXT"),
+    ("user_visible", "INTEGER"),
+    ("trace_id", "TEXT"),
+    ("span_id", "TEXT"),
+    ("details_json", "TEXT"),
+    ("full_event_json", "TEXT"),
+    ("ingest_seq", "INTEGER"),
+];
+
+/// Required tables that must exist before read-only CLI subcommands can query a database (C11).
+pub const REQUIRED_TELEMETRY_TABLES: &[&str] = &[
+    "activity_events",
+    "telemetry_seq",
+    "telemetry_turns",
+    "telemetry_actions",
+    "telemetry_spans",
+    "telemetry_scopes",
+];
+
+/// Return canonical DDL statements for all collector-owned tables and indexes (C09).
+pub fn canonical_schema_sql(dialect: SqlDialect) -> &'static str {
+    let _ = dialect;
+    // Standard SQL DDL valid identically on SQLite 3.35+ and PostgreSQL 14+.
+    r#"CREATE TABLE IF NOT EXISTS activity_events (
+    activity_event_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    team_id TEXT,
+    manager_agent_id TEXT,
+    manager_name TEXT,
+    top_level_task_id TEXT,
+    task_id TEXT,
+    parent_task_id TEXT,
+    objective_id TEXT,
+    objective_title TEXT,
+    correlation_id TEXT,
+    conversation_id TEXT,
+    session_key TEXT,
+    agent_id TEXT,
+    agent_name TEXT,
+    named_agent_type TEXT,
+    activity_type TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT,
+    user_visible INTEGER NOT NULL,
+    trace_id TEXT,
+    span_id TEXT,
+    details_json TEXT NOT NULL,
+    full_event_json TEXT NOT NULL,
+    ingest_seq BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_activity_events_created_at ON activity_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_events_team_id ON activity_events(team_id);
+CREATE INDEX IF NOT EXISTS idx_activity_events_top_level_task_id ON activity_events(top_level_task_id);
+CREATE INDEX IF NOT EXISTS idx_activity_events_objective_id ON activity_events(objective_id);
+CREATE INDEX IF NOT EXISTS idx_activity_events_agent_id ON activity_events(agent_id);
+CREATE INDEX IF NOT EXISTS idx_activity_events_ingest_seq ON activity_events(ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_activity_events_root_order ON activity_events(top_level_task_id, created_at DESC, sequence DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_events_conv_order ON activity_events(conversation_id, created_at DESC, sequence DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry_seq (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    current_seq BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_turns (
+    turn_id TEXT PRIMARY KEY,
+    ingest_seq BIGINT NOT NULL,
+    created_at TEXT NOT NULL,
+    team_id TEXT,
+    owner_canonical_user_id TEXT,
+    visibility_scope TEXT NOT NULL,
+    conversation_id TEXT,
+    top_level_task_id TEXT,
+    task_id TEXT,
+    parent_task_id TEXT,
+    objective_id TEXT,
+    schedule_id TEXT,
+    agent_id TEXT,
+    agent_name TEXT,
+    named_agent_type TEXT,
+    provider TEXT,
+    model_id TEXT,
+    usage_status TEXT NOT NULL,
+    input_tokens BIGINT,
+    output_tokens BIGINT,
+    total_tokens BIGINT,
+    cache_read_tokens BIGINT,
+    cache_write_tokens BIGINT,
+    reasoning_tokens BIGINT,
+    latency_ms BIGINT,
+    first_token_ms BIGINT,
+    cycle_count BIGINT,
+    tool_call_count BIGINT,
+    failover_occurred INTEGER NOT NULL,
+    failover_from_model TEXT,
+    failover_to_model TEXT,
+    failover_reason TEXT,
+    outcome TEXT,
+    error_kind TEXT,
+    trace_id TEXT,
+    span_id TEXT,
+    metadata_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_team_created ON telemetry_turns(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_ingest_seq ON telemetry_turns(ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_owner_created ON telemetry_turns(owner_canonical_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_task_created ON telemetry_turns(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_turns_model_created ON telemetry_turns(model_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry_actions (
+    action_event_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL,
+    raw_tool_use_id TEXT,
+    input_fingerprint TEXT,
+    ingest_seq BIGINT NOT NULL,
+    created_at TEXT NOT NULL,
+    team_id TEXT,
+    owner_canonical_user_id TEXT,
+    visibility_scope TEXT NOT NULL,
+    conversation_id TEXT,
+    top_level_task_id TEXT,
+    task_id TEXT,
+    parent_task_id TEXT,
+    objective_id TEXT,
+    agent_id TEXT,
+    agent_name TEXT,
+    named_agent_type TEXT,
+    tool_name TEXT NOT NULL,
+    catalog_tool_id TEXT,
+    operation_name TEXT,
+    phase TEXT NOT NULL,
+    status TEXT,
+    duration_ms BIGINT,
+    error_kind TEXT,
+    denial_reason TEXT,
+    attempt_number INTEGER NOT NULL,
+    redacted_input_preview TEXT,
+    redacted_output_preview TEXT,
+    debug_input_preview TEXT,
+    debug_output_preview TEXT,
+    input_bytes BIGINT,
+    output_bytes BIGINT,
+    redaction_applied INTEGER NOT NULL,
+    trace_id TEXT,
+    span_id TEXT,
+    metadata_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_action_order ON telemetry_actions(action_id, created_at ASC, ingest_seq ASC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_team_created ON telemetry_actions(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_ingest_seq ON telemetry_actions(ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_owner_created ON telemetry_actions(owner_canonical_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_actions_task_tool ON telemetry_actions(task_id, tool_name, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry_spans (
+    span_row_id TEXT PRIMARY KEY,
+    ingest_seq BIGINT NOT NULL,
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    service_name TEXT,
+    scope_name TEXT,
+    name TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    start_time_unix_nano BIGINT NOT NULL,
+    end_time_unix_nano BIGINT NOT NULL,
+    duration_ms BIGINT NOT NULL,
+    status_code INTEGER NOT NULL,
+    status_message TEXT,
+    created_at TEXT NOT NULL,
+    team_id TEXT,
+    owner_canonical_user_id TEXT,
+    visibility_scope TEXT NOT NULL,
+    top_level_task_id TEXT,
+    task_id TEXT,
+    agent_id TEXT,
+    attributes_json TEXT NOT NULL,
+    events_json TEXT NOT NULL,
+    resource_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_start ON telemetry_spans(trace_id, start_time_unix_nano ASC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_team_created ON telemetry_spans(team_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_ingest_seq ON telemetry_spans(ingest_seq);
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_owner_created ON telemetry_spans(owner_canonical_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry_scopes (
+    scope_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    created_at TEXT NOT NULL,
+    created_by TEXT,
+    team_id TEXT,
+    through_sequence BIGINT NOT NULL,
+    filters_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telemetry_retention_lock (
+    lock_id INTEGER PRIMARY KEY CHECK (lock_id = 1),
+    holder_pid INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL
+);"#
+}
+
+/// Raw column values for one `activity_events` row used by backend-neutral reconstruction.
+#[derive(Debug)]
+pub struct RawActivityRow {
+    pub activity_event_id: String,
+    pub created_at: String,
+    pub sequence: i64,
+    pub team_id: Option<String>,
+    pub manager_agent_id: Option<String>,
+    pub manager_name: Option<String>,
+    pub top_level_task_id: Option<String>,
+    pub task_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    pub objective_id: Option<String>,
+    pub objective_title: Option<String>,
+    pub correlation_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub session_key: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_name: Option<String>,
+    pub named_agent_type: Option<String>,
+    pub activity_type: String,
+    pub stage: String,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub user_visible: i64,
+    pub trace_id: Option<String>,
+    pub span_id: Option<String>,
+    pub details_json: String,
+    pub full_event_json: String,
+}
+
+/// Reconstruct a `TaskActivityEvent` from columns + `details_json`, honoring legacy
+/// `full_event_json` when populated (0.9/0.10 upgrade compatibility).
+pub fn reconstruct_activity_event(row: RawActivityRow) -> Result<TaskActivityEvent, StorageError> {
+    if !row.full_event_json.trim().is_empty() {
+        return serde_json::from_str::<TaskActivityEvent>(&row.full_event_json)
+            .map_err(|err| StorageError::Serialization(err.to_string()));
+    }
+    let details = if row.details_json.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        match serde_json::from_str::<Value>(&row.details_json) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => Value::Object(Map::new()),
+        }
+    };
+    let activity_type = TaskActivityType::from_db_str(&row.activity_type).ok_or_else(|| {
+        StorageError::Serialization(format!("unknown activity_type '{}'", row.activity_type))
+    })?;
+    let stage = TaskActivityStage::from_db_str(&row.stage)
+        .ok_or_else(|| StorageError::Serialization(format!("unknown stage '{}'", row.stage)))?;
+    Ok(TaskActivityEvent {
+        activity_event_id: row.activity_event_id,
+        message_class: "TaskActivityEvent".to_string(),
+        created_at: row.created_at,
+        sequence: row.sequence,
+        team_id: row.team_id,
+        manager_agent_id: row.manager_agent_id,
+        manager_name: row.manager_name,
+        top_level_task_id: row.top_level_task_id,
+        task_id: row.task_id,
+        parent_task_id: row.parent_task_id,
+        objective_id: row.objective_id,
+        objective_title: row.objective_title,
+        correlation_id: row.correlation_id,
+        conversation_id: row.conversation_id,
+        session_key: row.session_key,
+        agent_id: row.agent_id,
+        agent_name: row.agent_name,
+        named_agent_type: row.named_agent_type,
+        activity_type,
+        stage,
+        summary: row.summary,
+        detail: row.detail,
+        user_visible: row.user_visible != 0,
+        trace_id: row.trace_id,
+        span_id: row.span_id,
+        details,
+    })
+}
+
+/// One child activity row used when aggregating root delegations.
+#[derive(Debug)]
+pub struct DelegationChildRow {
+    pub task_id: Option<String>,
+    pub parent_task_id: Option<String>,
+    pub activity_type: Option<String>,
+    pub stage: Option<String>,
+    pub details_json: Option<String>,
+    pub conversation_id: Option<String>,
+}
+
+/// Shared direct-child delegation aggregator matching Python `summarize_root_delegations`.
+pub fn aggregate_root_delegations(
+    top_level_task_id: &str,
+    initial_conversation: Option<String>,
+    root_row: Option<(Option<String>, Option<String>)>,
+    child_rows: Vec<DelegationChildRow>,
+) -> RootDelegationSummary {
+    let mut resolved_conv = initial_conversation.filter(|s| !s.trim().is_empty());
+    let mut root_stage: Option<String> = None;
+    if let Some((row_conv, stage)) = root_row {
+        if resolved_conv.is_none() {
+            resolved_conv = row_conv.and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+        }
+        root_stage = stage.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+    }
+
+    let mut direct_children: HashSet<String> = HashSet::new();
+    let mut terminal_tasks: HashSet<String> = HashSet::new();
+    for row in child_rows {
+        let task_id = row.task_id.unwrap_or_default().trim().to_string();
+        let parent_task_id = row.parent_task_id.unwrap_or_default().trim().to_string();
+        let activity_type = row.activity_type.unwrap_or_default().trim().to_string();
+        let stage = row.stage.unwrap_or_default().trim().to_string();
+        if resolved_conv.is_none()
+            && let Some(conv) = row.conversation_id
+        {
+            let t = conv.trim();
+            if !t.is_empty() {
+                resolved_conv = Some(t.to_string());
+            }
+        }
+        if activity_type == "delegated" && parent_task_id == top_level_task_id {
+            let subtask_id = row
+                .details_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|val| {
+                    val.get("subtask_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            let child_id = subtask_id.unwrap_or_else(|| task_id.clone());
+            if !child_id.is_empty() && child_id != top_level_task_id {
+                direct_children.insert(child_id);
+            }
+        } else if parent_task_id == top_level_task_id
+            && !task_id.is_empty()
+            && task_id != top_level_task_id
+        {
+            direct_children.insert(task_id.clone());
+        }
+        let is_terminal = matches!(activity_type.as_str(), "completed" | "failed" | "cancelled")
+            || matches!(stage.as_str(), "completed" | "failed" | "cancelled");
+        if !task_id.is_empty() && task_id != top_level_task_id && is_terminal {
+            terminal_tasks.insert(task_id);
+        }
+    }
+
+    let delegated_responded = direct_children.intersection(&terminal_tasks).count();
+    RootDelegationSummary {
+        conversation_id: resolved_conv,
+        stage: root_stage,
+        delegated_total: direct_children.len(),
+        delegated_responded,
+    }
+}
+
+/// Unified storage enum across SQLite (CP2a) and PostgreSQL (CP2b).
+#[derive(Clone)]
+pub enum TelemetryStore {
+    Sqlite(sqlite::SqliteStore),
+}
+
+impl TelemetryStore {
+    /// Open read-write storage and initialize/migrate schema.
+    pub async fn open_rw(config: &ResolvedStorageConfig) -> Result<Self, StorageError> {
+        match config {
+            ResolvedStorageConfig::Sqlite { path } => {
+                Ok(Self::Sqlite(sqlite::SqliteStore::open_rw(path).await?))
+            }
+            ResolvedStorageConfig::Postgres { .. } => Err(StorageError::UnsupportedBackend(
+                "PostgreSQL backend is wired in CP2b".into(),
+            )),
+        }
+    }
+
+    /// Open read-only storage without running DDL setup (C11).
+    pub async fn open_readonly(config: &ResolvedStorageConfig) -> Result<Self, StorageError> {
+        match config {
+            ResolvedStorageConfig::Sqlite { path } => Ok(Self::Sqlite(
+                sqlite::SqliteStore::open_readonly(path).await?,
+            )),
+            ResolvedStorageConfig::Postgres { .. } => Err(StorageError::UnsupportedBackend(
+                "PostgreSQL backend is wired in CP2b".into(),
+            )),
+        }
+    }
+
+    pub async fn upsert_activity_events(
+        &self,
+        events: Vec<TaskActivityEvent>,
+    ) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.upsert_activity_events(events).await,
+        }
+    }
+
+    pub async fn list_recent_events(
+        &self,
+        filter: RecentEventsFilter,
+    ) -> Result<Vec<TaskActivityEvent>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_recent_events(filter).await,
+        }
+    }
+
+    pub async fn list_lead_progress_events(
+        &self,
+        query: LeadProgressQuery,
+    ) -> Result<Vec<TaskActivityEvent>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_lead_progress_events(query).await,
+        }
+    }
+
+    pub async fn summarize_root_delegations(
+        &self,
+        top_level_task_id: String,
+        team_id: Option<String>,
+        conversation_id: Option<String>,
+    ) -> Result<RootDelegationSummary, StorageError> {
+        match self {
+            Self::Sqlite(store) => {
+                store
+                    .summarize_root_delegations(top_level_task_id, team_id, conversation_id)
+                    .await
+            }
+        }
+    }
+
+    pub async fn find_latest_top_level_task_id(
+        &self,
+        conversation_id: String,
+        team_id: Option<String>,
+        created_after: Option<String>,
+    ) -> Result<Option<String>, StorageError> {
+        match self {
+            Self::Sqlite(store) => {
+                store
+                    .find_latest_top_level_task_id(conversation_id, team_id, created_after)
+                    .await
+            }
+        }
+    }
+
+    pub async fn get_health(&self) -> Result<ActivityCollectorHealth, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.get_health().await,
+        }
+    }
+
+    pub async fn upsert_turns(
+        &self,
+        turns: Vec<TelemetryTurnRecord>,
+    ) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.upsert_turns(turns).await,
+        }
+    }
+
+    pub async fn upsert_actions(
+        &self,
+        actions: Vec<TelemetryActionEvent>,
+    ) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.upsert_actions(actions).await,
+        }
+    }
+
+    pub async fn upsert_spans(&self, spans: Vec<TelemetrySpan>) -> Result<usize, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.upsert_spans(spans).await,
+        }
+    }
+
+    pub async fn current_max_seq(&self) -> Result<i64, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.current_max_seq().await,
+        }
+    }
+
+    pub async fn create_scope(
+        &self,
+        scope: TelemetryScope,
+    ) -> Result<TelemetryScope, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.create_scope(scope).await,
+        }
+    }
+
+    pub async fn list_scopes(
+        &self,
+        team_id: Option<String>,
+    ) -> Result<Vec<TelemetryScope>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_scopes(team_id).await,
+        }
+    }
+
+    pub async fn get_scope(
+        &self,
+        scope_id: String,
+    ) -> Result<Option<TelemetryScope>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.get_scope(scope_id).await,
+        }
+    }
+
+    pub async fn online_backup(&self, dest: &Path) -> Result<(), StorageError> {
+        match self {
+            Self::Sqlite(store) => store.online_backup(dest).await,
+        }
+    }
+}

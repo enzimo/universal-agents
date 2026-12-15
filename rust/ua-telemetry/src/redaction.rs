@@ -1,8 +1,12 @@
 //! Defense-in-depth secret/PII redaction, preview bounding, and metadata-only OTLP filtering.
 //!
-//! Mirrors `knowledge_base.sensitive_content.SensitiveContentRules` and
-//! `secure_tool_broker.redaction.SECRET_VALUE_RE` on the Rust ingest boundary, and enforces C01's
-//! strict metadata-only allowlist on OTLP trace spans.
+//! Mirrors the fixed blocked patterns of `knowledge_base.sensitive_content.SensitiveContentRules`
+//! and `secure_tool_broker.redaction.SECRET_VALUE_RE` on the Rust ingest boundary, and enforces
+//! C01's strict metadata-only allowlist on OTLP trace spans.
+//!
+//! Scope note (C16): administrators' custom `agent.knowledge.sensitive_content.blocked_patterns`
+//! are applied on the Python capture side only; this Rust layer provides the fixed,
+//! defense-in-depth boundary for all senders (including non-Python OTLP clients).
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -22,12 +26,20 @@ static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid private key regex")
 });
 
+/// Matches `secure_tool_broker.redaction.SECRET_VALUE_RE` (C16):
+/// - prefixed tokens (`ghp_`, `github_pat_`, `glpat_`, `xox[baprs]_`, `stb_`, `acu_`, `aca_`)
+/// - generic 3-part dotted tokens (`32+.16+.16+`, not only `eyJ` JWTs)
+/// - `sk-`/`xai-` and `AIza` keys without a trailing Unicode `\b` (matching Python)
 static SECRET_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ghp|gho|github_pat|glpat|xox[baprs]|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b|\b(?:sk|xai)-[A-Za-z0-9_-]{16,}\b|\bAIza[A-Za-z0-9_-]{30,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"(?i)\b(?:ghp|github_pat|glpat|xox[baprs]|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b|\b[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b|\b(?:sk|xai)-[A-Za-z0-9_-]{16,}|\bAIza[A-Za-z0-9_-]{30,}",
     )
     .expect("valid secret token regex")
 });
+
+/// Case-sensitive AWS access key ID rule matching `knowledge_base.sensitive_content._AWS_KEY_ID_RE`.
+static AWS_KEY_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid aws key regex"));
 
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]{20,}=*").expect("valid bearer regex")
@@ -189,6 +201,11 @@ pub fn redact_sensitive_text(input: &str) -> (String, bool) {
         .into_owned();
     apply_step(&mut text, &mut changed, updated);
 
+    let updated = AWS_KEY_ID_RE
+        .replace_all(&text, REDACTED_MARKER)
+        .into_owned();
+    apply_step(&mut text, &mut changed, updated);
+
     let updated = BEARER_RE
         .replace_all(&text, format!("$1{REDACTED_MARKER}"))
         .into_owned();
@@ -294,17 +311,12 @@ pub fn sanitize_preview(input: &str, max_chars: usize) -> (String, bool) {
     (truncate_chars(&redacted, max_chars), changed)
 }
 
-/// Allowlisted OTLP span attribute keys kept in `telemetry_spans` (C01: metadata-only by
-/// construction). All prompt, message, reasoning, tool-argument, and tool-result attributes are
-/// dropped before storage.
-pub fn is_allowed_otlp_attribute_key(key: &str) -> bool {
+/// Priority UA ownership/lineage keys that are always extracted before applying the attribute
+/// byte cap so a large earlier attribute can never evict ownership metadata (C15).
+pub fn is_priority_ua_attribute_key(key: &str) -> bool {
     matches!(
         key,
-        "service.name"
-            | "service.version"
-            | "service.namespace"
-            | "deployment.environment"
-            | "ua.team_id"
+        "ua.team_id"
             | "ua.owner_canonical_user_id"
             | "ua.visibility_scope"
             | "ua.top_level_task_id"
@@ -316,6 +328,36 @@ pub fn is_allowed_otlp_attribute_key(key: &str) -> bool {
             | "ua.named_agent_type"
             | "ua.action_id"
             | "ua.turn_id"
+    )
+}
+
+/// Allowlisted OTLP span attribute keys kept in `telemetry_spans` (C01, C15: metadata-only by
+/// construction).
+///
+/// Notes:
+/// - Matches the exact non-content attribute names emitted by Strands (`strands/telemetry/tracer.py`),
+///   including both new dotted cache-token keys (`gen_ai.usage.cache_read.input_tokens`,
+///   `gen_ai.usage.cache_creation.input_tokens`) and legacy underscored keys
+///   (`gen_ai.usage.cache_read_input_tokens`, `gen_ai.usage.cache_write_input_tokens`), plus
+///   latency (`gen_ai.server.time_to_first_token`, `gen_ai.server.request.duration`), tool status
+///   (`gen_ai.tool.status`), and cycle correlation (`event_loop.cycle_id`,
+///   `event_loop.parent_cycle_id`).
+/// - UA wrapper spans (`start_runtime_span` in CP6) standardize on `ua.*` prefixed attributes;
+///   all prompt, message, reasoning, tool-argument, tool-result, and tool-definition attributes
+///   are strictly excluded.
+pub fn is_allowed_otlp_attribute_key(key: &str) -> bool {
+    if is_priority_ua_attribute_key(key) {
+        return true;
+    }
+    matches!(
+        key,
+        "service.name"
+            | "service.version"
+            | "service.namespace"
+            | "deployment.environment"
+            | "event_loop.cycle_id"
+            | "event_loop.parent_cycle_id"
+            | "strands.cancellation.type"
             | "gen_ai.system"
             | "gen_ai.provider.name"
             | "gen_ai.operation.name"
@@ -323,9 +365,14 @@ pub fn is_allowed_otlp_attribute_key(key: &str) -> bool {
             | "gen_ai.response.model"
             | "gen_ai.response.id"
             | "gen_ai.response.finish_reasons"
+            | "gen_ai.server.request.duration"
+            | "gen_ai.server.time_to_first_token"
+            | "gen_ai.event.start_time"
+            | "gen_ai.event.end_time"
             | "gen_ai.tool.name"
             | "gen_ai.tool.call.id"
             | "gen_ai.tool.type"
+            | "gen_ai.tool.status"
             | "gen_ai.agent.name"
             | "gen_ai.agent.id"
             | "gen_ai.usage.input_tokens"
@@ -333,8 +380,10 @@ pub fn is_allowed_otlp_attribute_key(key: &str) -> bool {
             | "gen_ai.usage.prompt_tokens"
             | "gen_ai.usage.completion_tokens"
             | "gen_ai.usage.total_tokens"
+            | "gen_ai.usage.cache_read.input_tokens"
+            | "gen_ai.usage.cache_creation.input_tokens"
             | "gen_ai.usage.cache_read_input_tokens"
-            | "gen_ai.usage.cache_creation_input_tokens"
+            | "gen_ai.usage.cache_write_input_tokens"
             | "gen_ai.usage.reasoning_tokens"
             | "http.request.method"
             | "http.response.status_code"
@@ -368,23 +417,42 @@ pub fn is_allowed_otlp_resource_key(key: &str) -> bool {
     )
 }
 
-/// Filter a span attribute map to the strict C01 allowlist, redact any remaining string values,
-/// and enforce the JSON byte budget.
+/// Filter a span attribute map to the strict C01/C15 allowlist in deterministic key order,
+/// preserving priority `ua.*` ownership keys first, skipping oversized values instead of aborting
+/// the loop, and enforcing `max_json_bytes`.
 pub fn filter_otlp_attributes(
     raw: &Map<String, Value>,
     allow_fn: fn(&str) -> bool,
     max_json_bytes: usize,
 ) -> Value {
-    let mut kept = Map::new();
-    for (k, v) in raw {
+    let mut priority_keys: Vec<&String> = Vec::new();
+    let mut other_keys: Vec<&String> = Vec::new();
+    for k in raw.keys() {
         if !allow_fn(k) {
             continue;
         }
+        if is_priority_ua_attribute_key(k) {
+            priority_keys.push(k);
+        } else {
+            other_keys.push(k);
+        }
+    }
+    priority_keys.sort();
+    other_keys.sort();
+
+    let mut kept = Map::new();
+    for k in priority_keys.into_iter().chain(other_keys) {
+        let Some(v) = raw.get(k) else {
+            continue;
+        };
         let cleaned = sanitize_otlp_scalar_value(v);
         kept.insert(k.clone(), cleaned);
-        if serde_json::to_string(&kept).map_or(usize::MAX, |s| s.len()) > max_json_bytes {
+        let over_budget =
+            serde_json::to_string(&kept).map_or(usize::MAX, |s| s.len()) > max_json_bytes;
+        if over_budget {
             kept.remove(k);
-            break;
+            // Skip oversized value and continue so smaller subsequent keys still fit (C15).
+            continue;
         }
     }
     Value::Object(kept)
@@ -418,7 +486,8 @@ pub fn is_allowed_otlp_event_name(event_name: &str) -> bool {
     matches!(lower.as_str(), "exception" | "ua.failover" | "ua.retry")
 }
 
-/// Filter OTLP span events to safe metadata-only records capped to `MAX_SPAN_EVENTS_JSON_BYTES`.
+/// Filter OTLP span events to safe metadata-only records capped to `MAX_SPAN_EVENTS_JSON_BYTES`,
+/// skipping any single event that overflows the remaining byte budget rather than aborting.
 pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
     let mut kept: Vec<Value> = Vec::new();
     for event in raw_events {
@@ -436,11 +505,14 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
         }
         if let Some(attrs) = obj.get("attributes").and_then(Value::as_object) {
             let mut safe_attrs = Map::new();
-            for (k, v) in attrs {
+            let mut sorted_keys: Vec<&String> = attrs.keys().collect();
+            sorted_keys.sort();
+            for k in sorted_keys {
                 if matches!(
                     k.as_str(),
                     "exception.type" | "error.type" | "ua.failover.from" | "ua.failover.to"
-                ) {
+                ) && let Some(v) = attrs.get(k)
+                {
                     safe_attrs.insert(k.clone(), sanitize_otlp_scalar_value(v));
                 }
             }
@@ -452,7 +524,7 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
         if serde_json::to_string(&kept).map_or(usize::MAX, |s| s.len()) > MAX_SPAN_EVENTS_JSON_BYTES
         {
             kept.pop();
-            break;
+            continue;
         }
     }
     kept
@@ -462,40 +534,38 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
-    #[test]
-    fn redacts_tokens_passwords_urls_cards_ibans_ssns_and_keeps_placeholders() {
-        let input = "openai=sk-proj-1234567890abcdefghij \
-                     aws=AKIAIOSFODNN7EXAMPLE \
-                     gh=ghp_1234567890abcdef123456 \
-                     bearer Bearer abcdefghijklmnopqrstuvwx123 \
-                     url=postgres://admin:S3cr3tPass@db.internal:5432/ua \
-                     password=hunter2 \
-                     ssn=123-45-6789 \
-                     iban=DE89370400440532013000 \
-                     placeholder password=<password>";
-        let (out, changed) = redact_sensitive_text(input);
-        assert!(changed);
-        assert!(!out.contains("sk-proj-1234567890"));
-        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
-        assert!(!out.contains("ghp_1234567890"));
-        assert!(!out.contains("abcdefghijklmnopqrstuvwx123"));
-        assert!(!out.contains("S3cr3tPass"));
-        assert!(!out.contains("hunter2"));
-        assert!(!out.contains("123-45-6789"));
-        assert!(!out.contains("DE89370400440532013000"));
-        assert!(out.contains("password=<password>"));
+    fn repo_fixture(rel: &str) -> Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel);
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
+        serde_json::from_str(&raw).expect("valid fixture json")
     }
 
     #[test]
-    fn redacts_luhn_valid_card_and_ignores_non_card_numbers() {
-        let (redacted, changed) = redact_sensitive_text("card 4111-1111-1111-1111 ok");
-        assert!(changed);
-        assert!(!redacted.contains("4111-1111-1111-1111"));
-
-        let (plain, changed_plain) = redact_sensitive_text("order 1234567890123456 ok");
-        assert!(!changed_plain);
-        assert_eq!(plain, "order 1234567890123456 ok");
+    fn shared_redaction_fixture_matches_rust_and_python_expectations() {
+        let fixture = repo_fixture("tests/fixtures/telemetry_redaction_cases.json");
+        for case in fixture["must_redact"].as_array().unwrap() {
+            let label = case["label"].as_str().unwrap();
+            let text = case["text"].as_str().unwrap();
+            let secret = case["secret"].as_str().unwrap();
+            let (out, changed) = redact_sensitive_text(text);
+            assert!(changed, "expected redaction for case {label}");
+            assert!(
+                !out.contains(secret),
+                "secret still visible for case {label}: {out}"
+            );
+        }
+        for case in fixture["must_keep"].as_array().unwrap() {
+            let label = case["label"].as_str().unwrap();
+            let text = case["text"].as_str().unwrap();
+            let (out, changed) = redact_sensitive_text(text);
+            assert!(!changed, "unexpected redaction for case {label}: {out}");
+            assert_eq!(out, text, "text mutated for case {label}");
+        }
     }
 
     #[test]
@@ -506,38 +576,66 @@ mod tests {
     }
 
     #[test]
-    fn otlp_filters_drop_strands_prompts_reasoning_and_tool_payloads() {
-        let attrs = json!({
-            "gen_ai.request.model": "claude-sonnet-4",
-            "gen_ai.usage.input_tokens": 42,
-            "gen_ai.user.message": "Private medical bill question",
-            "gen_ai.input.messages": "[{\"role\":\"user\",\"content\":\"secret\"}]",
-            "gen_ai.output.messages": "[{\"reasoning\":\"private chain of thought\"}]",
-            "gen_ai.tool.call.arguments": "{\"path\":\"/home/alice/taxes.pdf\"}",
-            "gen_ai.tool.call.result": "refund $1200",
-            "gen_ai.system_instructions": "system prompt",
-            "ua.owner_canonical_user_id": "alice",
-            "ua.visibility_scope": "person"
-        });
+    fn strands_recorded_keys_fixture_keeps_metadata_and_drops_content() {
+        let fixture = repo_fixture("tests/fixtures/telemetry_otlp_strands_keys.json");
+        let mut raw = Map::new();
+        for k in fixture["kept"].as_array().unwrap() {
+            raw.insert(k.as_str().unwrap().to_string(), json!("meta_val"));
+        }
+        for k in fixture["dropped"].as_array().unwrap() {
+            raw.insert(k.as_str().unwrap().to_string(), json!("private_content"));
+        }
         let filtered = filter_otlp_attributes(
-            attrs.as_object().unwrap(),
+            &raw,
             is_allowed_otlp_attribute_key,
             MAX_SPAN_ATTRIBUTES_JSON_BYTES,
         );
         let obj = filtered.as_object().unwrap();
+        for k in fixture["kept"].as_array().unwrap() {
+            let key = k.as_str().unwrap();
+            assert!(
+                obj.contains_key(key),
+                "expected Strands metadata key {key} to be kept"
+            );
+        }
+        for k in fixture["dropped"].as_array().unwrap() {
+            let key = k.as_str().unwrap();
+            assert!(
+                !obj.contains_key(key),
+                "expected Strands content key {key} to be dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_attribute_byte_cap_preserves_ua_keys_and_skips_oversized_entries() {
+        let big_array: Vec<Value> = (0..16).map(|_| json!("x".repeat(250))).collect();
+        let attrs = json!({
+            "gen_ai.response.finish_reasons": big_array,
+            "gen_ai.request.model": "claude-sonnet-4",
+            "gen_ai.usage.input_tokens": 123,
+            "ua.owner_canonical_user_id": "alice",
+            "ua.visibility_scope": "person"
+        });
+        // Tight cap that cannot fit `big_array` (~4000 bytes) but easily fits ownership + scalars.
+        let filtered = filter_otlp_attributes(
+            attrs.as_object().unwrap(),
+            is_allowed_otlp_attribute_key,
+            256,
+        );
+        let obj = filtered.as_object().unwrap();
+        assert_eq!(obj.get("ua.owner_canonical_user_id"), Some(&json!("alice")));
+        assert_eq!(obj.get("ua.visibility_scope"), Some(&json!("person")));
         assert_eq!(
             obj.get("gen_ai.request.model"),
             Some(&json!("claude-sonnet-4"))
         );
-        assert_eq!(obj.get("gen_ai.usage.input_tokens"), Some(&json!(42)));
-        assert_eq!(obj.get("ua.owner_canonical_user_id"), Some(&json!("alice")));
-        assert!(!obj.contains_key("gen_ai.user.message"));
-        assert!(!obj.contains_key("gen_ai.input.messages"));
-        assert!(!obj.contains_key("gen_ai.output.messages"));
-        assert!(!obj.contains_key("gen_ai.tool.call.arguments"));
-        assert!(!obj.contains_key("gen_ai.tool.call.result"));
-        assert!(!obj.contains_key("gen_ai.system_instructions"));
+        assert_eq!(obj.get("gen_ai.usage.input_tokens"), Some(&json!(123)));
+        assert!(!obj.contains_key("gen_ai.response.finish_reasons"));
+    }
 
+    #[test]
+    fn otlp_event_filter_drops_gen_ai_messages_and_keeps_safe_metadata() {
         let events = vec![
             json!({"name": "gen_ai.user.message", "attributes": {"content": "private prompt"}}),
             json!({"name": "gen_ai.choice", "attributes": {"message": "private reasoning"}}),

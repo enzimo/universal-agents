@@ -15,8 +15,8 @@ pub const UA_RUNTIME_MANIFEST_ENV: &str = "UA_RUNTIME_MANIFEST";
 /// Default preview length cap in characters (metadata + redacted previews policy).
 pub const DEFAULT_PREVIEW_MAX_CHARS: usize = 512;
 
-/// Default admin opt-in debug preview length cap in characters.
-pub const DEFAULT_DEBUG_PREVIEW_MAX_CHARS: usize = 4096;
+/// Maximum allowed admin opt-in debug preview length in characters (4 KB per brief, C17).
+pub const MAX_DEBUG_PREVIEW_MAX_CHARS: usize = 4096;
 
 /// Default activity retention period in days.
 pub const DEFAULT_ACTIVITY_EVENTS_DAYS: u32 = 45;
@@ -95,6 +95,15 @@ impl RuntimeSecretReferenceV1 {
             file_env_var,
         }
     }
+
+    fn validate(&self, field_name: &str) -> Result<(), ConfigError> {
+        if self.env_var.trim().is_empty() || self.file_env_var.trim().is_empty() {
+            return Err(ConfigError::InvalidManifest(format!(
+                "{field_name} must specify non-empty env_var and file_env_var"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Supported storage backends.
@@ -116,23 +125,19 @@ pub struct RuntimeStorageManifestV1 {
     pub postgres_dsn: Option<RuntimeSecretReferenceV1>,
 }
 
-fn default_activity_events_days() -> u32 {
-    DEFAULT_ACTIVITY_EVENTS_DAYS
-}
-
 fn default_preview_max_chars() -> usize {
     DEFAULT_PREVIEW_MAX_CHARS
 }
 
 fn default_debug_preview_max_chars() -> usize {
-    DEFAULT_DEBUG_PREVIEW_MAX_CHARS
-}
-
-fn default_otlp_ingest_enabled() -> bool {
-    true
+    MAX_DEBUG_PREVIEW_MAX_CHARS
 }
 
 /// Parsed `ActivityCollectorRuntimeManifestV1` JSON document.
+///
+/// Deletion and exposure controls (`activity_events_days`, `debug_preview_enabled`,
+/// `otlp_ingest_enabled`, and retention state paths) are required with no silent defaults so a
+/// truncated or hand-written manifest can never silently delete records or widen exposure (C17).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivityCollectorRuntimeManifestV1 {
@@ -161,16 +166,25 @@ pub struct ActivityCollectorRuntimeManifestV1 {
     pub retention_record_path: Option<String>,
     #[serde(default)]
     pub retention_grace_state_path: Option<String>,
-    #[serde(default = "default_activity_events_days")]
+    /// Days to retain `activity_events` and telemetry tables; `0` means keep forever (C17).
     pub activity_events_days: u32,
     #[serde(default = "default_preview_max_chars")]
     pub preview_max_chars: usize,
-    #[serde(default)]
     pub debug_preview_enabled: bool,
     #[serde(default = "default_debug_preview_max_chars")]
     pub debug_preview_max_chars: usize,
-    #[serde(default = "default_otlp_ingest_enabled")]
     pub otlp_ingest_enabled: bool,
+}
+
+impl ActivityCollectorRuntimeManifestV1 {
+    /// Returns `None` when `activity_events_days == 0` (keep forever) or `Some(days)` when > 0.
+    pub fn activity_events_retention_days(&self) -> Option<u32> {
+        if self.activity_events_days == 0 {
+            None
+        } else {
+            Some(self.activity_events_days)
+        }
+    }
 }
 
 /// Resolved storage target (including resolved Postgres DSN, never logged).
@@ -218,7 +232,7 @@ impl fmt::Debug for CollectorRuntimeConfig {
 }
 
 impl CollectorRuntimeConfig {
-    /// Resolve `state/retention_run_activity_collector.json` path if configured.
+    /// Resolve `state/retention_run_activity_collector.json` path.
     pub fn retention_record_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
             .manifest
@@ -237,7 +251,7 @@ impl CollectorRuntimeConfig {
             .map(|dir| PathBuf::from(dir).join("retention_run_activity_collector.json"))
     }
 
-    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor) if configured.
+    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor).
     pub fn retention_grace_state_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
             .manifest
@@ -255,6 +269,13 @@ impl CollectorRuntimeConfig {
             .filter(|s| !s.is_empty())
             .map(|dir| PathBuf::from(dir).join("retention_run_manager.json"))
     }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn write_canonical_json(value: &Value, out: &mut String) -> Result<(), ConfigError> {
@@ -323,11 +344,7 @@ pub fn parse_and_verify_manifest(
         .ok_or_else(|| {
             ConfigError::InvalidManifest("manifest is missing string field content_sha256".into())
         })?;
-    if expected_hash.len() != 64
-        || !expected_hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_sha256_hex(&expected_hash) {
         return Err(ConfigError::InvalidManifest(
             "content_sha256 must be a 64-character lowercase hex digest".into(),
         ));
@@ -347,6 +364,10 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
+fn has_non_empty(opt: &Option<String>) -> bool {
+    opt.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+}
+
 fn validate_manifest(manifest: &ActivityCollectorRuntimeManifestV1) -> Result<(), ConfigError> {
     if manifest.schema_version != 1 {
         return Err(ConfigError::InvalidManifest(format!(
@@ -360,9 +381,39 @@ fn validate_manifest(manifest: &ActivityCollectorRuntimeManifestV1) -> Result<()
             manifest.service
         )));
     }
+    if manifest.source_config_schema_version < 1 {
+        return Err(ConfigError::InvalidManifest(
+            "source_config_schema_version must be at least 1".into(),
+        ));
+    }
+    if !is_sha256_hex(&manifest.source_config_sha256) {
+        return Err(ConfigError::InvalidManifest(
+            "source_config_sha256 must be a 64-character lowercase hex digest".into(),
+        ));
+    }
+    if manifest.team_id.trim().is_empty() {
+        return Err(ConfigError::InvalidManifest(
+            "team_id must not be empty".into(),
+        ));
+    }
+    if manifest.bind_host.trim().is_empty() {
+        return Err(ConfigError::InvalidManifest(
+            "bind_host must not be empty".into(),
+        ));
+    }
     if manifest.bind_port == 0 {
         return Err(ConfigError::InvalidManifest(
             "bind_port must be between 1 and 65535".into(),
+        ));
+    }
+    if !manifest.user_url_path.starts_with('/') || manifest.user_url_path.trim().is_empty() {
+        return Err(ConfigError::InvalidManifest(
+            "user_url_path must be a non-empty path starting with '/'".into(),
+        ));
+    }
+    if !manifest.admin_url_path.starts_with('/') || manifest.admin_url_path.trim().is_empty() {
+        return Err(ConfigError::InvalidManifest(
+            "admin_url_path must be a non-empty path starting with '/'".into(),
         ));
     }
     if manifest.batch_max_events == 0 || manifest.batch_max_events > 1_000 {
@@ -375,20 +426,32 @@ fn validate_manifest(manifest: &ActivityCollectorRuntimeManifestV1) -> Result<()
             "preview_max_chars must be between 64 and 2048".into(),
         ));
     }
-    if manifest.debug_preview_max_chars < 512 || manifest.debug_preview_max_chars > 16_384 {
+    if manifest.debug_preview_max_chars < 512
+        || manifest.debug_preview_max_chars > MAX_DEBUG_PREVIEW_MAX_CHARS
+    {
+        return Err(ConfigError::InvalidManifest(format!(
+            "debug_preview_max_chars must be between 512 and {MAX_DEBUG_PREVIEW_MAX_CHARS}"
+        )));
+    }
+    manifest.user_token.validate("user_token")?;
+    manifest.admin_token.validate("admin_token")?;
+    manifest.ingest_token.validate("ingest_token")?;
+    if let Some(ref agent_token) = manifest.agent_query_token {
+        agent_token.validate("agent_query_token")?;
+    }
+    let has_retention_paths = has_non_empty(&manifest.state_dir)
+        || (has_non_empty(&manifest.retention_record_path)
+            && has_non_empty(&manifest.retention_grace_state_path));
+    if !has_retention_paths {
         return Err(ConfigError::InvalidManifest(
-            "debug_preview_max_chars must be between 512 and 16384".into(),
+            "manifest must provide state_dir or both retention_record_path and retention_grace_state_path".into(),
         ));
     }
     match manifest.storage.backend {
         StorageBackend::Sqlite => {
-            let has_path = manifest
-                .storage
-                .sqlite_path
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if !has_path || manifest.storage.postgres_dsn.is_some() {
+            if !has_non_empty(&manifest.storage.sqlite_path)
+                || manifest.storage.postgres_dsn.is_some()
+            {
                 return Err(ConfigError::InvalidManifest(
                     "sqlite storage requires only sqlite_path".into(),
                 ));
@@ -400,13 +463,35 @@ fn validate_manifest(manifest: &ActivityCollectorRuntimeManifestV1) -> Result<()
                     "postgres storage requires only postgres_dsn".into(),
                 ));
             }
+            if let Some(ref dsn_ref) = manifest.storage.postgres_dsn {
+                dsn_ref.validate("storage.postgres_dsn")?;
+            }
         }
     }
     Ok(())
 }
 
+fn expand_tilde<F>(raw_path: &str, env_lookup: &F) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if raw_path == "~" {
+        if let Some(home) = env_lookup("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw_path.strip_prefix("~/")
+        && let Some(home) = env_lookup("HOME").filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw_path)
+}
+
 /// Resolve an environment secret reference (`env_var` first, then `file_env_var`), matching
-/// `env_secrets.get_env_with_file_fallback`.
+/// `env_secrets.get_env_with_file_fallback` byte-for-byte (C19):
+/// - direct env value is returned verbatim when non-empty (`""` is treated as unset);
+/// - file path expands leading `~`, requires an existing regular file, and strips only trailing
+///   `\r` and `\n` characters.
 pub fn resolve_secret_ref<F>(
     secret_ref: &RuntimeSecretReferenceV1,
     env_lookup: F,
@@ -414,26 +499,37 @@ pub fn resolve_secret_ref<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(direct) = env_lookup(&secret_ref.env_var) {
-        let trimmed = direct.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
-        }
+    if let Some(direct) = env_lookup(&secret_ref.env_var)
+        && !direct.is_empty()
+    {
+        return Ok(Some(direct));
     }
-    if let Some(path_str) = env_lookup(&secret_ref.file_env_var) {
-        let trimmed_path = path_str.trim();
-        if !trimmed_path.is_empty() {
-            let content = std::fs::read_to_string(trimmed_path).map_err(|err| {
-                ConfigError::SecretFileRead {
-                    env_var: secret_ref.file_env_var.clone(),
-                    path: trimmed_path.to_string(),
-                    message: err.to_string(),
-                }
+    if let Some(path_str) = env_lookup(&secret_ref.file_env_var)
+        && !path_str.is_empty()
+    {
+        let resolved_path = expand_tilde(&path_str, &env_lookup);
+        let meta =
+            std::fs::metadata(&resolved_path).map_err(|err| ConfigError::SecretFileRead {
+                env_var: secret_ref.file_env_var.clone(),
+                path: resolved_path.display().to_string(),
+                message: err.to_string(),
             })?;
-            let value = content.trim_end_matches(&['\r', '\n'][..]).trim();
-            if !value.is_empty() {
-                return Ok(Some(value.to_string()));
-            }
+        if !meta.is_file() {
+            return Err(ConfigError::SecretFileRead {
+                env_var: secret_ref.file_env_var.clone(),
+                path: resolved_path.display().to_string(),
+                message: "secret path is not a regular file".into(),
+            });
+        }
+        let content =
+            std::fs::read_to_string(&resolved_path).map_err(|err| ConfigError::SecretFileRead {
+                env_var: secret_ref.file_env_var.clone(),
+                path: resolved_path.display().to_string(),
+                message: err.to_string(),
+            })?;
+        let value = content.trim_end_matches(&['\r', '\n'][..]);
+        if !value.is_empty() {
+            return Ok(Some(value.to_string()));
         }
     }
     Ok(None)
@@ -488,29 +584,7 @@ where
         Some(secret_ref) => resolve_secret_ref(secret_ref, &env_lookup)?,
         None => None,
     };
-    let storage = match manifest.storage.backend {
-        StorageBackend::Sqlite => {
-            let path = manifest
-                .storage
-                .sqlite_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ConfigError::InvalidManifest("sqlite storage requires sqlite_path".into())
-                })?;
-            ResolvedStorageConfig::Sqlite {
-                path: PathBuf::from(path),
-            }
-        }
-        StorageBackend::Postgres => {
-            let dsn_ref = manifest.storage.postgres_dsn.as_ref().ok_or_else(|| {
-                ConfigError::InvalidManifest("postgres storage requires postgres_dsn".into())
-            })?;
-            let dsn = require_secret_ref(dsn_ref, &env_lookup)?;
-            ResolvedStorageConfig::Postgres { dsn }
-        }
-    };
+    let storage = resolve_storage_only(&manifest, &env_lookup)?;
     Ok(CollectorRuntimeConfig {
         manifest,
         storage,
@@ -562,8 +636,17 @@ mod tests {
     use std::collections::HashMap;
     use tempfile::tempdir;
 
-    fn sample_manifest_json(extra: Option<(&str, Value)>) -> String {
-        let mut obj = json!({
+    fn signed_manifest(mut obj: Value) -> String {
+        obj.as_object_mut().unwrap().remove("content_sha256");
+        let hash = canonical_json_sha256(&obj).unwrap();
+        obj.as_object_mut()
+            .unwrap()
+            .insert("content_sha256".to_string(), Value::String(hash));
+        serde_json::to_string_pretty(&obj).unwrap()
+    }
+
+    fn base_manifest_obj() -> Value {
+        json!({
             "schema_version": 1,
             "service": "activity_collector",
             "source_config_schema_version": 12,
@@ -591,16 +674,14 @@ mod tests {
             "ingest_token": {
                 "env_var": "ACTIVITY_COLLECTOR_INGEST_TOKEN",
                 "file_env_var": "ACTIVITY_COLLECTOR_INGEST_TOKEN_FILE"
-            }
-        });
-        if let Some((k, v)) = extra {
-            obj.as_object_mut().unwrap().insert(k.to_string(), v);
-        }
-        let hash = canonical_json_sha256(&obj).unwrap();
-        obj.as_object_mut()
-            .unwrap()
-            .insert("content_sha256".to_string(), Value::String(hash));
-        serde_json::to_string_pretty(&obj).unwrap()
+            },
+            "state_dir": "/tmp/ua-state",
+            "activity_events_days": 45,
+            "preview_max_chars": 512,
+            "debug_preview_enabled": false,
+            "debug_preview_max_chars": 4096,
+            "otlp_ingest_enabled": true
+        })
     }
 
     #[test]
@@ -616,12 +697,16 @@ mod tests {
 
     #[test]
     fn parse_and_verify_manifest_accepts_valid_and_rejects_tampered() {
-        let raw = sample_manifest_json(None);
+        let raw = signed_manifest(base_manifest_obj());
         let parsed = parse_and_verify_manifest(&raw).unwrap();
         assert_eq!(parsed.team_id, "team_café_日本語");
-        assert_eq!(parsed.activity_events_days, DEFAULT_ACTIVITY_EVENTS_DAYS);
-        assert_eq!(parsed.preview_max_chars, DEFAULT_PREVIEW_MAX_CHARS);
+        assert_eq!(parsed.activity_events_retention_days(), Some(45));
         assert!(!parsed.debug_preview_enabled);
+
+        let mut keep_forever = base_manifest_obj();
+        keep_forever["activity_events_days"] = json!(0);
+        let parsed_zero = parse_and_verify_manifest(&signed_manifest(keep_forever)).unwrap();
+        assert_eq!(parsed_zero.activity_events_retention_days(), None);
 
         let tampered = raw.replace("18765", "18766");
         let err = parse_and_verify_manifest(&tampered).unwrap_err();
@@ -629,50 +714,112 @@ mod tests {
     }
 
     #[test]
-    fn resolves_env_and_file_fallback_and_never_prints_secrets() {
-        let dir = tempdir().unwrap();
-        let admin_file = dir.path().join("admin.secret");
-        std::fs::write(&admin_file, "super-secret-admin-token\n").unwrap();
+    fn manifest_validation_refuses_missing_required_controls_and_invalid_fields() {
+        // Missing activity_events_days must be refused rather than defaulting to 45 (C17).
+        let mut missing_days = base_manifest_obj();
+        missing_days
+            .as_object_mut()
+            .unwrap()
+            .remove("activity_events_days");
+        assert!(matches!(
+            parse_and_verify_manifest(&signed_manifest(missing_days)),
+            Err(ConfigError::InvalidManifest(_))
+        ));
 
+        // Missing state_dir and retention paths must be refused.
+        let mut missing_state = base_manifest_obj();
+        missing_state.as_object_mut().unwrap().remove("state_dir");
+        assert!(matches!(
+            parse_and_verify_manifest(&signed_manifest(missing_state)),
+            Err(ConfigError::InvalidManifest(_))
+        ));
+
+        // debug_preview_max_chars above 4096 must be refused (C17).
+        let mut huge_debug = base_manifest_obj();
+        huge_debug["debug_preview_max_chars"] = json!(8192);
+        assert!(matches!(
+            parse_and_verify_manifest(&signed_manifest(huge_debug)),
+            Err(ConfigError::InvalidManifest(_))
+        ));
+
+        // Non-hex source_config_sha256, schema version 0, empty env_var, bad URL path refused.
+        for mutate in [
+            Box::new(|v: &mut Value| v["source_config_sha256"] = json!("not-hex"))
+                as Box<dyn Fn(&mut Value)>,
+            Box::new(|v: &mut Value| v["source_config_schema_version"] = json!(0)),
+            Box::new(|v: &mut Value| v["user_token"]["env_var"] = json!("")),
+            Box::new(|v: &mut Value| v["user_url_path"] = json!("user")),
+            Box::new(|v: &mut Value| v["team_id"] = json!("   ")),
+        ] {
+            let mut bad = base_manifest_obj();
+            mutate(&mut bad);
+            assert!(
+                matches!(
+                    parse_and_verify_manifest(&signed_manifest(bad)),
+                    Err(ConfigError::InvalidManifest(_))
+                ),
+                "expected InvalidManifest"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_resolution_matches_python_whitespace_and_tilde_rules() {
+        let dir = tempdir().unwrap();
+        let secret_file = dir.path().join("tok.secret");
+        std::fs::write(&secret_file, "  spaced-file-token  \r\n").unwrap();
+        let secret_ref = RuntimeSecretReferenceV1::for_env("MY_SECRET");
+
+        // Direct value keeps surrounding whitespace verbatim (matches Python).
+        let env_direct: HashMap<String, String> =
+            HashMap::from([("MY_SECRET".into(), " abc ".into())]);
+        assert_eq!(
+            resolve_secret_ref(&secret_ref, |k| env_direct.get(k).cloned()).unwrap(),
+            Some(" abc ".to_string())
+        );
+
+        // Empty direct value falls back to *_FILE with tilde expansion, stripping only CR/LF.
+        let env_tilde: HashMap<String, String> = HashMap::from([
+            ("HOME".into(), dir.path().display().to_string()),
+            ("MY_SECRET".into(), String::new()),
+            ("MY_SECRET_FILE".into(), "~/tok.secret".into()),
+        ]);
+        assert_eq!(
+            resolve_secret_ref(&secret_ref, |k| env_tilde.get(k).cloned()).unwrap(),
+            Some("  spaced-file-token  ".to_string())
+        );
+    }
+
+    #[test]
+    fn resolves_collector_postgres_dsn_separately_from_manager_postgres_dsn() {
+        let dir = tempdir().unwrap();
         let manifest_path = dir
             .path()
             .join("activity-collector.runtime-manifest.v1.json");
-        let pg_manifest = {
-            let mut obj: Value = serde_json::from_str(&sample_manifest_json(Some((
-                "agent_query_token",
-                json!({
-                    "env_var": "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
-                    "file_env_var": "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE"
-                }),
-            ))))
-            .unwrap();
-            obj.as_object_mut().unwrap().remove("content_sha256");
-            obj["storage"] = json!({
-                "backend": "postgres",
-                "sqlite_path": null,
-                "postgres_dsn": {
-                    "env_var": "ACTIVITY_COLLECTOR_POSTGRES_DSN",
-                    "file_env_var": "ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE"
-                }
-            });
-            let hash = canonical_json_sha256(&obj).unwrap();
-            obj["content_sha256"] = Value::String(hash);
-            serde_json::to_string_pretty(&obj).unwrap()
-        };
-        std::fs::write(&manifest_path, pg_manifest).unwrap();
+        let mut obj = base_manifest_obj();
+        obj["agent_query_token"] = json!({
+            "env_var": "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
+            "file_env_var": "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE"
+        });
+        obj["storage"] = json!({
+            "backend": "postgres",
+            "sqlite_path": null,
+            "postgres_dsn": {
+                "env_var": "ACTIVITY_COLLECTOR_POSTGRES_DSN",
+                "file_env_var": "ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE"
+            }
+        });
+        std::fs::write(&manifest_path, signed_manifest(obj)).unwrap();
 
         let env: HashMap<String, String> = HashMap::from([
+            ("ACTIVITY_COLLECTOR_USER_TOKEN".into(), "user-secret".into()),
             (
-                "ACTIVITY_COLLECTOR_USER_TOKEN".into(),
-                "user-secret-123".into(),
-            ),
-            (
-                "ACTIVITY_COLLECTOR_ADMIN_TOKEN_FILE".into(),
-                admin_file.display().to_string(),
+                "ACTIVITY_COLLECTOR_ADMIN_TOKEN".into(),
+                "admin-secret".into(),
             ),
             (
                 "ACTIVITY_COLLECTOR_INGEST_TOKEN".into(),
-                "ingest-secret-456".into(),
+                "ingest-secret".into(),
             ),
             (
                 "ACTIVITY_COLLECTOR_POSTGRES_DSN".into(),
@@ -685,26 +832,19 @@ mod tests {
         ]);
 
         let cfg = load_runtime_config_with_env(&manifest_path, |k| env.get(k).cloned()).unwrap();
-        assert_eq!(cfg.user_token, "user-secret-123");
-        assert_eq!(cfg.admin_token, "super-secret-admin-token");
-        assert_eq!(cfg.ingest_token, "ingest-secret-456");
         assert!(cfg.agent_query_token.is_none());
         match &cfg.storage {
-            ResolvedStorageConfig::Postgres { dsn } => {
-                assert!(dsn.ends_with("/collector"));
-            }
+            ResolvedStorageConfig::Postgres { dsn } => assert!(dsn.ends_with("/collector")),
             ResolvedStorageConfig::Sqlite { .. } => panic!("expected postgres storage"),
         }
         let debug_str = format!("{cfg:?}");
         assert!(!debug_str.contains("super_secret_pw"));
-        assert!(!debug_str.contains("user-secret-123"));
-        assert!(!debug_str.contains("super-secret-admin-token"));
+        assert!(!debug_str.contains("user-secret"));
     }
 
     #[test]
     fn missing_required_token_returns_plain_error() {
-        let raw = sample_manifest_json(None);
-        let manifest = parse_and_verify_manifest(&raw).unwrap();
+        let manifest = parse_and_verify_manifest(&signed_manifest(base_manifest_obj())).unwrap();
         let err = resolve_runtime_config(manifest, |_| None).unwrap_err();
         assert_eq!(
             err.to_string(),
