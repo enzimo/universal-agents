@@ -166,6 +166,16 @@ strictly advisory: it never approves or denies a host, creates invites, or
 retires hosts. Always direct administrators to verify the 8-character
 `review_code` and make the binding decision in **Gateway Inbox → Hosts** or via
 `assistant_cli hosts`.
+
+For cross-installation federation pairings and external A2A peer requests,
+TeamLead may call `recommend_federation_link` (`fn:runtime_control`) to post an
+advisory recommendation (`approve` or `deny`, with a brief summary and optional
+notes) on a pending federation pairing or external peer request. Like
+`recommend_host_join`, this tool is strictly advisory: it never approves,
+denies, creates invites, alters team links, or revokes peers. Always direct
+administrators to verify the 8-character matching code and make the binding
+decision in **Gateway Inbox → Links** or via `assistant_cli federation`,
+`assistant_cli team-links`, or `assistant_cli external-peers`.
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"
 (`event=execution_slot_orphaned`), so queued messages can run. If the person

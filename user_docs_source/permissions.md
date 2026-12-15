@@ -2491,3 +2491,65 @@ Remote hosts decide tool calls locally against three signed inputs:
 Remote tasks also run inside signed **custody windows** so an intermittent host
 that stays disconnected past its deadline cannot commit stale results after the
 team reassigns the work.
+
+## Federation, team links, and external agents
+
+Teams can collaborate across boundaries — with another team on the same
+installation, with another Universal Agents installation, or with an external
+A2A 1.0 agent — while keeping every boundary explicit, administrator-approved,
+and revocable.
+
+### Linking two teams on the same installation
+
+By default, messages stay inside their own team. An administrator can create a
+signed directional link between two teams on the same installation in
+**Gateway Inbox → Links** or with `assistant_cli team-links set`:
+
+- Only each team's lead (or `team_services`) can send delegated work across a
+  team link; workers never talk directly across teams.
+- Access-control messages (`access.request`, `access.decision`) never travel
+  across team links.
+- Revoking a link (`assistant_cli team-links revoke`) immediately blocks new
+  cross-team messages.
+
+### Pairing two Universal Agents installations (federation)
+
+Two Universal Agents installations connect over a TLS-only leaf link that
+forwards only agreed cross-installation work subjects (`x-<installation>`) and
+blocks direct access to either side's JetStream streams, KV buckets, or system
+subjects.
+
+Administrators review and manage federation pairings in **Gateway Inbox → Links**
+or with `assistant_cli federation`:
+
+- **Verify the 8-character matching code:** Both installations compute the same
+  8-character code from their installation IDs, authority public keys, and
+  pairing request. Compare the code out of band before clicking **Approve**.
+- **Scope, quotas, and narrowing:** Before approving, administrators can narrow
+  allowed local teams, peer teams, durable message kinds, expiry, and per-peer
+  quotas (`messages_per_hour`, `max_queued_bytes`, `max_dead_letter_copies`).
+- **One-time invites:** Create a single-use invite
+  (`assistant_cli federation invite` or Gateway Inbox) to pair with a peer
+  installation. Key-pinned invites can complete automatically; unpinned invites
+  wait in the Inbox for final administrator confirmation.
+- **Revoke immediately:** Revoking a federation agreement
+  (`assistant_cli federation revoke <peer>`) stops new messages from that
+  installation immediately.
+- **TeamLead recommendations:** TeamLead can call `recommend_federation_link`
+  to attach an advisory `approve` or `deny` note for administrators, but an
+  agent can never approve, deny, create invites, or revoke agreements.
+
+### Connecting external A2A 1.0 agents
+
+External non-Universal-Agents peers connect through the **A2A 1.0** adapter
+(with the same plugin slot reserved for future coding-agent protocols):
+
+- Administrators pin the peer's HTTPS Agent Card by its SHA-256 digest and
+  verify its 8-character code in **Gateway Inbox → Links** or with
+  `assistant_cli external-peers`. If the remote Agent Card changes later, the
+  adapter refuses traffic until an administrator re-approves the new pin.
+- Inbound external requests always arrive marked as `outside_agent`, carry no
+  local person's authority token, and reach only TeamLead — never directly to a
+  worker.
+- Revoking an external peer immediately stops both inbound and outbound A2A
+  requests for that peer.
