@@ -3,147 +3,220 @@
 
 from __future__ import annotations
 
-from assistant_gateway.runtime_config import build_collector_runtime_settings
-
 import argparse
 import asyncio
 import contextlib
 import copy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from importlib import import_module
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import sys
-import webbrowser
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Optional, TextIO
+import webbrowser
 
-import yaml
-
-from assistant_gateway.bootstrap import bootstrap_instance, seed_default_gateway_user
-from activity_collector.service import run_activity_collector
-from assistant_gateway.channel_bridge import ChannelBridge
-from runtime_settings.common import DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY, TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY, TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING
-from assistant_gateway.config import GatewayInstanceConfig, inspect_instance_config_version, migrate_instance_config_file
-from runtime_settings.network import reject_removed_public_url_env_vars
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
-from runtime_settings.security import SECURITY_LAYER_MODES, normalize_security_layer_mode
-from default_values import (
-    EMBEDDING_DEFAULTS,
-    GATEWAY_DEFAULTS,
-    HEARTBEAT_DEFAULTS,
-    INTERACTIVE_APP_DEFAULTS,
-    LLM_DEFAULTS,
-    NETWORK_DEFAULTS,
+from runtime_settings.common import (
+    DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY,
+    TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY,
+    TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING,
 )
-from secure_tool_broker.defaults import (
-    DEFAULT_BIND_PORT as DEFAULT_SECURE_TOOL_BROKER_BIND_PORT,
-    DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL,
-    resolve_secure_tool_broker_internal_base_url,
-)
-from assistant_gateway.application.gateway_application import (
-    GatewayApplication,
-    GatewayApplicationResponse,
-    GatewayDeliveryEvent,
-)
-from assistant_gateway.gateway import UserGateway
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-from custom_transport.unexpected_close import (
-    DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
-    UnexpectedCloseSignal,
-)
-from assistant_gateway.application.interactive_commands import parse_reply_command
-from assistant_gateway.interactive_apps import InteractiveAppManager
-from assistant_gateway.interactive_apps.builtin_registry import (
-    build_interactive_app_registry,
-)
-from assistant_gateway.interactive_apps.catalog import build_interactive_app_catalog
-from assistant_gateway.adapter_host.composition import GatewayAdapterHostRuntime
-from assistant_gateway.adapter_host.remote_host import (
-    build_python_adapter_host_runtime,
-)
-from assistant_gateway.application.command_help import build_interactive_session_help
-from assistant_gateway.instance_secrets import (
-    environment_secret_values,
-    ensure_instance_sealbox_material,
-    ensure_internal_credential_env_file,
-    missing_secrets,
-    missing_secrets_text,
-)
-from assistant_gateway.onboarding_engine import (
-    OnboardingTemplate,
-    apply_onboarding_template,
-    default_instance_root,
-    default_launch_env_file,
-    launch_env_file_for,
-    load_base_onboarding_template,
-    resolve_onboarding_model_id,
-    team_id_answer,
-)
-from assistant_gateway.onboarding_web.settings_import import looks_like_instance_config
-from assistant_gateway.onboarding_reconciliation import (
-    OnboardingReport,
-    diff_config_paths,
-    diff_env_keys,
-    onboarding_report_detail_path,
-    read_yaml_mapping,
-    write_onboarding_report,
-)
-from assistant_gateway.translation import ChannelInboundMessage
-from custom_agents.memory_graph_embedding_profile_runtime import (
-    build_embedding_profile_spec,
-    inspect_memory_graph_embedding_profile,
-)
-from custom_agents.durable_owner_scope import manager_durable_scope_id
 from runtime_settings.model_request_options import (
     LITELLM_API_MODES,
     REASONING_SUMMARY_VALUES,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
-from env_secrets import materialize_secret_file_envs
-from internal_credentials import (
-    merge_env_file,
-    parse_env_file,
-)
-from secure_tool_broker.credential_state import configure_broker_credential_environment
-from secure_tool_broker.mcp_config import BrokerMCPConfig
-from secure_tool_broker.sealbox_runtime import (
-    apply_sealbox_cli_env,
-    resolve_sealbox_runtime_config,
-)
-from secure_tool_broker.service import (
-    resolve_bind_from_base_url,
-    run_secure_tool_broker,
-)
-from secure_tool_broker.auth_pages import BROKER_APPEARANCE_ENV
-from storage.memory_graph_repository import create_memory_graph_repository
-from storage.objective_repository import create_objective_repository
+from runtime_settings.security import SECURITY_LAYER_MODES, normalize_security_layer_mode
 
 if TYPE_CHECKING:
+    from assistant_gateway.application.gateway_application import (
+        GatewayApplication,
+        GatewayApplicationResponse,
+        GatewayDeliveryEvent,
+    )
+    from assistant_gateway.config import (
+        GatewayInstanceConfig,
+    )
+    from assistant_gateway.onboarding_engine import (
+        OnboardingTemplate,
+    )
+    from assistant_gateway.onboarding_reconciliation import (
+        OnboardingReport,
+    )
     from instance_upgrades.adapter_host_files import NamedElsewhere
 
-try:
-    from dotenv import load_dotenv
-except ImportError:
-    load_dotenv = None
 
-try:
-    import readline
-except ImportError:
-    readline = None
+# Heavy project/third-party symbols deferred until first command dispatch so
+# `assistant_cli.py --help` and lightweight subcommands stay fast and light (Phase 1.4 / C11).
+_LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
+    "BROKER_APPEARANCE_ENV": ("secure_tool_broker.auth_pages", "BROKER_APPEARANCE_ENV"),
+    "BrokerMCPConfig": ("secure_tool_broker.mcp_config", "BrokerMCPConfig"),
+    "ChannelBridge": ("assistant_gateway.channel_bridge", "ChannelBridge"),
+    "ChannelInboundMessage": ("assistant_gateway.translation", "ChannelInboundMessage"),
+    "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("secure_tool_broker.defaults", "DEFAULT_BIND_PORT"),
+    "DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL": (
+        "secure_tool_broker.defaults",
+        "DEFAULT_INTERNAL_BASE_URL",
+    ),
+    "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS": (
+        "custom_transport.unexpected_close",
+        "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS",
+    ),
+    "EMBEDDING_DEFAULTS": ("default_values", "EMBEDDING_DEFAULTS"),
+    "GATEWAY_DEFAULTS": ("default_values", "GATEWAY_DEFAULTS"),
+    "GatewayAdapterHostRuntime": (
+        "assistant_gateway.adapter_host.composition",
+        "GatewayAdapterHostRuntime",
+    ),
+    "GatewayApplication": (
+        "assistant_gateway.application.gateway_application",
+        "GatewayApplication",
+    ),
+    "GatewayApplicationResponse": (
+        "assistant_gateway.application.gateway_application",
+        "GatewayApplicationResponse",
+    ),
+    "GatewayDeliveryEvent": (
+        "assistant_gateway.application.gateway_application",
+        "GatewayDeliveryEvent",
+    ),
+    "GatewayInstanceConfig": ("assistant_gateway.config", "GatewayInstanceConfig"),
+    "HEARTBEAT_DEFAULTS": ("default_values", "HEARTBEAT_DEFAULTS"),
+    "INTERACTIVE_APP_DEFAULTS": ("default_values", "INTERACTIVE_APP_DEFAULTS"),
+    "InteractiveAppManager": ("assistant_gateway.interactive_apps", "InteractiveAppManager"),
+    "LLM_DEFAULTS": ("default_values", "LLM_DEFAULTS"),
+    "NETWORK_DEFAULTS": ("default_values", "NETWORK_DEFAULTS"),
+    "NatsGatewayManagerRuntime": (
+        "assistant_gateway.nats_manager_runtime",
+        "NatsGatewayManagerRuntime",
+    ),
+    "OnboardingReport": ("assistant_gateway.onboarding_reconciliation", "OnboardingReport"),
+    "OnboardingTemplate": ("assistant_gateway.onboarding_engine", "OnboardingTemplate"),
+    "SECRETS_SOURCE_ENVIRONMENT": ("runtime_settings.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
+    "UnexpectedCloseSignal": ("custom_transport.unexpected_close", "UnexpectedCloseSignal"),
+    "UserGateway": ("assistant_gateway.gateway", "UserGateway"),
+    "apply_onboarding_template": ("assistant_gateway.onboarding_engine", "apply_onboarding_template"),
+    "apply_sealbox_cli_env": ("secure_tool_broker.sealbox_runtime", "apply_sealbox_cli_env"),
+    "bootstrap_instance": ("assistant_gateway.bootstrap", "bootstrap_instance"),
+    "build_collector_runtime_settings": (
+        "assistant_gateway.runtime_config",
+        "build_collector_runtime_settings",
+    ),
+    "build_embedding_profile_spec": (
+        "custom_agents.memory_graph_embedding_profile_runtime",
+        "build_embedding_profile_spec",
+    ),
+    "build_interactive_app_catalog": (
+        "assistant_gateway.interactive_apps.catalog",
+        "build_interactive_app_catalog",
+    ),
+    "build_interactive_app_registry": (
+        "assistant_gateway.interactive_apps.builtin_registry",
+        "build_interactive_app_registry",
+    ),
+    "build_interactive_session_help": (
+        "assistant_gateway.application.command_help",
+        "build_interactive_session_help",
+    ),
+    "build_python_adapter_host_runtime": (
+        "assistant_gateway.adapter_host.remote_host",
+        "build_python_adapter_host_runtime",
+    ),
+    "configure_broker_credential_environment": (
+        "secure_tool_broker.credential_state",
+        "configure_broker_credential_environment",
+    ),
+    "create_memory_graph_repository": (
+        "storage.memory_graph_repository",
+        "create_memory_graph_repository",
+    ),
+    "create_objective_repository": ("storage.objective_repository", "create_objective_repository"),
+    "default_instance_root": ("assistant_gateway.onboarding_engine", "default_instance_root"),
+    "default_launch_env_file": ("assistant_gateway.onboarding_engine", "default_launch_env_file"),
+    "diff_config_paths": ("assistant_gateway.onboarding_reconciliation", "diff_config_paths"),
+    "diff_env_keys": ("assistant_gateway.onboarding_reconciliation", "diff_env_keys"),
+    "ensure_instance_sealbox_material": (
+        "assistant_gateway.instance_secrets",
+        "ensure_instance_sealbox_material",
+    ),
+    "ensure_internal_credential_env_file": (
+        "assistant_gateway.instance_secrets",
+        "ensure_internal_credential_env_file",
+    ),
+    "environment_secret_values": (
+        "assistant_gateway.instance_secrets",
+        "environment_secret_values",
+    ),
+    "inspect_instance_config_version": (
+        "assistant_gateway.config",
+        "inspect_instance_config_version",
+    ),
+    "inspect_memory_graph_embedding_profile": (
+        "custom_agents.memory_graph_embedding_profile_runtime",
+        "inspect_memory_graph_embedding_profile",
+    ),
+    "launch_env_file_for": ("assistant_gateway.onboarding_engine", "launch_env_file_for"),
+    "load_base_onboarding_template": (
+        "assistant_gateway.onboarding_engine",
+        "load_base_onboarding_template",
+    ),
+    "looks_like_instance_config": (
+        "assistant_gateway.onboarding_web.settings_import",
+        "looks_like_instance_config",
+    ),
+    "manager_durable_scope_id": ("custom_agents.durable_owner_scope", "manager_durable_scope_id"),
+    "materialize_secret_file_envs": ("env_secrets", "materialize_secret_file_envs"),
+    "merge_env_file": ("internal_credentials", "merge_env_file"),
+    "migrate_instance_config_file": ("assistant_gateway.config", "migrate_instance_config_file"),
+    "missing_secrets": ("assistant_gateway.instance_secrets", "missing_secrets"),
+    "missing_secrets_text": ("assistant_gateway.instance_secrets", "missing_secrets_text"),
+    "onboarding_report_detail_path": (
+        "assistant_gateway.onboarding_reconciliation",
+        "onboarding_report_detail_path",
+    ),
+    "parse_env_file": ("internal_credentials", "parse_env_file"),
+    "parse_reply_command": (
+        "assistant_gateway.application.interactive_commands",
+        "parse_reply_command",
+    ),
+    "read_yaml_mapping": ("assistant_gateway.onboarding_reconciliation", "read_yaml_mapping"),
+    "reject_removed_public_url_env_vars": (
+        "runtime_settings.network",
+        "reject_removed_public_url_env_vars",
+    ),
+    "resolve_bind_from_base_url": ("secure_tool_broker.service", "resolve_bind_from_base_url"),
+    "resolve_onboarding_model_id": (
+        "assistant_gateway.onboarding_engine",
+        "resolve_onboarding_model_id",
+    ),
+    "resolve_sealbox_runtime_config": (
+        "secure_tool_broker.sealbox_runtime",
+        "resolve_sealbox_runtime_config",
+    ),
+    "resolve_secure_tool_broker_internal_base_url": (
+        "secure_tool_broker.defaults",
+        "resolve_secure_tool_broker_internal_base_url",
+    ),
+    "run_activity_collector": ("activity_collector.service", "run_activity_collector"),
+    "run_secure_tool_broker": ("secure_tool_broker.service", "run_secure_tool_broker"),
+    "seed_default_gateway_user": ("assistant_gateway.bootstrap", "seed_default_gateway_user"),
+    "team_id_answer": ("assistant_gateway.onboarding_engine", "team_id_answer"),
+    "write_onboarding_report": (
+        "assistant_gateway.onboarding_reconciliation",
+        "write_onboarding_report",
+    ),
+    "yaml": ("yaml", None),
+}
 
+_OPTIONAL_LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
+    "load_dotenv": ("dotenv", "load_dotenv"),
+    "readline": ("readline", None),
+}
 
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
-logger = logging.getLogger(__name__)
-
-INTERACTIVE_SESSION_HELP = build_interactive_session_help(include_exit=True)
-HEADLESS_STARTUP_NOTICE_ENV = "TEAM_HEADLESS_STARTUP_NOTICE"
-BROKER_CREDENTIAL_STATE_ENV_KEYS = (
-    BROKER_APPEARANCE_ENV,
+_BROKER_CREDENTIAL_STATE_ENV_SUFFIX = (
     "SECURE_TOOL_BROKER_CREDENTIALS_DIR",
     "GH_CONFIG_DIR",
     "GITHUB_CONFIG_DIR",
@@ -174,6 +247,50 @@ BROKER_CREDENTIAL_STATE_ENV_KEYS = (
     "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_NAMESPACE",
     "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_FALLBACK_TO_FILES",
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        module_name, attr_name = _LAZY_IMPORTS[name]
+        module = import_module(module_name)
+        value = module if attr_name is None else getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    if name in _OPTIONAL_LAZY_IMPORTS:
+        module_name, attr_name = _OPTIONAL_LAZY_IMPORTS[name]
+        try:
+            module = import_module(module_name)
+            value = module if attr_name is None else getattr(module, attr_name)
+        except ImportError:
+            value = None
+        globals()[name] = value
+        return value
+    if name == "INTERACTIVE_SESSION_HELP":
+        value = _lazy("build_interactive_session_help")(include_exit=True)
+        globals()[name] = value
+        return value
+    if name == "BROKER_CREDENTIAL_STATE_ENV_KEYS":
+        value = (_lazy("BROKER_APPEARANCE_ENV"), *_BROKER_CREDENTIAL_STATE_ENV_SUFFIX)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _lazy(name: str) -> Any:
+    """Resolve a lazily imported symbol through this module's globals first so monkeypatches win."""
+
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    return __getattr__(name)
+
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
+logger = logging.getLogger(__name__)
+
+HEADLESS_STARTUP_NOTICE_ENV = "TEAM_HEADLESS_STARTUP_NOTICE"
 @dataclass
 class CliMessageRef:
     ref_id: str
@@ -285,9 +402,9 @@ class InteractiveCliConsole:
             self.stream.write(f"{text}\n")
             self.stream.write(f"{self._active_prompt}{buffer}")
             self.stream.flush()
-            if readline is not None:
+            if _lazy("readline") is not None:
                 try:
-                    readline.redisplay()
+                    _lazy("readline").redisplay()
                 except Exception:
                     pass
             return
@@ -296,16 +413,16 @@ class InteractiveCliConsole:
 
     @staticmethod
     def _current_input_buffer() -> str:
-        if readline is None:
+        if _lazy("readline") is None:
             return ""
         try:
-            return readline.get_line_buffer()
+            return _lazy("readline").get_line_buffer()
         except Exception:
             return ""
 
 
 def _parse_reply_command(raw_text: str) -> tuple[Optional[str], Optional[str]]:
-    return parse_reply_command(raw_text)
+    return _lazy("parse_reply_command")(raw_text)
 
 
 async def _handle_local_session_command(
@@ -326,7 +443,7 @@ async def _handle_local_session_command(
         user_id=user_id or "cli",
         chat_id=chat_id or "cli",
         thread_id=thread_id,
-        help_text=INTERACTIVE_SESSION_HELP,
+        help_text=_lazy("INTERACTIVE_SESSION_HELP"),
         query_handler=query_handler,
         # The operator's own terminal on the host.
         private_chat=True,
@@ -1581,11 +1698,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes", action="store_true", help="Drop the listed tables (without it, only list them)"
     )
 
-    from custom_agents.pinned_memory_transfer import add_memory_parsers
+    from custom_agents.pinned_memory_cli import add_memory_parsers
 
     add_memory_parsers(subparsers)
 
-    from team_transfer.cli import add_team_parsers
+    from team_transfer.cli_parsers import add_team_parsers
 
     add_team_parsers(subparsers)
 
@@ -2158,7 +2275,7 @@ def _reconcile_existing_onboarding_config(
         )
 
     _reconcile_launch_settings(reconciled, desired, args)
-    return GatewayInstanceConfig.model_validate(reconciled.model_dump(mode="json"))
+    return _lazy("GatewayInstanceConfig").model_validate(reconciled.model_dump(mode="json"))
 
 
 def _reconcile_launch_settings(
@@ -2189,11 +2306,11 @@ def _should_generate_internal_credentials(args: argparse.Namespace) -> bool:
 
 def _load_cli_env_file(env_path: str | None) -> None:
     if env_path:
-        if load_dotenv is None:
+        if _lazy("load_dotenv") is None:
             raise RuntimeError("python-dotenv is required to use --env.")
-        load_dotenv(env_path)
+        _lazy("load_dotenv")(env_path)
         logger.info("Loaded environment variables from %s", env_path)
-    materialize_secret_file_envs()
+    _lazy("materialize_secret_file_envs")()
 
 
 def _load_gateway_instance_config(
@@ -2201,7 +2318,7 @@ def _load_gateway_instance_config(
 ) -> GatewayInstanceConfig:
     _load_cli_env_file(env_path)
     # The saved file plus this deployment's environment (NATS, public origin, website).
-    config = GatewayInstanceConfig.load_for_process(config_path)
+    config = _lazy("GatewayInstanceConfig").load_for_process(config_path)
     logger.info(
         "Loaded gateway instance config from %s with voice enabled=%s input_enabled=%s output_enabled=%s provider=%s.",
         config.config_path,
@@ -2481,7 +2598,7 @@ def _resolve_xai_oauth_command_settings(
                 "--instance-root <directory>."
             )
         instance_root = str(Path(instance_root).expanduser().resolve())
-        raw_settings = copy.deepcopy(LLM_DEFAULTS.xai_oauth.value)
+        raw_settings = copy.deepcopy(_lazy("LLM_DEFAULTS").xai_oauth.value)
 
     settings = resolve_xai_oauth_settings(
         raw_settings,
@@ -2631,7 +2748,7 @@ def _load_memory_graph_repository(
 ) -> tuple[GatewayInstanceConfig, Any]:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     storage_settings = config.resolve_manager_storage_settings(env=os.environ)
-    return config, create_memory_graph_repository(storage_settings, logger=logger)
+    return config, _lazy("create_memory_graph_repository")(storage_settings, logger=logger)
 
 
 def _load_objective_repository(
@@ -2641,14 +2758,14 @@ def _load_objective_repository(
 ) -> tuple[GatewayInstanceConfig, Any]:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     storage_settings = config.resolve_manager_storage_settings(env=os.environ)
-    return config, create_objective_repository(storage_settings, logger=logger)
+    return config, _lazy("create_objective_repository")(storage_settings, logger=logger)
 
 
 def _resolve_objective_owner_agent_id(
     config: GatewayInstanceConfig, owner_agent_id: str | None
 ) -> str:
     explicit_owner = str(owner_agent_id or "").strip()
-    resolved = explicit_owner or manager_durable_scope_id(
+    resolved = explicit_owner or _lazy("manager_durable_scope_id")(
         team_id=config.manager.team_id,
         named_agent_type=config.manager.named_agent_type,
         fallback_agent_id=config.manager.manager_agent_id,
@@ -2661,9 +2778,9 @@ def _resolve_objective_owner_agent_id(
 
 
 def _current_embedding_profile_spec(config: GatewayInstanceConfig) -> dict[str, Any]:
-    return build_embedding_profile_spec(
+    return _lazy("build_embedding_profile_spec")(
         {
-            "provider": config.embedding.provider or EMBEDDING_DEFAULTS.provider.value,
+            "provider": config.embedding.provider or _lazy("EMBEDDING_DEFAULTS").provider.value,
             "model_id": config.embedding.model_id,
             "api_base": config.embedding.api_base,
             "dimensions": config.embedding.dimensions,
@@ -2721,16 +2838,16 @@ def _load_onboarding_template(base_config_path: str | None) -> OnboardingTemplat
             "\"I'm migrating from another UA instance\" import; to change an existing instance, "
             "run onboard again with --instance-root pointing at it."
         )
-    return load_base_onboarding_template(base_config_path)
+    return _lazy("load_base_onboarding_template")(base_config_path)
 
 
 def _is_instance_config_file(path: str) -> bool:
     try:
-        raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+        raw = _lazy("yaml").safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, _lazy("yaml").YAMLError):
         # The full loader reports unreadable files with its own message.
         return False
-    return isinstance(raw, dict) and looks_like_instance_config(raw, Path(path).name)
+    return isinstance(raw, dict) and _lazy("looks_like_instance_config")(raw, Path(path).name)
 
 
 def _resolve_onboarding_seed(args: argparse.Namespace) -> GatewayOnboardingSeed:
@@ -2780,7 +2897,7 @@ def _resolve_onboarding_seed(args: argparse.Namespace) -> GatewayOnboardingSeed:
 
 
 def _migrate_instance_config_interactive(config_path: str) -> None:
-    status = inspect_instance_config_version(config_path)
+    status = _lazy("inspect_instance_config_version")(config_path)
     if not status.needs_migration:
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -2798,7 +2915,7 @@ def _migrate_instance_config_interactive(config_path: str) -> None:
     )
     if raw not in {"", "y", "yes"}:
         raise SystemExit("Instance config migration declined.")
-    result = migrate_instance_config_file(status.path)
+    result = _lazy("migrate_instance_config_file")(status.path)
     print(
         f"Migrated {result.path} from schema_version {result.original_version} to {result.migrated_version}."
     )
@@ -2857,7 +2974,7 @@ def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
         upgrade_authority_tokens,
     )
 
-    config = GatewayInstanceConfig.load_for_process(args.config)
+    config = _lazy("GatewayInstanceConfig").load_for_process(args.config)
     try:
         result = upgrade_authority_tokens(
             config,
@@ -2904,7 +3021,7 @@ def _upgrade_gateway_work(args: argparse.Namespace) -> None:
         upgrade_gateway_work,
     )
 
-    config = GatewayInstanceConfig.load_for_process(args.config)
+    config = _lazy("GatewayInstanceConfig").load_for_process(args.config)
     try:
         result = upgrade_gateway_work(
             config,
@@ -2966,7 +3083,7 @@ def _upgrade_adapter_host_files(args: argparse.Namespace) -> None:
 
     from instance_upgrades.adapter_host_files import FolderProblem, upgrade_adapter_host_files
 
-    config = GatewayInstanceConfig.load_for_process(args.config)
+    config = _lazy("GatewayInstanceConfig").load_for_process(args.config)
     try:
         result = upgrade_adapter_host_files(config, files_gone=args.files_gone)
     except FolderProblem as problem:
@@ -3104,7 +3221,7 @@ def _prompt_team_id(*, default: str, assistant_name: str) -> str:
 
     while True:
         try:
-            return team_id_answer(_prompt_text("Team id", default=default), assistant_name)
+            return _lazy("team_id_answer")(_prompt_text("Team id", default=default), assistant_name)
         except ValueError as exc:
             print(exc)
 
@@ -3170,40 +3287,40 @@ def _collect_onboarding_answers(
         if not args.instance_name:
             raise SystemExit("--instance-name is required with --non-interactive.")
         instance_root = _value_or_default(
-            args.instance_root, default_instance_root(args.instance_name)
+            args.instance_root, _lazy("default_instance_root")(args.instance_name)
         )
         broker_internal_base_url = _value_or_default(
             args.secure_tool_broker_internal_base_url,
             template.security_layer.broker_internal_base_url
-            or DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL,
+            or _lazy("DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL"),
         )
         public_origin = _value_or_default(
             args.public_origin,
             os.getenv("NETWORK_PUBLIC_ORIGIN")
             or template.network.public_origin
-            or NETWORK_DEFAULTS.public_origin.value,
+            or _lazy("NETWORK_DEFAULTS").public_origin.value,
         )
         broker_public_port = _value_or_default(
             args.secure_tool_broker_public_port,
             template.security_layer.broker_public_port
             or template.security_layer.broker_bind_port
-            or DEFAULT_SECURE_TOOL_BROKER_BIND_PORT,
+            or _lazy("DEFAULT_SECURE_TOOL_BROKER_BIND_PORT"),
         )
         internal_website = template.interactive_apps.internal_website
         signal_template = template.interactive_apps.signal
         photon_template = template.interactive_apps.photon
         model_provider = _value_or_default(args.model_provider, template.model_provider)
-        model_id = resolve_onboarding_model_id(
+        model_id = _lazy("resolve_onboarding_model_id")(
             model_provider,
             args.model_id,
             template_provider=template.model_provider,
             template_model_id=template.model_id,
         )
         assistant_name = _value_or_default(
-            args.assistant_name, GATEWAY_DEFAULTS.assistant_display_name.value
+            args.assistant_name, _lazy("GATEWAY_DEFAULTS").assistant_display_name.value
         )
         try:
-            team_id = team_id_answer(args.team_id or template.team_id, assistant_name)
+            team_id = _lazy("team_id_answer")(args.team_id or template.team_id, assistant_name)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
         return {
@@ -3212,7 +3329,7 @@ def _collect_onboarding_answers(
             "team_id": team_id,
             "timezone": _value_or_default(args.timezone, template.timezone),
             "user_display_name": _value_or_default(
-                args.display_name, GATEWAY_DEFAULTS.user_display_name.value
+                args.display_name, _lazy("GATEWAY_DEFAULTS").user_display_name.value
             ),
             "assistant_name": assistant_name,
             "assistant_purpose": args.assistant_purpose,
@@ -3234,7 +3351,7 @@ def _collect_onboarding_answers(
             ),
             "request_timeout_seconds": _value_or_default(
                 args.request_timeout_seconds,
-                GATEWAY_DEFAULTS.manager_request_timeout_seconds.value,
+                _lazy("GATEWAY_DEFAULTS").manager_request_timeout_seconds.value,
             ),
             "quiet_enabled": (
                 template.delivery.quiet_hours.enabled
@@ -3255,19 +3372,19 @@ def _collect_onboarding_answers(
             "heartbeat_enabled": not _value_or_default(args.disable_heartbeat, False),
             "heartbeat_interval_seconds": _value_or_default(
                 args.heartbeat_interval_seconds,
-                HEARTBEAT_DEFAULTS.interval_seconds.value,
+                _lazy("HEARTBEAT_DEFAULTS").interval_seconds.value,
             ),
             "heartbeat_active_hours_enabled": _value_or_default(
                 args.heartbeat_active_hours,
-                HEARTBEAT_DEFAULTS.active_hours_enabled.value,
+                _lazy("HEARTBEAT_DEFAULTS").active_hours_enabled.value,
             ),
             "heartbeat_active_start": _value_or_default(
                 args.heartbeat_active_start_hour,
-                HEARTBEAT_DEFAULTS.active_start_hour_local.value,
+                _lazy("HEARTBEAT_DEFAULTS").active_start_hour_local.value,
             ),
             "heartbeat_active_end": _value_or_default(
                 args.heartbeat_active_end_hour,
-                HEARTBEAT_DEFAULTS.active_end_hour_local.value,
+                _lazy("HEARTBEAT_DEFAULTS").active_end_hour_local.value,
             ),
             "model_provider": model_provider,
             "model_id": model_id,
@@ -3318,11 +3435,11 @@ def _collect_onboarding_answers(
             "discord_allowed_channel_ids": list(args.discord_allow_channel_id or []),
             "discord_group_policy": _value_or_default(
                 args.discord_group_policy,
-                INTERACTIVE_APP_DEFAULTS.group_policy.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").group_policy.value,
             ),
             "discord_thread_scoped_sessions": _value_or_default(
                 args.discord_thread_scoped_sessions,
-                INTERACTIVE_APP_DEFAULTS.scoped_sessions.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").scoped_sessions.value,
             ),
             "discord_command_guild_ids": list(args.discord_command_guild_id or []),
             "telegram_enabled": _value_or_default(args.enable_telegram, False),
@@ -3330,7 +3447,7 @@ def _collect_onboarding_answers(
             "telegram_allowed_chat_ids": list(args.telegram_allow_chat_id or []),
             "telegram_group_policy": _value_or_default(
                 args.telegram_group_policy,
-                INTERACTIVE_APP_DEFAULTS.group_policy.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").group_policy.value,
             ),
             "telegram_manager_offline_policy": _normalize_telegram_manager_offline_policy(
                 _value_or_default(
@@ -3340,11 +3457,11 @@ def _collect_onboarding_answers(
             ),
             "telegram_topic_scoped_sessions": _value_or_default(
                 args.telegram_topic_scoped_sessions,
-                INTERACTIVE_APP_DEFAULTS.scoped_sessions.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").scoped_sessions.value,
             ),
             "telegram_drop_pending_updates": _value_or_default(
                 args.telegram_drop_pending_updates,
-                INTERACTIVE_APP_DEFAULTS.drop_pending_updates.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").drop_pending_updates.value,
             ),
             "signal_enabled": _value_or_default(args.enable_signal, False),
             "signal_base_url": _value_or_default(
@@ -3399,22 +3516,22 @@ def _collect_onboarding_answers(
             "whatsapp_allowed_sender_ids": list(args.whatsapp_allow_sender_id or []),
             "whatsapp_webhook_host": _value_or_default(
                 args.whatsapp_webhook_host,
-                INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_host.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_host.value,
             ),
             "whatsapp_webhook_port": _value_or_default(
                 args.whatsapp_webhook_port,
-                INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_port.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_port.value,
             ),
             "whatsapp_webhook_path": _value_or_default(
                 args.whatsapp_webhook_path,
-                INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_path.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_path.value,
             ),
             "whatsapp_public_base_url": _value_or_default(
                 args.whatsapp_public_base_url, ""
             ),
             "whatsapp_validate_twilio_signature": _value_or_default(
                 args.whatsapp_validate_twilio_signature,
-                INTERACTIVE_APP_DEFAULTS.validate_twilio_signature.value,
+                _lazy("INTERACTIVE_APP_DEFAULTS").validate_twilio_signature.value,
             ),
         }
 
@@ -3422,7 +3539,7 @@ def _collect_onboarding_answers(
     if not instance_name:
         raise SystemExit("Instance name is required.")
     instance_root_default = _value_or_default(
-        args.instance_root, default_instance_root(instance_name)
+        args.instance_root, _lazy("default_instance_root")(instance_name)
     )
     timezone = _prompt_text(
         "User timezone", default=_value_or_default(args.timezone, template.timezone)
@@ -3430,13 +3547,13 @@ def _collect_onboarding_answers(
     user_display_name = _prompt_text(
         "Your display name",
         default=_value_or_default(
-            args.display_name, GATEWAY_DEFAULTS.user_display_name.value
+            args.display_name, _lazy("GATEWAY_DEFAULTS").user_display_name.value
         ),
     )
     assistant_name = _prompt_text(
         "Assistant display name",
         default=_value_or_default(
-            args.assistant_name, GATEWAY_DEFAULTS.assistant_display_name.value
+            args.assistant_name, _lazy("GATEWAY_DEFAULTS").assistant_display_name.value
         ),
     )
     assistant_purpose = _prompt_text(
@@ -3483,7 +3600,7 @@ def _collect_onboarding_answers(
         default=int(
             _value_or_default(
                 args.request_timeout_seconds,
-                GATEWAY_DEFAULTS.manager_request_timeout_seconds.value,
+                _lazy("GATEWAY_DEFAULTS").manager_request_timeout_seconds.value,
             )
         ),
         minimum=1,
@@ -3525,7 +3642,7 @@ def _collect_onboarding_answers(
     heartbeat_interval_seconds = _prompt_int(
         "Heartbeat interval (seconds)",
         default=_value_or_default(
-            args.heartbeat_interval_seconds, HEARTBEAT_DEFAULTS.interval_seconds.value
+            args.heartbeat_interval_seconds, _lazy("HEARTBEAT_DEFAULTS").interval_seconds.value
         ),
         minimum=1,
         maximum=86_400,
@@ -3533,14 +3650,14 @@ def _collect_onboarding_answers(
     heartbeat_active_hours_enabled = _prompt_bool(
         "Restrict heartbeat to active hours",
         default=_value_or_default(
-            args.heartbeat_active_hours, HEARTBEAT_DEFAULTS.active_hours_enabled.value
+            args.heartbeat_active_hours, _lazy("HEARTBEAT_DEFAULTS").active_hours_enabled.value
         ),
     )
     heartbeat_active_start = _prompt_int(
         "Heartbeat active-hours start",
         default=_value_or_default(
             args.heartbeat_active_start_hour,
-            HEARTBEAT_DEFAULTS.active_start_hour_local.value,
+            _lazy("HEARTBEAT_DEFAULTS").active_start_hour_local.value,
         ),
         minimum=0,
         maximum=23,
@@ -3549,7 +3666,7 @@ def _collect_onboarding_answers(
         "Heartbeat active-hours end",
         default=_value_or_default(
             args.heartbeat_active_end_hour,
-            HEARTBEAT_DEFAULTS.active_end_hour_local.value,
+            _lazy("HEARTBEAT_DEFAULTS").active_end_hour_local.value,
         ),
         minimum=0,
         maximum=23,
@@ -3560,7 +3677,7 @@ def _collect_onboarding_answers(
     )
     model_id = _prompt_text(
         "Preferred model id",
-        default=resolve_onboarding_model_id(
+        default=_lazy("resolve_onboarding_model_id")(
             model_provider,
             args.model_id,
             template_provider=template.model_provider,
@@ -3597,7 +3714,7 @@ def _collect_onboarding_answers(
             args.public_origin,
             os.getenv("NETWORK_PUBLIC_ORIGIN")
             or template.network.public_origin
-            or NETWORK_DEFAULTS.public_origin.value,
+            or _lazy("NETWORK_DEFAULTS").public_origin.value,
         ),
     )
     secure_tool_broker_internal_base_url = _prompt_text(
@@ -3605,7 +3722,7 @@ def _collect_onboarding_answers(
         default=_value_or_default(
             args.secure_tool_broker_internal_base_url,
             template.security_layer.broker_internal_base_url
-            or DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL,
+            or _lazy("DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL"),
         ),
     )
     secure_tool_broker_public_port = _prompt_int(
@@ -3615,7 +3732,7 @@ def _collect_onboarding_answers(
                 args.secure_tool_broker_public_port,
                 template.security_layer.broker_public_port
                 or template.security_layer.broker_bind_port
-                or DEFAULT_SECURE_TOOL_BROKER_BIND_PORT,
+                or _lazy("DEFAULT_SECURE_TOOL_BROKER_BIND_PORT"),
             )
         ),
         minimum=1,
@@ -3634,7 +3751,7 @@ def _collect_onboarding_answers(
             _value_or_default(
                 args.secure_tool_broker_bind_port,
                 template.security_layer.broker_bind_port
-                or DEFAULT_SECURE_TOOL_BROKER_BIND_PORT,
+                or _lazy("DEFAULT_SECURE_TOOL_BROKER_BIND_PORT"),
             )
         ),
         minimum=1,
@@ -3670,7 +3787,7 @@ def _collect_onboarding_answers(
             _value_or_default(
                 args.internal_website_public_port,
                 internal_website_template.public_port
-                or INTERACTIVE_APP_DEFAULTS.internal_website_bind_port.value,
+                or _lazy("INTERACTIVE_APP_DEFAULTS").internal_website_bind_port.value,
             )
         ),
         minimum=1,
@@ -3694,11 +3811,11 @@ def _collect_onboarding_answers(
     discord_allowed_user_ids = list(args.discord_allow_user_id or [])
     discord_allowed_channel_ids = list(args.discord_allow_channel_id or [])
     discord_group_policy = _value_or_default(
-        args.discord_group_policy, INTERACTIVE_APP_DEFAULTS.group_policy.value
+        args.discord_group_policy, _lazy("INTERACTIVE_APP_DEFAULTS").group_policy.value
     )
     discord_thread_scoped_sessions = _value_or_default(
         args.discord_thread_scoped_sessions,
-        INTERACTIVE_APP_DEFAULTS.scoped_sessions.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").scoped_sessions.value,
     )
     discord_command_guild_ids = list(args.discord_command_guild_id or [])
     if discord_enabled:
@@ -3743,7 +3860,7 @@ def _collect_onboarding_answers(
     telegram_allowed_user_ids = list(args.telegram_allow_user_id or [])
     telegram_allowed_chat_ids = list(args.telegram_allow_chat_id or [])
     telegram_group_policy = _value_or_default(
-        args.telegram_group_policy, INTERACTIVE_APP_DEFAULTS.group_policy.value
+        args.telegram_group_policy, _lazy("INTERACTIVE_APP_DEFAULTS").group_policy.value
     )
     telegram_manager_offline_policy = _normalize_telegram_manager_offline_policy(
         _value_or_default(
@@ -3753,11 +3870,11 @@ def _collect_onboarding_answers(
     )
     telegram_topic_scoped_sessions = _value_or_default(
         args.telegram_topic_scoped_sessions,
-        INTERACTIVE_APP_DEFAULTS.scoped_sessions.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").scoped_sessions.value,
     )
     telegram_drop_pending_updates = _value_or_default(
         args.telegram_drop_pending_updates,
-        INTERACTIVE_APP_DEFAULTS.drop_pending_updates.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").drop_pending_updates.value,
     )
     if telegram_enabled:
         raw_allowed_users = _prompt_text(
@@ -3937,20 +4054,20 @@ def _collect_onboarding_answers(
     whatsapp_allowed_sender_ids = list(args.whatsapp_allow_sender_id or [])
     whatsapp_webhook_host = _value_or_default(
         args.whatsapp_webhook_host,
-        INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_host.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_host.value,
     )
     whatsapp_webhook_port = _value_or_default(
         args.whatsapp_webhook_port,
-        INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_port.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_port.value,
     )
     whatsapp_webhook_path = _value_or_default(
         args.whatsapp_webhook_path,
-        INTERACTIVE_APP_DEFAULTS.whatsapp_webhook_path.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").whatsapp_webhook_path.value,
     )
     whatsapp_public_base_url = _value_or_default(args.whatsapp_public_base_url, "")
     whatsapp_validate_twilio_signature = _value_or_default(
         args.whatsapp_validate_twilio_signature,
-        INTERACTIVE_APP_DEFAULTS.validate_twilio_signature.value,
+        _lazy("INTERACTIVE_APP_DEFAULTS").validate_twilio_signature.value,
     )
     if whatsapp_enabled:
         raw_whatsapp_allowed_senders = _prompt_text(
@@ -4116,7 +4233,7 @@ async def _chat(
     async def query_handler(task_query) -> str:
         return await console.read_input(f"[Clarification] {task_query.message}\n> ")
 
-    async with UserGateway(config, output_sink=None, event_sink=event_sink) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None, event_sink=event_sink) as gateway:
         current_session = gateway.application.resolve_session(
             session_key=session_key,
             channel_name=cli_channel_name,
@@ -4126,7 +4243,7 @@ async def _chat(
         current_session_key = current_session.session_key
         print(
             "Interactive gateway chat started. Type /exit to quit.\n"
-            f"{INTERACTIVE_SESSION_HELP}\n"
+            f"{_lazy("INTERACTIVE_SESSION_HELP")}\n"
             f"Current session: {current_session_key}\n"
             f"Active conversation: {current_session.conversation_id or '-'}"
         )
@@ -4218,8 +4335,8 @@ async def _bridge_chat(
             text=event.text,
         )
 
-    async with UserGateway(config, output_sink=None, event_sink=event_sink) as gateway:
-        bridge = ChannelBridge(gateway.application)
+    async with _lazy("UserGateway")(config, output_sink=None, event_sink=event_sink) as gateway:
+        bridge = _lazy("ChannelBridge")(gateway.application)
         current_session = gateway.application.resolve_session(
             session_key=session_key,
             channel_name=channel_name,
@@ -4229,7 +4346,7 @@ async def _bridge_chat(
         current_session_key = current_session.session_key
         print(
             "Interactive bridge chat started. Type /exit to quit.\n"
-            f"{INTERACTIVE_SESSION_HELP}\n"
+            f"{_lazy("INTERACTIVE_SESSION_HELP")}\n"
             f"Current session: {current_session_key}\n"
             f"Active conversation: {current_session.conversation_id or '-'}"
         )
@@ -4283,7 +4400,7 @@ async def _bridge_chat(
                 if message:
                     console.print_text(message)
                 continue
-            inbound = ChannelInboundMessage(
+            inbound = _lazy("ChannelInboundMessage")(
                 channel_name=channel_name,
                 user_id=user_id,
                 chat_id=chat_id,
@@ -4332,10 +4449,10 @@ def _interactive_app_list(
     env_path: str | None = None,
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    registry = build_interactive_app_registry(config)
+    registry = _lazy("build_interactive_app_registry")(config)
     payload = [
         entry.as_dict()
-        for entry in build_interactive_app_catalog(config.interactive_apps, registry)
+        for entry in _lazy("build_interactive_app_catalog")(config.interactive_apps, registry)
     ]
     print(json.dumps(payload, indent=2, sort_keys=True))
 
@@ -4362,22 +4479,22 @@ async def _run_gateway_services(
     # If the gateway's NATS connection closes for good, the service stops and exits
     # with code 1 so its supervisor restarts it (custom_transport.unexpected_close).
     stop_event = asyncio.Event()
-    unexpected_close = UnexpectedCloseSignal(
-        force_exit_after_seconds=DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS
+    unexpected_close = _lazy("UnexpectedCloseSignal")(
+        force_exit_after_seconds=_lazy("DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS")
     )
     # The gateway service is the one process that runs the gateway's protocol 1 host
     # (assistant_gateway.message_host); command-line runs open gateways without one.
-    gateway = UserGateway(
+    gateway = _lazy("UserGateway")(
         config,
         output_sink=output_sink,
-        manager_runtime=NatsGatewayManagerRuntime.for_gateway_service(
+        manager_runtime=_lazy("NatsGatewayManagerRuntime").for_gateway_service(
             config,
             on_unexpected_close=unexpected_close.make_handler(
                 logger, event="gateway_nats_close", stop=stop_event.set
             ),
         ),
     )
-    app_manager = InteractiveAppManager(
+    app_manager = _lazy("InteractiveAppManager")(
         config,
         gateway.application,
         output_sink=output_sink,
@@ -4385,7 +4502,7 @@ async def _run_gateway_services(
     )
     registry = app_manager.registry
     adapter_host = (
-        GatewayAdapterHostRuntime(
+        _lazy("GatewayAdapterHostRuntime")(
             config,
             gateway.application,
             gateway.state_store.storage_settings,
@@ -4465,7 +4582,7 @@ async def _run_adapter_host_service(
         raise SystemExit(
             "interactive_apps.adapter_host.enabled must be true to run the adapter host"
         )
-    built = build_python_adapter_host_runtime(config)
+    built = _lazy("build_python_adapter_host_runtime")(config)
     await built.runtime.start()
     logger.info(
         "External adapter host started. event=adapter_host_started plugins=%s",
@@ -4483,7 +4600,7 @@ async def _run_activity_collector_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    await run_activity_collector(build_collector_runtime_settings(config))
+    await _lazy("run_activity_collector")(_lazy("build_collector_runtime_settings")(config))
 
 
 async def _run_installation_authority_service(
@@ -4509,18 +4626,18 @@ async def _run_secure_tool_broker_service(
     port: int | None = None,
 ) -> None:
     original_broker_state_env = {
-        key: os.environ.get(key) for key in BROKER_CREDENTIAL_STATE_ENV_KEYS
+        key: os.environ.get(key) for key in _lazy("BROKER_CREDENTIAL_STATE_ENV_KEYS")
     }
     try:
         config = _load_gateway_instance_config(config_path, env_path=env_path)
-        os.environ[BROKER_APPEARANCE_ENV] = json.dumps(
+        os.environ[_lazy("BROKER_APPEARANCE_ENV")] = json.dumps(
             config.ui.onboarding.appearance.model_dump(mode="json"),
             sort_keys=True,
         )
         broker_env_source = broker_env_file or os.getenv("SECURE_TOOL_BROKER_ENV_FILE")
         if broker_env_source:
             _load_cli_env_file(broker_env_source)
-        configure_broker_credential_environment(
+        _lazy("configure_broker_credential_environment")(
             os.getenv("SECURE_TOOL_BROKER_CREDENTIALS_DIR")
             or config.broker_credentials_path,
             credential_state_backend=config.security_layer.credential_state_backend.model_dump(
@@ -4532,12 +4649,12 @@ async def _run_secure_tool_broker_service(
                 os.getenv("SECURE_TOOL_BROKER_CREDENTIALS_DIR")
                 or config.broker_credentials_path
             )
-            sealbox_runtime = resolve_sealbox_runtime_config(
+            sealbox_runtime = _lazy("resolve_sealbox_runtime_config")(
                 config.security_layer.sealbox,
                 broker_credentials_dir=broker_credentials_dir,
                 env=os.environ,
             )
-            apply_sealbox_cli_env(sealbox_runtime, env=os.environ)
+            _lazy("apply_sealbox_cli_env")(sealbox_runtime, env=os.environ)
         if config.security_layer.bitwarden_server_url:
             os.environ.setdefault(
                 "BITWARDEN_SERVER_URL", config.security_layer.bitwarden_server_url
@@ -4577,11 +4694,11 @@ async def _run_secure_tool_broker_service(
                 if config.security_layer.credential_catalog.notify_on_agent_capture
                 else "false",
             )
-        materialize_secret_file_envs()
-        internal_base_url = resolve_secure_tool_broker_internal_base_url(
+        _lazy("materialize_secret_file_envs")()
+        internal_base_url = _lazy("resolve_secure_tool_broker_internal_base_url")(
             config.security_layer.broker_internal_base_url
         )
-        default_host, default_port = resolve_bind_from_base_url(internal_base_url)
+        default_host, default_port = _lazy("resolve_bind_from_base_url")(internal_base_url)
         token = os.getenv("SECURE_TOOL_BROKER_TOKEN", "").strip()
         if not token:
             raise SystemExit(
@@ -4615,7 +4732,7 @@ async def _run_secure_tool_broker_service(
         )
         if resolved_port < 1 or resolved_port > 65_535:
             raise SystemExit("Secure tool broker port must be between 1 and 65535")
-        mcp_config = BrokerMCPConfig.from_runtime_settings(
+        mcp_config = _lazy("BrokerMCPConfig").from_runtime_settings(
             instance_root_path=str(config.instance_root_path),
             agent=config.agent,
             agent_types=config.agent_types,
@@ -4698,7 +4815,7 @@ async def _run_secure_tool_broker_service(
                 # The Crawl4AI web tool (http:crawl4ai) matches this exact address.
                 service_urls=web_service_urls(config.web_services),
             )
-            await run_secure_tool_broker(
+            await _lazy("run_secure_tool_broker")(
                 host=resolved_host,
                 port=resolved_port,
                 token=token,
@@ -4732,7 +4849,7 @@ async def _cron_add(args: argparse.Namespace) -> None:
     config = _load_gateway_instance_config(
         args.config, env_path=getattr(args, "env", None)
     )
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         job_id = await gateway.application.add_cron_job(
             session_key=args.session_key,
             name=args.name,
@@ -4745,7 +4862,7 @@ async def _cron_add(args: argparse.Namespace) -> None:
 
 async def _cron_list(config_path: str, *, env_path: str | None = None) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         jobs = await gateway.application.list_scheduled_jobs()
     for job in jobs:
         name = job.schedule_name or job.scheduled_job_id
@@ -4759,7 +4876,7 @@ async def _cron_remove(
     config_path: str, job_id: str, *, env_path: str | None = None
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         removed = await gateway.application.remove_scheduled_job(job_id)
     if not removed:
         raise SystemExit(f"Job not found: {job_id}")
@@ -4789,7 +4906,7 @@ async def _cron_pause(
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     paused_until = _resolve_pause_until(minutes=minutes, until_iso=until_iso)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         paused = await gateway.application.pause_scheduled_job(
             job_id, paused_until=paused_until
         )
@@ -4802,7 +4919,7 @@ async def _cron_resume(
     config_path: str, job_id: str, *, env_path: str | None = None
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         resumed = await gateway.application.resume_scheduled_job(job_id)
     if not resumed:
         raise SystemExit(f"Job not found: {job_id}")
@@ -4813,7 +4930,7 @@ async def _cron_disable(
     config_path: str, job_id: str, *, env_path: str | None = None
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         disabled = await gateway.application.disable_scheduled_job(job_id)
     if not disabled:
         raise SystemExit(f"Job not found: {job_id}")
@@ -4959,7 +5076,7 @@ async def _heartbeat_pause(
 ) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     paused_until = _resolve_pause_until(minutes=minutes, until_iso=until_iso)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         paused = await gateway.application.pause_scheduled_job(
             config.heartbeat.schedule_id,
             paused_until=paused_until,
@@ -4973,7 +5090,7 @@ async def _heartbeat_pause(
 
 async def _heartbeat_resume(config_path: str, *, env_path: str | None = None) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         resumed = await gateway.application.resume_scheduled_job(
             config.heartbeat.schedule_id
         )
@@ -4986,7 +5103,7 @@ async def _heartbeat_resume(config_path: str, *, env_path: str | None = None) ->
 
 async def _heartbeat_disable(config_path: str, *, env_path: str | None = None) -> None:
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    async with UserGateway(config, output_sink=None) as gateway:
+    async with _lazy("UserGateway")(config, output_sink=None) as gateway:
         disabled = await gateway.application.disable_scheduled_job(
             config.heartbeat.schedule_id
         )
@@ -5003,7 +5120,7 @@ async def _deliver_pending(config_path: str, *, env_path: str | None = None) -> 
     async def output_sink(text: str) -> None:
         print(text)
 
-    async with UserGateway(
+    async with _lazy("UserGateway")(
         config, output_sink=output_sink, state_store=None
     ) as gateway:
         await gateway.application.release_due_deliveries()
@@ -5013,9 +5130,9 @@ def _memory_graph_embedding_status(
     config_path: str, *, env_path: str | None = None
 ) -> None:
     config, repository = _load_memory_graph_repository(config_path, env_path=env_path)
-    report = inspect_memory_graph_embedding_profile(
+    report = _lazy("inspect_memory_graph_embedding_profile")(
         repository=repository,
-        profile_spec=build_embedding_profile_spec(
+        profile_spec=_lazy("build_embedding_profile_spec")(
             _current_embedding_profile_spec(config)
         ),
     )
@@ -5437,7 +5554,7 @@ def _mcp_operation_levels(args: argparse.Namespace) -> None:
         resolve_mcp_connection_paths,
     )
 
-    config = GatewayInstanceConfig.load(args.config)
+    config = _lazy("GatewayInstanceConfig").load(args.config)
     store = MCPConnectionStore(resolve_mcp_connection_paths(config.instance_root_path))
     records = [
         record
@@ -5520,7 +5637,7 @@ def _print_operation_levels(store: Any, records: list[Any]) -> None:
 
 
 def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
-    status = inspect_instance_config_version(config_path)
+    status = _lazy("inspect_instance_config_version")(config_path)
     print(f"Config: {status.path}")
     print(f"Detected schema_version: {status.detected_version}")
     print(f"Latest schema_version: {status.latest_version}")
@@ -5541,7 +5658,7 @@ def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
         if raw not in {"", "y", "yes"}:
             raise SystemExit("Migration declined.")
 
-    result = migrate_instance_config_file(status.path)
+    result = _lazy("migrate_instance_config_file")(status.path)
     print(f"Migrated to schema_version {result.migrated_version}")
     if result.backup_path is not None:
         print(f"Backup written to {result.backup_path}")
@@ -5551,10 +5668,10 @@ def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
 
 def _onboard(args: argparse.Namespace) -> None:
     _load_cli_env_file(getattr(args, "env", None))
-    reject_removed_public_url_env_vars()
+    _lazy("reject_removed_public_url_env_vars")()
     seed = _resolve_onboarding_seed(args)
     answers = _collect_onboarding_answers(args, template=seed.template)
-    desired_config = GatewayInstanceConfig.create(
+    desired_config = _lazy("GatewayInstanceConfig").create(
         instance_name=str(answers["instance_name"]),
         instance_root=answers["instance_root"],
         team_id=str(answers["team_id"]),
@@ -5578,7 +5695,7 @@ def _onboard(args: argparse.Namespace) -> None:
     config = desired_config
     # The base config's settings first, through the same function the web
     # onboarding uses, then the answers below on top of them.
-    apply_onboarding_template(config, seed.template)
+    _lazy("apply_onboarding_template")(config, seed.template)
     config.user.role = str(answers["user_role"])
     config.user.initial_context = str(answers.get("user_context") or "").strip()
     config.delivery.quiet_hours.enabled = bool(answers["quiet_enabled"])
@@ -5613,7 +5730,7 @@ def _onboard(args: argparse.Namespace) -> None:
         str(answers["secure_tool_broker_internal_base_url"] or "").strip() or None
     )
     config.network.public_origin = str(
-        answers["public_origin"] or NETWORK_DEFAULTS.public_origin.value
+        answers["public_origin"] or _lazy("NETWORK_DEFAULTS").public_origin.value
     ).strip()
     config.security_layer.broker_public_port = (
         int(answers["secure_tool_broker_public_port"])
@@ -5733,26 +5850,26 @@ def _onboard(args: argparse.Namespace) -> None:
         answers["whatsapp_validate_twilio_signature"]
     )
     secrets_source = (
-        SECRETS_SOURCE_ENVIRONMENT
+        _lazy("SECRETS_SOURCE_ENVIRONMENT")
         if getattr(args, "secrets_from_environment", False)
         else seed.template.secrets_source
     )
     config.launch.secrets_source = secrets_source  # type: ignore[assignment]  # normalized by the template
-    config.launch.env_file_path = launch_env_file_for(config.instance_root, secrets_source)
-    config = GatewayInstanceConfig.model_validate(config.model_dump(mode="json"))
+    config.launch.env_file_path = _lazy("launch_env_file_for")(config.instance_root, secrets_source)
+    config = _lazy("GatewayInstanceConfig").model_validate(config.model_dump(mode="json"))
 
     config_path = config.config_path
     existing_config_found = config_path.exists()
-    before_config = read_yaml_mapping(config_path)
+    before_config = _lazy("read_yaml_mapping")(config_path)
     expected_config_revision = None
     if existing_config_found:
-        existing_config = GatewayInstanceConfig.load(config_path)
+        existing_config = _lazy("GatewayInstanceConfig").load(config_path)
         # Reconciliation validates a fresh model and drops private attributes.
         # Keep the revision of the destination read before reconciliation so a
         # concurrent update is refused rather than accepted as the new baseline.
         expected_config_revision = existing_config.source_revision
         config = _reconcile_existing_onboarding_config(existing_config, config, args)
-        config = GatewayInstanceConfig.model_validate(config.model_dump(mode="json"))
+        config = _lazy("GatewayInstanceConfig").model_validate(config.model_dump(mode="json"))
 
     if config.launch.secrets_from_environment:
         _refuse_env_file_options_for_environment_secrets(args, seed)
@@ -5763,12 +5880,12 @@ def _onboard(args: argparse.Namespace) -> None:
         created_paths, before_env, after_env = _write_cli_onboarding_env_file(
             config, answers, args=args, seed=seed, expected_config_revision=expected_config_revision
         )
-    config_added, config_updated, config_removed = diff_config_paths(
-        before_config, read_yaml_mapping(config.config_path)
+    config_added, config_updated, config_removed = _lazy("diff_config_paths")(
+        before_config, _lazy("read_yaml_mapping")(config.config_path)
     )
-    env_added, env_updated, env_removed = diff_env_keys(before_env, after_env)
-    report_path = onboarding_report_detail_path(config.instance_root)
-    report = OnboardingReport(
+    env_added, env_updated, env_removed = _lazy("diff_env_keys")(before_env, after_env)
+    report_path = _lazy("onboarding_report_detail_path")(config.instance_root)
+    report = _lazy("OnboardingReport")(
         mode="updated" if existing_config_found else "created",
         config_path=config.config_path,
         detail_path=report_path,
@@ -5780,7 +5897,7 @@ def _onboard(args: argparse.Namespace) -> None:
         env_removed_keys=env_removed,
         created_paths=tuple(created_paths + [report_path]),
     )
-    write_onboarding_report(report)
+    _lazy("write_onboarding_report")(report)
     print(config.config_path)
     for path in created_paths:
         print(path)
@@ -5796,7 +5913,7 @@ def _bootstrap_cli_onboarded_instance(
     source_env_file_path: Optional[str],
     expected_config_revision: str | None,
 ) -> list[Path]:
-    return bootstrap_instance(
+    return _lazy("bootstrap_instance")(
         config,
         source_env_file_path=source_env_file_path,
         expected_config_revision=expected_config_revision,
@@ -5818,11 +5935,11 @@ def _write_cli_onboarding_env_file(
     """Write the instance with its secrets in team.env (launch.secrets_source: env_file)."""
 
     env_path = (
-        Path(config.launch.env_file_path or default_launch_env_file(config.instance_root))
+        Path(config.launch.env_file_path or _lazy("default_launch_env_file")(config.instance_root))
         .expanduser()
         .resolve()
     )
-    before_env = parse_env_file(env_path)
+    before_env = _lazy("parse_env_file")(env_path)
     created_paths = _bootstrap_cli_onboarded_instance(
         config, answers, source_env_file_path=seed.source_env_file_path,
         expected_config_revision=expected_config_revision,
@@ -5830,20 +5947,20 @@ def _write_cli_onboarding_env_file(
     _merge_photon_onboarding_env(env_path, answers)
     rotate = bool(getattr(args, "rotate_internal_credentials", False))
     if _should_generate_internal_credentials(args):
-        generated_env = ensure_internal_credential_env_file(
+        generated_env = _lazy("ensure_internal_credential_env_file")(
             config,
             existing_postgres_dsn=seed.template.manager_storage_postgres_dsn,
             rotate=rotate,
         )
         if generated_env not in created_paths:
             created_paths.append(generated_env)
-        for sealbox_path in ensure_instance_sealbox_material(
+        for sealbox_path in _lazy("ensure_instance_sealbox_material")(
             config, rotate_token=rotate
         ):
             if sealbox_path not in created_paths:
                 created_paths.append(sealbox_path)
-    seed_default_gateway_user(config, env=parse_env_file(env_path))
-    return created_paths, before_env, parse_env_file(env_path)
+    _lazy("seed_default_gateway_user")(config, env=_lazy("parse_env_file")(env_path))
+    return created_paths, before_env, _lazy("parse_env_file")(env_path)
 
 
 def _refuse_env_file_options_for_environment_secrets(
@@ -5881,10 +5998,10 @@ def _write_cli_onboarding_with_environment_secrets(
         config, answers, source_env_file_path=None, expected_config_revision=expected_config_revision
     )
     # The broker's own Sealbox store, not a secret the environment supplies.
-    for sealbox_path in ensure_instance_sealbox_material(config):
+    for sealbox_path in _lazy("ensure_instance_sealbox_material")(config):
         if sealbox_path not in created_paths:
             created_paths.append(sealbox_path)
-    seed_default_gateway_user(config, env=environment_secret_values())
+    _lazy("seed_default_gateway_user")(config, env=_lazy("environment_secret_values")())
     return created_paths, {}, {}
 
 
@@ -5892,13 +6009,13 @@ def _print_environment_secrets_status(
     config: GatewayInstanceConfig, answers: dict[str, Any]
 ) -> None:
     entered = ["PHOTON_PROJECT_SECRET"] if str(answers.get("photon_project_secret") or "").strip() else []
-    missing = missing_secrets(config, env=environment_secret_values(), entered_names=entered)
+    missing = _lazy("missing_secrets")(config, env=_lazy("environment_secret_values")(), entered_names=entered)
     print("Secrets come from the environment (launch.secrets_source: environment); no team.env was written.")
     if not missing:
         print("Every secret this configuration needs is in the environment.")
         return
     print("These secrets are missing from the environment. Add each as an environment variable or Docker secret:")
-    print(missing_secrets_text(missing))
+    print(_lazy("missing_secrets_text")(missing))
 
 
 def _merge_photon_onboarding_env(env_path: Path, answers: dict[str, object]) -> None:
@@ -5911,12 +6028,12 @@ def _merge_photon_onboarding_env(env_path: Path, answers: dict[str, object]) -> 
         if value:
             values[env_key] = value
     if values:
-        merge_env_file(env_path, values, rotate=False)
+        _lazy("merge_env_file")(env_path, values, rotate=False)
 
 
 async def _onboard_web(args: argparse.Namespace) -> None:
     _load_cli_env_file(getattr(args, "env", None))
-    reject_removed_public_url_env_vars()
+    _lazy("reject_removed_public_url_env_vars")()
     from assistant_gateway.onboarding_web.server import (
         OnboardingWebSettings,
         run_onboarding_web,
@@ -5942,7 +6059,7 @@ def _storage_compact(args: argparse.Namespace) -> None:
     from storage.sqlite_connection import compact_sqlite_database
 
     config_path = _ensure_instance_config_ready(args.config)
-    config = GatewayInstanceConfig.load_for_process(config_path)
+    config = _lazy("GatewayInstanceConfig").load_for_process(config_path)
     selected = str(getattr(args, "db", "all") or "all")
     full = bool(getattr(args, "full", False))
     max_pages = max(1, int(getattr(args, "max_pages", 500) or 500))
@@ -6064,7 +6181,7 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     if not config_path.exists():
         raise SystemExit(f"Instance config not found: {config_path}")
     try:
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw = _lazy("yaml").safe_load(config_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise SystemExit(f"Could not read instance config {config_path}: {exc}") from None
     if not isinstance(raw, dict):
@@ -6164,11 +6281,10 @@ def _hosts_command(args: argparse.Namespace) -> None:
         )
         raise SystemExit(1)
 
-    from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
     from installation_authority.joins import HostJoinStore
 
-    cfg = GatewayInstanceConfig.load_saved(args.config)
+    cfg = _lazy("GatewayInstanceConfig").load_saved(args.config)
     authority = load_authority_keys(cfg.layout)
     store = HostJoinStore.open(cfg.layout.trust_authority_dir, authority.installation)
     now = datetime.now(timezone.utc)
@@ -6218,11 +6334,10 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
         )
         raise SystemExit(1)
 
-    from assistant_gateway.config import GatewayInstanceConfig
     from custom_transport.protocol1.host_keys import load_authority_keys
     from installation_authority.federation import FederationStore
 
-    cfg = GatewayInstanceConfig.load_saved(args.config)
+    cfg = _lazy("GatewayInstanceConfig").load_saved(args.config)
     authority = load_authority_keys(cfg.layout)
     store = FederationStore(
         cfg.layout.trust_authority_dir / "federation.json",

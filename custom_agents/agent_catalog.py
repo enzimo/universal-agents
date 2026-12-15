@@ -46,8 +46,6 @@ from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGE
 from access_control.system_agents import RELEASE_DEFINITION_ROOT
 from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.default_tools import builtin_tool_catalog, default_tool_ids
-from custom_tools.provider_contract import tool_name
-from custom_tools.registry import ALL_PROVIDER_TOOLS
 
 
 # Definitions under this folder ship with the installed code and change only
@@ -521,6 +519,17 @@ def agent_role(agent_type: str, access_role: str) -> str:
     return AGENT_ROLE_SYSTEM if access_role == AGENT_ROLE_SYSTEM else AGENT_ROLE_WORKER
 
 
+def _provider_tools() -> tuple[Any, ...]:
+    """Load Strands provider tools on demand so importing agent_catalog stays fast and light."""
+
+    patched = globals().get("ALL_PROVIDER_TOOLS")
+    if patched is not None:
+        return tuple(patched)
+    from custom_tools.registry import ALL_PROVIDER_TOOLS
+
+    return tuple(ALL_PROVIDER_TOOLS)
+
+
 def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> tuple[Any, ...]:
     """The functions of the role's standard tool sets and of the default tools.
 
@@ -529,11 +538,13 @@ def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> 
     (``custom_agents.tool_sync.startup_tools``).
     """
 
+    from custom_tools.provider_contract import tool_name
+
     catalog = builtin_tool_catalog()
     names = functions_of_tool_sets(
         catalog, (*STANDARD_TOOL_SETS_BY_ROLE.get(role, ()), INTERNET_SET)
     ) | functions_of_tools(catalog, default_tool_ids(agent_type, default_tools, catalog))
-    provider = {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
+    provider = {tool_name(tool): tool for tool in _provider_tools()}
     return tuple(provider[name] for name in sorted(names) if name in provider)
 
 
