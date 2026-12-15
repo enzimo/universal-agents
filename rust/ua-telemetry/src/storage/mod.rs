@@ -319,6 +319,7 @@ CREATE TABLE IF NOT EXISTS telemetry_spans (
     resource_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_start ON telemetry_spans(trace_id, start_time_unix_nano ASC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_stamp ON telemetry_spans(trace_id, visibility_scope, owner_canonical_user_id, team_id);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_team_created ON telemetry_spans(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_ingest_seq ON telemetry_spans(ingest_seq);
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_owner_created ON telemetry_spans(owner_canonical_user_id, created_at DESC);

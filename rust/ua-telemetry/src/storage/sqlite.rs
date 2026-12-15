@@ -37,7 +37,7 @@ use rusqlite::{
     params_from_iter,
 };
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 const SQLITE_READER_POOL_SIZE: usize = 4;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+const WAL_SWITCH_MAX_ATTEMPTS: usize = 25;
 const BACKUP_MAX_ATTEMPTS: usize = 20;
 const BACKUP_RETRY_BACKOFF_MS: u64 = 25;
 
@@ -156,6 +157,68 @@ fn map_sql_err(err: rusqlite::Error) -> StorageError {
     StorageError::Database(err.to_string())
 }
 
+/// Ensure WAL mode is active, skipping the switch if already WAL and retrying bounded
+/// Busy/Locked races during concurrent first opens of a non-WAL file (C29). Fails closed if the
+/// database still cannot enter WAL mode.
+fn ensure_wal_mode(conn: &Connection, path: &Path) -> Result<(), StorageError> {
+    let current: String = conn
+        .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+        .map_err(map_sql_err)?;
+    if current.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let mut last_mode = current;
+    let mut last_err: Option<rusqlite::Error> = None;
+    for attempt in 1..=WAL_SWITCH_MAX_ATTEMPTS {
+        if attempt > 1
+            && let Ok(mode) =
+                conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            && mode.eq_ignore_ascii_case("wal")
+        {
+            return Ok(());
+        }
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                last_mode = mode;
+                last_err = None;
+            }
+            Err(err) if is_sqlite_retryable_lock(&err) => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                tracing::error!(
+                    event = "sqlite_wal_switch_failed",
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to switch SQLite database to WAL mode"
+                );
+                return Err(map_sql_err(err));
+            }
+        }
+        let delay_ms = (attempt as u64 * 10).min(200);
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    tracing::error!(
+        event = "sqlite_wal_switch_failed",
+        path = %path.display(),
+        journal_mode = %last_mode,
+        attempts = WAL_SWITCH_MAX_ATTEMPTS,
+        "SQLite database did not enter WAL mode after bounded retries"
+    );
+    match last_err {
+        Some(err) => Err(StorageError::Database(format!(
+            "Could not enable SQLite WAL mode after {WAL_SWITCH_MAX_ATTEMPTS} attempts: {err}"
+        ))),
+        None => Err(StorageError::Database(format!(
+            "SQLite database at '{}' remained in journal_mode='{last_mode}' instead of WAL.",
+            path.display()
+        ))),
+    }
+}
+
 fn open_rw_conn(path: &Path) -> Result<Connection, StorageError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -183,17 +246,7 @@ fn open_rw_conn(path: &Path) -> Result<Connection, StorageError> {
             .map_err(map_sql_err)?;
     }
 
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-        .map_err(map_sql_err)?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        tracing::warn!(
-            event = "sqlite_wal_unavailable",
-            path = %path.display(),
-            journal_mode = %mode,
-            "SQLite did not enter WAL mode"
-        );
-    }
+    ensure_wal_mode(&conn, path)?;
     conn.execute_batch(&format!(
         "PRAGMA synchronous = NORMAL;
          PRAGMA journal_size_limit = {SQLITE_JOURNAL_SIZE_LIMIT_BYTES};
@@ -204,12 +257,12 @@ fn open_rw_conn(path: &Path) -> Result<Connection, StorageError> {
     let auto_vacuum: i64 = conn
         .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
         .map_err(map_sql_err)?;
-    if auto_vacuum != 2 {
+    if auto_vacuum == 0 {
         tracing::warn!(
             event = "sqlite_auto_vacuum_disabled",
             path = %path.display(),
             auto_vacuum = auto_vacuum,
-            "SQLite incremental auto_vacuum is disabled on this existing database; run `assistant_cli vacuum-sqlite` or restart via the headless launcher to enable incremental page reclamation."
+            "SQLite auto_vacuum is disabled on this existing database; start the instance through the launcher once so database preparation converts it for incremental page reclamation."
         );
     }
 
@@ -412,31 +465,29 @@ struct TraceStamp {
     visibility: VisibilityScope,
     owner: Option<String>,
     team_id: Option<String>,
-    top_level_task_id: Option<String>,
-    task_id: Option<String>,
-    agent_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TraceStampLookup {
     None,
     Unanimous(TraceStamp),
     Conflict,
 }
 
-/// Inspect existing stamped spans on `trace_id` in deterministic order (C27).
-/// Returns `Unanimous` only when every stamped span agrees on `(visibility_scope, owner)`;
-/// returns `Conflict` (fail-closed) if two different stamps exist on the same trace.
+/// Inspect existing stamped spans on `trace_id` via an O(1) index-only query (`LIMIT 2`) without
+/// sorting or scanning the entire trace (C27, C31).
+/// Returns `Unanimous` only when every stamped span agrees on `(visibility_scope, owner, team_id)`;
+/// returns `Conflict` (fail-closed) if two differing stamps exist on the same trace.
 fn lookup_trace_stamp(
     tx: &Transaction<'_>,
     trace_id: &str,
 ) -> Result<TraceStampLookup, StorageError> {
     let mut stmt = tx
         .prepare(
-            "SELECT visibility_scope, owner_canonical_user_id, team_id,
-                    top_level_task_id, task_id, agent_id
+            "SELECT DISTINCT visibility_scope, owner_canonical_user_id, team_id
              FROM telemetry_spans
              WHERE trace_id = ?1 AND visibility_scope != 'private_unowned'
-             ORDER BY ingest_seq ASC, span_id ASC",
+             LIMIT 2",
         )
         .map_err(map_sql_err)?;
     let rows = stmt
@@ -446,27 +497,18 @@ fn lookup_trace_stamp(
                 visibility: VisibilityScope::from_db_str(&vis_raw),
                 owner: row.get(1)?,
                 team_id: row.get(2)?,
-                top_level_task_id: row.get(3)?,
-                task_id: row.get(4)?,
-                agent_id: row.get(5)?,
             })
         })
         .map_err(map_sql_err)?;
 
-    let mut first: Option<TraceStamp> = None;
+    let mut found: Vec<TraceStamp> = Vec::with_capacity(2);
     for row in rows {
-        let stamp = row.map_err(map_sql_err)?;
-        if let Some(ref existing) = first {
-            if existing.visibility != stamp.visibility || existing.owner != stamp.owner {
-                return Ok(TraceStampLookup::Conflict);
-            }
-        } else {
-            first = Some(stamp);
-        }
+        found.push(row.map_err(map_sql_err)?);
     }
-    Ok(match first {
-        Some(stamp) => TraceStampLookup::Unanimous(stamp),
-        None => TraceStampLookup::None,
+    Ok(match found.len() {
+        0 => TraceStampLookup::None,
+        1 => TraceStampLookup::Unanimous(found.pop().expect("len 1")),
+        _ => TraceStampLookup::Conflict,
     })
 }
 
@@ -1121,19 +1163,30 @@ impl SqliteStore {
         .await
     }
 
-    /// Persist metadata-only OTLP spans and propagate explicit `visibility_scope` /
-    /// `owner_canonical_user_id` across spans sharing the same `trace_id` ONLY when all stamped
-    /// spans in the trace agree; fails closed to `private_unowned` on disagreement (C01, C27).
+    /// Persist metadata-only OTLP spans and propagate explicit `(visibility_scope, owner, team_id)`
+    /// across spans sharing the same `trace_id` ONLY when all stamped spans in the trace agree;
+    /// caches lookup state per `trace_id` inside each batch for O(1) amortized cost (C01, C27, C31).
     pub async fn upsert_spans(
         &self,
         spans: Vec<Checked<TelemetrySpan>>,
     ) -> Result<usize, StorageError> {
+        let (inserted, _) = self.upsert_spans_counted(spans).await?;
+        Ok(inserted)
+    }
+
+    async fn upsert_spans_counted(
+        &self,
+        spans: Vec<Checked<TelemetrySpan>>,
+    ) -> Result<(usize, usize), StorageError> {
         if spans.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         self.with_writer(move |conn| {
             let tx = conn.transaction().map_err(map_sql_err)?;
             let mut inserted = 0usize;
+            let mut db_lookups = 0usize;
+            let mut trace_cache: HashMap<String, TraceStampLookup> = HashMap::new();
+
             for checked in spans {
                 let mut span = checked.into_inner();
                 let exists: bool = tx
@@ -1149,25 +1202,37 @@ impl SqliteStore {
                     continue;
                 }
 
-                let existing_stamp = lookup_trace_stamp(&tx, &span.trace_id)?;
+                let existing_stamp = if let Some(cached) = trace_cache.get(&span.trace_id) {
+                    cached.clone()
+                } else {
+                    db_lookups += 1;
+                    let looked_up = lookup_trace_stamp(&tx, &span.trace_id)?;
+                    trace_cache.insert(span.trace_id.clone(), looked_up.clone());
+                    looked_up
+                };
+
                 let mut propagate_retroactively = false;
+                let mut next_cache_state = existing_stamp.clone();
 
                 if span.visibility_scope == VisibilityScope::PrivateUnowned {
                     match existing_stamp {
                         TraceStampLookup::Unanimous(stamp) => {
-                            span.visibility_scope = stamp.visibility;
-                            span.owner_canonical_user_id = stamp.owner;
-                            if span.team_id.is_none() {
-                                span.team_id = stamp.team_id;
-                            }
-                            if span.top_level_task_id.is_none() {
-                                span.top_level_task_id = stamp.top_level_task_id;
-                            }
-                            if span.task_id.is_none() {
-                                span.task_id = stamp.task_id;
-                            }
-                            if span.agent_id.is_none() {
-                                span.agent_id = stamp.agent_id;
+                            let team_mismatch = matches!(
+                                (&span.team_id, &stamp.team_id),
+                                (Some(a), Some(b)) if a != b
+                            );
+                            if team_mismatch {
+                                tracing::warn!(
+                                    event = "telemetry_span_trace_stamp_conflict",
+                                    trace_id = %span.trace_id,
+                                    "Unstamped span team_id disagrees with trace stamp; keeping private_unowned"
+                                );
+                            } else {
+                                span.visibility_scope = stamp.visibility;
+                                span.owner_canonical_user_id = stamp.owner;
+                                if span.team_id.is_none() {
+                                    span.team_id = stamp.team_id;
+                                }
                             }
                         }
                         TraceStampLookup::Conflict => {
@@ -1180,21 +1245,25 @@ impl SqliteStore {
                         TraceStampLookup::None => {}
                     }
                 } else {
+                    let incoming = TraceStamp {
+                        visibility: span.visibility_scope,
+                        owner: span.owner_canonical_user_id.clone(),
+                        team_id: span.team_id.clone(),
+                    };
                     match existing_stamp {
                         TraceStampLookup::None => {
                             propagate_retroactively = true;
+                            next_cache_state = TraceStampLookup::Unanimous(incoming);
                         }
-                        TraceStampLookup::Unanimous(ref stamp)
-                            if stamp.visibility == span.visibility_scope
-                                && stamp.owner == span.owner_canonical_user_id =>
-                        {
+                        TraceStampLookup::Unanimous(ref stamp) if *stamp == incoming => {
                             propagate_retroactively = true;
                         }
                         TraceStampLookup::Unanimous(_) | TraceStampLookup::Conflict => {
+                            next_cache_state = TraceStampLookup::Conflict;
                             tracing::warn!(
                                 event = "telemetry_span_trace_stamp_conflict",
                                 trace_id = %span.trace_id,
-                                "Trace carries conflicting visibility stamps; refusing retroactive re-stamp"
+                                "Trace carries conflicting visibility/team stamps; refusing retroactive re-stamp"
                             );
                         }
                     }
@@ -1250,23 +1319,20 @@ impl SqliteStore {
                     .map_err(map_sql_err)?;
                 if changed > 0 {
                     inserted += 1;
+                    trace_cache.insert(span.trace_id.clone(), next_cache_state);
                     if propagate_retroactively {
                         tx.execute(
                             "UPDATE telemetry_spans
                              SET visibility_scope = ?1,
                                  owner_canonical_user_id = ?2,
-                                 team_id = COALESCE(team_id, ?3),
-                                 top_level_task_id = COALESCE(top_level_task_id, ?4),
-                                 task_id = COALESCE(task_id, ?5),
-                                 agent_id = COALESCE(agent_id, ?6)
-                             WHERE trace_id = ?7 AND visibility_scope = 'private_unowned'",
+                                 team_id = COALESCE(team_id, ?3)
+                             WHERE trace_id = ?4
+                               AND visibility_scope = 'private_unowned'
+                               AND (?3 IS NULL OR team_id IS NULL OR team_id = ?3)",
                             rusqlite::params![
                                 span.visibility_scope.as_str(),
                                 span.owner_canonical_user_id,
                                 span.team_id,
-                                span.top_level_task_id,
-                                span.task_id,
-                                span.agent_id,
                                 span.trace_id,
                             ],
                         )
@@ -1275,7 +1341,7 @@ impl SqliteStore {
                 }
             }
             tx.commit().map_err(map_sql_err)?;
-            Ok(inserted)
+            Ok((inserted, db_lookups))
         })
         .await
     }
@@ -1749,9 +1815,44 @@ mod tests {
             let store = SqliteStore::open_rw(&db_path).await.unwrap();
             let new_evt = sample_event("evt-new", "2026-04-02T10:00:00+00:00", 2);
             assert_eq!(
-                store.upsert_activity_events(vec![new_evt]).await.unwrap(),
+                store
+                    .upsert_activity_events(vec![new_evt.clone()])
+                    .await
+                    .unwrap(),
                 1
             );
+            // Duplicate insert is a no-op and does not advance telemetry_seq (C32).
+            let seq_after_insert = store.current_max_seq().await.unwrap();
+            assert_eq!(
+                store.upsert_activity_events(vec![new_evt]).await.unwrap(),
+                0
+            );
+            assert_eq!(store.current_max_seq().await.unwrap(), seq_after_insert);
+
+            // Newly written activity rows keep full_event_json empty (brief constraint, C32).
+            {
+                let conn = Connection::open(&db_path).unwrap();
+                let full_json: String = conn
+                    .query_row(
+                        "SELECT full_event_json FROM activity_events WHERE activity_event_id = 'evt-new'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(full_json, "");
+            }
+
+            // Recent list returns new row then legacy row in newest-first order (C32).
+            let all_events = store
+                .list_recent_events(RecentEventsFilter {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(all_events.len(), 2);
+            assert_eq!(all_events[0].activity_event_id, "evt-new");
+            assert_eq!(all_events[1].activity_event_id, "evt-legacy-py");
 
             let pre_upgrade = store
                 .list_recent_events(RecentEventsFilter {
@@ -1771,13 +1872,32 @@ mod tests {
         }
     }
 
+    fn select_row_map(
+        conn: &Connection,
+        sql: &str,
+        param: &str,
+    ) -> HashMap<String, rusqlite::types::Value> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+        stmt.query_row([param], |row| {
+            let mut map = HashMap::with_capacity(names.len());
+            for (idx, name) in names.iter().enumerate() {
+                map.insert(name.clone(), row.get::<_, rusqlite::types::Value>(idx)?);
+            }
+            Ok(map)
+        })
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn round_trips_turns_actions_scopes_filters_and_readonly_refusal() {
+    async fn round_trips_turns_actions_spans_scopes_filters_and_readonly_refusal() {
+        use rusqlite::types::Value as SqlVal;
+
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("roundtrip.db");
         let store = SqliteStore::open_rw(&db_path).await.unwrap();
 
-        // 1. Turns round-trip (all 37 columns) + duplicate idempotency.
+        // 1. Turns round-trip (ALL 37 columns verified with distinct values) + duplicate idempotency.
         let turn = TelemetryTurnRecord {
             turn_id: "turn-rt-1".into(),
             ingest_seq: None,
@@ -1809,12 +1929,12 @@ mod tests {
             tool_call_count: Some(3),
             failover_occurred: true,
             failover_from_model: Some("model-1".into()),
-            failover_to_model: Some("claude-sonnet-4".into()),
+            failover_to_model: Some("claude-sonnet-4-fo".into()),
             failover_reason: Some("rate_limit".into()),
             outcome: Some("completed".into()),
-            error_kind: Some("None".into()),
-            trace_id: Some("tr-a".into()),
-            span_id: Some("sp-a".into()),
+            error_kind: Some("TransientError".into()),
+            trace_id: Some("tr-turn-a".into()),
+            span_id: Some("sp-turn-a".into()),
             metadata: json!({"k": "v"}),
         }
         .into_checked(512)
@@ -1824,54 +1944,65 @@ mod tests {
         assert_eq!(store.upsert_turns(vec![turn]).await.unwrap(), 0);
         assert_eq!(store.current_max_seq().await.unwrap(), seq_after_turn);
 
-        // Verify distinct column positions directly via SQL SELECT.
         {
             let conn = Connection::open(&db_path).unwrap();
-            let (provider, model_id, usage, inp, out, cache_r, cache_w, reason, fo_from, fo_to): (
-                String,
-                String,
-                String,
-                i64,
-                i64,
-                i64,
-                i64,
-                i64,
-                String,
-                String,
-            ) = conn
-                .query_row(
-                    "SELECT provider, model_id, usage_status, input_tokens, output_tokens,
-                            cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                            failover_from_model, failover_to_model
-                     FROM telemetry_turns WHERE turn_id = 'turn-rt-1'",
-                    [],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    },
-                )
-                .unwrap();
-            assert_eq!(provider, "anthropic");
-            assert_eq!(model_id, "claude-sonnet-4");
-            assert_eq!(usage, "observed");
-            assert_eq!((inp, out, cache_r, cache_w, reason), (100, 50, 20, 10, 5));
-            assert_eq!(
-                (fo_from.as_str(), fo_to.as_str()),
-                ("model-1", "claude-sonnet-4")
+            let row = select_row_map(
+                &conn,
+                "SELECT * FROM telemetry_turns WHERE turn_id = ?1",
+                "turn-rt-1",
             );
+            assert_eq!(row.len(), 37);
+            let expected: Vec<(&str, SqlVal)> = vec![
+                ("turn_id", SqlVal::Text("turn-rt-1".into())),
+                ("ingest_seq", SqlVal::Integer(seq_after_turn)),
+                (
+                    "created_at",
+                    SqlVal::Text("2026-04-01T12:00:00.000000+00:00".into()),
+                ),
+                ("team_id", SqlVal::Text("team_a".into())),
+                ("owner_canonical_user_id", SqlVal::Text("alice".into())),
+                ("visibility_scope", SqlVal::Text("person".into())),
+                ("conversation_id", SqlVal::Text("conv-a".into())),
+                ("top_level_task_id", SqlVal::Text("top-a".into())),
+                ("task_id", SqlVal::Text("task-a".into())),
+                ("parent_task_id", SqlVal::Text("parent-a".into())),
+                ("objective_id", SqlVal::Text("obj-a".into())),
+                ("schedule_id", SqlVal::Text("sched-a".into())),
+                ("agent_id", SqlVal::Text("agent-a".into())),
+                ("agent_name", SqlVal::Text("LeadA".into())),
+                ("named_agent_type", SqlVal::Text("TeamArchitect".into())),
+                ("provider", SqlVal::Text("anthropic".into())),
+                ("model_id", SqlVal::Text("claude-sonnet-4".into())),
+                ("usage_status", SqlVal::Text("observed".into())),
+                ("input_tokens", SqlVal::Integer(100)),
+                ("output_tokens", SqlVal::Integer(50)),
+                ("total_tokens", SqlVal::Integer(150)),
+                ("cache_read_tokens", SqlVal::Integer(20)),
+                ("cache_write_tokens", SqlVal::Integer(10)),
+                ("reasoning_tokens", SqlVal::Integer(5)),
+                ("latency_ms", SqlVal::Integer(420)),
+                ("first_token_ms", SqlVal::Integer(110)),
+                ("cycle_count", SqlVal::Integer(2)),
+                ("tool_call_count", SqlVal::Integer(3)),
+                ("failover_occurred", SqlVal::Integer(1)),
+                ("failover_from_model", SqlVal::Text("model-1".into())),
+                (
+                    "failover_to_model",
+                    SqlVal::Text("claude-sonnet-4-fo".into()),
+                ),
+                ("failover_reason", SqlVal::Text("rate_limit".into())),
+                ("outcome", SqlVal::Text("completed".into())),
+                ("error_kind", SqlVal::Text("TransientError".into())),
+                ("trace_id", SqlVal::Text("tr-turn-a".into())),
+                ("span_id", SqlVal::Text("sp-turn-a".into())),
+                ("metadata_json", SqlVal::Text(r#"{"k":"v"}"#.into())),
+            ];
+            for (col, val) in expected {
+                assert_eq!(row.get(col), Some(&val), "turn column mismatch: {col}");
+            }
         }
 
-        // 2. Actions round-trip + duplicate idempotency + attempt 2 creates second row.
+        // 2. Actions round-trip (ALL 36 columns verified) + duplicate idempotency + attempt 2.
         let mk_action = |attempt: u32| {
             TelemetryActionEvent {
                 action_event_id: String::new(),
@@ -1883,44 +2014,204 @@ mod tests {
                 team_id: Some("team_a".into()),
                 owner_canonical_user_id: Some("alice".into()),
                 visibility_scope: VisibilityScope::Person,
-                conversation_id: Some("conv-a".into()),
-                top_level_task_id: Some("top-a".into()),
-                task_id: Some("task-a".into()),
-                parent_task_id: Some("parent-a".into()),
-                objective_id: Some("obj-a".into()),
-                agent_id: Some("agent-a".into()),
-                agent_name: Some("LeadA".into()),
-                named_agent_type: Some("TeamArchitect".into()),
+                conversation_id: Some("conv-act".into()),
+                top_level_task_id: Some("top-act".into()),
+                task_id: Some("task-act".into()),
+                parent_task_id: Some("parent-act".into()),
+                objective_id: Some("obj-act".into()),
+                agent_id: Some("agent-act".into()),
+                agent_name: Some("LeadAct".into()),
+                named_agent_type: Some("WorkerAct".into()),
                 tool_name: "file_read".into(),
                 catalog_tool_id: Some("fn:files".into()),
-                operation_name: Some("file_read".into()),
-                phase: ActionPhase::Completed,
-                status: Some("ok".into()),
+                operation_name: Some("read_text".into()),
+                phase: ActionPhase::Denied,
+                status: Some("denied".into()),
                 duration_ms: Some(35),
-                error_kind: None,
-                denial_reason: None,
+                error_kind: Some("PolicyError".into()),
+                denial_reason: Some("missing_scope".into()),
                 attempt_number: attempt,
                 redacted_input_preview: Some("path=/tmp/a".into()),
-                redacted_output_preview: Some("hello".into()),
+                redacted_output_preview: Some("blocked".into()),
                 debug_input_preview: Some("debug-in".into()),
                 debug_output_preview: Some("debug-out".into()),
                 input_bytes: Some(12),
-                output_bytes: Some(5),
-                redaction_applied: false,
-                trace_id: Some("tr-a".into()),
-                span_id: Some("sp-a".into()),
+                output_bytes: Some(7),
+                redaction_applied: true,
+                trace_id: Some("tr-act-a".into()),
+                span_id: Some("sp-act-a".into()),
                 metadata: json!({"step": 1}),
             }
             .into_checked(512, true, 4096)
             .unwrap()
         };
         let a1 = mk_action(1);
+        let a1_id = a1.inner().action_event_id.clone();
         let a2 = mk_action(2);
         assert_eq!(store.upsert_actions(vec![a1.clone()]).await.unwrap(), 1);
+        let seq_after_a1 = store.current_max_seq().await.unwrap();
         assert_eq!(store.upsert_actions(vec![a1]).await.unwrap(), 0);
+        assert_eq!(store.current_max_seq().await.unwrap(), seq_after_a1);
         assert_eq!(store.upsert_actions(vec![a2]).await.unwrap(), 1);
 
-        // 3. Scopes CRUD.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let row = select_row_map(
+                &conn,
+                "SELECT * FROM telemetry_actions WHERE action_event_id = ?1",
+                &a1_id,
+            );
+            assert_eq!(row.len(), 36);
+            let expected: Vec<(&str, SqlVal)> = vec![
+                ("action_event_id", SqlVal::Text(a1_id.clone())),
+                ("action_id", SqlVal::Text("op_call_1".into())),
+                ("raw_tool_use_id", SqlVal::Text("tu_1".into())),
+                ("input_fingerprint", SqlVal::Text("fp_1".into())),
+                ("ingest_seq", SqlVal::Integer(seq_after_a1)),
+                (
+                    "created_at",
+                    SqlVal::Text("2026-04-01T12:00:01.000000+00:00".into()),
+                ),
+                ("team_id", SqlVal::Text("team_a".into())),
+                ("owner_canonical_user_id", SqlVal::Text("alice".into())),
+                ("visibility_scope", SqlVal::Text("person".into())),
+                ("conversation_id", SqlVal::Text("conv-act".into())),
+                ("top_level_task_id", SqlVal::Text("top-act".into())),
+                ("task_id", SqlVal::Text("task-act".into())),
+                ("parent_task_id", SqlVal::Text("parent-act".into())),
+                ("objective_id", SqlVal::Text("obj-act".into())),
+                ("agent_id", SqlVal::Text("agent-act".into())),
+                ("agent_name", SqlVal::Text("LeadAct".into())),
+                ("named_agent_type", SqlVal::Text("WorkerAct".into())),
+                ("tool_name", SqlVal::Text("file_read".into())),
+                ("catalog_tool_id", SqlVal::Text("fn:files".into())),
+                ("operation_name", SqlVal::Text("read_text".into())),
+                ("phase", SqlVal::Text("denied".into())),
+                ("status", SqlVal::Text("denied".into())),
+                ("duration_ms", SqlVal::Integer(35)),
+                ("error_kind", SqlVal::Text("PolicyError".into())),
+                ("denial_reason", SqlVal::Text("missing_scope".into())),
+                ("attempt_number", SqlVal::Integer(1)),
+                ("redacted_input_preview", SqlVal::Text("path=/tmp/a".into())),
+                ("redacted_output_preview", SqlVal::Text("blocked".into())),
+                ("debug_input_preview", SqlVal::Text("debug-in".into())),
+                ("debug_output_preview", SqlVal::Text("debug-out".into())),
+                ("input_bytes", SqlVal::Integer(12)),
+                ("output_bytes", SqlVal::Integer(7)),
+                ("redaction_applied", SqlVal::Integer(1)),
+                ("trace_id", SqlVal::Text("tr-act-a".into())),
+                ("span_id", SqlVal::Text("sp-act-a".into())),
+                ("metadata_json", SqlVal::Text(r#"{"step":1}"#.into())),
+            ];
+            for (col, val) in expected {
+                assert_eq!(row.get(col), Some(&val), "action column mismatch: {col}");
+            }
+        }
+
+        // 3. Spans round-trip (ALL 24 columns verified) + duplicate idempotency.
+        let span = TelemetrySpan {
+            span_row_id: String::new(),
+            ingest_seq: None,
+            trace_id: "tr-span-rt".into(),
+            span_id: "sp-span-rt".into(),
+            parent_span_id: Some("sp-parent-rt".into()),
+            service_name: Some("ua-worker".into()),
+            scope_name: Some("strands.telemetry.tracer".into()),
+            name: "execute_tool".into(),
+            kind: 2,
+            start_time_unix_nano: 1_700_000_000_000_000_000,
+            end_time_unix_nano: 1_700_000_000_045_000_000,
+            duration_ms: 45,
+            status_code: 2,
+            status_message: Some("tool failed".into()),
+            created_at: "2026-04-01T12:00:02Z".into(),
+            team_id: Some("team_span".into()),
+            owner_canonical_user_id: Some("bob".into()),
+            visibility_scope: VisibilityScope::Person,
+            top_level_task_id: Some("top-span".into()),
+            task_id: Some("task-span".into()),
+            agent_id: Some("agent-span".into()),
+            attributes: json!({"gen_ai.operation.name": "execute_tool", "gen_ai.prompt": "DROP ME"}),
+            events: vec![
+                json!({"name": "exception", "attributes": {"exception.type": "ValueError"}}),
+                json!({"name": "gen_ai.user.message", "attributes": {"content": "DROP ME"}}),
+            ],
+            resource: json!({"service.name": "ua-worker", "process.command_line": "DROP ME"}),
+        }
+        .into_checked()
+        .unwrap();
+        let span_row_id = span.inner().span_row_id.clone();
+        assert_eq!(store.upsert_spans(vec![span.clone()]).await.unwrap(), 1);
+        let seq_after_span = store.current_max_seq().await.unwrap();
+        assert_eq!(store.upsert_spans(vec![span]).await.unwrap(), 0);
+        assert_eq!(store.current_max_seq().await.unwrap(), seq_after_span);
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let row = select_row_map(
+                &conn,
+                "SELECT * FROM telemetry_spans WHERE span_row_id = ?1",
+                &span_row_id,
+            );
+            assert_eq!(row.len(), 24);
+            let expected: Vec<(&str, SqlVal)> = vec![
+                ("span_row_id", SqlVal::Text("tr-span-rt:sp-span-rt".into())),
+                ("ingest_seq", SqlVal::Integer(seq_after_span)),
+                ("trace_id", SqlVal::Text("tr-span-rt".into())),
+                ("span_id", SqlVal::Text("sp-span-rt".into())),
+                ("parent_span_id", SqlVal::Text("sp-parent-rt".into())),
+                ("service_name", SqlVal::Text("ua-worker".into())),
+                (
+                    "scope_name",
+                    SqlVal::Text("strands.telemetry.tracer".into()),
+                ),
+                ("name", SqlVal::Text("execute_tool".into())),
+                ("kind", SqlVal::Integer(2)),
+                (
+                    "start_time_unix_nano",
+                    SqlVal::Integer(1_700_000_000_000_000_000),
+                ),
+                (
+                    "end_time_unix_nano",
+                    SqlVal::Integer(1_700_000_000_045_000_000),
+                ),
+                ("duration_ms", SqlVal::Integer(45)),
+                ("status_code", SqlVal::Integer(2)),
+                ("status_message", SqlVal::Text("tool failed".into())),
+                (
+                    "created_at",
+                    SqlVal::Text("2026-04-01T12:00:02.000000+00:00".into()),
+                ),
+                ("team_id", SqlVal::Text("team_span".into())),
+                ("owner_canonical_user_id", SqlVal::Text("bob".into())),
+                ("visibility_scope", SqlVal::Text("person".into())),
+                ("top_level_task_id", SqlVal::Text("top-span".into())),
+                ("task_id", SqlVal::Text("task-span".into())),
+                ("agent_id", SqlVal::Text("agent-span".into())),
+                (
+                    "attributes_json",
+                    SqlVal::Text(r#"{"gen_ai.operation.name":"execute_tool"}"#.into()),
+                ),
+                (
+                    "resource_json",
+                    SqlVal::Text(r#"{"service.name":"ua-worker"}"#.into()),
+                ),
+            ];
+            for (col, val) in expected {
+                assert_eq!(row.get(col), Some(&val), "span column mismatch: {col}");
+            }
+            let events_text = match row.get("events_json") {
+                Some(SqlVal::Text(s)) => s.as_str(),
+                other => panic!("expected Text for events_json, got {other:?}"),
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(events_text).unwrap(),
+                json!([{"name": "exception", "attributes": {"exception.type": "ValueError"}}]),
+                "span column mismatch: events_json"
+            );
+        }
+
+        // 4. Scopes CRUD.
         let scope = TelemetryScope {
             scope_id: "scope-1".into(),
             name: "baseline".into(),
@@ -1995,62 +2286,264 @@ mod tests {
         ));
     }
 
+    fn mk_test_span(
+        trace_id: &str,
+        span_id: &str,
+        team_id: Option<&str>,
+        scope: VisibilityScope,
+        owner: Option<&str>,
+    ) -> Checked<TelemetrySpan> {
+        TelemetrySpan {
+            span_row_id: String::new(),
+            ingest_seq: None,
+            trace_id: trace_id.into(),
+            span_id: span_id.into(),
+            parent_span_id: None,
+            service_name: Some("ua".into()),
+            scope_name: None,
+            name: "op".into(),
+            kind: 1,
+            start_time_unix_nano: 10,
+            end_time_unix_nano: 20,
+            duration_ms: 1,
+            status_code: 1,
+            status_message: None,
+            created_at: "2026-04-01T00:00:01Z".into(),
+            team_id: team_id.map(str::to_string),
+            owner_canonical_user_id: owner.map(str::to_string),
+            visibility_scope: scope,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        }
+        .into_checked()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn span_trace_visibility_propagates_both_forward_and_retroactively() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("propagate.db");
+        let store = SqliteStore::open_rw(&db_path).await.unwrap();
+
+        // Retroactive propagation: unstamped child arrives BEFORE stamped wrapper.
+        store
+            .upsert_spans(vec![mk_test_span(
+                "tr-retro",
+                "child-before",
+                None,
+                VisibilityScope::PrivateUnowned,
+                None,
+            )])
+            .await
+            .unwrap();
+        store
+            .upsert_spans(vec![mk_test_span(
+                "tr-retro",
+                "wrapper",
+                Some("team_alpha"),
+                VisibilityScope::Person,
+                Some("alice"),
+            )])
+            .await
+            .unwrap();
+        // Forward propagation: unstamped child arrives AFTER stamped wrapper (and in a later batch).
+        store
+            .upsert_spans(vec![mk_test_span(
+                "tr-retro",
+                "child-after",
+                None,
+                VisibilityScope::PrivateUnowned,
+                None,
+            )])
+            .await
+            .unwrap();
+
+        let conn = Connection::open(&db_path).unwrap();
+        for sid in ["child-before", "wrapper", "child-after"] {
+            let (vis, owner, team): (String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT visibility_scope, owner_canonical_user_id, team_id
+                     FROM telemetry_spans WHERE trace_id = 'tr-retro' AND span_id = ?1",
+                    [sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(vis, "person", "span {sid} should inherit person scope");
+            assert_eq!(owner.as_deref(), Some("alice"), "span {sid} owner");
+            assert_eq!(team.as_deref(), Some("team_alpha"), "span {sid} team");
+        }
+
+        // C31: Verify lookup_trace_stamp uses the covering index with no temp B-tree sort.
+        let mut plan_stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT DISTINCT visibility_scope, owner_canonical_user_id, team_id
+                 FROM telemetry_spans
+                 WHERE trace_id = 'tr-retro' AND visibility_scope != 'private_unowned'
+                 LIMIT 2",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = plan_stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan_joined = plan_lines.join(" | ");
+        assert!(
+            plan_joined.contains("idx_telemetry_spans_trace_stamp"),
+            "expected covering index in query plan, got: {plan_joined}"
+        );
+        assert!(
+            !plan_joined.contains("TEMP B-TREE"),
+            "lookup_trace_stamp must not sort with TEMP B-TREE, got: {plan_joined}"
+        );
+
+        // C31: Timing-free check that a 200-span batch on one trace performs exactly 1 DB lookup
+        // (199 per-batch cache hits) and inherits the unanimous stamp on every span.
+        let batch: Vec<Checked<TelemetrySpan>> = (0..200)
+            .map(|i| {
+                mk_test_span(
+                    "tr-retro",
+                    &format!("child-batch-{i}"),
+                    None,
+                    VisibilityScope::PrivateUnowned,
+                    None,
+                )
+            })
+            .collect();
+        let (inserted, db_lookups) = store.upsert_spans_counted(batch).await.unwrap();
+        assert_eq!(inserted, 200);
+        assert_eq!(
+            db_lookups, 1,
+            "per-batch trace_cache should perform exactly one DB lookup for 200 spans on one trace"
+        );
+        let inherited_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM telemetry_spans
+                 WHERE trace_id = 'tr-retro'
+                   AND visibility_scope = 'person'
+                   AND owner_canonical_user_id = 'alice'
+                   AND team_id = 'team_alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inherited_count, 203);
+    }
+
     #[tokio::test]
     async fn span_trace_visibility_fails_closed_on_conflicting_stamps() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("conflict.db");
         let store = SqliteStore::open_rw(&db_path).await.unwrap();
 
-        let mk_span = |sid: &str, scope: VisibilityScope, owner: Option<&str>| {
-            TelemetrySpan {
-                span_row_id: String::new(),
-                ingest_seq: None,
-                trace_id: "tr-mix".into(),
-                span_id: sid.into(),
-                parent_span_id: None,
-                service_name: Some("ua".into()),
-                scope_name: None,
-                name: "op".into(),
-                kind: 1,
-                start_time_unix_nano: 10,
-                end_time_unix_nano: 20,
-                duration_ms: 1,
-                status_code: 1,
-                status_message: None,
-                created_at: "2026-04-01T00:00:01Z".into(),
-                team_id: Some("team_test".into()),
-                owner_canonical_user_id: owner.map(str::to_string),
-                visibility_scope: scope,
-                top_level_task_id: None,
-                task_id: None,
-                agent_id: None,
-                attributes: json!({}),
-                events: vec![],
-                resource: json!({}),
-            }
-            .into_checked()
-            .unwrap()
-        };
-
-        // Insert conflicting stamps (team and person:alice) followed by an unstamped span (C27).
+        // 1. Conflicting visibility/owner stamps (team vs person:alice) in one trace (C27, C32).
         store
             .upsert_spans(vec![
-                mk_span("s1", VisibilityScope::Team, None),
-                mk_span("s2", VisibilityScope::Person, Some("alice")),
-                mk_span("s3", VisibilityScope::PrivateUnowned, None),
+                mk_test_span(
+                    "tr-mix",
+                    "s1",
+                    Some("team_test"),
+                    VisibilityScope::Team,
+                    None,
+                ),
+                mk_test_span(
+                    "tr-mix",
+                    "s2",
+                    Some("team_test"),
+                    VisibilityScope::Person,
+                    Some("alice"),
+                ),
+                mk_test_span("tr-mix", "s3", None, VisibilityScope::PrivateUnowned, None),
             ])
             .await
             .unwrap();
 
         let conn = Connection::open(&db_path).unwrap();
-        let s3_scope: String = conn
-            .query_row(
-                "SELECT visibility_scope FROM telemetry_spans WHERE span_id = 's3'",
-                [],
-                |r| r.get(0),
+        let fetch = |trace: &str, sid: &str| -> (String, Option<String>, Option<String>) {
+            conn.query_row(
+                "SELECT visibility_scope, owner_canonical_user_id, team_id
+                 FROM telemetry_spans WHERE trace_id = ?1 AND span_id = ?2",
+                [trace, sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
+            .unwrap()
+        };
+        assert_eq!(
+            fetch("tr-mix", "s1"),
+            ("team".into(), None, Some("team_test".into()))
+        );
+        assert_eq!(
+            fetch("tr-mix", "s2"),
+            (
+                "person".into(),
+                Some("alice".into()),
+                Some("team_test".into())
+            )
+        );
+        assert_eq!(
+            fetch("tr-mix", "s3"),
+            ("private_unowned".into(), None, None)
+        );
+
+        // 2. Two-team conflict (team_a vs team_b on same trace) keeps unstamped span private_unowned (C31).
+        store
+            .upsert_spans(vec![
+                mk_test_span(
+                    "tr-teams",
+                    "t1",
+                    Some("team_a"),
+                    VisibilityScope::Team,
+                    None,
+                ),
+                mk_test_span(
+                    "tr-teams",
+                    "t2",
+                    Some("team_b"),
+                    VisibilityScope::Team,
+                    None,
+                ),
+                mk_test_span(
+                    "tr-teams",
+                    "t3",
+                    None,
+                    VisibilityScope::PrivateUnowned,
+                    None,
+                ),
+            ])
+            .await
             .unwrap();
-        assert_eq!(s3_scope, "private_unowned");
+        assert_eq!(
+            fetch("tr-teams", "t1"),
+            ("team".into(), None, Some("team_a".into()))
+        );
+        assert_eq!(
+            fetch("tr-teams", "t2"),
+            ("team".into(), None, Some("team_b".into()))
+        );
+        assert_eq!(
+            fetch("tr-teams", "t3"),
+            ("private_unowned".into(), None, None)
+        );
+        // Subsequent batch on same conflicted trace also stays fail-closed.
+        store
+            .upsert_spans(vec![mk_test_span(
+                "tr-teams",
+                "t4",
+                None,
+                VisibilityScope::PrivateUnowned,
+                None,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(
+            fetch("tr-teams", "t4"),
+            ("private_unowned".into(), None, None)
+        );
     }
 
     #[tokio::test]
@@ -2059,10 +2552,28 @@ mod tests {
         let db_path = dir.path().join("busy.db");
         let backup_path = dir.path().join("backups/snapshot.db");
         let store = SqliteStore::open_rw(&db_path).await.unwrap();
-        store
-            .upsert_activity_events(vec![sample_event("evt-seed", "2026-04-01T00:00:00Z", 1)])
-            .await
+        // Seed >512 SQLite pages (~3 MiB) so a stepped 256-page backup would have to restart
+        // repeatedly under concurrent writes (C21, C32).
+        let payload = "x".repeat(2048);
+        let seed_events: Vec<TaskActivityEvent> = (0..1200)
+            .map(|i| {
+                let mut e = sample_event(&format!("evt-seed-{i}"), "2026-04-01T00:00:00Z", i);
+                e.detail = Some(payload.clone());
+                e
+            })
+            .collect();
+        assert_eq!(
+            store.upsert_activity_events(seed_events).await.unwrap(),
+            1200
+        );
+        let page_count: i64 = Connection::open(&db_path)
+            .unwrap()
+            .query_row("PRAGMA page_count;", [], |r| r.get(0))
             .unwrap();
+        assert!(
+            page_count > 512,
+            "expected seeded backup DB > 512 pages, got {page_count}"
+        );
 
         let writer_store = store.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
