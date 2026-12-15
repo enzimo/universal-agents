@@ -1,0 +1,56 @@
+{
+  "protocol": "1.2",
+  "kind": "federation_invites.revoke.reply",
+  "message_id": "01928f3a-7b2c-7841-8000-000000000841",
+  "idempotency_key": "federation_invites.revoke.reply:aOGOH8R7SUK99Vd2VdKyv4rWRgdBv4cYp_h_baj2y_M",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7840-8000-000000000840",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "invite": {
+      "invite_id": "fed_inv_1",
+      "scope": {
+        "teams": [
+          "team_example"
+        ],
+        "peer_teams": [
+          "team_partner"
+        ],
+        "kinds": [
+          "task.request",
+          "task.result"
+        ],
+        "quotas": {
+          "messages_per_hour": 500,
+          "max_queued_bytes": 10485760,
+          "max_dead_letter_copies": 100
+        },
+        "expires_at": "2027-10-01T00:00:00.000Z"
+      },
+      "state": "revoked",
+      "created_by": "person_ref_admin_1",
+      "created_at": "2026-10-22T04:29:00.000Z",
+      "expires_at": "2026-10-23T04:29:00.000Z"
+    }
+  },
+  "causation_id": "01928f3a-7b2c-7840-8000-000000000840",
+  "body_digest": "cph0HXKMBGGu763RBHY3wspH3yQetpMtoKnFfCWpylY",
+  "signature": "bFSVaoEGJFyIYiJAymRZJCu2MAR8-RMitXUP4zQcfMzrsmnG1X7ob0chUOJYTAiLeGDX0KXRmvHhDgnHBVkAAw"
+}

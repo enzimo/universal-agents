@@ -1,0 +1,31 @@
+{
+  "protocol": "1.2",
+  "kind": "external_peers.revoke",
+  "message_id": "01928f3a-7b2c-7882-8000-000000000882",
+  "idempotency_key": "external_peers.revoke:bO_qYUtc8NsL6k4bWs7pktF5CEt6eGQz-ODGrtPPiXE",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "authority"
+  },
+  "subject": "ua.v1._install.gateway-1.svc",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "req_ext_v_1",
+    "peer_id": "ext_a2a_1",
+    "actor_person_id": "person_ref_admin_1"
+  },
+  "body_digest": "Xr2ijP7dx5DV7vZTFJQRqyAm0Ug48wO44rUxuyzeeY8",
+  "signature": "GXE8_eW9jhGQnFpyke2jDUq8xwaza4vbwimPsnv-JX83viCKDzg9ozvVR0lXZVjqaxcdY4LgbvIJqDHXhs3ACw"
+}

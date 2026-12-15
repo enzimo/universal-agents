@@ -445,7 +445,7 @@ key_value:
     per_key_ttl_seconds: 0
     readers: [gateway, lead_host, worker_host, team_services, edge_adapter, installation_authority, scheduler]
     writers:
-      installation_authority: ["host.{installation}.>", "revocations.{installation}", "agreement.*"]
+      installation_authority: ["host.{installation}.>", "revocations.{installation}", "agreement.*", "team_link.*.*"]
       team_services: ["session.{installation}.{team}.*"]
       edge_adapter: ["host.{peer}.>", "revocations.{peer}", "session.{peer}.>"]   # unchanged copies of a peer's records under the peer's installation id
   UA1_HOSTS:

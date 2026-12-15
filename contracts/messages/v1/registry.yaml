@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.1"
+protocol: "1.2"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -219,6 +219,15 @@ state_records:
     body: state/agreement.schema.json
     max_lifetime_seconds: 31622400  # 366 days
     write_rule: rewritten with a higher sequence to change, renew or end it; only the receiver's own authority signs it; deleted once receivers forget it (README, "Trust over time")
+  team_link:
+    description: A same-installation team-to-team delegation link authorizing one team's lead or team services to send agreed durable kinds to another team.
+    bucket: UA1_CERTS
+    key: "team_link.<from_team>.<to_team>"
+    signer: authority
+    writers: [installation_authority]
+    body: state/team_link.schema.json
+    max_lifetime_seconds: 31622400  # 366 days
+    write_rule: rewritten with a higher sequence to change, renew or revoke it; only this installation's authority signs it; deleted once receivers forget it (README, "Trust over time")
   host:
     description: A runtime host's liveness and capacity, written by the host itself every 10 seconds and naming its certificate.
     bucket: UA1_HOSTS
@@ -3301,6 +3310,330 @@ kinds:
     reply:
       body: bodies/hosts.retire.reply.schema.json
       errors: [not_found, already_retired, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation.list:
+    description: List pending, active, or recent federation pairings for Gateway Inbox or TeamLead review.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation.list.schema.json
+    reply:
+      body: bodies/federation.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway, lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation.propose:
+    description: Record a federation pairing proposal with a peer installation (optionally redeeming a single-use invite).
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation.propose.schema.json
+    reply:
+      body: bodies/federation.propose.reply.schema.json
+      errors: [invalid_scope, invite_invalid, invite_expired, invite_used, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation.decide:
+    description: Administrator approves (optionally narrowing scope/quotas) or denies a pending federation pairing.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation.decide.schema.json
+    reply:
+      body: bodies/federation.decide.reply.schema.json
+      errors: [not_found, already_decided, invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation.recommend:
+    description: TeamLead attaches a read-only recommendation to a pending federation pairing without altering keys or scope.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation.recommend.schema.json
+    reply:
+      body: bodies/federation.recommend.reply.schema.json
+      errors: [not_found, already_decided, not_allowed, runtime_error]
+    senders: [lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation.revoke:
+    description: Administrator revokes an active federation agreement with a peer installation.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation.revoke.schema.json
+    reply:
+      body: bodies/federation.revoke.reply.schema.json
+      errors: [not_found, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation_invites.create:
+    description: Administrator creates a short-lived single-use federation invite (key-pinned auto-admit or unpinned Inbox confirm).
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation_invites.create.schema.json
+    reply:
+      body: bodies/federation_invites.create.reply.schema.json
+      errors: [invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation_invites.list:
+    description: Administrator lists federation invites (metadata only, never secrets).
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation_invites.list.schema.json
+    reply:
+      body: bodies/federation_invites.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  federation_invites.revoke:
+    description: Administrator revokes an unused federation invite.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/federation_invites.revoke.schema.json
+    reply:
+      body: bodies/federation_invites.revoke.reply.schema.json
+      errors: [not_found, already_used, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  team_links.set:
+    description: Administrator creates or updates a signed same-installation team delegation link.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/team_links.set.schema.json
+    reply:
+      body: bodies/team_links.set.reply.schema.json
+      errors: [invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  team_links.list:
+    description: List same-installation team-to-team delegation links.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/team_links.list.schema.json
+    reply:
+      body: bodies/team_links.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway, lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  team_links.revoke:
+    description: Administrator revokes a same-installation team delegation link.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/team_links.revoke.schema.json
+    reply:
+      body: bodies/team_links.revoke.reply.schema.json
+      errors: [not_found, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  external_peers.list:
+    description: List pending, active, or recent external team (A2A/ACP) peer agreements.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/external_peers.list.schema.json
+    reply:
+      body: bodies/external_peers.list.reply.schema.json
+      errors: [not_allowed, runtime_error]
+    senders: [gateway, lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/message_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  external_peers.propose:
+    description: Record a pending external team peer proposal with a pinned Agent Card digest.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/external_peers.propose.schema.json
+    body_rules:
+      - {unique: /body/standing_tools}
+    reply:
+      body: bodies/external_peers.propose.reply.schema.json
+      errors: [invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  external_peers.decide:
+    description: Administrator approves (optionally narrowing teams and standing tools) or denies a pending external peer.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/external_peers.decide.schema.json
+    body_rules:
+      - {unique: /body/standing_tools}
+    reply:
+      body: bodies/external_peers.decide.reply.schema.json
+      errors: [not_found, already_decided, invalid_scope, not_allowed, runtime_error]
+    senders: [gateway]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: high}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  external_peers.recommend:
+    description: TeamLead attaches a read-only recommendation to a pending external peer proposal.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/external_peers.recommend.schema.json
+    reply:
+      body: bodies/external_peers.recommend.reply.schema.json
+      errors: [not_found, already_decided, not_allowed, runtime_error]
+    senders: [lead_host]
+    receivers: [installation_authority]
+    expiry_seconds: 30
+    authority: none
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: named
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
+
+  external_peers.revoke:
+    description: Administrator revokes an active external team peer agreement.
+    class: request_reply
+    address: _install.{sender}.svc
+    body: bodies/external_peers.revoke.schema.json
+    reply:
+      body: bodies/external_peers.revoke.reply.schema.json
+      errors: [not_found, not_allowed, runtime_error]
     senders: [gateway]
     receivers: [installation_authority]
     expiry_seconds: 30

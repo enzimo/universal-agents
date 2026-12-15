@@ -38,6 +38,23 @@
       "minItems": 1,
       "maxItems": 256
     },
+    "contract_sha256": {
+      "$ref": "../common.schema.json#/$defs/contract_sha256"
+    },
+    "quotas": {
+      "$ref": "../common.schema.json#/$defs/federation_quotas"
+    },
+    "peer_teams": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/team_id"
+      },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "peer_endpoint": {
+      "$ref": "../common.schema.json#/$defs/short_text"
+    },
     "issued_at": {
       "$ref": "../common.schema.json#/$defs/timestamp"
     },

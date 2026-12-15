@@ -1,0 +1,32 @@
+{
+  "protocol": "1.2",
+  "kind": "external_peers.recommend.reply",
+  "message_id": "01928f3a-7b2c-7878-8000-000000000878",
+  "idempotency_key": "external_peers.recommend.reply:K4HX3xVxNDINmvwUI9JdJT2G7VJlMzckXqj55VN97Bw",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "lead-host-1",
+    "runtime": "lead-host-1"
+  },
+  "subject": "_INBOX.lead-host-1.01928f3a-7b2c-7876-8000-000000000876",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "not_found",
+    "message": "Sample not_found outcome"
+  },
+  "causation_id": "01928f3a-7b2c-7876-8000-000000000876",
+  "body_digest": "U1g72VpyAoBm-MTwhaLu6_3VHHFElCe7i6ZnpxAm2sE",
+  "signature": "O_eVw4scNiPM_CRyR2w50jSsxyjoyX9RrkiGmyFrgRA9AvAI7XDPTpF4AwPfhuAk1SqlfKZisygQYcxG2PlHAQ"
+}

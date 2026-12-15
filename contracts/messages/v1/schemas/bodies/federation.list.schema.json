@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation.list.schema.json",
+  "title": "federation.list request",
+  "description": "List pending, active, or recent federation pairings.",
+  "type": "object",
+  "properties": {
+    "states": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "active",
+          "denied",
+          "revoked",
+          "expired"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 5
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
+    }
+  },
+  "additionalProperties": false
+}

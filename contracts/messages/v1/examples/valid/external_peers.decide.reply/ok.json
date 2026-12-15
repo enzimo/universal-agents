@@ -1,0 +1,50 @@
+{
+  "protocol": "1.2",
+  "kind": "external_peers.decide.reply",
+  "message_id": "01928f3a-7b2c-7870-8000-000000000870",
+  "idempotency_key": "external_peers.decide.reply:1IMJirnDCce80X6tHXDBTzk3oHqbL1Xd4gCE1OAJZzc",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7869-8000-000000000869",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "peer": {
+      "peer_id": "ext_a2a_1",
+      "adapter_id": "a2a-partner-1",
+      "protocol": "a2a",
+      "display_name": "Partner Research Team",
+      "agent_card_url": "https://partner.example/.well-known/agent-card.json",
+      "agent_card_sha256": "DQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0",
+      "direction": "bidirectional",
+      "teams": [
+        "team_example"
+      ],
+      "standing_tools": [
+        "fn:web_research"
+      ],
+      "matching_code": "R6T9W3YB",
+      "state": "active",
+      "created_at": "2026-10-22T04:29:00.000Z",
+      "updated_at": "2026-10-22T04:29:00.000Z"
+    }
+  },
+  "causation_id": "01928f3a-7b2c-7869-8000-000000000869",
+  "body_digest": "RPaSqoWosh0ExaqMtzVUBD6kISBH7dE6UB3gdt3GCcc",
+  "signature": "C333QKxeE2R2VYnVarvRSRjdV3JJc-_oF-SJSQaNe97h2yCNws_IDRz2fI8spmQKQkDK68n9PbS67ULCN_3-AQ"
+}

@@ -1,0 +1,27 @@
+{
+  "description": "Gateway cannot send TeamLead external peer recommendations.",
+  "refusal": "wrong_sender",
+  "at": "/kind",
+  "base": "external_peers.recommend/full.json",
+  "changes": [
+    {
+      "set": "/issuer/runtime",
+      "to": "gateway-1"
+    },
+    {
+      "set": "/issuer/membership_epoch",
+      "to": 1
+    },
+    {
+      "set": "/issuer/key_id",
+      "to": "test-gateway-key-1"
+    },
+    {
+      "set": "/subject",
+      "to": "ua.v1._install.gateway-1.svc"
+    }
+  ],
+  "signing": "after",
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.2\", \"kind\": \"external_peers.recommend\", \"message_id\": \"01928f3a-7b2c-7876-8000-000000000876\", \"idempotency_key\": \"external_peers.recommend:T1cSbsIZH0KxlKZBL5Pzw9rcILvQaJCix8DYMj2z7KQ\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"_install\", \"runtime\": \"gateway-1\", \"membership_epoch\": 1, \"revocation_epoch\": 1, \"key_id\": \"test-gateway-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"_install\", \"target\": \"installation_service\", \"id\": \"authority\"}, \"subject\": \"ua.v1._install.gateway-1.svc\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-22T04:30:30.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"request_id\": \"req_ext_r_1\", \"peer_id\": \"ext_a2a_1\", \"suggested_decision\": \"approve\", \"summary\": \"Verified A2A partner research team\"}, \"body_digest\": \"RapUtE-9YcRoC0X8141Fz1qT2YELx-lStjZDkOh5Ozo\", \"signature\": \"oE2FI0_8-7I4bw9pihNuhIfA97YBvQdXOqBtHt8LzqKqe33glUku1ldWWJ7-MtcQM01r15FdVLVPMoclzM48BA\"}"
+}

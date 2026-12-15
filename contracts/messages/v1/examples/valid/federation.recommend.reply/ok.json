@@ -1,0 +1,65 @@
+{
+  "protocol": "1.2",
+  "kind": "federation.recommend.reply",
+  "message_id": "01928f3a-7b2c-7821-8000-000000000821",
+  "idempotency_key": "federation.recommend.reply:lsOZxgPktGNY-dzdI5hyT4HmrjvPqe3wF7yAhXP4Cog",
+  "issuer": {
+    "installation": "install_example",
+    "team": "_install",
+    "runtime": "authority-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-authority-host-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "_install",
+    "target": "installation_service",
+    "id": "lead-host-1",
+    "runtime": "lead-host-1"
+  },
+  "subject": "_INBOX.lead-host-1.01928f3a-7b2c-7820-8000-000000000820",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "pairing": {
+      "pairing_id": "fed_pair_1",
+      "peer": "install_peer",
+      "peer_endpoint": "tls://peer.example:7422",
+      "authority_keys": [
+        {
+          "key_id": "test-peer-authority-key-1",
+          "public_key": "C0eCPnEJXdWb54rCccV27zifh7ZFYasHz5pOvNAtIEE"
+        }
+      ],
+      "contract_sha256": "c734d95cdcb5b0081997c039906cf13cf3eeef0e0ef105160fb1138c5f6a2f60",
+      "scope": {
+        "teams": [
+          "team_example"
+        ],
+        "peer_teams": [
+          "team_partner"
+        ],
+        "kinds": [
+          "task.request",
+          "task.result"
+        ],
+        "quotas": {
+          "messages_per_hour": 500,
+          "max_queued_bytes": 10485760,
+          "max_dead_letter_copies": 100
+        },
+        "expires_at": "2027-10-01T00:00:00.000Z"
+      },
+      "matching_code": "M4N8P2QX",
+      "state": "pending",
+      "created_at": "2026-10-22T04:29:00.000Z",
+      "updated_at": "2026-10-22T04:29:00.000Z"
+    }
+  },
+  "causation_id": "01928f3a-7b2c-7820-8000-000000000820",
+  "body_digest": "FcTholXssHLHdBdc3PPuo87l5dopD2rLOCqzlXYXYro",
+  "signature": "CVvXJWugCiy9AddgdvO-enilTutn8UefnWzQvnxwDr9Zv6SA0i74qW3MLtrPXQy90FtR_gaqR8DsykhxXbdpBw"
+}

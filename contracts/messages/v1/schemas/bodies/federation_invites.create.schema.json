@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation_invites.create.schema.json",
+  "title": "federation_invites.create request",
+  "description": "Administrator creates a single-use federation invite.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "scope": {
+      "$ref": "../common.schema.json#/$defs/federation_scope"
+    },
+    "pinned_public_key_sha256": {
+      "$ref": "../common.schema.json#/$defs/sha256_digest"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 604800
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "actor_person_id",
+    "scope",
+    "ttl_seconds"
+  ],
+  "additionalProperties": false
+}

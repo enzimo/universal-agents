@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/external_peers.revoke.schema.json",
+  "title": "external_peers.revoke request",
+  "description": "Administrator revokes an active external peer agreement.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "peer_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "peer_id",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

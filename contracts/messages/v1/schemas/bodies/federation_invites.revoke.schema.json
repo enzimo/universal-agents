@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation_invites.revoke.schema.json",
+  "title": "federation_invites.revoke request",
+  "description": "Administrator revokes an unused federation invite.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "invite_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "invite_id",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}
