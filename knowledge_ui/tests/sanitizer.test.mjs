@@ -213,47 +213,54 @@ test("Mermaid config, leading-directive stripping, and SVG sanitization enforce 
   assert.equal(svgDoc.querySelector("text")?.textContent, "Node Label");
 });
 
-test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, protects secure keys, and strips SVG images / adds link rel (F7, F15)", () => {
+test("Mermaid strips mid-diagram/assembled/unclosed %%{init}%% directives, preserves safe @{...} blocks, protects secure keys, and strips SVG images / adds link rel (F7, F15, C114)", () => {
   for (const key of ["themeCSS", "fontFamily", "altFontFamily", "flowchart"]) {
     assert.ok(MERMAID_CONFIG.secure.includes(key), `Expected MERMAID_CONFIG.secure to include ${key}`);
   }
 
-  const midDirectiveAndImg = [
+  const midDirectiveAndSafeMeta = [
     "flowchart LR",
     '  %%{init: {"themeCSS": "body { display: none; }", "fontFamily": "Evil"}}%%',
     '  %%%%{x}%%{init: {"look": "handDrawn"}}%%',
-    '  A@{ img: "https://evil.example/beacon.png", label: "Service A" } --> B@{ img: \'https://evil.example/b.png\' }',
-    '  C@{ shape: rect, label: "Safe C" } --> D["Literal img: ok"]',
-    '  E@{ "\\x69mg": "https://evil.example/escaped.png" } --> F@{ ? img : "https://evil.example/explicit.png" }',
-    "  G@{",
-    "    img:",
-    '      "https://evil.example/multiline-img.png"',
-    "  } --> H@{ label: it's, img: \"https://evil.example/apostrophe.png\" }",
-    '  I@{ shape: rect, label: "a; img: none" } --> J@@{ img: "x" }{ img: "https://evil.example/nested.png" }',
+    '  %%@{img}{init: {"look": "handDrawn"}}%%',
+    '  C@{ shape: rect, label: "Resize img tool" } --> D["Literal img: ok"]',
+    '%%{init: {"look": "handDrawn"}',
   ].join("\n");
 
-  const cleaned = prepareMermaidSource(midDirectiveAndImg);
+  const cleaned = prepareMermaidSource(midDirectiveAndSafeMeta);
   assert.ok(!cleaned.includes("themeCSS"), `Mid-diagram directive leaked: ${cleaned}`);
-  assert.ok(!cleaned.includes("handDrawn"), `Assembled directive leaked: ${cleaned}`);
-  assert.ok(!cleaned.includes("%%{"), `Directive marker leaked: ${cleaned}`);
-  assert.ok(!cleaned.includes("evil.example"), `Mermaid @{ img } URL leaked: ${cleaned}`);
-  assert.ok(cleaned.includes("A --> B"), `Expected image-bearing @{...} blocks dropped cleanly: ${cleaned}`);
-  assert.ok(cleaned.includes('C@{ shape: rect, label: "Safe C" }'), `Expected safe shape metadata preserved verbatim: ${cleaned}`);
+  assert.ok(!cleaned.includes("%%{"), `Directive marker leaked or reassembled: ${cleaned}`);
+  // C114: Comment line starting with `%%@{img}` is never rewritten into a live `%%{init:...}%%` directive.
+  assert.ok(
+    cleaned.includes('%%@{img}{init: {"look": "handDrawn"}}%%'),
+    `Expected comment line left harmless rather than rewritten into a directive: ${cleaned}`,
+  );
+  // C114: Safe `@{...}` node labels containing the word "img" stay untouched.
+  assert.ok(
+    cleaned.includes('C@{ shape: rect, label: "Resize img tool" }'),
+    `Expected safe metadata with "img" in label preserved verbatim: ${cleaned}`,
+  );
   assert.ok(cleaned.includes('D["Literal img: ok"]'), `Expected plain label untouched: ${cleaned}`);
-  assert.ok(cleaned.includes("E --> F"), `Expected escaped/explicit img @{...} blocks dropped: ${cleaned}`);
-  assert.ok(cleaned.includes("G --> H"), `Expected multiline/apostrophe img @{...} blocks dropped: ${cleaned}`);
-  assert.ok(cleaned.includes("I --> J"), `Expected quoted-img and nested @{...} blocks dropped cleanly: ${cleaned}`);
 
-  // C109: Multi-line @{...} metadata without img stays byte-for-byte identical so YAML indentation stays valid.
+  // C109: Multi-line @{...} metadata stays byte-for-byte identical so YAML indentation stays valid.
   const multiLineSafe = [
     "flowchart TD",
     "  A@{",
     "    shape: rect",
     '    label: "Multi line node"',
     "  }",
+    "  B@{",
+    "    label: a{b",
+    "  }",
     "  A --> B",
   ].join("\n");
   assert.equal(prepareMermaidSource(multiLineSafe), multiLineSafe);
+
+  // Unclosed trailing %%{init: ... directive is stripped cleanly (C112).
+  const unclosedDirective = 'flowchart LR\nA-->B\n%%{init: {"look": "handDrawn"}';
+  const cleanedUnclosed = prepareMermaidSource(unclosedDirective);
+  assert.ok(!cleanedUnclosed.includes("%%{") && !cleanedUnclosed.includes("handDrawn"));
+  assert.equal(cleanedUnclosed, "flowchart LR\nA-->B");
 
   // Assembled directive ahead of YAML front matter cannot hide a `config:` block.
   const assembledBeforeFrontMatter = [
@@ -268,6 +275,7 @@ test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, pr
   ].join("\n");
   const cleanedFront = prepareMermaidSource(assembledBeforeFrontMatter);
   assert.ok(!cleanedFront.includes("handDrawn") && !cleanedFront.includes("securityLevel"));
+  assert.ok(!cleanedFront.includes("%%{"));
   assert.ok(cleanedFront.includes("title: Kept Title"));
   assert.ok(cleanedFront.includes("flowchart TD\n  A --> B"));
 
@@ -298,56 +306,12 @@ test("Mermaid strips mid-diagram %%{init}%% directives and @{ img } metadata, pr
   assert.ok(imgDoc.body.textContent.includes("[Image: Status]"));
 });
 
-test("Mermaid closes @{...} like Mermaid's lexer, checks every @{ independently, and strips unclosed %%{ directives (C112)", () => {
-  // 1. Unmatched '{' inside a node label: Mermaid closes A's block at the first '}', not by counting braces.
-  const braceInLabel = [
-    "flowchart LR",
-    "A@{",
-    "  label: a{b",
-    "}",
-    'B@{ img: "/knowledge-assets/c112-1.png" }',
-    "A --> B",
-  ].join("\n");
-  const cleaned1 = prepareMermaidSource(braceInLabel);
-  assert.ok(!cleaned1.includes("c112-1.png"), `Bypass 1 leaked img: ${cleaned1}`);
-  assert.ok(cleaned1.includes("A@{\n  label: a{b\n}"), `Expected A's safe block kept: ${cleaned1}`);
-  assert.ok(cleaned1.includes("A --> B"));
-
-  // 2. '@{' with stray '{' inside an ordinary quoted label must not stop scanning later blocks.
-  const atBraceInQuotedLabel = 'flowchart LR\nA["@{ { }"] --> B@{ img: "/knowledge-assets/c112-2.png" }';
-  const cleaned2 = prepareMermaidSource(atBraceInQuotedLabel);
-  assert.ok(!cleaned2.includes("c112-2.png"), `Bypass 2 leaked img: ${cleaned2}`);
-  assert.equal(cleaned2, 'flowchart LR\nA["@{ { }"] --> B');
-
-  // 3. '@{' in an ordinary quoted label whose naive scan ends at '}' inside B's label must not skip B@{.
-  const atBraceSwallowingNext = 'flowchart LR\nA["@{"] --> B@{ label: "}", img: "/knowledge-assets/c112-3.png" }';
-  const cleaned3 = prepareMermaidSource(atBraceSwallowingNext);
-  assert.ok(!cleaned3.includes("c112-3.png"), `Bypass 3 leaked img: ${cleaned3}`);
-  assert.equal(cleaned3, 'flowchart LR\nA["@{"] --> B');
-
-  // 3b. Unclosed '@{' in a quoted label followed by an image block, and nested synthesis attempt.
-  const unclosedAtBeforeImg = 'flowchart LR\nA["@{"] --> B@{ img: "/knowledge-assets/c112-3b.png" }';
-  assert.equal(prepareMermaidSource(unclosedAtBeforeImg), 'flowchart LR\nA["@{"] --> B');
-
-  const synthesized = 'flowchart LR\nA@{ label: "@{", b: } " , img: "/knowledge-assets/e1.png" }", img: "/knowledge-assets/e2.png" }';
-  const cleanedSynth = prepareMermaidSource(synthesized);
-  assert.ok(!cleanedSynth.includes("e1.png") && !cleanedSynth.includes("e2.png"), `Synthesized block leaked: ${cleanedSynth}`);
-
-  // 4. Unclosed trailing %%{init: ... directive (Mermaid's directiveRegex makes closing '}%%' optional).
-  const unclosedDirective = 'flowchart LR\nA-->B\n%%{init: {"look": "handDrawn"}';
-  const cleaned4 = prepareMermaidSource(unclosedDirective);
-  assert.ok(!cleaned4.includes("%%{") && !cleaned4.includes("handDrawn"), `Unclosed directive leaked: ${cleaned4}`);
-  assert.equal(cleaned4, "flowchart LR\nA-->B");
-});
-
-test("prepareMermaidSource stays linear on adversarial repeated @/{img}, unclosed %%{, and nested payloads (C113)", () => {
+test("prepareMermaidSource stays linear on adversarial unclosed/nested %%{ directives and leading blanks (C113, C114)", () => {
   const craftedCases = [
-    ["360KB repeated @ + {img}", `flowchart LR\nA${"@".repeat(60000)}${"{img}".repeat(60000)}`],
     ["180KB unclosed %%{ directives", "%%{".repeat(60000)],
     ["210KB assembled % + {x}%% directives", `${"%".repeat(60000)}${"{x}%%".repeat(30000)}flowchart LR\nA-->B`],
-    ["200KB unclosed @{ markers", `flowchart LR\n${"@{".repeat(100000)}`],
-    ["180KB chained synthetic @{ nesting", `flowchart LR\nA@{ ${'l: "@{", a: } " , '.repeat(4000)}img: "1" }${'", img: "2" }'.repeat(4000)}`],
     ["200KB leading blank lines", `${"\n".repeat(200000)}flowchart LR\nA-->B`],
+    ["360KB repeated @ + {img}", `flowchart LR\nA${"@".repeat(60000)}${"{img}".repeat(60000)}`],
   ];
 
   for (const [label, source] of craftedCases) {
@@ -356,9 +320,6 @@ test("prepareMermaidSource stays linear on adversarial repeated @/{img}, unclose
     const elapsedMs = performance.now() - start;
     assert.ok(elapsedMs < 1000, `Expected linear runtime (<1s) for ${label}, took ${elapsedMs.toFixed(0)}ms`);
     assert.ok(!cleaned.includes("%%{"), `Directive marker survived for ${label}`);
-    if (label.includes("{img}") || label.includes("synthetic")) {
-      assert.ok(!cleaned.includes("@{"), `Expected no live @{ after stripping ${label}`);
-    }
   }
 });
 

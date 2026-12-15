@@ -15,6 +15,7 @@ import {
   titleFromSlug,
 } from "../src/workspace/preferences.mjs";
 import {
+  diagramHasBlockedImage,
   highlightCodeBlocks,
   renderMermaidBlocks,
   renderSingleMermaidDiagram,
@@ -105,6 +106,11 @@ test("renderMermaidBlocks enforces strict config, sanitizes directives and SVG o
     initialize(cfg) {
       initCfg = cfg;
     },
+    mermaidAPI: {
+      async getDiagramFromText() {
+        return { db: { getVertices: () => new Map([["A", { text: "A" }]]) } };
+      },
+    },
     async render(_id, src) {
       receivedSource = src;
       return {
@@ -170,6 +176,11 @@ test("renderMermaidBlocks re-initializes Mermaid with high-contrast dark colors 
   const fakeMermaid = {
     initialize(cfg) {
       initCalls.push(cfg);
+    },
+    mermaidAPI: {
+      async getDiagramFromText() {
+        return { db: { getVertices: () => new Map([["A", { text: "A" }]]) } };
+      },
     },
     async render(_id, _src) {
       return { svg: "<svg><line stroke='#ffffff'/><text>A</text></svg>" };
@@ -251,4 +262,136 @@ test("oversized Mermaid blocks skip cleanup and Mermaid rendering and show the e
   assert.equal(single.tooLarge, true);
   assert.ok(single.error.includes("50,000"));
   assert.ok(elapsedMs < 1000, `Expected oversized Mermaid fallback in <1s, took ${elapsedMs.toFixed(0)}ms`);
+});
+
+test("Mermaid parser-level image guard blocks flowchart img nodes, sequence actor icon URLs, and missing parser API before render (C114)", async () => {
+  assert.equal(
+    diagramHasBlockedImage({ db: { getVertices: () => new Map([["A", { text: "Resize img tool" }]]) } }),
+    false,
+  );
+  assert.equal(
+    diagramHasBlockedImage({ db: { getVertices: () => new Map([["A", { img: "/api/web-chat/status" }]]) } }),
+    true,
+  );
+  assert.equal(
+    diagramHasBlockedImage({ db: { getActors: () => new Map([["A", { properties: { icon: "@local-ref" } }]]) } }),
+    false,
+  );
+  assert.equal(
+    diagramHasBlockedImage({ db: { getActors: () => new Map([["A", { properties: { icon: "/api/web-chat/status" } }]]) } }),
+    true,
+  );
+
+  const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
+  const purifier = createDOMPurify(dom.window);
+  const root = dom.window.document.getElementById("root");
+  const md = [
+    "```mermaid",
+    'flowchart LR',
+    '  A@{ label: "x',
+    '%% " }',
+    '", img: "/api/web-chat/status" }',
+    "  A --> B",
+    "```",
+  ].join("\n");
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify: purifier });
+  root.innerHTML = rendered.html;
+
+  let renderCalls = 0;
+  const imgMermaid = {
+    initialize() {},
+    mermaidAPI: {
+      async getDiagramFromText() {
+        return {
+          db: {
+            getVertices: () => new Map([["A", { img: "/api/web-chat/status" }]]),
+          },
+        };
+      },
+    },
+    async render() {
+      renderCalls += 1;
+      return { svg: "<svg></svg>" };
+    },
+  };
+
+  const blockCount = await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: imgMermaid,
+    dompurify: purifier,
+  });
+  const singleRes = await renderSingleMermaidDiagram(rendered.mermaidBlocks[0].source, {
+    mermaidLib: imgMermaid,
+    dompurify: purifier,
+  });
+
+  assert.equal(blockCount, 0);
+  assert.equal(renderCalls, 0, "mermaid.render must never be called when parsed diagram has a blocked image");
+  assert.equal(root.querySelector('[data-mermaid-source="0"]')?.getAttribute("data-mermaid-state"), "error");
+  assert.ok(root.textContent.includes("embedded images are disabled"));
+  assert.equal(singleRes.ok, false);
+  assert.equal(singleRes.blockedImage, true);
+  assert.ok(singleRes.error.includes("embedded images are disabled"));
+
+  // Fail closed when mermaidAPI.getDiagramFromText is missing (e.g. unexpected Mermaid API change).
+  let failClosedRenderCalls = 0;
+  const brokenApiMermaid = {
+    initialize() {},
+    async render() {
+      failClosedRenderCalls += 1;
+      return { svg: "<svg></svg>" };
+    },
+  };
+  root.innerHTML = rendered.html;
+  const failClosedCount = await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: brokenApiMermaid,
+    dompurify: purifier,
+  });
+  assert.equal(failClosedCount, 0);
+  assert.equal(failClosedRenderCalls, 0);
+  assert.equal(root.querySelector('[data-mermaid-source="0"]')?.getAttribute("data-mermaid-state"), "error");
+  await assert.rejects(
+    () =>
+      renderSingleMermaidDiagram("flowchart LR\nA-->B", {
+        mermaidLib: brokenApiMermaid,
+        dompurify: purifier,
+      }),
+    /getDiagramFromText/,
+  );
+  assert.equal(failClosedRenderCalls, 0);
+
+  // Concurrent renderSingleMermaidDiagram calls are serialized so shared Mermaid parser state cannot interleave.
+  const events = [];
+  let active = 0;
+  let maxConcurrent = 0;
+  const serialMermaid = {
+    initialize() {},
+    mermaidAPI: {
+      async getDiagramFromText(text) {
+        active += 1;
+        maxConcurrent = Math.max(maxConcurrent, active);
+        events.push(`parse:${text.trim()}`);
+        await new Promise(r => setTimeout(r, 15));
+        return { db: { getVertices: () => new Map() } };
+      },
+    },
+    async render(_id, text) {
+      events.push(`render:${text.trim()}`);
+      await new Promise(r => setTimeout(r, 10));
+      active -= 1;
+      return { svg: `<svg><text>${text.trim()}</text></svg>` };
+    },
+  };
+  const [r1, r2] = await Promise.all([
+    renderSingleMermaidDiagram("graph LR\nA-->B", { mermaidLib: serialMermaid, dompurify: purifier }),
+    renderSingleMermaidDiagram("graph LR\nC-->D", { mermaidLib: serialMermaid, dompurify: purifier }),
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(maxConcurrent, 1, "Mermaid parse+render calls should not interleave concurrently");
+  assert.deepEqual(events, [
+    "parse:graph LR\nA-->B",
+    "render:graph LR\nA-->B",
+    "parse:graph LR\nC-->D",
+    "render:graph LR\nC-->D",
+  ]);
 });

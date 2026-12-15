@@ -830,7 +830,7 @@ async function main() {
     assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
     checks.push("A4.7: Wiki Health dashboard verified before and after broken-link fix with sample findings");
 
-    // --- 7b. Create a page with a spaced page name ('Release Notes'), multi-line Mermaid @{...}, and blocked img spellings (C101, C109) ---
+    // --- 7b. Create a page with a spaced page name ('Release Notes'), safe Mermaid @{...}, and all blocked img/directive spellings (C101, C109, C112, C114) ---
     const mermaidImageRequests = [];
     const onMermaidImgReq = req => {
       if (req.url().includes("probe-mermaid-img-")) {
@@ -847,32 +847,65 @@ async function main() {
     const releaseNotesMd = [
       "Summary of shipped changes.",
       "",
+      // Safe diagram: tests assembled directives, C114 comment-shaped directive assembly,
+      // unclosed trailing directive, multi-line @{...}, brace-in-label @{...}, and safe "img" text in label.
       "```mermaid",
       '%%%%{x}%%{init: {"look": "handDrawn"}}%%',
+      '%%@{img}{init: {"look": "handDrawn"}}%%',
       "flowchart TD",
       "  A@{",
       "    shape: rect",
       '    label: "Multi line node"',
       "  }",
-      '  B@{ "\\x69mg": "/knowledge-assets/probe-mermaid-img-1.png" }',
-      '  C@{ ? img : "/knowledge-assets/probe-mermaid-img-2.png" }',
-      "  D@{",
-      "    img:",
-      '      "/knowledge-assets/probe-mermaid-img-3.png"',
-      "  }",
-      "  A --> B --> C --> D",
-      "```",
-      "",
-      "```mermaid",
-      "flowchart LR",
-      "  E@{",
+      "  B@{",
       "    label: a{b",
       "  }",
-      '  F@{ img: "/knowledge-assets/probe-mermaid-img-4.png" }',
-      '  G["@{ { }"] --> H@{ img: "/knowledge-assets/probe-mermaid-img-5.png" }',
-      '  I["@{"] --> J@{ label: "}", img: "/knowledge-assets/probe-mermaid-img-6.png" }',
-      "  E --> F --> G",
+      '  C@{ shape: rect, label: "Resize img tool" }',
+      "  A --> B --> C",
       '%%{init: {"look": "handDrawn"}',
+      "```",
+      "",
+      // Blocked diagram 1: YAML hex-escaped key `"\x69mg"`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ "\\x69mg": "/knowledge-assets/probe-mermaid-img-1.png" } --> B',
+      "```",
+      "",
+      // Blocked diagram 2: YAML explicit key `? img :`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ ? img : "/knowledge-assets/probe-mermaid-img-2.png" } --> B',
+      "```",
+      "",
+      // Blocked diagram 3 (C114 bypass 1): comment line inside `@{...}` changes Mermaid's quote parity
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: "x',
+      '%% " }',
+      '", img: "/knowledge-assets/probe-mermaid-img-3.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 4 (C114 bypass 2): HTML-like tag quote rewrite in Mermaid's `cleanupText`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: " <t =" } ">", img: "/knowledge-assets/probe-mermaid-img-4.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 5 (C114 bypass 3): comment/directive-shaped payload inside `@{...}`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: "a %%@{?}{x " }%% ", img: "/knowledge-assets/probe-mermaid-img-5.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 6: sequenceDiagram actor `properties` icon URL
+      "```mermaid",
+      "sequenceDiagram",
+      "  participant A",
+      '  properties A: {"icon": "/knowledge-assets/probe-mermaid-img-6.png"}',
+      "  A->>A: ping",
       "```",
     ].join("\n");
     await page.fill('[data-testid="raw-markdown-textarea"]', releaseNotesMd);
@@ -894,40 +927,66 @@ async function main() {
       createdBody.includes("Summary of shipped changes.") && !createdBody.includes("does not exist yet"),
       `C101 regression: newly created spaced page name did not open cleanly: ${createdBody}`,
     );
-    await page.waitForFunction(
-      () => document.querySelectorAll('[data-testid="article-body"] svg').length >= 2,
-    );
+    await page.waitForFunction(() => {
+      const blocks = Array.from(document.querySelectorAll('[data-testid="article-body"] [data-mermaid-source]'));
+      return blocks.length === 7 && blocks.every(b => b.getAttribute("data-mermaid-state"));
+    });
     await page.waitForTimeout(150);
     page.off("request", onMermaidImgReq);
-    const multiLineMermaidResult = await page.evaluate(() => {
+    const mermaidProbeResult = await page.evaluate(() => {
+      const blocks = Array.from(document.querySelectorAll('[data-testid="article-body"] [data-mermaid-source]'));
+      const states = blocks.map(b => b.getAttribute("data-mermaid-state"));
       const svgs = Array.from(document.querySelectorAll('[data-testid="article-body"] svg'));
-      const bodyText = document.querySelector('[data-testid="article-body"]')?.textContent || "";
+      const errorTexts = blocks.slice(1).map(b => b.querySelector(".kb-mermaid-error")?.textContent || "");
       return {
+        states,
         svgCount: svgs.length,
         svgText: svgs.map(svg => svg.textContent || "").join("\n"),
         imageTagCount: svgs.reduce((acc, svg) => acc + svg.querySelectorAll("image, feImage").length, 0),
-        hasErrorFallback: bodyText.includes("Diagram could not be rendered"),
-        secondUsesClassicNodes: Boolean(svgs[1] && svgs[1].querySelector("rect.basic")),
+        safeUsesClassicNodes: Boolean(svgs[0] && svgs[0].querySelector("rect.basic")),
+        errorTexts,
       };
     });
-    assert.equal(multiLineMermaidResult.svgCount, 2, "C109/C112 regression: expected both Mermaid diagrams to render SVG");
-    assert.equal(multiLineMermaidResult.hasErrorFallback, false, "C109/C112 regression: Mermaid fell back to error state");
+    assert.deepEqual(
+      mermaidProbeResult.states,
+      ["rendered", "error", "error", "error", "error", "error", "error"],
+      `C114 regression: expected 1 rendered safe diagram and 6 refused image diagrams, got ${JSON.stringify(mermaidProbeResult.states)}`,
+    );
+    assert.equal(mermaidProbeResult.svgCount, 1, "C114 regression: expected only the safe Mermaid diagram to render SVG");
     assert.equal(
-      multiLineMermaidResult.secondUsesClassicNodes,
+      mermaidProbeResult.safeUsesClassicNodes,
       true,
-      "C112 regression: unclosed %%{init: {\"look\": \"handDrawn\"} directive was applied to the rendered SVG",
+      "C114 regression: assembled/unclosed %%{init: {\"look\": \"handDrawn\"}}%% directive was applied to the rendered SVG",
     );
     assert.ok(
-      multiLineMermaidResult.svgText.includes("Multi line node") && multiLineMermaidResult.svgText.includes("a{b"),
-      `C109/C112 regression: safe node labels missing from rendered SVGs: ${multiLineMermaidResult.svgText}`,
+      mermaidProbeResult.svgText.includes("Multi line node") &&
+        mermaidProbeResult.svgText.includes("a{b") &&
+        mermaidProbeResult.svgText.includes("Resize img tool"),
+      `C109/C114 regression: safe node labels missing from rendered SVG: ${mermaidProbeResult.svgText}`,
     );
-    assert.equal(multiLineMermaidResult.imageTagCount, 0, "C109/C112 regression: rendered SVG contained image/feImage");
+    assert.equal(mermaidProbeResult.imageTagCount, 0, "C114 regression: rendered SVG contained image/feImage");
+    for (let i = 0; i < mermaidProbeResult.errorTexts.length; i += 1) {
+      const msg = mermaidProbeResult.errorTexts[i];
+      if (i !== 4) {
+        // Diagrams 1-4 (escaped/explicit/comment-line/HTML-tag img) and 6 (sequence actor icon)
+        // must be explicitly caught by the parser-level image guard, not a generic parse error.
+        assert.ok(
+          msg.includes("embedded images are disabled"),
+          `C114 regression: blocked diagram #${i + 1} was not caught by parser-level image guard: ${msg}`,
+        );
+      } else {
+        assert.ok(
+          msg.includes("Diagram could not be rendered"),
+          `C114 regression: blocked diagram #${i + 1} missing fallback error message: ${msg}`,
+        );
+      }
+    }
     assert.deepEqual(
       mermaidImageRequests,
       [],
-      `C109/C112 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
+      `C114 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
     );
-    checks.push("C109/C112/F7: Real Chromium Mermaid renders multi-line and brace-label @{...} cleanly with zero image requests across all bypass spellings");
+    checks.push("C109/C112/C114/F7: Real Chromium Mermaid renders safe @{...} (including 'Resize img tool') cleanly and blocks all image-node and directive bypasses with zero image requests");
 
     // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
     await page.click('[data-testid="export-menu-btn"]');

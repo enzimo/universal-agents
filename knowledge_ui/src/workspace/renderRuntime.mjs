@@ -14,8 +14,13 @@ import {
 } from "../markdown/sanitizer.mjs";
 
 const lowlight = createLowlight(common);
+let lastMermaidInstance = null;
 let lastMermaidTheme = null;
 let mermaidCounter = 0;
+let mermaidWorkQueue = Promise.resolve();
+
+const BLOCKED_MERMAID_IMAGE_MESSAGE =
+  "Diagram could not be rendered (embedded images are disabled). Showing source:";
 
 /**
  * Returns theme-matched Mermaid configuration so arrows, edge labels,
@@ -110,19 +115,112 @@ export function getMermaidThemeConfig(theme = "paper") {
 
 function ensureMermaidInitialized(mermaid, theme) {
   const normalized = String(theme || "paper").trim().toLowerCase();
-  if (typeof mermaid.initialize === "function" && lastMermaidTheme !== normalized) {
+  if (
+    typeof mermaid.initialize === "function" &&
+    (lastMermaidInstance !== mermaid || lastMermaidTheme !== normalized)
+  ) {
     mermaid.initialize({
       ...MERMAID_CONFIG,
       ...getMermaidThemeConfig(normalized),
     });
+    lastMermaidInstance = mermaid;
     lastMermaidTheme = normalized;
   }
 }
 
+function enqueueMermaidWork(task) {
+  const next = mermaidWorkQueue.then(task, task);
+  mermaidWorkQueue = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
+}
+
+function collectionValues(collection) {
+  if (!collection) return [];
+  if (typeof collection.values === "function") return Array.from(collection.values());
+  if (Array.isArray(collection)) return collection;
+  if (typeof collection === "object") return Object.values(collection);
+  return [];
+}
+
 /**
- * Renders a single Mermaid source string through strict Mermaid + `sanitizeSvg`
- * using the active workspace theme. Shared by `ArticleReader` and the editor's
- * Mermaid diagram preview node view.
+ * Inspects Mermaid's own parsed diagram object before `mermaid.render` runs so
+ * every spelling of image-bearing nodes (including preprocessor-rewritten quotes,
+ * comments, YAML escapes, and sequence actor icon URLs) is caught without
+ * duplicating Mermaid's lexer (C114).
+ */
+export function diagramHasBlockedImage(diagram) {
+  const db = diagram?.db;
+  if (!db) return false;
+
+  if (typeof db.getVertices === "function") {
+    for (const vertex of collectionValues(db.getVertices())) {
+      if (vertex && (vertex.img || vertex.type === "imageSquare" || vertex.type === "image")) {
+        return true;
+      }
+    }
+  }
+
+  if (typeof db.getActors === "function") {
+    for (const actor of collectionValues(db.getActors())) {
+      const icon = typeof actor?.properties?.icon === "string" ? actor.properties.icon.trim() : "";
+      if (icon && !icon.startsWith("@")) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Shared serialized Mermaid parse-check + render + SVG sanitization pipeline
+ * used by both `renderSingleMermaidDiagram` and `renderMermaidBlocks` (C114).
+ *
+ * Fails closed if `mermaidAPI.getDiagramFromText` is unavailable, and refuses
+ * to call `mermaid.render` when Mermaid's own parser finds any image node.
+ */
+async function renderPreparedMermaid(mermaid, cleaned, { dompurify, theme = "paper", signal } = {}) {
+  return enqueueMermaidWork(async () => {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, blockedImage: false, svg: "" };
+    }
+    ensureMermaidInitialized(mermaid, theme);
+    const getDiagram = mermaid?.mermaidAPI?.getDiagramFromText;
+    if (typeof getDiagram !== "function") {
+      throw new Error("Mermaid parser API (mermaidAPI.getDiagramFromText) is unavailable.");
+    }
+    const diagram = await getDiagram(cleaned);
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, blockedImage: false, svg: "" };
+    }
+    if (diagramHasBlockedImage(diagram)) {
+      return {
+        ok: false,
+        aborted: false,
+        blockedImage: true,
+        svg: "",
+        error: BLOCKED_MERMAID_IMAGE_MESSAGE,
+      };
+    }
+    mermaidCounter += 1;
+    const renderId = `ua-kb-mmd-${mermaidCounter}`;
+    const result = await mermaid.render(renderId, cleaned);
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, blockedImage: false, svg: "" };
+    }
+    const svgText = typeof result === "string" ? result : String(result?.svg || "");
+    const safeSvg = sanitizeSvg(svgText, dompurify);
+    return { ok: true, aborted: false, blockedImage: false, svg: safeSvg };
+  });
+}
+
+/**
+ * Renders a single Mermaid source string through strict Mermaid + parser-level
+ * image guard + `sanitizeSvg` using the active workspace theme. Shared by
+ * `ArticleReader` and the editor's Mermaid diagram preview node view.
  */
 export async function renderSingleMermaidDiagram(
   source,
@@ -134,6 +232,7 @@ export async function renderSingleMermaidDiagram(
       ok: false,
       empty: false,
       tooLarge: true,
+      blockedImage: false,
       cleaned: "",
       svg: "",
       error: `Diagram exceeds the ${MERMAID_CONFIG.maxTextSize.toLocaleString("en-US")}-character rendering limit.`,
@@ -141,20 +240,26 @@ export async function renderSingleMermaidDiagram(
   }
   const cleaned = prepareMermaidSource(rawSource);
   if (!cleaned) {
-    return { ok: false, empty: true, tooLarge: false, cleaned: "", svg: "" };
+    return { ok: false, empty: true, tooLarge: false, blockedImage: false, cleaned: "", svg: "" };
   }
   let mermaid = mermaidLib;
   if (!mermaid) {
     const mod = await import("mermaid");
     mermaid = mod.default || mod;
   }
-  ensureMermaidInitialized(mermaid, theme);
-  mermaidCounter += 1;
-  const renderId = `ua-kb-mmd-${mermaidCounter}`;
-  const result = await mermaid.render(renderId, cleaned);
-  const svgText = typeof result === "string" ? result : String(result?.svg || "");
-  const safeSvg = sanitizeSvg(svgText, dompurify);
-  return { ok: true, empty: false, cleaned, svg: safeSvg };
+  const rendered = await renderPreparedMermaid(mermaid, cleaned, { dompurify, theme });
+  if (!rendered.ok) {
+    return {
+      ok: false,
+      empty: false,
+      tooLarge: false,
+      blockedImage: Boolean(rendered.blockedImage),
+      cleaned,
+      svg: "",
+      error: rendered.error || "Diagram could not be rendered.",
+    };
+  }
+  return { ok: true, empty: false, tooLarge: false, blockedImage: false, cleaned, svg: rendered.svg };
 }
 
 function appendHastNode(parent, node, doc) {
@@ -269,7 +374,6 @@ export async function renderMermaidBlocks(
   if (nodes.length === 0) return 0;
 
   let mermaid = mermaidLib || null;
-  let initialized = false;
   let rendered = 0;
 
   for (const node of nodes) {
@@ -303,19 +407,24 @@ export async function renderMermaidBlocks(
       mermaid = mod.default || mod;
       if (signal?.aborted) break;
     }
-    if (!initialized) {
-      ensureMermaidInitialized(mermaid, theme);
-      initialized = true;
-    }
 
     try {
-      mermaidCounter += 1;
-      const renderId = `ua-kb-mmd-${mermaidCounter}`;
-      const result = await mermaid.render(renderId, cleaned);
-      if (signal?.aborted) break;
-      const svgText = typeof result === "string" ? result : String(result?.svg || "");
-      const safeSvg = sanitizeSvg(svgText, dompurify);
-      node.innerHTML = safeSvg;
+      const outcome = await renderPreparedMermaid(mermaid, cleaned, {
+        dompurify,
+        theme,
+        signal,
+      });
+      if (outcome.aborted || signal?.aborted) break;
+      if (!outcome.ok) {
+        renderMermaidErrorFallback(
+          node,
+          doc,
+          cleaned,
+          outcome.error || "Diagram could not be rendered. Showing source:",
+        );
+        continue;
+      }
+      node.innerHTML = outcome.svg;
       node.setAttribute("data-mermaid-state", "rendered");
       node.setAttribute("data-mermaid-theme", String(theme || "paper"));
       rendered += 1;

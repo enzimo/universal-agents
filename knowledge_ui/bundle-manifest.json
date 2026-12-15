@@ -22,7 +22,7 @@
     "assets/KaTeX_Size4-Regular.woff2": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0",
     "assets/KaTeX_Typewriter-Regular.woff2": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b",
     "assets/knowledge-app.css": "6e86167be484d5b4f65173cd6199ee575e6b0244a84680d25ac79875079e1154",
-    "assets/knowledge-app.js": "345aa392869dc1e4e7c5d10e946dbeefbbe24d38a3c65f9732ed53932366ab9f",
+    "assets/knowledge-app.js": "3c84e417e84cec388b2e09a01ca52f275733b163a2f4ad6ed492735e4265292d",
     "assets/mermaid-vendor.js": "e3b8f559ed0912f4aab1f84e82a8a4ed13556c043b44539f3f13d46e6a1f27c5",
     "assets/rolldown-runtime.js": "c6c5a7b0a25b84c6240d2a472914ca095c28fde4662f70f87f7372e9ee5f15d0",
     "assets/vendor-shared.js": "fc9dcc8cd016366744c0f4b4965d82e895704dfa63e1ed336655211a1d6e9e2f",
@@ -58,14 +58,14 @@
     "knowledge_ui/src/markdown/index.mjs": "6c9402fc314de7e37d0355e6f45ffa4636a5c9ae54437f7aed92c3543df3c6c3",
     "knowledge_ui/src/markdown/parser.mjs": "96b061b445c59a5c71a0aa4cf1e8505c2ef41e3c4c8faed995395e0b789927a6",
     "knowledge_ui/src/markdown/reader.mjs": "29050c09dd7aacb054063161e52c94898287265e141313b6c000902b4410b4b1",
-    "knowledge_ui/src/markdown/sanitizer.mjs": "8a98e2f74b700d45759e5d504666d20c5e5b74e0f6cec533f202ea3e5b7a45b1",
+    "knowledge_ui/src/markdown/sanitizer.mjs": "3f01de8d597fc6c9619f03f759e35b33362d2e7d3fff506e6d292eb5d5fde483",
     "knowledge_ui/src/markdown/toc.mjs": "11e5975831b6e99a4da8cea83e859b6b89efd5724dab3e83ec08cac788232298",
     "knowledge_ui/src/markdown/urls.mjs": "dd0881831d9332b1d8500a0dd0751a01356a3d4d1509eb24e16075726a909d8d",
     "knowledge_ui/src/markdown/wikilinks.mjs": "92b3799f0f8278e3a43c0278eaf0b5a40fcc8b9fa1a30d0a344034764b5dfdb9",
     "knowledge_ui/src/styles/workspace.css": "87aa909d81bb6228cc0359ec931e30a1fb52e92af111af6ccf3b752a17757c80",
     "knowledge_ui/src/workspace/preferences.mjs": "727c583b310c648c7f30dcb0c52562d696379e8644dd3b0803882f31a6af21de",
     "knowledge_ui/src/workspace/proposals.mjs": "db96c5a14049c296ecf778c9e0cb40b05e7bcdd562694dc8cec36b0235d343ff",
-    "knowledge_ui/src/workspace/renderRuntime.mjs": "0f1b1bf885cc12b40f9ba272f00cc57f2c3c5f644a7554d3f7872bd4d9b0719a",
+    "knowledge_ui/src/workspace/renderRuntime.mjs": "c432c726f3ee6044ea23109e5efa5608e79093fc6d229343fbbd55c6a7baf8b2",
     "knowledge_ui/vite.config.mjs": "4a4a75bf5073b47146b03e9c59b3043775f37d5fab9bca1d935d54a6dae00de9"
   }
 }

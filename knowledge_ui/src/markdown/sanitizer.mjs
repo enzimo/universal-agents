@@ -239,150 +239,6 @@ function stripLeadingBlankLines(text) {
   return idx === 0 ? text : text.slice(idx);
 }
 
-// Bound node-metadata cleanup passes so adversarial multi-layer nesting cannot cause
-// quadratic work; if unsafe `@{...}` blocks still survive after 4 linear passes, strip
-// all remaining `@{` markers in one linear sweep (C112, C113).
-const MAX_NODE_META_PASSES = 4;
-
-function stripAllNodeMetaMarkers(source) {
-  let out = "";
-  let cursor = 0;
-  while (cursor < source.length) {
-    const start = source.indexOf("@{", cursor);
-    if (start === -1) {
-      out += source.slice(cursor);
-      break;
-    }
-    let atStart = start;
-    while (atStart > cursor && source.charCodeAt(atStart - 1) === 64) {
-      atStart -= 1;
-    }
-    out += source.slice(cursor, atStart);
-    out += "{";
-    cursor = start + 2;
-  }
-  return out;
-}
-
-/**
- * Single O(n) pass over `source` that inspects EVERY `@{` independently using Mermaid's
- * exact flowchart lexer rule (a `"` opens a string ended by the next `"` with no backslash
- * escapes, and the block ends at the first `}` outside quotes — no brace depth counting).
- * Never stops at an unclosed `@{` and never skips nested `@{` inside kept ranges (C112).
- *
- * A `@{...}` block is unsafe if its body contains `img` (any case), a backslash escape
- * (e.g. `"\x69mg"`), or a YAML explicit-key `?` marker (F7, C109).
- */
-function stripMermaidNodeImagesPass(source, { dropPrecedingAt = false } = {}) {
-  if (!source.includes("@{")) return { text: source, changed: false };
-  const n = source.length;
-  let explicitQStart = null;
-  if (source.includes("?")) {
-    explicitQStart = new Uint8Array(n);
-    let atExplicitQPos = true;
-    for (let i = 0; i < n; i += 1) {
-      const ch = source[i];
-      if (ch === "?" && atExplicitQPos) {
-        explicitQStart[i] = 1;
-      }
-      if (ch === "\n" || ch === "," || ch === "{" || ch === ";") {
-        atExplicitQPos = true;
-      } else if (ch !== " " && ch !== "\t") {
-        atExplicitQPos = false;
-      }
-    }
-  }
-
-  let nextClose0 = -1;
-  let nextClose1 = -1;
-  let nextImgEnd = Infinity;
-  let nextBackslash = Infinity;
-  let nextExplicitQSpace = Infinity;
-  const unsafeRangesRev = [];
-
-  for (let i = n - 1; i >= 0; i -= 1) {
-    const code = source.charCodeAt(i);
-    if (code === 34) {
-      // '"' flips Mermaid's double-quoted string state with no backslash escaping.
-      const tmp = nextClose0;
-      nextClose0 = nextClose1;
-      nextClose1 = tmp;
-    } else if (code === 125) {
-      // '}' closes any `@{...}` block immediately when outside a double-quoted string.
-      nextClose0 = i;
-    } else if (code === 92) {
-      nextBackslash = i;
-    } else if (
-      (code === 105 || code === 73) &&
-      i + 2 < n &&
-      (source.charCodeAt(i + 1) === 109 || source.charCodeAt(i + 1) === 77) &&
-      (source.charCodeAt(i + 2) === 103 || source.charCodeAt(i + 2) === 71)
-    ) {
-      nextImgEnd = i + 3;
-    }
-    if (
-      explicitQStart !== null &&
-      explicitQStart[i] === 1 &&
-      i + 1 < n &&
-      /\s/.test(source[i + 1])
-    ) {
-      nextExplicitQSpace = i;
-    }
-
-    if (i >= 2 && source.charCodeAt(i - 2) === 64 && source.charCodeAt(i - 1) === 123) {
-      const end = nextClose0;
-      if (end !== -1) {
-        const isUnsafe =
-          nextImgEnd <= end ||
-          nextBackslash < end ||
-          nextExplicitQSpace < end ||
-          (explicitQStart !== null && end > i && explicitQStart[end - 1] === 1);
-        if (isUnsafe) {
-          let extStart = i - 2;
-          if (dropPrecedingAt) {
-            while (extStart > 0 && source.charCodeAt(extStart - 1) === 64) {
-              extStart -= 1;
-            }
-          }
-          unsafeRangesRev.push([extStart, end + 1]);
-        }
-      }
-    }
-  }
-
-  if (unsafeRangesRev.length === 0) return { text: source, changed: false };
-
-  unsafeRangesRev.reverse();
-  const parts = [];
-  let cursor = 0;
-  for (const [rangeStart, rangeEnd] of unsafeRangesRev) {
-    if (rangeStart > cursor) {
-      parts.push(source.slice(cursor, rangeStart));
-    }
-    if (rangeEnd > cursor) {
-      cursor = rangeEnd;
-    }
-  }
-  if (cursor < n) {
-    parts.push(source.slice(cursor));
-  }
-  return { text: parts.join(""), changed: true };
-}
-
-function stripMermaidNodeImages(source) {
-  let current = source;
-  for (let pass = 0; pass < MAX_NODE_META_PASSES; pass += 1) {
-    const { text, changed } = stripMermaidNodeImagesPass(current, {
-      dropPrecedingAt: pass > 0,
-    });
-    if (!changed || text === current) return text;
-    current = text;
-  }
-  const finalCheck = stripMermaidNodeImagesPass(current, { dropPrecedingAt: true });
-  if (!finalCheck.changed) return current;
-  return stripAllNodeMetaMarkers(finalCheck.text);
-}
-
 /**
  * Strips all `%%{...}%%` directives and any unclosed trailing `%%{...` (which Mermaid's
  * `directiveRegex` still applies) in a single O(n) pass, preventing nested markers such
@@ -507,12 +363,13 @@ function stripMermaidDirectives(source) {
 
 /**
  * Prepares a render-only copy of a Mermaid diagram by stripping `%%{...}%%`
- * and unclosed `%%{...` directives anywhere in the diagram in linear time,
+ * and unclosed `%%{...` directives anywhere in the diagram in linear time and
  * stripping the `config:` section (unquoted, quoted, or flow-style) from a
- * leading YAML front-matter block (keeping `title:` and other metadata), and
- * dropping Mermaid v11 `@{...}` node metadata blocks that may carry `img`
- * while leaving safe single-line and multi-line `@{...}` blocks untouched byte
- * for byte (C04, C58, C63, F7, C109, C112, C113). Never modifies stored Markdown.
+ * leading YAML front-matter block (keeping `title:` and other metadata)
+ * (C04, C58, C63, F7, C109, C112, C113, C114). Never modifies stored Markdown.
+ *
+ * Node image rejection is enforced authoritatively after Mermaid's own parser
+ * runs (`mermaidAPI.getDiagramFromText`) in `renderRuntime.mjs` (C114).
  */
 export function prepareMermaidSource(source) {
   let rest = stripMermaidDirectives(String(source ?? "").replace(/\r\n?/g, "\n"));
@@ -539,8 +396,13 @@ export function prepareMermaidSource(source) {
     }
     break;
   }
-  rest = stripMermaidNodeImages(rest);
-  return `${preservedFrontMatter}${rest.trim()}`.trim();
+  let prepared = `${preservedFrontMatter}${rest.trim()}`.trim();
+  // Guarantee no `%%{` directive can ever survive or be reassembled after all removals (C114).
+  const remainingDirective = prepared.indexOf("%%{");
+  if (remainingDirective !== -1) {
+    prepared = prepared.slice(0, remainingDirective).trim();
+  }
+  return prepared;
 }
 
 function sanitizeSvgAttributesHook(node) {
