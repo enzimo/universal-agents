@@ -565,7 +565,7 @@ async def handle_interrupted_turn(
         # deadline stop_task_execution(send_response=False)) archives immediately so
         # recovery sweeps never emit a duplicate cancelled result (C07).
         await cancel_task_tree_locally(
-    agent,
+            agent,
             task_info=task_info,
             reason=cancel_reason,
             signal_pending_subtasks=False,

@@ -35,6 +35,7 @@ Kept outside ``UniversalAgent``, whose size is capped
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -56,6 +57,8 @@ from custom_agents.pending_work_runtime import (
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_queue_safety import queued_parallel_lanes
 from runtime_hosting.agent_execution import MAIN_LANE
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -357,9 +360,7 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
             if callable(refresh):
                 await refresh()
             else:
-                import logging
-
-                logging.getLogger(__name__).warning(
+                _LOGGER.warning(
                     "Agent is missing _refresh_self_agent_state while finishing execution lane. "
                     "event=execution_lane_missing_refresh_hook lane=%s",
                     lane,

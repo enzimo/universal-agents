@@ -197,7 +197,7 @@ async def _turn(agent: Any, task_id: str, actions: list[Any]) -> Any:
     use_agent(agent, task_id)
     info = manager.get_task_info(task_id)
     return await turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+        agent,
         decision=StructuredAgentTurnDecision(actions=actions),
         incoming_content=info.task,
         incoming_header=info.header,

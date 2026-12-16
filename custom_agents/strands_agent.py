@@ -3785,7 +3785,7 @@ class UniversalAgent(BaseModel):
         elif isinstance(msg_content, Task):
             if msg_content.task_type is MessageMetaType.RESPONSE:
                 await task_message_runtime._handle_task_response(
-    self,
+                    self,
                     sub_task_response=msg_content,
                     msg_header=msg_header,
                     msg_meta=msg_meta,
@@ -3817,7 +3817,7 @@ class UniversalAgent(BaseModel):
                 )
         elif isinstance(msg_content, TaskQuery):
             await task_message_runtime._handle_task_query_message(
-    self,
+                self,
                 task_query_msg=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
@@ -3831,7 +3831,7 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, ToolSetupResultV1):
             await tool_setup_runtime.handle_tool_setup_result(
-    self,
+                self,
                 setup_result=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
@@ -3996,7 +3996,7 @@ class UniversalAgent(BaseModel):
                     )
                 action = self._turn_action_from_outbox_record(record)
                 await turn_action_outbox_runtime._execute_turn_action_with_recovery(
-    self,
+                    self,
                     batch_id=batch.batch_id,
                     record_id=record.action_id,
                     action=action,
@@ -4881,7 +4881,7 @@ class UniversalAgent(BaseModel):
                         f"cascade_to_subtasks={bool(control_instruction.cascade_to_subtasks)}"
                     )
                     task_info = await resolve_control_target_task_info(
-    self,
+                        self,
                         control_instruction=control_instruction,
                         msg_meta=msg_meta,
                     )
@@ -4893,7 +4893,7 @@ class UniversalAgent(BaseModel):
                             f"current_task_id={self.task_manager.current_task_id or 'none'}"
                         )
                         await send_control_status_response(
-    self,
+                            self,
                             msg_header=msg_header,
                             msg_meta=msg_meta,
                             status_text="No active task matched the stop request.",
@@ -4941,13 +4941,13 @@ class UniversalAgent(BaseModel):
                         or task_info.state == ProgressState.WAITING
                     )
                     result = await stop_task_execution(
-    self,
+                        self,
                         task_info=task_info,
                         reason=stop_reason,
                         cascade_to_subtasks=cascade_to_subtasks,
                     )
                     await send_control_status_response(
-    self,
+                        self,
                         msg_header=msg_header,
                         msg_meta=msg_meta,
                         status_text=(

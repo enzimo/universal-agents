@@ -149,7 +149,7 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
 
     result = asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=_final_answer("Here are the prices."),
             incoming_content=parent,
             incoming_header=info.header,
@@ -272,7 +272,7 @@ def _queue_agent(tmp_path, manager, turns, **agent_settings):
     async def process_llm_interaction(*, msg_content, msg_header, msg_meta):
         decision = await pending.pop(0)(agent, msg_content)
         return await turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision, incoming_content=msg_content, incoming_header=msg_header, incoming_meta=msg_meta
         )
 

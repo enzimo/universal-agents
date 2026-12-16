@@ -1290,7 +1290,7 @@ async def _next_due_subtask_timeout_threshold(
     timeout_seconds: float,
 ) -> Optional[float]:
     attempted = await _attempted_subtask_timeout_thresholds(
-    self,
+        self,
         parent_task_id=parent_task_id,
         subtask_id=subtask_info.task.task_id,
         cycle_started_at=cycle_started_at,
@@ -1591,7 +1591,7 @@ async def _recover_stalled_subtasks(self) -> None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
         threshold = await _next_due_subtask_timeout_threshold(
-    self,
+            self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             cycle_started_at=last_timestamp,
@@ -1621,7 +1621,7 @@ async def _recover_stalled_subtasks(self) -> None:
             continue
         now_ts = datetime.now(timezone.utc).isoformat()
         await _record_subtask_timeout_probe(
-    self,
+            self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             threshold=threshold,
@@ -1647,7 +1647,7 @@ async def _recover_stalled_subtasks(self) -> None:
             continue
         timeout_probe_ts = datetime.now(timezone.utc).isoformat()
         await _record_subtask_timeout_probe(
-    self,
+            self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             threshold=1.0,
@@ -1661,7 +1661,7 @@ async def _recover_stalled_subtasks(self) -> None:
         if _task_status_extends_subtask_wait(self, status):
             continue
         probe_summary = await _subtask_timeout_probe_summary(
-    self,
+            self,
             parent_task_id=parent_task_id,
             subtask_id=subtask_info.task.task_id,
             cycle_started_at=cycle_started_at,
@@ -1713,7 +1713,7 @@ async def _recover_stalled_subtasks(self) -> None:
                     recovered_any = True
                     continue
         await _fail_subtask_and_reconcile_parent(
-    self,
+            self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             error_message=(

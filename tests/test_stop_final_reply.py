@@ -100,7 +100,7 @@ async def test_explicit_stop_owns_the_reply_when_cleanup_is_late(agent, monkeypa
 async def test_agent_cancel_wrapper_passes_the_reply_choice_on(agent, send_response):
     info = agent.task_manager.get_task_info("request")
     result = await cancel_task_tree_locally(
-    agent,
+        agent,
         task_info=info, reason="stop", signal_pending_subtasks=False, send_response=send_response,
     )
     assert result["cancelled_task_count"] == 1

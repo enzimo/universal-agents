@@ -287,7 +287,7 @@ async def _create_subtask_request(
             f"[{self.id}] Cannot create subtask: No current parent task in progress."
         )
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="missing_current_parent",
             parent_task_id=None,
             candidate_task_id=None,
@@ -305,7 +305,7 @@ async def _create_subtask_request(
             f"[{self.id}] Cannot create subtask: Parent task info not found."
         )
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="parent_task_missing",
             parent_task_id=parent_task_id,
             candidate_task_id=None,
@@ -320,7 +320,7 @@ async def _create_subtask_request(
             f"[{self.id}] LLM output for subtask creation is not a Task object."
         )
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="invalid_llm_subtask_content",
             parent_task_id=parent_task_id,
             candidate_task_id=None,
@@ -376,7 +376,7 @@ async def _create_subtask_request(
         )
     except AttachmentSelectionError as exc:
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="attachment_selection_failed",
             parent_task_id=parent_task_id,
             candidate_task_id=sub_task_to_create.task_id,
@@ -405,7 +405,7 @@ async def _create_subtask_request(
         except AgentUnreachable as error:
             # It is this agent that cannot ask yet, not the worker that is gone.
             await _record_delegation_subtask_abort(
-    self,
+                self,
                 failure_phase=REQUESTER_CANNOT_ASK,
                 parent_task_id=parent_task_id,
                 candidate_task_id=sub_task_to_create.task_id,
@@ -419,7 +419,7 @@ async def _create_subtask_request(
         target_ok = await _verify_delegation_target(self, to_named_agent_type_from_llm, None)
     if not target_ok:
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="availability_verification_failed",
             parent_task_id=parent_task_id,
             candidate_task_id=sub_task_to_create.task_id,
@@ -449,7 +449,7 @@ async def _create_subtask_request(
     except RuntimeError as exc:
         self._logger.error(f"[{self.id}] Cannot create subtask: {exc}")
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="routing_validation_failed",
             parent_task_id=parent_task_id,
             candidate_task_id=sub_task_to_create.task_id,
@@ -501,7 +501,7 @@ async def _create_subtask_request(
     else:
         self._logger.error(f"[{self.id}] Failed to add subtask to TaskManager.")
         await _record_delegation_subtask_abort(
-    self,
+            self,
             failure_phase="task_manager_registration_failed",
             parent_task_id=parent_task_id,
             candidate_task_id=sub_task_to_create.task_id,

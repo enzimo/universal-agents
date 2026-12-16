@@ -1394,6 +1394,9 @@ async def _execute_turn_action_record(
     incoming_meta: MessageMeta,
     structured_output_details: Optional[Dict[str, Any]] = None,
 ) -> ContentType:
+    from custom_agents import delegation_runtime, subtask_watchdog_runtime
+    from custom_agents.sdk.strands import turn as llm_turn_runtime
+
     record = await self.task_manager.operations_runtime.run(
         self.task_manager.runtime_operations_coordinator.get_turn_action_record, record_id
     )
@@ -1423,8 +1426,6 @@ async def _execute_turn_action_record(
             increment_attempt=True,
         )
         task_id = action.task.task_id or record.source_task_id
-        from custom_agents import subtask_watchdog_runtime
-
         if (
             not task_id
             or not await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
@@ -1533,8 +1534,6 @@ async def _execute_turn_action_record(
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
     )
-    from custom_agents.sdk.strands import turn as llm_turn_runtime
-
     parsed_comms_snapshot = llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)
     if (
         isinstance(content, Task)
@@ -1661,8 +1660,6 @@ async def _execute_turn_action_record(
                             )
                         else:
                             resolved_delegated_attachments.append(cleaned_ref)
-                from custom_agents import delegation_runtime
-
                 task_info = await delegation_runtime._create_subtask_request(
                     self,
                     comms_message,
@@ -1673,8 +1670,6 @@ async def _execute_turn_action_record(
                 raise RuntimeError(
                     "Failed to register delegated subtask locally; aborting outbound dispatch."
                 )
-            from custom_agents import delegation_runtime
-
             content = delegation_runtime._task_request_transport_copy(task_info.task)
             header = task_info.header
             meta = task_info.meta
@@ -1922,8 +1917,6 @@ async def _execute_turn_action_record(
                             delivery_state=DELIVERY_STATE_NOTIFICATION_QUEUED,
                             delivery_via="runtime_notify_user",
                         )
-                    from custom_agents import subtask_watchdog_runtime
-
                     if await subtask_watchdog_runtime._prepare_local_task_finalization_before_dispatch(
                         self,
                         incoming_task=incoming_content,
@@ -2244,8 +2237,6 @@ async def _execute_turn_action_record(
                     self, header, routing_key, target_named_agent_type, target_agent_name
                 )
             else:
-                from custom_agents import delegation_runtime
-
                 if not await delegation_runtime._verify_delegation_target(self, target_named_agent_type, None):
                     raise RuntimeError(
                         "Delegated task was not published because its worker type is not "
@@ -2386,8 +2377,6 @@ async def _execute_turn_action_record(
             record_id,
             phase="post_publish_finalize",
         )
-        from custom_agents import subtask_watchdog_runtime
-
         await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
             self,
             task_id=local_finalization_task_id,
@@ -2579,7 +2568,7 @@ async def _execute_turn_action_with_recovery(
 ) -> ContentType:
     try:
         return await _execute_turn_action_record(
-    self,
+            self,
             record_id=record_id,
             action=action,
             incoming_content=incoming_content,
@@ -2596,7 +2585,7 @@ async def _execute_turn_action_with_recovery(
         if confirmed is not None:
             return confirmed
         await _schedule_turn_action_recovery(
-    self,
+            self,
             batch_id=batch_id,
             action_id=record_id,
             exc=exc,
@@ -2777,7 +2766,7 @@ async def _execute_turn_decision_outbox(
                 coordinator.update_batch_action_index, lease_id, record.action_index
             )
             result_content = await _execute_turn_action_with_recovery(
-    self,
+                self,
                 batch_id=batch.batch_id,
                 record_id=record.action_id,
                 action=action,

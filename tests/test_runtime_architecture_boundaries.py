@@ -2665,6 +2665,8 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "def test_sneaky(agent, lead, monkeypatch, delegation_runtime):\n"
         "    agent._cancel_task_tree_locally = lambda **kw: None\n"
         "    object.__setattr__(lead, '_probe_subtask_task_status', lambda **kw: None)\n"
+        "    fake = SimpleNamespace(_create_subtask_request=lambda **kw: None)\n"
+        "    stand_in_agent(_resolve_control_target_task_info=lambda **kw: None)\n"
         "    monkeypatch.setattr(delegation_runtime, '_verify_delegation_target', lambda *a: True)\n"
     )
     ua_test_hits = _find_removed_forwarder_test_plain_assignments(
@@ -2672,8 +2674,9 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "tests/test_sneaky.py",
         _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
         _UNIVERSAL_AGENT_RECEIVER_NAMES,
+        check_fake_kwargs=True,
     )
-    assert len(ua_test_hits) == 2
+    assert len(ua_test_hits) == 4
 
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
@@ -2867,13 +2870,37 @@ def _find_removed_forwarder_prod_violations(
     return violations
 
 
+_TEST_FAKE_CONSTRUCTOR_NAMES: frozenset[str] = frozenset(
+    {
+        "SimpleNamespace",
+        "Mock",
+        "MagicMock",
+        "AsyncMock",
+    }
+)
+
+
+def _is_test_fake_constructor_call(node: ast.Call) -> str | None:
+    if isinstance(node.func, ast.Name):
+        name = node.func.id
+    elif isinstance(node.func, ast.Attribute):
+        name = node.func.attr
+    else:
+        return None
+    if name in _TEST_FAKE_CONSTRUCTOR_NAMES or name.startswith("stand_in"):
+        return name
+    return None
+
+
 def _find_removed_forwarder_test_plain_assignments(
     tree: ast.AST,
     rel_path: str,
     removed_names: frozenset[str],
     receiver_names: frozenset[str],
+    *,
+    check_fake_kwargs: bool = False,
 ) -> list[str]:
-    """Flag plain attribute assignments or object.__setattr__ patches to removed forwarders in tests."""
+    """Flag plain attribute assignments, object.__setattr__ patches, or fake-constructor kwargs for removed forwarders."""
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -2898,6 +2925,14 @@ def _find_removed_forwarder_test_plain_assignments(
                 violations.append(
                     f"{rel_path}:{node.lineno} object.__setattr__({recv}, {node.args[1].value!r}, ...) patches removed forwarder"
                 )
+        elif check_fake_kwargs and isinstance(node, ast.Call):
+            ctor = _is_test_fake_constructor_call(node)
+            if ctor is not None:
+                for kw in node.keywords:
+                    if kw.arg and kw.arg in removed_names:
+                        violations.append(
+                            f"{rel_path}:{node.lineno} {ctor}({kw.arg}=...) stubs removed forwarder"
+                        )
     return violations
 
 
@@ -3076,7 +3111,11 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
         rel = path.relative_to(REPO_ROOT).as_posix()
         test_violations.extend(
             _find_removed_forwarder_test_plain_assignments(
-                _parsed_ast(path), rel, _REMOVED_UNIVERSAL_AGENT_FORWARDERS, _UNIVERSAL_AGENT_RECEIVER_NAMES
+                _parsed_ast(path),
+                rel,
+                _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+                _UNIVERSAL_AGENT_RECEIVER_NAMES,
+                check_fake_kwargs=True,
             )
         )
     assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(

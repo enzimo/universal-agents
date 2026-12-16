@@ -224,7 +224,7 @@ def test_a_schedule_action_never_replaces_a_stored_schedule(tmp_path: Path, stor
     with caplog.at_level(logging.WARNING):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=decision, incoming_content=task, incoming_header=header, incoming_meta=meta,
             )
         )

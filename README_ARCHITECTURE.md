@@ -4179,7 +4179,7 @@ whole read through `website_handlers.off_loop`, including the person's current
 membership, so slow identity or account storage cannot stop the other chats
 that share the gateway's event loop. The chat
 commands people are told to send (`/link`, `/accounts`, `/setup`, `/auth model
-me`) are named once in `secure_tools.chat_commands`, which the gateway, the
+me`) are named once in `ua_kernel.chat_commands`, which the gateway, the
 broker and the agents' runtime all build their hints from. Everything that
 picks or reports an account asks the same `TeamAccountSharing`: the broker's
 gate drops the team from a private tool's owners, the link form refuses the

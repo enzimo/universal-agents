@@ -203,7 +203,7 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     info = manager.get_task_info(parent.task_id)
     with pytest.raises(TurnActionRecoveryScheduled):
         await turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision, incoming_content=parent, incoming_header=info.header, incoming_meta=info.meta,
         )
     report_record = next(record for record in manager.execution_state.turn_action_outbox.values() if record.action_type == "delegate_task")

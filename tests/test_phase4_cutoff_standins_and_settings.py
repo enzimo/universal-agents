@@ -1559,7 +1559,7 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
 
     bind_task("parent-c11")
     await turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+        agent,
         decision=runtime_decision,
         incoming_content=parent_task,
         incoming_header=task_info.header,

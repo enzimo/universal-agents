@@ -179,7 +179,7 @@ def test_secure_credential_collection_blocks_later_same_turn_response(tmp_path, 
 
     result = asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=task_info.header,
@@ -373,7 +373,7 @@ def _delegate(agent, manager, parent, *, named_type, agent_name=None):
     )
     return asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=manager.get_task_info(parent.task_id).header,
@@ -517,7 +517,7 @@ def test_user_guided_timeout_resolution_terminalizes_affected_child(
 
     asyncio.run(
         task_message_runtime._handle_task_query_message(
-    agent,
+            agent,
             task_query_msg=response,
             incoming_msg_header=MessageHeader(from_agent_id="gateway"),
             incoming_msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
@@ -572,7 +572,7 @@ def test_delegation_outbox_defers_same_turn_terminal_response_until_child_return
 
     result = asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=task_info.header,
@@ -688,7 +688,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=info.header,
@@ -795,7 +795,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent_tq,
+                agent_tq,
                 decision=decision_tq,
                 incoming_content=incoming_query,
                 incoming_header=info_tq.header,
@@ -847,7 +847,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
 
     asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent_direct,
+            agent_direct,
             decision=decision_direct,
             incoming_content=incoming_result_direct,
             incoming_header=info_direct.header,
@@ -898,7 +898,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent_replay,
+                agent_replay,
                 decision=decision_replay,
                 incoming_content=incoming_result_replay,
                 incoming_header=info_replay.header,
@@ -983,7 +983,7 @@ def test_credential_and_signup_empty_parent_task_id_filled_without_anomaly(
 
     asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=info.header,
@@ -1068,7 +1068,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=info.header,
@@ -1260,7 +1260,7 @@ def test_worker_direct_delegation_to_specialist_is_rejected(tmp_path) -> None:
     with pytest.raises(RuntimeError, match="manager_escalation task to TeamArchitect"):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=runtime_decision,
                 incoming_content=parent,
                 incoming_header=task_info.header,
@@ -1297,7 +1297,7 @@ def test_publish_timeout_schedules_automatic_retry_without_model_reentry(
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=manager.get_task_info(parent.task_id).header,
@@ -1351,7 +1351,7 @@ def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
             turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=manager.get_task_info(parent.task_id).header,
@@ -1652,7 +1652,7 @@ def test_suppressed_memory_review_outbox_closes_protocol1_custody(
 
     asyncio.run(
         turn_action_outbox_runtime._execute_turn_decision_outbox(
-    agent,
+            agent,
             decision=decision,
             incoming_content=task,
             incoming_header=info.header,
