@@ -820,7 +820,9 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
     asyncio.run(_run())
 
 
-def test_task_steer_and_task_stop_authorization_refusals(tmp_path: Path) -> None:
+def test_task_steer_and_task_stop_authorization_refusals(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """A1 & A2: Unauthorized senders and wrong holders are refused with DeliveryRefused."""
 
     clock = _FakeClock(NOW)
@@ -916,16 +918,19 @@ def test_task_steer_and_task_stop_authorization_refusals(tmp_path: Path) -> None
             receiver_host_key="w2_id",
         )
         assert wire_steer_from_w1.verified.frame.kind == "task.steer"
-        with pytest.raises(DeliveryRefused) as exc_wire_steer_handler:
-            await coord_w2.handle_task_steer(
-                decode_task_steer(wire_steer_from_w1.verified),
-                wire_steer_from_w1.verified,
-                agent=worker_2,
-                team_custody_repo=env["custody_repo"],
-                team_id=TEAM,
-                blob_store=None,
-            )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="custom_agents.protocol1_control_work"):
+            with pytest.raises(DeliveryRefused) as exc_wire_steer_handler:
+                await coord_w2.handle_task_steer(
+                    decode_task_steer(wire_steer_from_w1.verified),
+                    wire_steer_from_w1.verified,
+                    agent=worker_2,
+                    team_custody_repo=env["custody_repo"],
+                    team_id=TEAM,
+                    blob_store=None,
+                )
         assert exc_wire_steer_handler.value.reason == "not_holder"
+        assert "event=holder_task_steer_unauthorized" in caplog.text
 
         # Non-lead non-requester agent invoking handle_task_steer on worker_2 -> DeliveryRefused("not_holder")!
         unauth_decoded_steer = DecodedTaskSteer(
@@ -949,16 +954,19 @@ def test_task_steer_and_task_stop_authorization_refusals(tmp_path: Path) -> None
             session=SimpleNamespace(agent_id="worker_1", role="worker"),
             authority=None,
         )
-        with pytest.raises(DeliveryRefused) as exc_unauth_steer:
-            await coord_w2.handle_task_steer(
-                unauth_decoded_steer,
-                unauth_steer_verified,
-                agent=worker_2,
-                team_custody_repo=env["custody_repo"],
-                team_id=TEAM,
-                blob_store=None,
-            )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="custom_agents.protocol1_control_work"):
+            with pytest.raises(DeliveryRefused) as exc_unauth_steer:
+                await coord_w2.handle_task_steer(
+                    unauth_decoded_steer,
+                    unauth_steer_verified,
+                    agent=worker_2,
+                    team_custody_repo=env["custody_repo"],
+                    team_id=TEAM,
+                    blob_store=None,
+                )
         assert exc_unauth_steer.value.reason == "not_holder"
+        assert "event=holder_task_steer_unauthorized" in caplog.text
 
         with pytest.raises(FrameRefused) as exc_wire_stop:
             lead_to_worker_delivery(
@@ -985,15 +993,18 @@ def test_task_steer_and_task_stop_authorization_refusals(tmp_path: Path) -> None
             sender_is_lead=False,
             expires_at=clock.now + timedelta(minutes=5),
         )
-        with pytest.raises(DeliveryRefused) as exc_unauth_stop:
-            await coord_w2.handle_task_stop(
-                unauth_decoded_stop,
-                unauth_steer_verified,
-                agent=worker_2,
-                team_custody_repo=env["custody_repo"],
-                team_id=TEAM,
-            )
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="custom_agents.protocol1_control_work"):
+            with pytest.raises(DeliveryRefused) as exc_unauth_stop:
+                await coord_w2.handle_task_stop(
+                    unauth_decoded_stop,
+                    unauth_steer_verified,
+                    agent=worker_2,
+                    team_custody_repo=env["custody_repo"],
+                    team_id=TEAM,
+                )
         assert exc_unauth_stop.value.reason == "not_holder"
+        assert "event=holder_task_stop_unauthorized" in caplog.text
 
         # EV-3: Duplicate task.steer (guidance -> duplicate_guidance, and hold/release replay dedup)
         # on the real holder via handle_control_delivery!

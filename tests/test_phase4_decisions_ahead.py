@@ -8,7 +8,6 @@ from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 from typing import Any, Optional
-import uuid
 
 import pytest
 from pydantic import ValidationError
@@ -52,7 +51,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
-from storage.config import SqliteStorageSettings, StorageSettings
+from storage.config import StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import (
@@ -74,19 +73,17 @@ from team_services.decisions_ahead import (
 )
 from team_services.people import CommandPerson, InstallActorCheck
 from team_services.schedules import ScheduleOperations
+from tests.shared_work_support import (
+    DummyTeamView as _DummyTeamView,
+    make_custody_request,
+    make_durable_delivery,
+    sqlite_settings as _sqlite_settings,
+    uuid7_like as _uuid7_like,
+)
 from tests.test_protocol1_trust_kernel import example_identity
 
 INSTALL_EX = "install_example"
 TEAM_EX = "team_example"
-
-
-def _sqlite_settings(tmp_path: Path, name: str) -> StorageSettings:
-    return StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / name)))
-
-
-def _uuid7_like() -> str:
-    raw = uuid.uuid4().hex
-    return f"{raw[0:8]}-{raw[8:12]}-7{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
 
 
 def _fake_delivery(
@@ -105,66 +102,125 @@ def _fake_delivery(
     now: Optional[datetime] = None,
 ) -> DurableDelivery:
     moment = now or datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
-    msg_id = _uuid7_like()
     session = (
         SimpleNamespace(agent_role=agent_role, agent_type="TeamArchitect" if agent_role == "lead" else "Worker")
         if agent_role is not None
         else None
     )
-    frame = SimpleNamespace(
-        message_id=msg_id,
-        kind=kind,
-        issuer=SimpleNamespace(runtime=issuer_runtime, agent=issuer_agent, session="sess_1" if issuer_agent else None),
-        audience=SimpleNamespace(installation=INSTALL_EX, team=TEAM_EX, target=audience_target, id=audience_id),
-        causation_id=causation_id,
-        idempotency_key=f"{kind}:{msg_id}",
-        issued_at=moment,
-        expires_at=None,
-    )
-    raw: dict[str, Any] = {"kind": kind, "message_id": msg_id, "body": body}
-    if authority is not None:
-        raw["authority"] = authority
-    verified = SimpleNamespace(
-        frame=frame,
-        raw=raw,
-        certificate=SimpleNamespace(roles=cert_roles, agent_types=("Worker",), connection_class="connected"),
-        session=session,
-        authority=None,
-    )
-    admission = ReplayAdmission(
-        receiver_scope=receiver_scope,
+    return make_durable_delivery(
         installation=INSTALL_EX,
-        runtime=issuer_runtime,
-        membership_epoch=1,
-        message_id=msg_id,
+        team_id=TEAM_EX,
         kind=kind,
-        frame_digest=f"digest:{msg_id}",
-        idempotency_key=f"{kind}:{msg_id}",
-        admitted_at_utc=moment,
-        keep_until_utc=moment + timedelta(days=7),
+        body=body,
+        now=moment,
+        issuer_runtime=issuer_runtime,
+        cert_roles=cert_roles,
+        issuer_agent=issuer_agent,
+        session=session,
+        raw_authority=authority,
+        audience_target=audience_target,
+        audience_id=audience_id,
+        receiver_scope=receiver_scope,
+        causation_id=causation_id,
+        issued_at_iso=False,
+        expires_hours=None,
     )
-    return DurableDelivery(
-        verified=verified,  # type: ignore[arg-type]
-        admission=admission,
-        message=SimpleNamespace(),
-        stored_at=moment,
-        arrived_on=f"ua.v1.{INSTALL_EX}.{TEAM_EX}.work.team",
+
+
+def _worker_delivery(
+    kind: str,
+    body: dict[str, Any],
+    *,
+    issuer_agent: str = "worker_1",
+    issuer_runtime: str = "rt_worker",
+    now: Optional[datetime] = None,
+    **extra: Any,
+) -> DurableDelivery:
+    return _fake_delivery(
+        kind=kind,
+        body=body,
+        cert_roles=("worker_host",),
+        issuer_runtime=issuer_runtime,
+        issuer_agent=issuer_agent,
+        agent_role="worker",
+        now=now,
+        **extra,
     )
 
 
-class _DummyTeamView:
-    def __init__(self) -> None:
-        self.startup_reconciled = True
-        self.synced: list[Any] = []
+def _custody_req(task_id: str, *, root_task_id: str, now: datetime, **extra: Any) -> NewTaskCustodyRequest:
+    extra.setdefault("origin", "delegation")
+    extra.setdefault("requester_id", "lead_1")
+    extra.setdefault("requester_target", "agent")
+    extra.setdefault("target_kind", "pool")
+    extra.setdefault("target_id", "Researcher")
+    extra.setdefault("dispatch_message_id", _uuid7_like())
+    return make_custody_request(team_id=TEAM_EX, task_id=task_id, root_task_id=root_task_id, now=now, **extra)
 
-    async def sync_record(self, record: Any, *, now: datetime) -> None:
-        self.synced.append((record.task_id, record.state))
 
-    async def reconcile_startup(self, *, now: datetime) -> None:
-        self.startup_reconciled = True
+def _claim_worker(
+    repo: TeamCustodyRepository,
+    task_id: str,
+    *,
+    agent_id: str = "worker_sched_1",
+    runtime_id: str = "rt_worker",
+    agent_type: str = "Researcher",
+    now: datetime,
+    session_id: Optional[str] = None,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "team_id": TEAM_EX,
+        "task_id": task_id,
+        "claimant_agent_id": agent_id,
+        "claimant_runtime_id": runtime_id,
+        "claimant_agent_type": agent_type,
+        "claimant_roles": frozenset({"worker_host"}),
+        "claimant_agent_types": frozenset({agent_type}),
+        "claimant_session_role": "worker",
+        "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        "now": now,
+    }
+    if session_id is not None:
+        kwargs["claimant_session_id"] = session_id
+    return repo.process_claim(**kwargs)
 
-    async def flush_dirty_and_expired(self, *, now: datetime) -> None:
-        return None
+
+def _lead_delivery(
+    kind: str,
+    body: dict[str, Any],
+    *,
+    now: Optional[datetime] = None,
+    **extra: Any,
+) -> DurableDelivery:
+    return _fake_delivery(
+        kind=kind,
+        body=body,
+        cert_roles=("lead_host",),
+        issuer_runtime="rt_lead",
+        issuer_agent="lead_1",
+        agent_role="lead",
+        now=now,
+        **extra,
+    )
+
+
+def _text_result_body(
+    task_id: str,
+    text: str,
+    *,
+    sequence: int = 1,
+    custody_token: int = 1,
+    state: str = "completed",
+) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "sequence": sequence,
+        "outcome": {
+            "state": state,
+            "custody_token": custody_token,
+            "answer": {"form": "text", "text": text},
+        },
+    }
 
 
 # -- A3.1: Validation, persistence, and lead delegation support ----------------
@@ -555,25 +611,19 @@ def _seed_root_and_subtask(
     conversation_id: str = "conv_1",
 ) -> None:
     repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=root_task_id,
+        _custody_req(
+            root_task_id,
             root_task_id=root_task_id,
-            parent_task_id=None,
+            now=now,
             request_id=f"req_{root_task_id}",
-            task_number=1,
             origin="person_request",
             requester_id="web",
             requester_target="edge",
             target_kind="agent",
             target_id="lead_1",
             dispatch_message_id=f"msg_{root_task_id}",
-            authority_token=None,
             person_ref="p_alice",
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=None,
-            now=now,
             delivery_ref=delivery_ref,
             conversation_id=conversation_id,
         )
@@ -591,40 +641,20 @@ def _seed_root_and_subtask(
         now=now,
     )
     repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=subtask_id,
+        _custody_req(
+            subtask_id,
             root_task_id=root_task_id,
+            now=now,
             parent_task_id=root_task_id,
             request_id=f"req_{root_task_id}",
             task_number=2,
-            origin="delegation",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
-            target_id="Researcher",
             dispatch_message_id=f"msg_{subtask_id}",
-            authority_token=None,
             person_ref="p_alice",
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=None,
-            now=now,
             decisions_ahead_json=serialize_decisions_ahead(decisions or []),
         )
     )
-    repo.process_claim(
-        team_id=TEAM_EX,
-        task_id=subtask_id,
-        claimant_agent_id="worker_1",
-        claimant_runtime_id="rt_worker",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=now,
-    )
+    _claim_worker(repo, subtask_id, now=now, agent_id="worker_1")
 
 
 @pytest.mark.asyncio
@@ -640,24 +670,8 @@ async def test_forward_result_to_person_atomically_closes_root_forwards_verbatim
     )
 
     # 1. Text answer forwarded verbatim with forwarded_from_task_id & note + ledger.fact emitted.
-    worker_result_body = {
-        "task_id": "sub_1",
-        "sequence": 1,
-        "outcome": {
-            "state": "completed",
-            "custody_token": 1,
-            "answer": {"form": "text", "text": "Travel 40%, software 30%, other 30%."},
-        },
-    }
-    res_delivery = _fake_delivery(
-        kind="task.result",
-        body=worker_result_body,
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
-        issuer_agent="worker_1",
-        agent_role="worker",
-        now=now,
-    )
+    worker_result_body = _text_result_body("sub_1", "Travel 40%, software 30%, other 30%.")
+    res_delivery = _worker_delivery("task.result", worker_result_body, now=now)
     status = await svc.handle_task_result_copy(res_delivery)
     assert status is ReplayStatus.NEW
 
@@ -707,21 +721,9 @@ async def test_forward_result_to_person_atomically_closes_root_forwards_verbatim
     # (zero second publish, zero former-holder rows, holder kept intact; C02).
     count_before_late = len(published)
     late_status = await svc.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
-                "task_id": "root_1",
-                "sequence": 2,
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "text", "text": "Duplicate lead reply"},
-                },
-            },
-            cert_roles=("lead_host",),
-            issuer_runtime="rt_lead",
-            issuer_agent="lead_1",
-            agent_role="lead",
+        _lead_delivery(
+            "task.result",
+            _text_result_body("root_1", "Duplicate lead reply", sequence=2),
             now=now,
         )
     )
@@ -733,21 +735,9 @@ async def test_forward_result_to_person_atomically_closes_root_forwards_verbatim
     # Non-matching custody token on the closed root is still refused with task_closed.
     with pytest.raises(DeliveryRefused) as lead_exc:
         await svc.handle_task_result_copy(
-            _fake_delivery(
-                kind="task.result",
-                body={
-                    "task_id": "root_1",
-                    "sequence": 3,
-                    "outcome": {
-                        "state": "completed",
-                        "custody_token": 99,
-                        "answer": {"form": "text", "text": "Wrong token duplicate"},
-                    },
-                },
-                cert_roles=("lead_host",),
-                issuer_runtime="rt_lead",
-                issuer_agent="lead_1",
-                agent_role="lead",
+            _lead_delivery(
+                "task.result",
+                _text_result_body("root_1", "Wrong token duplicate", sequence=3, custody_token=99),
                 now=now,
             )
         )
@@ -785,9 +775,9 @@ async def test_forward_result_to_person_preserves_file_answer_artifacts_and_part
         "caption": "Monthly breakdown",
     }
     await svc.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
+        _worker_delivery(
+            "task.result",
+            {
                 "task_id": "sub_file",
                 "sequence": 1,
                 "outcome": {
@@ -798,10 +788,6 @@ async def test_forward_result_to_person_preserves_file_answer_artifacts_and_part
                     "artifacts": [artifact_blob],
                 },
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
             now=now,
         )
     )
@@ -834,43 +820,23 @@ async def test_forward_result_c01_guards_leave_root_open_for_lead_when_sibling_o
         decisions=[{"decision_id": "da_s1", "kind": DECISION_FORWARD_RESULT}],
     )
     repo1.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id="sub_s2",
+        _custody_req(
+            "sub_s2",
             root_task_id="root_s",
+            now=now,
             parent_task_id="root_s",
             request_id="req_root_s",
             task_number=3,
-            origin="delegation",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
             target_id="Writer",
             dispatch_message_id="msg_sub_s2",
-            authority_token=None,
             person_ref="p_alice",
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=None,
-            now=now,
         )
     )
     await svc1.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
-                "task_id": "sub_s1",
-                "sequence": 1,
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "text", "text": "Part 1 done"},
-                },
-            },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
+        _worker_delivery(
+            "task.result",
+            _text_result_body("sub_s1", "Part 1 done"),
             now=now,
         )
     )
@@ -890,21 +856,9 @@ async def test_forward_result_c01_guards_leave_root_open_for_lead_when_sibling_o
     await svc2.stop_task_from_service("root_stop", stop_id="stop_1", now=now)
     pub2.clear()
     await svc2.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
-                "task_id": "sub_stop",
-                "sequence": 1,
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "text", "text": "Done"},
-                },
-            },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
+        _worker_delivery(
+            "task.result",
+            _text_result_body("sub_stop", "Done"),
             now=now,
         )
     )
@@ -928,21 +882,9 @@ async def test_forward_result_c01_guards_leave_root_open_for_lead_when_sibling_o
         )
         conn.commit()
     await svc3.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
-                "task_id": "sub_pause",
-                "sequence": 1,
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "text", "text": "Done"},
-                },
-            },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
+        _worker_delivery(
+            "task.result",
+            _text_result_body("sub_pause", "Done"),
             now=now,
         )
     )
@@ -967,19 +909,15 @@ async def test_forward_progress_to_person_emits_person_notify_and_skips_when_roo
 
     # Active root -> emits person.notify(reason.code="delegated_work_progress") + ledger.fact.
     await svc.handle_task_progress_copy(
-        _fake_delivery(
-            kind="task.progress",
-            body={
+        _worker_delivery(
+            "task.progress",
+            {
                 "task_id": "sub_p",
                 "sequence": 2,
                 "custody_token": 1,
                 "state": "working",
                 "status": "Analyzing 2026 invoices (50%)",
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
             now=now,
         )
     )
@@ -1017,19 +955,15 @@ async def test_forward_progress_to_person_emits_person_notify_and_skips_when_roo
     )
     published.clear()
     await svc.handle_task_progress_copy(
-        _fake_delivery(
-            kind="task.progress",
-            body={
+        _worker_delivery(
+            "task.progress",
+            {
                 "task_id": "sub_p",
                 "sequence": 3,
                 "custody_token": 1,
                 "state": "working",
                 "status": "Finishing up",
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
             now=now,
         )
     )
@@ -1263,34 +1197,18 @@ async def test_c23_result_first_race_defers_until_team_services_verdict_then_clo
         return bridge, manager, admitted
 
     def _worker_result_deliveries(sub_tid: str, text: str) -> tuple[DurableDelivery, DurableDelivery]:
-        body = {
-            "task_id": sub_tid,
-            "sequence": 1,
-            "outcome": {
-                "state": "completed",
-                "custody_token": 1,
-                "answer": {"form": "text", "text": text},
-            },
-        }
-        lead_d = _fake_delivery(
-            kind="task.result",
-            body=body,
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
+        body = _text_result_body(sub_tid, text)
+        lead_d = _worker_delivery(
+            "task.result",
+            body,
             audience_target="agent",
             audience_id="lead_1",
             receiver_scope="agent:lead_1",
             now=clock_state[0],
         )
-        team_d = _fake_delivery(
-            kind="task.result",
-            body=body,
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
-            issuer_agent="worker_1",
-            agent_role="worker",
+        team_d = _worker_delivery(
+            "task.result",
+            body,
             audience_target="team_services",
             audience_id=TEAM_EX,
             receiver_scope="team_services:work.team",
@@ -1335,25 +1253,17 @@ async def test_c23_result_first_race_defers_until_team_services_verdict_then_clo
         decisions=[{"decision_id": "da_race_2", "kind": DECISION_FORWARD_RESULT}],
     )
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id="sub_race_2b",
+        _custody_req(
+            "sub_race_2b",
             root_task_id="root_race_2",
+            now=clock_state[0],
             parent_task_id="root_race_2",
             request_id="req_root_race_2",
             task_number=3,
-            origin="delegation",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
             target_id="Writer",
             dispatch_message_id="msg_sub_race_2b",
-            authority_token=None,
             person_ref="p_alice",
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=None,
-            now=clock_state[0],
         )
     )
     bridge2, mgr2, admitted2 = _build_lead_bridge("lead_race2.db", "root_race_2", "sub_race_2a")
@@ -1606,57 +1516,34 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     # Case A: Edge-replying schedule_run -> ZERO duplicate forwards from team_services!
     edge_run_id = "sched_run_edge_1"
     repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=edge_run_id,
+        _custody_req(
+            edge_run_id,
             root_task_id=edge_run_id,
-            parent_task_id=None,
+            now=now,
             request_id="req_sched_edge",
-            task_number=1,
             origin="schedule_run",
             requester_id="edge_main",
             requester_target="edge",
-            target_kind="pool",
-            target_id="Researcher",
-            dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
             schedule_id=sched.schedule_id,
-            objective_id=None,
             delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
             conversation_id="conv_sched_edge",
             copy_expires_at=now + timedelta(days=7),
-            now=now,
             decisions_ahead_json=decisions_json,
         )
     )
-    repo.process_claim(
-        team_id=TEAM_EX,
-        task_id=edge_run_id,
-        claimant_agent_id="worker_sched_edge",
-        claimant_runtime_id="rt_worker",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        claimant_session_id="sess_we",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=now,
-    )
+    _claim_worker(repo, edge_run_id, now=now, agent_id="worker_sched_edge", session_id="sess_we")
     await custody_svc.handle_task_progress_copy(
-        _fake_delivery(
-            kind="task.progress",
-            body={"task_id": edge_run_id, "custody_token": 1, "state": "working", "status": "Working", "sequence": 1},
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
+        _worker_delivery(
+            "task.progress",
+            {"task_id": edge_run_id, "custody_token": 1, "state": "working", "status": "Working", "sequence": 1},
             issuer_agent="worker_sched_edge",
-            agent_role="worker",
         )
     )
     await custody_svc.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
+        _worker_delivery(
+            "task.result",
+            {
                 "task_id": edge_run_id,
                 "outcome": {
                     "state": "completed",
@@ -1666,10 +1553,7 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
                     "sequence": 2,
                 },
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
             issuer_agent="worker_sched_edge",
-            agent_role="worker",
         )
     )
     assert published == [], "C35: edge-replying schedule_run must not emit duplicate forwards"
@@ -1678,60 +1562,35 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     # forwards progress + result ONCE to edge_main and sends ledger.fact(decision_ahead_used) to lead_1 (NOT worker)!
     lead_run_id = "sched_run_lead_1"
     repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=lead_run_id,
+        _custody_req(
+            lead_run_id,
             root_task_id=lead_run_id,
-            parent_task_id=None,
+            now=now,
             request_id="req_sched_lead",
-            task_number=1,
             origin="schedule_run",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
-            target_id="Researcher",
-            dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
             schedule_id=sched.schedule_id,
-            objective_id=None,
             delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
             conversation_id="conv_sched_lead",
             copy_expires_at=now + timedelta(days=7),
-            now=now,
             decisions_ahead_json=decisions_json,
         )
     )
-    claim = repo.process_claim(
-        team_id=TEAM_EX,
-        task_id=lead_run_id,
-        claimant_agent_id="worker_sched_1",
-        claimant_runtime_id="rt_worker",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=now,
-    )
+    claim = _claim_worker(repo, lead_run_id, now=now, session_id="sess_w1")
     assert claim.record is not None and claim.record.custody_token == 1
 
     # Progress update -> forwards person.notify to edge_main and ledger.fact to lead_1!
     await custody_svc.handle_task_progress_copy(
-        _fake_delivery(
-            kind="task.progress",
-            body={
+        _worker_delivery(
+            "task.progress",
+            {
                 "task_id": lead_run_id,
                 "custody_token": 1,
                 "state": "working",
                 "status": "Collecting nightly metrics",
                 "sequence": 1,
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
             issuer_agent="worker_sched_1",
-            agent_role="worker",
         )
     )
     prog_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
@@ -1757,9 +1616,9 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     # Result -> forwards task.result to edge_main and ledger.fact(decision_ahead_used) to lead_1 (NOT worker)!
     published.clear()
     await custody_svc.handle_task_result_copy(
-        _fake_delivery(
-            kind="task.result",
-            body={
+        _worker_delivery(
+            "task.result",
+            {
                 "task_id": lead_run_id,
                 "outcome": {
                     "state": "completed",
@@ -1769,10 +1628,7 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
                     "sequence": 2,
                 },
             },
-            cert_roles=("worker_host",),
-            issuer_runtime="rt_worker",
             issuer_agent="worker_sched_1",
-            agent_role="worker",
         )
     )
     res_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
@@ -1814,43 +1670,21 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
 
     run_id = "sched_run_lead_c45"
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=run_id,
+        _custody_req(
+            run_id,
             root_task_id=run_id,
-            parent_task_id=None,
+            now=now,
             request_id="req_sched_c45",
-            task_number=1,
             origin="schedule_run",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
-            target_id="Researcher",
-            dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
             schedule_id="sched_c45",
-            objective_id=None,
             delivery_ref="dr_0123456789abcdef_c45",
             conversation_id="conv_sched_c45",
             copy_expires_at=now + timedelta(days=7),
-            now=now,
             decisions_ahead_json=json.dumps([{"decision_id": "da_c45_res", "kind": DECISION_FORWARD_RESULT}]),
         )
     )
-    custody_repo.process_claim(
-        team_id=TEAM_EX,
-        task_id=run_id,
-        claimant_agent_id="worker_sched_1",
-        claimant_runtime_id="rt_worker",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=now,
-    )
+    _claim_worker(custody_repo, run_id, now=now, session_id="sess_w1")
 
     manager = TaskManager(storage_settings=settings)
     admitted: list[Any] = []
@@ -1885,34 +1719,20 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
     )
     agent._protocol1_work_bridge = bridge
 
-    result_body = {
-        "task_id": run_id,
-        "sequence": 1,
-        "outcome": {
-            "state": "completed",
-            "custody_token": 1,
-            "answer": {"form": "text", "text": "Nightly report complete."},
-        },
-    }
-    lead_delivery = _fake_delivery(
-        kind="task.result",
-        body=result_body,
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
+    result_body = _text_result_body(run_id, "Nightly report complete.")
+    lead_delivery = _worker_delivery(
+        "task.result",
+        result_body,
         issuer_agent="worker_sched_1",
-        agent_role="worker",
         audience_target="agent",
         audience_id="lead_1",
         receiver_scope="agent:lead_1",
         now=now,
     )
-    team_delivery = _fake_delivery(
-        kind="task.result",
-        body=result_body,
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
+    team_delivery = _worker_delivery(
+        "task.result",
+        result_body,
         issuer_agent="worker_sched_1",
-        agent_role="worker",
         audience_target="team_services",
         audience_id=TEAM_EX,
         receiver_scope="team_services:work.team",
@@ -1962,43 +1782,20 @@ async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted
 
     run_id = "sched_run_declined_f3"
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=run_id,
+        _custody_req(
+            run_id,
             root_task_id=run_id,
-            parent_task_id=None,
+            now=now,
             request_id="req_sched_f3",
-            task_number=1,
             origin="schedule_run",
-            requester_id="lead_1",
-            requester_target="agent",
-            target_kind="pool",
-            target_id="Researcher",
-            dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
             schedule_id="sched_f3",
-            objective_id=None,
-            delivery_ref=None,  # Missing delivery_ref -> team_services MUST decline forwarding!
             conversation_id="conv_sched_f3",
             copy_expires_at=now + timedelta(days=7),
-            now=now,
             decisions_ahead_json=json.dumps([{"decision_id": "da_f3_res", "kind": DECISION_FORWARD_RESULT}]),
         )
     )
-    custody_repo.process_claim(
-        team_id=TEAM_EX,
-        task_id=run_id,
-        claimant_agent_id="worker_sched_1",
-        claimant_runtime_id="rt_worker",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=now,
-    )
+    _claim_worker(custody_repo, run_id, now=now, session_id="sess_w1")
 
     manager = TaskManager(storage_settings=settings)
     admitted: list[Any] = []
@@ -2033,34 +1830,20 @@ async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted
     )
     agent._protocol1_work_bridge = bridge
 
-    result_body = {
-        "task_id": run_id,
-        "sequence": 1,
-        "outcome": {
-            "state": "completed",
-            "custody_token": 1,
-            "answer": {"form": "text", "text": "Fallback report for lead."},
-        },
-    }
-    team_delivery = _fake_delivery(
-        kind="task.result",
-        body=result_body,
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
+    result_body = _text_result_body(run_id, "Fallback report for lead.")
+    team_delivery = _worker_delivery(
+        "task.result",
+        result_body,
         issuer_agent="worker_sched_1",
-        agent_role="worker",
         audience_target="team_services",
         audience_id=TEAM_EX,
         receiver_scope="team_services:work.team",
         now=now,
     )
-    lead_delivery = _fake_delivery(
-        kind="task.result",
-        body=result_body,
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
+    lead_delivery = _worker_delivery(
+        "task.result",
+        result_body,
         issuer_agent="worker_sched_1",
-        agent_role="worker",
         audience_target="agent",
         audience_id="lead_1",
         receiver_scope="agent:lead_1",

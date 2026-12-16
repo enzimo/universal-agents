@@ -15,7 +15,7 @@ import pytest
 from referencing import Registry, Resource
 
 from access_control.people_directory import PeopleDirectory
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.enums import ObjectiveHorizon, ObjectivePriority, ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord
 from custom_messages.wire.encoding import format_timestamp
@@ -23,7 +23,7 @@ from custom_messages.wire.models import TeamViewStateAdapter
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
-from storage.config import SqliteStorageSettings, StorageSettings
+from storage.config import StorageSettings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
 from storage.objective_repository import create_objective_repository
 from storage.plan_repository import create_plan_repository
@@ -52,6 +52,11 @@ from tests.test_protocol1_durable_receiver import (
     _build_trust_and_hosts,
     _FakeClock,
     example_identity,
+)
+from tests.shared_work_support import (
+    make_custody_request,
+    make_team_person,
+    sqlite_settings,
 )
 from tests.protocol1_custody_support import (
     WatchableJetStream as _WatchableJetStream,
@@ -160,9 +165,48 @@ class _CountingWatchableStateRecords(_WatchableStateRecords):
 
 
 def _make_storage(tmp_path: Path) -> StorageSettings:
-    return StorageSettings(
-        backend="sqlite",
-        sqlite=SqliteStorageSettings(path=str(tmp_path / "team.db")),
+    return sqlite_settings(tmp_path, "team.db")
+
+
+def _custody_req(
+    task_id: str,
+    *,
+    root_task_id: Optional[str] = None,
+    request_id: str,
+    dispatch_message_id: str,
+    person_ref: Optional[str] = _PERSON_ALICE_REF,
+    parent_task_id: Optional[str] = None,
+    task_number: int = 1,
+    origin: str = "person_request",
+    requester_id: str = "gateway-1",
+    requester_target: str = "edge",
+    target_kind: str = "agent",
+    target_id: str = "lead_1",
+    schedule_id: Optional[str] = None,
+    objective_id: Optional[str] = None,
+    now: datetime = NOW,
+    copy_expires_at: Optional[datetime] = None,
+    **extra: Any,
+) -> NewTaskCustodyRequest:
+    return make_custody_request(
+        team_id=TEAM,
+        task_id=task_id,
+        root_task_id=task_id if root_task_id is None else root_task_id,
+        parent_task_id=parent_task_id,
+        request_id=request_id,
+        task_number=task_number,
+        origin=origin,
+        requester_id=requester_id,
+        requester_target=requester_target,
+        target_kind=target_kind,
+        target_id=target_id,
+        dispatch_message_id=dispatch_message_id,
+        person_ref=person_ref,
+        schedule_id=schedule_id,
+        objective_id=objective_id,
+        copy_expires_at=NOW + timedelta(hours=1) if copy_expires_at is None else copy_expires_at,
+        now=now,
+        **extra,
     )
 
 
@@ -170,20 +214,16 @@ def _seed_people(access_repo: AccessRepository, *, now: datetime) -> PeopleDirec
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
-                standing=PersonStanding.ACTIVE,
-                roles=["member"],
                 display_name="Alice",
                 person_ref=_PERSON_ALICE_REF,
                 changed_at_utc=now,
             ),
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_BOB_ID,
-                standing=PersonStanding.ACTIVE,
-                roles=["member"],
                 display_name="Bob",
                 person_ref=_PERSON_BOB_REF,
                 changed_at_utc=now,
@@ -334,25 +374,11 @@ async def test_all_five_entries_valid_against_schema_and_trust_store(tmp_path: P
     team_agents.set_live(worker, notify=False)
 
     _st, req_rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_root_1",
-            root_task_id="task_root_1",
-            parent_task_id=None,
+        _custody_req(
+            "task_root_1",
             request_id="req_alpha_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_stable_1",
             dispatch_message_id="01950000-0000-7000-8000-000000000001",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
+            target_id="lead_stable_1",
         )
     )
     assert req_rec is not None
@@ -486,25 +512,8 @@ async def test_request_lifecycle_states_and_delete_when_last_task_closes(tmp_pat
     custody_repo: TeamCustodyRepository = env["custody_repo"]
 
     _st, root_rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="root_req_1",
-            root_task_id="root_req_1",
-            parent_task_id=None,
-            request_id="req_lifecycle_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000010",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
+        _custody_req(
+            "root_req_1", request_id="req_lifecycle_1", dispatch_message_id="01950000-0000-7000-8000-000000000010"
         )
     )
     assert root_rec is not None
@@ -690,25 +699,11 @@ async def test_person_departure_deletes_request_and_objective_entries_only_for_d
         ("task_bob", "req_bob", _PERSON_BOB_REF),
     ):
         _st, rec, _ch = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=task_id,
-                root_task_id=task_id,
-                parent_task_id=None,
+            _custody_req(
+                task_id,
                 request_id=req_id,
-                task_number=1,
-                origin="person_request",
-                requester_id="gateway-1",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead_1",
                 dispatch_message_id=f"01950000-0000-7000-8000-0000000000{len(task_id):02d}",
-                authority_token=None,
                 person_ref=person_ref,
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
         assert rec is not None
@@ -728,7 +723,7 @@ async def test_person_departure_deletes_request_and_objective_entries_only_for_d
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
                 standing=PersonStanding.DISABLED,
@@ -737,11 +732,9 @@ async def test_person_departure_deletes_request_and_objective_entries_only_for_d
                 person_ref=_PERSON_ALICE_REF,
                 changed_at_utc=NOW + timedelta(seconds=5),
             ),
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_BOB_ID,
-                standing=PersonStanding.ACTIVE,
-                roles=["member"],
                 display_name="Bob",
                 person_ref=_PERSON_BOB_REF,
                 changed_at_utc=NOW,
@@ -856,16 +849,14 @@ async def test_startup_reconciliation_cleans_stale_and_departed_keys_across_all_
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
-                standing=PersonStanding.ACTIVE,
-                roles=["member"],
                 display_name="Alice",
                 person_ref=_PERSON_ALICE_REF,
                 changed_at_utc=NOW,
             ),
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_BOB_ID,
                 standing=PersonStanding.REMOVED,
@@ -886,26 +877,7 @@ async def test_startup_reconciliation_cleans_stale_and_departed_keys_across_all_
     # One live agent and one open request/task for Alice.
     team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", is_lead=True, state="idle"), notify=False)
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_live_1",
-            root_task_id="task_live_1",
-            parent_task_id=None,
-            request_id="req_live_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000099",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
-        )
+        _custody_req("task_live_1", request_id="req_live_1", dispatch_message_id="01950000-0000-7000-8000-000000000099")
     )
 
     published, deleted = await writer.reconcile_all(now=NOW + timedelta(seconds=2))
@@ -936,25 +908,15 @@ async def test_run_loop_roster_listener_reader_stopped_and_request_closing_and_s
 
     # System work (person_ref=None) must NOT emit an invalid request entry.
     _st, sys_rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="sys_task_1",
-            root_task_id="sys_task_1",
-            parent_task_id=None,
+        _custody_req(
+            "sys_task_1",
             request_id="sys_req_1",
-            task_number=1,
+            dispatch_message_id="01950000-0000-7000-8000-000000000077",
             origin="system_work",
             requester_id="scheduler-1",
             requester_target="agent",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000077",
-            authority_token=None,
             person_ref=None,
             schedule_id="sched_1",
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
         )
     )
     assert sys_rec is not None
@@ -963,25 +925,8 @@ async def test_run_loop_roster_listener_reader_stopped_and_request_closing_and_s
 
     # Claimed task with stop_requested transitions request entry to "closing".
     _st, root_rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="closing_task_1",
-            root_task_id="closing_task_1",
-            parent_task_id=None,
-            request_id="req_closing_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000078",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
+        _custody_req(
+            "closing_task_1", request_id="req_closing_1", dispatch_message_id="01950000-0000-7000-8000-000000000078"
         )
     )
     assert root_rec is not None
@@ -1050,26 +995,7 @@ async def test_c18_objective_startup_fault_isolated_from_task_mirror_and_no_doub
     objective_repo = env["objective_repo"]
 
     _st, task_rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c18_1",
-            root_task_id="task_c18_1",
-            parent_task_id=None,
-            request_id="req_c18_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000181",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
-        )
+        _custody_req("task_c18_1", request_id="req_c18_1", dispatch_message_id="01950000-0000-7000-8000-000000000181")
     )
     assert task_rec is not None
     objective_repo.insert_objective(_make_objective("obj_c18_1", owner_canonical_user_id=_PERSON_ALICE_ID))
@@ -1108,24 +1034,10 @@ async def test_c18_objective_startup_fault_isolated_from_task_mirror_and_no_doub
 
     # Subsequent custody upkeep flushes dirty task rows cleanly without forcing task re-writes or raising.
     _st, task_rec2, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c18_2",
-            root_task_id="task_c18_2",
-            parent_task_id=None,
+        _custody_req(
+            "task_c18_2",
             request_id="req_c18_2",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
             dispatch_message_id="01950000-0000-7000-8000-000000000182",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
             now=NOW + timedelta(seconds=1),
         )
     )
@@ -1218,26 +1130,7 @@ async def test_c20_last_sequences_pops_non_roster_deletes_and_retains_roster_key
 
     # Task & request write + delete pop sequence memory.
     _st, rec, _ch = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c20_1",
-            root_task_id="task_c20_1",
-            parent_task_id=None,
-            request_id="req_c20_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000000201",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
-        )
+        _custody_req("task_c20_1", request_id="req_c20_1", dispatch_message_id="01950000-0000-7000-8000-000000000201")
     )
     assert rec is not None
     await writer.sync_record(rec, now=NOW)
@@ -1280,25 +1173,12 @@ async def test_a3_team_view_reader_watches_all_five_entries_rejects_key_mismatch
         ("task_b_1", "req_b_1", _PERSON_BOB_REF, "obj_b_1"),
     ):
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=task_id,
-                root_task_id=task_id,
-                parent_task_id=None,
+            _custody_req(
+                task_id,
                 request_id=req_id,
-                task_number=1,
-                origin="person_request",
-                requester_id="gateway-1",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead_1",
                 dispatch_message_id=f"01950000-0000-7000-8000-0000000003{len(task_id):02d}",
-                authority_token=None,
                 person_ref=person_ref,
-                schedule_id=None,
                 objective_id=obj_id,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
     objective_repo.insert_objective(
@@ -1632,25 +1512,11 @@ async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshnes
         ("task_off_bob", "req_off_bob", _PERSON_BOB_REF),
     ):
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=task_id,
-                root_task_id=task_id,
-                parent_task_id=None,
+            _custody_req(
+                task_id,
                 request_id=req_id,
-                task_number=1,
-                origin="person_request",
-                requester_id="gateway-1",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead_1",
                 dispatch_message_id=f"01950000-0000-7000-8000-0000000004{len(task_id):02d}",
-                authority_token=None,
                 person_ref=person_ref,
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
     objective_repo.insert_objective(
@@ -2014,49 +1880,27 @@ async def test_c21_stateless_turns_parallel_lanes_and_overflow_retry_retain_team
     team_agents.set_live(_make_agent("dev_1", agent_type="Developer", display_name="Dev", state="busy"), notify=False)
     for idx, (task_id, req_id) in enumerate((("task_c21_1", "req_c21_1"), ("task_c21_2", "req_c21_2")), start=1):
         _st, rec, _ch = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=task_id,
-                root_task_id=task_id,
-                parent_task_id=None,
+            _custody_req(
+                task_id,
                 request_id=req_id,
-                task_number=idx,
-                origin="person_request",
-                requester_id="gateway-1",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead_1",
                 dispatch_message_id=f"01950000-0000-7000-8000-00000000210{idx}",
-                authority_token=None,
-                person_ref=_PERSON_ALICE_REF,
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
+                task_number=idx,
             )
         )
         assert rec is not None
         worker_task_id = f"{task_id}_w"
         _st2, rec2, _ch2 = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=worker_task_id,
+            _custody_req(
+                worker_task_id,
                 root_task_id=task_id,
-                parent_task_id=task_id,
                 request_id=req_id,
+                dispatch_message_id=f"01950000-0000-7000-8000-00000000211{idx}",
+                parent_task_id=task_id,
                 task_number=idx + 1,
                 origin="delegation",
                 requester_id="lead_1",
                 requester_target="agent",
-                target_kind="agent",
                 target_id="dev_1",
-                dispatch_message_id=f"01950000-0000-7000-8000-00000000211{idx}",
-                authority_token=None,
-                person_ref=_PERSON_ALICE_REF,
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
         assert rec2 is not None
@@ -2205,26 +2049,7 @@ async def test_c22_live_watch_with_team_services_down_reports_writer_staleness_n
 
     team_agents.set_live(_make_agent("lead_1", agent_type="TeamLead", display_name="Lead", is_lead=True), notify=False)
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c22_1",
-            root_task_id="task_c22_1",
-            parent_task_id=None,
-            request_id="req_c22_1",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_1",
-            dispatch_message_id="01950000-0000-7000-8000-000000002201",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
-        )
+        _custody_req("task_c22_1", request_id="req_c22_1", dispatch_message_id="01950000-0000-7000-8000-000000002201")
     )
     await writer.reconcile_all(now=NOW)
 
@@ -2403,24 +2228,11 @@ async def test_f4_reconcile_races_with_concurrent_live_mutations_preserve_newer_
         if not injected_req and prefix == f"{TEAM}.request.":
             injected_req = True
             _st, rec, _ch = custody_repo.record_task_request_copy(
-                NewTaskCustodyRequest(
-                    team_id=TEAM,
-                    task_id="task_f4_req_new",
-                    root_task_id="task_f4_req_new",
-                    parent_task_id=None,
+                _custody_req(
+                    "task_f4_req_new",
                     request_id="req_f4_new",
-                    task_number=1,
-                    origin="person_request",
-                    requester_id="gateway-1",
-                    requester_target="edge",
-                    target_kind="agent",
-                    target_id="dev_race",
                     dispatch_message_id="01950000-0000-7000-8000-000000000401",
-                    authority_token=None,
-                    person_ref=_PERSON_ALICE_REF,
-                    schedule_id=None,
-                    objective_id=None,
-                    copy_expires_at=NOW + timedelta(hours=1),
+                    target_id="dev_race",
                     now=NOW + timedelta(seconds=3),
                 )
             )
@@ -2663,7 +2475,7 @@ async def test_f7_gateway_offline_fallback_checks_active_person_and_handles_reso
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
                 standing=PersonStanding.DISABLED,
@@ -2861,25 +2673,12 @@ async def test_c35_reconcile_requests_matches_sync_request_for_unknown_and_resto
 
     # 1. Request for an unknown person_ref (not present in access_repo people copy).
     _st1, rec_unknown, _ch1 = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c35_unknown",
-            root_task_id="task_c35_unknown",
-            parent_task_id=None,
+        _custody_req(
+            "task_c35_unknown",
             request_id="req_c35_unknown",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_c35",
             dispatch_message_id="01950000-0000-7000-8000-00000000c351",
-            authority_token=None,
+            target_id="lead_c35",
             person_ref=unknown_ref,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
         )
     )
     assert rec_unknown is not None
@@ -2888,25 +2687,11 @@ async def test_c35_reconcile_requests_matches_sync_request_for_unknown_and_resto
     # 2. Request for Alice, who departs (marking _PERSON_ALICE_REF in _departed_person_refs)
     # and is then restored to ACTIVE before reconcile_requests runs (no sync_request after restore!).
     _st2, rec_alice, _ch2 = custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_c35_alice",
-            root_task_id="task_c35_alice",
-            parent_task_id=None,
+        _custody_req(
+            "task_c35_alice",
             request_id="req_c35_alice",
-            task_number=1,
-            origin="person_request",
-            requester_id="gateway-1",
-            requester_target="edge",
-            target_kind="agent",
-            target_id="lead_c35",
             dispatch_message_id="01950000-0000-7000-8000-00000000c352",
-            authority_token=None,
-            person_ref=_PERSON_ALICE_REF,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
+            target_id="lead_c35",
         )
     )
     assert rec_alice is not None
@@ -2916,7 +2701,7 @@ async def test_c35_reconcile_requests_matches_sync_request_for_unknown_and_resto
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
                 standing=PersonStanding.DISABLED,
@@ -2935,11 +2720,9 @@ async def test_c35_reconcile_requests_matches_sync_request_for_unknown_and_resto
     access_repo.replace_people(
         TEAM,
         [
-            TeamPersonV1(
+            make_team_person(
                 team_id=TEAM,
                 person_id=_PERSON_ALICE_ID,
-                standing=PersonStanding.ACTIVE,
-                roles=["member"],
                 display_name="Alice",
                 person_ref=_PERSON_ALICE_REF,
                 changed_at_utc=NOW + timedelta(seconds=2),
